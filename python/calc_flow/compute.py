@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
+from enum import Enum
 from typing import TypeVar, Union, cast
 
 import pyarrow as pa
@@ -257,12 +258,13 @@ def _lowered_collect(
         *cache_policy(program, selected),
         *join_cache_policy(program),
     )
-    return cast(
-        _LoweredCollect,
-        selected._cached_symbolic_compile(
-            key, lambda: _lower_collect(program, selected, datafusion=datafusion)
-        ),
-    )
+
+    def lower() -> _LoweredCollect:
+        if datafusion is None:
+            return _lower_collect(program, selected)
+        return _lower_collect(program, selected, datafusion=datafusion)
+
+    return cast(_LoweredCollect, selected._cached_symbolic_compile(key, lower))
 
 
 def _prepare_collect_batches(
@@ -355,19 +357,21 @@ def _native_output(output: Batch) -> NativeArray:
     return array
 
 
+class _Portability(Enum):
+    UNAVAILABLE = "unavailable"
+
+
 def _collect(
     program: Program,
     inputs: Mapping[str, TableData | NativeArray],
     runtime: Runtime | None,
     options: ExecutionOptions | RunOptions | None,
-    portability: PortabilityRequest | None = None,
-    *,
-    program_entry: bool = True,
+    portability: PortabilityRequest | _Portability | None = _Portability.UNAVAILABLE,
 ) -> dict[str, pa.Table]:
     _require_blocking("collect")
     _require_table_outputs(program)
     execution, datafusion, portability = _collect_options(
-        options, portability, "collect", program_entry=program_entry
+        options, portability, "collect"
     )
     plan, bound, outputs = _prepare_collect(
         program, inputs, runtime, portability, datafusion
@@ -410,9 +414,7 @@ def compute(
     """
     _require_blocking("compute")
     program, batch = _build_program(data, build)
-    return _collect(program, {"input": batch}, runtime, options, program_entry=False)[
-        "output"
-    ]
+    return _collect(program, {"input": batch}, runtime, options)["output"]
 
 
 def _build_program(
@@ -498,20 +500,19 @@ def _validate_options(options: ExecutionOptions | None) -> None:
 
 def _collect_options(
     options: ExecutionOptions | RunOptions | None,
-    portability: PortabilityRequest | None,
+    portability: PortabilityRequest | _Portability | None,
     entry: str,
-    *,
-    program_entry: bool = True,
 ) -> tuple[ExecutionOptions | None, DataFusionConfig | None, PortabilityRequest | None]:
+    legacy = None if isinstance(portability, _Portability) else portability
     if not isinstance(options, RunOptions):
         _validate_options(options)
-        return options, None, portability
-    allowed = ("portability",) if program_entry else ()
+        return options, None, legacy
+    allowed = () if isinstance(portability, _Portability) else ("portability",)
     _run_options(options, entry, "execution", "datafusion", *allowed)
     return (
         options.execution,
         options.datafusion,
-        _legacy_option("portability", options.portability, portability),
+        _legacy_option("portability", options.portability, legacy),
     )
 
 
@@ -531,7 +532,7 @@ def _collect_table_async(
     options: ExecutionOptions | RunOptions | None,
 ) -> Awaitable[pa.Table]:
     execution, datafusion, _ = _collect_options(
-        options, None, "collect_async", program_entry=False
+        options, _Portability.UNAVAILABLE, "collect_async"
     )
     batches = _collect_batches(program, inputs)
     selected = _selected_runtime(runtime)

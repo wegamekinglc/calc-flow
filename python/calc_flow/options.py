@@ -8,11 +8,17 @@ from dataclasses import asdict, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, cast
 
+from typing_extensions import Unpack
+
 from calc_flow._compat import dataclass
 from calc_flow._native import ExecutionOptions
 
 if TYPE_CHECKING:
-    from calc_flow.runtime import StreamRuntimeConfig, WatermarkPolicy
+    from calc_flow.runtime import (
+        ManagedCheckpointRuntime,
+        StreamRuntimeConfig,
+        WatermarkPolicy,
+    )
     from calc_flow.symbolic.query_analysis import PortabilityRequest
 
 
@@ -75,6 +81,35 @@ class DataFusionConfig:
 _RESTORE_UNSET = cast("bool", object())
 
 
+class _StreamKeywords(TypedDict, total=False):
+    config: StreamRuntimeConfig | None
+    watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None
+
+
+class _SessionKeywords(_StreamKeywords, total=False):
+    checkpoints: ManagedCheckpointRuntime | None
+    restore: bool
+
+
+def _stream_controls(
+    *,
+    config: StreamRuntimeConfig | None = None,
+    watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
+) -> tuple[
+    StreamRuntimeConfig | None, WatermarkPolicy | Mapping[str, WatermarkPolicy] | None
+]:
+    return config, watermarks
+
+
+class _RunOptionValues(TypedDict, total=False):
+    execution: ExecutionOptions | None
+    datafusion: DataFusionConfig | None
+    stream: StreamRuntimeConfig | None
+    watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None
+    checkpoint_directory: str | os.PathLike[str] | None
+    portability: PortabilityRequest | None
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class RunOptions:
     """Options shared by the batch and streaming execution entry points.
@@ -89,24 +124,33 @@ class RunOptions:
     stream: StreamRuntimeConfig | None = None
     watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None
     checkpoint_directory: str | None = None
-    restore: bool = _RESTORE_UNSET
     portability: PortabilityRequest | None = None
-    _restore_supplied: bool = field(init=False, repr=False, compare=False)
+    # The stored field is passed by dataclasses.replace. The effective property
+    # stays boolean and participates in duplicate checks through this field.
+    _restore: bool | None = field(default=None, repr=False)
 
     def __init__(
         self,
         *,
-        execution: ExecutionOptions | None = None,
-        datafusion: DataFusionConfig | None = None,
-        stream: StreamRuntimeConfig | None = None,
-        watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
-        checkpoint_directory: str | os.PathLike[str] | None = None,
         restore: bool = _RESTORE_UNSET,
-        portability: PortabilityRequest | None = None,
+        _restore: bool | None = None,
+        **values: Unpack[_RunOptionValues],
     ) -> None:
-        restore_supplied = restore is not _RESTORE_UNSET
-        if restore_supplied and type(restore) is not bool:
+        unknown = values.keys() - _RunOptionValues.__annotations__.keys()
+        if unknown:
+            raise TypeError(
+                f"RunOptions got an unexpected keyword argument {min(unknown)!r}"
+            )
+        resolved_restore = _restore if restore is _RESTORE_UNSET else restore
+        if restore is None or (
+            resolved_restore is not None and type(resolved_restore) is not bool
+        ):
             raise TypeError("options.restore must be a bool")
+        execution = values.get("execution")
+        datafusion = values.get("datafusion")
+        stream = values.get("stream")
+        watermarks = values.get("watermarks")
+        checkpoint_directory = values.get("checkpoint_directory")
         if execution is not None and type(execution) is not ExecutionOptions:
             raise TypeError("options.execution must be a calc_flow.ExecutionOptions")
         if datafusion is not None and not isinstance(datafusion, DataFusionConfig):
@@ -131,9 +175,13 @@ class RunOptions:
         object.__setattr__(self, "stream", stream)
         object.__setattr__(self, "watermarks", watermarks)
         object.__setattr__(self, "checkpoint_directory", checkpoint_directory)
-        object.__setattr__(self, "restore", restore if restore_supplied else False)
-        object.__setattr__(self, "portability", portability)
-        object.__setattr__(self, "_restore_supplied", restore_supplied)
+        object.__setattr__(self, "portability", values.get("portability"))
+        object.__setattr__(self, "_restore", resolved_restore)
+
+    @property
+    def restore(self) -> bool:
+        """Whether to resume a durable session from its checkpoint storage."""
+        return self._restore is True
 
 
 _DEFAULT_OPTIONS = RunOptions()
@@ -160,7 +208,7 @@ def _run_options(
         if name in allowed:
             continue
         supplied = (
-            options._restore_supplied
+            options._restore is not None
             if name == "restore"
             else getattr(options, name) is not None
         )

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import sys
 
+from calc_flow._compat import dataclass
 from calc_flow._native_array import ArrayExecutionOptions
 from calc_flow.capabilities import RuntimeCapabilities
 from calc_flow.options import DataFusionConfig
@@ -645,6 +646,15 @@ def _check_stateful_lowering(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _LoweringOptions:
+    allowed_lateness_micros: int = 0
+    late_policy: str = "error"
+    bindings: _BatchBindings | None = None
+    array_options: ArrayExecutionOptions | None = None
+    datafusion: DataFusionConfig | None = None
+
+
 def lower_program_document(
     program: Program,
     runtime: Runtime,
@@ -671,11 +681,13 @@ def lower_program_document(
             program,
             selected,
             mode_value,
-            allowed_lateness_micros=allowed_lateness_micros,
-            late_policy=late_policy,
-            _bindings=_bindings,
-            _array_options=_array_options,
-            datafusion=datafusion,
+            _LoweringOptions(
+                allowed_lateness_micros,
+                late_policy,
+                _bindings,
+                _array_options,
+                datafusion,
+            ),
         )
 
 
@@ -730,15 +742,14 @@ def _lower_program_document(
     program: Program,
     selected: Runtime,
     mode_value: str,
+    options: _LoweringOptions,
     /,
-    *,
-    allowed_lateness_micros: int = 0,
-    late_policy: str = "error",
-    _bindings: _BatchBindings | None = None,
-    _array_options: ArrayExecutionOptions | None = None,
-    datafusion: DataFusionConfig | None = None,
 ) -> dict[str, object]:
     """Lower validated declarations while their registration revision is locked."""
+    allowed_lateness_micros = options.allowed_lateness_micros
+    late_policy = options.late_policy
+    bindings = options.bindings
+    datafusion = options.datafusion
     analyzer, capabilities = _check_expression_capability(program, selected, mode_value)
     from calc_flow.symbolic.lower.macd_forward import _forward_native_macd
 
@@ -748,7 +759,7 @@ def _lower_program_document(
         analyzer, capabilities = _check_expression_capability(
             program, selected, mode_value
         )
-    analyzer._bindings = _bindings
+    analyzer._bindings = bindings
     _check_stateful_lowering(
         program, capabilities, mode_value, allowed_lateness_micros, late_policy
     )
@@ -759,7 +770,7 @@ def _lower_program_document(
         analyzer,
         mode_value,
         (allowed_lateness_micros, late_policy),
-        _array_options,
+        options.array_options,
     )
     if native is not None:
         return _document_semantics(program, selected, native, datafusion)
@@ -788,7 +799,7 @@ def _lower_program_document(
     if join_project is not None:
         return _document_semantics(program, selected, join_project, datafusion)
     document = _lower_program(
-        program, mode_value, allowed_lateness_micros, late_policy, bindings=_bindings
+        program, mode_value, allowed_lateness_micros, late_policy, bindings=bindings
     )
     return _document_semantics(program, selected, document, datafusion)
 
@@ -855,8 +866,9 @@ def compile_program_batch(
     from calc_flow.symbolic.over import cache_policy as over_cache_policy
     from calc_flow.symbolic.union import cache_policy
 
+    lowering = _LoweringOptions(datafusion=datafusion)
     document = (
-        _lower_program_document(program, selected, "batch", datafusion=datafusion)
+        _lower_program_document(program, selected, "batch", lowering)
         if order_cache_policy(program) or over_cache_policy(program)
         else None
     )
@@ -876,9 +888,7 @@ def compile_program_batch(
             _canonical(
                 document
                 if document is not None
-                else _lower_program_document(
-                    program, selected, "batch", datafusion=datafusion
-                )
+                else _lower_program_document(program, selected, "batch", lowering)
             )
         ),
     )  # type: ignore[return-value]
@@ -903,15 +913,11 @@ def compile_program_stream(
     from calc_flow.symbolic.over import cache_policy as over_cache_policy
     from calc_flow.symbolic.union import cache_policy
 
+    lowering = _LoweringOptions(
+        allowed_lateness_micros, late_policy, datafusion=datafusion
+    )
     document = (
-        _lower_program_document(
-            program,
-            selected,
-            "stream",
-            allowed_lateness_micros=allowed_lateness_micros,
-            late_policy=late_policy,
-            datafusion=datafusion,
-        )
+        _lower_program_document(program, selected, "stream", lowering)
         if order_cache_policy(program) or over_cache_policy(program)
         else None
     )
@@ -930,14 +936,7 @@ def compile_program_stream(
         lambda: _canonical(
             document
             if document is not None
-            else _lower_program_document(
-                program,
-                selected,
-                "stream",
-                allowed_lateness_micros=allowed_lateness_micros,
-                late_policy=late_policy,
-                datafusion=datafusion,
-            )
+            else _lower_program_document(program, selected, "stream", lowering)
         ),
     )
 

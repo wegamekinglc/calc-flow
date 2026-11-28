@@ -15,7 +15,7 @@ import pyarrow as pa
 from typing_extensions import Concatenate, ParamSpec, Unpack
 
 from calc_flow._compat import TypeAliasType, dataclass
-from calc_flow.options import _RESTORE_UNSET, RunOptions
+from calc_flow.options import RunOptions, _SessionKeywords, _StreamKeywords
 from calc_flow.symbolic.domains import (
     array_operator_error,
     bool_error,
@@ -59,11 +59,6 @@ if TYPE_CHECKING:
     from calc_flow.asof_join_spec import AsofStateLimits
     from calc_flow.compute import TableData
     from calc_flow.pipeline import Runtime
-    from calc_flow.runtime import (
-        ManagedCheckpointRuntime,
-        StreamRuntimeConfig,
-        WatermarkPolicy,
-    )
     from calc_flow.session import StreamSession
     from calc_flow.stream import StreamInput, StreamResults
     from calc_flow.symbolic.asof import _AsofJoinOptions
@@ -749,8 +744,7 @@ class TableExpr(Expr[object]):
         *,
         runtime: Runtime | None = None,
         options: RunOptions | None = None,
-        config: StreamRuntimeConfig | None = None,
-        watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
+        **streaming: Unpack[_StreamKeywords],
     ) -> StreamResults[pa.Table]:
         """Own a native stream with ``async with`` and ``async for``.
 
@@ -761,17 +755,14 @@ class TableExpr(Expr[object]):
         """
         from calc_flow.stream import _stream_table
 
-        return _stream_table(self, inputs, runtime, config, watermarks, options)
+        return _stream_table(self, inputs, runtime, options, **streaming)
 
     def session(
         self,
         *,
         runtime: Runtime | None = None,
         options: RunOptions | None = None,
-        config: StreamRuntimeConfig | None = None,
-        watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
-        checkpoints: ManagedCheckpointRuntime | None = None,
-        restore: bool = _RESTORE_UNSET,
+        **streaming: Unpack[_SessionKeywords],
     ) -> StreamSession[pa.Table]:
         """Compile once into a synchronous push session returning ``pa.Table``.
 
@@ -793,12 +784,9 @@ class TableExpr(Expr[object]):
             _open_session(
                 program,
                 runtime,
-                config,
-                watermarks,
-                checkpoints,
-                restore,
-                options=options,
+                options,
                 table_output=True,
+                **streaming,
             ),
         )
 
@@ -821,7 +809,6 @@ class TableExpr(Expr[object]):
             _table_inputs(program, inputs),
             runtime,
             options,
-            program_entry=False,
         )["output"]
 
     def collect_async(

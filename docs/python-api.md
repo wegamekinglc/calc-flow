@@ -156,6 +156,9 @@ result = orders_output.collect(orders, options=options)
 Existing `ExecutionOptions` arguments and named controls remain valid.
 Supplying the same setting through two arguments raises `TypeError`.
 An option that does not apply to an entry point raises `ValueError`.
+Omitting `restore` leaves the choice unset. An explicit `restore=False`
+selects a fresh session and counts as a supplied option.
+`dataclasses.replace` preserves this distinction.
 A compiled batch plan accepts execution settings. To change DataFusion
 settings, compile the declaration again with those settings. Projects read
 DataFusion settings from `graph.datafusion`, and builders accept the same value

@@ -8,12 +8,19 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Awaitable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from typing_extensions import Unpack
 
 from calc_flow._compat import dataclass
-from calc_flow.options import _RESTORE_UNSET, RunOptions, _legacy_option, _run_options
+from calc_flow.options import (
+    RunOptions,
+    _legacy_option,
+    _run_options,
+    _SessionKeywords,
+    _stream_controls,
+    _StreamKeywords,
+)
 from calc_flow.symbolic.domains import type_name
 from calc_flow.symbolic.expr import ArrayExpr, ColumnExpr, Parameter, TableExpr
 from calc_flow.symbolic.nodes import (
@@ -39,11 +46,6 @@ if TYPE_CHECKING:
     from calc_flow.compute import TableData
     from calc_flow.config import ProjectDocument
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
-    from calc_flow.runtime import (
-        ManagedCheckpointRuntime,
-        StreamRuntimeConfig,
-        WatermarkPolicy,
-    )
     from calc_flow.session import StreamSession
     from calc_flow.stream import StreamInput, StreamOutput, StreamResults
     from calc_flow.symbolic.analyzer import AnalysisResult
@@ -111,21 +113,6 @@ def _check_schema_fields(fields: Sequence[Field], path: str) -> None:
             check_table_field_type(field.data_type, f"{path}.schema[{index}].data_type")
         except ValueError as error:
             raise CompileError(str(error)) from error
-
-
-class _StreamingExecuteOptions(TypedDict, total=False):
-    config: StreamRuntimeConfig | None
-    watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None
-
-
-def _stream_controls(
-    *,
-    config: StreamRuntimeConfig | None = None,
-    watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
-) -> tuple[
-    StreamRuntimeConfig | None, WatermarkPolicy | Mapping[str, WatermarkPolicy] | None
-]:
-    return config, watermarks
 
 
 _STREAM_ONLY_OPS = frozenset(
@@ -625,7 +612,7 @@ class Program:
         runtime: Runtime | None = None,
         options: ExecutionOptions | RunOptions | None = None,
         portability: PortabilityRequest | None = None,
-        **streaming: Unpack[_StreamingExecuteOptions],
+        **streaming: Unpack[_StreamKeywords],
     ) -> dict[str, pa.Table] | StreamResults[StreamOutput]:
         """Execute through the selected engine.
 
@@ -654,10 +641,10 @@ class Program:
             return self.stream(
                 inputs,
                 runtime=runtime,
-                options=options,
                 config=config,
                 watermarks=watermarks,
                 portability=portability,
+                **({"options": options} if options is not None else {}),
             )
         raise RuntimeError(f"Program has unsupported engine {self._engine!r}")
 
@@ -668,9 +655,8 @@ class Program:
         *,
         runtime: Runtime | None = None,
         options: RunOptions | None = None,
-        config: StreamRuntimeConfig | None = None,
-        watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
         portability: PortabilityRequest | None = None,
+        **streaming: Unpack[_StreamKeywords],
     ) -> StreamResults[StreamOutput]:
         """Yield named output events from one owned native streaming job.
 
@@ -681,6 +667,7 @@ class Program:
         self._require_engine("streaming")
         from calc_flow.stream import _stream_program, _StreamRequest
 
+        config, watermarks = _stream_controls(**streaming)
         selected = _run_options(
             options, "stream", "datafusion", "stream", "watermarks", "portability"
         )
@@ -701,10 +688,7 @@ class Program:
         *,
         runtime: Runtime | None = None,
         options: RunOptions | None = None,
-        config: StreamRuntimeConfig | None = None,
-        watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
-        checkpoints: ManagedCheckpointRuntime | None = None,
-        restore: bool = _RESTORE_UNSET,
+        **streaming: Unpack[_SessionKeywords],
     ) -> StreamSession[dict[str, pa.Table]]:
         """Compile a streaming program into a synchronous push session.
 
@@ -721,12 +705,9 @@ class Program:
             _open_session(
                 self,
                 runtime,
-                config,
-                watermarks,
-                checkpoints,
-                restore,
-                options=options,
+                options,
                 table_output=False,
+                **streaming,
             ),
         )
 
@@ -910,7 +891,7 @@ class Program:
         self._require_engine("sql")
         from calc_flow.compute import _collect
 
-        return _collect(self, inputs, runtime, options, portability)
+        return _collect(self, inputs, runtime, options, portability=portability)
 
     def collect_async(
         self,

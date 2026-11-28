@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -103,9 +104,10 @@ def test_session_options_restore_checkpoint_from_legacy_handle(tmp_path: Path) -
         assert session.push(data).to_pydict() == {"doubled": [4, 6]}
         assert session.checkpoint() == 1
 
-    with result.session(
-        options=cf.RunOptions(checkpoint_directory=checkpoint_directory, restore=True)
-    ) as session:
+    options = replace(
+        cf.RunOptions(restore=True), checkpoint_directory=checkpoint_directory
+    )
+    with result.session(options=options) as session:
 
         async def push() -> None:
             with pytest.raises(RuntimeError, match="event loop"):
@@ -170,3 +172,71 @@ def test_stream_options_capture_watermarks_before_async_use() -> None:
         assert pa.concat_tables(results).equals(data)
 
     asyncio.run(collect())
+
+
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_execute_preserves_legacy_stream_override(explicit_none: bool) -> None:
+    class LegacyProgram(cf.Program):
+        def stream(
+            self,
+            inputs,
+            /,
+            *,
+            runtime=None,
+            config=None,
+            watermarks=None,
+            portability=None,
+        ):
+            return super().stream(
+                inputs,
+                runtime=runtime,
+                config=config,
+                watermarks=watermarks,
+                portability=portability,
+            )
+
+    data = pa.table({"value": [2, 3]})
+    source = cf.table_input("input", schema=data.schema)
+    program = LegacyProgram("copy", mode="stream", outputs={"result": source})
+    options = {"options": None} if explicit_none else {}
+
+    async def collect() -> None:
+        async with program.execute(
+            {"input": [data]}, watermarks=cf.DisabledWatermarks(), **options
+        ) as stream:
+            results = [event.table async for event in stream]
+        assert pa.concat_tables(results).equals(data)
+
+    asyncio.run(collect())
+
+
+def test_replacing_options_preserves_omitted_restore() -> None:
+    config = cf.DataFusionConfig()
+    options = replace(cf.RunOptions(), datafusion=config)
+    data = pa.table({"value": [2, 3]})
+    assert cf.compute(data, lambda source: source, options=options).equals(data)
+    assert options == cf.RunOptions(datafusion=config)
+    assert options.restore is False
+
+
+def test_explicit_false_survives_replacement_and_rejects_duplicate_restore() -> None:
+    omitted = cf.RunOptions()
+    config = cf.DataFusionConfig()
+    explicit = replace(omitted, restore=False)
+    copied = replace(explicit, datafusion=config)
+
+    assert omitted.restore is explicit.restore is copied.restore is False
+    assert explicit == cf.RunOptions(restore=False)
+    assert omitted != explicit
+    assert copied == cf.RunOptions(datafusion=config, restore=False)
+
+    data = pa.table({"value": [2, 3]})
+    source = cf.table_input("input", schema=data.schema).select("value")
+    with pytest.raises(ValueError, match=r"options\.restore"):
+        cf.compute(data, lambda table: table, options=copied)
+    with pytest.raises(TypeError, match=r"options\.restore"):
+        source.session(options=copied, restore=False)
+    with source.session(
+        options=replace(omitted, datafusion=config), restore=False
+    ) as session:
+        assert session.push(data).equals(data)
