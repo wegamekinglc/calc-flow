@@ -101,22 +101,25 @@ def _assert_over_rejected_before_rows(program, monkeypatch):
 
 def test_example_rejects_incorrect_batch_even_with_optimized_python():
     script = """
-import asyncio
 import runpy
 import sys
 from unittest.mock import patch
+
 import pyarrow as pa
+
 import calc_flow as cf
 
-example = runpy.run_path(sys.argv[1])
-collect = cf.Program.collect_async
-async def incorrect_batch(self, *args, **kwargs):
-    outputs = await collect(self, *args, **kwargs)
-    table = outputs['out']
-    return {'out': table.set_column(table.schema.get_field_index('total'),
-                                   'total', pa.array([-1, -1, -1]))}
-with patch.object(cf.Program, 'collect_async', incorrect_batch):
-    asyncio.run(example['main']())
+collect = cf.Program.collect
+
+
+def incorrect_batch(self, *args, **kwargs):
+    table = collect(self, *args, **kwargs)["out"]
+    total_index = table.schema.get_field_index("total")
+    return {"out": table.set_column(total_index, "total", pa.array([-1, -1, -1]))}
+
+
+with patch.object(cf.Program, "collect", incorrect_batch):
+    runpy.run_path(sys.argv[1], run_name="__main__")
 """
     example = Path(__file__).resolve().parents[2] / "examples/bounded_analytic_over.py"
     result = subprocess.run(
