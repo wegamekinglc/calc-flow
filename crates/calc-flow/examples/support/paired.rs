@@ -24,6 +24,7 @@ use support::{
 pub struct Case {
     program: Program,
     inputs: BTreeMap<String, Vec<Batch>>,
+    watermark: Option<i64>,
     check: fn(&[Batch], CompileMode),
 }
 
@@ -46,6 +47,7 @@ fn fixture(
             BTreeMap::from([("result".into(), output)]),
         )?,
         inputs,
+        watermark: None,
         check,
     })
 }
@@ -91,7 +93,19 @@ pub async fn stream(case: Case) -> ExampleResult {
     let sources = case
         .inputs
         .into_iter()
-        .map(|(name, batches)| Ok((name, ReplaySource::batches(batches)?.binding())))
+        .map(|(name, batches)| {
+            let input_schema = schema(&batches[0]);
+            let mut events = batches
+                .into_iter()
+                .enumerate()
+                .map(|(index, batch)| support::data(batch, index + 1))
+                .collect::<Result<Vec<_>>>()?;
+            events.extend(case.watermark.map(support::watermark));
+            let binding = ReplaySource::new(events)
+                .with_exact_schema(input_schema)
+                .binding();
+            Ok((name, binding))
+        })
         .collect::<Result<_>>()?;
     let output: Collected = Arc::default();
     let sinks = BTreeMap::from([(
@@ -336,7 +350,7 @@ pub fn asof_join() -> Result<Case> {
         Duration::from_micros(2),
         AsofStateLimits::new(100, 1_048_576)?,
     )?;
-    fixture(
+    let mut case = fixture(
         "asof_join",
         a.asof_join(&b, spec)?,
         BTreeMap::from([("a".into(), vec![left]), ("b".into(), vec![right])]),
@@ -372,5 +386,8 @@ pub fn asof_join() -> Result<Case> {
                 [(Some(1), (Some(10), Some(9))), (Some(2), (None, None))]
             );
         },
-    )
+    )?;
+    // Supply progress on both inputs, then let EOF finalize all observations.
+    case.watermark = Some(0);
+    Ok(case)
 }
