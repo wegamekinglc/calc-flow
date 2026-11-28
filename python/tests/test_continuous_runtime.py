@@ -25,6 +25,7 @@ from calc_flow import (
     NativeWatermarkCapability,
     PipelineBuilder,
     ReplayPositioning,
+    RunOptions,
     SinkBinding,
     SinkRecovery,
     SourceBinding,
@@ -648,7 +649,7 @@ def test_checkpoint_restart_restores_owned_source_cursor(tmp_path: Path) -> None
                 )
             },
             {"output": [SinkBinding.ordinary("archive", Sink(second_source))]},
-            ManagedCheckpointRuntime(tmp_path),
+            options=RunOptions(checkpoint_directory=tmp_path),
         ).start_async()
         assert (await second.wait_async()).state == "completed"
 

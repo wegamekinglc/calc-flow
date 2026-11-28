@@ -91,7 +91,8 @@ pub use continuous::{
     SourceBinding, SourceBoundedness, SourceCapabilities, SourceCheckpointGate,
     SourceDeliveryCapability, SourceEvent, SourceHistoryReplayFactory, SourceSchema, SourceStatus,
     StreamSink, StreamSource, StreamingError, StreamingErrorCategory, StreamingFailureReason,
-    StreamingJob, StreamingRunner, TerminalCause, TransactionalStreamSink, WatermarkPolicy,
+    StreamingJob, StreamingRunner, StreamingRunnerOptions, TerminalCause, TransactionalStreamSink,
+    WatermarkPolicy,
 };
 pub use dataframe::{
     AggregateExpr, ColumnExpr, InputOptions, JoinOutputOrdering, LiteralValue, NamedAggregate,
@@ -146,7 +147,8 @@ pub use query_analysis::{
 };
 pub use runtime::{
     ChannelMetrics, EdgeReceiver, EdgeSender, EnvelopeCost, SessionOutput, SessionWatermark,
-    StreamJobContext, StreamMessage, StreamMessageKind, StreamSession, edge_channel,
+    StreamJobContext, StreamMessage, StreamMessageKind, StreamSession, StreamSessionOptions,
+    edge_channel,
 };
 pub use state::{
     CheckpointManifest, CheckpointManifestFields, CursorManifestEntry, LocalStateBackend,

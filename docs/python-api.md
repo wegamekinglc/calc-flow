@@ -16,6 +16,7 @@ On this page:
 
 - [Install and develop](#install-and-develop)
 - [Compute Arrow data](#compute-arrow-data)
+- [Run options](#run-options)
 - [Table expressions and names](#table-expressions-and-names)
 - [Reusable programs and collection](#reusable-programs-and-collection)
 - [SQL and pipeline composition](#sql-and-pipeline-composition)
@@ -124,6 +125,63 @@ non-null `timestamp[us, UTC]` field. Ordinary Arrow inference makes timestamp
 fields nullable, even when no value is null; supply an explicit non-null schema
 as in [example 09](../examples/09_symbolic_financial_features.py). Event windows
 have their own [timestamp contract](symbolic-api.md#schema-and-geometry).
+
+## Run options
+
+Pass one immutable `cf.RunOptions` to batch collection, stream results, a
+caller-driven session, or an explicit runner. Reuse the value across runs.
+Watermark mappings are copied when options are created, and a checkpoint path
+is captured as a string. Each runner or session opens its own managed handle
+for that directory.
+
+```python
+options = cf.RunOptions(
+    execution=cf.ExecutionOptions(settings={"request": "orders"}),
+    datafusion=cf.DataFusionConfig(target_partitions=4),
+)
+result = orders_output.collect(orders, options=options)
+```
+
+| Field                  | Entry points                                                                         |
+|------------------------|--------------------------------------------------------------------------------------|
+| `execution`            | `compute`, `collect`, compiled batch plans, and their async forms                    |
+| `datafusion`           | Symbolic collection, `stream`, `session`, and `Program.compile_batch/compile_stream` |
+| `stream`               | `stream`, `session`, and `StreamingRunner`                                           |
+| `watermarks`           | `stream` and `session`                                                               |
+| `checkpoint_directory` | `session` and `StreamingRunner`                                                      |
+| `restore`              | `session`, where `True` resumes the highest complete session epoch                   |
+| `portability`          | `Program.collect/collect_async`, `stream`, and `compile_batch/compile_stream`        |
+
+`Program.execute` accepts the options for the lifecycle it dispatches.
+Existing `ExecutionOptions` arguments and named controls remain valid.
+Supplying the same setting through two arguments raises `TypeError`.
+An option that does not apply to an entry point raises `ValueError`.
+A compiled batch plan accepts execution settings. To change DataFusion
+settings, compile the declaration again with those settings. Projects read
+DataFusion settings from `graph.datafusion`, and builders accept the same value
+through `PipelineBuilder.with_datafusion_config(options=...)`.
+
+DataFusion defaults to fixed parallelism with one target partition.
+The opt-in `auto`, `auto_rows`, and `auto_plan` modes cap partitions by host
+capacity and `max_partitions` (32 by default). Input size, available entity
+statistics, and serial operators can reduce that budget. The default row
+threshold is 10,001, with at least 65,536 rows per useful partition.
+Streaming backpressure uses `StreamRuntimeConfig.edge_budget`. Native
+stream workers use the runtime's existing scheduler.
+
+Convenience streams default to checkpointing off. Set
+`stream=cf.StreamRuntimeConfig(checkpointing=True)` for temporary checkpoints.
+An explicit runner defaults to checkpointing on and requires managed storage.
+A session defaults to in-memory state and enables durable v4 capture when
+given a directory. Set `restore=True` with that directory to resume. Use the
+same effective plan configuration when reopening checkpoints. Changes to
+DataFusion settings used by the plan may require a new lineage.
+
+Synchronous batch methods, session construction and checkpoint capture, and
+blocking runner methods require a thread without a running Python event loop.
+Use the async batch and runner methods from asyncio. Owned streams use
+`async with` and `async for`. An existing session can synchronously `push`,
+`advance`, `finish`, or `close` on a Python event-loop thread.
 
 ## Table expressions and names
 

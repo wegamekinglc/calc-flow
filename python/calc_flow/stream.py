@@ -41,6 +41,7 @@ from calc_flow.compute import (
     _input_batch,
     _run_blocking_compile,
 )
+from calc_flow.options import DataFusionConfig, RunOptions, _legacy_option, _run_options
 from calc_flow.pipeline import Runtime, StreamExecutionPlan, _canonical
 from calc_flow.runtime import (
     EdgeBudget,
@@ -78,6 +79,7 @@ class _StreamRequest:
     config: StreamRuntimeConfig | None
     watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None
     portability: PortabilityRequest | None = None
+    datafusion: DataFusionConfig | None = None
 
 
 class _QueueSink:
@@ -130,7 +132,11 @@ def _compile_stream(
         _gate(request.program, selected, request.portability)
         bindings = _BatchBindings()
         document = lower_program_document(
-            request.program, selected, "stream", _bindings=bindings
+            request.program,
+            selected,
+            "stream",
+            _bindings=bindings,
+            datafusion=request.datafusion,
         )
         names, outputs = bindings.names()
         reserved = {node["id"] for node in document["graph"]["nodes"]}
@@ -562,7 +568,9 @@ def _stream_table(
     runtime: Runtime | None,
     config: StreamRuntimeConfig | None,
     watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None,
+    options: RunOptions | None = None,
 ) -> StreamResults[pa.Table]:
+    selected = _run_options(options, "stream", "datafusion", "stream", "watermarks")
     program = Program("stream", engine="streaming", outputs={"result": table})
     mapped = _as_input_mapping(
         program, inputs, "stream: multiple or static inputs require a name mapping"
@@ -572,8 +580,11 @@ def _stream_table(
             program,
             _capture_stream_inputs(mapped),
             runtime,
-            config,
-            _capture_watermarks(watermarks),
+            _legacy_option("stream", selected.stream, config),
+            _capture_watermarks(
+                _legacy_option("watermarks", selected.watermarks, watermarks)
+            ),
+            datafusion=selected.datafusion,
         ),
         table_output=True,
     )

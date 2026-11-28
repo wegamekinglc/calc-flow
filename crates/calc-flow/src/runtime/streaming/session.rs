@@ -40,6 +40,19 @@ use crate::{
     },
 };
 
+/// Runtime tuning, watermark policies and storage for a caller-driven session.
+#[derive(Debug, Default)]
+pub struct StreamSessionOptions {
+    /// When absent, use the default session runtime tuning.
+    pub config: Option<StreamRuntimeConfig>,
+    /// Policies keyed by plan input ID. Omitted inputs use explicit watermarks.
+    pub watermarks: BTreeMap<String, SessionWatermark>,
+    /// Managed storage for durable checkpoints. Omit for an in-memory session.
+    pub checkpoints: Option<crate::ManagedCheckpointRuntime>,
+    /// Resume the highest complete session epoch from the supplied storage.
+    pub restore: bool,
+}
+
 /// Caller-driven, in-memory execution of one compiled stream plan.
 ///
 /// [`push`](Self::push), [`advance`](Self::advance) and
@@ -274,6 +287,33 @@ struct Staged {
 }
 
 impl StreamSession {
+    /// Creates an in-memory or durable session, or restores one from managed storage.
+    ///
+    /// ```no_run
+    /// # use calc_flow::{Result, StreamExecutionPlan, StreamSession, StreamSessionOptions};
+    /// # fn open(plan: StreamExecutionPlan) -> Result<StreamSession> {
+    /// StreamSession::with_options(plan, StreamSessionOptions::default())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid session graphs, runtime configuration, or watermark policies,
+    /// and reports managed storage and recovery errors for durable sessions.
+    pub fn with_options(plan: StreamExecutionPlan, options: StreamSessionOptions) -> Result<Self> {
+        let config = options.config.unwrap_or_default();
+        match (options.checkpoints, options.restore) {
+            (Some(checkpoints), true) => {
+                Self::restore(plan, &config, options.watermarks, checkpoints)
+            }
+            (Some(checkpoints), false) => {
+                Self::new_with_checkpoints(plan, &config, options.watermarks, checkpoints)
+            }
+            (None, true) => Err(session_error("restore requires managed checkpoint storage")),
+            (None, false) => Self::new(plan, &config, options.watermarks),
+        }
+    }
+
     /// Consumes a compiled plan and prepares every operator.
     ///
     /// `watermarks` is keyed by the input ID; an absent input uses

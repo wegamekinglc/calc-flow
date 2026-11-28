@@ -121,3 +121,43 @@ required-features = ["benchmark-internals"]
 
 [[example]]
 name = "auto_rows_probe"
+
+[[example]]
+name = "sql_order_totals"
+path = "examples/sql/order_totals.rs"
+
+[[example]]
+name = "sql_grouped_totals"
+path = "examples/sql/grouped_totals.rs"
+
+[[example]]
+name = "sql_tumbling_window"
+path = "examples/sql/tumbling_window.rs"
+
+[[example]]
+name = "sql_union_all"
+path = "examples/sql/union_all.rs"
+
+[[example]]
+name = "sql_asof_join"
+path = "examples/sql/asof_join.rs"
+
+[[example]]
+name = "streaming_order_totals"
+path = "examples/streaming/order_totals.rs"
+
+[[example]]
+name = "streaming_grouped_totals"
+path = "examples/streaming/grouped_totals.rs"
+
+[[example]]
+name = "streaming_tumbling_window"
+path = "examples/streaming/tumbling_window.rs"
+
+[[example]]
+name = "streaming_union_all"
+path = "examples/streaming/union_all.rs"
+
+[[example]]
+name = "streaming_asof_join"
+path = "examples/streaming/asof_join.rs"

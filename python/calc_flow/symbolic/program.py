@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast, overload
 from typing_extensions import Unpack
 
 from calc_flow._compat import dataclass
+from calc_flow.options import _RESTORE_UNSET, RunOptions, _legacy_option, _run_options
 from calc_flow.symbolic.domains import type_name
 from calc_flow.symbolic.expr import ArrayExpr, ColumnExpr, Parameter, TableExpr
 from calc_flow.symbolic.nodes import (
@@ -622,7 +623,7 @@ class Program:
         /,
         *,
         runtime: Runtime | None = None,
-        options: ExecutionOptions | None = None,
+        options: ExecutionOptions | RunOptions | None = None,
         portability: PortabilityRequest | None = None,
         **streaming: Unpack[_StreamingExecuteOptions],
     ) -> dict[str, pa.Table] | StreamResults[StreamOutput]:
@@ -648,11 +649,12 @@ class Program:
                 portability=portability,
             )
         if self._engine == "streaming":
-            if options is not None:
+            if options is not None and not isinstance(options, RunOptions):
                 raise ValueError("execute.options is available for the sql engine")
             return self.stream(
                 inputs,
                 runtime=runtime,
+                options=options,
                 config=config,
                 watermarks=watermarks,
                 portability=portability,
@@ -665,6 +667,7 @@ class Program:
         /,
         *,
         runtime: Runtime | None = None,
+        options: RunOptions | None = None,
         config: StreamRuntimeConfig | None = None,
         watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
         portability: PortabilityRequest | None = None,
@@ -678,18 +681,30 @@ class Program:
         self._require_engine("streaming")
         from calc_flow.stream import _stream_program, _StreamRequest
 
+        selected = _run_options(
+            options, "stream", "datafusion", "stream", "watermarks", "portability"
+        )
         return _stream_program(
-            _StreamRequest(self, inputs, runtime, config, watermarks, portability)
+            _StreamRequest(
+                self,
+                inputs,
+                runtime,
+                _legacy_option("stream", selected.stream, config),
+                _legacy_option("watermarks", selected.watermarks, watermarks),
+                _legacy_option("portability", selected.portability, portability),
+                selected.datafusion,
+            )
         )
 
     def session(
         self,
         *,
         runtime: Runtime | None = None,
+        options: RunOptions | None = None,
         config: StreamRuntimeConfig | None = None,
         watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
         checkpoints: ManagedCheckpointRuntime | None = None,
-        restore: bool = False,
+        restore: bool = _RESTORE_UNSET,
     ) -> StreamSession[dict[str, pa.Table]]:
         """Compile a streaming program into a synchronous push session.
 
@@ -708,7 +723,10 @@ class Program:
                 runtime,
                 config,
                 watermarks,
-                options=(False, checkpoints, restore),
+                checkpoints,
+                restore,
+                options=options,
+                table_output=False,
             ),
         )
 
@@ -804,6 +822,7 @@ class Program:
         runtime: Runtime | None = None,
         /,
         *,
+        options: RunOptions | None = None,
         portability: PortabilityRequest | None = None,
     ) -> BatchExecutionPlan:
         """Lower this program to a strict project-v3 batch execution plan.
@@ -824,15 +843,21 @@ class Program:
             if runtime is not None
             else _selected_runtime(None)
         )
+        controls = _run_options(options, "compile_batch", "datafusion", "portability")
         with selected._registration_lock:
-            _gate(self, selected, portability)
-            return compile_program_batch(self, selected)
+            _gate(
+                self,
+                selected,
+                _legacy_option("portability", controls.portability, portability),
+            )
+            return compile_program_batch(self, selected, datafusion=controls.datafusion)
 
     def compile_stream(
         self,
         runtime: Runtime | None = None,
         /,
         *,
+        options: RunOptions | None = None,
         allowed_lateness_micros: int = 0,
         late_policy: LatePolicy = "error",
         portability: PortabilityRequest | None = None,
@@ -857,10 +882,19 @@ class Program:
             if runtime is not None
             else _selected_runtime(None)
         )
+        controls = _run_options(options, "compile_stream", "datafusion", "portability")
         with selected._registration_lock:
-            _gate(self, selected, portability)
+            _gate(
+                self,
+                selected,
+                _legacy_option("portability", controls.portability, portability),
+            )
             return compile_program_stream(
-                self, selected, allowed_lateness_micros, late_policy
+                self,
+                selected,
+                allowed_lateness_micros,
+                late_policy,
+                datafusion=controls.datafusion,
             )
 
     def collect(
@@ -869,7 +903,7 @@ class Program:
         /,
         *,
         runtime: Runtime | None = None,
-        options: ExecutionOptions | None = None,
+        options: ExecutionOptions | RunOptions | None = None,
         portability: PortabilityRequest | None = None,
     ) -> dict[str, pa.Table]:
         """Execute a fresh plan and return Arrow tables by declaration name."""
@@ -884,7 +918,7 @@ class Program:
         /,
         *,
         runtime: Runtime | None = None,
-        options: ExecutionOptions | None = None,
+        options: ExecutionOptions | RunOptions | None = None,
         portability: PortabilityRequest | None = None,
     ) -> Awaitable[dict[str, pa.Table]]:
         """Copy input mappings, capture Batch references and await execution.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -18,10 +19,13 @@ class RunExamplesTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(
-            [call.args[0][:2] for call in run.call_args_list],
+            [call.args[0] for call in run.call_args_list],
             [
-                [sys.executable, str(path)]
+                [sys.executable, str(path), *run_examples._example_arguments(path.stem)]
                 for path in sorted(Path("examples").glob("[0-9][0-9]_*.py"))
+            ]
+            + [
+                [sys.executable, "-m", module] for module in run_examples.PAIRED_MODULES
             ],
         )
         self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
@@ -76,10 +80,24 @@ class RunExamplesTests(unittest.TestCase):
             stem = Path(path).stem
             self.assertIn(stem, names, path)
         self.assertEqual(len(names), len(set(names)))
+        core = Path("crates/calc-flow")
+        cargo = tomllib.loads((core / "Cargo.toml").read_text())
+        paths = {
+            entry["name"]: entry["path"]
+            for entry in cargo["example"]
+            if "path" in entry
+        }
+        for module in run_examples.PAIRED_MODULES:
+            _, mode, stem = module.split(".")
+            self.assertEqual(paths[f"{mode}_{stem}"], f"examples/{mode}/{stem}.rs")
+            self.assertIn(f"{mode}_{stem}", names)
+            self.assertTrue(Path("examples", mode, f"{stem}.py").is_file())
+
         for command in commands:
             package = command[command.index("-p") + 1]
             name = command[command.index("--example") + 1]
-            self.assertTrue(Path(f"crates/{package}/examples/{name}.rs").is_file())
+            path = paths.get(name, f"examples/{name}.rs")
+            self.assertTrue(Path("crates", package, path).is_file())
             if package == "calc-flow-connectors":
                 self.assertIn("--features", command)
         self.assertIn("28_kafka_custom_decoder", names)

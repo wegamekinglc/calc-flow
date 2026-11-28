@@ -14,6 +14,16 @@ PYTHON_EXAMPLES = tuple(
     str(path.relative_to(REPOSITORY_ROOT))
     for path in sorted((REPOSITORY_ROOT / "examples").glob("[0-9][0-9]_*.py"))
 )
+PAIRED_CASES = (
+    "order_totals",
+    "grouped_totals",
+    "tumbling_window",
+    "union_all",
+    "asof_join",
+)
+PAIRED_MODULES = tuple(
+    f"examples.{mode}.{case}" for mode in ("sql", "streaming") for case in PAIRED_CASES
+)
 SERVICE_PYTHON_EXAMPLES = (
     "examples/16_kafka_source.py",
     "examples/17_postgresql_source.py",
@@ -76,6 +86,10 @@ RUST_EXAMPLES = tuple(
         ("expression_pipeline", "windowed_streaming")
         + tuple(_rust_name(path) for path in PYTHON_EXAMPLES)
         + ("late_output_recovery",)
+        + tuple(
+            module.removeprefix("examples.").replace(".", "_")
+            for module in PAIRED_MODULES
+        )
     )
 )
 SERVICE_RUST_EXAMPLES = tuple(_rust_name(path) for path in SERVICE_PYTHON_EXAMPLES)
@@ -89,6 +103,7 @@ def _commands(surface: str, *, include_services: bool = False) -> tuple[list[str
             for path in PYTHON_EXAMPLES
             if include_services or path not in SERVICE_PYTHON_EXAMPLES
         )
+        commands.extend([sys.executable, "-m", module] for module in PAIRED_MODULES)
     if surface in {"all", "rust"}:
         for name in RUST_EXAMPLES:
             if not include_services and name in SERVICE_RUST_EXAMPLES:

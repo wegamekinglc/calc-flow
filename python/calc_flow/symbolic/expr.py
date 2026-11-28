@@ -15,6 +15,7 @@ import pyarrow as pa
 from typing_extensions import Concatenate, ParamSpec, Unpack
 
 from calc_flow._compat import TypeAliasType, dataclass
+from calc_flow.options import _RESTORE_UNSET, RunOptions
 from calc_flow.symbolic.domains import (
     array_operator_error,
     bool_error,
@@ -747,6 +748,7 @@ class TableExpr(Expr[object]):
         /,
         *,
         runtime: Runtime | None = None,
+        options: RunOptions | None = None,
         config: StreamRuntimeConfig | None = None,
         watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
     ) -> StreamResults[pa.Table]:
@@ -759,16 +761,17 @@ class TableExpr(Expr[object]):
         """
         from calc_flow.stream import _stream_table
 
-        return _stream_table(self, inputs, runtime, config, watermarks)
+        return _stream_table(self, inputs, runtime, config, watermarks, options)
 
     def session(
         self,
         *,
         runtime: Runtime | None = None,
+        options: RunOptions | None = None,
         config: StreamRuntimeConfig | None = None,
         watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
         checkpoints: ManagedCheckpointRuntime | None = None,
-        restore: bool = False,
+        restore: bool = _RESTORE_UNSET,
     ) -> StreamSession[pa.Table]:
         """Compile once into a synchronous push session returning ``pa.Table``.
 
@@ -792,7 +795,10 @@ class TableExpr(Expr[object]):
                 runtime,
                 config,
                 watermarks,
-                options=(True, checkpoints, restore),
+                checkpoints,
+                restore,
+                options=options,
+                table_output=True,
             ),
         )
 
@@ -802,16 +808,20 @@ class TableExpr(Expr[object]):
         /,
         *,
         runtime: Runtime | None = None,
-        options: ExecutionOptions | None = None,
+        options: ExecutionOptions | RunOptions | None = None,
     ) -> pa.Table:
         """Execute with named inputs, or a single table when there is one table root."""
-        from calc_flow.compute import _require_blocking, _table_inputs
+        from calc_flow.compute import _collect, _require_blocking, _table_inputs
         from calc_flow.symbolic.program import Program
 
         _require_blocking("collect")
         program = Program("collect", engine="sql", outputs={"output": self})
-        return program.collect(
-            _table_inputs(program, inputs), runtime=runtime, options=options
+        return _collect(
+            program,
+            _table_inputs(program, inputs),
+            runtime,
+            options,
+            program_entry=False,
         )["output"]
 
     def collect_async(
@@ -820,7 +830,7 @@ class TableExpr(Expr[object]):
         /,
         *,
         runtime: Runtime | None = None,
-        options: ExecutionOptions | None = None,
+        options: ExecutionOptions | RunOptions | None = None,
     ) -> Awaitable[pa.Table]:
         """Copy input mappings, capture Batch references and await execution.
 
