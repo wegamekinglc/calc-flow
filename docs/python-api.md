@@ -144,17 +144,19 @@ options = cf.RunOptions(
 result = orders_output.collect(orders, options=options)
 ```
 
-| Field                  | Entry points                                                                         |
-|------------------------|--------------------------------------------------------------------------------------|
-| `execution`            | `compute`, `collect`, compiled batch plans, and their async forms                    |
-| `datafusion`           | Symbolic collection, `stream`, `session`, and `Program.compile_batch/compile_stream` |
-| `stream`               | `stream`, `session`, and `StreamingRunner`                                           |
-| `watermarks`           | `stream` and `session`                                                               |
-| `checkpoint_directory` | `session` and `StreamingRunner`                                                      |
-| `restore`              | `session`, where `True` resumes the highest complete session epoch                   |
-| `portability`          | `Program.collect/collect_async`, `stream`, and `compile_batch/compile_stream`        |
+| Field                  | Entry points                                                                                  |
+|------------------------|-----------------------------------------------------------------------------------------------|
+| `execution`            | `compute`, table `collect`, compiled batch execution, and their async forms                   |
+| `datafusion`           | `compute`, table `collect`, their async forms, `stream`, `session`, and Program compilation   |
+| `stream`               | `stream`, `session`, and graph-only `StreamingRunner`                                         |
+| `watermarks`           | `stream` and `session`                                                                        |
+| `checkpoint_directory` | `session` and graph-only `StreamingRunner`                                                    |
+| `restore`              | `session`, where `True` resumes the highest complete session epoch                            |
+| `portability`          | `Program.collect/collect_async`, `Program.stream`, and `Program.compile_batch/compile_stream` |
 
 `Program.execute` accepts the options for the lifecycle it dispatches.
+`ArrayExpr.collect_array` accepts `ExecutionOptions` and
+`ArrayExecutionOptions` through its own arguments.
 Existing `ExecutionOptions` arguments and named controls remain valid.
 Supplying the same setting through two arguments raises `TypeError`.
 An option that does not apply to an entry point raises `ValueError`.
@@ -177,6 +179,7 @@ stream workers use the runtime's existing scheduler.
 Convenience streams default to checkpointing off. Set
 `stream=cf.StreamRuntimeConfig(checkpointing=True)` for temporary checkpoints.
 An explicit runner defaults to checkpointing on and requires managed storage.
+Project-backed runners take their runtime and storage settings from the project.
 A session defaults to in-memory state and enables durable v4 capture when
 given a directory. Set `restore=True` with that directory to resume. Use the
 same effective plan configuration when reopening checkpoints. Changes to
@@ -255,21 +258,21 @@ independent wrapper for the other lifecycle. Opposite-mode execution raises
 hypothetical diagnostics. Compilation, export, and execution use the
 Program's mode.
 
-| Method                                                                                                         | Result and input contract                                                      |
-|----------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------|
-| `table_expr.collect(inputs, /, *, runtime=None, options=None)`                                                 | One Arrow table; one table root accepts data directly, otherwise use a mapping |
-| `array_expr.collect_array(inputs, /, *, runtime, options=None, array_options=None)`                            | One NativeArray from native array/table roots; explicit registered Runtime     |
-| `program.collect(inputs, /, *, runtime=None, options=None, portability=None)`                                  | `dict[str, pyarrow.Table]` in logical output order. Supply an input mapping.   |
-| `cf.Program(name, mode=...)`                                                                                   | Require `"batch"` or `"stream"`; legacy engine is an exclusive alias           |
-| `program.execute(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`    | Named Arrow tables in batch mode or owned `StreamOutput` events in stream mode |
-| `table_expr.collect_async(...)` / `program.collect_async(...)`                                                 | Awaitable forms of the same contracts                                          |
-| `table_expr.stream(inputs, /, *, runtime=None, config=None, watermarks=None)`                                  | Owned async iterator of Arrow tables                                           |
-| `program.stream(inputs, /, *, runtime=None, config=None, watermarks=None, portability=None)`                   | Owned async iterator of named `StreamOutput` events. Supply an input mapping.  |
-| `program.analyze(runtime=None, /, *, mode=None, options=None)`                                                 | Immutable analysis result. Defaults to the Program's mode.                     |
-| `program.explain(runtime=None, /, *, mode=None, options=None)`                                                 | Deterministic explanation text                                                 |
-| `program.compile_batch(runtime=None, /, *, portability=None)`                                                  | Explicit batch execution plan                                                  |
-| `program.compile_stream(runtime=None, /, *, allowed_lateness_micros=0, late_policy="error", portability=None)` | Explicit stream plan for a runner                                              |
-| `program.to_project(runtime=None, /, *, mode=None, allowed_lateness_micros=0, late_policy="error")`            | Validated, data-only project-v3 document for the selected mode                 |
+| Method                                                                                                                       | Result and input contract                                                      |
+|------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------|
+| `table_expr.collect(inputs, /, *, runtime=None, options=None)`                                                               | One Arrow table; one table root accepts data directly, otherwise use a mapping |
+| `array_expr.collect_array(inputs, /, *, runtime, options=None, array_options=None)`                                          | One NativeArray from native array/table roots; explicit registered Runtime     |
+| `program.collect(inputs, /, *, runtime=None, options=None, portability=None)`                                                | `dict[str, pyarrow.Table]` in logical output order. Supply an input mapping.   |
+| `cf.Program(name, mode=...)`                                                                                                 | Require `"batch"` or `"stream"`; legacy engine is an exclusive alias           |
+| `program.execute(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`                  | Named Arrow tables in batch mode or owned `StreamOutput` events in stream mode |
+| `table_expr.collect_async(...)` / `program.collect_async(...)`                                                               | Awaitable forms of the same contracts                                          |
+| `table_expr.stream(inputs, /, *, runtime=None, options=None, config=None, watermarks=None)`                                  | Owned async iterator of Arrow tables                                           |
+| `program.stream(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`                   | Owned async iterator of named `StreamOutput` events. Supply an input mapping.  |
+| `program.analyze(runtime=None, /, *, mode=None, options=None)`                                                               | Immutable analysis result. Defaults to the Program's mode.                     |
+| `program.explain(runtime=None, /, *, mode=None, options=None)`                                                               | Deterministic explanation text                                                 |
+| `program.compile_batch(runtime=None, /, *, options=None, portability=None)`                                                  | Explicit batch execution plan                                                  |
+| `program.compile_stream(runtime=None, /, *, options=None, allowed_lateness_micros=0, late_policy="error", portability=None)` | Explicit stream plan for a runner                                              |
+| `program.to_project(runtime=None, /, *, mode=None, allowed_lateness_micros=0, late_policy="error")`                          | Validated, data-only project-v3 document for the selected mode                 |
 
 `BatchExecutionPlan.external_inputs` and `.external_outputs` are deterministic
 tuples of physical binding names. Use them when executing a reloaded project;
@@ -460,9 +463,11 @@ and [example 31](../examples/31_streaming_account_market_values.py).
 
 ## Streaming results
 
-`TableExpr.stream(inputs, /, *, runtime=None, config=None, watermarks=None)` returns
-`StreamResults[pyarrow.Table]`. `Program.stream(inputs, /, *, runtime=None,
-config=None, watermarks=None)` returns `StreamResults[StreamOutput]`. Both require
+`TableExpr.stream(inputs, /, *, runtime=None, options=None, config=None,
+watermarks=None)` returns `StreamResults[pyarrow.Table]`.
+`Program.stream(inputs, /, *, runtime=None, options=None, portability=None,
+config=None, watermarks=None)` returns `StreamResults[StreamOutput]`. Use
+[`RunOptions`](#run-options) or the existing named controls. Both require
 `async with` and `async for`; there is no blocking convenience stream. Run the
 [stateful pipeline](../examples/33_streaming_pipeline.py) and
 [named-output example](../examples/34_streaming_outputs.py), or follow the
@@ -572,11 +577,10 @@ See [explicit connectors and recovery](streaming-guide.md#explicit-connectors-an
 
 ## Stream sessions
 
-`TableExpr.session(*, runtime=None, config=None, watermarks=None,
-checkpoints: ManagedCheckpointRuntime | None = None, restore: bool = False)`
-returns `StreamSession[pyarrow.Table]`. `Program.session(*, runtime=None,
-config=None, watermarks=None,
-checkpoints: ManagedCheckpointRuntime | None = None, restore: bool = False)`
+`TableExpr.session(*, runtime=None, options=None, config=None, watermarks=None,
+checkpoints=None, restore=False)` returns `StreamSession[pyarrow.Table]`.
+`Program.session(*, runtime=None, options=None, config=None, watermarks=None,
+checkpoints=None, restore=False)`
 returns `StreamSession[dict[str, pyarrow.Table]]` and requires a stream-mode
 Program. A session compiles one fresh native stream plan. Each ordinary call
 runs synchronously on the calling thread, passes its batch and watermark through
@@ -655,12 +659,14 @@ not check order, so late rows reach the operators and follow their late
 policies. Rows dropped by `late_policy="drop"` are not observable: sessions
 expose no `status()` or late-row metrics.
 
-`config=None` uses `StreamRuntimeConfig()`. With `checkpoints=None`, sessions
-keep state in memory even when `checkpointing=True`. Supplied configuration
-fields must still pass validation. Passing a public
-`ManagedCheckpointRuntime` enables durable v4 capture and requires effective
-`checkpointing=True`: the default `None` resolves to enabled, while `False`
-rejects storage. The adapter unwraps the public storage wrapper at the native
+`config=None` uses `StreamRuntimeConfig()` unless `options.stream` supplies a
+configuration. A session without managed storage keeps state in memory even
+when `checkpointing=True`. Supplied configuration fields must still pass
+validation. Pass `RunOptions(checkpoint_directory=path)` through `options`
+or a `ManagedCheckpointRuntime` through `checkpoints` to enable durable v4
+capture. Both require effective `checkpointing=True`. The default `None`
+resolves to enabled, while `False` rejects storage. The adapter unwraps the
+public storage wrapper at the native
 boundary. Fresh durable construction rejects a lineage that already contains a
 manifest. `restore=True` requires storage and selects the highest complete
 session epoch after validating `job_kind="session"` and the plan recovery
@@ -1448,8 +1454,9 @@ fixed redacted errors.
 The `ExecutionOptions(settings, deadline)` constructor accepts positional or
 keyword arguments. In contrast, `options` is keyword-only in both
 `plan.execute(inputs, *, options=None)` and
-`plan.execute_async(inputs, *, options=None)`. Omitting the plan option
-preserves the existing default behavior.
+`plan.execute_async(inputs, *, options=None)`. Pass an `ExecutionOptions`
+directly or wrap it in `RunOptions(execution=...)`. Omitting the plan option
+uses the default execution settings.
 
 Provider callbacks remain two-argument callables unless the registration
 explicitly opts into run context:
@@ -2029,11 +2036,13 @@ and `sink_binding_ids`; these explicit runner bindings are physical names.
 The convenience `stream` methods translate logical declaration names.
 The plan records immutable source/sink binding IDs and optional per-output
 `StreamRequirements`; it cannot execute as a batch plan. A
-`StreamingRunner` owns that plan, all connector bindings, one
-`ManagedCheckpointRuntime`, and optional `StreamRuntimeConfig`. The runner
+`StreamingRunner` owns that plan, all connector bindings, and the optional
+runtime configuration and checkpoint storage. The runner
 resolves `StreamRuntimeConfig.checkpointing=None` to checkpointing on, so a
-graph-only plan still requires a `ManagedCheckpointRuntime` unless the config
-sets `checkpointing=False`; disabled mode requires `checkpoints=None`.
+graph-only plan requires `RunOptions(checkpoint_directory=path)` or an
+explicit `ManagedCheckpointRuntime` unless checkpointing is disabled. To
+disable it, set `StreamRuntimeConfig(checkpointing=False)` and omit both
+storage arguments.
 
 The explicit graph form is:
 
@@ -2058,9 +2067,10 @@ The constructor accepts one further keyword-only argument,
 per-job side values a plan declares. `None` normalizes to an empty mapping;
 non-`str` keys or non-`Batch` values raise `TypeError` before native
 construction, and the mapping is defensively copied. Project-backed plans
-reject externally supplied `sources`, `sinks`, `checkpoints`, and `config`
-but exempt `static_inputs`, which is required when the plan declares static
-inputs. `plan.static_input_ids` returns the declared names as a sorted tuple
+own their source/sink bindings, runtime configuration, and checkpoint storage.
+Pass the plan and any `static_inputs` it requires. Runtime and storage
+overrides via legacy arguments or `RunOptions` raise `TypeError`.
+`plan.static_input_ids` returns the declared names as a sorted tuple
 and `plan.source_binding_ids` excludes them. The values are validated,
 latched, and digested exactly once inside `start_async`/`start`, before any
 source or connector lifecycle runs; restarts that supply different values are

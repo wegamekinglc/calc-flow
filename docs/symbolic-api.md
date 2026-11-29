@@ -234,14 +234,16 @@ empty/EOF behavior, whole-message budgets, source restrictions and recovery.
 
 ## Symbolic compilation
 
-`Program.compile_batch(runtime=None, /, *, portability=None)` and
-`Program.compile_stream(runtime=None, /, *, allowed_lateness_micros=0,
+`Program.compile_batch(runtime=None, /, *, options=None, portability=None)` and
+`Program.compile_stream(runtime=None, /, *, options=None, allowed_lateness_micros=0,
 late_policy="error", portability=None)` lower a program to the
 existing execution plans. Batch compilation requires `mode="batch"`; stream
 compilation requires `mode="stream"`. Legacy `engine="sql"|"streaming"` is an
 exclusive construction alias. Project export follows the selected lifecycle
 and rejects a conflicting explicit mode. `for_mode` copies declarations into
-an independent wrapper for another lifecycle.
+an independent wrapper for another lifecycle. Pass
+[`RunOptions`](python-api.md#run-options) to set DataFusion configuration
+or a portability request at compilation.
 Use a [portability request](query-history-portability.md) to require a proved
 batch and stream comparison before compilation.
 Compilation is declaration processing only. On a preparation-cache miss, it

@@ -136,9 +136,9 @@ When in doubt, ask the user. A cluttered changelog is worse than a sparse one.
 
 ## Coordination with the Team
 
-- **Pulled in after `cf-implementer` ships a user-visible change.** The implementer's PR
-  may have updated docs opportunistically, but a dedicated reconciliation pass belongs
-  to this agent.
+- **Pulled in for requested documentation work or material gaps.** The implementer can
+  synchronize small changes. Close any gap that needs a dedicated pass before final
+  review.
 - **Pulled in when `cf-reviewer` or `cf-api-designer` flag that docs lag the API.**
   Reviewer findings of the form "doc still shows old signature" route here.
 - **Example code is owned by `cf-api-designer`.** Reuse published examples verbatim. If

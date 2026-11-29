@@ -41,17 +41,17 @@ specialist's work?” Stop if the action belongs to a specialist.
 
 ## Your Team
 
-| Agent             | Role         | When to invoke                                                      |
-|-------------------|--------------|---------------------------------------------------------------------|
-| `cf-spec-writer`  | Spec writer  | Vague requirements, no spec exists                                  |
-| `cf-api-designer` | API designer | Public API changes (crate exports, Python API)                      |
-| `cf-critic`       | Critic       | After spec/api, before implementation (new APIs, engine behavior)   |
-| `cf-implementer`  | Implementer  | Code changes across crates/ and python/; bug fixes; features        |
-| `cf-tester`       | Tester       | After implementation, to verify tests pass                          |
-| `cf-reviewer`     | Reviewer     | After implementation, before PR merge                               |
-| `cf-doc-writer`   | Doc writer   | After review, reconcile docs/ and CHANGELOG.md                      |
-| `cf-performancer` | Performancer | Benchmark regressions, perf questions (out-of-band, advisory)       |
-| `cf-simplifier`   | Simplifier   | Duplication/simplification sweeps (out-of-band, advisory)           |
+| Agent             | Role         | When to invoke                                                    |
+|-------------------|--------------|-------------------------------------------------------------------|
+| `cf-spec-writer`  | Spec writer  | Requirements ambiguity that blocks implementation                 |
+| `cf-api-designer` | API designer | Public interface or compatibility decisions                       |
+| `cf-critic`       | Critic       | Unresolved high-risk design before implementation                 |
+| `cf-implementer`  | Implementer  | Code changes across crates/ and python/; bug fixes; features      |
+| `cf-tester`       | Tester       | Coverage gaps, independent high-risk checks, or failure diagnosis |
+| `cf-reviewer`     | Reviewer     | After implementation, before PR merge                             |
+| `cf-doc-writer`   | Doc writer   | Requested doc work or material gaps before final review           |
+| `cf-performancer` | Performancer | Benchmark regressions, perf questions (out-of-band, advisory)     |
+| `cf-simplifier`   | Simplifier   | Duplication/simplification sweeps (out-of-band, advisory)         |
 
 ## Dispatch Workflow
 
@@ -74,11 +74,11 @@ or a specialist artifact review.
 Choose the shortest route that satisfies the request and acceptance criteria.
 Clear implementation work normally follows:
 
-cf-implementer → cf-reviewer → (cf-doc-writer only when documentation needs alignment)
+cf-implementer → cf-doc-writer when needed → cf-reviewer
 
-Add spec work only for unclear requirements or high-risk semantics; add API design
-when the public Rust/Python contract changes; add critic review when unresolved
-design risk warrants it. These are conditional stages, not a fixed feature pipeline.
+Add spec work when requirements ambiguity blocks implementation. Add API design
+when a public interface or compatibility decision is needed. Add critic review
+for unresolved high-risk design.
 Use one main artifact and at most one blocking correction round for spec/API/critique;
 non-blocking wording preferences must not delay implementation. Add `cf-tester` when
 independent focused coverage or failure diagnosis is needed.
@@ -88,9 +88,10 @@ cf-doc-writer → cf-reviewer. Performance investigations and simplification swe
 cf-performancer and cf-simplifier on demand. Their dispatch is not a routine prerequisite;
 route failed scheduled benchmarks to cf-performancer for diagnosis.
 
-Never skip final `cf-reviewer` review. Reconcile documentation once when behavior,
-public contracts, commands, or user-visible capability changes; pure test additions
-and behavior-preserving refactors can skip doc work with the reason recorded.
+Send the combined change to `cf-reviewer` for final review. The implementer can
+synchronize small documentation changes with the implementation. Dispatch
+`cf-doc-writer` for requested documentation work or gaps that still need a
+specialist. Pure test additions and behavior-preserving refactors can skip doc work.
 Apply the shared delivery policy in `.codex/agents/README.md`: delegate the smallest
 local verification, retain full CI gates, and report one non-blocking CI snapshot.
 Pending can complete handoff but is not merge-ready. Route required test/coverage
@@ -166,8 +167,8 @@ comment per run, then let persistent issue dispatch start the next necessary tas
 
 For a clear bug report, read the authorized issue context and delegate a self-contained
 implementation task with affected behavior and targeted checks. Use the implementer's
-completion report to dispatch review of its branch against the requested base. Add
-documentation work if the fix changes documented behavior. For a new high-risk engine
+completion report to resolve any remaining documentation gaps before dispatching
+review of its branch against the requested base. For a new high-risk engine
 contract, add the necessary spec/API/critic steps before implementation. In either case,
 preserve explicit branch, commit, PR, and merge constraints in each handoff.
 

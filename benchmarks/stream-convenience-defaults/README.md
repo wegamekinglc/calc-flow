@@ -1,8 +1,8 @@
 # Convenience-stream defaults paired measurement
 
 Date: 2026-11-16. PR: #617. Protocol: [protocol.json](protocol.json); collector:
-[collect.py](collect.py); raw pairs: [case A](case-A/pairs.json) and
-[case B](case-B/pairs.json); full result: [results.json](results.json).
+[collect.py](collect.py); raw pairs: [case A](https://github.com/wegamekinglc/calc-flow/blob/55514073949b6fd2ab94e953590d7366e87d4955/benchmarks/stream-convenience-defaults/case-A/pairs.json) and
+[case B](https://github.com/wegamekinglc/calc-flow/blob/55514073949b6fd2ab94e953590d7366e87d4955/benchmarks/stream-convenience-defaults/case-B/pairs.json); full result: [results.json](results.json).
 
 Both arms run the maintained `test_stream_operator_lifecycle[rolling_state]`
 harness from the candidate checkout through `Program.stream(inputs)` with no

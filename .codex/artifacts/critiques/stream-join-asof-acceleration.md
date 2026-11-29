@@ -25,11 +25,11 @@ inventory, and wire parity rather than output parity alone.
   semantic `state_version = 3`, but current row-log `layout_version = 10` and
   `accounting_version = 10`. Restore accepts only that pair, and the wire magic
   is `CFASRW10`; historical layout 3/4 snapshots are explicitly rejected.
-  Evidence: [checkpoint.rs](../../../crates/calc-flow/src/operator/asof/checkpoint.rs)
+  Evidence: [checkpoint.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/checkpoint.rs#L304-L315)
   (`capture_metadata`, `validate_metadata`),
-  [log.rs](../../../crates/calc-flow/src/operator/asof/checkpoint/index_v3/log.rs)
+  [log.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/checkpoint/index_v3/log.rs)
   (`MAGIC`), and
-  [current_format_tests.rs](../../../crates/calc-flow/src/operator/asof/checkpoint/current_format_tests.rs)
+  [current_format_tests.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/checkpoint/current_format_tests.rs)
   (`current_restore_rejects_layout_three_and_four_before_workspace`). This
   conflation would turn an acceleration into an incompatible format change.
   - **Suggested fix:** Freeze semantic state version 3 and the actual current
@@ -62,17 +62,17 @@ inventory, and wire parity rather than output parity alone.
   bytes does not imply equality of charged state. `Encoding::Batch` retains
   an `EncodedBatch` whose values and offset capacities plus metadata are
   charged; `EncodingOwners` tracks owner lifetime and owner wire length.
-  Evidence: [state.rs](../../../crates/calc-flow/src/operator/asof/state.rs)
+  Evidence: [state.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/state.rs)
   (`EncodedBatch::allocation_bytes`) and
-  [ownership.rs](../../../crates/calc-flow/src/operator/asof/state/ownership.rs).
+  [ownership.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/state/ownership.rs).
   Replacing one encoded batch with compact per-distinct-key owners can change
   state bytes, resource failure thresholds, and checkpoint owner records,
   despite identical output. Likewise, `ChunkData::prepare` deliberately copies
   timestamps because external Arrow buffers can hide larger backing owners;
-  see [left.rs](../../../crates/calc-flow/src/operator/asof/state/left.rs).
+  see [left.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/state/left.rs).
   The current checkpoint log records column and index capacities, not only
   live lengths; see
-  [model.rs](../../../crates/calc-flow/src/operator/asof/checkpoint/index_v3/log/model.rs).
+  [model.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/checkpoint/index_v3/log/model.rs).
   - **Suggested fix:** Add explicit same-input differential admission tests
     for actual capacity/owner inventory, journal, and checkpoint bytes, then
     every finalized/evicted prefix, including partially referenced shared

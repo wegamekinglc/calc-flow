@@ -1056,12 +1056,13 @@ use their validated declaration constants. `configuration_version` is
 `ROLLING_CONFIGURATION_VERSION` (1). Declarations without cumulative summaries,
 EWMA or cumulative mean use `ROLLING_STATE_LAYOUT_VERSION` (1), while either recurrence requires
 `ROLLING_EWMA_STATE_LAYOUT_VERSION` (2). These values belong to project
-documents and configuration fingerprints. Old-only operators without cumulative
-summaries write `ROLLING_COLUMNAR_STATE_LAYOUT_VERSION` (3): one deterministic entity
-dictionary, projected retained history, a columnar reorder buffer, recurrence
-state, and kernel/numeric-contract fingerprints. Restore continues to read the
-declaration's v1/v2 layout, while newly emitted descriptors and pipeline
-capabilities report writer layout v3. `allowed_lateness_micros` and a
+documents and configuration fingerprints. On the legacy columnar path, these
+operators write `ROLLING_COLUMNAR_STATE_LAYOUT_VERSION` (3). That layout stores
+one deterministic entity dictionary, projected retained history, a columnar
+reorder buffer, recurrence state, and kernel/numeric-contract fingerprints.
+Restore continues to read the declaration's v1/v2 layout. Descriptors and
+pipeline capabilities for the legacy columnar writer report layout 3.
+`allowed_lateness_micros` and a
 `LatePolicySpec` of `Error` (envelope scope), `Drop` (metrics version 1), or
 stream-only `SideOutput` (metrics and schema version 1) classify late rows
 against the input watermark, and `RollingValuePolicy` is the frozen
@@ -1370,9 +1371,11 @@ Managed recovery covers both outputs, including empty late epochs and terminal
 restart. Delivery remains a per-output contract: exactly-once requires the
 normal source, operator, and transactional sink proofs; ordinary sinks can
 observe replay duplicates. The [file connector](connectors/file.md) describes
-transactional Parquet recovery. Project and manifest formats remain 3, with
-rolling writer layout 3 or 4 according to the declared outputs, and
-cross-section state layout 1.
+transactional Parquet recovery. Projects use format 3. Managed runner
+checkpoints use manifest v4, and the public `CheckpointManifest` uses the v3
+transaction format. [Rolling checkpoint writers](#rolling-windows) select the
+layout for the compiled operator. Layout 7 can include `late_output` metadata.
+Cross-section state uses layout 1.
 
 Python declares paired outputs through
 [`with_late_output`](python-api.md#lateoutputs-and-local-late-policy).
@@ -1395,9 +1398,9 @@ name, exact left/right `SchemaRef` values, and that spec. Add it through
 
 The operator exposes `spec()` and payload-free `status()` and implements
 `StreamOperator` with `checkpoint`, `restore`, and `reset`. Its independent
-semantic state version is `3`; native snapshots require layout and accounting
-version `10`. Restore rejects other native layouts even when their semantic
-state version is `3`.
+semantic state version is `3`. Native snapshots require layout and accounting
+version `11` and `arrow-columnar-59.2.0` row encoding. Restore rejects
+incompatible native snapshots even when their semantic state version is `3`.
 `StreamingJob::stream_asof_join_status()`
 returns status by node ID. The [ASOF guide](asof-join-guide.md) defines exact
 input types, inclusive predecessor selection, dual-watermark finality,
@@ -1412,9 +1415,10 @@ the declaration fingerprint. The compiled graph incorporates the relevant
 configuration in its plan fingerprint.
 
 Use `StreamingRunner::with_options` with `StreamingRunnerOptions` to configure
-runtime tuning and managed checkpoints together. With default options, the
-presence of managed storage enables checkpointing. The native runner still
-launches, drains, and performs I/O asynchronously.
+runtime tuning and managed checkpoints together. If runtime tuning is omitted,
+the presence of managed storage enables checkpointing. An explicit runtime
+configuration must agree with the storage choice. The native runner launches,
+drains, and performs I/O asynchronously.
 
 `PipelineBuilder::compile_stream` produces an immutable
 `StreamExecutionPlan`. The plan records stable edges, source and sink binding

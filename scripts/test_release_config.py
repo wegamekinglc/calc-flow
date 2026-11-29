@@ -344,11 +344,37 @@ class ReleaseConfigTests(unittest.TestCase):
         for expected in (
             "`pypi`",
             "release.yml",
-            "git tag -a calc-flow-python-v<version>",
+            "`calc-flow-python-v<version>`",
             "PyPI versions and files are immutable",
             "post-build unit tests",
         ):
             self.assertIn(expected, guide)
+
+        procedure = guide.split("## Release procedure\n", 1)[1]
+        bash_blocks = re.findall(
+            r"^   ```bash\n(.*?)^   ```$", procedure, re.MULTILINE | re.DOTALL
+        )
+        # Bash removes escaped newlines and keeps ordinary command breaks.
+        commands = [block.replace("\\\n", "").strip() for block in bash_blocks]
+        tag_assignment = re.compile(
+            r'release_tag="calc-flow-python-v\$\{release_version:\?[^"}\n]+\}"'
+        )
+        self.assertTrue(
+            any(tag_assignment.fullmatch(command) for command in commands),
+            "derive release_tag from release_version",
+        )
+        tag = 'git tag -a "$release_tag" -m "Release calc-flow-python $release_version"'
+        self.assertIn(tag, commands, "default annotated tag command")
+        portable_tag = re.compile(
+            rf'{re.escape(tag)}[ \t]+-m "Publish-Python-v3: false"'
+        )
+        self.assertTrue(
+            any(portable_tag.fullmatch(command) for command in commands),
+            "portable-only opt-out on the same git tag command",
+        )
+        self.assertIn(
+            'git push origin "$release_tag"', commands, "push the same release_tag"
+        )
 
         release_table = guide.split("release\nrun:\n\n", 1)[1].split("\n\n", 1)[0]
         pipe_positions = {

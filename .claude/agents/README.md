@@ -28,7 +28,7 @@ this directory, never in the reverse direction.
 ## Workflow
 
 ```text
-clear request -> implementer -> reviewer -> doc writer when needed
+clear request -> implementer -> doc writer when needed -> reviewer
 test coverage -> tester -> reviewer
 documentation -> doc writer -> reviewer
 ```

@@ -961,19 +961,22 @@ and 180 warmups, or 1,980 physical calls**. These are not process-start counts;
 fixture preparation, correctness controls and preflight operations are additional
 work inside the same total budget.
 
-Builds are separate. Before any collection preparation, create a new accounting
-anchor, then prepare and seal the plan and its artifact inventory:
+Builds are separate. Before any collection preparation, set
+`execution_sha` to the clean execution commit and `observed_main_sha` to the
+verified remote `main` commit. Create a new accounting anchor, then prepare and
+seal the plan and its artifact inventory. Set `plan_sha256` to the sealed
+plan's SHA-256 before starting collection.
 
 ```bash
 python -m scripts.benchmark_suite.issue406_run \
   --begin-preparation target/issue443/preparation.json \
-  --expected-execution-sha <clean-execution-H> \
-  --expected-main-sha <observed-main-SHA>
+  --expected-execution-sha "${execution_sha:?set the clean execution commit}" \
+  --expected-main-sha "${observed_main_sha:?set the verified remote main commit}"
 # Prepare and review plan.json using the milestone ENVELOPE, inventory(),
 # cpu_budgets(), exact B/C release descriptors and sealed_files.
 python -m scripts.benchmark_suite.issue406_run \
   target/issue443/plan.json target/issue443/results \
-  --plan-sha256 <sealed-plan-sha256>
+  --plan-sha256 "${plan_sha256:?set the sealed plan SHA-256}"
 ```
 
 The plan's `preparation_anchor` contains the anchor's path and SHA-256, also in

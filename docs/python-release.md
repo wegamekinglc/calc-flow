@@ -125,19 +125,31 @@ OIDC credentials with `id-token: write`. No long-lived PyPI token or
    release, set `build-v3=false`. When the release includes v3, also confirm
    its eighteen wheels, artifact verification, vector inspection, and
    clean-install smoke test.
-3. Tag that same `main` commit and push the annotated tag:
+3. Set `release_version` to the planned release version and derive the tag
+   name while checked out at that same `main` commit.
 
    ```bash
-   git tag -a calc-flow-python-v<version> -m "Release calc-flow-python <version>"
-   git push origin calc-flow-python-v<version>
+   release_tag="calc-flow-python-v${release_version:?set the planned release version}"
    ```
 
-   To publish only the portable distribution, add a second message paragraph
-   when creating the tag.
+   Create the annotated tag for both distributions:
 
    ```bash
-   git tag -a calc-flow-python-v<version> -m "Release calc-flow-python <version>" \
+   git tag -a "$release_tag" -m "Release calc-flow-python $release_version"
+   ```
+
+   For a portable-only release, use this tag command with a second message
+   paragraph:
+
+   ```bash
+   git tag -a "$release_tag" -m "Release calc-flow-python $release_version" \
      -m "Publish-Python-v3: false"
+   ```
+
+   Push the tag after creating it:
+
+   ```bash
+   git push origin "$release_tag"
    ```
 
 4. Approve the `pypi` deployments when prompted. Confirm PyPI lists ten

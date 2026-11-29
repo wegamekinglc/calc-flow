@@ -11,7 +11,7 @@ Published documentation lives under [docs/](docs/), starting with
 and historical changes in [CHANGELOG.md](CHANGELOG.md).
 
 The specialist team is defined in [`.codex/agents/`](.codex/agents/README.md).
-Use its workflow for implementation and independent review. Route changes to
-user-visible behavior or APIs through `cf-doc-writer` to reconcile published
-docs. `.claude/agents/` is a compatibility mirror; synchronize team changes
-from `.codex/agents/` to `.claude/agents/`.
+Use its workflow for implementation and independent review. Implementers can
+synchronize small documentation changes. Route dedicated documentation work
+to `cf-doc-writer` before final review. Synchronize team changes from the
+canonical `.codex/agents/` definitions to their `.claude/agents/` mirrors.
