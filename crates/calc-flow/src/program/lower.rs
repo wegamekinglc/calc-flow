@@ -25,6 +25,7 @@ pub(super) struct Lowered {
     fingerprint: String,
     mode: CompileMode,
     update_semantics: crate::UpdateSemantics,
+    datafusion: crate::DataFusionConfig,
     pub schemas: BTreeMap<String, SchemaRef>,
     orderings: BTreeMap<String, QueryOrderingFacts>,
     join_paths: BTreeSet<String>,
@@ -180,6 +181,7 @@ pub(super) async fn lower(program: &Program) -> Result<Lowered> {
         fingerprint: program.fingerprint.clone(),
         mode: program.mode,
         update_semantics: program.update_semantics,
+        datafusion: program.datafusion,
         schemas: BTreeMap::new(),
         orderings: BTreeMap::new(),
         join_paths: join::sql_paths(&order),
@@ -774,8 +776,9 @@ impl Lowered {
         Ok(builder)
     }
     fn node_builder(&self) -> Result<PipelineBuilder> {
-        let mut builder =
-            PipelineBuilder::new(&self.name)?.with_update_semantics(self.update_semantics);
+        let mut builder = PipelineBuilder::new(&self.name)?
+            .with_update_semantics(self.update_semantics)
+            .with_datafusion_config(self.datafusion);
         for node in &self.nodes {
             let operator = node_operator(node, &self.port_schemas[&node.id])?;
             builder = builder.add_node(&node.id, operator)?;
@@ -784,6 +787,7 @@ impl Lowered {
     }
     pub fn project(&self, mode: CompileMode) -> Result<ProjectSpec> {
         self.ensure_valid()?;
+        self.datafusion.validate()?;
         crate::pipeline::distinct::validate(&self.builder()?)?;
         crate::pipeline::order::validate(&self.builder()?)?;
         let data_sources = if mode == CompileMode::Batch {
@@ -813,7 +817,7 @@ impl Lowered {
                 name: self.name.clone(),
                 nodes: self.nodes.clone(),
                 edges: self.edges.clone(),
-                datafusion: crate::DataFusionConfig::default(),
+                datafusion: self.datafusion,
                 update_semantics: self.update_semantics,
             },
             data_sources,

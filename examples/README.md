@@ -59,8 +59,8 @@ uv run --no-sync python scripts/run_examples.py --surface python
 uv run --no-sync python scripts/run_examples.py --surface rust
 ```
 
-The runner includes the numbered programs and three additional Rust
-demonstrations. Run other named programs directly. These commands work in Bash
+The runner includes the numbered programs, the paired examples below, and three
+additional Rust demonstrations. Run other named programs directly. These commands work in Bash
 and PowerShell. The runner defaults JAX to CPU when `JAX_PLATFORMS` is unset.
 Examples 06, 07, and 11 require NumPy. Example 07 prints a skip when optional
 JAX is unavailable.
@@ -111,6 +111,29 @@ try {
     $env:TMP = $exampleSavedTmp
 }
 ```
+
+## Paired batch and streaming examples
+
+The [SQL](sql/) and [streaming](streaming/) directories share Arrow fixtures
+and verify their results. The SQL directory shows finite batch collection,
+including both DataFrame and SQL declarations. Run either member of a pair
+from the repository root.
+
+```bash
+uv run --no-sync python -m examples.sql.order_totals
+uv run --no-sync python -m examples.streaming.order_totals
+cargo run -p calc-flow --example sql_order_totals
+cargo run -p calc-flow --example streaming_order_totals
+```
+
+- `order_totals` filters orders and projects net amounts with a nullable price.
+- `grouped_totals` checks cumulative stream snapshots against batch prefixes.
+- `tumbling_window` compares fixed UTC boundaries, null-aware aggregates, and EOF finalization.
+- `union_all` checks the schema and compares rows with duplicates and nulls.
+- `asof_join` checks backward matching, a sequence tie-break, and an unmatched row.
+
+For lifecycle-specific examples, see [02 SQL join](02_sql_join.py) and
+[37 stream session](37_stream_session.py).
 
 ## Python inventory
 

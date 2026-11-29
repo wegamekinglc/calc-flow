@@ -183,8 +183,14 @@ impl PyStreamSession {
         let watermarks = session_watermarks(watermarks)?;
         let (plan, owner) = plan.take()?;
         let checkpoints = take_checkpoint_runtime(checkpoints, restore)?;
+        let options = calc_flow::StreamSessionOptions {
+            config: Some(config),
+            watermarks,
+            checkpoints,
+            restore,
+        };
         let session = py
-            .detach(move || open_native_session(plan, &config, watermarks, checkpoints, restore))
+            .detach(move || calc_flow::StreamSession::with_options(plan, options))
             .map_err(crate::error::to_py_err)?;
         let input_ids = session.input_ids().into_iter().map(str::to_owned).collect();
         let output_ids = session
@@ -300,27 +306,6 @@ fn take_checkpoint_runtime(
         ));
     }
     Ok(checkpoints)
-}
-
-fn open_native_session(
-    plan: calc_flow::StreamExecutionPlan,
-    config: &calc_flow::StreamRuntimeConfig,
-    watermarks: BTreeMap<String, calc_flow::SessionWatermark>,
-    checkpoints: Option<calc_flow::ManagedCheckpointRuntime>,
-    restore: bool,
-) -> calc_flow::Result<calc_flow::StreamSession> {
-    if restore {
-        calc_flow::StreamSession::restore(
-            plan,
-            config,
-            watermarks,
-            checkpoints.expect("restore storage was checked"),
-        )
-    } else if let Some(checkpoints) = checkpoints {
-        calc_flow::StreamSession::new_with_checkpoints(plan, config, watermarks, checkpoints)
-    } else {
-        calc_flow::StreamSession::new(plan, config, watermarks)
-    }
 }
 
 /// Lifecycle and Tokio-context errors raise `RuntimeError` and a rejected

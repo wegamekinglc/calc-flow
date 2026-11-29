@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
+from enum import Enum
 from typing import TypeVar, Union, cast
 
 import pyarrow as pa
@@ -12,6 +13,7 @@ import pyarrow as pa
 from calc_flow._compat import TypeAliasType, dataclass
 from calc_flow._native import Batch, ExecutionOptions, NativeArray, RunResult
 from calc_flow._native_array import ArrayExecutionOptions
+from calc_flow.options import DataFusionConfig, RunOptions, _legacy_option, _run_options
 from calc_flow.pipeline import BatchExecutionPlan, Runtime, _canonical
 from calc_flow.symbolic import errors
 from calc_flow.symbolic.expr import ArrayExpr, Parameter, TableExpr, table_input
@@ -190,15 +192,20 @@ def _prepare_collect(
     inputs: Mapping[str, TableData | NativeArray],
     runtime: Runtime | None,
     portability: PortabilityRequest | None = None,
+    datafusion: DataFusionConfig | None = None,
 ) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]]:
     if portability is None and program.update_semantics == "legacy_append":
         batches = _collect_batches(program, inputs)
-        return _prepare_collect_batches(program, batches, _selected_runtime(runtime))
+        return _prepare_collect_batches(
+            program, batches, _selected_runtime(runtime), datafusion=datafusion
+        )
     selected = _selected_runtime(runtime)
     with selected._registration_lock:
         _gate(program, selected, portability)
         batches = _collect_batches(program, inputs)
-        return _prepare_collect_batches(program, batches, selected)
+        return _prepare_collect_batches(
+            program, batches, selected, datafusion=datafusion
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,12 +221,19 @@ def _lower_collect(
     program: Program,
     selected: Runtime,
     array_options: ArrayExecutionOptions | None = None,
+    *,
+    datafusion: DataFusionConfig | None = None,
 ) -> _LoweredCollect:
     from calc_flow.symbolic.lower.program import lower_program_document
 
     bindings = _BatchBindings()
     document = lower_program_document(
-        program, selected, "batch", _bindings=bindings, _array_options=array_options
+        program,
+        selected,
+        "batch",
+        _bindings=bindings,
+        _array_options=array_options,
+        datafusion=datafusion,
     )
     input_names, output_names = bindings.names()
     return _LoweredCollect(
@@ -229,24 +243,28 @@ def _lower_collect(
     )
 
 
-def _lowered_collect(program: Program, selected: Runtime) -> _LoweredCollect:
-    # Registrations clear the runtime cache, so the key needs only the program.
+def _lowered_collect(
+    program: Program, selected: Runtime, datafusion: DataFusionConfig | None
+) -> _LoweredCollect:
+    # Registrations clear the runtime cache.
     from calc_flow.symbolic.inner_join_sql import cache_policy as join_cache_policy
     from calc_flow.symbolic.union import cache_policy
 
     key = (
         "collect",
         program.fingerprint,
+        datafusion,
         tuple(value._node.node_bytes for value in program.inputs),
         *cache_policy(program, selected),
         *join_cache_policy(program),
     )
-    return cast(
-        _LoweredCollect,
-        selected._cached_symbolic_compile(
-            key, lambda: _lower_collect(program, selected)
-        ),
-    )
+
+    def lower() -> _LoweredCollect:
+        if datafusion is None:
+            return _lower_collect(program, selected)
+        return _lower_collect(program, selected, datafusion=datafusion)
+
+    return cast(_LoweredCollect, selected._cached_symbolic_compile(key, lower))
 
 
 def _prepare_collect_batches(
@@ -254,9 +272,15 @@ def _prepare_collect_batches(
     batches: Mapping[str, Batch],
     selected: Runtime,
     _lowered: _LoweredCollect | None = None,
+    *,
+    datafusion: DataFusionConfig | None = None,
 ) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]]:
     with selected._registration_lock:
-        lowered = _lowered_collect(program, selected) if _lowered is None else _lowered
+        lowered = (
+            _lowered_collect(program, selected, datafusion)
+            if _lowered is None
+            else _lowered
+        )
         input_names = dict(lowered.input_names)
         output_names = dict(lowered.output_names)
         for name in batches:
@@ -333,18 +357,26 @@ def _native_output(output: Batch) -> NativeArray:
     return array
 
 
+class _Portability(Enum):
+    UNAVAILABLE = "unavailable"
+
+
 def _collect(
     program: Program,
     inputs: Mapping[str, TableData | NativeArray],
     runtime: Runtime | None,
-    options: ExecutionOptions | None,
-    portability: PortabilityRequest | None = None,
+    options: ExecutionOptions | RunOptions | None,
+    portability: PortabilityRequest | _Portability | None = _Portability.UNAVAILABLE,
 ) -> dict[str, pa.Table]:
     _require_blocking("collect")
     _require_table_outputs(program)
-    plan, bound, outputs = _prepare_collect(program, inputs, runtime, portability)
-    _validate_options(options)
-    return _tables(plan.execute(bound, options=options), outputs)
+    execution, datafusion, portability = _collect_options(
+        options, portability, "collect"
+    )
+    plan, bound, outputs = _prepare_collect(
+        program, inputs, runtime, portability, datafusion
+    )
+    return _tables(plan.execute(bound, options=execution), outputs)
 
 
 def _as_input_mapping(
@@ -373,7 +405,7 @@ def compute(
     /,
     *,
     runtime: Runtime | None = None,
-    options: ExecutionOptions | None = None,
+    options: ExecutionOptions | RunOptions | None = None,
 ) -> pa.Table:
     """Build from Arrow fields and independently compute the result.
 
@@ -408,31 +440,32 @@ def _collect_async(
     program: Program,
     inputs: Mapping[str, TableData | NativeArray],
     runtime: Runtime | None,
-    options: ExecutionOptions | None,
+    options: ExecutionOptions | RunOptions | None,
     portability: PortabilityRequest | None = None,
 ) -> Awaitable[dict[str, pa.Table]]:
     _require_table_outputs(program)
+    execution, datafusion, portability = _collect_options(
+        options, portability, "collect_async"
+    )
     if portability is not None or program.update_semantics == "latest_relation":
         selected = _selected_runtime(runtime)
-        _validate_options(options)
         captured = dict(inputs)
 
         async def strict_execute() -> dict[str, pa.Table]:
             plan, bound, outputs = await _run_blocking_compile(
-                _prepare_collect, program, captured, selected, portability
+                _prepare_collect, program, captured, selected, portability, datafusion
             )
-            return await _execute_collect(plan, bound, outputs, options)
+            return await _execute_collect(plan, bound, outputs, execution)
 
         return strict_execute()
     batches = _collect_batches(program, inputs)
     selected = _selected_runtime(runtime)
-    _validate_options(options)
 
     async def execute() -> dict[str, pa.Table]:
         plan, bound, outputs = await _run_blocking_compile(
-            _prepare_collect_batches, program, batches, selected
+            _prepare_collect_batches, program, batches, selected, datafusion=datafusion
         )
-        return await _execute_collect(plan, bound, outputs, options)
+        return await _execute_collect(plan, bound, outputs, execution)
 
     return execute()
 
@@ -444,8 +477,10 @@ def _require_table_outputs(program: Program) -> None:
         )
 
 
-async def _run_blocking_compile(compile_plan: Callable[..., T], *args: object) -> T:
-    task = asyncio.create_task(asyncio.to_thread(compile_plan, *args))
+async def _run_blocking_compile(
+    compile_plan: Callable[..., T], *args: object, **kwargs: object
+) -> T:
+    task = asyncio.create_task(asyncio.to_thread(compile_plan, *args, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -463,6 +498,24 @@ def _validate_options(options: ExecutionOptions | None) -> None:
         raise TypeError("options must be a calc_flow.ExecutionOptions or None")
 
 
+def _collect_options(
+    options: ExecutionOptions | RunOptions | None,
+    portability: PortabilityRequest | _Portability | None,
+    entry: str,
+) -> tuple[ExecutionOptions | None, DataFusionConfig | None, PortabilityRequest | None]:
+    legacy = None if isinstance(portability, _Portability) else portability
+    if not isinstance(options, RunOptions):
+        _validate_options(options)
+        return options, None, legacy
+    allowed = () if isinstance(portability, _Portability) else ("portability",)
+    _run_options(options, entry, "execution", "datafusion", *allowed)
+    return (
+        options.execution,
+        options.datafusion,
+        _legacy_option("portability", options.portability, legacy),
+    )
+
+
 async def _execute_collect(
     plan: BatchExecutionPlan,
     bound: dict[str, Batch],
@@ -476,17 +529,19 @@ def _collect_table_async(
     program: Program,
     inputs: Mapping[str, TableData | NativeArray],
     runtime: Runtime | None,
-    options: ExecutionOptions | None,
+    options: ExecutionOptions | RunOptions | None,
 ) -> Awaitable[pa.Table]:
+    execution, datafusion, _ = _collect_options(
+        options, _Portability.UNAVAILABLE, "collect_async"
+    )
     batches = _collect_batches(program, inputs)
     selected = _selected_runtime(runtime)
-    _validate_options(options)
 
     async def execute() -> pa.Table:
         plan, bound, outputs = await _run_blocking_compile(
-            _prepare_collect_batches, program, batches, selected
+            _prepare_collect_batches, program, batches, selected, datafusion=datafusion
         )
-        return (await _execute_collect(plan, bound, outputs, options))["output"]
+        return (await _execute_collect(plan, bound, outputs, execution))["output"]
 
     return execute()
 
@@ -497,7 +552,7 @@ def compute_async(
     /,
     *,
     runtime: Runtime | None = None,
-    options: ExecutionOptions | None = None,
+    options: ExecutionOptions | RunOptions | None = None,
 ) -> Awaitable[pa.Table]:
     """Capture the input Batch and await cancellation-aware native execution.
 

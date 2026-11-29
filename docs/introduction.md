@@ -101,6 +101,10 @@ blocking batch method; Table stream mappings accept NativeArray values only for
 static parameters. See [batch calculations](batch-guide.md) and
 [native arrays](python-api.md#native-arrayexpr-declarations-and-collection).
 
+Pass `options=cf.RunOptions(...)` when you need execution settings, DataFusion
+parallelism, stream tuning, watermarks, or a checkpoint directory. The same
+value can be reused by compatible entry points. See [Run options](python-api.md#run-options).
+
 Use `TableExpr.stream(inputs)` or `Program.stream(inputs)` when data arrives
 over time. A Program selects `mode="stream"` for streams and `mode="batch"`
 for finite collection. Legacy `engine="streaming"|"sql"` remains an exclusive
@@ -117,10 +121,10 @@ without event time need no progress configuration for stateless work. See the
 Use `TableExpr.session()` or `Program.session()` when the application holds
 each batch and wants its results returned by the same synchronous call. A
 Python session compiles once and runs each `push`, `advance`, or `finish` on the
-calling thread, returning the rows that call emits. With the default
-`checkpoints=None`, native state remains in memory with no recovery. Passing a
-`ManagedCheckpointRuntime` through `checkpoints=` enables durable v4 session
-checkpoints; `restore=True` selects the highest complete epoch in that storage.
+calling thread, returning the rows that call emits. By default the session
+keeps its state in memory. Pass `RunOptions(checkpoint_directory=path)` for
+durable v4 capture and `restore=True` in the options to resume the highest
+complete epoch.
 A session accepts one dynamic input feeding rolling, row-local expression, and
 union stages. Existing `push`, `advance`, `finish`, and `close` calls may run
 inside an event loop; construction, restore, and `checkpoint()` reject one. See
@@ -129,8 +133,9 @@ durability through `StreamSession::new_with_checkpoints`, `restore`, and
 `checkpoint`; see
 [caller-driven stream sessions](rust-api.md#caller-driven-stream-sessions).
 
-Convenience streams run without checkpoints by default; `checkpointing=True`
-adds temporary managed checkpoints. Async iterable inputs provide
+Convenience streams run without checkpoints by default.
+`RunOptions(stream=cf.StreamRuntimeConfig(checkpointing=True))` adds temporary
+managed checkpoints. Async iterable inputs provide
 best-effort delivery without replay. For durable recovery,
 transactional delivery, or explicit sink ownership, use `program.compile_stream()`
 and `StreamingRunner` with capable source/sink bindings and a stable checkpoint

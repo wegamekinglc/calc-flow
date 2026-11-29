@@ -1,8 +1,9 @@
 //! Named immutable relation programs and lifecycle selection.
 
 use crate::{
-    AnalysisOptions, BatchExecutionPlan, CalcFlowError, PortabilityRequest, ProjectSpec,
-    QueryAnalysis, Result, StreamExecutionPlan, StreamRequirements, TableExpr, UdfRegistrySnapshot,
+    AnalysisOptions, BatchExecutionPlan, CalcFlowError, DataFusionConfig, PortabilityRequest,
+    ProjectSpec, QueryAnalysis, Result, StreamExecutionPlan, StreamRequirements, TableExpr,
+    UdfRegistrySnapshot,
     dataframe::{RelationKind, check_name, digest, invalid},
 };
 use datafusion::arrow::datatypes::SchemaRef;
@@ -62,6 +63,7 @@ pub struct Program {
     inferred: bool,
     fingerprint: String,
     update_semantics: UpdateSemantics,
+    datafusion: DataFusionConfig,
 }
 
 impl Program {
@@ -87,11 +89,34 @@ impl Program {
             inferred: true,
             fingerprint: String::new(),
             update_semantics: UpdateSemantics::default(),
+            datafusion: DataFusionConfig::default(),
         };
         program.validate_mode()?;
         program.fingerprint = program.declaration_fingerprint();
         Ok(program)
     }
+    /// Copies this declaration with the `DataFusion` settings for compilation and project export.
+    ///
+    /// The declaration fingerprint is preserved. Compiled plans incorporate any relevant
+    /// `DataFusion` settings in their own fingerprints.
+    ///
+    /// ```
+    /// use calc_flow::{DataFusionConfig, Program};
+    /// fn tune(program: &Program) -> Program {
+    ///     program.with_datafusion_config(DataFusionConfig {
+    ///         target_partitions: 4,
+    ///         ..DataFusionConfig::default()
+    ///     })
+    /// }
+    /// ```
+    #[must_use]
+    pub fn with_datafusion_config(&self, config: DataFusionConfig) -> Self {
+        Self {
+            datafusion: config,
+            ..self.clone()
+        }
+    }
+
     /// Returns the declaration name.
     pub fn name(&self) -> &str {
         &self.name

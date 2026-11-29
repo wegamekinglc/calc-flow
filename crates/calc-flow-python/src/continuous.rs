@@ -1400,13 +1400,13 @@ impl PyContinuousStreamingRunner {
         roots.push(Arc::new(PythonRoot::new(plan_owner)));
         let checkpoints = checkpoints.map(|value| value.take()).transpose()?;
         let static_inputs = build_static_inputs(static_inputs)?;
-        let runner = match checkpoints {
-            Some(checkpoints) => calc_flow::StreamingRunner::new(plan, sources, sinks, checkpoints),
-            None => calc_flow::StreamingRunner::without_checkpoints(plan, sources, sinks),
-        }
-        .and_then(|runner| runner.with_runtime_config(config))
-        .and_then(|runner| runner.with_static_inputs(static_inputs))
-        .map_err(streaming_py_err)?;
+        let options = calc_flow::StreamingRunnerOptions {
+            config: Some(config),
+            checkpoints,
+        };
+        let runner = calc_flow::StreamingRunner::with_options(plan, sources, sinks, options)
+            .and_then(|runner| runner.with_static_inputs(static_inputs))
+            .map_err(streaming_py_err)?;
         Ok(Self {
             inner: Arc::new(RunnerStartState {
                 runner: Mutex::new(Some(runner)),

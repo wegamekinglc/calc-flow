@@ -213,6 +213,7 @@ pub fn watermark(micros: i64) -> SourceEvent {
 /// An immutable replay trace; `pause_at` permits a checkpoint before EOF.
 pub struct ReplaySource {
     events: Vec<SourceEvent>,
+    schema: SourceSchema,
     offset: usize,
     pause_at: Option<usize>,
     pub paused: Arc<Notify>,
@@ -223,6 +224,7 @@ impl ReplaySource {
     pub fn new(events: Vec<SourceEvent>) -> Self {
         Self {
             events,
+            schema: SourceSchema::DynamicOrUnknown,
             offset: 0,
             pause_at: None,
             paused: Arc::default(),
@@ -238,6 +240,11 @@ impl ReplaySource {
                 .collect::<Result<_>>()?,
         ))
     }
+    pub fn with_exact_schema(mut self, schema: SchemaRef) -> Self {
+        self.schema = SourceSchema::Exact(schema);
+        self
+    }
+
     pub fn pause_at(mut self, offset: usize) -> Self {
         self.pause_at = Some(offset);
         self
@@ -273,7 +280,7 @@ impl StreamSource for ReplaySource {
                 .unwrap_or(1)
                 .max(1),
             max_batch_bytes: 64 << 20,
-            schema: SourceSchema::DynamicOrUnknown,
+            schema: self.schema.clone(),
             native_watermarks: if self
                 .events
                 .iter()

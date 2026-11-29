@@ -987,6 +987,15 @@ impl fmt::Debug for ManagedCheckpointRuntime {
     }
 }
 
+/// Runtime tuning and storage for a new source-driven runner.
+#[derive(Debug, Default)]
+pub struct StreamingRunnerOptions {
+    /// When absent, use default tuning and enable checkpointing if storage is supplied.
+    pub config: Option<StreamRuntimeConfig>,
+    /// Managed storage owned by this runner when checkpointing is enabled.
+    pub checkpoints: Option<ManagedCheckpointRuntime>,
+}
+
 /// Unstarted one-shot continuous runtime owner.
 pub struct StreamingRunner {
     plan: StreamExecutionPlan,
@@ -1036,6 +1045,35 @@ impl StreamingRunner {
         sinks: BTreeMap<String, Vec<SinkBinding>>,
     ) -> Result<Self> {
         Self::with_checkpoint_backend(plan, sources, sinks, None)
+    }
+
+    /// Creates a runner with optional runtime tuning and checkpoint storage.
+    ///
+    /// ```no_run
+    /// # use std::collections::BTreeMap;
+    /// # use calc_flow::{Result, SinkBinding, SourceBinding, StreamExecutionPlan, StreamingRunner, StreamingRunnerOptions};
+    /// # fn build(plan: StreamExecutionPlan, sources: BTreeMap<String, SourceBinding>,
+    /// #     sinks: BTreeMap<String, Vec<SinkBinding>>) -> Result<StreamingRunner> {
+    /// StreamingRunner::with_options(plan, sources, sinks, StreamingRunnerOptions::default())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid bindings, runtime tuning, or a checkpoint mode that differs from
+    /// the presence of managed storage.
+    pub fn with_options(
+        plan: StreamExecutionPlan,
+        sources: BTreeMap<String, SourceBinding>,
+        sinks: BTreeMap<String, Vec<SinkBinding>>,
+        options: StreamingRunnerOptions,
+    ) -> Result<Self> {
+        let runner = Self::with_checkpoint_backend(plan, sources, sinks, options.checkpoints)?;
+        if let Some(config) = options.config {
+            runner.with_runtime_config(config)
+        } else {
+            Ok(runner)
+        }
     }
 
     fn with_checkpoint_backend(
