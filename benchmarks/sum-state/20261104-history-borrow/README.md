@@ -92,4 +92,4 @@ accepted current-profile and historical-context attribution. Artifact hashes
 and cumulative timing are in the [manifest](evidence-manifest.json).
 The [first complete four-case collection](../20261104/README.md) remains
 unchanged, including its non-confirmed streaming results and imprecise finite
-control. See [reproduction](../README.md#history-borrow-followup).
+control. See [reproduction](https://github.com/wegamekinglc/calc-flow/blob/4f83be5d5b12bbc2a93b1233f106033a487479df/benchmarks/sum-state/README.md#history-borrow-followup).

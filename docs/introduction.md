@@ -47,7 +47,8 @@ returns a synchronous push session over one compiled stream plan.
 For runtime integration, `Batch` is the immutable data envelope:
 
 - table batches hold Arrow record batches;
-- array batches hold a payload for an explicitly selected external provider;
+- array batches hold an engine-owned native array or a payload for an
+  explicitly selected external provider;
 - metadata contains a source identifier, non-negative sequence, and
   JSON-compatible attributes.
 

@@ -36,13 +36,13 @@ permission to weaken the requirements.
   [V1 encoder](../../../crates/calc-flow/src/operator/join.rs)
   (`encode_join_key_columns_v1`/`append_key_block`, lines 7278-7313) stores
   tags, lengths and little-endian values. ASOF's
-  [identity validator](../../../crates/calc-flow/src/operator/asof/identity.rs)
+  [identity validator](https://github.com/wegamekinglc/calc-flow/blob/bb142320062995aeb318ad406c901288537fd766/crates/calc-flow/src/operator/asof/identity.rs)
   (lines 4-35) pins non-null Arrow row encoding; its
-  [typed comparison](../../../crates/calc-flow/src/operator/asof/identity_compare.rs)
+  [typed comparison](https://github.com/wegamekinglc/calc-flow/blob/bb142320062995aeb318ad406c901288537fd766/crates/calc-flow/src/operator/asof/identity_compare.rs)
   (`encoded_value`, lines 119-130) uses sign-adjusted big-endian integers.
-  Moreover, [ASOF Entries](../../../crates/calc-flow/src/operator/asof/state/key_dictionary/entries.rs)
+  Moreover, [ASOF Entries](https://github.com/wegamekinglc/calc-flow/blob/bb142320062995aeb318ad406c901288537fd766/crates/calc-flow/src/operator/asof/state/key_dictionary/entries.rs)
   (`swap_remove`, lines 186-197) renumbers a moved entry, and
-  [RightState](../../../crates/calc-flow/src/operator/asof/state/key_dictionary.rs)
+  [RightState](https://github.com/wegamekinglc/calc-flow/blob/bb142320062995aeb318ad406c901288537fd766/crates/calc-flow/src/operator/asof/state/key_dictionary.rs)
   owns buckets and three expiration heaps. Those facts rule out using that
   container unchanged for stable Join handles observed by workers.
   - **Suggested resolution:** Final review should identify the actually used

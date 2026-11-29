@@ -1370,9 +1370,10 @@ Managed recovery covers both outputs, including empty late epochs and terminal
 restart. Delivery remains a per-output contract: exactly-once requires the
 normal source, operator, and transactional sink proofs; ordinary sinks can
 observe replay duplicates. The [file connector](connectors/file.md) describes
-transactional Parquet recovery. Project and manifest formats remain 3, with
-rolling writer layout 3 or 4 according to the declared outputs, and
-cross-section state layout 1.
+transactional Parquet recovery. Projects use format 3. Managed runner
+checkpoints use manifest v4, and the public `CheckpointManifest` uses the v3
+transaction format. Rolling writer layout is 3 or 4 according to the
+declared outputs, and cross-section state uses layout 1.
 
 Python declares paired outputs through
 [`with_late_output`](python-api.md#lateoutputs-and-local-late-policy).
@@ -1395,9 +1396,9 @@ name, exact left/right `SchemaRef` values, and that spec. Add it through
 
 The operator exposes `spec()` and payload-free `status()` and implements
 `StreamOperator` with `checkpoint`, `restore`, and `reset`. Its independent
-semantic state version is `3`; native snapshots require layout and accounting
-version `10`. Restore rejects other native layouts even when their semantic
-state version is `3`.
+semantic state version is `3`. Native snapshots require layout and accounting
+version `11` and `arrow-columnar-59.2.0` row encoding. Restore rejects
+incompatible native snapshots even when their semantic state version is `3`.
 `StreamingJob::stream_asof_join_status()`
 returns status by node ID. The [ASOF guide](asof-join-guide.md) defines exact
 input types, inclusive predecessor selection, dual-watermark finality,

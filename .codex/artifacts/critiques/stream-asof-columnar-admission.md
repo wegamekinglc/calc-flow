@@ -37,7 +37,7 @@ not optional implementation recommendations.
   into one. Reuse canonical key handles where valid, including resident key
   owners, without changing owner forms or encounter order.
 - **A columnar allocation can still change the resource contract.**
-  [left.rs](../../../crates/calc-flow/src/operator/asof/state/left.rs),
+  [left.rs](https://github.com/wegamekinglc/calc-flow/blob/eccb26973811bc476f0944b977ddedf8564b0237/crates/calc-flow/src/operator/asof/state/left.rs),
   `checkpoint_capacities`, records actual capacities, and `intern_chunk_key`
   starts keys/counts at capacity one with its existing growth policy. Exact
   distinct-count preallocation can change capacity for three/five keys.
@@ -55,7 +55,7 @@ checkpoint version, or generated contract change is justified by this scope.
 
 ## Specific optimization scope
 
-[PreparedLeftChunk::prepare_checked](../../../crates/calc-flow/src/operator/asof/state/left.rs)
+[PreparedLeftChunk::prepare_checked](https://github.com/wegamekinglc/calc-flow/blob/eccb26973811bc476f0944b977ddedf8564b0237/crates/calc-flow/src/operator/asof/state/left.rs)
 collects a borrowed identity/position vector for each payload, then
 `ChunkData::prepare` checks order and re-interns keys while rebuilding columns.
 The fast path can remove that intermediate collection and repeated preparation
@@ -86,7 +86,7 @@ Eligibility requires all of the following:
 
 Times stay in an owned `Vec<i64>` with legacy capacity; integer sequences keep
 the exact-width owned prefix copy in
-[sequences.rs](../../../crates/calc-flow/src/operator/asof/state/sequences.rs),
+[sequences.rs](https://github.com/wegamekinglc/calc-flow/blob/eccb26973811bc476f0944b977ddedf8564b0237/crates/calc-flow/src/operator/asof/state/sequences.rs),
 `from_array_prefix`, including sliced offsets and little-endian wire storage.
 Unknown Arrow backing cannot become safe merely because visible capacity
 equals length. Keep the owned-copy safeguard demonstrated by
@@ -112,10 +112,10 @@ leases, then awaits retirement. The optimized admission must use these same
 entry/exit boundaries; cancellation during the final wait cannot roll back
 already committed admission or imply retired ownership was refunded.
 
-[retirement.rs](../../../crates/calc-flow/src/operator/asof/retirement.rs)
+[retirement.rs](https://github.com/wegamekinglc/calc-flow/blob/eccb26973811bc476f0944b977ddedf8564b0237/crates/calc-flow/src/operator/asof/retirement.rs)
 registers an operator ticket and job `RetirementGuard`. In
-[copy.rs](../../../crates/calc-flow/src/operator/asof/copy.rs) and
-[payload.rs](../../../crates/calc-flow/src/operator/asof/state/payload.rs), field
+[copy.rs](https://github.com/wegamekinglc/calc-flow/blob/eccb26973811bc476f0944b977ddedf8564b0237/crates/calc-flow/src/operator/asof/copy.rs) and
+[payload.rs](https://github.com/wegamekinglc/calc-flow/blob/eccb26973811bc476f0944b977ddedf8564b0237/crates/calc-flow/src/operator/asof/state/payload.rs), field
 drop order releases originals/replacements and workspace before the ticket.
 Reset/restore do not clear the shared pending retirement owner; job drain must
 still await it after operator drop. Reuse these paths without early ticket or

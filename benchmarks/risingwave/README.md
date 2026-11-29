@@ -225,13 +225,16 @@ RW 小批投影则是 57.213→68.372 ms。存在明显轮间漂移；进程/缓
 CPU/I/O/RSS 采样口径保持相同，实际资源读取通过。历史 160 正式 / 32 warmup 仍归属原采集，
 不把它们改称隔离后的实测；复用 reviewer 已核对的数据及统计，不据此推断隔离前后性能等价。
 
-安全探针从仓库根目录运行，限时 180 秒，不产生基准样本：
+安全探针从仓库根目录运行，限时 180 秒。先设置固定 RW 二进制的路径
+`rw_binary`、Python 3.12 的库目录 `python312_lib` 和新证据目录
+`isolation_output`。探针不产生基准样本。
 
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 ARROW_NUM_THREADS=4 TOKIO_WORKER_THREADS=4 \
   python -m scripts.verify_risingwave_isolation \
-  --risingwave <固定的 RW 二进制> --python312-lib <Python 3.12 LIBDIR> \
-  --output <新的证据目录>
+  --risingwave "${rw_binary:?set the RisingWave binary path}" \
+  --python312-lib "${python312_lib:?set the Python 3.12 library directory}" \
+  --output "${isolation_output:?set a new evidence directory}"
 ```
 
 ## 证据、失败与复现

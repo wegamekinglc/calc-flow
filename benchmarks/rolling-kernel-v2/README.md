@@ -21,7 +21,7 @@ collected 30 timed dispatches per case per arm. All ten rounds completed in
 The baseline and candidate arms intentionally used the **same sealed binary**.
 This run registers absolute baseline values; its 1.00x cross-arm ratios are not
 performance verdicts. Raw baseline rounds are under
-[baseline-f4faceaa-rounds/](baseline-f4faceaa-rounds/). The controller output is
+[baseline-f4faceaa-rounds/](https://github.com/wegamekinglc/calc-flow/tree/bb20163221a3efefbf4fa05b175ac0214c4dd8a2/benchmarks/rolling-kernel-v2/baseline-f4faceaa-rounds). The controller output is
 [baseline-f4faceaa.json](baseline-f4faceaa.json), rendered as
 [baseline-f4faceaa.md](baseline-f4faceaa.md).
 
