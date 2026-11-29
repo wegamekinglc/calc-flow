@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Union, cast
 from uuid import uuid4
 
-from typing_extensions import TypeAlias
+from typing_extensions import TypeAlias, Unpack
 
 from calc_flow import _native
 from calc_flow._compat import StrEnum, dataclass
@@ -35,6 +35,12 @@ from calc_flow.join_spec import (
     require_join_bounds,
     require_join_limits,
     timedelta_micros,
+)
+from calc_flow.options import (
+    DataFusionConfig,
+    RunOptions,
+    _DataFusionSettings,
+    _execution_options,
 )
 from calc_flow.store import _copy_json_value, _run_blocking
 
@@ -709,7 +715,7 @@ class BatchExecutionPlan:
         self,
         inputs: Mapping[str, _native.Batch],
         *,
-        options: _native.ExecutionOptions | None = None,
+        options: _native.ExecutionOptions | RunOptions | None = None,
     ) -> _native.RunResult:
         try:
             asyncio.get_running_loop()
@@ -719,24 +725,22 @@ class BatchExecutionPlan:
             raise RuntimeError(
                 "execute() cannot run inside an event loop; use execute_async()"
             )
-        if options is not None and type(options) is not _native.ExecutionOptions:
-            raise TypeError("options must be a calc_flow.ExecutionOptions or None")
+        execution = _execution_options(options, "execute")
         copied = dict(inputs)
-        return self._inner.execute(copied, options=options)
+        return self._inner.execute(copied, options=execution)
 
     def execute_async(
         self,
         inputs: Mapping[str, _native.Batch],
         *,
-        options: _native.ExecutionOptions | None = None,
+        options: _native.ExecutionOptions | RunOptions | None = None,
     ) -> Awaitable[_native.RunResult]:
-        if options is not None and type(options) is not _native.ExecutionOptions:
-            raise TypeError("options must be a calc_flow.ExecutionOptions or None")
+        execution = _execution_options(options, "execute_async")
         copied = dict(inputs)
 
         async def execute() -> _native.RunResult:
             native, cancellation = self._inner._execute_async_cancellable(
-                copied, options=options
+                copied, options=execution
             )
             try:
                 return await asyncio.shield(native)
@@ -966,14 +970,8 @@ class PipelineBuilder:
     def with_datafusion_config(
         self,
         *,
-        batch_size: int = 8_192,
-        target_partitions: int = 1,
-        parallelism_mode: Literal["fixed", "auto", "auto_rows", "auto_plan"] = "fixed",
-        max_partitions: int = 32,
-        min_rows_per_partition: int = 65_536,
-        small_rows_threshold: int = 10_001,
-        enable_rolling_rewrite: bool = True,
-        collect_diagnostics: bool = True,
+        options: DataFusionConfig | None = None,
+        **settings: Unpack[_DataFusionSettings],
     ) -> PipelineBuilder:
         """Return a builder with an immutable run-scoped DataFusion policy.
 
@@ -986,38 +984,16 @@ class PipelineBuilder:
         ``auto_plan`` uses one partition only for a batch graph proven to contain
         solely simple row-local SQL projections and otherwise uses the row policy.
         """
-        integers = {
-            "batch_size": batch_size,
-            "target_partitions": target_partitions,
-            "max_partitions": max_partitions,
-            "min_rows_per_partition": min_rows_per_partition,
-            "small_rows_threshold": small_rows_threshold,
-        }
-        for field_name, value in integers.items():
-            if type(value) is not int:
-                raise TypeError(f"{field_name} must be a positive integer")
-            if value <= 0:
-                raise ValueError(f"{field_name} must be a positive integer")
-        if type(parallelism_mode) is not str:
-            raise TypeError("parallelism_mode must be a string")
-        if parallelism_mode not in {"fixed", "auto", "auto_rows", "auto_plan"}:
-            raise ValueError(
-                "parallelism_mode must be fixed, auto, auto_rows, or auto_plan"
-            )
-        for field_name, value in {
-            "enable_rolling_rewrite": enable_rolling_rewrite,
-            "collect_diagnostics": collect_diagnostics,
-        }.items():
-            if type(value) is not bool:
-                raise TypeError(f"{field_name} must be an exact bool")
+        if options is None:
+            options = DataFusionConfig(**settings)
+        elif not isinstance(options, DataFusionConfig):
+            raise TypeError("options must be a calc_flow.DataFusionConfig or None")
+        elif settings:
+            name = next(iter(settings))
+            raise TypeError(f"options.datafusion.{name} was also provided as a keyword")
 
         def update(project: dict[str, Any]) -> None:
-            project["graph"]["datafusion"] = {
-                **integers,
-                "parallelism_mode": parallelism_mode,
-                "enable_rolling_rewrite": enable_rolling_rewrite,
-                "collect_diagnostics": collect_diagnostics,
-            }
+            project["graph"]["datafusion"] = options._document()
 
         return self._from_json(_updated_project(self._project_json, update))
 

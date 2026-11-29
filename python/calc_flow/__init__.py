@@ -39,6 +39,7 @@ from calc_flow.errors import (
     ProviderError,
     StreamingRuntimeError,
 )
+from calc_flow.options import DataFusionConfig, RunOptions
 from calc_flow.pipeline import (
     ArrowFieldSpec,
     BatchExecutionPlan,
@@ -268,6 +269,7 @@ __all__ = [
     "ConfigError",
     "Cursor",
     "Data",
+    "DataFusionConfig",
     "DisabledWatermarks",
     "EdgeBudget",
     "EpochIdempotentDelivery",
@@ -306,6 +308,7 @@ __all__ = [
     "Runtime",
     "RuntimeCapabilities",
     "RuntimeSessionScope",
+    "RunOptions",
     "RunResult",
     "ReplayPositioning",
     "SinkBinding",

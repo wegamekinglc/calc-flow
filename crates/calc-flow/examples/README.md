@@ -1,5 +1,10 @@
 # Calc Flow Rust examples
 
+The [SQL](sql/) and [streaming](streaming/) directories pair the same inputs
+for order totals, grouped totals, tumbling windows, UNION ALL, and backward
+ASOF. The examples run under the `sql_` and `streaming_` Cargo target prefixes
+and are included in the [example runner](../../../scripts/run_examples.py).
+
 The 37 numbered Python examples in [`examples/`](../../../examples/README.md)
 have Rust counterparts with the same number and filename stem below. Named
 counterparts cover native arrays, matrices, and bounded relations.

@@ -46,24 +46,24 @@ def push_quotes(session: cf.StreamSession[pa.Table]) -> tuple[pa.Table, pa.Table
 
 
 def recover_buffered_quote(output: cf.TableExpr) -> tuple[int, pa.Table]:
-    config = cf.StreamRuntimeConfig(checkpointing=True)
     watermarks = cf.SourceProvidedWatermarks()
     with TemporaryDirectory(prefix="calc-flow-session-") as directory:
         checkpoint_root = Path(directory) / "managed"
         with output.session(
-            config=config,
-            watermarks=watermarks,
-            checkpoints=cf.ManagedCheckpointRuntime(checkpoint_root),
+            options=cf.RunOptions(
+                watermarks=watermarks, checkpoint_directory=checkpoint_root
+            ),
         ) as session:
             push_quotes(session)
             epoch = session.checkpoint()
 
         # Reopening the same declaration and storage restores the buffered quote.
         with output.session(
-            config=config,
-            watermarks=watermarks,
-            checkpoints=cf.ManagedCheckpointRuntime(checkpoint_root),
-            restore=True,
+            options=cf.RunOptions(
+                watermarks=watermarks,
+                checkpoint_directory=checkpoint_root,
+                restore=True,
+            ),
         ) as restored:
             return epoch, restored.finish()
 
@@ -79,7 +79,9 @@ def main() -> None:
     output = quotes.select(
         mean_price=cf.ts.mean(quotes["price"], window=cf.rows(2), min_periods=1)
     )
-    with output.session(watermarks=cf.SourceProvidedWatermarks()) as session:
+    with output.session(
+        options=cf.RunOptions(watermarks=cf.SourceProvidedWatermarks())
+    ) as session:
         first, second = push_quotes(session)
         final = session.finish()
 

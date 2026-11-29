@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import sys
 
+from calc_flow._compat import dataclass
 from calc_flow._native_array import ArrayExecutionOptions
 from calc_flow.capabilities import RuntimeCapabilities
+from calc_flow.options import DataFusionConfig
 from calc_flow.pipeline import (
     BatchExecutionPlan,
     Runtime,
@@ -644,6 +646,15 @@ def _check_stateful_lowering(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _LoweringOptions:
+    allowed_lateness_micros: int = 0
+    late_policy: str = "error"
+    bindings: _BatchBindings | None = None
+    array_options: ArrayExecutionOptions | None = None
+    datafusion: DataFusionConfig | None = None
+
+
 def lower_program_document(
     program: Program,
     runtime: Runtime,
@@ -654,6 +665,7 @@ def lower_program_document(
     late_policy: str = "error",
     _bindings: _BatchBindings | None = None,
     _array_options: ArrayExecutionOptions | None = None,
+    datafusion: DataFusionConfig | None = None,
 ) -> dict[str, object]:
     """Analyze and lower one program to its strict project-v3 document.
 
@@ -669,14 +681,19 @@ def lower_program_document(
             program,
             selected,
             mode_value,
-            allowed_lateness_micros=allowed_lateness_micros,
-            late_policy=late_policy,
-            _bindings=_bindings,
-            _array_options=_array_options,
+            _LoweringOptions(
+                allowed_lateness_micros,
+                late_policy,
+                _bindings,
+                _array_options,
+                datafusion,
+            ),
         )
 
 
-def _document_semantics(program, runtime, document):
+def _document_semantics(program, runtime, document, datafusion):
+    if datafusion is not None:
+        document["graph"]["datafusion"] = datafusion._document()
     if program.update_semantics == "latest_relation":
         _pin_update_semantics(document, runtime)
     return document
@@ -725,14 +742,14 @@ def _lower_program_document(
     program: Program,
     selected: Runtime,
     mode_value: str,
+    options: _LoweringOptions,
     /,
-    *,
-    allowed_lateness_micros: int = 0,
-    late_policy: str = "error",
-    _bindings: _BatchBindings | None = None,
-    _array_options: ArrayExecutionOptions | None = None,
 ) -> dict[str, object]:
     """Lower validated declarations while their registration revision is locked."""
+    allowed_lateness_micros = options.allowed_lateness_micros
+    late_policy = options.late_policy
+    bindings = options.bindings
+    datafusion = options.datafusion
     analyzer, capabilities = _check_expression_capability(program, selected, mode_value)
     from calc_flow.symbolic.lower.macd_forward import _forward_native_macd
 
@@ -742,7 +759,7 @@ def _lower_program_document(
         analyzer, capabilities = _check_expression_capability(
             program, selected, mode_value
         )
-    analyzer._bindings = _bindings
+    analyzer._bindings = bindings
     _check_stateful_lowering(
         program, capabilities, mode_value, allowed_lateness_micros, late_policy
     )
@@ -753,10 +770,10 @@ def _lower_program_document(
         analyzer,
         mode_value,
         (allowed_lateness_micros, late_policy),
-        _array_options,
+        options.array_options,
     )
     if native is not None:
-        return _document_semantics(program, selected, native)
+        return _document_semantics(program, selected, native, datafusion)
     from calc_flow.symbolic.lower.sql import lower_sql_program
 
     if _uses_snapshot_sql(program):
@@ -766,12 +783,12 @@ def _lower_program_document(
         program, analyzer, allowed_lateness_micros, late_policy
     )
     if sql_project is not None:
-        return _document_semantics(program, selected, sql_project)
+        return _document_semantics(program, selected, sql_project, datafusion)
     window_project = _lower_event_window_program(
         program, analyzer, selected, allowed_lateness_micros, late_policy
     )
     if window_project is not None:
-        return _document_semantics(program, selected, window_project)
+        return _document_semantics(program, selected, window_project, datafusion)
     join_project = _lower_stream_join_program(
         program,
         analyzer,
@@ -780,11 +797,11 @@ def _lower_program_document(
         late_policy,
     )
     if join_project is not None:
-        return _document_semantics(program, selected, join_project)
+        return _document_semantics(program, selected, join_project, datafusion)
     document = _lower_program(
-        program, mode_value, allowed_lateness_micros, late_policy, bindings=_bindings
+        program, mode_value, allowed_lateness_micros, late_policy, bindings=bindings
     )
-    return _document_semantics(program, selected, document)
+    return _document_semantics(program, selected, document, datafusion)
 
 
 def _uses_snapshot_sql(program):
@@ -837,7 +854,9 @@ def _preparation_key(
     )
 
 
-def compile_program_batch(program: Program, runtime: object, /) -> BatchExecutionPlan:
+def compile_program_batch(
+    program: Program, runtime: object, /, *, datafusion: DataFusionConfig | None = None
+) -> BatchExecutionPlan:
     """Lower one program to a strict project-v3 batch plan."""
     selected = _require_runtime(runtime, "compile_batch")
     from calc_flow.symbolic.distinct import cache_policy as distinct_cache_policy
@@ -847,13 +866,15 @@ def compile_program_batch(program: Program, runtime: object, /) -> BatchExecutio
     from calc_flow.symbolic.over import cache_policy as over_cache_policy
     from calc_flow.symbolic.union import cache_policy
 
+    lowering = _LoweringOptions(datafusion=datafusion)
     document = (
-        _lower_program_document(program, selected, "batch")
+        _lower_program_document(program, selected, "batch", lowering)
         if order_cache_policy(program) or over_cache_policy(program)
         else None
     )
     key = (
         *_preparation_key(program, "batch", 0, "error"),
+        datafusion,
         *cache_policy(program, selected),
         *window_cache_policy(program),
         *distinct_cache_policy(program),
@@ -867,7 +888,7 @@ def compile_program_batch(program: Program, runtime: object, /) -> BatchExecutio
             _canonical(
                 document
                 if document is not None
-                else _lower_program_document(program, selected, "batch")
+                else _lower_program_document(program, selected, "batch", lowering)
             )
         ),
     )  # type: ignore[return-value]
@@ -879,6 +900,8 @@ def compile_program_stream(
     allowed_lateness_micros: object,
     late_policy: object,
     /,
+    *,
+    datafusion: DataFusionConfig | None = None,
 ) -> StreamExecutionPlan:
     """Cache stream declarations while giving every call an owning native plan."""
     selected = _require_runtime(runtime, "compile_stream")
@@ -890,19 +913,17 @@ def compile_program_stream(
     from calc_flow.symbolic.over import cache_policy as over_cache_policy
     from calc_flow.symbolic.union import cache_policy
 
+    lowering = _LoweringOptions(
+        allowed_lateness_micros, late_policy, datafusion=datafusion
+    )
     document = (
-        _lower_program_document(
-            program,
-            selected,
-            "stream",
-            allowed_lateness_micros=allowed_lateness_micros,
-            late_policy=late_policy,
-        )
+        _lower_program_document(program, selected, "stream", lowering)
         if order_cache_policy(program) or over_cache_policy(program)
         else None
     )
     key = (
         *_preparation_key(program, "stream", allowed_lateness_micros, late_policy),
+        datafusion,
         *cache_policy(program, selected),
         *window_cache_policy(program),
         *distinct_cache_policy(program),
@@ -915,13 +936,7 @@ def compile_program_stream(
         lambda: _canonical(
             document
             if document is not None
-            else _lower_program_document(
-                program,
-                selected,
-                "stream",
-                allowed_lateness_micros=allowed_lateness_micros,
-                late_policy=late_policy,
-            )
+            else _lower_program_document(program, selected, "stream", lowering)
         ),
     )
 

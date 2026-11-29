@@ -33,6 +33,7 @@ from typing import (
 
 from calc_flow import _native
 from calc_flow._compat import StrEnum, TypeAliasType, dataclass
+from calc_flow.options import RunOptions, _legacy_option, _run_options
 from calc_flow.store import _copy_json_value
 
 if TYPE_CHECKING:
@@ -1276,6 +1277,22 @@ def _resolved_config(
     return replace(selected, checkpointing=mode)
 
 
+def _runner_checkpoints(
+    checkpoints: ManagedCheckpointRuntime | None,
+    directory: str | None,
+    enabled: bool,
+) -> ManagedCheckpointRuntime | None:
+    if directory is not None:
+        if not enabled:
+            raise ValueError("options.checkpoint_directory requires checkpointing")
+        checkpoints = ManagedCheckpointRuntime(directory)
+    if enabled and not isinstance(checkpoints, ManagedCheckpointRuntime):
+        raise TypeError("checkpoints must be a calc_flow.ManagedCheckpointRuntime")
+    if not enabled and checkpoints is not None:
+        raise ValueError("checkpoints must be None when checkpointing is disabled")
+    return checkpoints
+
+
 class StreamingRunner:
     """One-shot source-driven continuous runner owning all bindings.
 
@@ -1293,6 +1310,7 @@ class StreamingRunner:
         sinks: Mapping[str, Sequence[SinkBinding]] | None = None,
         checkpoints: ManagedCheckpointRuntime | None = None,
         *,
+        options: RunOptions | None = None,
         config: StreamRuntimeConfig | None = None,
         static_inputs: Mapping[str, _native.Batch] | None = None,
     ) -> None:
@@ -1300,10 +1318,20 @@ class StreamingRunner:
 
         if not isinstance(plan, StreamExecutionPlan):
             raise TypeError("plan must be a calc_flow.StreamExecutionPlan")
+        controls = _run_options(
+            options, "StreamingRunner", "stream", "checkpoint_directory"
+        )
+        config = _legacy_option("stream", controls.stream, config)
+        directory = controls.checkpoint_directory
+        if directory is not None and checkpoints is not None:
+            raise TypeError(
+                "options.checkpoint_directory was also provided through checkpoints"
+            )
         settings = plan._project_settings
         if settings is not None:
             if any(
-                value is not None for value in (sources, sinks, checkpoints, config)
+                value is not None
+                for value in (sources, sinks, checkpoints, config, directory)
             ):
                 raise TypeError(
                     "connector-backed project plans own sources, sinks, checkpoints, "
@@ -1328,12 +1356,9 @@ class StreamingRunner:
             raise TypeError("sinks must be a mapping of sink bindings")
         selected_config = _resolved_config(config, True)
         native_config = selected_config._native()
-        if selected_config.checkpointing and not isinstance(
-            checkpoints, ManagedCheckpointRuntime
-        ):
-            raise TypeError("checkpoints must be a calc_flow.ManagedCheckpointRuntime")
-        if not selected_config.checkpointing and checkpoints is not None:
-            raise ValueError("checkpoints must be None when checkpointing is disabled")
+        checkpoints = _runner_checkpoints(
+            checkpoints, directory, selected_config.checkpointing
+        )
         self._inner = _native._StreamingRunner(
             plan._inner,
             _runner_sources(sources),

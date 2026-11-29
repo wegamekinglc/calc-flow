@@ -8,10 +8,18 @@ from types import TracebackType
 from typing import Generic, TypeVar, Union, cast
 
 import pyarrow as pa
+from typing_extensions import Unpack
 
 from calc_flow._compat import TypeAliasType, dataclass
 from calc_flow._native import Batch, _StreamSession
 from calc_flow.compute import TableData, _arrow_table, _require_blocking, _table_batch
+from calc_flow.options import (
+    _RESTORE_UNSET,
+    RunOptions,
+    _legacy_option,
+    _run_options,
+    _SessionKeywords,
+)
 from calc_flow.pipeline import Runtime
 from calc_flow.runtime import (
     BoundedOutOfOrderness,
@@ -317,24 +325,71 @@ def _check_session_outputs(program: Program) -> None:
             raise TypeError(f"session.outputs.{name}: expected TableExpr")
 
 
+def _session_controls(
+    selected: RunOptions,
+    *,
+    config: StreamRuntimeConfig | None = None,
+    watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None = None,
+    checkpoints: ManagedCheckpointRuntime | None = None,
+    restore: bool = _RESTORE_UNSET,
+) -> tuple[
+    StreamRuntimeConfig | None,
+    WatermarkPolicy | Mapping[str, WatermarkPolicy] | None,
+    ManagedCheckpointRuntime | None,
+    bool,
+]:
+    config = _legacy_option("stream", selected.stream, config)
+    watermarks = _legacy_option("watermarks", selected.watermarks, watermarks)
+    if selected._restore is not None and restore is not _RESTORE_UNSET:
+        raise TypeError("options.restore was also provided through a legacy argument")
+    if restore is _RESTORE_UNSET:
+        restore = selected.restore
+    directory = selected.checkpoint_directory
+    if directory is not None and checkpoints is not None:
+        raise TypeError(
+            "options.checkpoint_directory was also provided through checkpoints"
+        )
+    if restore and checkpoints is None and directory is None:
+        raise ValueError(
+            "restore requires managed checkpoint storage (options.checkpoint_directory)"
+        )
+    return config, watermarks, checkpoints, restore
+
+
 def _open_session(
     program: Program,
     runtime: Runtime | None,
-    config: StreamRuntimeConfig | None,
-    watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None,
+    options: RunOptions | None,
     *,
-    options: tuple[bool, ManagedCheckpointRuntime | None, bool],
+    table_output: bool,
+    **streaming: Unpack[_SessionKeywords],
 ) -> StreamSession[object]:
     from calc_flow.stream import _compile_stream, _StreamRequest
 
-    table_output, checkpoints, restore = options
     _require_blocking("session")
+    selected = _run_options(
+        options,
+        "session",
+        "datafusion",
+        "stream",
+        "watermarks",
+        "checkpoint_directory",
+        "restore",
+    )
+    config, watermarks, checkpoints, restore = _session_controls(selected, **streaming)
+    directory = selected.checkpoint_directory
     dynamic = _session_dynamic_inputs(program)
     _check_session_outputs(program)
     policies = _session_policies(watermarks, dynamic)
     native_config = _runner_config(config)._native()
+    if directory is not None:
+        if not native_config["checkpointing"]:
+            raise ValueError("options.checkpoint_directory requires checkpointing")
+        checkpoints = ManagedCheckpointRuntime(directory)
     plan, names, sinks, _ = _compile_stream(
-        _StreamRequest(program, {}, runtime, config, watermarks)
+        _StreamRequest(
+            program, {}, runtime, config, watermarks, datafusion=selected.datafusion
+        )
     )
     schemas = program.collect_schema(runtime)
     physical: dict[str, str] = {}

@@ -91,5 +91,5 @@ pub(crate) use local_edge::OperatorEdgeSender;
 pub use message::{StreamMessage, StreamMessageKind};
 #[cfg(feature = "benchmark-internals")]
 pub(crate) use operator_task::benchmark_replay;
-pub use session::{SessionOutput, SessionWatermark, StreamSession};
+pub use session::{SessionOutput, SessionWatermark, StreamSession, StreamSessionOptions};
 pub(crate) use supervisor::TaskId;
