@@ -11,6 +11,14 @@ import pyarrow as pa
 import calc_flow as cf
 
 
+def check_equal(actual: object, expected: object, label: str) -> None:
+    if actual != expected:
+        raise RuntimeError(
+            f"{label} differed from the expected result. "
+            f"Got {actual!r}, expected {expected!r}."
+        )
+
+
 def order_totals() -> tuple[cf.TableExpr, tuple[pa.Table, ...]]:
     orders = pa.table(
         {
@@ -30,11 +38,16 @@ def order_totals() -> tuple[cf.TableExpr, tuple[pa.Table, ...]]:
 
 
 def check_orders(result: pa.Table) -> None:
-    assert result.schema == pa.schema([("order_id", pa.int64()), ("net", pa.float64())])
-    assert result.sort_by("order_id").to_pydict() == {
-        "order_id": [1, 3],
-        "net": [18.0, 27.0],
-    }
+    check_equal(
+        result.schema,
+        pa.schema([("order_id", pa.int64()), ("net", pa.float64())]),
+        "Order schema",
+    )
+    check_equal(
+        result.sort_by("order_id").to_pydict(),
+        {"order_id": [1, 3], "net": [18.0, 27.0]},
+        "Order totals",
+    )
 
 
 def grouped_totals() -> tuple[cf.TableExpr, tuple[pa.Table, ...]]:
@@ -48,11 +61,16 @@ def grouped_totals() -> tuple[cf.TableExpr, tuple[pa.Table, ...]]:
 
 
 def check_groups(result: pa.Table, totals: list[int]) -> None:
-    assert result.schema == pa.schema([("account", pa.string()), ("total", pa.int64())])
-    assert result.sort_by("account").to_pydict() == {
-        "account": ["a", "b"],
-        "total": totals,
-    }
+    check_equal(
+        result.schema,
+        pa.schema([("account", pa.string()), ("total", pa.int64())]),
+        "Group schema",
+    )
+    check_equal(
+        result.sort_by("account").to_pydict(),
+        {"account": ["a", "b"], "total": totals},
+        "Group totals",
+    )
 
 
 def tumbling_window() -> tuple[cf.TableExpr, tuple[pa.Table, ...]]:
@@ -76,17 +94,23 @@ def tumbling_window() -> tuple[cf.TableExpr, tuple[pa.Table, ...]]:
 
 
 def check_windows(result: pa.Table) -> None:
-    assert result.schema.types == [
-        pa.timestamp("us", tz="UTC"),
-        pa.timestamp("us", tz="UTC"),
-        pa.uint64(),
-        pa.int64(),
-    ]
+    timestamp = pa.timestamp("us", tz="UTC")
+    check_equal(
+        result.schema.types,
+        [timestamp, timestamp, pa.uint64(), pa.int64()],
+        "Window column types",
+    )
     result = result.sort_by("window_start")
-    assert result["window_start"].cast(pa.int64()).to_pylist() == [-10, 0, 10]
-    assert result["window_end"].cast(pa.int64()).to_pylist() == [0, 10, 20]
-    assert result["n"].to_pylist() == [1, 1, 1]
-    assert result["volume"].to_pylist() == [2, 3, 5]
+    check_equal(
+        result["window_start"].cast(pa.int64()).to_pylist(),
+        [-10, 0, 10],
+        "Window starts",
+    )
+    check_equal(
+        result["window_end"].cast(pa.int64()).to_pylist(), [0, 10, 20], "Window ends"
+    )
+    check_equal(result["n"].to_pylist(), [1, 1, 1], "Window counts")
+    check_equal(result["volume"].to_pylist(), [2, 3, 5], "Window volumes")
 
 
 def union_all() -> tuple[cf.TableExpr, dict[str, pa.Table]]:
@@ -100,8 +124,10 @@ def union_all() -> tuple[cf.TableExpr, dict[str, pa.Table]]:
 
 
 def check_union(result: pa.Table) -> None:
-    assert result.schema == pa.schema([("x", pa.int64())])
-    assert Counter(result["x"].to_pylist()) == Counter([1, None, 1, 1, 2])
+    check_equal(result.schema, pa.schema([("x", pa.int64())]), "Union schema")
+    check_equal(
+        Counter(result["x"].to_pylist()), Counter([1, None, 1, 1, 2]), "Union rows"
+    )
 
 
 def asof_join() -> tuple[cf.TableExpr, dict[str, pa.Table]]:
@@ -133,9 +159,11 @@ def asof_join() -> tuple[cf.TableExpr, dict[str, pa.Table]]:
 
 def check_asof(result: pa.Table) -> None:
     result = result.sort_by("left__seq")
-    assert result["right__seq"].type == pa.uint64()
-    assert result["right__seq"].to_pylist() == [10, None]
-    assert result["right__ts"].cast(pa.int64()).to_pylist() == [9, None]
+    check_equal(result["right__seq"].type, pa.uint64(), "ASOF sequence type")
+    check_equal(result["right__seq"].to_pylist(), [10, None], "ASOF sequences")
+    check_equal(
+        result["right__ts"].cast(pa.int64()).to_pylist(), [9, None], "ASOF timestamps"
+    )
 
 
 def grouped_prefixes(batches: tuple[pa.Table, ...]) -> Iterable[pa.Table]:

@@ -11,8 +11,8 @@ use calc_flow::arrow::{
 use calc_flow::{
     AggregateFunction, AsofJoinSide, AsofStateLimits, Batch, BatchMetadata, CompileMode,
     CompileOptions, DataFusionConfig, ExecutionOptions, InputOptions, Program, Result, SinkBinding,
-    StreamAsofJoinSpec, StreamRequirements, StreamingRunner, StreamingRunnerOptions, TableExpr,
-    UdfRegistry, WindowSpec, table_input,
+    SourceBinding, StreamAsofJoinSpec, StreamExecutionPlan, StreamRequirements, StreamingRunner,
+    StreamingRunnerOptions, TableExpr, UdfRegistry, WindowSpec, table_input,
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub use support::ExampleResult;
@@ -81,8 +81,20 @@ pub async fn batch(case: Case) -> ExampleResult {
 }
 
 pub async fn stream(case: Case) -> ExampleResult {
-    let plan = case
-        .program
+    let output: Collected = Arc::default();
+    run_stream(&case.program, case.inputs, case.watermark, &output).await?;
+    (case.check)(&output.lock().await, CompileMode::Stream);
+    println!("{}: stream result verified at EOF", case.program.name());
+    Ok(())
+}
+
+async fn run_stream(
+    program: &Program,
+    inputs: BTreeMap<String, Vec<Batch>>,
+    watermark: Option<i64>,
+    output: &Collected,
+) -> ExampleResult {
+    let plan = program
         .for_mode(CompileMode::Stream)?
         .compile_stream(
             &UdfRegistry::new().snapshot(),
@@ -90,39 +102,39 @@ pub async fn stream(case: Case) -> ExampleResult {
             &CompileOptions::default(),
         )
         .await?;
-    let sources = case
-        .inputs
-        .into_iter()
-        .map(|(name, batches)| {
-            let input_schema = schema(&batches[0]);
-            let mut events = batches
-                .into_iter()
-                .enumerate()
-                .map(|(index, batch)| support::data(batch, index + 1))
-                .collect::<Result<Vec<_>>>()?;
-            events.extend(case.watermark.map(support::watermark));
-            let binding = ReplaySource::new(events)
-                .with_exact_schema(input_schema)
-                .binding();
-            Ok((name, binding))
-        })
-        .collect::<Result<_>>()?;
-    let output: Collected = Arc::default();
-    let sinks = BTreeMap::from([(
-        "result".into(),
-        vec![SinkBinding::ordinary(
-            "example",
-            CollectSink(Arc::clone(&output)),
-        )?],
-    )]);
-    let job =
-        StreamingRunner::with_options(plan, sources, sinks, StreamingRunnerOptions::default())?
-            .start()
-            .await?;
+    let job = stream_runner(plan, inputs, watermark, output)?
+        .start()
+        .await?;
     completed(&job).await?;
-    (case.check)(&output.lock().await, CompileMode::Stream);
-    println!("{}: stream result verified at EOF", case.program.name());
     Ok(())
+}
+
+fn stream_runner(
+    plan: StreamExecutionPlan,
+    inputs: BTreeMap<String, Vec<Batch>>,
+    watermark: Option<i64>,
+    output: &Collected,
+) -> Result<StreamingRunner> {
+    let sources = inputs
+        .into_iter()
+        .map(|(name, batches)| replay_binding(batches, watermark).map(|binding| (name, binding)))
+        .collect::<Result<_>>()?;
+    let sink = SinkBinding::ordinary("example", CollectSink(Arc::clone(output)))?;
+    let sinks = BTreeMap::from([("result".into(), vec![sink])]);
+    StreamingRunner::with_options(plan, sources, sinks, StreamingRunnerOptions::default())
+}
+
+fn replay_binding(batches: Vec<Batch>, watermark: Option<i64>) -> Result<SourceBinding> {
+    let input_schema = schema(&batches[0]);
+    let mut events = batches
+        .into_iter()
+        .enumerate()
+        .map(|(index, batch)| support::data(batch, index + 1))
+        .collect::<Result<Vec<_>>>()?;
+    events.extend(watermark.map(support::watermark));
+    Ok(ReplaySource::new(events)
+        .with_exact_schema(input_schema)
+        .binding())
 }
 
 pub fn order_totals() -> Result<Case> {
@@ -329,6 +341,63 @@ pub fn asof_join() -> Result<Case> {
     };
     let left = ticks(&[10, 20], &[1, 2]);
     let right = ticks(&[8, 9, 9], &[1, 2, 10]);
+    let joined = asof_output(&left, &right)?;
+    let mut case = fixture(
+        "asof_join",
+        joined,
+        BTreeMap::from([("a".into(), vec![left]), ("b".into(), vec![right])]),
+        check_asof,
+    )?;
+    // Supply progress on both inputs, then let EOF finalize all observations.
+    case.watermark = Some(0);
+    Ok(case)
+}
+
+fn asof_output(left: &Batch, right: &Batch) -> Result<TableExpr> {
+    let options = InputOptions {
+        entity_by: vec!["k".into()],
+        event_time: Some("ts".into()),
+        sequence_by: vec!["seq".into()],
+    };
+    let a = table_input("a", schema(left), options.clone())?;
+    let b = table_input("b", schema(right), options)?;
+    a.asof_join(&b, asof_spec()?)
+}
+
+fn check_asof(output: &[Batch], _: CompileMode) {
+    let mut rows = records(output)
+        .flat_map(|record| {
+            let left = record
+                .column_by_name("left__seq")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let right = record
+                .column_by_name("right__seq")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let times = record
+                .column_by_name("right__ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            left.iter()
+                .zip(right.iter().zip(times.iter()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [(Some(1), (Some(10), Some(9))), (Some(2), (None, None))]
+    );
+}
+
+fn asof_spec() -> Result<StreamAsofJoinSpec> {
     let side = |prefix: &str| {
         AsofJoinSide::new(
             vec!["k".into()],
@@ -337,57 +406,10 @@ pub fn asof_join() -> Result<Case> {
             prefix.into(),
         )
     };
-    let options = InputOptions {
-        entity_by: vec!["k".into()],
-        event_time: Some("ts".into()),
-        sequence_by: vec!["seq".into()],
-    };
-    let a = table_input("a", schema(&left), options.clone())?;
-    let b = table_input("b", schema(&right), options)?;
-    let spec = StreamAsofJoinSpec::new(
+    StreamAsofJoinSpec::new(
         side("left")?,
         side("right")?,
         Duration::from_micros(2),
         AsofStateLimits::new(100, 1_048_576)?,
-    )?;
-    let mut case = fixture(
-        "asof_join",
-        a.asof_join(&b, spec)?,
-        BTreeMap::from([("a".into(), vec![left]), ("b".into(), vec![right])]),
-        |output, _| {
-            let mut rows = records(output)
-                .flat_map(|record| {
-                    let left = record
-                        .column_by_name("left__seq")
-                        .unwrap()
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .unwrap();
-                    let right = record
-                        .column_by_name("right__seq")
-                        .unwrap()
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .unwrap();
-                    let times = record
-                        .column_by_name("right__ts")
-                        .unwrap()
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap();
-                    left.iter()
-                        .zip(right.iter().zip(times.iter()))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            rows.sort_unstable();
-            assert_eq!(
-                rows,
-                [(Some(1), (Some(10), Some(9))), (Some(2), (None, None))]
-            );
-        },
-    )?;
-    // Supply progress on both inputs, then let EOF finalize all observations.
-    case.watermark = Some(0);
-    Ok(case)
+    )
 }

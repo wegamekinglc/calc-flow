@@ -110,6 +110,39 @@ class _RunOptionValues(TypedDict, total=False):
     portability: PortabilityRequest | None
 
 
+_RUN_OPTION_KEYS = frozenset(_RunOptionValues.__annotations__)
+
+
+def _check_runtime_configs(
+    execution: ExecutionOptions | None,
+    datafusion: DataFusionConfig | None,
+    stream: StreamRuntimeConfig | None,
+) -> None:
+    if execution is not None and type(execution) is not ExecutionOptions:
+        raise TypeError("options.execution must be a calc_flow.ExecutionOptions")
+    if datafusion is not None and not isinstance(datafusion, DataFusionConfig):
+        raise TypeError("options.datafusion must be a calc_flow.DataFusionConfig")
+    if stream is not None:
+        from calc_flow.runtime import StreamRuntimeConfig
+
+        if not isinstance(stream, StreamRuntimeConfig):
+            raise TypeError("options.stream must be a calc_flow.StreamRuntimeConfig")
+
+
+def _restore_value(restore: bool, copied: bool | None) -> bool | None:
+    value = copied if restore is _RESTORE_UNSET else restore
+    if restore is None or (value is not None and type(value) is not bool):
+        raise TypeError("options.restore must be a bool")
+    return value
+
+
+def _checkpoint_path(directory: str | os.PathLike[str]) -> str:
+    path = os.fspath(directory)
+    if not isinstance(path, str):
+        raise TypeError("options.checkpoint_directory must resolve to a string path")
+    return path
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class RunOptions:
     """Options shared by the batch and streaming execution entry points.
@@ -136,45 +169,32 @@ class RunOptions:
         _restore: bool | None = None,
         **values: Unpack[_RunOptionValues],
     ) -> None:
-        unknown = values.keys() - _RunOptionValues.__annotations__.keys()
-        if unknown:
+        if values and not _RUN_OPTION_KEYS.issuperset(values):
+            unknown = min(values.keys() - _RUN_OPTION_KEYS)
             raise TypeError(
-                f"RunOptions got an unexpected keyword argument {min(unknown)!r}"
+                f"RunOptions got an unexpected keyword argument {unknown!r}"
             )
-        resolved_restore = _restore if restore is _RESTORE_UNSET else restore
-        if restore is None or (
-            resolved_restore is not None and type(resolved_restore) is not bool
-        ):
-            raise TypeError("options.restore must be a bool")
+        resolved_restore = _restore_value(restore, _restore)
         execution = values.get("execution")
         datafusion = values.get("datafusion")
         stream = values.get("stream")
+        if values:
+            _check_runtime_configs(execution, datafusion, stream)
         watermarks = values.get("watermarks")
-        checkpoint_directory = values.get("checkpoint_directory")
-        if execution is not None and type(execution) is not ExecutionOptions:
-            raise TypeError("options.execution must be a calc_flow.ExecutionOptions")
-        if datafusion is not None and not isinstance(datafusion, DataFusionConfig):
-            raise TypeError("options.datafusion must be a calc_flow.DataFusionConfig")
-        if stream is not None:
-            from calc_flow.runtime import StreamRuntimeConfig
-
-            if not isinstance(stream, StreamRuntimeConfig):
-                raise TypeError(
-                    "options.stream must be a calc_flow.StreamRuntimeConfig"
-                )
         if isinstance(watermarks, Mapping):
             watermarks = MappingProxyType(dict(watermarks))
-        if checkpoint_directory is not None:
-            checkpoint_directory = os.fspath(checkpoint_directory)
-            if not isinstance(checkpoint_directory, str):
-                raise TypeError(
-                    "options.checkpoint_directory must resolve to a string path"
-                )
+        checkpoint_directory = values.get("checkpoint_directory")
         object.__setattr__(self, "execution", execution)
         object.__setattr__(self, "datafusion", datafusion)
         object.__setattr__(self, "stream", stream)
         object.__setattr__(self, "watermarks", watermarks)
-        object.__setattr__(self, "checkpoint_directory", checkpoint_directory)
+        object.__setattr__(
+            self,
+            "checkpoint_directory",
+            None
+            if checkpoint_directory is None
+            else _checkpoint_path(checkpoint_directory),
+        )
         object.__setattr__(self, "portability", values.get("portability"))
         object.__setattr__(self, "_restore", resolved_restore)
 
