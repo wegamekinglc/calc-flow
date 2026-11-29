@@ -309,7 +309,7 @@ The following are source-grounded hypotheses, not measured improvements:
 
 ASOF's normal output already uses parent offsets and GatherPlan::column
 ([asof/output.rs:422](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/operator/asof/output.rs#L422)) with spans and backing-size guards. Reuse that design and
-GatherScope::submit ([runtime/streaming/gather_work.rs:661](../../../crates/calc-flow/src/runtime/streaming/gather_work.rs#L661)) for paid, cancellable
+GatherScope::submit ([runtime/streaming/gather_work.rs:661](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/runtime/streaming/gather_work.rs#L661)) for paid, cancellable
 work with retirement ownership. Runtime/sink is not a blanket candidate:
 sinks already write batches, and TableBatch::estimated_bytes is cached.
 

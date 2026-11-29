@@ -1056,12 +1056,13 @@ use their validated declaration constants. `configuration_version` is
 `ROLLING_CONFIGURATION_VERSION` (1). Declarations without cumulative summaries,
 EWMA or cumulative mean use `ROLLING_STATE_LAYOUT_VERSION` (1), while either recurrence requires
 `ROLLING_EWMA_STATE_LAYOUT_VERSION` (2). These values belong to project
-documents and configuration fingerprints. Old-only operators without cumulative
-summaries write `ROLLING_COLUMNAR_STATE_LAYOUT_VERSION` (3): one deterministic entity
-dictionary, projected retained history, a columnar reorder buffer, recurrence
-state, and kernel/numeric-contract fingerprints. Restore continues to read the
-declaration's v1/v2 layout, while newly emitted descriptors and pipeline
-capabilities report writer layout v3. `allowed_lateness_micros` and a
+documents and configuration fingerprints. On the legacy columnar path, these
+operators write `ROLLING_COLUMNAR_STATE_LAYOUT_VERSION` (3). That layout stores
+one deterministic entity dictionary, projected retained history, a columnar
+reorder buffer, recurrence state, and kernel/numeric-contract fingerprints.
+Restore continues to read the declaration's v1/v2 layout. Descriptors and
+pipeline capabilities for the legacy columnar writer report layout 3.
+`allowed_lateness_micros` and a
 `LatePolicySpec` of `Error` (envelope scope), `Drop` (metrics version 1), or
 stream-only `SideOutput` (metrics and schema version 1) classify late rows
 against the input watermark, and `RollingValuePolicy` is the frozen
@@ -1372,8 +1373,9 @@ normal source, operator, and transactional sink proofs; ordinary sinks can
 observe replay duplicates. The [file connector](connectors/file.md) describes
 transactional Parquet recovery. Projects use format 3. Managed runner
 checkpoints use manifest v4, and the public `CheckpointManifest` uses the v3
-transaction format. Rolling writer layout is 3 or 4 according to the
-declared outputs, and cross-section state uses layout 1.
+transaction format. [Rolling checkpoint writers](#rolling-windows) select the
+layout for the compiled operator. Layout 7 can include `late_output` metadata.
+Cross-section state uses layout 1.
 
 Python declares paired outputs through
 [`with_late_output`](python-api.md#lateoutputs-and-local-late-policy).

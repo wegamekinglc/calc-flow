@@ -25,7 +25,7 @@ inventory, and wire parity rather than output parity alone.
   semantic `state_version = 3`, but current row-log `layout_version = 10` and
   `accounting_version = 10`. Restore accepts only that pair, and the wire magic
   is `CFASRW10`; historical layout 3/4 snapshots are explicitly rejected.
-  Evidence: [checkpoint.rs](../../../crates/calc-flow/src/operator/asof/checkpoint.rs)
+  Evidence: [checkpoint.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/checkpoint.rs#L304-L315)
   (`capture_metadata`, `validate_metadata`),
   [log.rs](https://github.com/wegamekinglc/calc-flow/blob/fb7b0157f8607a205ea38b95aa84cce8f5fa661b/crates/calc-flow/src/operator/asof/checkpoint/index_v3/log.rs)
   (`MAGIC`), and

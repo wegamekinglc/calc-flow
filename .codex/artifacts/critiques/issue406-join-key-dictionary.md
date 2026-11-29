@@ -33,7 +33,7 @@ permission to weaken the requirements.
   FR7, FR12 and AC12 support a reusable identity/lifetime boundary, while the
   scope explicitly leaves ASOF unchanged. That boundary must not assume Join
   V1 frames are ASOF canonical identities or sortable ranks. Join's
-  [V1 encoder](../../../crates/calc-flow/src/operator/join.rs)
+  [V1 encoder](https://github.com/wegamekinglc/calc-flow/blob/bb142320062995aeb318ad406c901288537fd766/crates/calc-flow/src/operator/join.rs#L7278-L7313)
   (`encode_join_key_columns_v1`/`append_key_block`, lines 7278-7313) stores
   tags, lengths and little-endian values. ASOF's
   [identity validator](https://github.com/wegamekinglc/calc-flow/blob/bb142320062995aeb318ad406c901288537fd766/crates/calc-flow/src/operator/asof/identity.rs)
