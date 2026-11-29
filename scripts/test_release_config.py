@@ -344,11 +344,25 @@ class ReleaseConfigTests(unittest.TestCase):
         for expected in (
             "`pypi`",
             "release.yml",
-            "git tag -a calc-flow-python-v<version>",
+            "`calc-flow-python-v<version>`",
             "PyPI versions and files are immutable",
             "post-build unit tests",
         ):
             self.assertIn(expected, guide)
+
+        procedure = guide.split("## Release procedure\n", 1)[1]
+        commands = "\n".join(
+            re.findall(
+                r"^   ```bash\n(.*?)^   ```$", procedure, re.MULTILINE | re.DOTALL
+            )
+        )
+        for expected in (
+            'release_tag="calc-flow-python-v${release_version:?',
+            'git tag -a "$release_tag" -m "Release calc-flow-python $release_version"',
+            '-m "Publish-Python-v3: false"',
+            'git push origin "$release_tag"',
+        ):
+            self.assertIn(expected, commands)
 
         release_table = guide.split("release\nrun:\n\n", 1)[1].split("\n\n", 1)[0]
         pipe_positions = {

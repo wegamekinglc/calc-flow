@@ -96,26 +96,26 @@ collection state, streaming ownership, and logical versus physical bindings.
 
 ### SQL, pipelines, and streaming results
 
-| Entry point                                                                  | Contract                                                             |
-|------------------------------------------------------------------------------|----------------------------------------------------------------------|
-| `sql(query, /, **tables)`                                                    | Lazy `TableExpr`; explicit aliases mapped to table declarations      |
-| `changelog_sql(query, /, **tables)`                                          | Compact single-alias stream aggregate with `_cf_op` changes          |
-| `snapshot_sql(query, /, **tables)`                                           | Stream-only query over complete latest replacement relations         |
-| `TableExpr.sql(query, /)`                                                    | Single-table SQL with the local alias `input`                        |
-| `TableExpr.changelog_sql(query, /)`                                          | Single-table changelog SQL with local alias `input`                  |
-| `Expr.pipe(function, /, *args, **kwargs)`                                    | Call the synchronous builder once and preserve its return type       |
-| `TableExpr.stream(inputs, /, *, runtime=None, config=None, watermarks=None)` | `StreamResults[pyarrow.Table]`                                       |
-| `Program.stream(inputs, /, *, runtime=None, config=None, watermarks=None)`   | `StreamResults[StreamOutput]`; logical input mapping required        |
-| `TableExpr.session(*, ..., checkpoints=None, restore=False)`                 | `StreamSession[pyarrow.Table]`                                       |
-| `Program.session(*, ..., checkpoints=None, restore=False)`                   | `StreamSession[dict[str, pyarrow.Table]]`; stream mode required      |
-| `Program(name, mode=...)`                                                    | Require `"batch"` or `"stream"`; legacy engine is an exclusive alias |
-| `Program.execute(inputs, /, *, ...)`                                         | SQL: named Arrow tables; streaming: owned named events               |
-| `StreamOutput.name` / `.table`                                               | Immutable named Arrow output event                                   |
-| `StreamResults` async context / iteration / `aclose()` / `.job`              | One native job, one consumer, bounded output and owned cleanup       |
-| `StreamSession.push` / `.advance` / `.finish`                                | Return emitted rows synchronously on the caller's thread             |
-| `StreamSession.close()`                                                      | Release session state without flushing and return `None`             |
-| `StreamSession` context manager                                              | Enter with the session and close it on exit                          |
-| `StreamSession.checkpoint() -> int`                                          | Synchronously capture durable state; managed storage required        |
+| Entry point                                                     | Contract                                                             |
+|-----------------------------------------------------------------|----------------------------------------------------------------------|
+| `sql(query, /, **tables)`                                       | Lazy `TableExpr`; explicit aliases mapped to table declarations      |
+| `changelog_sql(query, /, **tables)`                             | Compact single-alias stream aggregate with `_cf_op` changes          |
+| `snapshot_sql(query, /, **tables)`                              | Stream-only query over complete latest replacement relations         |
+| `TableExpr.sql(query, /)`                                       | Single-table SQL with the local alias `input`                        |
+| `TableExpr.changelog_sql(query, /)`                             | Single-table changelog SQL with local alias `input`                  |
+| `Expr.pipe(function, /, *args, **kwargs)`                       | Call the synchronous builder once and preserve its return type       |
+| `TableExpr.stream(inputs, /, *, options=None, ...)`             | `StreamResults[pyarrow.Table]`                                       |
+| `Program.stream(inputs, /, *, options=None, ...)`               | `StreamResults[StreamOutput]`; logical input mapping required        |
+| `TableExpr.session(*, options=None, ...)`                       | `StreamSession[pyarrow.Table]`                                       |
+| `Program.session(*, options=None, ...)`                         | `StreamSession[dict[str, pyarrow.Table]]`; stream mode required      |
+| `Program(name, mode=...)`                                       | Require `"batch"` or `"stream"`; legacy engine is an exclusive alias |
+| `Program.execute(inputs, /, *, ...)`                            | SQL: named Arrow tables; streaming: owned named events               |
+| `StreamOutput.name` / `.table`                                  | Immutable named Arrow output event                                   |
+| `StreamResults` async context / iteration / `aclose()` / `.job` | One native job, one consumer, bounded output and owned cleanup       |
+| `StreamSession.push` / `.advance` / `.finish`                   | Return emitted rows synchronously on the caller's thread             |
+| `StreamSession.close()`                                         | Release session state without flushing and return `None`             |
+| `StreamSession` context manager                                 | Enter with the session and close it on exit                          |
+| `StreamSession.checkpoint() -> int`                             | Synchronously capture durable state; managed storage required        |
 
 SQL schema planning reads declarations, not data. Batch SQL accepts multiple
 aliases; append stream SQL accepts one alias or the exact-schema
@@ -146,9 +146,10 @@ results can arrive before EOF. `watermarks` selects existing policies for one
 dynamic input or a mapping by logical name; it cannot override `SourceBinding`.
 Inputs without event time retain per-batch output except for SQL aggregates.
 Ordinary iterables have best-effort delivery without replay; convenience
-streams run without checkpoints unless `config.checkpointing=True` adds
-temporary checkpoint storage. Explicit bindings and managed state provide the
-separate durable-recovery path. Multi-output streams yield named
+streams default to checkpointing off. Set
+`options=RunOptions(stream=StreamRuntimeConfig(checkpointing=True))` or pass the
+same runtime config as `config=` for temporary checkpoints. Explicit bindings
+and managed state provide the separate durable-recovery path. Multi-output streams yield named
 events rather than synchronized dictionaries. See [Python contracts](python-api.md#streaming-results)
 and the [streaming guide](streaming-guide.md).
 
@@ -156,9 +157,10 @@ and the [streaming guide](streaming-guide.md).
 and `finish` run synchronously on the calling thread and return the emitted
 rows: one Arrow table for `TableExpr.session`, or every declared output name
 for `Program.session`. It admits one dynamic table input feeding rolling,
-row-local expression, and union stages. `checkpoints=None` creates an in-memory
-session. A `ManagedCheckpointRuntime` enables durable
-v4 capture, `restore=True` selects its highest complete session epoch, and
+row-local expression, and union stages. A session defaults to in-memory state.
+Use `RunOptions(checkpoint_directory=path)` or pass a
+`ManagedCheckpointRuntime` through `checkpoints=` for durable v4 capture.
+`restore=True` selects its highest complete session epoch, and
 `StreamSession.checkpoint() -> int` captures state synchronously. Sessions have
 no queue backpressure. Existing `push`, `advance`, `finish`, and `close` calls
 may run inside an event loop; construction, restore, and checkpoint reject one,
@@ -413,12 +415,13 @@ application-owned lifecycle controls. Ordinary iteration uses the
 [streaming result owner](#sql-pipelines-and-streaming-results).
 
 `StreamingRunner(plan, sources=None, sinks=None, checkpoints=None, *,
-config=None, static_inputs=None)` owns async `StreamSource` and sink connectors.
-Graph-only plans require explicit source/sink bindings and a checkpoint runtime
-unless `config.checkpointing=False`.
+options=None, config=None, static_inputs=None)` owns async `StreamSource` and
+sink connectors. Graph-only plans require explicit source/sink bindings. With
+checkpointing enabled, they also require `RunOptions(checkpoint_directory=path)`
+or an explicit checkpoint runtime.
 Plans returned by `compile_stream_project` own their connector bindings and
-runtime/state settings: pass only the plan and any required `static_inputs`;
-external `sources`, `sinks`, `checkpoints`, or `config` overrides are rejected.
+runtime and state settings. Pass the plan and any required `static_inputs`.
+External binding, runtime, and storage overrides are rejected.
 `start_async()` consumes the
 runner and returns a `StreamingJob`; use `trigger_checkpoint_async()`,
 `shutdown_async()`, `cancel_async()`, or `wait_async()` to drive the job.

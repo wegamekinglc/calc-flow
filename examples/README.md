@@ -60,8 +60,9 @@ uv run --no-sync python scripts/run_examples.py --surface rust
 ```
 
 The runner includes the numbered programs, the paired examples below, and three
-additional Rust demonstrations. Run other named programs directly. These commands work in Bash
-and PowerShell. The runner defaults JAX to CPU when `JAX_PLATFORMS` is unset.
+additional Rust demonstrations. Run other named programs directly. These
+commands work in Bash and PowerShell. The runner defaults JAX to CPU when
+`JAX_PLATFORMS` is unset.
 Examples 06, 07, and 11 require NumPy. Example 07 prints a skip when optional
 JAX is unavailable.
 The `dev` extra installs both providers. For individual application installs,
@@ -117,7 +118,9 @@ try {
 The [SQL](sql/) and [streaming](streaming/) directories share Arrow fixtures
 and verify their results. The SQL directory shows finite batch collection,
 including both DataFrame and SQL declarations. Run either member of a pair
-from the repository root.
+from the repository root. The streaming examples drain through EOF. Grouped
+totals checks every cumulative snapshot, while the other cases check the
+collected result after the stream finishes.
 
 ```bash
 uv run --no-sync python -m examples.sql.order_totals

@@ -1415,9 +1415,10 @@ the declaration fingerprint. The compiled graph incorporates the relevant
 configuration in its plan fingerprint.
 
 Use `StreamingRunner::with_options` with `StreamingRunnerOptions` to configure
-runtime tuning and managed checkpoints together. With default options, the
-presence of managed storage enables checkpointing. The native runner still
-launches, drains, and performs I/O asynchronously.
+runtime tuning and managed checkpoints together. If runtime tuning is omitted,
+the presence of managed storage enables checkpointing. An explicit runtime
+configuration must agree with the storage choice. The native runner launches,
+drains, and performs I/O asynchronously.
 
 `PipelineBuilder::compile_stream` produces an immutable
 `StreamExecutionPlan`. The plan records stable edges, source and sink binding

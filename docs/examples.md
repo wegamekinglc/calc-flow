@@ -1,9 +1,9 @@
 # Example learning paths
 
 The [paired examples](../examples/README.md#paired-batch-and-streaming-examples)
-run the same inputs through finite SQL collection and streaming. They check
-projection and filtering, grouped snapshots, fixed windows, UNION ALL, and
-backward ASOF.
+run the same inputs through finite collection and streaming. They use
+DataFrame or SQL declarations to check projection and filtering, grouped
+snapshots, fixed windows, UNION ALL, and backward ASOF.
 
 [Documentation](README.md) / 1. First programs
 

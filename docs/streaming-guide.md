@@ -56,11 +56,11 @@ Use `TableExpr.session()` or `Program.session()` when the application already
 holds each input batch and needs the rows it closes returned by the same
 synchronous call, for example in a request handler or a replay loop. A session
 runs one compiled plan on the calling thread, with no source, sink, or job
-tasks. The default `checkpoints=None` keeps state in memory only. Supplying a
-`ManagedCheckpointRuntime` enables durable v4 checkpoints, and `restore=True`
-resumes the highest complete session epoch; the caller supplies the later input
-batches. A session admits one dynamic input feeding rolling, row-local
-expression, and union stages. Use a stream instead for async sources, several
+tasks. By default it keeps state in memory. Pass
+`options=cf.RunOptions(checkpoint_directory=path)` for durable v4 checkpoints.
+Set `restore=True` in the options to resume the highest complete session epoch,
+then supply later input batches. A session admits one dynamic input feeding
+rolling, row-local expression, and union stages. Use a stream instead for async sources, several
 dynamic inputs, other operators, status observation, or bounded queue
 backpressure, and an explicit runner for connector and sink delivery contracts.
 Start with the [synchronous session example](../examples/37_stream_session.py).
@@ -767,8 +767,9 @@ The cursor offers no persistent replay or exactly-once delivery guarantee.
 
 ## Stream ownership and SQL boundaries
 
-`stream(inputs, /, *, runtime=None, config=None, watermarks=None)` constructs a
-one-shot `StreamResults` owner. A single-table declaration with no static parameters
+`stream(inputs, /, *, runtime=None, options=None, config=None, watermarks=None)`
+constructs a one-shot `StreamResults` owner. `Program.stream` also accepts
+`portability=`. A single-table declaration with no static parameters
 accepts one async iterable, materialized Arrow input, or `SourceBinding` directly; multiple or static
 inputs require a logical-name mapping. `Program.stream` always takes a mapping.
 Input and watermark-policy mappings are copied immediately, but source references
@@ -854,9 +855,11 @@ event-time aggregation and matching.
 
 SQL results have a new row lineage and no inherited temporal ordering. The
 supported pipeline above calculates rolling values before SQL, then may apply
-row-local expressions after it. A SQL result cannot currently feed a symbolic
-event window or execute as a standalone array Program output; see
-[SQL composition](symbolic-api.md#sql-composition).
+row-local expressions after it. A deterministic single-input row-local SQL
+stage can feed a fixed UTC event window when it passes through or purely
+renames the time column. See [fixed UTC event windows](relational-frontends.md#fixed-utc-event-windows)
+and [SQL composition](symbolic-api.md#sql-composition).
+Program stream outputs are table expressions.
 
 By default, `TableExpr.stream`, `Program.stream`, and streaming
 `Program.execute` run with checkpointing off and ordinary output sinks. A
@@ -867,10 +870,11 @@ admission does not require operators to prove a checkpoint lifecycle. State
 needed for computation, watermarks, edge/state budgets, output delivery, and
 awaited cleanup still apply.
 
-Pass `StreamRuntimeConfig(checkpointing=True)` to run a convenience stream with
-a temporary managed checkpoint root. The checkpointed admission rules then
-apply, and the root is removed only after native cleanup finishes. See
-[checkpoint modes](#checkpoints-and-recovery).
+Pass `options=cf.RunOptions(stream=cf.StreamRuntimeConfig(checkpointing=True))`
+to run a convenience stream with a temporary managed checkpoint root. Passing
+the runtime config through `config=` has the same effect. The checkpointed
+admission rules then apply. The root is removed after native cleanup finishes.
+See [checkpoint modes](#checkpoints-and-recovery).
 
 Async iterable inputs provide best-effort delivery and no replay; a generated
 counter is not a recoverable source cursor. Even a supplied replayable
@@ -1685,28 +1689,33 @@ async entry point accepts an explicit `True` or `False`. Other values raise
 `TypeError`. Set the mode when creating the job.
 
 ```python
-config = cf.StreamRuntimeConfig(checkpointing=False)
-async with output.stream(source, config=config) as results:
+options = cf.RunOptions(stream=cf.StreamRuntimeConfig(checkpointing=False))
+async with output.stream(source, options=options) as results:
     async for table in results:
         consume(table)
 ```
 
-For an explicit Python runner, disabled mode requires `checkpoints=None` with
-the same config. Enabled mode, including an omitted config or one that leaves
-`checkpointing` unset, requires a `ManagedCheckpointRuntime`. Conflicting
-mode/storage arguments fail before startup. Rust callers use
+For a graph-only Python runner, disabled mode requires omitting managed
+storage. Enabled mode, including an omitted config or one that leaves
+`checkpointing` unset, requires `RunOptions(checkpoint_directory=path)` or a
+`ManagedCheckpointRuntime` passed through `checkpoints=`. Conflicting
+mode and storage arguments fail before startup. Rust callers use
 `StreamingRunner::without_checkpoints(plan, sources, sinks)`; when supplying a
 custom `StreamRuntimeConfig`, set its `checkpointing` field to `false` as well.
 The existing Rust `StreamingRunner::new` keeps checkpointing enabled.
 
-Stream sessions select durability with `checkpoints`. `None` keeps state in
-memory and still validates the supplied runtime configuration. A
-`ManagedCheckpointRuntime` enables durable v4 capture. Durable construction
-requires effective `checkpointing=True`; the default `None` resolves to enabled,
-and `False` rejects storage. `restore=True` requires storage and selects the
+Stream sessions keep state in memory when no storage is supplied and still
+validate the supplied runtime configuration. Pass `RunOptions(checkpoint_directory=path)`
+or use the existing `checkpoints=` argument with a `ManagedCheckpointRuntime`
+for durable v4 capture. Durable construction requires effective
+`checkpointing=True`. The default `None` resolves to enabled, and `False`
+rejects storage. `restore=True` requires storage and selects the
 highest complete session epoch. `StreamSession.checkpoint()` captures
 synchronously and returns the integer epoch; checkpoint timing fields do not
 schedule automatic session captures.
+
+See [Run options](python-api.md#run-options) for supported fields and how the
+existing keyword arguments combine with `options=`.
 
 Disabled jobs provide best-effort delivery and accept ordinary sinks. They
 reject exactly-once requests, transactional or epoch-idempotent sinks, and
