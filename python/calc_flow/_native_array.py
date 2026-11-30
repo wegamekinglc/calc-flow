@@ -65,27 +65,6 @@ def from_arrow(
     return _native._native_array_from_arrow(values, list(dimensions))
 
 
-def _to_numpy(array: NativeArray, fill_value: float | bool | None) -> np.ndarray:
-    import numpy as np
-
-    arrow = array.to_arrow()
-    if arrow.null_count and fill_value is None:
-        raise ValueError("null values require an explicit numeric fill_value")
-    if fill_value is not None and (
-        (isinstance(fill_value, bool) and array.dtype != "bool")
-        or not isinstance(fill_value, (int, float))
-    ):
-        raise TypeError("fill_value must be numeric")
-    values = arrow.to_numpy(zero_copy_only=False)
-    if arrow.null_count:
-        values = values.copy()
-        values[arrow.is_null().to_numpy(zero_copy_only=False)] = fill_value
-    values = np.asarray(values, dtype=array.dtype)
-    return np.frombuffer(values.tobytes(order="C"), dtype=array.dtype).reshape(
-        array.shape
-    )
-
-
 def _execution(execution: ArrayExecutionOptions | None) -> ArrayExecutionOptions:
     if execution is None:
         return ArrayExecutionOptions()

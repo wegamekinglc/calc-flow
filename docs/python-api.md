@@ -1601,10 +1601,11 @@ empty vectors and zero-sized matrix axes.
 `to_arrow()` preserves validity. `to_numpy()` rejects arrays containing nulls
 unless a numeric `fill_value` is supplied, for example
 `values.to_numpy(fill_value=float("nan"))`. Boolean arrays also accept Boolean
-fill values. Only null positions are filled;
-valid NaN values remain valid NaNs. NumPy exports use immutable bytes storage:
-neither the returned array nor its base arrays can regain write access.
-Conversions never mutate the caller's array.
+fill values. Rust reads the Arrow validity bitmap, fills only null positions,
+and unpacks Boolean values. Valid NaN values remain valid NaNs. NumPy views
+the resulting immutable bytes without an additional copy. Neither the returned
+array nor its base arrays can regain write access. Conversions never mutate
+the caller's array.
 
 `sum`, `mean`, `min` and `max` return scalar native arrays by default. Nulls propagate
 unless `skip_nulls=True`; empty or all-null inputs produce null scalars.
