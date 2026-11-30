@@ -1,5 +1,6 @@
 use std::{fmt, sync::Arc};
 
+use crate::arrow_compat;
 use datafusion::{
     arrow::{array::ArrayRef, datatypes::DataType},
     common::ScalarValue,
@@ -15,7 +16,6 @@ use pyo3::{
     prelude::*,
     types::{PyAny, PyTuple},
 };
-use pyo3_arrow::{PyArray, PyDataType};
 
 use crate::config::{PythonRoot, UdfCatalogMetadata};
 
@@ -221,11 +221,7 @@ fn invoke_python_udf(
     Python::attach(|py| {
         let py_arguments = callback_arguments
             .into_iter()
-            .map(|array| {
-                PyArray::from_array_ref(array)
-                    .to_pyarrow(py)
-                    .map(Bound::unbind)
-            })
+            .map(|array| arrow_compat::export_array(py, array))
             .collect::<PyResult<Vec<_>>>()?;
         let tuple = PyTuple::new(py, py_arguments)?;
         let output = root.object().call1(py, tuple)?;
@@ -310,8 +306,7 @@ fn python_scalar_value<'py>(
     }
     let actual_type = output
         .getattr(intern!(output.py(), "type"))
-        .and_then(|value| value.extract::<PyDataType>())
-        .map(PyDataType::into_inner)
+        .and_then(|value| arrow_compat::import_data_type(&value))
         .map_err(|error| error.to_string())?;
     if &actual_type != expected_type {
         return Err(format!(
@@ -344,23 +339,17 @@ fn python_output_to_columnar(
         .is_instance(&array_type)
         .map_err(|error| error.to_string())?
     {
-        let imported = output
-            .extract::<PyArray>()
-            .map_err(|error| error.to_string())?;
-        (Arc::clone(imported.array()), false)
+        let imported = arrow_compat::import_array(output).map_err(|error| error.to_string())?;
+        (imported, false)
     } else {
-        if output
-            .hasattr(intern!(py, "__arrow_c_stream__"))
-            .map_err(|error| error.to_string())?
-        {
+        if arrow_compat::is_arrow_stream(output, &pyarrow).map_err(|error| error.to_string())? {
             return Err(
                 "output must be a PyArrow array or scalar, not a chunked/table value".into(),
             );
         }
         let value = python_scalar_value(output, &scalar_type, expected_type)?;
-        let data_type = PyDataType::new(expected_type.clone())
-            .into_pyarrow(py)
-            .map_err(|error| error.to_string())?;
+        let data_type =
+            arrow_compat::export_data_type(py, expected_type).map_err(|error| error.to_string())?;
         let values = pyo3::types::PyList::new(py, [value]).map_err(|error| error.to_string())?;
         let keyword_arguments = pyo3::types::PyDict::new(py);
         keyword_arguments
@@ -370,10 +359,8 @@ fn python_output_to_columnar(
             .getattr(intern!(py, "array"))
             .and_then(|constructor| constructor.call((values,), Some(&keyword_arguments)))
             .map_err(|error| error.to_string())?;
-        let imported = converted
-            .extract::<PyArray>()
-            .map_err(|error| error.to_string())?;
-        (Arc::clone(imported.array()), true)
+        let imported = arrow_compat::import_array(&converted).map_err(|error| error.to_string())?;
+        (imported, true)
     };
     if array.data_type() != expected_type {
         return Err(format!(

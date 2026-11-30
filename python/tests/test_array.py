@@ -726,11 +726,10 @@ def test_numpy_table_matmul_accepts_primitive_arrow_numeric_dtypes(
         .compile_batch(runtime)
     )
 
+    values = pa.array(np.array([2, 3], dtype=arrow_type.to_pandas_dtype()))
     output = plan.execute(
         {
-            "table": Batch.from_pyarrow(
-                pa.table({"value": pa.array([2, 3], type=arrow_type)})
-            ),
+            "table": Batch.from_pyarrow(pa.table({"value": values})),
             "weights": Batch.from_array(
                 np.array([[2]], dtype=weight_dtype),
                 backend="numpy",
@@ -950,8 +949,10 @@ def test_table_matmul_validates_every_input_before_allocation(
             {
                 "table": table_batch(
                     pa.array(
-                        [1.0, 2.0],
-                        type=pa.float16() if backend == "numpy" else pa.float64(),
+                        np.array(
+                            [1.0, 2.0],
+                            dtype=np.float16 if backend == "numpy" else np.float64,
+                        )
                     )
                 ),
                 "weights": weights_batch(
@@ -1059,10 +1060,9 @@ def test_jax_table_matmul_rejects_unsupported_staging_dtype_before_allocation(
 ) -> None:
     jnp = pytest.importorskip("jax.numpy")
     provider = array_module._TableMatmulProvider("jax", jnp)
+    values = pa.array(np.array([1], dtype=arrow_type.to_pandas_dtype()))
     inputs = {
-        "table": Batch.from_pyarrow(
-            pa.table({"value": pa.array([1], type=arrow_type)})
-        ),
+        "table": Batch.from_pyarrow(pa.table({"value": values})),
         "weights": Batch.from_array(
             jnp.asarray([[1]], dtype=jnp.dtype(weight_dtype)),
             backend="jax",

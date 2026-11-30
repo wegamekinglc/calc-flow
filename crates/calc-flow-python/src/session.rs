@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use arrow_pyarrow::ToPyArrow;
 use datafusion::arrow::{array::StructArray, datatypes::Field, record_batch::RecordBatch};
 use parking_lot::Mutex;
 use pyo3::{
@@ -11,7 +12,9 @@ use pyo3::{
     prelude::*,
     types::{PyAny, PyDict, PyList, PyTuple},
 };
-use pyo3_arrow::{PyRecordBatch, PyTable, ffi::to_array_pycapsules};
+use pyo3_arrow::{PyRecordBatch, ffi::to_array_pycapsules};
+
+use crate::arrow_compat;
 
 use crate::{batch::PyBatch, pipeline::PyStreamExecutionPlan};
 
@@ -353,7 +356,7 @@ fn arrow_records(batch: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     if batch.hasattr(intern!(py, "__arrow_c_array__"))? {
         return Ok(vec![batch.extract::<PyRecordBatch>()?.into_inner()]);
     }
-    if batch.hasattr(intern!(py, "__arrow_c_stream__"))? {
+    if batch.hasattr(intern!(py, "__arrow_c_stream__"))? || !arrow_compat::supports_capsules(py)? {
         return table_records(batch);
     }
     Err(PyTypeError::new_err(
@@ -363,7 +366,7 @@ fn arrow_records(batch: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
 
 /// A table's record batches; an empty table keeps its schema in one batch.
 fn table_records(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
-    let (mut records, schema) = table.extract::<PyTable>()?.into_inner();
+    let (mut records, schema) = arrow_compat::import_table(table)?;
     if records.is_empty() {
         records.push(RecordBatch::new_empty(schema));
     }
@@ -394,6 +397,12 @@ fn append_batch_to_python(
     let table = batch.table_payload().map_err(|_| {
         PyTypeError::new_err(format!("session output {name:?} has no table payload"))
     })?;
+    if !arrow_compat::supports_capsules(py)? {
+        for record in table.batches() {
+            records.append(record.to_pyarrow(py)?)?;
+        }
+        return Ok(());
+    }
     let importer = py
         .import(intern!(py, "pyarrow"))?
         .getattr(intern!(py, "RecordBatch"))?

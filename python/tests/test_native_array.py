@@ -382,9 +382,10 @@ def test_native_rolling_mean_preserves_row_window_and_rejects_removed_profile() 
 def test_native_arrow_path_does_not_import_optional_array_backends() -> None:
     program = """
 import sys
+backends = ('numpy', 'jax') if sys.version_info >= (3, 12) else ('jax',)
 class WithoutBackends:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in ('numpy', 'jax'):
+        if fullname.split('.')[0] in backends:
             raise ImportError('optional backend deliberately unavailable')
 sys.meta_path.insert(0, WithoutBackends())
 import pyarrow as pa
@@ -392,11 +393,7 @@ import calc_flow.array as cfa
 array = cfa.from_arrow(pa.array([1., None], type=pa.float64()))
 assert array.to_arrow().to_pylist() == [1., None]
 assert cfa.sum(array, skip_nulls=True).to_arrow().to_pylist() == [1.]
-assert not any(name == 'jax' or name.startswith('jax.') for name in sys.modules)
-assert not any(
-    name == 'numpy' or name.startswith('numpy.')
-    for name in sys.modules
-)
+assert not any(name.split('.')[0] in backends for name in sys.modules)
 """
     # The interpreter and source are test-owned; no shell or caller input is used.
     subprocess.run(  # noqa: E501  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit

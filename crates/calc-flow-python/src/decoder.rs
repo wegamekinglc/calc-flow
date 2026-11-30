@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use crate::arrow_compat;
 use calc_flow::{
     ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, ConnectorError, ConnectorIdentity,
     ConnectorOperation, DecodeBounds, FormatDecoder, FormatIdentity, Result,
@@ -16,7 +17,6 @@ use calc_flow_connectors::arrow_schema::schema_from_spec;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use pyo3::prelude::*;
-use pyo3_arrow::PyTable;
 
 use crate::config::PythonRoot;
 use crate::error::to_py_err;
@@ -205,10 +205,8 @@ fn python_output_to_batches(
     if !is_instance_of(output, &batch_type)? && !is_instance_of(output, &table_type)? {
         return Err("decoder output must be a pyarrow.RecordBatch or pyarrow.Table".into());
     }
-    let (mut batches, schema) = output
-        .extract::<PyTable>()
-        .map_err(|error| error.to_string())?
-        .into_inner();
+    let (mut batches, schema) =
+        arrow_compat::import_table(output).map_err(|error| error.to_string())?;
     if batches.is_empty() {
         batches.push(RecordBatch::new_empty(schema));
     }

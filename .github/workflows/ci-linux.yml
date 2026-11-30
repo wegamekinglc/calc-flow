@@ -504,7 +504,18 @@ jobs:
             python/tests/test_python_version_contract.py \
             python/tests/test_stream_entrypoints.py \
             python/tests/test_execution_options.py \
-            python/tests/test_compute.py
+            python/tests/test_compute.py \
+            python/tests/test_arrow_interop.py
+      - name: Verify the minimum PyArrow release
+        if: matrix.python-version == '3.9' || matrix.python-version == '3.11'
+        run: |
+          uv venv target/pyarrow-floor
+          uv pip install --python target/pyarrow-floor/bin/python \
+            target/compat-wheel/calc_flow_python-*-${{ steps.wheel.outputs.tag }}-abi3-*.whl \
+            'pyarrow==12.0.1' pytest
+          target/pyarrow-floor/bin/python -m pytest -q \
+            python/tests/test_import.py \
+            python/tests/test_arrow_interop.py
   rust-core:
     name: Rust core parity
     needs: changes

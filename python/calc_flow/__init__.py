@@ -6,6 +6,11 @@ from calc_flow._distribution import ensure_single_distribution
 ensure_single_distribution()
 del ensure_single_distribution
 
+from calc_flow._arrow_compat import patch_legacy_pyarrow
+
+patch_legacy_pyarrow()
+del patch_legacy_pyarrow
+
 from calc_flow import _native as _native
 from calc_flow import symbolic
 from calc_flow._macd import MacdOutputs as MacdOutputs

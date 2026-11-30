@@ -853,16 +853,29 @@ class ReleaseConfigTests(unittest.TestCase):
             "benchmarks/test_symbolic_baseline.py::test_stream_window_checkpoint_and_recovery",
         )
 
-    def test_python_package_excludes_unsupported_pyarrow_25(self) -> None:
+    def test_python_package_selects_installable_pyarrow_and_numpy(self) -> None:
         core = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn(
-            "pyarrow>=21.0.0,<22; python_version < '3.10'",
-            core["project"]["dependencies"],
+        project = core["project"]
+        requirements = (
+            "pyarrow>=12.0.1,<22; python_version < '3.10'",
+            "pyarrow>=12.0.1,<25; python_version >= '3.10' and python_version < '3.12'",
+            "pyarrow>=24.0.0,<25; python_version >= '3.12'",
+            "numpy>=1.26.4,<2; python_version < '3.12'",
+            "pyarrow-hotfix>=0.7,<1; python_version < '3.12'",
         )
-        self.assertIn(
-            "pyarrow>=24.0.0,<25; python_version >= '3.10'",
-            core["project"]["dependencies"],
-        )
+        for requirement in requirements:
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, project["dependencies"])
+        for extra in ("numpy", "array", "benchmark", "dev"):
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    [
+                        r
+                        for r in project["optional-dependencies"][extra]
+                        if r.startswith("numpy")
+                    ],
+                    ["numpy>=2.0.0; python_version >= '3.12'"],
+                )
 
     def test_final_release_error_docs_do_not_claim_alpha_status(self) -> None:
         stale_claims = {

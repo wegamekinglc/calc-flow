@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::arrow_compat;
 use calc_flow::array::{
     ArrayDType, ArrayExecutionOptions, ArrayView, EwmaOptions, NativeArray, Reduction,
     ReductionOptions, RollingMeanOptions,
@@ -14,9 +15,8 @@ use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::{PyBool, PyBytes, PyCapsule, PyFloat, PyInt, PyString, PyTuple},
+    types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple},
 };
-use pyo3_arrow::PyArray;
 
 /// Immutable CPU array owner with read-only Arrow backing buffers.
 #[pyclass(name = "NativeArray", frozen, module = "calc_flow._native")]
@@ -72,9 +72,7 @@ impl PyNativeArray {
 
     /// Export Arrow values and preserved validity without importing `NumPy`.
     fn to_arrow(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyArray::from_array_ref(Arc::clone(self.inner.as_arrow()))
-            .to_pyarrow(py)?
-            .unbind())
+        arrow_compat::export_array(py, Arc::clone(self.inner.as_arrow()))
     }
 
     /// Copy into immutable `NumPy` storage; nulls require an explicit `fill_value`.
@@ -363,16 +361,10 @@ fn _native_array_from_arrow(
     values: &Bound<'_, PyAny>,
     shape: Vec<usize>,
 ) -> PyResult<PyNativeArray> {
-    let (array, _) = import_arrow(values)?.into_inner();
+    let array = arrow_compat::import_array(values)?;
     NativeArray::from_arrow(array, shape)
         .map(PyNativeArray::from_inner)
         .map_err(crate::error::to_py_err)
-}
-
-fn import_arrow(values: &Bound<'_, PyAny>) -> PyResult<PyArray> {
-    let capsules = values.call_method0("__arrow_c_array__")?;
-    let (schema, array): (Bound<'_, PyCapsule>, Bound<'_, PyCapsule>) = capsules.extract()?;
-    PyArray::from_arrow_pycapsule(&schema, &array)
 }
 
 #[pyfunction]

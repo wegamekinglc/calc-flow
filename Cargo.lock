@@ -292,6 +292,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrow-pyarrow"
+version = "59.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9e66bd74e4a47c6df9a2af16d9cca97e37cdfe5b3207d5e3558646e07957a27"
+dependencies = [
+ "arrow-array",
+ "arrow-data",
+ "arrow-schema",
+ "pyo3",
+]
+
+[[package]]
 name = "arrow-row"
 version = "59.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -638,6 +650,7 @@ dependencies = [
 name = "calc-flow-python"
 version = "2026.11.29"
 dependencies = [
+ "arrow-pyarrow",
  "async-trait",
  "calc-flow",
  "calc-flow-connectors",
