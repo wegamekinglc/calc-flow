@@ -12,7 +12,7 @@ use pyo3::{
     intern,
     prelude::*,
     sync::PyOnceLock,
-    types::{PyCapsule, PyModule},
+    types::{PyCapsule, PyModule, PyString},
 };
 use pyo3_arrow::{PyArray, PyDataType, PyRecordBatchReader, PySchema, PyTable};
 
@@ -35,12 +35,7 @@ pub(crate) fn import_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatc
             let capsule = export.call0()?.cast_into::<PyCapsule>()?;
             Ok(PyTable::from_arrow_pycapsule(&capsule)?.into_inner())
         }
-        Err(error) if error.is_instance_of::<PyAttributeError>(py) => {
-            if !supports_capsules(py)? {
-                return import_legacy_table(value);
-            }
-            Err(table_type_error())
-        }
+        Err(error) if error.is_instance_of::<PyAttributeError>(py) => import_legacy_table(value),
         Err(error) => Err(error),
     }
 }
@@ -51,19 +46,35 @@ fn table_type_error() -> PyErr {
 
 fn import_legacy_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
     let py = value.py();
-    let arrow = py.import(intern!(py, "pyarrow"))?;
-    let reader = if value.is_instance(&arrow.getattr(intern!(py, "Table"))?)? {
-        value.call_method0(intern!(py, "to_reader"))?
-    } else if value.is_instance(&arrow.getattr(intern!(py, "RecordBatchReader"))?)? {
-        value.clone()
-    } else if value.is_instance(&arrow.getattr(intern!(py, "RecordBatch"))?)? {
-        let batch = RecordBatch::from_pyarrow_bound(value)?;
-        let schema = batch.schema();
-        return Ok((vec![batch], schema));
-    } else {
+    if supports_capsules(py)? {
         return Err(table_type_error());
-    };
-    let reader = ArrowArrayStreamReader::from_pyarrow_bound(&reader)?;
+    }
+    let arrow = py.import(intern!(py, "pyarrow"))?;
+    if is_pyarrow_instance(value, &arrow, intern!(py, "Table"))? {
+        let reader = value.call_method0(intern!(py, "to_reader"))?;
+        return collect_legacy_reader(&reader);
+    }
+    import_legacy_records(value, &arrow)
+}
+
+fn import_legacy_records(
+    value: &Bound<'_, PyAny>,
+    arrow: &Bound<'_, PyModule>,
+) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
+    let py = value.py();
+    if is_pyarrow_instance(value, arrow, intern!(py, "RecordBatchReader"))? {
+        return collect_legacy_reader(value);
+    }
+    if !is_pyarrow_instance(value, arrow, intern!(py, "RecordBatch"))? {
+        return Err(table_type_error());
+    }
+    let batch = RecordBatch::from_pyarrow_bound(value)?;
+    let schema = batch.schema();
+    Ok((vec![batch], schema))
+}
+
+fn collect_legacy_reader(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
+    let reader = ArrowArrayStreamReader::from_pyarrow_bound(value)?;
     let schema = reader.schema();
     let batches = reader
         .collect::<Result<Vec<_>, _>>()
@@ -93,16 +104,29 @@ pub(crate) fn is_arrow_stream(
 ) -> PyResult<bool> {
     let py = value.py();
     if value.hasattr(intern!(py, "__arrow_c_stream__"))? {
-        return Ok(true);
+        Ok(true)
+    } else if supports_capsules(py)? {
+        Ok(false)
+    } else {
+        is_legacy_arrow_stream(value, arrow)
     }
-    if !supports_capsules(py)? {
-        for name in ["ChunkedArray", "Table", "RecordBatch", "RecordBatchReader"] {
-            if value.is_instance(&arrow.getattr(name)?)? {
-                return Ok(true);
-            }
+}
+
+fn is_legacy_arrow_stream(value: &Bound<'_, PyAny>, arrow: &Bound<'_, PyModule>) -> PyResult<bool> {
+    for name in ["ChunkedArray", "Table", "RecordBatch", "RecordBatchReader"] {
+        if is_pyarrow_instance(value, arrow, name)? {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn is_pyarrow_instance<'py>(
+    value: &Bound<'py, PyAny>,
+    arrow: &Bound<'py, PyModule>,
+    name: impl IntoPyObject<'py, Target = PyString>,
+) -> PyResult<bool> {
+    value.is_instance(&arrow.getattr(name)?)
 }
 
 pub(crate) fn import_array(value: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
