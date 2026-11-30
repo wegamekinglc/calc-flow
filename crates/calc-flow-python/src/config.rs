@@ -1460,13 +1460,13 @@ mod tests {
         Python::attach(|py| {
             let runtime = PyRuntime::new().unwrap();
             let input = || {
-                pyo3_arrow::PySchema::new(Arc::new(datafusion::arrow::datatypes::Schema::new(
-                    vec![datafusion::arrow::datatypes::Field::new(
+                ArrowSchema(Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                    datafusion::arrow::datatypes::Field::new(
                         "x",
                         datafusion::arrow::datatypes::DataType::Float64,
                         true,
-                    )],
-                )))
+                    ),
+                ])))
             };
             let output = runtime
                 .infer_expression_schema(
