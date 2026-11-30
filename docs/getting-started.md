@@ -114,14 +114,26 @@ import-time native-module selection. V3 wheels are published only for the three
 x86-64 targets named above, with no v3 source distribution; portable x86-64 and
 AArch64 packages remain available unchanged.
 
-The default Python dependencies for either distribution are `pyarrow` and
-`typing-extensions`. NumPy and JAX are optional; the selected distribution's
-`array` extra installs both. Project-document validation uses the native Rust
-runtime and does not require Pydantic.
+The default Python dependencies are `pyarrow` and `typing-extensions`.
+CPython 3.9–3.11 also installs `pyarrow-hotfix` for affected PyArrow
+releases. The `array` extra installs both NumPy and JAX providers.
+Project-document validation uses the native Rust runtime and does not
+require Pydantic.
 
 Continue with the [batch guide](batch-guide.md) after installation. Native
 runtime and extension authors can find crate installation and examples in the
 [Rust runtime reference](rust-api.md).
+
+### Install with PyArrow 12.0.1
+
+With a Calc Flow release that supports PyArrow 12.0.1, use CPython 3.9–3.11
+and install both PyArrow and a compatible NumPy 1.x release into the same
+environment. The example uses CPython 3.11.
+
+```console
+uv venv --python 3.11
+uv pip install "calc-flow-python[numpy]" "pyarrow==12.0.1" "numpy>=1.26.4,<2"
+```
 
 ## Build and install from source
 

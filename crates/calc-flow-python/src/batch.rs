@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+use crate::arrow_compat;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use ndarray::{ArrayD, IxDyn};
 use num_complex::{Complex32, Complex64};
@@ -14,12 +15,11 @@ use numpy::{Element, IntoPyArray};
 use parking_lot::RwLock;
 use pyo3::{
     PyTraverseError, PyVisit,
-    exceptions::{PyAttributeError, PyRuntimeError, PyTypeError, PyValueError},
+    exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::{PyAny, PyBool, PyCapsule, PyDict, PyInt, PyList, PyString, PyTuple},
+    types::{PyAny, PyBool, PyDict, PyInt, PyList, PyString, PyTuple},
 };
-use pyo3_arrow::{PyRecordBatchReader, PyTable};
 
 const MAX_METADATA_DEPTH: usize = calc_flow::MAX_JSON_DEPTH;
 const METADATA_TYPE_MESSAGE: &str = "metadata must be a JSON-compatible mapping";
@@ -350,18 +350,7 @@ impl PyBatch {
         metadata: Option<&Bound<'_, PyAny>>,
         active_entities: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let export = table
-            .getattr(intern!(py, "__arrow_c_stream__"))
-            .map_err(|error| {
-                if error.is_instance_of::<PyAttributeError>(py) {
-                    PyTypeError::new_err("table must implement the Arrow C stream interface")
-                } else {
-                    error
-                }
-            })?;
-        let capsule = export.call0()?.cast_into::<PyCapsule>()?;
-        let table = PyTable::from_arrow_pycapsule(&capsule)?;
-        let (mut batches, schema) = table.into_inner();
+        let (mut batches, schema) = arrow_compat::import_table(table)?;
         if batches.is_empty() {
             batches.push(RecordBatch::new_empty(schema));
         }
@@ -429,13 +418,10 @@ impl PyBatch {
         // Core TableBatch already validates schemas. Transfer one owned set of
         // record clones instead of revalidating and cloning a PyTable again.
         let records = table.batches().to_vec().into_iter().map(Ok);
-        let reader = PyRecordBatchReader::new(Box::new(RecordBatchIterator::new(
-            records,
-            table.schema().clone(),
-        )));
-        py.import(intern!(py, "pyarrow"))?
-            .getattr(intern!(py, "table"))?
-            .call1((reader.into_pyobject(py)?,))
+        arrow_compat::export_table(
+            py,
+            Box::new(RecordBatchIterator::new(records, table.schema().clone())),
+        )
     }
 
     #[getter]
@@ -709,7 +695,7 @@ mod tests {
         });
     }
 
-    fn table() -> (PyTable, ArrayRef) {
+    fn table() -> (pyo3_arrow::PyTable, ArrayRef) {
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",
@@ -717,7 +703,10 @@ mod tests {
             false,
         )]));
         let batch = RecordBatch::try_new(schema.clone(), vec![values.clone()]).unwrap();
-        (PyTable::try_new(vec![batch], schema).unwrap(), values)
+        (
+            pyo3_arrow::PyTable::try_new(vec![batch], schema).unwrap(),
+            values,
+        )
     }
 
     #[test]
@@ -796,7 +785,7 @@ mod tests {
             )]));
             let batch = PyBatch::from_pyarrow(
                 py,
-                &PyTable::try_new(Vec::new(), schema.clone())
+                &pyo3_arrow::PyTable::try_new(Vec::new(), schema.clone())
                     .unwrap()
                     .into_pyarrow(py)
                     .unwrap(),

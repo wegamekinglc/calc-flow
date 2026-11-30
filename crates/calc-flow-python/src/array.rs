@@ -1,19 +1,22 @@
 use std::sync::Arc;
 
+use crate::arrow_compat;
 use calc_flow::array::{
     ArrayDType, ArrayExecutionOptions, ArrayView, EwmaOptions, NativeArray, Reduction,
     ReductionOptions, RollingMeanOptions,
 };
 use datafusion::arrow::{
-    array::{Array, Float32Array, Float64Array},
+    array::{Array, BooleanArray, PrimitiveArray, cast::AsArray},
     buffer::BooleanBuffer,
+    datatypes::{ArrowPrimitiveType, Float32Type, Float64Type},
 };
 use numpy::{PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::{
+    exceptions::{PyTypeError, PyValueError},
+    intern,
     prelude::*,
-    types::{PyBytes, PyCapsule, PyDict, PyTuple},
+    types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple},
 };
-use pyo3_arrow::PyArray;
 
 /// Immutable CPU array owner with read-only Arrow backing buffers.
 #[pyclass(name = "NativeArray", frozen, module = "calc_flow._native")]
@@ -69,28 +72,60 @@ impl PyNativeArray {
 
     /// Export Arrow values and preserved validity without importing `NumPy`.
     fn to_arrow(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyArray::from_array_ref(Arc::clone(self.inner.as_arrow()))
-            .to_pyarrow(py)?
-            .unbind())
+        arrow_compat::export_array(py, Arc::clone(self.inner.as_arrow()))
     }
 
     /// Copy into immutable `NumPy` storage; nulls require an explicit `fill_value`.
     #[pyo3(signature = (*, fill_value=None))]
     fn to_numpy(
-        slf: PyRef<'_, Self>,
+        &self,
         py: Python<'_>,
         fill_value: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        if fill_value.is_none()
-            && let Some(output) = direct_numpy(&slf.inner, py)?
-        {
-            return Ok(output);
+        let arrow = self.inner.as_arrow();
+        if let Some(fill) = fill_value {
+            validate_numpy_fill(py, fill, self.inner.dtype())?;
         }
-        Ok(py
-            .import("calc_flow._native_array")?
-            .getattr("_to_numpy")?
-            .call1((slf, fill_value))?
-            .unbind())
+        let fill = match (arrow.null_count(), fill_value) {
+            (0, _) => None,
+            (_, Some(fill)) => Some(fill),
+            (_, None) => {
+                return Err(PyValueError::new_err(
+                    "null values require an explicit numeric fill_value",
+                ));
+            }
+        };
+
+        let (bytes, dtype) = match self.inner.dtype() {
+            ArrayDType::Float32 => {
+                let dtype = intern!(py, "float32");
+                let bytes = float_numpy_bytes(
+                    py,
+                    arrow.as_primitive::<Float32Type>(),
+                    fill,
+                    dtype,
+                    |scalar| scalar.extract::<f32>().map(f32::to_ne_bytes),
+                )?;
+                (bytes, dtype)
+            }
+            ArrayDType::Float64 => {
+                let dtype = intern!(py, "float64");
+                let bytes = float_numpy_bytes(
+                    py,
+                    arrow.as_primitive::<Float64Type>(),
+                    fill,
+                    dtype,
+                    |scalar| scalar.extract::<f64>().map(f64::to_ne_bytes),
+                )?;
+                (bytes, dtype)
+            }
+            ArrayDType::Boolean => (
+                boolean_numpy_bytes(py, arrow.as_boolean(), fill)?,
+                intern!(py, "bool"),
+            ),
+            _ => return Err(invalid("input.dtype", "unsupported native array dtype")),
+        };
+        reshape_numpy(py, self.inner.shape(), bytes, dtype)
     }
 }
 
@@ -153,45 +188,96 @@ fn copy_numpy<T: numpy::Element + Copy>(
     Ok((copied, shape))
 }
 
-fn direct_numpy(array: &NativeArray, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-    let Some((bytes, dtype)) = direct_numpy_storage(array) else {
-        return Ok(None);
-    };
-    Ok(Some(reshape_numpy(py, array, bytes, dtype)?))
+fn validate_numpy_fill(py: Python<'_>, fill: &Bound<'_, PyAny>, dtype: ArrayDType) -> PyResult<()> {
+    if (dtype != ArrayDType::Boolean && fill.is_instance(&py.get_type::<PyBool>())?)
+        || !(fill.is_instance(&py.get_type::<PyInt>())?
+            || fill.is_instance(&py.get_type::<PyFloat>())?)
+    {
+        return Err(PyTypeError::new_err("fill_value must be numeric"));
+    }
+    Ok(())
 }
 
-fn direct_numpy_storage(array: &NativeArray) -> Option<(&[u8], &'static str)> {
-    if array.as_arrow().null_count() != 0 {
-        return None;
-    }
-    let arrow = array.as_arrow();
-    match array.dtype() {
-        ArrayDType::Float32 => arrow
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .map(|values| (values.values().inner().as_slice(), "float32")),
-        ArrayDType::Float64 => arrow
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .map(|values| (values.values().inner().as_slice(), "float64")),
-        ArrayDType::Boolean | _ => None,
+fn float_numpy_bytes<'py, T: ArrowPrimitiveType, const WIDTH: usize>(
+    py: Python<'py>,
+    array: &PrimitiveArray<T>,
+    fill: Option<&Bound<'py, PyAny>>,
+    dtype: &Bound<'py, PyString>,
+    encode_fill: impl FnOnce(Bound<'py, PyAny>) -> PyResult<[u8; WIDTH]>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let bytes = array.values().inner().as_slice();
+    let (Some(nulls), Some(fill)) = (array.nulls(), fill) else {
+        return Ok(PyBytes::new(py, bytes));
+    };
+    // Convert the scalar as NumPy does on assignment, including float32 overflow.
+    let fill = encode_fill(
+        py.import(intern!(py, "numpy"))?
+            .getattr(dtype)?
+            .call1((fill,))?,
+    )?;
+    let chunks = nulls.inner().bit_chunks();
+    PyBytes::new_with(py, bytes.len(), |output| {
+        output.copy_from_slice(bytes);
+        for (block, valid) in output.chunks_mut(64 * WIDTH).zip(chunks.iter_padded()) {
+            // The last bitmap word may contain padding beyond the slice.
+            let mut missing = !valid & (u64::MAX >> (64 - block.len() / WIDTH));
+            while missing != 0 {
+                let start = missing.trailing_zeros() as usize * WIDTH;
+                block[start..start + WIDTH].copy_from_slice(&fill);
+                missing &= missing - 1;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn boolean_numpy_bytes<'py>(
+    py: Python<'py>,
+    array: &BooleanArray,
+    fill: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let values = array.values().bit_chunks();
+    let filled = fill.map(Bound::is_truthy).transpose()?;
+    PyBytes::new_with(py, array.len(), |output| {
+        if let (Some(nulls), Some(filled)) = (array.nulls(), filled) {
+            let fill_bits = if filled { u64::MAX } else { 0 };
+            let valid = nulls.inner().bit_chunks();
+            unpack_boolean(
+                output,
+                values
+                    .iter_padded()
+                    .zip(valid.iter_padded())
+                    .map(|(bits, valid)| (bits & valid) | (fill_bits & !valid)),
+            );
+        } else {
+            unpack_boolean(output, values.iter_padded());
+        }
+        Ok(())
+    })
+}
+
+fn unpack_boolean(output: &mut [u8], bits: impl Iterator<Item = u64>) {
+    for (block, bits) in output.chunks_mut(64).zip(bits) {
+        for (chunk, packed) in block.chunks_mut(8).zip(bits.to_le_bytes()) {
+            let expanded: [u8; 8] = std::array::from_fn(|index| (packed >> index) & 1);
+            chunk.copy_from_slice(&expanded[..chunk.len()]);
+        }
     }
 }
 
 fn reshape_numpy(
     py: Python<'_>,
-    array: &NativeArray,
-    bytes: &[u8],
-    dtype: &str,
+    shape: &[usize],
+    bytes: Bound<'_, PyBytes>,
+    dtype: &Bound<'_, PyString>,
 ) -> PyResult<Py<PyAny>> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", dtype)?;
-    let bytes = PyBytes::new(py, bytes);
     let values = numpy::get_array_module(py)?
-        .getattr("frombuffer")?
-        .call((bytes,), Some(&kwargs))?;
-    let shape = PyTuple::new(py, array.shape())?;
-    Ok(values.call_method1("reshape", (shape,))?.unbind())
+        .getattr(intern!(py, "frombuffer"))?
+        .call1((bytes, dtype))?;
+    let shape = PyTuple::new(py, shape)?;
+    Ok(values
+        .call_method1(intern!(py, "reshape"), (shape,))?
+        .unbind())
 }
 
 fn invalid(field: &str, message: &str) -> PyErr {
@@ -275,16 +361,10 @@ fn _native_array_from_arrow(
     values: &Bound<'_, PyAny>,
     shape: Vec<usize>,
 ) -> PyResult<PyNativeArray> {
-    let (array, _) = import_arrow(values)?.into_inner();
+    let array = arrow_compat::import_array(values)?;
     NativeArray::from_arrow(array, shape)
         .map(PyNativeArray::from_inner)
         .map_err(crate::error::to_py_err)
-}
-
-fn import_arrow(values: &Bound<'_, PyAny>) -> PyResult<PyArray> {
-    let capsules = values.call_method0("__arrow_c_array__")?;
-    let (schema, array): (Bound<'_, PyCapsule>, Bound<'_, PyCapsule>) = capsules.extract()?;
-    PyArray::from_arrow_pycapsule(&schema, &array)
 }
 
 #[pyfunction]

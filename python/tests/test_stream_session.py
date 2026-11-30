@@ -452,7 +452,7 @@ def test_exact_session_input_uses_arrow_schema_comparison() -> None:
 
     from calc_flow import session as session_module
 
-    batch = pa.record_batch({"value": [7]})
+    batch = pa.record_batch([[7]], names=["value"])
     schema = MagicMock(wraps=batch.schema)
     schema.metadata = None
     arrow_input = MagicMock(spec=pa.RecordBatch)

@@ -8,6 +8,7 @@ use pyo3::{
     types::{PyAny, PyBool, PyList, PyMapping},
 };
 
+use crate::arrow_compat::ArrowSchema;
 use crate::pipeline::{PyExecutionPlan, PyStreamExecutionPlan};
 
 const CLEARED_RUNTIME_MESSAGE: &str = "Runtime has been cleared by garbage collection";
@@ -737,7 +738,7 @@ impl PyRuntime {
         py: Python<'py>,
         select: Vec<String>,
         filter: Option<String>,
-        input_schema: pyo3_arrow::PySchema,
+        input_schema: ArrowSchema,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = self.snapshot()?;
         let expression = calc_flow::ExpressionOperator::new("schema", "", select, filter, vec![])
@@ -750,7 +751,7 @@ impl PyRuntime {
                     .block_on(expression.infer_stream_schema(schema))
             })
             .map_err(crate::error::to_py_err)?;
-        pyo3_arrow::PySchema::new(schema).into_pyarrow(py)
+        ArrowSchema(schema).into_pyarrow(py)
     }
 
     fn _analyze_query_graph(&self, py: Python<'_>, declaration: &str) -> PyResult<String> {
@@ -768,7 +769,7 @@ impl PyRuntime {
         let runtime = self.snapshot()?;
         let schemas = schemas
             .items()?
-            .extract::<Vec<(String, pyo3_arrow::PySchema)>>()?
+            .extract::<Vec<(String, ArrowSchema)>>()?
             .into_iter()
             .map(|(alias, schema)| (alias, schema.into_inner()))
             .collect();
@@ -793,7 +794,7 @@ impl PyRuntime {
         let runtime = self.snapshot()?;
         let schemas = schemas
             .items()?
-            .extract::<Vec<(String, pyo3_arrow::PySchema)>>()?
+            .extract::<Vec<(String, ArrowSchema)>>()?
             .into_iter()
             .map(|(alias, schema)| (alias, schema.into_inner()))
             .collect::<BTreeMap<_, _>>();
@@ -801,7 +802,7 @@ impl PyRuntime {
         let schema = py
             .detach(|| runtime.tokio.block_on(operator.infer_schema(&schemas)))
             .map_err(crate::error::to_py_err)?;
-        pyo3_arrow::PySchema::new(schema).into_pyarrow(py)
+        ArrowSchema(schema).into_pyarrow(py)
     }
 
     #[allow(
@@ -1000,7 +1001,7 @@ fn _over_schema<'py>(
     py: Python<'py>,
     spec: &str,
     expressions: &str,
-    schema: pyo3_arrow::PySchema,
+    schema: ArrowSchema,
 ) -> PyResult<Bound<'py, PyAny>> {
     use calc_flow::OperatorMetadata;
     let spec = serde_json::from_str(spec)
@@ -1010,7 +1011,7 @@ fn _over_schema<'py>(
     let operator =
         calc_flow::BoundedOrderOperator::new_over("schema", schema.into_inner(), expressions, spec)
             .map_err(|error| over_schema_error(py, error))?;
-    pyo3_arrow::PySchema::new(
+    ArrowSchema(
         operator.output_ports()[0]
             .schema()
             .expect("analytic exact schema")
@@ -1075,7 +1076,7 @@ fn _order_schema<'py>(
     spec: &str,
     by: &str,
     fetch: Option<u64>,
-    schema: pyo3_arrow::PySchema,
+    schema: ArrowSchema,
 ) -> PyResult<Bound<'py, PyAny>> {
     use calc_flow::OperatorMetadata;
     let spec = serde_json::from_str(spec)
@@ -1085,7 +1086,7 @@ fn _order_schema<'py>(
     let operator =
         calc_flow::BoundedOrderOperator::new("schema", schema.into_inner(), by, fetch, spec)
             .map_err(|error| order_schema_error(py, error))?;
-    pyo3_arrow::PySchema::new(
+    ArrowSchema(
         operator.output_ports()[0]
             .schema()
             .expect("ordering exact schema")
@@ -1148,14 +1149,14 @@ fn _distinct_schema<'py>(
     py: Python<'py>,
     spec: &str,
     columns: Vec<String>,
-    schema: pyo3_arrow::PySchema,
+    schema: ArrowSchema,
 ) -> PyResult<Bound<'py, PyAny>> {
     use calc_flow::OperatorMetadata;
     let spec = serde_json::from_str(spec)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("distinct.spec: {e}")))?;
     let operator = calc_flow::DistinctOperator::new("schema", schema.into_inner(), columns, spec)
         .map_err(|error| distinct_schema_error(py, error))?;
-    pyo3_arrow::PySchema::new(
+    ArrowSchema(
         operator.output_ports()[0]
             .schema()
             .expect("distinct exact schema")
@@ -1229,14 +1230,14 @@ fn _sql_passthrough_columns(query: &str, alias: &str) -> PyResult<String> {
 fn _event_window_schema<'py>(
     py: Python<'py>,
     spec: &str,
-    schema: pyo3_arrow::PySchema,
+    schema: ArrowSchema,
 ) -> PyResult<Bound<'py, PyAny>> {
     use calc_flow::OperatorMetadata;
     let spec = serde_json::from_str(spec)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("window.spec: {e}")))?;
     let operator = calc_flow::WindowAggregateOperator::new("schema", schema.into_inner(), spec)
         .map_err(crate::error::to_py_err)?;
-    pyo3_arrow::PySchema::new(
+    ArrowSchema(
         operator.output_ports()[0]
             .schema()
             .expect("window exact output")
@@ -1459,13 +1460,13 @@ mod tests {
         Python::attach(|py| {
             let runtime = PyRuntime::new().unwrap();
             let input = || {
-                pyo3_arrow::PySchema::new(Arc::new(datafusion::arrow::datatypes::Schema::new(
-                    vec![datafusion::arrow::datatypes::Field::new(
+                ArrowSchema(Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                    datafusion::arrow::datatypes::Field::new(
                         "x",
                         datafusion::arrow::datatypes::DataType::Float64,
                         true,
-                    )],
-                )))
+                    ),
+                ])))
             };
             let output = runtime
                 .infer_expression_schema(

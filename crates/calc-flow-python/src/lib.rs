@@ -2,6 +2,7 @@
 
 mod array;
 mod array_indicators;
+mod arrow_compat;
 mod arrow_source;
 mod batch;
 mod config;

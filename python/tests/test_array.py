@@ -698,39 +698,38 @@ def test_numpy_table_matmul_multiplies_selected_arrow_columns() -> None:
 
 
 @pytest.mark.parametrize(
-    ("arrow_type", "weight_dtype", "result_dtype"),
+    ("column_dtype", "weight_dtype", "result_dtype"),
     [
-        (pa.int8(), np.int8, np.int8),
-        (pa.int16(), np.int16, np.int16),
-        (pa.int32(), np.int32, np.int32),
-        (pa.int64(), np.int64, np.int64),
-        (pa.uint8(), np.uint8, np.uint8),
-        (pa.uint16(), np.uint16, np.uint16),
-        (pa.uint32(), np.uint32, np.uint32),
-        (pa.uint64(), np.uint64, np.uint64),
-        (pa.float16(), np.float32, np.float32),
-        (pa.float32(), np.float32, np.float32),
-        (pa.float64(), np.float64, np.float64),
+        (np.int8, np.int8, np.int8),
+        (np.int16, np.int16, np.int16),
+        (np.int32, np.int32, np.int32),
+        (np.int64, np.int64, np.int64),
+        (np.uint8, np.uint8, np.uint8),
+        (np.uint16, np.uint16, np.uint16),
+        (np.uint32, np.uint32, np.uint32),
+        (np.uint64, np.uint64, np.uint64),
+        (np.float16, np.float32, np.float32),
+        (np.float32, np.float32, np.float32),
+        (np.float64, np.float64, np.float64),
     ],
 )
 def test_numpy_table_matmul_accepts_primitive_arrow_numeric_dtypes(
-    arrow_type: pa.DataType,
+    column_dtype: type[np.generic],
     weight_dtype: type[np.generic],
     result_dtype: type[np.generic],
 ) -> None:
+    values = pa.array(np.array([2, 3], dtype=column_dtype))
     runtime = Runtime()
     register_numpy(runtime)
     plan = (
-        PipelineBuilder(f"numpy-table-{arrow_type}")
+        PipelineBuilder(f"numpy-table-{values.type}")
         .table_matmul("multiply", backend="numpy", columns=("value",))
         .compile_batch(runtime)
     )
 
     output = plan.execute(
         {
-            "table": Batch.from_pyarrow(
-                pa.table({"value": pa.array([2, 3], type=arrow_type)})
-            ),
+            "table": Batch.from_pyarrow(pa.table({"value": values})),
             "weights": Batch.from_array(
                 np.array([[2]], dtype=weight_dtype),
                 backend="numpy",
@@ -950,8 +949,10 @@ def test_table_matmul_validates_every_input_before_allocation(
             {
                 "table": table_batch(
                     pa.array(
-                        [1.0, 2.0],
-                        type=pa.float16() if backend == "numpy" else pa.float64(),
+                        np.array(
+                            [1.0, 2.0],
+                            dtype=np.float16 if backend == "numpy" else np.float64,
+                        )
                     )
                 ),
                 "weights": weights_batch(
@@ -1044,25 +1045,24 @@ def test_jax_table_matmul_rejects_x64_narrowing_before_allocation(
 
 
 @pytest.mark.parametrize(
-    ("arrow_type", "weight_dtype", "common_dtype", "involved_dtypes"),
+    ("column_dtype", "weight_dtype", "common_dtype", "involved_dtypes"),
     [
-        (pa.float16(), "float16", "float16", "float16, float16"),
-        (pa.int8(), "bfloat16", "bfloat16", "int8, bfloat16"),
+        (np.float16, "float16", "float16", "float16, float16"),
+        (np.int8, "bfloat16", "bfloat16", "int8, bfloat16"),
     ],
 )
 def test_jax_table_matmul_rejects_unsupported_staging_dtype_before_allocation(
     monkeypatch: pytest.MonkeyPatch,
-    arrow_type: pa.DataType,
+    column_dtype: type[np.generic],
     weight_dtype: str,
     common_dtype: str,
     involved_dtypes: str,
 ) -> None:
     jnp = pytest.importorskip("jax.numpy")
     provider = array_module._TableMatmulProvider("jax", jnp)
+    values = pa.array(np.array([1], dtype=column_dtype))
     inputs = {
-        "table": Batch.from_pyarrow(
-            pa.table({"value": pa.array([1], type=arrow_type)})
-        ),
+        "table": Batch.from_pyarrow(pa.table({"value": values})),
         "weights": Batch.from_array(
             jnp.asarray([[1]], dtype=jnp.dtype(weight_dtype)),
             backend="jax",

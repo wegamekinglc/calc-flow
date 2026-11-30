@@ -69,10 +69,19 @@ instructions in at least one designated P2/P4 numeric loop.
 ## Python dependency metadata
 
 `[project.dependencies]` in `pyproject.toml` supplies each wheel's runtime
-`Requires-Dist` metadata. The default Python dependencies are `pyarrow` and
-`typing-extensions`; NumPy and JAX are optional extras, and Maturin is a build
-requirement rather than a wheel runtime dependency. Project-document validation
-uses the native Rust runtime and does not require Pydantic.
+`Requires-Dist` metadata. CPython 3.9–3.11 supports PyArrow 12.0.1.
+For an environment using PyArrow 12.0.1, install it with
+`numpy>=1.26.4,<2` to match the NumPy ABI used by those wheels.
+NumPy extras permit NumPy 2 on these interpreters with compatible PyArrow
+versions. CPython 3.12+ requires PyArrow 24.x and uses NumPy 2.0 or later
+when an extra requests NumPy. JAX remains optional. Maturin is a build
+requirement, and native project-document validation runs without Pydantic.
+
+On affected PyArrow releases, importing `calc_flow` applies Apache's
+`pyarrow-hotfix` for CVE-2023-47248. Import Calc Flow before using those
+PyArrow releases to read untrusted IPC, Feather, or Parquet files. Calc
+Flow's file connectors and checkpoint readers use Rust. The optional
+Python DataFusion 55 benchmark comparator requires PyArrow 16 or later.
 
 After changing these declarations, regenerate `benchmarks/requirements.lock`
 with the workflow's compile command and review the separately maintained

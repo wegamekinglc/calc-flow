@@ -16,9 +16,7 @@ use pyo3::{
     intern,
     prelude::*,
     sync::PyOnceLock,
-    types::{
-        PyAny, PyBool, PyCFunction, PyCapsule, PyDict, PyDictMethods, PyList, PyTuple, PyType,
-    },
+    types::{PyAny, PyBool, PyCFunction, PyDict, PyDictMethods, PyList, PyTuple, PyType},
 };
 
 use crate::{
@@ -295,11 +293,8 @@ fn source_schema(value: &Bound<'_, PyDict>) -> PyResult<calc_flow::SourceSchema>
     if schema.is_none() {
         return Ok(calc_flow::SourceSchema::DynamicOrUnknown);
     }
-    let capsule = schema
-        .call_method0("__arrow_c_schema__")?
-        .cast_into::<PyCapsule>()?;
-    let schema = pyo3_arrow::PySchema::from_arrow_pycapsule(&capsule)?;
-    Ok(calc_flow::SourceSchema::Exact(schema.into()))
+    let schema = schema.extract::<crate::arrow_compat::ArrowSchema>()?;
+    Ok(calc_flow::SourceSchema::Exact(schema.into_inner()))
 }
 
 fn native_watermarks(value: &Bound<'_, PyDict>) -> PyResult<calc_flow::NativeWatermarkCapability> {

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 import calc_flow.array as cfa
@@ -54,15 +55,7 @@ def test_native_numpy_snapshot_is_owned_and_deeply_readonly(dtype: str) -> None:
         array.shape = (2, 2)
 
 
-def test_native_valid_numpy_export_avoids_python_arrow_roundtrip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import calc_flow._native_array as native_array
-
-    def unexpected_roundtrip(*args: object) -> None:
-        raise AssertionError(f"unexpected Python Arrow conversion: {args}")
-
-    monkeypatch.setattr(native_array, "_to_numpy", unexpected_roundtrip)
+def test_native_valid_numpy_export_preserves_shape_and_dtype() -> None:
     for shape in ((4,), (2, 2), ()):
         for dtype in (np.float32, np.float64):
             expected = np.arange(np.prod(shape, dtype=int), dtype=dtype).reshape(shape)
@@ -77,6 +70,42 @@ def test_native_valid_numpy_export_avoids_python_arrow_roundtrip(
             assert isinstance(result, bytes)
     sliced = cfa.from_arrow(pa.array([1.0, 2.0, 3.0, 4.0]).slice(1, 2))
     np.testing.assert_array_equal(sliced.to_numpy(), [2.0, 3.0])
+
+
+@pytest.mark.parametrize(
+    "values,fill,expected",
+    [
+        ([1.0, -0.0], None, [1.0, -0.0]),
+        ([1.0, -0.0], 5, [1.0, -0.0]),
+        ([1.0, None], -0.0, [1.0, -0.0]),
+        ([True, False], None, [True, False]),
+        ([True, None], 0, [True, False]),
+    ],
+)
+def test_native_numpy_export_avoids_python_arrow_calls(
+    values: list[float | bool | None],
+    fill: float | bool | None,
+    expected: list[float | bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = pa.array([values[0], *values]).slice(1)
+    array = cfa.from_arrow(source, shape=(1, len(values)))
+
+    def unexpected_kernel(name: str, *args: object, **kwargs: object) -> None:
+        raise AssertionError(f"unexpected Python PyArrow kernel: {name}")
+
+    def unexpected_export(*args: object, **kwargs: object) -> None:
+        raise AssertionError("unexpected Python PyArrow export")
+
+    monkeypatch.setattr(pc, "call_function", unexpected_kernel)
+    if source.null_count == 0:
+        monkeypatch.setattr(pa, "array", unexpected_export)
+    result = array.to_numpy(fill_value=fill)
+
+    np.testing.assert_array_equal(result, [expected])
+    assert result.dtype == np.dtype(array.dtype)
+    if array.dtype != "bool":
+        assert np.signbit(result[0, 1])
 
 
 def test_native_arrow_slice_preserves_nulls_and_shares_buffers() -> None:
@@ -124,6 +153,53 @@ def test_native_boolean_arrow_owner_preserves_mask_without_float_coercion() -> N
         result.setflags(write=True)
     with pytest.raises(ConfigError, match="input.dtype"):
         cfa.sum(array)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64", "bool"])
+def test_native_numpy_export_fills_sliced_bitmap_blocks(dtype: str) -> None:
+    offset, length = 13, 70
+    index = np.arange(offset + length + 7)
+    nulls = (index % 3 == 0) | (index % 7 == 0)
+    values = (index % 2 == 0) if dtype == "bool" else (-index).astype(dtype)
+    arrow = pa.array(values, mask=nulls).slice(offset, length)
+    array = cfa.from_arrow(arrow, shape=(7, 10))
+    fill = True if dtype == "bool" else -0.0
+    expected = values[offset : offset + length].copy()
+    expected[nulls[offset : offset + length]] = fill
+
+    with pytest.raises(ValueError, match="explicit numeric fill_value"):
+        array.to_numpy()
+    result = array.to_numpy(fill_value=fill)
+    np.testing.assert_array_equal(result, expected.reshape(array.shape))
+    assert result.dtype == values.dtype
+    assert arrow.null_count == np.count_nonzero(nulls[offset : offset + length])
+    if dtype != "bool":
+        assert np.signbit(result).all()
+    while isinstance(result, np.ndarray):
+        with pytest.raises(ValueError):
+            result.setflags(write=True)
+        result = result.base
+    assert isinstance(result, bytes)
+
+
+def test_native_numpy_export_validates_and_casts_fill_values() -> None:
+    floats = cfa.from_arrow(pa.array([None, 1], type=pa.float32()))
+    with pytest.raises(TypeError, match="fill_value must be numeric"):
+        floats.to_numpy(fill_value=True)
+    with pytest.warns(RuntimeWarning, match="overflow"):
+        np.testing.assert_array_equal(floats.to_numpy(fill_value=1e100), [np.inf, 1])
+    with pytest.raises(OverflowError):
+        floats.to_numpy(fill_value=10**500)
+
+    valid = cfa.from_arrow(pa.array([2], type=pa.float32()))
+    with pytest.raises(TypeError, match="fill_value must be numeric"):
+        valid.to_numpy(fill_value="unused")
+    np.testing.assert_array_equal(valid.to_numpy(fill_value=10**500), [2])
+
+    booleans = cfa.from_arrow(pa.array([None, False]))
+    np.testing.assert_array_equal(
+        booleans.to_numpy(fill_value=float("nan")), [True, False]
+    )
 
 
 def test_native_conversions_reject_wrong_dtype_rank_and_shape() -> None:
@@ -306,9 +382,10 @@ def test_native_rolling_mean_preserves_row_window_and_rejects_removed_profile() 
 def test_native_arrow_path_does_not_import_optional_array_backends() -> None:
     program = """
 import sys
+backends = ('numpy', 'jax') if sys.version_info >= (3, 12) else ('jax',)
 class WithoutBackends:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in ('numpy', 'jax'):
+        if fullname.split('.')[0] in backends:
             raise ImportError('optional backend deliberately unavailable')
 sys.meta_path.insert(0, WithoutBackends())
 import pyarrow as pa
@@ -316,11 +393,7 @@ import calc_flow.array as cfa
 array = cfa.from_arrow(pa.array([1., None], type=pa.float64()))
 assert array.to_arrow().to_pylist() == [1., None]
 assert cfa.sum(array, skip_nulls=True).to_arrow().to_pylist() == [1.]
-assert not any(name == 'jax' or name.startswith('jax.') for name in sys.modules)
-assert not any(
-    name == 'numpy' or name.startswith('numpy.')
-    for name in sys.modules
-)
+assert not any(name.split('.')[0] in backends for name in sys.modules)
 """
     # The interpreter and source are test-owned; no shell or caller input is used.
     subprocess.run(  # noqa: E501  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit

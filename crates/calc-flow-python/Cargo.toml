@@ -25,6 +25,9 @@ connector-http = ["dep:calc-flow-connectors", "calc-flow-connectors/http"]
 connector-websocket = ["dep:calc-flow-connectors", "calc-flow-connectors/websocket"]
 
 [dependencies]
+arrow-array = { version = "=59.2.0", features = ["ffi"] }
+# Later arrow-pyarrow releases require PyO3 0.29.
+arrow-pyarrow = "=59.0.0"
 async-trait.workspace = true
 calc-flow = { path = "../calc-flow", version = "=2026.11.29" }
 calc-flow-connectors = { path = "../calc-flow-connectors", version = "=2026.11.29", default-features = false, optional = true }
