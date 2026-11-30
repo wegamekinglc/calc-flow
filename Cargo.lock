@@ -650,6 +650,7 @@ dependencies = [
 name = "calc-flow-python"
 version = "2026.11.29"
 dependencies = [
+ "arrow-array",
  "arrow-pyarrow",
  "async-trait",
  "calc-flow",

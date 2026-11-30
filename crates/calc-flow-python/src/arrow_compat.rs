@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use arrow_array::ffi_stream::ArrowArrayStreamReader;
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow, ToPyArrow};
 use datafusion::arrow::{
     array::{ArrayData, ArrayRef, make_array},
@@ -62,7 +63,12 @@ fn import_legacy_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, 
     } else {
         return Err(table_type_error());
     };
-    arrow_pyarrow::Table::from_pyarrow_bound(&reader).map(arrow_pyarrow::Table::into_inner)
+    let reader = ArrowArrayStreamReader::from_pyarrow_bound(&reader)?;
+    let schema = reader.schema();
+    let batches = reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| PyTypeError::new_err(error.to_string()))?;
+    PyTable::try_new(batches, schema).map(PyTable::into_inner)
 }
 
 pub(crate) fn export_table(

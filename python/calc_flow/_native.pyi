@@ -235,7 +235,7 @@ class _ExecutionCancellation(Protocol):
 class Batch:
     @staticmethod
     def from_pyarrow(
-        table: _ArrowCStream,
+        table: pa.Table | pa.RecordBatch | pa.RecordBatchReader | _ArrowCStream,
         metadata: Mapping[str, object] | None = None,
         *,
         active_entities: int | None = None,

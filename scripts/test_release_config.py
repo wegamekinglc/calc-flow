@@ -860,12 +860,12 @@ class ReleaseConfigTests(unittest.TestCase):
             "pyarrow>=12.0.1,<22; python_version < '3.10'",
             "pyarrow>=12.0.1,<25; python_version >= '3.10' and python_version < '3.12'",
             "pyarrow>=24.0.0,<25; python_version >= '3.12'",
-            "numpy>=1.26.4,<2; python_version < '3.12'",
             "pyarrow-hotfix>=0.7,<1; python_version < '3.12'",
         )
         for requirement in requirements:
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, project["dependencies"])
+        self.assertFalse(any(r.startswith("numpy") for r in project["dependencies"]))
         for extra in ("numpy", "array", "benchmark", "dev"):
             with self.subTest(extra=extra):
                 self.assertEqual(
@@ -874,7 +874,10 @@ class ReleaseConfigTests(unittest.TestCase):
                         for r in project["optional-dependencies"][extra]
                         if r.startswith("numpy")
                     ],
-                    ["numpy>=2.0.0; python_version >= '3.12'"],
+                    [
+                        "numpy>=1.26.4; python_version < '3.12'",
+                        "numpy>=2.0.0; python_version >= '3.12'",
+                    ],
                 )
 
     def test_final_release_error_docs_do_not_claim_alpha_status(self) -> None:

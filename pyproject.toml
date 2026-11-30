@@ -10,8 +10,6 @@ dependencies = [
     "pyarrow>=12.0.1,<22; python_version < '3.10'",
     "pyarrow>=12.0.1,<25; python_version >= '3.10' and python_version < '3.12'",
     "pyarrow>=24.0.0,<25; python_version >= '3.12'",
-    # PyArrow 12–15 wheels require the NumPy 1.x ABI.
-    "numpy>=1.26.4,<2; python_version < '3.12'",
     "pyarrow-hotfix>=0.7,<1; python_version < '3.12'",
     "typing-extensions>=4.12",
 ]
@@ -20,13 +18,22 @@ dependencies = [
 Repository = "https://github.com/wegamekinglc/calc-flow"
 
 [project.optional-dependencies]
-numpy = ["numpy>=2.0.0; python_version >= '3.12'"]
+numpy = [
+    "numpy>=1.26.4; python_version < '3.12'",
+    "numpy>=2.0.0; python_version >= '3.12'",
+]
 jax = ["jax>=0.4.30,<0.4.31; python_version < '3.10'", "jax>=0.4; python_version >= '3.10'"]
-array = ["jax>=0.4.30,<0.4.31; python_version < '3.10'", "jax>=0.4; python_version >= '3.10'", "numpy>=2.0.0; python_version >= '3.12'"]
+array = [
+    "jax>=0.4.30,<0.4.31; python_version < '3.10'",
+    "jax>=0.4; python_version >= '3.10'",
+    "numpy>=1.26.4; python_version < '3.12'",
+    "numpy>=2.0.0; python_version >= '3.12'",
+]
 benchmark = [
     "TA-Lib==0.7.1",
     "datafusion==55.0.0; python_version >= '3.10'",
     "jax>=0.4",
+    "numpy>=1.26.4; python_version < '3.12'",
     "numpy>=2.0.0; python_version >= '3.12'",
     "polars>=2.0,<3; python_version >= '3.10'",
     "psutil>=6.1",
@@ -37,6 +44,7 @@ benchmark = [
 dev = [
     "jax>=0.4",
     "maturin>=1.14.1,<2.0",
+    "numpy>=1.26.4; python_version < '3.12'",
     "numpy>=2.0.0; python_version >= '3.12'",
     "psutil>=6.1",
     "py-cpuinfo>=9",

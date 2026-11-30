@@ -69,11 +69,13 @@ instructions in at least one designated P2/P4 numeric loop.
 ## Python dependency metadata
 
 `[project.dependencies]` in `pyproject.toml` supplies each wheel's runtime
-`Requires-Dist` metadata. CPython 3.9–3.11 supports PyArrow 12.0.1 and uses
-NumPy 1.26.4 or later within the 1.x series for the older PyArrow wheels.
-CPython 3.12+ requires PyArrow 24.x and uses NumPy 2.0 or later when an extra
-requests NumPy. JAX remains optional. Maturin is a build requirement, and native
-project-document validation runs without Pydantic.
+`Requires-Dist` metadata. CPython 3.9–3.11 supports PyArrow 12.0.1.
+For an environment using PyArrow 12.0.1, install it with
+`numpy>=1.26.4,<2` to match the NumPy ABI used by those wheels.
+NumPy extras permit NumPy 2 on these interpreters with compatible PyArrow
+versions. CPython 3.12+ requires PyArrow 24.x and uses NumPy 2.0 or later
+when an extra requests NumPy. JAX remains optional. Maturin is a build
+requirement, and native project-document validation runs without Pydantic.
 
 On affected PyArrow releases, importing `calc_flow` applies Apache's
 `pyarrow-hotfix` for CVE-2023-47248. Import Calc Flow before using those
