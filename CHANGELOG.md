@@ -7,6 +7,18 @@ the [documentation index](docs/README.md).
 Entries describe the state at their date, including superseded decisions and
 measurements. Use the current guides for supported behavior.
 
+## 2026-12
+
+- 2026-12-01: Prepare the aligned `calc-flow` and portable
+  `calc-flow-python` 2026.12.1 releases. Python `RunOptions` and the
+  Rust run options unify execution settings across batch and streaming.
+  `NativeArray.to_numpy()` exports through the native binding.
+  Python 3.9–3.11 support PyArrow 12.0.1 with compatible NumPy and apply
+  `pyarrow-hotfix` on affected PyArrow versions. Streaming morsel workers
+  now receive cancellation notifications even when cancellation races
+  with a waiter. See the [Python API](docs/python-api.md),
+  [Rust API](docs/rust-api.md), and [Python release guide](docs/python-release.md).
+
 ## 2026-11
 
 - 2026-11-29: Prepare the portable Python release with one `cp39-abi3` and

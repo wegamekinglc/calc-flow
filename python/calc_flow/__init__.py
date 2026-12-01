@@ -177,7 +177,7 @@ from calc_flow.symbolic.query_analysis import (
     UpdateSemantics,
 )
 
-__version__ = "2026.11.29"
+__version__ = "2026.12.1"
 Batch = _native.Batch
 ExecutionOptions = _native.ExecutionOptions
 ProviderContext = _native.ProviderContext

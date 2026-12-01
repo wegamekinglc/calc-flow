@@ -37,7 +37,7 @@ It requires no NumPy/JAX provider or optional array backend. Run it with
 ## Notebook
 
 Open the [DataFusion quickstart](notebooks/datafusion_quickstart.ipynb) in
-Jupyter with `calc-flow-python==2026.11.29` installed in that kernel's
+Jupyter with `calc-flow-python==2026.12.1` installed in that kernel's
 environment. It calculates gross order totals, filters them with SQL, and
 collects a named output from a reusable `Program`. It uses top-level `await`
 in the running IPython event loop. The synchronous script counterpart is

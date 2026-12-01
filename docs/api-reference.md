@@ -5,7 +5,7 @@
 Python is the application API. Rust implements the internal runtime and exposes
 extension interfaces.
 
-The `2026.11.29` releases match the APIs documented here. See
+The `2026.12.1` releases match the APIs documented here. See
 [Python installation](getting-started.md#install-published-packages) and
 [Rust installation](../crates/calc-flow/README.md#install).
 Published package versions can lag a newer checkout. Use the
@@ -14,8 +14,8 @@ unreleased APIs.
 
 | Surface    | Package or path                | Purpose                                    |
 |------------|--------------------------------|--------------------------------------------|
-| Python API | `calc-flow-python==2026.11.29` | Expressions, Arrow execution, integrations |
-| Rust core  | `calc-flow = "2026.11.29"`     | Internal runtime and extension contracts   |
+| Python API | `calc-flow-python==2026.12.1`  | Expressions, Arrow execution, integrations |
+| Rust core  | `calc-flow = "2026.12.1"`      | Internal runtime and extension contracts   |
 
 For examples and lifecycle detail, see the [executable example guide](examples.md),
 [Rust runtime reference](rust-api.md), [Python API](python-api.md), and
@@ -572,7 +572,7 @@ finished, closed, or busy session.
 
 ## Version and compatibility
 
-The Rust crate and Python binding are versioned `2026.11.29` in this checkout.
+The Rust crate and Python binding are versioned `2026.12.1` in this checkout.
 Project format version `3` governs serialized projects. Managed runner and
 durable session checkpoints use manifest version `4` with `job_kind="runner"`
 or `job_kind="session"`.

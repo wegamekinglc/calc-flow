@@ -17,7 +17,7 @@ repository.
 ## Install
 
 Install the portable Python package on CPython 3.9 or newer. The examples
-target [calc-flow-python 2026.11.29](https://pypi.org/project/calc-flow-python/2026.11.29/).
+target [calc-flow-python 2026.12.1](https://pypi.org/project/calc-flow-python/2026.12.1/).
 
 ```bash
 uv add calc-flow-python
@@ -107,7 +107,7 @@ The [Rust runtime reference](docs/rust-api.md) and
 extension work. The `calc-flow` crate's exports remain available to those users.
 
 For native applications, see the [Rust installation and quickstart](crates/calc-flow/README.md).
-Use the current source checkout or [calc-flow 2026.11.29 on crates.io](https://crates.io/crates/calc-flow/2026.11.29).
+Use the current source checkout or [calc-flow 2026.12.1 on crates.io](https://crates.io/crates/calc-flow/2026.12.1).
 The [Rust release guide](docs/rust-release.md) covers packaging, external
 consumers, and the registry dependency audit.
 
