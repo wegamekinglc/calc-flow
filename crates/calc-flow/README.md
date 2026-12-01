@@ -8,7 +8,7 @@ interpreter.
 
 ## Install
 
-Use Rust 1.94.0 or newer. This checkout's shared version is `2026.11.29`.
+Use Rust 1.94.0 or newer. This checkout's shared version is `2026.12.1`.
 
 ### Use the current source checkout
 
@@ -43,11 +43,11 @@ as the application's `src/main.rs`.
 ### Use a published registry version
 
 To run the calculation below against the published crate, use
-[calc-flow 2026.11.29 on crates.io](https://crates.io/crates/calc-flow/2026.11.29).
+[calc-flow 2026.12.1 on crates.io](https://crates.io/crates/calc-flow/2026.12.1).
 
 ```toml
 [dependencies]
-calc-flow = "=2026.11.29"
+calc-flow = "=2026.12.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
