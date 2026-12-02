@@ -31,6 +31,7 @@ use crate::{
 };
 
 pub(in crate::state) const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const NUMERIC_GROUP_FIELDS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -565,6 +566,13 @@ fn layout7_snapshots(
     let mut numeric = Vec::new();
     for (_, group, row, _) in ordered {
         let row = layout7_row(&lineage.partitions[group], *row)?;
+        if row.numeric.len() != schema.numeric_windows.len() {
+            return Err(mismatch(format!(
+                "Rolling page numeric window count {} differs from the prepared count {}",
+                row.numeric.len(),
+                schema.numeric_windows.len()
+            )));
+        }
         counters.push(row.counter);
         values.extend(row.values);
         offsets.push(values.len());
@@ -752,9 +760,7 @@ fn page_payload(page: &PageRef) -> ArrowPayload {
             metadata.insert("len".into(), page.value.ring.len.to_string());
             metadata.insert("capacity".into(), page.value.ring.capacity().to_string());
             if let Some(numeric) = &page.value.numeric {
-                for value in numeric {
-                    metadata.extend(numeric_metadata(&value.layout7()));
-                }
+                write_numeric_groups(&mut metadata, numeric);
             }
             (
                 vec![Field::new(
@@ -802,6 +808,21 @@ fn page_metadata(page: &PageRef) -> HashMap<String, String> {
         }
     }
     metadata
+}
+
+fn write_numeric_groups(metadata: &mut HashMap<String, String>, numeric: &[NumericAccumulator]) {
+    if let [value] = numeric {
+        metadata.extend(numeric_metadata(&value.layout7()));
+        return;
+    }
+    metadata.insert("numeric_count".into(), numeric.len().to_string());
+    for (index, value) in numeric.iter().enumerate() {
+        metadata.extend(
+            numeric_metadata(&value.layout7())
+                .into_iter()
+                .map(|(key, value)| (format!("numeric.{index}.{key}"), value)),
+        );
+    }
 }
 
 fn numeric_metadata(parts: &NumericAccumulatorLayout7) -> HashMap<String, String> {
@@ -1011,7 +1032,7 @@ fn decode_ring_state(
     let metadata = schema.metadata();
     let ring = decode_ring_metadata(metadata, kind, values.len())?;
     let ring = populate_ring(ring, values);
-    let numeric = decode_numeric_metadata(metadata)?.map(|value| vec![value]);
+    let numeric = decode_numeric_groups(metadata)?;
     Ok((ring, numeric))
 }
 
@@ -1142,6 +1163,59 @@ fn decode_value_log(record: &RecordBatch, entry: &PageEntry) -> Result<PageRef> 
             },
         ),
     })
+}
+
+fn decode_numeric_groups(
+    metadata: &HashMap<String, String>,
+) -> Result<Option<Vec<NumericAccumulator>>> {
+    if !metadata.contains_key("numeric_count") {
+        return Ok(decode_numeric_metadata(metadata)?.map(|value| vec![value]));
+    }
+    let count: usize = parse_metadata(metadata, "numeric_count")?;
+    if count < 2
+        || count > metadata.len() / NUMERIC_GROUP_FIELDS
+        || metadata.contains_key("valid_count")
+    {
+        return Err(mismatch("numeric page group count is invalid".into()));
+    }
+    numeric_group_fields(metadata, count)?
+        .iter()
+        .map(decode_numeric_group)
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn numeric_group_fields(
+    metadata: &HashMap<String, String>,
+    count: usize,
+) -> Result<Vec<HashMap<String, String>>> {
+    let mut groups = vec![HashMap::new(); count];
+    for (key, value) in metadata {
+        let Some(key) = key.strip_prefix("numeric.") else {
+            continue;
+        };
+        let (index, key) = key
+            .split_once('.')
+            .ok_or_else(|| mismatch("numeric page group field is invalid".into()))?;
+        let index = index
+            .parse::<usize>()
+            .map_err(|_| mismatch("numeric page group index is invalid".into()))?;
+        let group = groups
+            .get_mut(index)
+            .ok_or_else(|| mismatch("numeric page group index exceeds its count".into()))?;
+        if group.insert(key.to_owned(), value.clone()).is_some() {
+            return Err(mismatch("numeric page group field is duplicated".into()));
+        }
+    }
+    Ok(groups)
+}
+
+fn decode_numeric_group(metadata: &HashMap<String, String>) -> Result<NumericAccumulator> {
+    if metadata.len() != NUMERIC_GROUP_FIELDS {
+        return Err(mismatch("numeric page group fields are incomplete".into()));
+    }
+    decode_numeric_metadata(metadata)?
+        .ok_or_else(|| mismatch("numeric page group is missing its accumulator".into()))
 }
 
 fn decode_numeric_metadata(
@@ -1345,6 +1419,76 @@ mod tests {
             source.canonical_state_for_test()
         );
         assert_eq!(store.stats().recovery_hashes, 6);
+    }
+
+    #[tokio::test]
+    async fn native_ring_page_restores_both_numeric_windows() {
+        fn dual_schema() -> StateTable {
+            let mut table = schema();
+            table.add_numeric_window(0, 5);
+            table
+        }
+
+        let mut source = dual_schema();
+        let key = super::super::EntityKey::new(b"a".to_vec());
+        source.begin().unwrap();
+        let entity = source.resolve_or_append(key).unwrap();
+        for value in [Some(2.0), Some(-1.0), None, Some(7.0), Some(3.0)] {
+            source.push_numeric_rows(0, entity, value).unwrap();
+        }
+        source.set_u64(0, entity, 5).unwrap();
+        source.commit().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(temporary.path().join("lineage"));
+        let persisted = V4TableCapture::new(source.freeze(7).unwrap(), None)
+            .persist(&mut store, &manifest())
+            .await
+            .unwrap();
+
+        let stored_manifest = V4Store::read_manifest(&persisted.manifest_path).unwrap();
+        let mut restored = dual_schema();
+        let snapshot = restore_table_v4(&mut store, &restored, &stored_manifest)
+            .await
+            .expect("the page must contain an accumulator for each window");
+        restored.restore(snapshot).unwrap();
+        assert_eq!(
+            restored.canonical_state_for_test(),
+            source.canonical_state_for_test()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_ring_page_rejects_incompatible_numeric_window_count() {
+        let mut source = schema();
+        source.add_numeric_window(0, 5);
+        source.begin().unwrap();
+        let entity = source
+            .resolve_or_append(super::super::EntityKey::new(b"a".to_vec()))
+            .unwrap();
+        source.push_numeric_rows(0, entity, Some(1.0)).unwrap();
+        source.set_u64(0, entity, 1).unwrap();
+        source.commit().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(temporary.path().join("lineage"));
+        let persisted = V4TableCapture::new(source.freeze(7).unwrap(), None)
+            .persist(&mut store, &manifest())
+            .await
+            .unwrap();
+        let stored_manifest = V4Store::read_manifest(&persisted.manifest_path).unwrap();
+
+        let mut target = schema();
+        target.add_numeric_window(0, 3);
+        target.add_numeric_window(0, 5);
+        let error = restore_table_v4(&mut store, &target, &stored_manifest)
+            .await
+            .err()
+            .expect("a two-window checkpoint cannot supply a three-window table");
+        assert!(matches!(
+            error,
+            crate::CalcFlowError::CheckpointMismatch { message }
+                if message.contains("numeric window count")
+        ));
+        assert_eq!(target.entity_count(), 0);
     }
 
     #[tokio::test]
