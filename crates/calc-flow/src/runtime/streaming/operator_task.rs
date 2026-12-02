@@ -1944,6 +1944,7 @@ async fn capture_operator_checkpoint_inner(
     };
     let snapshot =
         encode_operator_snapshot(inputs, input_progress, snapshot, capture_credit.as_ref())?;
+    let (snapshot, native) = capture_sql_pages(&inputs.operator, snapshot, native)?;
     let (snapshot, native) = encode_native_checkpoint_metadata(snapshot, native)?;
     let native_bytes = native
         .as_ref()
@@ -1982,6 +1983,21 @@ async fn capture_operator_checkpoint_inner(
         capture_credit,
         reservation,
     })
+}
+
+fn capture_sql_pages(
+    operator: &CompiledStreamOperator,
+    mut snapshot: crate::OperatorStateSnapshot,
+    native: Option<ManagedOperatorCapture>,
+) -> Result<(crate::OperatorStateSnapshot, Option<ManagedOperatorCapture>)> {
+    let (CompiledStreamOperator::Sql(sql), None) = (operator, native.as_ref()) else {
+        return Ok((snapshot, native));
+    };
+    let Some(capture) = sql.capture_compact_pages(&snapshot)? else {
+        return Ok((snapshot, None));
+    };
+    snapshot.segments.clear();
+    Ok((snapshot, Some(ManagedOperatorCapture::CompactSql(capture))))
 }
 
 fn encode_native_checkpoint_metadata(

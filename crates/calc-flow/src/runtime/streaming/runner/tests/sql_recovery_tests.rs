@@ -2,6 +2,7 @@ mod queued_stop;
 
 mod managed_capture;
 mod ordered_last;
+mod paged_sum;
 
 use super::*;
 use crate::runtime::streaming::progress::WatermarkPolicy;

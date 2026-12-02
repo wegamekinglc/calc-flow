@@ -3,14 +3,17 @@
 use datafusion::sql::{
     parser::Statement as DFStatement,
     sqlparser::ast::{
-        Expr, Function, GroupByExpr, Ident, LimitClause, OrderByExpr, OrderByKind, Query, Select,
-        SelectItem, SetExpr, Statement, Value,
+        Expr, GroupByExpr, Ident, LimitClause, OrderByExpr, OrderByKind, Query, Select, SelectItem,
+        SetExpr, Statement, Value,
     },
 };
 
 use crate::{
     NullPlacement, QueryOrderingFacts, QueryRowOrder, QuerySortKey, QueryTieOrder, SortDirection,
-    expression::{parse_select_query, row_local_statement, simple_query},
+    expression::{
+        parse_select_query, projection_expression as expression, row_local_statement,
+        simple_aggregate_function, simple_query,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,13 +206,6 @@ fn positive_limit(limit: &LimitClause) -> bool {
         && matches!(&value.value, Value::Number(number, _) if number.parse::<u64>().is_ok_and(|value| value > 0))
 }
 
-fn expression(item: &SelectItem) -> Option<&Expr> {
-    match item {
-        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
-        _ => None,
-    }
-}
-
 fn simple_aggregate(select: &Select) -> bool {
     let GroupByExpr::Expressions(groups, modifiers) = &select.group_by else {
         return false;
@@ -227,16 +223,6 @@ fn simple_aggregate_item(item: &SelectItem) -> bool {
         Some(Expr::Function(function)) => simple_aggregate_function(function),
         _ => false,
     }
-}
-
-fn simple_aggregate_function(function: &Function) -> bool {
-    function.over.is_none()
-        && function.filter.is_none()
-        && function.within_group.is_empty()
-        && matches!(
-            function.name.to_string().to_ascii_lowercase().as_str(),
-            "sum" | "count" | "min" | "max" | "avg"
-        )
 }
 
 fn order_keys(

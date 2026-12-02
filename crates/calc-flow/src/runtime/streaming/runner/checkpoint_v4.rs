@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use chrono::Utc;
@@ -15,8 +15,9 @@ use crate::runtime::streaming::morsel_pool::{
 };
 use crate::state::v4::{
     EncodedObject, JobKind, NewObject, ObjectPayload, OpaqueObject, OperatorV4, SinkV4, SourceV4,
-    V4Handle, V4InflightBudget, V4Manifest, V4OpaqueAdapter, V4Store, encode_object, encode_opaque,
-    manifest_fingerprint,
+    V4Handle, V4InflightBudget, V4Manifest, V4OpaqueAdapter, V4Store,
+    compact_sql::load_compact_sql_pages,
+    encode_object, encode_opaque, manifest_fingerprint,
     native::{ManagedOperatorCapture, V4ObjectStore, load_native, persist_native},
 };
 use crate::state::{
@@ -181,6 +182,10 @@ impl V4ObjectStore for ManagedNativeStore<'_> {
         self.store.record_carried(count);
     }
 
+    fn compact_sql_root(&self) -> Option<&Path> {
+        Some(self.store.root())
+    }
+
     fn read_epoch_manifest(&self, epoch: u64) -> Result<Option<V4Manifest>> {
         self.store.read_epoch_manifest(epoch)
     }
@@ -194,6 +199,53 @@ fn store_root(checkpoint: &OpenedCheckpointRuntime) -> PathBuf {
     checkpoint.manifest_root.join("lineage")
 }
 
+enum PageRestoreLayout {
+    Standard,
+    Rolling(Option<usize>),
+    CompactSql(bool),
+}
+
+impl PageRestoreLayout {
+    fn prepare(operator: &CompiledStreamOperator) -> Self {
+        match operator {
+            CompiledStreamOperator::Rolling(rolling) => {
+                Self::Rolling(rolling.paged_checkpoint_window())
+            }
+            CompiledStreamOperator::Sql(sql) => {
+                Self::CompactSql(sql.supports_compact_page_checkpoint())
+            }
+            _ => Self::Standard,
+        }
+    }
+
+    fn load(
+        self,
+        store: &mut V4Store,
+        manifest: &V4Manifest,
+        operator_id: &str,
+        budget: &V4InflightBudget,
+    ) -> Result<OperatorStateSnapshot> {
+        match self {
+            Self::Rolling(Some(window)) => {
+                load_rolling_pages(store, manifest, operator_id, window, budget)
+            }
+            Self::Rolling(None) => Err(CalcFlowError::CheckpointMismatch {
+                message: format!("Rolling operator {operator_id:?} has no native page layout"),
+            }),
+            Self::CompactSql(true) => {
+                let (snapshot, layout) =
+                    load_compact_sql_pages(store, manifest, operator_id, budget)?;
+                crate::SqlOperator::validate_compact_page_layout(&snapshot, layout)?;
+                Ok(snapshot)
+            }
+            Self::CompactSql(false) => Err(CalcFlowError::CheckpointMismatch {
+                message: format!("SQL operator {operator_id:?} has no compact page layout"),
+            }),
+            Self::Standard => load_native(store, manifest, operator_id),
+        }
+    }
+}
+
 pub(super) async fn load_snapshots<'a>(
     checkpoint: &OpenedCheckpointRuntime,
     manifest: &V4Manifest,
@@ -201,39 +253,30 @@ pub(super) async fn load_snapshots<'a>(
 ) -> Result<BTreeMap<String, OperatorStateSnapshot>> {
     let root = store_root(checkpoint);
     let manifest = manifest.clone();
-    let windows = nodes
+    let layouts = nodes
         .into_iter()
         .map(|node| {
-            let rolling_window = match &node.operator {
-                CompiledStreamOperator::Rolling(rolling) => Some(rolling.paged_checkpoint_window()),
-                _ => None,
-            };
-            (node.operator_id.as_str().to_owned(), rolling_window)
+            (
+                node.operator_id.as_str().to_owned(),
+                PageRestoreLayout::prepare(&node.operator),
+            )
         })
         .collect::<Vec<_>>();
     let budget = V4InflightBudget::new(checkpoint.config.checkpoint_inflight_max_bytes);
     tokio::task::spawn_blocking(move || {
         let mut store = V4Store::new(root);
-        windows
+        layouts
             .into_iter()
-            .map(|(operator_id, rolling_window)| {
+            .map(|(operator_id, layout)| {
                 let operator = manifest.operators.get(&operator_id).ok_or_else(|| {
                     CalcFlowError::CheckpointMismatch {
                         message: format!("checkpoint lacks state for operator {operator_id:?}"),
                     }
                 })?;
                 let snapshot = match operator {
-                    OperatorV4::Table { .. } => match rolling_window {
-                        Some(Some(window)) => {
-                            load_rolling_pages(&mut store, &manifest, &operator_id, window, &budget)
-                        }
-                        Some(None) => Err(CalcFlowError::CheckpointMismatch {
-                            message: format!(
-                                "Rolling operator {operator_id:?} has no native page layout"
-                            ),
-                        }),
-                        None => load_native(&mut store, &manifest, &operator_id),
-                    },
+                    OperatorV4::Table { .. } => {
+                        layout.load(&mut store, &manifest, &operator_id, &budget)
+                    }
                     OperatorV4::Opaque { .. } => {
                         V4OpaqueAdapter::restore(&mut store, &manifest, &operator_id)
                     }
@@ -418,6 +461,19 @@ async fn persist_operators(
                     .await?;
                 rolling_pages.push(pages);
                 operator
+            }
+            Some(ManagedOperatorCapture::CompactSql(capture)) => {
+                let mut managed = ManagedNativeStore::new(store, job);
+                capture
+                    .persist(
+                        &mut managed,
+                        node_id,
+                        epoch,
+                        progress,
+                        output_frontier,
+                        job.checkpoint_budget(),
+                    )
+                    .await?
             }
             None => {
                 let adapter = V4OpaqueAdapter::from_snapshot(node_id, snapshot);

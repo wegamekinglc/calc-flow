@@ -2,6 +2,7 @@ mod capture;
 mod control;
 mod identity;
 mod log;
+mod paged;
 mod restore;
 mod storage;
 
