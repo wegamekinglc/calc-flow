@@ -191,3 +191,7 @@ required-features = ["file", "clickhouse"]
 [[example]]
 name = "websocket_orders"
 required-features = ["websocket"]
+
+[[example]]
+name = "native_ndjson_poc"
+required-features = ["websocket"]
