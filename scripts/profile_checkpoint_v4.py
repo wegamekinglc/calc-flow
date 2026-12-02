@@ -8,12 +8,9 @@ import json
 import math
 import os
 import platform
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -164,9 +161,9 @@ def _validate_runner_arm(
 ) -> None:
     if value.get("checkpointing") is not enabled:
         raise ValueError("runner arm mode is inconsistent")
-    if (
-        value.get("seconds") != args.seconds
-        or value.get("checkpoint_interval_ms") != args.checkpoint_ms
+    if (value.get("seconds"), value.get("checkpoint_interval_ms")) != (
+        args.seconds,
+        args.checkpoint_ms,
     ):
         raise ValueError("runner arm timing differs from its request")
     rows = value.get("sink_rows_at_cutoff")
@@ -174,39 +171,67 @@ def _validate_runner_arm(
         raise ValueError("runner arm has no delivered rows at cutoff")
     if value.get("rows_per_second") != rows / args.seconds:
         raise ValueError("runner arm has invalid throughput")
+    _validate_runner_cleanup(value, enabled=enabled)
+    _validate_runner_checkpoint(value, args, enabled=enabled)
+
+
+def _validate_runner_cleanup(value: dict[str, Any], *, enabled: bool) -> None:
     if value.get("cleanup_completed") is not True:
         raise ValueError("runner arm cleanup failed")
     objects = value.get("checkpoint_objects")
-    if type(objects) is not int or (objects <= 0 if enabled else objects != 0):
+    if type(objects) is not int or objects < 0 or (objects > 0) is not enabled:
         raise ValueError("runner arm checkpoint objects disagree with its mode")
-    epochs = value.get("epoch_values")
-    expected = args.minimum_epochs if enabled else 0
-    if (
-        not isinstance(epochs, list)
-        or len(epochs) < expected
-        or value.get("completed_nonterminal_epochs") != len(epochs)
-        or any(type(epoch) is not int or epoch <= 0 for epoch in epochs)
-        or sorted(set(epochs)) != epochs
-    ):
-        raise ValueError("runner checkpoint coverage is invalid or insufficient")
-    cutoff = (
-        value.get("status_at_cutoff", {})
-        .get("checkpoint", {})
-        .get("last_completed_epoch")
-    )
-    if enabled:
-        if type(cutoff) is not int or cutoff <= 0 or (epochs and epochs[-1] > cutoff):
-            raise ValueError("runner epoch proof exceeds the completed cutoff frontier")
-    elif epochs or cutoff is not None:
-        raise ValueError("checkpoint-off arm reported a completed epoch at cutoff")
 
 
-def _validate_runner_round(
-    value: dict[str, Any], args: argparse.Namespace, number: int
+def _runner_nonterminal_frontier(status: dict[str, Any]) -> object:
+    checkpoint = status.get("checkpoint", {})
+    sources = status.get("sources", {})
+    if checkpoint.get("terminal") is not False or len(sources) != 1:
+        raise ValueError("runner cutoff requires a nonterminal job with one source")
+    if next(iter(sources.values())).get("ended") is not False:
+        raise ValueError("runner source ended before cutoff")
+    if "last_completed_epoch" not in checkpoint:
+        raise ValueError("runner cutoff lacks a completed frontier observation")
+    return checkpoint["last_completed_epoch"]
+
+
+def _validate_retained_runner_suffix(retained: object, frontier: int) -> None:
+    if not isinstance(retained, list) or not retained:
+        raise ValueError("runner cutoff proof lacks a retained suffix")
+    start = frontier - len(retained) + 1
+    if start < 1:
+        raise ValueError("runner retained suffix starts before the first epoch")
+    for epoch, expected in zip(retained, range(start, frontier + 1), strict=True):
+        if type(epoch) is not int or epoch != expected:
+            raise ValueError(
+                "runner retained suffix disagrees with the cutoff frontier"
+            )
+
+
+def _validate_runner_checkpoint(
+    value: dict[str, Any], args: argparse.Namespace, *, enabled: bool
 ) -> None:
-    if value.get("round") != number:
-        raise ValueError("runner evidence round order differs from its request")
-    warmups = value.get("warmups", [])
+    frontier = _runner_nonterminal_frontier(value.get("status_at_cutoff", {}))
+    completed = value.get("completed_nonterminal_epochs")
+    retained = value.get("retained_nonterminal_epochs")
+    if type(completed) is not int:
+        raise ValueError("runner checkpoint coverage must be an integer")
+    if not enabled:
+        if (completed, retained, frontier) != (0, [], None):
+            raise ValueError("checkpoint-off arm reported a completed epoch at cutoff")
+        return
+    if type(frontier) is not int or not args.minimum_epochs <= frontier < 1 << 64:
+        raise ValueError("runner checkpoint coverage is invalid or insufficient")
+    if completed != frontier:
+        raise ValueError(
+            "runner checkpoint coverage disagrees with the cutoff frontier"
+        )
+    _validate_retained_runner_suffix(retained, frontier)
+
+
+def _validate_runner_warmups(
+    warmups: list[dict[str, Any]], args: argparse.Namespace
+) -> None:
     if len(warmups) != 2:
         raise ValueError("runner warmup modes differ from its request")
     for group, enabled in zip(warmups, (True, False), strict=True):
@@ -218,6 +243,14 @@ def _validate_runner_round(
             raise ValueError("runner warmup count or mode differs from its request")
         for arm in arms:
             _validate_runner_arm(arm, args, enabled=enabled)
+
+
+def _validate_runner_round(
+    value: dict[str, Any], args: argparse.Namespace, number: int
+) -> None:
+    if value.get("round") != number:
+        raise ValueError("runner evidence round order differs from its request")
+    _validate_runner_warmups(value.get("warmups", []), args)
     pairs = value.get("pairs", [])
     if len(pairs) != args.pairs:
         raise ValueError("runner pair count differs from its request")
@@ -229,11 +262,9 @@ def _validate_runner_round(
         _validate_runner_arm(pair.get("off", {}), args, enabled=False)
 
 
-def validate_runner_evidence(
+def _validate_runner_provenance(
     evidence: dict[str, Any], args: argparse.Namespace, state_root: Path
 ) -> None:
-    if evidence.get("contract") != RUNNER_CONTRACT:
-        raise ValueError("unexpected runner evidence contract")
     executable = evidence.get("executable")
     if evidence.get("debug_assertions") is not False or (
         not isinstance(executable, str)
@@ -246,6 +277,14 @@ def validate_runner_evidence(
         or Path(observed_root).resolve() != state_root
     ):
         raise ValueError("runner evidence did not use the requested state filesystem")
+
+
+def validate_runner_evidence(
+    evidence: dict[str, Any], args: argparse.Namespace, state_root: Path
+) -> None:
+    if evidence.get("contract") != RUNNER_CONTRACT:
+        raise ValueError("unexpected runner evidence contract")
+    _validate_runner_provenance(evidence, args, state_root)
     if evidence.get("checkpoint_interval_ms") != args.checkpoint_ms:
         raise ValueError("runner checkpoint interval differs from its request")
     if evidence.get("seconds") != args.seconds:
@@ -353,7 +392,7 @@ async def run_runner_case(
         TEMP=str(state_root),
         TMP=str(state_root),
     )
-    with output.with_suffix(".log").open("wb") as log:
+    with output.with_suffix(".log").open("xb") as log:
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 str(args.binary),
@@ -383,15 +422,26 @@ async def run_runner_case(
     return evidence
 
 
+def _linux_filesystem_type(device: int) -> str | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        mounts = Path("/proc/self/mountinfo").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    device_number = f"{os.major(device)}:{os.minor(device)}"
+    for line in mounts.splitlines():
+        mount, _, filesystem = line.partition(" - ")
+        if mount.split()[2] == device_number:
+            return filesystem.split()[0]
+    return None
+
+
 def _runner_provenance(work: Path) -> dict[str, Any]:
     repository = Path(__file__).resolve().parents[1]
-    filesystem = {"directory": str(work), "device": work.stat().st_dev}
-    if findmnt := shutil.which("findmnt"):
-        with suppress(OSError, subprocess.SubprocessError):
-            filesystem["type"] = command_output(
-                (findmnt, "--noheadings", "--output", "FSTYPE", "--target", str(work)),
-                timeout=2,
-            )
+    device = work.stat().st_dev
     return {
         "checkout_revision": command_output(
             ("git", "rev-parse", "HEAD"), cwd=repository, timeout=2
@@ -400,7 +450,11 @@ def _runner_provenance(work: Path) -> dict[str, Any]:
         "platform": platform.system(),
         "kernel_release": platform.release(),
         "architecture": platform.machine(),
-        "state_filesystem": filesystem,
+        "state_filesystem": {
+            "directory": str(work),
+            "device": device,
+            "type": _linux_filesystem_type(device),
+        },
     }
 
 
@@ -441,16 +495,19 @@ async def runner(args: argparse.Namespace) -> None:
     work = args.work_dir.resolve()
     if work.exists() and any(work.iterdir()):
         raise FileExistsError(f"runner work directory is not empty: {work}")
-    work.mkdir(parents=True, exist_ok=True)
-    output = args.output.resolve()
-    if output.exists():
-        raise FileExistsError(f"refusing to overwrite runner report: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    provenance = _runner_provenance(work)
+    output = args.output.absolute()
+    markdown = output.with_suffix(".md")
     path = work / "runner.json"
     log = path.with_suffix(".log")
-    if output in (path, log):
-        raise ValueError("runner report cannot overwrite its raw evidence or log")
+    artifacts = (output, markdown, path, log)
+    if len({artifact.resolve() for artifact in artifacts}) != len(artifacts):
+        raise ValueError("runner evidence artifacts need distinct paths")
+    for report_path in (output, markdown):
+        if report_path.exists() or report_path.is_symlink():
+            raise FileExistsError(f"refusing to overwrite runner report: {report_path}")
+    work.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    provenance = _runner_provenance(work)
     evidence = None
     error = None
     try:
@@ -508,9 +565,11 @@ async def runner(args: argparse.Namespace) -> None:
         "within_budget": elapsed <= args.budget_seconds,
         "error": error,
     }
-    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    with output.open("x", encoding="utf-8") as destination:
+        destination.write(json.dumps(report, indent=2) + "\n")
     if statistics is not None:
-        output.with_suffix(".md").write_text(runner_markdown(report), encoding="utf-8")
+        with markdown.open("x", encoding="utf-8") as destination:
+            destination.write(runner_markdown(report))
     print(json.dumps(report, indent=2))
     if error is not None:
         raise RuntimeError(error)

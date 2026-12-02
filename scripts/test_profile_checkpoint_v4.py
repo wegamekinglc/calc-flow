@@ -91,13 +91,15 @@ def runner_document(state_root: Path | None = None) -> dict:
             "checkpoint_interval_ms": args.checkpoint_ms,
             "rows_per_second": 100 / args.seconds,
             "completed_nonterminal_epochs": len(epochs) if checkpointing else 0,
-            "epoch_values": epochs.copy() if checkpointing else [],
+            "retained_nonterminal_epochs": epochs.copy() if checkpointing else [],
             "checkpoint_objects": len(epochs) if checkpointing else 0,
             "cleanup_completed": True,
             "status_at_cutoff": {
                 "checkpoint": {
-                    "last_completed_epoch": epochs[-1] if checkpointing else None
+                    "last_completed_epoch": epochs[-1] if checkpointing else None,
+                    "terminal": False,
                 },
+                "sources": {"source": {"ended": False}},
             },
         }
 
@@ -204,8 +206,43 @@ class CheckpointV4DirectTests(unittest.TestCase):
     def test_runner_validation_rejects_epochs_beyond_the_cutoff(self):
         value = runner_document()
         arm = value["rounds"][0]["pairs"][0]["on"]
-        arm["epoch_values"][-1] += 1
+        arm["retained_nonterminal_epochs"][-1] += 1
         with self.assertRaisesRegex(ValueError, "cutoff"):
+            validate_runner_document(value)
+
+    def test_runner_validation_preserves_completed_coverage_after_retention_rotates(
+        self,
+    ):
+        value = runner_document()
+        arm = value["rounds"][0]["pairs"][0]["on"]
+        arm["retained_nonterminal_epochs"].pop(0)
+        validate_runner_document(value)
+
+    def test_runner_validation_rejects_a_gap_in_the_retained_suffix(self):
+        value = runner_document()
+        arm = value["rounds"][0]["pairs"][0]["on"]
+        arm["retained_nonterminal_epochs"].remove(2)
+        arm["retained_nonterminal_epochs"].append(41)
+        arm["status_at_cutoff"]["checkpoint"]["last_completed_epoch"] = 41
+        arm["completed_nonterminal_epochs"] = 41
+        with self.assertRaisesRegex(ValueError, "retained suffix"):
+            validate_runner_document(value)
+
+    def test_runner_validation_requires_corroborating_retained_manifest(self):
+        value = runner_document()
+        value["rounds"][0]["pairs"][0]["on"]["retained_nonterminal_epochs"] = []
+        with self.assertRaisesRegex(ValueError, "retained suffix"):
+            validate_runner_document(value)
+
+    def test_runner_validation_requires_live_nonterminal_job(self):
+        value = runner_document()
+        status = value["rounds"][0]["pairs"][0]["on"]["status_at_cutoff"]
+        status["checkpoint"]["terminal"] = True
+        with self.assertRaisesRegex(ValueError, "nonterminal"):
+            validate_runner_document(value)
+        status["checkpoint"]["terminal"] = False
+        status["sources"]["source"]["ended"] = True
+        with self.assertRaisesRegex(ValueError, "ended before cutoff"):
             validate_runner_document(value)
 
     def test_runner_validation_rejects_wrong_state_filesystem(self):
@@ -234,6 +271,66 @@ class CheckpointV4DirectTests(unittest.TestCase):
 
 
 class CheckpointV4RunnerProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runner_rejects_aliasing_report_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = runner_arguments()
+            args.work_dir = root / "raw"
+            args.output = root / "report.md"
+            args.budget_seconds = 5.0
+            with (
+                patch(
+                    "scripts.profile_checkpoint_v4.run_runner_case",
+                    return_value=runner_document(),
+                ) as acquire,
+                redirect_stdout(StringIO()),
+                self.assertRaisesRegex(ValueError, "distinct"),
+            ):
+                await runner(args)
+            acquire.assert_not_awaited()
+            self.assertFalse(args.output.exists())
+
+    async def test_runner_preserves_existing_markdown_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = runner_arguments()
+            args.work_dir = root / "raw"
+            args.output = root / "report.json"
+            args.budget_seconds = 5.0
+            markdown = args.output.with_suffix(".md")
+            markdown.write_text("previous report", encoding="utf-8")
+            with (
+                patch(
+                    "scripts.profile_checkpoint_v4.run_runner_case",
+                    return_value=runner_document(),
+                ) as acquire,
+                redirect_stdout(StringIO()),
+                self.assertRaises(FileExistsError),
+            ):
+                await runner(args)
+            acquire.assert_not_awaited()
+            self.assertEqual(markdown.read_text(encoding="utf-8"), "previous report")
+
+    async def test_runner_preserves_a_report_created_during_acquisition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = runner_arguments()
+            args.work_dir = root / "raw"
+            args.output = root / "report.json"
+            args.budget_seconds = 5.0
+            markdown = args.output.with_suffix(".md")
+
+            async def acquire(*_):
+                markdown.write_text("concurrent report", encoding="utf-8")
+                return runner_document()
+
+            with (
+                patch("scripts.profile_checkpoint_v4.run_runner_case", acquire),
+                self.assertRaises(FileExistsError),
+            ):
+                await runner(args)
+            self.assertEqual(markdown.read_text(encoding="utf-8"), "concurrent report")
+
     async def test_runner_uses_one_child_and_reports_its_state_filesystem(self):
         state_roots = []
         spawn = asyncio.create_subprocess_exec

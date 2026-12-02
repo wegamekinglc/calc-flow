@@ -66,9 +66,9 @@ For M3/M4, put `--work-dir` on the chosen local disk. The driver puts the
 temporary checkpoint directories beneath it and removes them after the test
 process exits. Each case runs one process for both rounds. The report records
 the checkout revision, lockfile and binary SHA-256, system architecture,
-filesystem device, and filesystem type when `findmnt` is available. The raw
-`runner.json` contains both rounds and the process's CPU affinity and thread
-environment. Its SHA-256 and the process log path appear in the report.
+filesystem device, and filesystem type when Linux mount information identifies
+it. The raw `runner.json` contains both rounds and the process's CPU affinity
+and thread environment. Its SHA-256 and the process log path appear in the report.
 
 ```bash
 TOKIO_WORKER_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
@@ -121,15 +121,18 @@ reference. No parent binary or additional control arm is run. P2.1 evidence at
   case budget. At budget expiration the driver stops and reaps the child before
   reporting the failure. The report includes elapsed time through cleanup.
 - An on sample must contain at least four completed nonterminal epochs in M3 or
-  forty in M4. The driver matches published nonterminal manifests against
-  the completed epoch frontier sampled when the timer wakes and records the
-  observation delay. Later manual checkpoints are outside that proof. An off
-  sample must prove zero checkpoint objects. Missing coverage or failed
-  cleanup invalidates the sample.
-- The raw evidence includes sink rows by the deadline, additional rows
-  settled during cancellation, the checkpoint and edge status, manifest scan
-  time, and the post-deadline manual request-to-acknowledgement time. Measure
-  restore and replay with the separate
+  forty in M4. Each fresh lineage completes epochs consecutively, and the
+  synthetic source stays live until cancellation. The completed frontier
+  sampled when the timer wakes therefore proves the number of nonterminal
+  epochs. The driver records the sampling delay and separately reads a
+  contiguous suffix of published manifests ending at the sampled frontier.
+  Retention may already have removed older manifests. The post-deadline manual
+  checkpoint sits outside the sampled proof. An off sample must show zero
+  checkpoint objects. Missing coverage or failed cleanup invalidates the sample.
+- The raw evidence includes sink rows by the deadline and at cancellation
+  settlement, the checkpoint and edge status, manifest scan time, and the
+  post-deadline manual request-to-acknowledgement time. Measure restore and
+  replay with the separate
   [checkpoint lifecycle benchmark](../../docs/benchmark-suite.md#inputs-correctness-and-timing-boundaries).
 - Pair metrics use adjacent AB/BA observations only. For M1/M2, one pair metric
   is `on_median_30/off_median_30 - 1`; for M3/M4 it is
