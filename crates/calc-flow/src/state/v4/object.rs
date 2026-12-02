@@ -17,7 +17,7 @@ use super::{Result, format_error, mismatch};
 use crate::{canonical_json, json::validate_portable_identifier};
 
 pub(crate) const V4_MAGIC: &[u8; 6] = b"CFST4\0";
-const HEADER_BYTES: usize = V4_MAGIC.len() + 1 + size_of::<u64>();
+pub(in crate::state) const HEADER_BYTES: usize = V4_MAGIC.len() + 1 + size_of::<u64>();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ObjectKind {
@@ -210,27 +210,32 @@ pub(crate) fn decode_object(handle: &V4Handle, bytes: &[u8]) -> Result<DecodedOb
             "checkpoint-v4 object checksum differs from its handle".into(),
         ));
     }
-    if bytes.len() < HEADER_BYTES || &bytes[..V4_MAGIC.len()] != V4_MAGIC {
-        return Err(format_error(
-            "checkpoint-v4 object envelope is invalid".into(),
-        ));
-    }
-    let kind = ObjectKind::from_tag(bytes[V4_MAGIC.len()])?;
-    let start = V4_MAGIC.len() + 1;
-    let declared = u64::from_le_bytes(
-        bytes[start..HEADER_BYTES]
-            .try_into()
-            .expect("header length checked"),
-    );
-    if declared != (bytes.len() - HEADER_BYTES) as u64 {
-        return Err(format_error(
-            "checkpoint-v4 object payload length mismatch".into(),
-        ));
-    }
+    let kind = decode_object_header(bytes, handle.byte_len)?;
     Ok(DecodedObject {
         kind,
         body: bytes[HEADER_BYTES..].to_vec(),
     })
+}
+
+pub(in crate::state) fn decode_object_header(header: &[u8], byte_len: u64) -> Result<ObjectKind> {
+    if header.len() < HEADER_BYTES || &header[..V4_MAGIC.len()] != V4_MAGIC {
+        return Err(format_error(
+            "checkpoint-v4 object envelope is invalid".into(),
+        ));
+    }
+    let kind = ObjectKind::from_tag(header[V4_MAGIC.len()])?;
+    let start = V4_MAGIC.len() + 1;
+    let declared = u64::from_le_bytes(
+        header[start..HEADER_BYTES]
+            .try_into()
+            .expect("header length checked"),
+    );
+    if declared.checked_add(HEADER_BYTES as u64) != Some(byte_len) {
+        return Err(format_error(
+            "checkpoint-v4 object payload length mismatch".into(),
+        ));
+    }
+    Ok(kind)
 }
 
 pub(crate) fn payload_bytes(payload: &ObjectPayload) -> Result<Vec<u8>> {

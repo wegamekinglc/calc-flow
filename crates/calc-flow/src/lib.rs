@@ -158,7 +158,7 @@ pub use state::{
     SourceHistoryBytes, SourceHistoryContext, SourceHistoryLimits, SourceHistoryManifestEntry,
     SourceHistorySegmentHandle, SourceHistorySpec, SourceManifestEntry,
     SourceWatermarkManifestState, StateBackend, StateHandle, StateLineageBackend, StateLineageKey,
-    inspect_checkpoint,
+    inspect_checkpoint, verify_checkpoint,
 };
 pub use static_input::{
     STATIC_INPUT_DIGEST_VERSION, StaticInputDigest, StaticInputSpec, StaticMutability,

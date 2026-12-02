@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+pub(in crate::state) const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

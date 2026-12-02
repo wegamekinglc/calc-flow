@@ -695,8 +695,16 @@ fn read_partition_index<S: V4ObjectStore>(
     let ObjectPayload::Bytes(bytes) = store.read_object(&partition.root)? else {
         return Err(mismatch("partition root is not binary JSON".into()));
     };
-    let index = PartitionIndex::from_bytes(&bytes, epoch)?;
-    if index.key_group != partition.key_group {
+    parse_partition_index(&bytes, partition.key_group, epoch)
+}
+
+pub(in crate::state) fn parse_partition_index(
+    bytes: &[u8],
+    key_group: u32,
+    epoch: u64,
+) -> Result<PartitionIndex> {
+    let index = PartitionIndex::from_bytes(bytes, epoch)?;
+    if index.key_group != key_group {
         return Err(mismatch("partition root key group differs".into()));
     }
     Ok(index)
