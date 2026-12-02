@@ -241,13 +241,18 @@ pub(in crate::runtime::streaming) async fn load_sink_segments(
     })?
 }
 
+pub(super) struct PublishedEpochSizes {
+    pub(super) state_bytes: u64,
+    pub(super) manifest_bytes: u64,
+}
+
 pub(super) async fn persist_epoch(
     checkpoint: &OpenedCheckpointRuntime,
     job: &StreamJobContext,
     view: AssemblyView<'_>,
     epoch: u64,
     cancellation: &crate::CancellationToken,
-) -> Result<PathBuf> {
+) -> Result<PublishedEpochSizes> {
     #[cfg(not(test))]
     let _ = cancellation;
     let mut store = V4Store::new(store_root(checkpoint));
@@ -281,13 +286,19 @@ pub(super) async fn persist_epoch(
     if real_parent_sync_failure {
         store.fail_parent_sync_for_test(checkpoint.faults.parent_sync_os_failure_probe());
     }
-    let publication = tokio::task::spawn_blocking(move || store.publish_manifest(&manifest))
-        .await
-        .map_err(|error| CalcFlowError::Internal {
-            message: format!("checkpoint-v4 manifest worker failed: {error}"),
-        })?;
-    let path = match publication {
-        Ok(path) => path,
+    let publication = tokio::task::spawn_blocking(move || {
+        store.publish_manifest(&manifest)?;
+        Ok(PublishedEpochSizes {
+            state_bytes: store.stats().object_bytes_written,
+            manifest_bytes: store.stats().published_manifest_bytes,
+        })
+    })
+    .await
+    .map_err(|error| CalcFlowError::Internal {
+        message: format!("checkpoint-v4 manifest worker failed: {error}"),
+    })?;
+    let sizes = match publication {
+        Ok(sizes) => sizes,
         #[cfg(all(test, unix))]
         Err(_) if real_parent_sync_failure => {
             let _ = checkpoint.inject_fault(
@@ -324,7 +335,7 @@ pub(super) async fn persist_epoch(
             message: "v4 manifest parent sync outcome is unknown".into(),
         });
     }
-    Ok(path)
+    Ok(sizes)
 }
 
 fn persist_sources(sources: &BTreeMap<String, SourceManifestEntry>) -> BTreeMap<String, SourceV4> {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{LocalStateBackend, OperatorStateSnapshot, StateSegment};
+use crate::{LocalStateBackend, OperatorStateSnapshot, StateSegment, state::ManifestPublication};
 
 fn identity() -> PreparedManifestIdentity {
     PreparedManifestIdentity {

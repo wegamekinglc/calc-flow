@@ -900,8 +900,12 @@ token and releases every operator.
 Public deterministic status and metrics projections cover task/terminal state,
 source/operator/sink progress, per-edge accounting, and checkpoint request,
 completion, failure, phase/alignment/total latency, state/manifest bytes,
-restore latency, sink retries, orphan cleanup, and terminal outcome. The
-checkpoint status payload contains only the current epoch and phase,
+restore latency, sink retries, orphan cleanup, and terminal outcome. Managed
+runner byte counters add the newly written operator and sink objects and the
+published v4 manifest when a durable publication advances to coordinator
+settlement. Carried objects and separately archived source history are outside
+the state byte counter.
+The checkpoint status payload contains only the current epoch and phase,
 participant counts, elapsed time, last completed epoch, terminal flag, failure
 category, and runtime-config mismatch flag. It has no cursor/pre-commit
 payload, state bytes, filesystem path, row, attribute, secret, or arbitrary

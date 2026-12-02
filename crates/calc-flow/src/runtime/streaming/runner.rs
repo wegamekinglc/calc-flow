@@ -107,10 +107,7 @@ use crate::{
     CalcFlowError, CancellationToken, CheckpointManifest, CheckpointManifestFields, Epoch,
     EventTime, OperatorManifestEntry, RecoveryStatus, SinkManifestEntry, SourceManifestEntry,
     StateBackend, StateLineageKey, StreamRuntimeConfig,
-    state::{
-        ManifestPublication, ManifestTransaction, NativeRecoveryError, PreparedManifestIdentity,
-        SelectedManifest,
-    },
+    state::{ManifestTransaction, NativeRecoveryError, PreparedManifestIdentity, SelectedManifest},
 };
 
 pub(crate) use super::failure::{

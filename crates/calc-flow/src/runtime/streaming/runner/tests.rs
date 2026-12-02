@@ -7870,7 +7870,13 @@ async fn checkpointed_runner_periodically_publishes_before_sink_commit() {
     assert_eq!(checkpoint_metrics.completed, 1);
     assert_eq!(checkpoint_metrics.failed, 0);
     assert_eq!(checkpoint_metrics.terminal_completed, 0);
-    assert!(checkpoint_metrics.manifest_bytes > 0);
+    let manifest = directory
+        .path()
+        .join("manifests/lineage/manifests/epoch-1.json");
+    assert_eq!(
+        checkpoint_metrics.manifest_bytes,
+        std::fs::metadata(manifest).unwrap().len()
+    );
     assert!(
         checkpoint_metrics
             .phase_duration
