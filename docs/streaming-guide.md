@@ -36,6 +36,8 @@ On this page:
 - [Bounded event-time Join](#bounded-event-time-join)
 - [Bounded backward ASOF Join](#bounded-backward-asof-join)
 - [Checkpoints and recovery](#checkpoints-and-recovery)
+  - [Inspect an offline checkpoint](#inspect-an-offline-checkpoint)
+  - [Verify checkpoint objects](#verify-checkpoint-objects)
 - [Job lifecycle](#job-lifecycle)
 - [Runtime tuning and backpressure](#runtime-tuning-and-backpressure)
 - [Native array sequence recovery](#native-array-sequence-recovery)
@@ -1763,6 +1765,55 @@ ended sources or writing final output twice. Run the proof:
 ```bash
 uv run --no-sync python examples/08_streaming_recovery.py
 ```
+
+### Inspect an offline checkpoint
+
+After a runner or session releases its checkpoint root, run the inspection
+command from the repository checkout.
+
+```bash
+cargo run --locked -p calc-flow --bin calc-flow-checkpoint -- inspect .calc-flow-state/orders
+```
+
+Use the same root passed as `checkpoint_directory` or to
+`ManagedCheckpointRuntime`. The command reads the manifest candidates and
+reports the highest epoch as one JSON document on standard output. It includes
+the report and manifest versions, job kind, epoch, creation time, terminal
+status, participant counts, and ended source and operator ingress counts.
+
+The object summary counts direct manifest references and totals their declared
+byte lengths by category. For table state, it counts partition roots. Object
+contents and the pages reachable through the roots are outside this metadata
+inspection. It never starts a job, takes a lineage lease, or changes checkpoint
+files. Keep the root offline and stable until the command returns.
+
+Missing checkpoints, legacy v3 manifests, and malformed manifest candidates
+produce distinct error codes in JSON on standard error and a nonzero exit
+status. A corrupt higher epoch fails inspection even when an older manifest is
+readable. Rust callers can request the same projection with the blocking
+`calc_flow::inspect_checkpoint(root)` function.
+
+### Verify checkpoint objects
+
+Use the verify command on the same offline, stable root to check the objects
+reachable from its latest manifest.
+
+```bash
+cargo run --locked -p calc-flow --bin calc-flow-checkpoint -- verify .calc-flow-state/orders
+```
+
+Verification checks regular-file paths, lengths, and SHA-256 values for source
+history, operator blocks, sink blocks, and native table state. It reads each
+native partition index and follows its page references, including objects
+written in earlier epochs. Object checks stream the bytes from disk. The
+partition-index parser has a 64 MiB limit per index.
+
+The JSON report adds a `verification` object with counts of distinct verified
+files, native indexes and pages, and the total verified object bytes. Missing
+or damaged objects cause a failed command with a payload-safe JSON error.
+The check covers artifact integrity. Startup validates the execution plan and
+connector recovery. In Rust, use the blocking
+`calc_flow::verify_checkpoint(root)` function.
 
 ## Job lifecycle
 

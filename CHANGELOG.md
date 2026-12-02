@@ -9,6 +9,17 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-02: Verify the persisted bytes reachable from offline managed
+  checkpoints with `calc-flow-checkpoint verify` and the Rust
+  `verify_checkpoint` function. Verification follows native partition indexes
+  to their pages and includes references to earlier epochs. See
+  [checkpoint object verification](docs/streaming-guide.md#verify-checkpoint-objects).
+
+- 2026-12-02: Add `calc-flow-checkpoint inspect` and the Rust
+  `inspect_checkpoint` function for payload-safe JSON summaries of offline
+  managed runner and session manifests. See
+  [offline checkpoint inspection](docs/streaming-guide.md#inspect-an-offline-checkpoint).
+
 - 2026-12-01: Prepare the aligned `calc-flow` and portable
   `calc-flow-python` 2026.12.1 releases. Python `RunOptions` and the
   Rust run options unify execution settings across batch and streaming.

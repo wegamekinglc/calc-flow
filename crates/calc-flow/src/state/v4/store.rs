@@ -31,11 +31,13 @@ type DirectoryIoTrace =
 pub(crate) struct V4PersistenceStats {
     pub(crate) content_hashes: u64,
     pub(crate) file_syncs: u64,
+    pub(crate) object_bytes_written: u64,
     pub(crate) staging_directory_syncs: u64,
     pub(crate) committed_directory_syncs: u64,
     pub(crate) directory_creation_syncs: u64,
     pub(crate) manifest_file_syncs: u64,
     pub(crate) manifest_root_syncs: u64,
+    pub(crate) published_manifest_bytes: u64,
     pub(crate) read_back_hashes: u64,
     pub(crate) recovery_hashes: u64,
     pub(crate) carried_objects: u64,
@@ -288,6 +290,7 @@ impl V4Store {
         }
         sync_directory(&directory)?;
         self.stats.manifest_root_syncs += 1;
+        self.stats.published_manifest_bytes = bytes.len() as u64;
         Ok(committed)
     }
 
@@ -343,6 +346,14 @@ impl V4Store {
     }
 
     async fn write_encoded_files(&mut self, objects: &[EncodedObject]) -> Result<()> {
+        let object_bytes_written =
+            objects
+                .iter()
+                .try_fold(self.stats.object_bytes_written, |total, object| {
+                    total.checked_add(object.handle.byte_len).ok_or_else(|| {
+                        format_error("checkpoint-v4 object byte count overflow".into())
+                    })
+                })?;
         for chunk in objects.chunks(MAX_WORKERS) {
             let mut handles = chunk
                 .iter()
@@ -355,6 +366,7 @@ impl V4Store {
             settle_workers(&mut handles, "write").await?;
         }
         self.stats.file_syncs += objects.len() as u64;
+        self.stats.object_bytes_written = object_bytes_written;
         Ok(())
     }
 
@@ -588,6 +600,15 @@ mod tests {
         assert_eq!(encoded.len(), 9);
         assert_eq!(store.stats().content_hashes, 9);
         assert_eq!(store.stats().file_syncs, 9);
+        let persisted_bytes: u64 = encoded
+            .iter()
+            .map(|object| {
+                std::fs::metadata(store.absolute(&object.handle))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert_eq!(store.stats().object_bytes_written, persisted_bytes);
         assert_eq!(store.stats().read_back_hashes, 0);
         assert!(store.stats().staging_directory_syncs >= 1);
         assert!(store.stats().committed_directory_syncs >= 1);
