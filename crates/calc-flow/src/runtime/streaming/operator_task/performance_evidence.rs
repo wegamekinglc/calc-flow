@@ -1434,7 +1434,7 @@ async fn runner_arm(
         completed_epochs_at_cutoff(
             root.path(),
             status_at_cutoff.checkpoint.last_completed_epoch,
-            minimum_epochs,
+            if checkpointing { minimum_epochs } else { 0 },
         )
         .await;
     let manual_request_to_ack_seconds = if checkpointing {
@@ -1487,8 +1487,9 @@ async fn runner_checkpoint_arms_cover_epoch_and_off_cleanup() {
             .unwrap()
             >= 1
     );
-    let off = runner_arm(workload, false, 2, 10, 0).await;
+    let off = runner_arm(workload, false, 2, 10, 4).await;
     assert!(off["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
+    assert_eq!(off["completed_nonterminal_epochs"], 0);
     assert_eq!(off["checkpoint_objects"], 0);
 }
 
