@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+
 use datafusion::{
     arrow::datatypes::DataType,
     sql::sqlparser::ast::{
         Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
-        Select, Statement,
+        Select, SelectItem, Statement,
     },
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -98,6 +100,12 @@ fn compact_page_columns(operator: &SqlOperator) -> Option<(&Ident, &Ident)> {
         return None;
     };
     let select = plain_select(query)?;
+    let (key, aggregate) = grouped_page_projection(select)?;
+    let value = projection_expression(aggregate).and_then(direct_sum_operand)?;
+    Some((key, value))
+}
+
+fn grouped_page_projection(select: &Select) -> Option<(&Ident, &SelectItem)> {
     let group = direct_group_key(select)?;
     let [key, aggregate] = select.projection.as_slice() else {
         return None;
@@ -105,10 +113,7 @@ fn compact_page_columns(operator: &SqlOperator) -> Option<(&Ident, &Ident)> {
     let Expr::Identifier(key) = projection_expression(key)? else {
         return None;
     };
-    if column_name(group) != column_name(key) {
-        return None;
-    }
-    Some((key, direct_sum_operand(projection_expression(aggregate)?)?))
+    (column_name(group) == column_name(key)).then_some((key, aggregate))
 }
 
 fn column_name(identifier: &Ident) -> Cow<'_, str> {
@@ -201,4 +206,3 @@ impl SqlOperator {
         Ok(())
     }
 }
-use std::borrow::Cow;
