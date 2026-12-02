@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -44,15 +44,25 @@ use crate::{CalcFlowError, Result, json::validate_portable_identifier};
 pub fn verify_checkpoint(root: impl AsRef<Path>) -> Result<Value> {
     let (namespace, manifest) = select_checkpoint(root.as_ref())?;
     let mut report = summarize(&manifest)?;
-    let verified = ObjectVerifier {
-        namespace: &namespace,
+    report["verification"] = json!(verify_objects(&namespace, &manifest, None)?);
+    Ok(report)
+}
+
+type CreateObject<'a> = dyn FnMut(&V4Handle) -> Result<File> + 'a;
+
+pub(super) fn verify_objects<'output>(
+    namespace: &Path,
+    manifest: &V4Manifest,
+    output: Option<&'output mut CreateObject<'output>>,
+) -> Result<VerificationStats> {
+    ObjectVerifier {
+        namespace,
         epoch: manifest.epoch,
         seen: BTreeMap::new(),
         stats: VerificationStats::default(),
+        output,
     }
-    .verify(&manifest)?;
-    report["verification"] = json!(verified);
-    Ok(report)
+    .verify(manifest)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -62,21 +72,22 @@ enum Encoding {
 }
 
 #[derive(Default, Serialize)]
-struct VerificationStats {
+pub(super) struct VerificationStats {
     objects: usize,
     bytes: u64,
     partition_indexes: usize,
     pages: usize,
 }
 
-struct ObjectVerifier<'a> {
-    namespace: &'a Path,
+struct ObjectVerifier<'source, 'output> {
+    namespace: &'source Path,
     epoch: u64,
     seen: BTreeMap<String, (V4Handle, Encoding)>,
     stats: VerificationStats,
+    output: Option<&'output mut CreateObject<'output>>,
 }
 
-impl ObjectVerifier<'_> {
+impl ObjectVerifier<'_, '_> {
     fn verify(mut self, manifest: &V4Manifest) -> Result<VerificationStats> {
         for (owner, source) in &manifest.sources {
             if let Some(history) = &source.history {
@@ -112,36 +123,54 @@ impl ObjectVerifier<'_> {
     }
 
     fn verify_partition(&mut self, owner: &str, partition: &PartitionV4) -> Result<()> {
-        let handle = &partition.root;
-        if handle.object_id != partition.key_group.to_string() {
-            return Err(corrupt_object("checkpoint partition identity differs"));
-        }
-        let encoding = Encoding::Native(ObjectKind::PartitionIndex);
-        let Some(file) = self.open_unseen(owner, handle, encoding)? else {
+        let Some(index) = self.load_partition(owner, partition)? else {
             return Ok(());
         };
-        let index = read_partition(file, partition, self.epoch)?;
-        self.record(handle, encoding)?;
+        self.record(
+            &partition.root,
+            Encoding::Native(ObjectKind::PartitionIndex),
+        )?;
         for page in index.pages {
             self.verify_object(owner, &page.handle, Encoding::Native(ObjectKind::Page))?;
         }
         Ok(())
     }
 
+    fn load_partition(
+        &mut self,
+        owner: &str,
+        partition: &PartitionV4,
+    ) -> Result<Option<PartitionIndex>> {
+        let handle = &partition.root;
+        if handle.object_id != partition.key_group.to_string() {
+            return Err(corrupt_object("checkpoint partition identity differs"));
+        }
+        let encoding = Encoding::Native(ObjectKind::PartitionIndex);
+        let Some(file) = self.open_unseen(owner, handle, encoding)? else {
+            return Ok(None);
+        };
+        let output = self.writer(handle)?;
+        read_partition(file, partition, self.epoch, output).map(Some)
+    }
+
     fn verify_object(&mut self, owner: &str, handle: &V4Handle, encoding: Encoding) -> Result<()> {
-        let Some(mut file) = self.open_unseen(owner, handle, encoding)? else {
+        let Some(file) = self.open_unseen(owner, handle, encoding)? else {
             return Ok(());
         };
-        let (mut digest, remaining) = match encoding {
-            Encoding::Raw => (Sha256::new(), handle.byte_len),
-            Encoding::Native(kind) => (
-                read_native_header(&mut file, kind, handle.byte_len)?,
-                handle.byte_len - HEADER_BYTES as u64,
-            ),
-        };
-        read_object_bytes(&mut file, &mut digest, remaining)?;
-        check_digest(digest, handle)?;
+        let output = self.writer(handle)?;
+        verify_data(file, handle, encoding, output)?;
         self.record(handle, encoding)
+    }
+
+    fn writer(&mut self, handle: &V4Handle) -> Result<ObjectWriter> {
+        Ok(ObjectWriter {
+            digest: Sha256::new(),
+            file: self
+                .output
+                .as_mut()
+                .map(|create| create(handle))
+                .transpose()?,
+        })
     }
 
     fn open_unseen(
@@ -235,10 +264,35 @@ fn check_object_metadata(metadata: &Metadata, byte_len: u64) -> Result<()> {
     Ok(())
 }
 
-fn read_partition(mut file: File, partition: &PartitionV4, epoch: u64) -> Result<PartitionIndex> {
+fn verify_data(
+    mut file: File,
+    handle: &V4Handle,
+    encoding: Encoding,
+    mut output: ObjectWriter,
+) -> Result<()> {
+    let remaining = match encoding {
+        Encoding::Raw => handle.byte_len,
+        Encoding::Native(kind) => {
+            write_native_header(&mut file, kind, handle.byte_len, &mut output)?
+        }
+    };
+    read_object_bytes(&mut file, &mut output, remaining)?;
+    output.finish(handle)
+}
+
+fn read_partition(
+    mut file: File,
+    partition: &PartitionV4,
+    epoch: u64,
+    mut output: ObjectWriter,
+) -> Result<PartitionIndex> {
     let handle = &partition.root;
-    let mut digest = read_native_header(&mut file, ObjectKind::PartitionIndex, handle.byte_len)?;
-    let body_len = handle.byte_len - HEADER_BYTES as u64;
+    let body_len = write_native_header(
+        &mut file,
+        ObjectKind::PartitionIndex,
+        handle.byte_len,
+        &mut output,
+    )?;
     if body_len > MAX_INDEX_BYTES as u64 {
         return Err(corrupt_object(
             "checkpoint partition index exceeds its byte limit",
@@ -246,13 +300,18 @@ fn read_partition(mut file: File, partition: &PartitionV4, epoch: u64) -> Result
     }
     let mut body = Vec::new();
     read_object_bytes(&mut file, &mut body, body_len)?;
-    digest.update(&body);
-    check_digest(digest, handle)?;
+    output.write_all(&body).map_err(output_io)?;
+    output.finish(handle)?;
     parse_partition_index(&body, partition.key_group, epoch)
         .map_err(|_| corrupt_object("invalid checkpoint partition index"))
 }
 
-fn read_native_header(file: &mut File, expected: ObjectKind, byte_len: u64) -> Result<Sha256> {
+fn write_native_header(
+    file: &mut File,
+    expected: ObjectKind,
+    byte_len: u64,
+    output: &mut ObjectWriter,
+) -> Result<u64> {
     let mut header = [0; HEADER_BYTES];
     file.read_exact(&mut header).map_err(object_io)?;
     let actual = decode_object_header(&header, byte_len)
@@ -262,13 +321,12 @@ fn read_native_header(file: &mut File, expected: ObjectKind, byte_len: u64) -> R
             "checkpoint native object kind differs from its reference",
         ));
     }
-    let mut digest = Sha256::new();
-    digest.update(header);
-    Ok(digest)
+    output.write_all(&header).map_err(output_io)?;
+    Ok(byte_len - HEADER_BYTES as u64)
 }
 
-fn read_object_bytes(file: &mut File, sink: &mut impl io::Write, byte_len: u64) -> Result<()> {
-    let copied = io::copy(&mut file.by_ref().take(byte_len), sink).map_err(object_io)?;
+fn read_object_bytes(file: &mut File, sink: &mut impl Write, byte_len: u64) -> Result<()> {
+    let copied = io::copy(&mut Read::by_ref(file).take(byte_len), sink).map_err(object_io)?;
     if copied != byte_len || file.read(&mut [0]).map_err(object_io)? != 0 {
         return Err(corrupt_object(
             "checkpoint object length differs from its handle",
@@ -277,13 +335,41 @@ fn read_object_bytes(file: &mut File, sink: &mut impl io::Write, byte_len: u64) 
     Ok(())
 }
 
-fn check_digest(digest: Sha256, handle: &V4Handle) -> Result<()> {
-    if hex::encode(digest.finalize()) != handle.sha256 {
-        return Err(corrupt_object(
-            "checkpoint object checksum differs from its handle",
-        ));
+struct ObjectWriter {
+    digest: Sha256,
+    file: Option<File>,
+}
+
+impl Write for ObjectWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(file) = &mut self.file {
+            file.write_all(bytes)?;
+        }
+        self.digest.update(bytes);
+        Ok(bytes.len())
     }
-    Ok(())
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
+impl ObjectWriter {
+    fn finish(self, handle: &V4Handle) -> Result<()> {
+        if hex::encode(self.digest.finalize()) != handle.sha256 {
+            return Err(corrupt_object(
+                "checkpoint object checksum differs from its handle",
+            ));
+        }
+        if let Some(file) = self.file {
+            file.sync_all().map_err(output_io)?;
+        }
+        Ok(())
+    }
+}
+
+fn output_io(error: io::Error) -> CalcFlowError {
+    safe_io("checkpoint export object", error)
 }
 
 fn corrupt_object(message: &str) -> CalcFlowError {

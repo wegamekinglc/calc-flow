@@ -474,7 +474,7 @@ fn sync_file(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<()> {
+pub(in crate::state) fn sync_directory(path: &Path) -> Result<()> {
     std::fs::File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|source| io_error(path, source))
@@ -485,7 +485,7 @@ fn sync_directory(path: &Path) -> Result<()> {
     clippy::unnecessary_wraps,
     reason = "non-Unix directory sync keeps the Unix fallible signature"
 )]
-fn sync_directory(_path: &Path) -> Result<()> {
+pub(in crate::state) fn sync_directory(_path: &Path) -> Result<()> {
     // Directory fsync is unavailable on non-Unix platforms; file contents are synced.
     Ok(())
 }

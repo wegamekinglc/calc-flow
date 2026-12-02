@@ -38,6 +38,7 @@ On this page:
 - [Checkpoints and recovery](#checkpoints-and-recovery)
   - [Inspect an offline checkpoint](#inspect-an-offline-checkpoint)
   - [Verify checkpoint objects](#verify-checkpoint-objects)
+  - [Export a checkpoint backup](#export-a-checkpoint-backup)
 - [Job lifecycle](#job-lifecycle)
 - [Runtime tuning and backpressure](#runtime-tuning-and-backpressure)
 - [Native array sequence recovery](#native-array-sequence-recovery)
@@ -1814,6 +1815,34 @@ or damaged objects cause a failed command with a payload-safe JSON error.
 The check covers artifact integrity. Startup validates the execution plan and
 connector recovery. In Rust, use the blocking
 `calc_flow::verify_checkpoint(root)` function.
+
+### Export a checkpoint backup
+
+Choose an unused destination in an existing local directory outside the source
+checkpoint root. Keep the source offline and stable during export.
+
+```bash
+cargo run --locked -p calc-flow --bin calc-flow-checkpoint -- export .calc-flow-state/orders orders-backup
+```
+
+The export writes the latest manifest and the immutable objects it references,
+including reachable files from earlier epochs. It verifies lengths and
+SHA-256 while copying objects and publishes the manifest last. The JSON report
+adds an `export` object with copied object counts and bytes. Inspect or verify
+the destination as a managed checkpoint root. A compatible runner or session
+can restore using that root.
+
+A failed attempt can leave incomplete files in its reserved destination.
+Choose a fresh path if the previous attempt reserved a destination. If final
+manifest publication reports an error, verify the destination to determine
+whether a complete checkpoint is visible. On Unix, export creates an owner-only
+root and synchronizes the copied files and directory entries before manifest
+publication. On other platforms,
+synchronization covers file contents. An operating-system crash or power loss
+can lose directory entries.
+
+Rust callers can use the blocking
+`calc_flow::export_checkpoint(root, destination)` function.
 
 ## Job lifecycle
 
