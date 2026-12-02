@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
 
 #[cfg(test)]
-use super::runner::RunnerLifecycleProbe;
+use super::runner::{CheckpointMetrics, RunnerLifecycleProbe};
 use super::{
     StreamJobContext,
     progress::{PreparedStreamJob, StreamProgressRuntimeConfig, prepare_stream_job},
@@ -362,6 +362,11 @@ impl OwningContinuousJob {
 
     pub(crate) fn status(&self) -> JobStatus {
         self.job.public_status()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_with_checkpoint_metrics_for_test(&self) -> (JobStatus, CheckpointMetrics) {
+        self.job.status_with_checkpoint_metrics_for_test()
     }
 
     pub(crate) fn stream_join_status(&self) -> BTreeMap<String, crate::StreamJoinStatus> {

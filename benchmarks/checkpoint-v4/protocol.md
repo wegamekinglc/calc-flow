@@ -134,6 +134,13 @@ reference. No parent binary or additional control arm is run. P2.1 evidence at
   post-deadline manual request-to-acknowledgement time. Measure restore and
   replay with the separate
   [checkpoint lifecycle benchmark](../../docs/benchmark-suite.md#inputs-correctness-and-timing-boundaries).
+- Each raw arm records `checkpoint_metrics_at_cutoff` from its cutoff status
+  observation. It contains cumulative request, completion and failure counts,
+  phase, alignment and completion durations, and V4 state-object and manifest
+  bytes recorded at publication. Durations use seconds (`secs`) and subsecond
+  nanoseconds (`nanos`). These counters may include recorded work from an
+  active epoch. The later manual checkpoint is outside this observation. The
+  checkpoint-off arms record zero counters and an empty phase map.
 - Pair metrics use adjacent AB/BA observations only. For M1/M2, one pair metric
   is `on_median_30/off_median_30 - 1`; for M3/M4 it is
   `on_rows_s/off_rows_s`. Report each round's median paired metric and seeded
@@ -146,3 +153,6 @@ reference. No parent binary or additional control arm is run. P2.1 evidence at
 Build identities, all raw samples and the final JSON/Markdown reports are
 committed under `benchmarks/checkpoint-v4/` by P3.7. This registration itself
 asserts no timing, throughput or gate result.
+
+The [M3 and M4 qualification archive](qualification-20261203/README.md)
+contains the measured reports and sample files from the December 2 and 3 runs.
