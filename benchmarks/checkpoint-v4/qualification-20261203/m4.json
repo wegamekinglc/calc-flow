@@ -1,0 +1,114 @@
+{
+  "schema": "calc-flow.checkpoint-v4-runner-report.v2",
+  "configuration": {
+    "entities": 64,
+    "batch_rows": 6400,
+    "checkpoint_ms": 100,
+    "rounds": 2,
+    "pairs": 10,
+    "seconds": 5,
+    "warmups_per_arm_round": 1,
+    "minimum_epochs": 40,
+    "budget_seconds": 260.0
+  },
+  "binary": {
+    "side": "checkpoint-v4-runner",
+    "path": "calc_flow-be32119445ebefe2",
+    "sha256": "c16800791a83c7ee97480657147e19f2d479b5ba4f6c8c438b94078731b4a94d"
+  },
+  "provenance": {
+    "checkout_revision": "4520febdc0f06f6bc02c5df6d1cf21d70cb07449",
+    "cargo_lock_sha256": "fa86e3d0da944fb3944ca082d6214a83b764f4e0569b17d5458b3f91f839ded0",
+    "platform": "Linux",
+    "kernel_release": "5.15.167.4-microsoft-standard-WSL2",
+    "architecture": "x86_64",
+    "state_filesystem": {
+      "directory": "local measurement filesystem",
+      "device": 2080,
+      "type": "ext4"
+    }
+  },
+  "raw_evidence": {
+    "path": "m4-runner.json.gz",
+    "sha256": "78bfbb7b3337afb259e44c292956342a052d6a9062d6861bcf5873804a2c19a8"
+  },
+  "log": "m4-runner.log",
+  "statistics": {
+    "gate": 0.75,
+    "metric": "median(on_rows_s / off_rows_s)",
+    "per_round": [
+      {
+        "round": 1,
+        "on_off_median": 0.8001096783375894,
+        "on_off_ci95": [
+          0.7178959191314115,
+          0.8605908476539873
+        ],
+        "summary": {
+          "throughput_rows_per_second": {
+            "on": {
+              "p50": 10527360.0,
+              "p95": 11428928.0,
+              "cv": 0.1303473212708941
+            },
+            "off": {
+              "p50": 13299200.0,
+              "p95": 13944832.0,
+              "cv": 0.049632867887417
+            }
+          },
+          "bootstrap_resamples": 20000
+        }
+      },
+      {
+        "round": 2,
+        "on_off_median": 0.7044976996010526,
+        "on_off_ci95": [
+          0.6685385752858419,
+          0.7503123622279366
+        ],
+        "summary": {
+          "throughput_rows_per_second": {
+            "on": {
+              "p50": 10357120.0,
+              "p95": 11949632.0,
+              "cv": 0.08217077765419702
+            },
+            "off": {
+              "p50": 15228160.0,
+              "p95": 15374848.0,
+              "cv": 0.04439049460990552
+            }
+          },
+          "bootstrap_resamples": 20000
+        }
+      }
+    ],
+    "pooled": {
+      "on_off_median": 0.7212770762826154,
+      "on_off_ci95": [
+        0.7009858649510393,
+        0.7896366686675704
+      ],
+      "summary": {
+        "throughput_rows_per_second": {
+          "on": {
+            "p50": 10476160.0,
+            "p95": 11883712.0,
+            "cv": 0.10649128608261489
+          },
+          "off": {
+            "p50": 13806720.0,
+            "p95": 15354368.0,
+            "cv": 0.07753272589307195
+          }
+        },
+        "bootstrap_resamples": 20000
+      }
+    },
+    "verdict": "inconclusive"
+  },
+  "wall_seconds": 223.0743510599932,
+  "within_budget": true,
+  "error": null
+}

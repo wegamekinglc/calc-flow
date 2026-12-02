@@ -1,0 +1,14 @@
+{
+  "m3": {
+    "original_report_sha256": "298e63f8efbe4fd5d2cb7eeb09164493ca42395a7524916cec0ff256f8846be9",
+    "original_raw_json_sha256": "4888bd41a47aabc3c26dd4f12a852dbb5d496ff782164c845b9ea7675bd679fa",
+    "archived_json_sha256": "3ee0c0d95798492df9a125f5a5afd2d15f769f05864f6fa40bd3c3c96fb3b575",
+    "gzip_sha256": "445e212d6ac005432a7ba597569d2f3fe2c41ecac19fd2be1f04ef5c7208420f"
+  },
+  "m4": {
+    "original_report_sha256": "cf87ccee90a11dbdb2c4adb831d5732e52a21d591bb2c8b8f64d8682447e3561",
+    "original_raw_json_sha256": "edab242c681d1d5ba75b94b850d7d38eef6b19f305c3c139266c324069e6e406",
+    "archived_json_sha256": "f335c3439bd1b0ac532e9d60dc9f77fa3309ec2d613e4e39a4c2df59149de1e9",
+    "gzip_sha256": "78bfbb7b3337afb259e44c292956342a052d6a9062d6861bcf5873804a2c19a8"
+  }
+}

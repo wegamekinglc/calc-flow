@@ -140,6 +140,8 @@ use super::checkpoint_status::checkpoint_protocol_error;
 pub(crate) use super::checkpoint_status::{
     CheckpointFailureCategory, CheckpointStatus, CheckpointStatusHandle,
 };
+#[cfg(test)]
+pub(crate) use super::metrics::CheckpointMetrics;
 
 struct JobCoreState {
     owner: DriverOwnership,
@@ -645,6 +647,13 @@ impl ContinuousJob {
 
     pub(crate) fn public_status(&self) -> JobStatus {
         self.core.status_projection.project(&self.status())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_with_checkpoint_metrics_for_test(&self) -> (JobStatus, CheckpointMetrics) {
+        let status = self.status();
+        let public_status = self.core.status_projection.project(&status);
+        (public_status, status.metrics.checkpoints)
     }
 
     pub(crate) fn state(&self) -> ContinuousJobState {
