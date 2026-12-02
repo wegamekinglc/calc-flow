@@ -1772,11 +1772,19 @@ async fn run_source_task(
     mut inputs: SourceTaskInputs,
     failure_signal: TaskFailureSignal,
 ) -> Result<()> {
-    let operation = run_source_task_loop(&mut inputs).await;
-    if operation.is_err() {
-        failure_signal.cancel_siblings();
+    match run_source_task_loop(&mut inputs).await {
+        // An inline operator can observe cancellation while sending to the sink.
+        Err(CalcFlowError::Cancelled { .. })
+            if inputs.inline.is_some() && inputs.cancellation.is_cancelled() =>
+        {
+            Ok(())
+        }
+        Err(error) => {
+            failure_signal.cancel_siblings();
+            Err(error)
+        }
+        Ok(()) => Ok(()),
     }
-    operation
 }
 
 #[allow(
