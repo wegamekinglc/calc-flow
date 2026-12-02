@@ -108,6 +108,22 @@ def paired_statistics(rounds: list[dict[str, Any]], gate: float) -> dict[str, An
     }
 
 
+def _runner_rate_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    # paired_summary also describes its inputs as duration samples. In M3/M4
+    # the samples are already throughputs, so expose the percentiles as rates.
+    return {
+        "throughput_rows_per_second": {
+            mode: {
+                "p50": summary[arm]["p50_seconds"],
+                "p95": summary[arm]["p95_seconds"],
+                "cv": summary[arm]["cv"],
+            }
+            for mode, arm in (("on", "baseline"), ("off", "candidate"))
+        },
+        "bootstrap_resamples": summary["bootstrap_resamples"],
+    }
+
+
 def paired_runner_statistics(
     rounds: list[dict[str, Any]], gate: float
 ) -> dict[str, Any]:
@@ -125,7 +141,7 @@ def paired_runner_statistics(
                 "round": index,
                 "on_off_median": summary["paired_speedup_median"],
                 "on_off_ci95": summary["paired_speedup_ci95"],
-                "summary": summary,
+                "summary": _runner_rate_summary(summary),
             }
         )
     pooled = paired_summary(all_on, all_off, rows=len(all_on))
@@ -150,7 +166,7 @@ def paired_runner_statistics(
         "pooled": {
             "on_off_median": pooled_median,
             "on_off_ci95": pooled["paired_speedup_ci95"],
-            "summary": pooled,
+            "summary": _runner_rate_summary(pooled),
         },
         "verdict": verdict,
     }

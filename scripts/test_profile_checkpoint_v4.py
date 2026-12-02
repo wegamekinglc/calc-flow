@@ -169,6 +169,16 @@ class CheckpointV4DirectTests(unittest.TestCase):
         )
         self.assertEqual(result["verdict"], "passed")
 
+    def test_runner_statistics_reports_arm_percentiles_in_rows_per_second(self):
+        result = paired_runner_statistics(
+            [runner_evidence([0.8] * 10), runner_evidence([1.0] * 10)], 0.75
+        )
+        rates = result["per_round"][0]["summary"]["throughput_rows_per_second"]
+        self.assertEqual(rates["on"]["p50"], 0.8)
+        self.assertEqual(rates["on"]["p95"], 0.8)
+        self.assertEqual(rates["off"]["p50"], 1.0)
+        self.assertNotIn("baseline", result["pooled"]["summary"])
+
     def test_runner_statistics_fails_below_the_throughput_gate(self):
         result = paired_runner_statistics(
             [runner_evidence([0.5] * 10), runner_evidence([0.6] * 10)], 0.75
