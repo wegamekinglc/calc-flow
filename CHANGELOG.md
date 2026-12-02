@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-02: Export a managed checkpoint to a new local root through
+  `calc-flow-checkpoint export` or the Rust `export_checkpoint` function.
+  Export verifies reachable immutable objects during the copy and publishes the
+  selected manifest last. See
+  [checkpoint backup export](docs/streaming-guide.md#export-a-checkpoint-backup).
+
 - 2026-12-02: Verify the persisted bytes reachable from offline managed
   checkpoints with `calc-flow-checkpoint verify` and the Rust
   `verify_checkpoint` function. Verification follows native partition indexes

@@ -5,6 +5,7 @@
 //! filesystem paths and gives M5 one backend-neutral recovery boundary.
 
 mod backend;
+mod export;
 mod inspect;
 mod local;
 mod manifest;
@@ -45,6 +46,7 @@ pub(crate) use segment::{
 };
 
 pub use backend::{StateBackend, StateHandle, StateLineageBackend, StateLineageKey};
+pub use export::export_checkpoint;
 pub use inspect::inspect_checkpoint;
 pub use local::LocalStateBackend;
 #[cfg(test)]
