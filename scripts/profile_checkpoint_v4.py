@@ -5,9 +5,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
+import platform
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +24,7 @@ try:
         _verify_native_binaries,
         paired_summary,
     )
-    from scripts.toolkit import sha256_file
+    from scripts.toolkit import command_output, sha256_file
 except ImportError:  # direct execution puts only scripts/ on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from scripts.profile_warm_stream import (
@@ -27,7 +33,7 @@ except ImportError:  # direct execution puts only scripts/ on sys.path
         _verify_native_binaries,
         paired_summary,
     )
-    from scripts.toolkit import sha256_file
+    from scripts.toolkit import command_output, sha256_file
 
 DIRECT_TEST = (
     "runtime::streaming::operator_task::performance_evidence::"
@@ -39,7 +45,7 @@ RUNNER_TEST = (
     "runtime::streaming::operator_task::performance_evidence::"
     "checkpoint_runner_evidence"
 )
-RUNNER_CONTRACT = "calc-flow.checkpoint-v4-runner/1"
+RUNNER_CONTRACT = "calc-flow.checkpoint-v4-runner/2"
 
 
 def positive_int(value: str) -> int:
@@ -51,8 +57,8 @@ def positive_int(value: str) -> int:
 
 def positive_float(value: str) -> float:
     parsed = float(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("value must be positive")
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("value must be finite and positive")
     return parsed
 
 
@@ -153,40 +159,107 @@ def paired_runner_statistics(
     }
 
 
-def _validate_runner_arm(value: dict[str, Any], *, enabled: bool) -> None:
+def _validate_runner_arm(
+    value: dict[str, Any], args: argparse.Namespace, *, enabled: bool
+) -> None:
     if value.get("checkpointing") is not enabled:
         raise ValueError("runner arm mode is inconsistent")
-    if value.get("accepted_input_rows", 0) <= 0:
-        raise ValueError("runner arm has no accepted rows")
-    if value.get("rows_per_second", 0) <= 0:
+    if (
+        value.get("seconds") != args.seconds
+        or value.get("checkpoint_interval_ms") != args.checkpoint_ms
+    ):
+        raise ValueError("runner arm timing differs from its request")
+    rows = value.get("sink_rows_at_cutoff")
+    if type(rows) is not int or rows <= 0:
+        raise ValueError("runner arm has no delivered rows at cutoff")
+    if value.get("rows_per_second") != rows / args.seconds:
         raise ValueError("runner arm has invalid throughput")
-    if not value.get("cleanup_completed"):
+    if value.get("cleanup_completed") is not True:
         raise ValueError("runner arm cleanup failed")
+    objects = value.get("checkpoint_objects")
+    if type(objects) is not int or (objects <= 0 if enabled else objects != 0):
+        raise ValueError("runner arm checkpoint objects disagree with its mode")
+    epochs = value.get("epoch_values")
+    expected = args.minimum_epochs if enabled else 0
+    if (
+        not isinstance(epochs, list)
+        or len(epochs) < expected
+        or value.get("completed_nonterminal_epochs") != len(epochs)
+        or any(type(epoch) is not int or epoch <= 0 for epoch in epochs)
+        or sorted(set(epochs)) != epochs
+    ):
+        raise ValueError("runner checkpoint coverage is invalid or insufficient")
+    cutoff = (
+        value.get("status_at_cutoff", {})
+        .get("checkpoint", {})
+        .get("last_completed_epoch")
+    )
+    if enabled:
+        if type(cutoff) is not int or cutoff <= 0 or (epochs and epochs[-1] > cutoff):
+            raise ValueError("runner epoch proof exceeds the completed cutoff frontier")
+    elif epochs or cutoff is not None:
+        raise ValueError("checkpoint-off arm reported a completed epoch at cutoff")
 
 
-def _validate_runner_pair(pair: dict[str, Any], args: argparse.Namespace) -> None:
-    for arm in ("on", "off"):
-        _validate_runner_arm(pair.get(arm, {}), enabled=arm == "on")
-    if pair["on"]["completed_nonterminal_epochs"] < args.minimum_epochs:
-        raise ValueError("runner checkpoint coverage is insufficient")
-    if pair["off"]["checkpoint_objects"] != 0:
-        raise ValueError("checkpoint-off arm produced checkpoint objects")
+def _validate_runner_round(
+    value: dict[str, Any], args: argparse.Namespace, number: int
+) -> None:
+    if value.get("round") != number:
+        raise ValueError("runner evidence round order differs from its request")
+    warmups = value.get("warmups", [])
+    if len(warmups) != 2:
+        raise ValueError("runner warmup modes differ from its request")
+    for group, enabled in zip(warmups, (True, False), strict=True):
+        arms = group.get("arms", [])
+        if (
+            group.get("checkpointing") is not enabled
+            or len(arms) != args.warmups_per_arm_round
+        ):
+            raise ValueError("runner warmup count or mode differs from its request")
+        for arm in arms:
+            _validate_runner_arm(arm, args, enabled=enabled)
+    pairs = value.get("pairs", [])
+    if len(pairs) != args.pairs:
+        raise ValueError("runner pair count differs from its request")
+    for index, pair in enumerate(pairs):
+        order = "AB" if index % 2 == 0 else "BA"
+        if pair.get("pair") != index or pair.get("order") != order:
+            raise ValueError("runner pair order differs from its request")
+        _validate_runner_arm(pair.get("on", {}), args, enabled=True)
+        _validate_runner_arm(pair.get("off", {}), args, enabled=False)
 
 
 def validate_runner_evidence(
-    evidence: dict[str, Any], args: argparse.Namespace
+    evidence: dict[str, Any], args: argparse.Namespace, state_root: Path
 ) -> None:
     if evidence.get("contract") != RUNNER_CONTRACT:
         raise ValueError("unexpected runner evidence contract")
+    executable = evidence.get("executable")
+    if evidence.get("debug_assertions") is not False or (
+        not isinstance(executable, str)
+        or Path(executable).resolve() != args.binary.resolve()
+    ):
+        raise ValueError("runner evidence did not use the requested release binary")
+    observed_root = evidence.get("state_root")
+    if (
+        not isinstance(observed_root, str)
+        or Path(observed_root).resolve() != state_root
+    ):
+        raise ValueError("runner evidence did not use the requested state filesystem")
     if evidence.get("checkpoint_interval_ms") != args.checkpoint_ms:
         raise ValueError("runner checkpoint interval differs from its request")
     if evidence.get("seconds") != args.seconds:
         raise ValueError("runner measurement duration differs from its request")
-    pairs = evidence.get("pairs", [])
-    if len(pairs) != args.pairs:
-        raise ValueError("runner pair count differs from its request")
-    for pair in pairs:
-        _validate_runner_pair(pair, args)
+    if (
+        evidence.get("entities") != args.entities
+        or evidence.get("batch_rows") != args.batch_rows
+    ):
+        raise ValueError("runner workload differs from its request")
+    rounds = evidence.get("rounds", [])
+    if len(rounds) != args.rounds:
+        raise ValueError("runner round count differs from its request")
+    for number, value in enumerate(rounds, 1):
+        _validate_runner_round(value, args, number)
 
 
 def _validate_direct_pair(pair: dict[str, Any], args: argparse.Namespace) -> None:
@@ -260,7 +333,9 @@ async def run_direct_round(args: argparse.Namespace, output: Path) -> dict[str, 
     return evidence
 
 
-async def run_runner_round(args: argparse.Namespace, output: Path) -> dict[str, Any]:
+async def run_runner_case(
+    args: argparse.Namespace, output: Path, state_root: Path
+) -> dict[str, Any]:
     if output.exists():
         raise FileExistsError(f"refusing to overwrite runner evidence: {output}")
     environment = dict(
@@ -269,10 +344,14 @@ async def run_runner_round(args: argparse.Namespace, output: Path) -> dict[str, 
         CALC_FLOW_CHECKPOINT_V4_RUNNER_ENTITIES=str(args.entities),
         CALC_FLOW_CHECKPOINT_V4_RUNNER_BATCH_ROWS=str(args.batch_rows),
         CALC_FLOW_CHECKPOINT_V4_RUNNER_CHECKPOINT_MS=str(args.checkpoint_ms),
+        CALC_FLOW_CHECKPOINT_V4_RUNNER_ROUNDS=str(args.rounds),
         CALC_FLOW_CHECKPOINT_V4_RUNNER_PAIRS=str(args.pairs),
         CALC_FLOW_CHECKPOINT_V4_RUNNER_SECONDS=str(args.seconds),
         CALC_FLOW_CHECKPOINT_V4_RUNNER_WARMUPS=str(args.warmups_per_arm_round),
         CALC_FLOW_CHECKPOINT_V4_RUNNER_MIN_EPOCHS=str(args.minimum_epochs),
+        TMPDIR=str(state_root),
+        TEMP=str(state_root),
+        TMP=str(state_root),
     )
     with output.with_suffix(".log").open("wb") as log:
         creation = asyncio.create_task(
@@ -300,8 +379,29 @@ async def run_runner_round(args: argparse.Namespace, output: Path) -> dict[str, 
             f"runner evidence binary exited {code}; see {output.with_suffix('.log')}"
         )
     evidence = json.loads(output.read_text(encoding="utf-8"))
-    validate_runner_evidence(evidence, args)
+    validate_runner_evidence(evidence, args, state_root)
     return evidence
+
+
+def _runner_provenance(work: Path) -> dict[str, Any]:
+    repository = Path(__file__).resolve().parents[1]
+    filesystem = {"directory": str(work), "device": work.stat().st_dev}
+    if findmnt := shutil.which("findmnt"):
+        with suppress(OSError, subprocess.SubprocessError):
+            filesystem["type"] = command_output(
+                (findmnt, "--noheadings", "--output", "FSTYPE", "--target", str(work)),
+                timeout=2,
+            )
+    return {
+        "checkout_revision": command_output(
+            ("git", "rev-parse", "HEAD"), cwd=repository, timeout=2
+        ),
+        "cargo_lock_sha256": sha256_file(repository / "Cargo.lock"),
+        "platform": platform.system(),
+        "kernel_release": platform.release(),
+        "architecture": platform.machine(),
+        "state_filesystem": filesystem,
+    }
 
 
 def runner_markdown(report: dict[str, Any]) -> str:
@@ -346,19 +446,34 @@ async def runner(args: argparse.Namespace) -> None:
     if output.exists():
         raise FileExistsError(f"refusing to overwrite runner report: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    rounds = []
-    raw = []
+    provenance = _runner_provenance(work)
+    path = work / "runner.json"
+    log = path.with_suffix(".log")
+    if output in (path, log):
+        raise ValueError("runner report cannot overwrite its raw evidence or log")
+    evidence = None
     error = None
     try:
-        for number in range(1, args.rounds + 1):
-            path = work / f"round-{number}.json"
-            evidence = await run_runner_round(args, path)
-            rounds.append(evidence)
-            raw.append({"path": str(path), "sha256": sha256_file(path)})
-    except BaseException as exc:
-        error = repr(exc)
-    _verify_native_binaries([binary])
-    elapsed = time.monotonic() - started
+        with tempfile.TemporaryDirectory(dir=work, prefix="state-") as directory:
+            remaining = args.budget_seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                raise TimeoutError("runner acquisition exceeded its wall-clock budget")
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    evidence = await run_runner_case(
+                        args, path, Path(directory).resolve()
+                    )
+            except TimeoutError as exc:
+                if not deadline.expired():
+                    raise
+                raise TimeoutError(
+                    "runner acquisition exceeded its wall-clock budget"
+                ) from exc
+        _verify_native_binaries([binary])
+    except Exception as exc:
+        error = str(exc)
+    raw = {"path": str(path), "sha256": sha256_file(path)} if path.is_file() else None
     configuration = {
         "entities": args.entities,
         "batch_rows": args.batch_rows,
@@ -371,15 +486,23 @@ async def runner(args: argparse.Namespace) -> None:
         "budget_seconds": args.budget_seconds,
     }
     statistics = (
-        paired_runner_statistics(rounds, 0.75 if args.checkpoint_ms == 100 else 0.90)
-        if rounds
+        paired_runner_statistics(
+            evidence["rounds"], 0.75 if args.checkpoint_ms == 100 else 0.90
+        )
+        if evidence is not None and error is None
         else None
     )
+    elapsed = time.monotonic() - started
+    if elapsed > args.budget_seconds and error is None:
+        error = "runner acquisition exceeded its wall-clock budget"
+        statistics = None
     report = {
-        "schema": "calc-flow.checkpoint-v4-runner-report.v1",
+        "schema": "calc-flow.checkpoint-v4-runner-report.v2",
         "configuration": configuration,
         "binary": binary,
-        "raw_rounds": raw,
+        "provenance": provenance,
+        "raw_evidence": raw,
+        "log": str(log) if log.is_file() else None,
         "statistics": statistics,
         "wall_seconds": elapsed,
         "within_budget": elapsed <= args.budget_seconds,
@@ -391,8 +514,6 @@ async def runner(args: argparse.Namespace) -> None:
     print(json.dumps(report, indent=2))
     if error is not None:
         raise RuntimeError(error)
-    if elapsed > args.budget_seconds:
-        raise RuntimeError("runner acquisition exceeded its budget")
     if statistics["verdict"] != "passed":
         raise SystemExit(2)
 

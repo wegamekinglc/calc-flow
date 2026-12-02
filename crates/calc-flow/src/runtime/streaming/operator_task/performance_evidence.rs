@@ -3,10 +3,7 @@
 use std::{
     collections::BTreeMap,
     mem::size_of,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -1052,7 +1049,7 @@ struct RunnerSource {
     workload: Workload,
     position: usize,
     watermark: Option<i64>,
-    cutoff: watch::Receiver<Option<(Instant, Instant)>>,
+    cutoff: watch::Receiver<Option<Instant>>,
 }
 
 #[async_trait::async_trait]
@@ -1080,7 +1077,7 @@ impl StreamSource for RunnerSource {
 
     async fn next(&mut self) -> crate::Result<Option<SourceEvent>> {
         let deadline = loop {
-            if let Some((_, deadline)) = *self.cutoff.borrow() {
+            if let Some(deadline) = *self.cutoff.borrow() {
                 break deadline;
             }
             self.cutoff.changed().await.unwrap();
@@ -1107,22 +1104,28 @@ impl StreamSource for RunnerSource {
 
 #[derive(Clone)]
 struct RunnerSink {
-    next_row: Arc<std::sync::Mutex<usize>>,
-    accepted: Arc<AtomicUsize>,
+    progress: Arc<Mutex<RunnerSinkProgress>>,
+    cutoff: watch::Receiver<Option<Instant>>,
     entities: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct RunnerSinkProgress {
+    delivered: usize,
+    delivered_by_cutoff: usize,
+}
+
 impl RunnerSink {
-    fn new(entities: usize) -> Self {
+    fn new(entities: usize, cutoff: watch::Receiver<Option<Instant>>) -> Self {
         Self {
-            next_row: Arc::default(),
-            accepted: Arc::default(),
+            progress: Arc::default(),
+            cutoff,
             entities,
         }
     }
 
-    fn accepted_rows(&self) -> usize {
-        self.accepted.load(Ordering::Relaxed)
+    fn progress(&self) -> RunnerSinkProgress {
+        *self.progress.lock().unwrap()
     }
 }
 
@@ -1133,16 +1136,45 @@ impl StreamSink for RunnerSink {
     }
 
     async fn write(&mut self, batch: &Batch) -> crate::Result<()> {
-        let start = *self.next_row.lock().unwrap();
+        let start = self.progress().delivered;
         validate_direct_output(batch.table_payload()?.batches(), start, self.entities);
-        *self.next_row.lock().unwrap() = start + batch.num_rows();
-        self.accepted.fetch_add(batch.num_rows(), Ordering::Relaxed);
+        let mut progress = self.progress.lock().unwrap();
+        progress.delivered += batch.num_rows();
+        if self
+            .cutoff
+            .borrow()
+            .is_some_and(|cutoff| Instant::now() < cutoff)
+        {
+            progress.delivered_by_cutoff = progress.delivered;
+        }
         Ok(())
     }
 
     async fn close(&mut self) -> crate::Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn runner_sink_counts_only_rows_delivered_by_the_cutoff() {
+    let (cutoff, receiver) = watch::channel(Some(Instant::now() + Duration::from_secs(60)));
+    let mut sink = RunnerSink::new(1, receiver);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Float64,
+        true,
+    )]));
+    let batch = Batch::table(
+        vec![RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(vec![None]))]).unwrap()],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    sink.write(&batch).await.unwrap();
+    cutoff.send(Some(Instant::now())).unwrap();
+    sink.write(&batch).await.unwrap();
+    let progress = sink.progress();
+    assert_eq!(progress.delivered_by_cutoff, 1);
+    assert_eq!(progress.delivered, 2);
 }
 
 fn invalid(message: impl Into<String>) -> CalcFlowError {
@@ -1322,13 +1354,13 @@ async fn runner_arm(
     assert!(seconds > 0 && checkpoint_ms > 0);
     let root = tempfile::tempdir().unwrap();
     let (cutoff_tx, cutoff_rx) = watch::channel(None);
+    let sink = RunnerSink::new(workload.entities, cutoff_rx.clone());
     let source = RunnerSource {
         workload,
         position: 0,
         watermark: None,
         cutoff: cutoff_rx,
     };
-    let sink = RunnerSink::new(workload.entities);
     let plan = direct_plan(workload);
     let source_id = plan.source_binding_ids()[0].to_owned();
     let sink_id = plan.sink_binding_ids()[0].to_owned();
@@ -1362,21 +1394,20 @@ async fn runner_arm(
     .with_runtime_config(config)
     .unwrap();
     let job = runner.start().await.unwrap();
-    let started = Instant::now();
-    cutoff_tx
-        .send(Some((started, started + Duration::from_secs(seconds))))
-        .unwrap();
-    tokio::time::sleep(Duration::from_secs(seconds)).await;
-    let accepted_input_rows = sink.accepted_rows();
-    assert!(accepted_input_rows > 0);
+    let cutoff = Instant::now() + Duration::from_secs(seconds);
+    cutoff_tx.send(Some(cutoff)).unwrap();
+    tokio::time::sleep_until(tokio::time::Instant::from_std(cutoff)).await;
     let status_at_cutoff = job.status();
+    let cutoff_observation_lag_seconds = cutoff.elapsed().as_secs_f64();
+    let sink_rows_at_cutoff = sink.progress().delivered_by_cutoff;
+    assert!(sink_rows_at_cutoff > 0);
     let (epochs, manifest_validation_seconds) = completed_epochs_at_cutoff(
         root.path(),
         status_at_cutoff.checkpoint.last_completed_epoch,
         minimum_epochs,
     )
     .await;
-    let freeze_to_ack_seconds = if checkpointing {
+    let manual_request_to_ack_seconds = if checkpointing {
         let began = Instant::now();
         job.trigger_checkpoint().await.unwrap();
         Some(began.elapsed().as_secs_f64())
@@ -1388,29 +1419,29 @@ async fn runner_arm(
     let outcome = job.cancel().await;
     let cancel_seconds = cancel_started.elapsed().as_secs_f64();
     assert!(outcome.errors.is_empty(), "{outcome:?}");
-    let settled_rows_after_cancel = sink.accepted_rows();
-    assert!(settled_rows_after_cancel >= accepted_input_rows);
+    let settled_rows_after_cancel = sink.progress().delivered;
+    assert!(settled_rows_after_cancel >= sink_rows_at_cutoff);
     let status_after_cancel = serde_json::to_value(job.status()).unwrap();
     let checkpoint_objects = checkpoint_objects(root.path()).unwrap();
     assert_eq!(checkpoint_objects > 0, checkpointing);
+    root.close().unwrap();
     json!({
         "checkpointing": checkpointing,
         "seconds": seconds,
         "checkpoint_interval_ms": checkpoint_ms,
-        "accepted_input_rows": accepted_input_rows,
-        "emitted_rows": accepted_input_rows,
+        "sink_rows_at_cutoff": sink_rows_at_cutoff,
         "settled_rows_after_cancel": settled_rows_after_cancel,
-        "rows_per_second": f64::from(u32::try_from(accepted_input_rows).unwrap()) / f64::from(u32::try_from(seconds).unwrap()),
+        "rows_per_second": f64::from(u32::try_from(sink_rows_at_cutoff).unwrap()) / f64::from(u32::try_from(seconds).unwrap()),
         "completed_nonterminal_epochs": epochs.len(),
         "post_cutoff_nonterminal_epochs": post_cutoff_epochs.len(),
         "epoch_values": epochs,
         "checkpoint_objects": checkpoint_objects,
-        "freeze_to_ack_seconds": freeze_to_ack_seconds,
+        "manual_request_to_ack_seconds": manual_request_to_ack_seconds,
         "manifest_validation_seconds": manifest_validation_seconds,
+        "cutoff_observation_lag_seconds": cutoff_observation_lag_seconds,
         "cancel_seconds": cancel_seconds,
         "status_at_cutoff": status_at_cutoff,
         "status_after_cancel": status_after_cancel,
-        "recovery_validation_seconds": Value::Null,
         "cleanup_completed": true,
     })
 }
@@ -1419,10 +1450,10 @@ async fn runner_arm(
 async fn runner_checkpoint_arms_cover_epoch_and_off_cleanup() {
     let workload = dual(6_400, 64, false);
     let on = runner_arm(workload, true, 2, 10, 0).await;
-    assert!(on["accepted_input_rows"].as_u64().unwrap() > 0);
+    assert!(on["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
     assert!(on["post_cutoff_nonterminal_epochs"].as_u64().unwrap() >= 1);
     let off = runner_arm(workload, false, 2, 10, 0).await;
-    assert!(off["accepted_input_rows"].as_u64().unwrap() > 0);
+    assert!(off["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
     assert_eq!(off["checkpoint_objects"], 0);
 }
 
@@ -1577,21 +1608,22 @@ fn checkpoint_runner_evidence() {
         round_evidence
     });
     let evidence = json!({
-        "contract": "calc-flow.checkpoint-v4-runner/1",
+        "contract": "calc-flow.checkpoint-v4-runner/2",
         "executable": std::env::current_exe().unwrap(),
         "debug_assertions": cfg!(debug_assertions),
+        "state_root": std::env::temp_dir().canonicalize().unwrap(),
         "process": crate::benchmark_internals::process_observations().unwrap(),
         "entities": entities,
         "batch_rows": batch_rows,
         "checkpoint_interval_ms": checkpoint_ms,
         "seconds": seconds,
         "rounds": evidence,
-        "boundary": "Five seconds of source-native replay through Rolling and mean5-mean projection. Only rows accepted by the sink at cutoff count. Post-cutoff checkpoint acknowledgement, manifest validation and cancel are outside the timer.",
+        "boundary": "Five seconds of source-native replay through Rolling and mean5-mean projection. Only rows delivered to the sink by the monotonic deadline count. Post-cutoff checkpoint acknowledgement, manifest validation and cancel are outside the timer.",
         "limitations": [
             "Each round warms each arm once, then runs ten adjacent AB/BA pairs with fresh runners per arm.",
             "On arms prove completed nonterminal manifests. Off arms prove zero checkpoint objects after cancellation.",
-            "No recovery is performed in M3/M4; recovery_validation_seconds is null rather than fabricated.",
-            "Status snapshots retain edge high-water marks and checkpoint state. Freeze-to-ack is measured separately after cutoff.",
+            "No recovery is performed in M3/M4.",
+            "The completed epoch frontier is sampled at wakeup, with sampling delay recorded. The post-cutoff manual request is timed through acknowledgement separately.",
         ],
     });
     std::fs::write(

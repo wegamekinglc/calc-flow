@@ -1,11 +1,8 @@
 # Checkpoint v4 measurement protocol
 
-Status: registered on 2026-11-16 for P3.1. This document is a pre-registration,
-not performance evidence. No build or measurement was run for this registration.
-P3.7 runs the four cases after P2.7 and the P3 checkpoint runner exist. A narrow
-`scripts/profile_checkpoint_v4.py` driver is part of that later measurement step;
-this step deliberately does not add an executable placeholder or production
-checkpoint stubs.
+The P3.7 protocol was registered on 2026-11-16. The evidence driver is
+`scripts/profile_checkpoint_v4.py`. The reports for each case hold the results
+and record the binary used to collect them.
 
 ## Reused maintained components
 
@@ -60,11 +57,18 @@ M2 explicitly disables the recorder in both arms.
 
 ## Exact P3.7 commands
 
-Run from the repository root after sealing the release evidence binary at
-`target/checkpoint-v4/checkpoint-v4-evidence`. These commands define the later
-driver's CLI and are not claimed to run at P3.1. Each report embeds the source
-commit, binary SHA-256, host and environment identity. Raw round files go under
-the corresponding `benchmarks/checkpoint-v4/m*-raw/` directory.
+Run from the repository root. Build the release test binary with
+`cargo test --release --locked -p calc-flow --lib --features benchmark-internals --no-run`
+and seal the executable from the reported `Executable unittests` line at the
+path passed to `--binary`. Use the same checkout for the build and driver.
+
+For M3/M4, put `--work-dir` on the chosen local disk. The driver puts the
+temporary checkpoint directories beneath it and removes them after the test
+process exits. Each case runs one process for both rounds. The report records
+the checkout revision, lockfile and binary SHA-256, system architecture,
+filesystem device, and filesystem type when `findmnt` is available. The raw
+`runner.json` contains both rounds and the process's CPU affinity and thread
+environment. Its SHA-256 and the process log path appear in the report.
 
 ```bash
 TOKIO_WORKER_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
@@ -88,8 +92,8 @@ TOKIO_WORKER_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=
   --entities 64 --batch-rows 6400 --checkpoint-ms 1000 \
   --rounds 2 --pairs 10 --seconds 5 --warmups-per-arm-round 1 \
   --minimum-completed-nonterminal-epochs 4 --budget-seconds 250 \
-  --work-dir benchmarks/checkpoint-v4/m3-raw \
-  --output benchmarks/checkpoint-v4/m3-p3.7.json
+  --work-dir target/checkpoint-v4/m3-raw \
+  --output target/checkpoint-v4/m3-p3.7.json
 
 TOKIO_WORKER_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   uv run python scripts/profile_checkpoint_v4.py runner \
@@ -97,8 +101,8 @@ TOKIO_WORKER_THREADS=4 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=
   --entities 64 --batch-rows 6400 --checkpoint-ms 100 \
   --rounds 2 --pairs 10 --seconds 5 --warmups-per-arm-round 1 \
   --minimum-completed-nonterminal-epochs 40 --budget-seconds 260 \
-  --work-dir benchmarks/checkpoint-v4/m4-raw \
-  --output benchmarks/checkpoint-v4/m4-p3.7.json
+  --work-dir target/checkpoint-v4/m4-raw \
+  --output target/checkpoint-v4/m4-p3.7.json
 ```
 
 The driver constructs the checkpoint-off reference arm internally. Both arms
@@ -111,17 +115,22 @@ reference. No parent binary or additional control arm is run. P2.1 evidence at
 - Every graph computes `difference(mean(5), mean(20))` followed by the exact
   column projection, with deterministic timestamps and 64-bit prices. Every arm
   validates its complete emitted prefix against the P2 numeric oracle.
-- M3/M4 count only input rows whose expected output reached the ordinary sink by
-  the 5 s cutoff. Admission stops at cutoff; settle/cancel runs outside the
-  timer and inside the case budget.
+- M3/M4 count output rows validated by the ordinary sink within the 5 s
+  monotonic deadline. Admission stops at that deadline. Manifest observation,
+  the final manual checkpoint, cancellation and cleanup contribute to the
+  case budget. At budget expiration the driver stops and reaps the child before
+  reporting the failure. The report includes elapsed time through cleanup.
 - An on sample must contain at least four completed nonterminal epochs in M3 or
-  forty in M4. An off sample must prove zero checkpoint objects. Missing
-  coverage or failed cleanup invalidates the sample rather than triggering a
-  retry.
-- Record accepted rows, emitted rows, completed nonterminal epochs,
-  freeze-to-forward latency, persistence latency, edge high-water marks,
-  checkpoint reservation/actual bytes and recovery validation time for every
-  arm.
+  forty in M4. The driver matches published nonterminal manifests against
+  the completed epoch frontier sampled when the timer wakes and records the
+  observation delay. Later manual checkpoints are outside that proof. An off
+  sample must prove zero checkpoint objects. Missing coverage or failed
+  cleanup invalidates the sample.
+- The raw evidence includes sink rows by the deadline, additional rows
+  settled during cancellation, the checkpoint and edge status, manifest scan
+  time, and the post-deadline manual request-to-acknowledgement time. Measure
+  restore and replay with the separate
+  [checkpoint lifecycle benchmark](../../docs/benchmark-suite.md#inputs-correctness-and-timing-boundaries).
 - Pair metrics use adjacent AB/BA observations only. For M1/M2, one pair metric
   is `on_median_30/off_median_30 - 1`; for M3/M4 it is
   `on_rows_s/off_rows_s`. Report each round's median paired metric and seeded
