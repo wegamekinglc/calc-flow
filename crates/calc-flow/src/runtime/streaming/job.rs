@@ -1,5 +1,6 @@
 mod asof;
 mod distinct;
+mod finality;
 mod order;
 
 use std::{
@@ -1378,6 +1379,84 @@ mod tests {
             Ok(_) => panic!("invalid job unexpectedly passed preflight"),
             Err(error) => error,
         }
+    }
+
+    #[tokio::test]
+    async fn test_prepared_fingerprint_applies_distinct_proof_before_order_proof() {
+        use crate::{
+            CompileMode, CompileOptions, DistinctSpec, EventTime, InputOptions, NullPlacement,
+            Program, SortDirection, SortKey, SortSpec, SortWindow, StateBudget, table_input,
+        };
+        use datafusion::arrow::datatypes::TimeUnit;
+        use sha2::{Digest, Sha256};
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        )]));
+        let input = table_input("events", Arc::clone(&schema), InputOptions::default()).unwrap();
+        let start = EventTime::from_micros(0);
+        let end = EventTime::from_micros(10);
+        let budget = StateBudget::new(2, 8 << 20).unwrap();
+        let distinct = input
+            .distinct(
+                vec!["ts".into()],
+                DistinctSpec::closed_window("ts", start, end, budget).unwrap(),
+            )
+            .unwrap();
+        let order = input
+            .top_k(
+                1,
+                vec![SortKey::new("ts", SortDirection::Ascending, NullPlacement::Last).unwrap()],
+                SortSpec::closed_window(SortWindow::new("ts", start, end).unwrap(), budget)
+                    .unwrap(),
+            )
+            .unwrap();
+        let program = Program::new(
+            "finality-fingerprint",
+            CompileMode::Stream,
+            BTreeMap::from([("distinct".into(), distinct), ("order".into(), order)]),
+        )
+        .unwrap();
+        let plan = program
+            .compile_stream(
+                &UdfRegistry::new().snapshot(),
+                &StreamRequirements::default(),
+                &CompileOptions::default(),
+            )
+            .await
+            .unwrap()
+            .into_runtime_parts(EdgeBudget::default())
+            .unwrap();
+        let source = NamedSourceBinding {
+            binding_id: "events".into(),
+            binding: SourceBinding::unconfigured(Box::new(CapabilityProbeSource {
+                capability_calls: Arc::default(),
+                opened: Arc::default(),
+                capabilities: SourceCapabilities {
+                    replayable: false,
+                    max_batch_rows: 2,
+                    max_batch_bytes: 1024,
+                },
+                delivery: SourceDeliveryCapability::Lossless,
+                declared_schema: DeclaredSchema::Known(schema),
+            })),
+        };
+        let (bindings, prepared) = super::validate_sources(&plan, vec![source]).unwrap();
+        let hash = |base: &str, stage: &str| {
+            let payload = serde_json::json!([base, stage, {"events": "unknown"}]);
+            hex::encode(Sha256::digest(crate::canonical_json(&payload).unwrap()))
+        };
+        let distinct = hash(&plan.fingerprint, "distinct_v2");
+        let combined = hash(&distinct, "bounded_order_v1");
+        let expected = super::prepare_stream_job(
+            &combined,
+            &[bindings["events"].progress_spec("events").unwrap()],
+            super::StreamProgressRuntimeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(prepared.fingerprint, expected.fingerprint);
     }
 
     #[test]
