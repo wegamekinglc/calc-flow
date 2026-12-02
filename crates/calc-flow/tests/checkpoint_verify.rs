@@ -233,6 +233,21 @@ fn rejects_invalid_native_index_and_page_formats_with_matching_digests() {
 }
 
 #[test]
+fn rejects_a_native_root_reused_for_a_different_key_group() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (index, _) = write_native_fixture(root, 0, 1);
+    let mut manifest = versioned_manifest();
+    manifest["operators"]["rolling"]["partitions"] = json!([
+        {"key_group": 0, "root": index.handle},
+        {"key_group": 1, "root": index.handle},
+    ]);
+    write_manifest(root, manifest);
+
+    assert_failure(root, "corrupt_checkpoint_object");
+}
+
+#[test]
 fn rejects_a_reference_outside_its_lineage() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

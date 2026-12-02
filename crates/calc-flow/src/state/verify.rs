@@ -113,6 +113,9 @@ impl ObjectVerifier<'_> {
 
     fn verify_partition(&mut self, owner: &str, partition: &PartitionV4) -> Result<()> {
         let handle = &partition.root;
+        if handle.object_id != partition.key_group.to_string() {
+            return Err(corrupt_object("checkpoint partition identity differs"));
+        }
         let encoding = Encoding::Native(ObjectKind::PartitionIndex);
         let Some(file) = self.open_unseen(owner, handle, encoding)? else {
             return Ok(());
@@ -234,9 +237,6 @@ fn check_object_metadata(metadata: &Metadata, byte_len: u64) -> Result<()> {
 
 fn read_partition(mut file: File, partition: &PartitionV4, epoch: u64) -> Result<PartitionIndex> {
     let handle = &partition.root;
-    if handle.object_id != partition.key_group.to_string() {
-        return Err(corrupt_object("checkpoint partition identity differs"));
-    }
     let mut digest = read_native_header(&mut file, ObjectKind::PartitionIndex, handle.byte_len)?;
     let body_len = handle.byte_len - HEADER_BYTES as u64;
     if body_len > MAX_INDEX_BYTES as u64 {
