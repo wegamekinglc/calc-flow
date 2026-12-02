@@ -3,10 +3,7 @@
 use std::{
     collections::BTreeMap,
     mem::size_of,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -34,7 +31,7 @@ use crate::{
     StreamSink, StreamSource, StreamingRunner, UdfRegistry, WatermarkPolicy,
     operator::rolling_metrics::RollingMetricsStore,
     pipeline::{CompiledStreamOperator, OperatorCheckpointCapability},
-    state::v4::{V4Manifest, V4Store},
+    state::v4::{JobKind, V4Manifest, V4Store},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -1052,7 +1049,7 @@ struct RunnerSource {
     workload: Workload,
     position: usize,
     watermark: Option<i64>,
-    cutoff: watch::Receiver<Option<(Instant, Instant)>>,
+    cutoff: watch::Receiver<Option<Instant>>,
 }
 
 #[async_trait::async_trait]
@@ -1080,7 +1077,7 @@ impl StreamSource for RunnerSource {
 
     async fn next(&mut self) -> crate::Result<Option<SourceEvent>> {
         let deadline = loop {
-            if let Some((_, deadline)) = *self.cutoff.borrow() {
+            if let Some(deadline) = *self.cutoff.borrow() {
                 break deadline;
             }
             self.cutoff.changed().await.unwrap();
@@ -1107,22 +1104,28 @@ impl StreamSource for RunnerSource {
 
 #[derive(Clone)]
 struct RunnerSink {
-    next_row: Arc<std::sync::Mutex<usize>>,
-    accepted: Arc<AtomicUsize>,
+    progress: Arc<Mutex<RunnerSinkProgress>>,
+    cutoff: watch::Receiver<Option<Instant>>,
     entities: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct RunnerSinkProgress {
+    delivered: usize,
+    delivered_by_cutoff: usize,
+}
+
 impl RunnerSink {
-    fn new(entities: usize) -> Self {
+    fn new(entities: usize, cutoff: watch::Receiver<Option<Instant>>) -> Self {
         Self {
-            next_row: Arc::default(),
-            accepted: Arc::default(),
+            progress: Arc::default(),
+            cutoff,
             entities,
         }
     }
 
-    fn accepted_rows(&self) -> usize {
-        self.accepted.load(Ordering::Relaxed)
+    fn progress(&self) -> RunnerSinkProgress {
+        *self.progress.lock().unwrap()
     }
 }
 
@@ -1133,16 +1136,45 @@ impl StreamSink for RunnerSink {
     }
 
     async fn write(&mut self, batch: &Batch) -> crate::Result<()> {
-        let start = *self.next_row.lock().unwrap();
+        let start = self.progress().delivered;
         validate_direct_output(batch.table_payload()?.batches(), start, self.entities);
-        *self.next_row.lock().unwrap() = start + batch.num_rows();
-        self.accepted.fetch_add(batch.num_rows(), Ordering::Relaxed);
+        let mut progress = self.progress.lock().unwrap();
+        progress.delivered += batch.num_rows();
+        if self
+            .cutoff
+            .borrow()
+            .is_some_and(|cutoff| Instant::now() < cutoff)
+        {
+            progress.delivered_by_cutoff = progress.delivered;
+        }
         Ok(())
     }
 
     async fn close(&mut self) -> crate::Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn runner_sink_counts_only_rows_delivered_by_the_cutoff() {
+    let (cutoff, receiver) = watch::channel(Some(Instant::now() + Duration::from_secs(60)));
+    let mut sink = RunnerSink::new(1, receiver);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Float64,
+        true,
+    )]));
+    let batch = Batch::table(
+        vec![RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(vec![None]))]).unwrap()],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    sink.write(&batch).await.unwrap();
+    cutoff.send(Some(Instant::now())).unwrap();
+    sink.write(&batch).await.unwrap();
+    let progress = sink.progress();
+    assert_eq!(progress.delivered_by_cutoff, 1);
+    assert_eq!(progress.delivered, 2);
 }
 
 fn invalid(message: impl Into<String>) -> CalcFlowError {
@@ -1200,6 +1232,18 @@ fn observed_manifest(observed: crate::Result<V4Manifest>) -> crate::Result<Optio
     }
 }
 
+fn validate_nonterminal_runner_manifest(manifest: &V4Manifest) -> crate::Result<()> {
+    if manifest.job_kind != JobKind::Runner
+        || manifest.sources.len() != 1
+        || manifest.sources.values().any(|source| source.ended)
+    {
+        return Err(invalid(
+            "checkpoint evidence requires a nonterminal runner with one live source",
+        ));
+    }
+    Ok(())
+}
+
 fn nonterminal_epochs(root: &std::path::Path) -> crate::Result<Vec<u64>> {
     let directory = root.join("manifests/lineage/manifests");
     let entries = match std::fs::read_dir(&directory) {
@@ -1219,9 +1263,8 @@ fn nonterminal_epochs(root: &std::path::Path) -> crate::Result<Vec<u64>> {
         let Some(manifest) = read_manifest_if_present(|| V4Store::read_manifest(&path))? else {
             continue;
         };
-        if manifest.sources.values().all(|source| !source.ended) {
-            epochs.push(manifest.epoch);
-        }
+        validate_nonterminal_runner_manifest(&manifest)?;
+        epochs.push(manifest.epoch);
     }
     epochs.sort_unstable();
     epochs.dedup();
@@ -1276,15 +1319,27 @@ fn retention_scan_requires_confirmed_disappearance_after_access_denial() {
     );
 }
 
-fn epochs_through(epochs: &[u64], cutoff: u64) -> &[u64] {
-    &epochs[..epochs.partition_point(|&epoch| epoch <= cutoff)]
+fn retained_epoch_suffix(epochs: &[u64], cutoff: u64) -> &[u64] {
+    let observed = &epochs[..epochs.partition_point(|&epoch| epoch <= cutoff)];
+    if cutoff != 0 {
+        assert_eq!(
+            observed.last().copied(),
+            Some(cutoff),
+            "no retained manifest corroborates the completed cutoff frontier",
+        );
+    }
+    let start = observed
+        .windows(2)
+        .rposition(|pair| pair[1] - pair[0] != 1)
+        .map_or(0, |gap| gap + 1);
+    &observed[start..]
 }
 
 #[test]
-fn retention_scan_counts_only_epochs_completed_at_the_cutoff() {
-    let observed = [1, 2];
-    assert_eq!(epochs_through(&observed, 1), &[1]);
-    assert!(epochs_through(&observed, 0).is_empty());
+fn retention_scan_keeps_the_suffix_through_the_cutoff_after_rotation() {
+    assert_eq!(retained_epoch_suffix(&[2, 3, 4, 5], 4), &[2, 3, 4]);
+    assert_eq!(retained_epoch_suffix(&[1, 3, 4, 5], 4), &[3, 4]);
+    assert!(retained_epoch_suffix(&[1, 2], 0).is_empty());
 }
 
 async fn timed_nonterminal_epochs(root: &std::path::Path) -> (Vec<u64>, f64) {
@@ -1301,15 +1356,21 @@ async fn completed_epochs_at_cutoff(
     root: &std::path::Path,
     last_completed: Option<Epoch>,
     minimum_epochs: usize,
-) -> (Vec<u64>, f64) {
-    let (mut epochs, validation_seconds) = timed_nonterminal_epochs(root).await;
-    let cutoff = last_completed.map_or(0, Epoch::as_u64);
-    epochs.truncate(epochs_through(&epochs, cutoff).len());
+) -> (u64, Vec<u64>, f64) {
+    let (epochs, validation_seconds) = timed_nonterminal_epochs(root).await;
+    // Every arm starts a fresh lineage. The synthetic source never sends EOF,
+    // and the runner completes epochs in sequence, so the frontier proves the
+    // whole nonterminal prefix even when retention has removed some manifests.
+    let completed = last_completed.map_or(0, Epoch::as_u64);
     assert!(
-        epochs.len() >= minimum_epochs,
-        "checkpoint coverage: {epochs:?}"
+        completed >= u64::try_from(minimum_epochs).unwrap(),
+        "checkpoint coverage: {completed} completed, {minimum_epochs} required",
     );
-    (epochs, validation_seconds)
+    (
+        completed,
+        retained_epoch_suffix(&epochs, completed).to_vec(),
+        validation_seconds,
+    )
 }
 
 async fn runner_arm(
@@ -1322,13 +1383,13 @@ async fn runner_arm(
     assert!(seconds > 0 && checkpoint_ms > 0);
     let root = tempfile::tempdir().unwrap();
     let (cutoff_tx, cutoff_rx) = watch::channel(None);
+    let sink = RunnerSink::new(workload.entities, cutoff_rx.clone());
     let source = RunnerSource {
         workload,
         position: 0,
         watermark: None,
         cutoff: cutoff_rx,
     };
-    let sink = RunnerSink::new(workload.entities);
     let plan = direct_plan(workload);
     let source_id = plan.source_binding_ids()[0].to_owned();
     let sink_id = plan.sink_binding_ids()[0].to_owned();
@@ -1362,21 +1423,21 @@ async fn runner_arm(
     .with_runtime_config(config)
     .unwrap();
     let job = runner.start().await.unwrap();
-    let started = Instant::now();
-    cutoff_tx
-        .send(Some((started, started + Duration::from_secs(seconds))))
-        .unwrap();
-    tokio::time::sleep(Duration::from_secs(seconds)).await;
-    let accepted_input_rows = sink.accepted_rows();
-    assert!(accepted_input_rows > 0);
+    let cutoff = Instant::now() + Duration::from_secs(seconds);
+    cutoff_tx.send(Some(cutoff)).unwrap();
+    tokio::time::sleep_until(tokio::time::Instant::from_std(cutoff)).await;
     let status_at_cutoff = job.status();
-    let (epochs, manifest_validation_seconds) = completed_epochs_at_cutoff(
-        root.path(),
-        status_at_cutoff.checkpoint.last_completed_epoch,
-        minimum_epochs,
-    )
-    .await;
-    let freeze_to_ack_seconds = if checkpointing {
+    let cutoff_observation_lag_seconds = cutoff.elapsed().as_secs_f64();
+    let sink_rows_at_cutoff = sink.progress().delivered_by_cutoff;
+    assert!(sink_rows_at_cutoff > 0);
+    let (completed_nonterminal_epochs, retained_nonterminal_epochs, manifest_validation_seconds) =
+        completed_epochs_at_cutoff(
+            root.path(),
+            status_at_cutoff.checkpoint.last_completed_epoch,
+            if checkpointing { minimum_epochs } else { 0 },
+        )
+        .await;
+    let manual_request_to_ack_seconds = if checkpointing {
         let began = Instant::now();
         job.trigger_checkpoint().await.unwrap();
         Some(began.elapsed().as_secs_f64())
@@ -1388,29 +1449,29 @@ async fn runner_arm(
     let outcome = job.cancel().await;
     let cancel_seconds = cancel_started.elapsed().as_secs_f64();
     assert!(outcome.errors.is_empty(), "{outcome:?}");
-    let settled_rows_after_cancel = sink.accepted_rows();
-    assert!(settled_rows_after_cancel >= accepted_input_rows);
+    let settled_rows_after_cancel = sink.progress().delivered;
+    assert!(settled_rows_after_cancel >= sink_rows_at_cutoff);
     let status_after_cancel = serde_json::to_value(job.status()).unwrap();
     let checkpoint_objects = checkpoint_objects(root.path()).unwrap();
     assert_eq!(checkpoint_objects > 0, checkpointing);
+    root.close().unwrap();
     json!({
         "checkpointing": checkpointing,
         "seconds": seconds,
         "checkpoint_interval_ms": checkpoint_ms,
-        "accepted_input_rows": accepted_input_rows,
-        "emitted_rows": accepted_input_rows,
+        "sink_rows_at_cutoff": sink_rows_at_cutoff,
         "settled_rows_after_cancel": settled_rows_after_cancel,
-        "rows_per_second": f64::from(u32::try_from(accepted_input_rows).unwrap()) / f64::from(u32::try_from(seconds).unwrap()),
-        "completed_nonterminal_epochs": epochs.len(),
-        "post_cutoff_nonterminal_epochs": post_cutoff_epochs.len(),
-        "epoch_values": epochs,
+        "rows_per_second": f64::from(u32::try_from(sink_rows_at_cutoff).unwrap()) / f64::from(u32::try_from(seconds).unwrap()),
+        "completed_nonterminal_epochs": completed_nonterminal_epochs,
+        "retained_nonterminal_epochs_after_cutoff": post_cutoff_epochs.len(),
+        "retained_nonterminal_epochs": retained_nonterminal_epochs,
         "checkpoint_objects": checkpoint_objects,
-        "freeze_to_ack_seconds": freeze_to_ack_seconds,
+        "manual_request_to_ack_seconds": manual_request_to_ack_seconds,
         "manifest_validation_seconds": manifest_validation_seconds,
+        "cutoff_observation_lag_seconds": cutoff_observation_lag_seconds,
         "cancel_seconds": cancel_seconds,
         "status_at_cutoff": status_at_cutoff,
         "status_after_cancel": status_after_cancel,
-        "recovery_validation_seconds": Value::Null,
         "cleanup_completed": true,
     })
 }
@@ -1419,10 +1480,16 @@ async fn runner_arm(
 async fn runner_checkpoint_arms_cover_epoch_and_off_cleanup() {
     let workload = dual(6_400, 64, false);
     let on = runner_arm(workload, true, 2, 10, 0).await;
-    assert!(on["accepted_input_rows"].as_u64().unwrap() > 0);
-    assert!(on["post_cutoff_nonterminal_epochs"].as_u64().unwrap() >= 1);
-    let off = runner_arm(workload, false, 2, 10, 0).await;
-    assert!(off["accepted_input_rows"].as_u64().unwrap() > 0);
+    assert!(on["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
+    assert!(
+        on["retained_nonterminal_epochs_after_cutoff"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    let off = runner_arm(workload, false, 2, 10, 4).await;
+    assert!(off["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
+    assert_eq!(off["completed_nonterminal_epochs"], 0);
     assert_eq!(off["checkpoint_objects"], 0);
 }
 
@@ -1499,7 +1566,7 @@ async fn runner_round_tracks_warmups_and_alternating_pairs() {
     assert_eq!(evidence["pairs"][0]["order"], "AB");
     assert_eq!(evidence["pairs"][1]["order"], "BA");
     assert!(
-        evidence["pairs"][0]["on"]["post_cutoff_nonterminal_epochs"]
+        evidence["pairs"][0]["on"]["retained_nonterminal_epochs_after_cutoff"]
             .as_u64()
             .unwrap()
             >= 1
@@ -1577,21 +1644,22 @@ fn checkpoint_runner_evidence() {
         round_evidence
     });
     let evidence = json!({
-        "contract": "calc-flow.checkpoint-v4-runner/1",
+        "contract": "calc-flow.checkpoint-v4-runner/2",
         "executable": std::env::current_exe().unwrap(),
         "debug_assertions": cfg!(debug_assertions),
+        "state_root": std::env::temp_dir().canonicalize().unwrap(),
         "process": crate::benchmark_internals::process_observations().unwrap(),
         "entities": entities,
         "batch_rows": batch_rows,
         "checkpoint_interval_ms": checkpoint_ms,
         "seconds": seconds,
         "rounds": evidence,
-        "boundary": "Five seconds of source-native replay through Rolling and mean5-mean projection. Only rows accepted by the sink at cutoff count. Post-cutoff checkpoint acknowledgement, manifest validation and cancel are outside the timer.",
+        "boundary": "Five seconds of source-native replay through Rolling and mean5-mean projection. Only rows delivered to the sink by the monotonic deadline count. Post-cutoff checkpoint acknowledgement, manifest validation and cancel are outside the timer.",
         "limitations": [
             "Each round warms each arm once, then runs ten adjacent AB/BA pairs with fresh runners per arm.",
-            "On arms prove completed nonterminal manifests. Off arms prove zero checkpoint objects after cancellation.",
-            "No recovery is performed in M3/M4; recovery_validation_seconds is null rather than fabricated.",
-            "Status snapshots retain edge high-water marks and checkpoint state. Freeze-to-ack is measured separately after cutoff.",
+            "The fresh, live runner's completed frontier proves the nonterminal prefix and a retained manifest suffix corroborates it. Off arms prove zero checkpoint objects after cancellation.",
+            "No recovery is performed in M3/M4.",
+            "The completed epoch frontier is sampled at wakeup, with sampling delay recorded. The post-cutoff manual request is timed through acknowledgement separately.",
         ],
     });
     std::fs::write(
