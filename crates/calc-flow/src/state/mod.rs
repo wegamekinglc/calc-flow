@@ -48,6 +48,7 @@ pub(crate) use segment::{
 pub use backend::{StateBackend, StateHandle, StateLineageBackend, StateLineageKey};
 pub use export::export_checkpoint;
 pub use inspect::inspect_checkpoint;
+pub(crate) use inspect::select_runner_checkpoint;
 pub use local::LocalStateBackend;
 #[cfg(test)]
 pub(crate) use local::NativeIoPoint;

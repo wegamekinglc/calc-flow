@@ -123,7 +123,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -136,7 +136,8 @@ use datafusion::arrow::datatypes::SchemaRef;
 
 use crate::{
     Batch, CalcFlowError, CancellationToken, Epoch, JsonMap, ManifestIngressState, Result,
-    RetentionClass, StreamExecutionPlan, StreamJobContext, StreamJoinStatus, StreamRuntimeConfig,
+    RetentionClass, StaticInputDigest, StreamExecutionPlan, StreamJobContext, StreamJoinStatus,
+    StreamRuntimeConfig,
     runtime::streaming::{
         checkpoint::ManagedCheckpointRuntime as InternalManagedCheckpointRuntime,
         job::{
@@ -160,6 +161,7 @@ use crate::{
             SourceEvent as InternalSourceEvent, StreamSource as InternalStreamSource,
         },
     },
+    state::{PreparedManifestIdentity, select_runner_checkpoint},
 };
 
 pub use crate::operator::rolling_metrics::{RollingCallbackMetrics, RollingMetrics};
@@ -996,6 +998,17 @@ pub struct StreamingRunnerOptions {
     pub checkpoints: Option<ManagedCheckpointRuntime>,
 }
 
+/// Identity of the highest retained checkpoint accepted for a configured runner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckpointPreflightReport {
+    /// The highest retained epoch.
+    pub epoch: Epoch,
+    /// The next epoch number calculated by recovery.
+    pub next_epoch: Epoch,
+    /// Whether the target runtime tuning differs from the saved tuning.
+    pub runtime_config_changed: bool,
+}
+
 /// Unstarted one-shot continuous runtime owner.
 pub struct StreamingRunner {
     plan: StreamExecutionPlan,
@@ -1109,9 +1122,9 @@ impl StreamingRunner {
 
     /// Attaches the immutable static input values for this job (SCE-11).
     ///
-    /// The mapping is copied immediately; validation, latching, and digest
-    /// computation happen exactly once during [`Self::start`], completing
-    /// before any source, operator, sink, or provider lifecycle runs.
+    /// The mapping is copied immediately. [`Self::start`] validates, latches,
+    /// and computes digests before any source, operator, sink, or provider
+    /// lifecycle runs.
     ///
     /// # Errors
     ///
@@ -1148,6 +1161,105 @@ impl StreamingRunner {
         }
         self.config = config;
         Ok(self)
+    }
+
+    /// Checks retained manifest identities against this unstarted managed runner.
+    ///
+    /// Read the checkpoint from a stable, offline root. The explicit root
+    /// selects the files for inspection while the runner supplies the target
+    /// plan, binding IDs, runtime configuration, and static inputs. This
+    /// method performs identity checks without connector callbacks, a storage
+    /// lease, or checkpoint writes. Actual startup checks connector and
+    /// operator recovery. The returned future is `Send`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a checkpoint-disabled runner, invalid static
+    /// inputs, or missing, unreadable, unsupported, or incompatible manifests.
+    ///
+    /// ```no_run
+    /// # use calc_flow::{Result, StreamingRunner};
+    /// # async fn check(runner: &StreamingRunner) -> Result<()> {
+    /// let report = runner.preflight_checkpoint("orders-backup").await?;
+    /// println!("next checkpoint epoch {}", report.next_epoch.as_u64());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn preflight_checkpoint(
+        &self,
+        root: impl AsRef<Path>,
+    ) -> impl Future<Output = Result<CheckpointPreflightReport>> + Send + '_ {
+        let root = root.as_ref().to_path_buf();
+        let identity = self.preflight_checkpoint_identity();
+        let static_digests = self.preflight_static_digests();
+        async move {
+            let mut identity = identity?;
+            identity.static_inputs = static_digests.await?;
+            tokio::task::spawn_blocking(move || {
+                let manifest = select_runner_checkpoint(&root, &identity)?;
+                Ok(CheckpointPreflightReport {
+                    epoch: manifest.epoch(),
+                    next_epoch: manifest.next_runner_epoch()?,
+                    runtime_config_changed: manifest.runtime_config_hash
+                        != identity.runtime_config_hash,
+                })
+            })
+            .await
+            .map_err(|_| CalcFlowError::Internal {
+                message: "checkpoint identity inspection could not complete".into(),
+            })?
+        }
+    }
+
+    fn preflight_checkpoint_identity(&self) -> Result<PreparedManifestIdentity> {
+        if !self.config.checkpointing {
+            return Err(safe_error(CalcFlowError::InvalidArgument {
+                field: "checkpointing".into(),
+                message: "checkpoint preflight requires a checkpoint-enabled runner".into(),
+            }));
+        }
+        self.plan
+            .validate_sql_budgets(&self.config)
+            .map_err(safe_error)?;
+        let config_hash = self
+            .plan
+            .runtime_config_hash(&self.config)
+            .map_err(safe_error)?;
+        Ok(PreparedManifestIdentity::new(
+            self.plan.name(),
+            self.plan.fingerprint(),
+            config_hash,
+            self.plan.source_binding_ids(),
+            self.plan.checkpoint_operator_ids(),
+            self.sinks.values().flatten().map(SinkBinding::sink_id),
+            BTreeMap::new(),
+        ))
+    }
+
+    fn preflight_static_digests(
+        &self,
+    ) -> impl Future<Output = Result<BTreeMap<String, StaticInputDigest>>> + Send + '_ {
+        let native = self.plan.native_static_plan();
+        let declared = self.plan.static_inputs();
+        let supplied = &self.static_inputs;
+        let copies = self.plan.native_context_copies();
+        let fingerprint = self.plan.fingerprint();
+        let checkpointing = self.config.checkpointing;
+        async move {
+            let context = StreamJobContext::new(
+                0,
+                fingerprint,
+                JsonMap::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .with_checkpointing(checkpointing);
+            let pending = crate::array::Preparation::from_parts(Arc::new(supplied.clone()), None);
+            let prepared = prepare_startup_statics(native, declared, pending, &context, copies?)
+                .await
+                .map_err(static_preflight_error)?;
+            Ok(prepared.value().digests.clone())
+        }
     }
 
     /// Starts the source-driven runtime and transfers ownership to a job.

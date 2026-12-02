@@ -36,6 +36,7 @@ On this page:
 - [Batches](#batches)
 - [UDFs and external providers](#udfs-and-external-providers)
 - [Continuous execution and recovery](#continuous-execution-and-recovery)
+  - [Runner checkpoint identity preflight](#runner-checkpoint-identity-preflight)
 - [Projects and stores](#projects-and-stores)
 - [Errors and cancellation](#errors-and-cancellation)
 
@@ -1772,6 +1773,32 @@ small stock/account commands.
 The [continuous streaming guide](streaming-guide.md) explains cursor,
 watermark, window, delivery, checkpoint, and recovery behavior across both
 language surfaces.
+
+### Runner checkpoint identity preflight
+
+Build the target `StreamingRunner` with the plan, participant bindings,
+runtime configuration, and static inputs you intend to use on startup.
+Pass the managed v4 checkpoint root to inspect. Keep that root offline and
+stable for the duration of the check.
+
+```rust
+let report = runner.preflight_checkpoint("orders-backup").await?;
+println!("selected epoch {}", report.epoch.as_u64());
+```
+
+The explicit root selects the manifests for inspection. Each retained manifest
+must match the plan name, plan and recovery fingerprints, source, operator,
+and sink IDs, and static input digests. The report contains the highest
+retained epoch, the next epoch number calculated by recovery, and a
+`runtime_config_changed` flag. As at startup, compatible runtime tuning can
+differ from the saved tuning.
+
+Identity preflight leaves the runner available for startup. It performs
+no connector callbacks, acquires no storage lease, and writes no files.
+Use [object verification](streaming-guide.md#verify-checkpoint-objects)
+to check the persisted bytes. Startup still checks operator restore and
+connector recovery, including whether the source can resume from the saved
+cursor.
 
 ## Projects and stores
 

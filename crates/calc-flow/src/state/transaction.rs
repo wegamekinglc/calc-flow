@@ -30,6 +30,7 @@ pub(crate) use working::WorkingStatePins;
 
 use super::{
     CheckpointManifest, ManifestExpectation, StateHandle, StateLineageBackend, StateLineageKey,
+    v4::{JobKind, ManifestExpectationV4, V4Manifest, mismatch},
 };
 use crate::{
     CalcFlowError, CancellationToken, Epoch, JsonMap, OperatorManifestEntry, OperatorStateSnapshot,
@@ -93,6 +94,48 @@ pub(crate) struct PreparedManifestIdentity {
 }
 
 impl PreparedManifestIdentity {
+    pub(crate) fn new<'a>(
+        pipeline_name: &str,
+        pipeline_fingerprint: &str,
+        runtime_config_hash: String,
+        source_ids: impl IntoIterator<Item = &'a str>,
+        operator_ids: impl IntoIterator<Item = &'a str>,
+        sink_ids: impl IntoIterator<Item = &'a str>,
+        static_inputs: BTreeMap<String, StaticInputDigest>,
+    ) -> Self {
+        Self {
+            pipeline_name: pipeline_name.into(),
+            pipeline_fingerprint: pipeline_fingerprint.into(),
+            runtime_config_hash,
+            source_ids: source_ids.into_iter().map(str::to_owned).collect(),
+            operator_ids: operator_ids.into_iter().map(str::to_owned).collect(),
+            sink_ids: sink_ids.into_iter().map(str::to_owned).collect(),
+            static_inputs,
+        }
+    }
+
+    pub(crate) fn validate_runner_checkpoint(
+        &self,
+        manifest: &V4Manifest,
+        epoch: u64,
+    ) -> Result<()> {
+        if manifest.job_kind != JobKind::Runner || manifest.recovery_status != "final" {
+            return Err(mismatch("selected runner manifest is not complete".into()));
+        }
+        manifest.validate(&ManifestExpectationV4 {
+            pipeline_name: self.pipeline_name.clone(),
+            pipeline_fingerprint: self.pipeline_fingerprint.clone(),
+            recovery_fingerprint: self.pipeline_fingerprint.clone(),
+            job_kind: JobKind::Runner,
+            epoch,
+            source_ids: self.source_ids.clone(),
+            operator_ids: self.operator_ids.clone(),
+            sink_ids: self.sink_ids.clone(),
+            static_inputs: self.static_inputs.clone(),
+            table_partitions: BTreeMap::new(),
+        })
+    }
+
     fn expectation(&self, epoch: Epoch) -> ManifestExpectation<'_> {
         ManifestExpectation {
             pipeline_name: &self.pipeline_name,

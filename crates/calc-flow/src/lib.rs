@@ -84,15 +84,15 @@ pub use connector::{
 };
 pub use context::{CancellationToken, RunContext};
 pub use continuous::{
-    CheckpointPhase, CheckpointStatus, ComponentKind, Cursor, DurableCursorAcknowledger,
-    EdgeStatus, JobOutcome, JobState, JobStatus, ManagedCheckpointRuntime,
-    NativeWatermarkCapability, OperatorStatus, OutputDeliveryStatus, ReplayPositioning,
-    RollingCallbackMetrics, RollingMetrics, SinkBinding, SinkDelivery, SinkRecovery, SinkStatus,
-    SourceBinding, SourceBoundedness, SourceCapabilities, SourceCheckpointGate,
-    SourceDeliveryCapability, SourceEvent, SourceHistoryReplayFactory, SourceSchema, SourceStatus,
-    StreamSink, StreamSource, StreamingError, StreamingErrorCategory, StreamingFailureReason,
-    StreamingJob, StreamingRunner, StreamingRunnerOptions, TerminalCause, TransactionalStreamSink,
-    WatermarkPolicy,
+    CheckpointPhase, CheckpointPreflightReport, CheckpointStatus, ComponentKind, Cursor,
+    DurableCursorAcknowledger, EdgeStatus, JobOutcome, JobState, JobStatus,
+    ManagedCheckpointRuntime, NativeWatermarkCapability, OperatorStatus, OutputDeliveryStatus,
+    ReplayPositioning, RollingCallbackMetrics, RollingMetrics, SinkBinding, SinkDelivery,
+    SinkRecovery, SinkStatus, SourceBinding, SourceBoundedness, SourceCapabilities,
+    SourceCheckpointGate, SourceDeliveryCapability, SourceEvent, SourceHistoryReplayFactory,
+    SourceSchema, SourceStatus, StreamSink, StreamSource, StreamingError, StreamingErrorCategory,
+    StreamingFailureReason, StreamingJob, StreamingRunner, StreamingRunnerOptions, TerminalCause,
+    TransactionalStreamSink, WatermarkPolicy,
 };
 pub use dataframe::{
     AggregateExpr, ColumnExpr, InputOptions, JoinOutputOrdering, LiteralValue, NamedAggregate,

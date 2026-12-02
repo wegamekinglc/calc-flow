@@ -1618,6 +1618,10 @@ impl StreamExecutionPlan {
             .collect()
     }
 
+    pub(crate) fn checkpoint_operator_ids(&self) -> impl Iterator<Item = &str> {
+        self.nodes.iter().map(|node| node.operator_id.as_str())
+    }
+
     /// The static input names declared by this plan in sorted order (SCE-11).
     pub fn static_input_ids(&self) -> Vec<&str> {
         self.static_inputs.keys().map(String::as_str).collect()

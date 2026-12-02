@@ -39,6 +39,7 @@ On this page:
   - [Inspect an offline checkpoint](#inspect-an-offline-checkpoint)
   - [Verify checkpoint objects](#verify-checkpoint-objects)
   - [Export a checkpoint backup](#export-a-checkpoint-backup)
+  - [Rehearse a checkpoint upgrade](#rehearse-a-checkpoint-upgrade)
 - [Job lifecycle](#job-lifecycle)
 - [Runtime tuning and backpressure](#runtime-tuning-and-backpressure)
 - [Native array sequence recovery](#native-array-sequence-recovery)
@@ -1843,6 +1844,41 @@ can lose directory entries.
 
 Rust callers can use the blocking
 `calc_flow::export_checkpoint(root, destination)` function.
+
+### Rehearse a checkpoint upgrade
+
+For a compatible restart, retain the deployed binary, project, and binding
+configuration. Acquire a durable checkpoint, stop the job, and verify and
+export the offline root. To exercise continued input, use a nonterminal
+checkpoint. Request a checkpoint and then cancel the Runner and wait for
+cleanup. Inspect the stopped root to record the epoch you actually exported.
+Graceful shutdown can publish a terminal cut, which exercises completed-job
+recovery.
+
+Verify the exported root before using it with the candidate binary. Rust
+callers can check the target Runner's saved plan and binding identities with
+[checkpoint identity preflight](rust-api.md#runner-checkpoint-identity-preflight).
+Keep a verified copy for rollback and use a separate copy for each attempted start.
+Keep the project's plan and participant identities stable, and give the
+explicit Runner the new checkpoint directory. Isolate every connector that
+can acknowledge source progress, resolve sink transactions, or deliver
+output. When checkpoint transaction references can reach production, limit
+the artifact rehearsal to offline checks until those references can be
+resolved in isolation.
+
+In the isolated run, confirm the source can resume at the saved position.
+Compare each named output with the deployed version over the same replay
+interval and watermark boundaries. Publish and verify a new checkpoint,
+restart again, and check the next output suffix. Record the source position,
+epochs, output comparison, and the oldest and newest replayable positions
+observed for each source.
+
+For a change that requires a new lineage, build state in a fresh root from
+enough retained input to reconstruct the candidate's windows, joins, or
+aggregates. Compare old and new outputs from the same agreed source and
+watermark cut. Preserve the old root until the rollback window closes. Before
+using it again, reconcile source acknowledgements and any production sink
+effects that occurred after its saved cut.
 
 ## Job lifecycle
 
