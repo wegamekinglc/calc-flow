@@ -1,5 +1,5 @@
 use std::{
-    env,
+    ffi::{OsStr, OsString},
     io::{self, Write},
     path::Path,
     process::ExitCode,
@@ -10,14 +10,20 @@ use serde_json::json;
 
 const USAGE: &str = "Usage: calc-flow-checkpoint inspect <ROOT>";
 
+enum Command<'a> {
+    Help,
+    Inspect(&'a Path),
+}
+
 fn main() -> ExitCode {
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
-    match args.as_slice() {
-        [flag] if flag == "--help" || flag == "-h" => print_line(USAGE),
-        [command, flag] if command == "inspect" && (flag == "--help" || flag == "-h") => {
-            print_line(USAGE)
-        }
-        [command, root] if command == "inspect" => match inspect_checkpoint(Path::new(root)) {
+    // The argument is a local filesystem path. Preserve non-UTF-8 names
+    // without panicking or printing the path.
+    let args = std::env::args_os() // nosemgrep: args-os
+        .skip(1)
+        .collect::<Vec<_>>();
+    match parse_command(&args) {
+        Some(Command::Help) => print_line(USAGE),
+        Some(Command::Inspect(root)) => match inspect_checkpoint(root) {
             Ok(report) => print_line(report),
             Err(error) => report_error(&error),
         },
@@ -26,6 +32,22 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn parse_command(args: &[OsString]) -> Option<Command<'_>> {
+    match args {
+        [flag] if is_help(flag) => Some(Command::Help),
+        [command, root] if command == "inspect" => Some(if is_help(root) {
+            Command::Help
+        } else {
+            Command::Inspect(Path::new(root))
+        }),
+        _ => None,
+    }
+}
+
+fn is_help(flag: &OsStr) -> bool {
+    flag == "--help" || flag == "-h"
 }
 
 fn print_line(value: impl std::fmt::Display) -> ExitCode {

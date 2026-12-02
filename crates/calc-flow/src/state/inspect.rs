@@ -83,6 +83,18 @@ fn reject_legacy_manifests(directory: &Path) -> Result<()> {
 }
 
 fn latest_manifest(directory: &Path) -> Result<V4Manifest> {
+    let mut candidates = candidate_paths(directory)?.into_iter();
+    let (epoch, path) = candidates.next().ok_or_else(missing_manifest)?;
+    let selected = read_manifest(epoch, &path)?;
+    for (epoch, path) in candidates {
+        if read_manifest(epoch, &path)?.job_kind != selected.job_kind {
+            return Err(corrupt_manifest(epoch));
+        }
+    }
+    Ok(selected)
+}
+
+fn candidate_paths(directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
     directory_metadata(directory, "checkpoint manifest directory")?;
     let mut paths = Vec::new();
     for entry in
@@ -96,36 +108,16 @@ fn latest_manifest(directory: &Path) -> Result<V4Manifest> {
         }
     }
     paths.sort_unstable_by_key(|(epoch, _)| Reverse(*epoch));
-    for pair in paths.windows(2) {
-        let epoch = pair[0].0;
-        if epoch == pair[1].0 {
-            return Err(corrupt_manifest(epoch));
-        }
+    if let Some(pair) = paths.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(corrupt_manifest(pair[0].0));
     }
-    let mut candidates = paths.into_iter();
-    let (epoch, path) = candidates.next().ok_or_else(missing_manifest)?;
-    let selected = read_manifest(epoch, &path)?;
-    for (epoch, path) in candidates {
-        if read_manifest(epoch, &path)?.job_kind != selected.job_kind {
-            return Err(corrupt_manifest(epoch));
-        }
-    }
-    Ok(selected)
+    Ok(paths)
 }
 
 fn read_manifest(epoch: u64, path: &Path) -> Result<V4Manifest> {
-    let metadata =
-        fs::symlink_metadata(path).map_err(|error| safe_io("checkpoint manifest", error))?;
-    validate_manifest_file(&metadata, epoch)?;
-    let file = File::open(path).map_err(|error| safe_io("checkpoint manifest", error))?;
-    validate_manifest_file(
-        &file
-            .metadata()
-            .map_err(|error| safe_io("checkpoint manifest", error))?,
-        epoch,
-    )?;
     let mut bytes = Vec::new();
-    file.take(MAX_MANIFEST_DOCUMENT_BYTES as u64 + 1)
+    open_manifest_file(path, epoch)?
+        .take(MAX_MANIFEST_DOCUMENT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| safe_io("checkpoint manifest", error))?;
     let manifest = V4Manifest::from_bytes(&bytes).map_err(|error| match error {
@@ -136,6 +128,18 @@ fn read_manifest(epoch: u64, path: &Path) -> Result<V4Manifest> {
         return Err(corrupt_manifest(epoch));
     }
     Ok(manifest)
+}
+
+fn open_manifest_file(path: &Path, epoch: u64) -> Result<File> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| safe_io("checkpoint manifest", error))?;
+    validate_manifest_file(&metadata, epoch)?;
+    let file = File::open(path).map_err(|error| safe_io("checkpoint manifest", error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| safe_io("checkpoint manifest", error))?;
+    validate_manifest_file(&metadata, epoch)?;
+    Ok(file)
 }
 
 fn validate_manifest_file(metadata: &Metadata, epoch: u64) -> Result<()> {

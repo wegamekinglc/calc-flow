@@ -237,6 +237,28 @@ fn rejects_non_regular_and_oversized_candidates() {
 
 #[cfg(unix)]
 #[test]
+fn accepts_a_non_utf8_checkpoint_root() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory
+        .path()
+        .join(OsStr::from_bytes(b"private-test-payload-\xff"));
+    write_manifest(&root, 7, |_| {});
+
+    let output = inspect(&root);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let rendered = String::from_utf8(output.stdout).unwrap();
+    assert!(!rendered.contains("private-test-payload"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&rendered).unwrap()["epoch"],
+        7
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn rejects_linked_roots_directories_and_manifest_candidates() {
     use std::os::unix::fs::symlink;
 
