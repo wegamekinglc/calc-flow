@@ -92,7 +92,6 @@ struct EpochManifestAssembly {
     terminal: bool,
     settlement_phase: Option<DurableSettlementPhase>,
     manifest_installed_unknown: bool,
-    deferred_publication_error: Option<CalcFlowError>,
     sources: BTreeMap<String, SourceManifestEntry>,
     operators: BTreeMap<String, OperatorManifestEntry>,
     operator_snapshots: BTreeMap<String, crate::OperatorStateSnapshot>,
@@ -136,7 +135,6 @@ impl EpochManifestAssembly {
         self.terminal = terminal;
         self.settlement_phase = None;
         self.manifest_installed_unknown = false;
-        self.deferred_publication_error = None;
         Ok(())
     }
 
@@ -750,9 +748,6 @@ async fn handle_checkpoint_event(
                 assembly.settlement_phase = None;
                 return Ok(false);
             }
-            if let Some(error) = assembly.deferred_publication_error.take() {
-                return Err(error);
-            }
             finalize_durable_sources(
                 checkpoint,
                 sources,
@@ -835,14 +830,14 @@ async fn persist_v4_epoch(
     assembly: &EpochManifestAssembly,
     epoch: Epoch,
     cancellation: &CancellationToken,
-) -> crate::Result<Option<ManifestPublication>> {
+) -> crate::Result<Option<checkpoint_v4::PublishedEpochSizes>> {
     #[cfg(not(test))]
     let _ = cancellation;
     #[cfg(test)]
     if checkpoint.inject_fault(CheckpointFaultPoint::ManifestWrite, cancellation)? {
         return Ok(None);
     }
-    let publication = checkpoint_v4::persist_epoch(
+    checkpoint_v4::persist_epoch(
         checkpoint,
         job,
         checkpoint_v4::AssemblyView {
@@ -857,17 +852,8 @@ async fn persist_v4_epoch(
         epoch.as_u64(),
         cancellation,
     )
-    .await;
-    match publication {
-        Ok(_) => Ok(Some(ManifestPublication::Durable)),
-        Err(error @ CalcFlowError::RecoveryRequired { .. }) => {
-            Ok(Some(ManifestPublication::Installed {
-                parent_synced: false,
-                error,
-            }))
-        }
-        Err(error) => Err(error),
-    }
+    .await
+    .map(Some)
 }
 
 struct CheckpointPublication<'a> {
@@ -890,75 +876,42 @@ async fn publish_epoch_manifest(
         .status
         .advance(epoch, CheckpointPhase::SinksPrecommitted);
     assembly.advance_metrics(metrics, CheckpointPhase::SinksPrecommitted)?;
-    let manifest = build_epoch_manifest(checkpoint, assembly, epoch)?;
-    let (state_bytes, manifest_bytes) = checkpoint_manifest_sizes(&manifest)?;
-    metrics.record_checkpoint_manifest(state_bytes, manifest_bytes)?;
-    let publication = match persist_v4_epoch(checkpoint, job, assembly, epoch, cancellation).await {
-        Ok(Some(publication)) => publication,
+    build_epoch_manifest(checkpoint, assembly, epoch)?;
+    let sizes = match persist_v4_epoch(checkpoint, job, assembly, epoch, cancellation).await {
+        Ok(Some(sizes)) => sizes,
         Ok(None) => return Ok(()),
+        Err(error @ CalcFlowError::RecoveryRequired { .. }) => {
+            assembly.manifest_installed_unknown = true;
+            checkpoint.status.installed_unknown(epoch);
+            notify_sink_preserve(sink_commands, epoch).await?;
+            return if cancellation.is_cancelled() {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
         Err(_) if cancellation.is_cancelled() => return Ok(()),
         Err(error) => return Err(error),
     };
-    match publication {
-        ManifestPublication::Durable => {
-            assembly.settlement_phase = Some(DurableSettlementPhase::Published);
-            checkpoint
-                .status
-                .advance(epoch, CheckpointPhase::ManifestDurable);
-            assembly.advance_metrics(metrics, CheckpointPhase::ManifestDurable)?;
-            settle_durable_manifest(
-                coordinator,
-                sink_commands,
-                DurableSettlementRequest {
-                    epoch,
-                    terminal: assembly.terminal,
-                    phase: assembly
-                        .settlement_phase
-                        .as_mut()
-                        .expect("durable publication starts settlement"),
-                },
-            )
-            .await
-        }
-        ManifestPublication::Installed {
-            parent_synced,
-            error,
-        } => {
-            if parent_synced {
-                assembly.settlement_phase = Some(DurableSettlementPhase::Published);
-                checkpoint
-                    .status
-                    .advance(epoch, CheckpointPhase::ManifestDurable);
-                assembly.advance_metrics(metrics, CheckpointPhase::ManifestDurable)?;
-                if !cancellation.is_cancelled() {
-                    assembly.deferred_publication_error = Some(error);
-                }
-                settle_durable_manifest(
-                    coordinator,
-                    sink_commands,
-                    DurableSettlementRequest {
-                        epoch,
-                        terminal: assembly.terminal,
-                        phase: assembly
-                            .settlement_phase
-                            .as_mut()
-                            .expect("durable publication starts settlement"),
-                    },
-                )
-                .await?;
-            } else {
-                assembly.manifest_installed_unknown = true;
-                checkpoint.status.installed_unknown(epoch);
-                notify_sink_preserve(sink_commands, epoch).await?;
-                return if cancellation.is_cancelled() {
-                    Ok(())
-                } else {
-                    Err(error)
-                };
-            }
-            Ok(())
-        }
-    }
+    assembly.settlement_phase = Some(DurableSettlementPhase::Published);
+    checkpoint
+        .status
+        .advance(epoch, CheckpointPhase::ManifestDurable);
+    assembly.advance_metrics(metrics, CheckpointPhase::ManifestDurable)?;
+    settle_durable_manifest(
+        coordinator,
+        sink_commands,
+        DurableSettlementRequest {
+            epoch,
+            terminal: assembly.terminal,
+            phase: assembly
+                .settlement_phase
+                .as_mut()
+                .expect("durable publication starts settlement"),
+        },
+    )
+    .await?;
+    metrics.record_checkpoint_manifest(sizes.state_bytes, sizes.manifest_bytes)
 }
 
 pub(super) async fn settle_durable_manifest(
@@ -1403,34 +1356,6 @@ fn build_epoch_manifest(
         sinks,
         static_inputs: checkpoint.identity.static_inputs.clone(),
     })
-}
-
-fn checkpoint_manifest_sizes(manifest: &CheckpointManifest) -> crate::Result<(u64, u64)> {
-    let state_bytes = manifest
-        .operators()
-        .values()
-        .flat_map(|operator| operator.segments.iter())
-        .chain(
-            manifest
-                .sinks()
-                .values()
-                .flat_map(|sink| sink.segments.iter()),
-        )
-        .try_fold(0_u64, |total, handle| {
-            total
-                .checked_add(handle.byte_len())
-                .ok_or_else(|| CalcFlowError::InvalidArgument {
-                    field: "runtime.metrics.checkpoint.state_bytes".into(),
-                    message: "counter overflow".into(),
-                })
-        })?;
-    let manifest_bytes = u64::try_from(manifest.canonical_bytes()?.len()).map_err(|_| {
-        CalcFlowError::InvalidArgument {
-            field: "runtime.metrics.checkpoint.manifest_bytes".into(),
-            message: "counter overflow".into(),
-        }
-    })?;
-    Ok((state_bytes, manifest_bytes))
 }
 
 fn checkpoint_digest(value: &impl Serialize) -> crate::Result<String> {
