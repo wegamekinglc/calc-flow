@@ -7154,6 +7154,67 @@ async fn slow_sink_backpressures_both_sources_after_bounded_prefetch() {
 }
 
 #[tokio::test]
+async fn cancelling_backpressured_inline_operator_has_no_task_failure() {
+    let plan = unary_expression_plan();
+    let source_closed = Arc::new(AtomicUsize::new(0));
+    let sink_closed = Arc::new(AtomicUsize::new(0));
+    let sink_started = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let spec = ContinuousJobSpec {
+        context: StreamJobContext::new(
+            86,
+            plan.fingerprint(),
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        ),
+        plan,
+        sources: vec![NamedSourceBinding {
+            binding_id: "input".into(),
+            binding: counting_pending_binding(4, &Arc::default(), &source_closed),
+        }],
+        sinks: vec![NamedSinkBinding {
+            output_id: "output".into(),
+            sink_id: "gated".into(),
+            binding: OrdinarySinkBinding::new(Box::new(GatedSink {
+                started: Arc::clone(&sink_started),
+                gate: Arc::new(Notify::new()),
+                writes: Arc::clone(&writes),
+                closed: Arc::clone(&sink_closed),
+            })),
+        }],
+        edge_budget: EdgeBudget::new(1, 1 << 20).unwrap(),
+        delivery_mode: M2DeliveryMode::ProcessLocalOrdered,
+        static_inputs: crate::static_input::PreparedStaticInputs::default(),
+    };
+    let mut runner = ContinuousRunner::new();
+    let job = runner.start(spec).await.unwrap();
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while !sink_started.load(Ordering::SeqCst)
+            || !job.status().edges.iter().any(|(id, edge)| {
+                id.starts_with("sink/") && edge.blocked_sends > 0 && edge.charged_rows == 1
+            })
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the inline operator should block on the full sink edge");
+
+    let outcome = tokio::time::timeout(StdDuration::from_secs(5), job.cancel())
+        .await
+        .expect("cancellation should settle the blocked source and sink");
+    assert_eq!(outcome.state, ContinuousJobState::Cancelled);
+    assert_eq!(outcome.cause, TerminalCause::ExplicitCancel);
+    assert!(outcome.errors.is_empty(), "{outcome:?}");
+    assert!(writes.lock().is_empty());
+    assert_eq!(source_closed.load(Ordering::SeqCst), 1);
+    assert_eq!(sink_closed.load(Ordering::SeqCst), 1);
+    drop(job);
+    runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn terminal_metrics_overflow_keeps_operator_primary_and_publishes_once() {
     let resets = Arc::new(AtomicUsize::new(0));
     let operator = ResetOperator {
