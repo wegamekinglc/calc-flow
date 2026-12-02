@@ -1178,6 +1178,17 @@ fn decode_numeric_groups(
     {
         return Err(mismatch("numeric page group count is invalid".into()));
     }
+    numeric_group_fields(metadata, count)?
+        .iter()
+        .map(decode_numeric_group)
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn numeric_group_fields(
+    metadata: &HashMap<String, String>,
+    count: usize,
+) -> Result<Vec<HashMap<String, String>>> {
     let mut groups = vec![HashMap::new(); count];
     for (key, value) in metadata {
         let Some(key) = key.strip_prefix("numeric.") else {
@@ -1196,17 +1207,15 @@ fn decode_numeric_groups(
             return Err(mismatch("numeric page group field is duplicated".into()));
         }
     }
-    groups
-        .iter()
-        .map(|group| {
-            if group.len() != NUMERIC_GROUP_FIELDS {
-                return Err(mismatch("numeric page group fields are incomplete".into()));
-            }
-            decode_numeric_metadata(group)?
-                .ok_or_else(|| mismatch("numeric page group is missing its accumulator".into()))
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+    Ok(groups)
+}
+
+fn decode_numeric_group(metadata: &HashMap<String, String>) -> Result<NumericAccumulator> {
+    if metadata.len() != NUMERIC_GROUP_FIELDS {
+        return Err(mismatch("numeric page group fields are incomplete".into()));
+    }
+    decode_numeric_metadata(metadata)?
+        .ok_or_else(|| mismatch("numeric page group is missing its accumulator".into()))
 }
 
 fn decode_numeric_metadata(
