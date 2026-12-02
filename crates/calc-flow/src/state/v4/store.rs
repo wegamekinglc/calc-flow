@@ -333,6 +333,30 @@ impl V4Store {
         kind: super::ObjectKind,
         generation: u64,
     ) -> Result<Vec<u8>> {
+        let path = self.typed_object_path(handle, kind, generation)?;
+        let limit = handle
+            .byte_len
+            .checked_add(1)
+            .ok_or_else(|| mismatch("checkpoint-v4 typed object length overflowed".into()))?;
+        let file = open_typed_object(&path, handle.byte_len)?;
+        let mut bytes = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|source| io_error(&path, source))?;
+        self.stats.recovery_hashes += 1;
+        let decoded = decode_object(handle, &bytes)?;
+        if decoded.kind != kind {
+            return Err(mismatch("checkpoint-v4 typed object kind differs".into()));
+        }
+        Ok(decoded.body)
+    }
+
+    fn typed_object_path(
+        &self,
+        handle: &V4Handle,
+        kind: super::ObjectKind,
+        generation: u64,
+    ) -> Result<PathBuf> {
         let lineage = self
             .root
             .file_name()
@@ -351,34 +375,7 @@ impl V4Store {
                 "checkpoint-v4 typed object path differs from its identity".into(),
             ));
         }
-        let path = self.absolute(handle);
-        let limit = handle
-            .byte_len
-            .checked_add(1)
-            .ok_or_else(|| mismatch("checkpoint-v4 typed object length overflowed".into()))?;
-        let metadata =
-            std::fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?;
-        if !metadata.is_file() {
-            return Err(mismatch(
-                "checkpoint-v4 typed object is not a regular file".into(),
-            ));
-        }
-        if metadata.len() != handle.byte_len {
-            return Err(mismatch(
-                "checkpoint-v4 typed object length differs from its handle".into(),
-            ));
-        }
-        let file = std::fs::File::open(&path).map_err(|source| io_error(&path, source))?;
-        let mut bytes = Vec::new();
-        file.take(limit)
-            .read_to_end(&mut bytes)
-            .map_err(|source| io_error(&path, source))?;
-        self.stats.recovery_hashes += 1;
-        let decoded = decode_object(handle, &bytes)?;
-        if decoded.kind != kind {
-            return Err(mismatch("checkpoint-v4 typed object kind differs".into()));
-        }
-        Ok(decoded.body)
+        Ok(self.absolute(handle))
     }
 
     fn absolute(&self, handle: &V4Handle) -> PathBuf {
@@ -524,6 +521,21 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|source| io_error(path, source))?;
     file.write_all(bytes)
         .map_err(|source| io_error(path, source))
+}
+
+fn open_typed_object(path: &Path, expected_len: u64) -> Result<std::fs::File> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if !metadata.is_file() {
+        return Err(mismatch(
+            "checkpoint-v4 typed object is not a regular file".into(),
+        ));
+    }
+    if metadata.len() != expected_len {
+        return Err(mismatch(
+            "checkpoint-v4 typed object length differs from its handle".into(),
+        ));
+    }
+    std::fs::File::open(path).map_err(|source| io_error(path, source))
 }
 
 fn sync_file(path: &Path) -> Result<()> {

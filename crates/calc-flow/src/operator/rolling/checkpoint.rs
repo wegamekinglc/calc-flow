@@ -1,11 +1,12 @@
 //! Rolling checkpoint capture for retained state and pending rows.
 
 use super::{
-    BTreeMap, Epoch, RecordBatch, RollingOperator, RollingSnapshotMetadata, SegmentDescriptor,
-    StateInventory, Value, budget, checkpoint_mismatch, format_error, internal_error,
+    BTreeMap, Epoch, RecordBatch, RollingKernelPlan, RollingOperator, RollingSnapshotMetadata,
+    SegmentDescriptor, StateInventory, Value, budget, checkpoint_mismatch, format_error,
+    internal_error,
 };
 use crate::{
-    OperatorStateSnapshot, Result, StateSegment, StreamJobContext,
+    JsonMap, OperatorStateSnapshot, Result, StateSegment, StreamJobContext,
     state::{
         RollingPageHandles, RollingPageSettlement, RollingPagesCapture, StateTable,
         v4::V4CaptureReservation,
@@ -51,6 +52,17 @@ impl RollingOperator {
             .legacy_snapshot(epoch, Vec::new(), BTreeMap::new())?
             .inline_metadata;
         let pending = self.capture_pending_pages(owner)?;
+        self.freeze_paged_cut(epoch, pending, metadata, early_reservation)
+            .map(Some)
+    }
+
+    fn freeze_paged_cut(
+        &mut self,
+        epoch: Epoch,
+        pending: Vec<RecordBatch>,
+        metadata: JsonMap,
+        early_reservation: V4CaptureReservation,
+    ) -> Result<RollingPagesCapture> {
         let frozen = self.paged_table()?.freeze(epoch.as_u64())?;
         let settlement = RollingPageSettlement::default();
         let capture = RollingPagesCapture::new(
@@ -64,7 +76,7 @@ impl RollingOperator {
         match capture {
             Ok(capture) => {
                 self.paged_checkpoint.pending = Some((epoch, settlement));
-                Ok(Some(capture))
+                Ok(capture)
             }
             Err(error) => {
                 self.paged_table()?.abort_freeze(epoch.as_u64())?;
@@ -106,7 +118,7 @@ impl RollingOperator {
             .state
             .typed_kernel_state
             .as_deref()
-            .map_or(0, super::RollingKernelPlan::slab_last_identity_bytes);
+            .map_or(0, RollingKernelPlan::slab_last_identity_bytes);
         let identifier_bytes = owner.len().checked_add(job.fingerprint().len());
         let control = identifier_bytes
             .and_then(|bytes| bytes.checked_mul(6))
@@ -172,7 +184,7 @@ impl RollingOperator {
             .typed_kernel_state
             .as_deref_mut()
             .ok_or_else(|| internal_error("Rolling paged checkpoint has no kernel state"))?;
-        self.compiled.kernel_plan.paged_table_mut(kernel)
+        RollingKernelPlan::paged_table_mut(kernel)
     }
 
     pub(super) fn checkpoint_legacy(&mut self, epoch: Epoch) -> Result<OperatorStateSnapshot> {
@@ -221,7 +233,7 @@ impl RollingOperator {
 
     fn recount_legacy_capture(&mut self) -> Result<()> {
         if self.state.deferred_history {
-            let charge = super::kernel::RollingKernelPlan::slab_charge(
+            let charge = RollingKernelPlan::slab_charge(
                 self.state
                     .typed_kernel_state
                     .as_deref()
@@ -316,7 +328,7 @@ impl RollingOperator {
                 .state
                 .typed_kernel_state
                 .as_deref()
-                .and_then(super::RollingKernelPlan::slab_last_identity),
+                .and_then(RollingKernelPlan::slab_last_identity),
             epoch,
             pipeline_fingerprint: self.state.pipeline_fingerprint.clone(),
             operator_id: self.state.operator_id.clone(),

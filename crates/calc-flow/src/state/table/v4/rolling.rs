@@ -1,4 +1,4 @@
-//! Managed Rolling StateTable page publication and recovery.
+//! Managed Rolling `StateTable` page publication and recovery.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,14 +7,13 @@ use std::{
 
 use datafusion::arrow::{
     datatypes::{DataType, Field, Schema},
-    ipc,
     record_batch::RecordBatch,
 };
 
 use super::super::{
     core::{
         KEYED_PAGE_ROWS, KeyGroupId, PageRef, PartitionLineage, Retention, RingValue, StateTable,
-        TableFreeze, TableLineage,
+        TableFreeze, TableLineage, TableSnapshot,
     },
     layout7::validate_numeric,
 };
@@ -22,7 +21,7 @@ use super::{
     MAX_INDEX_BYTES, PageEntry, PageHandles, PartitionIndex, RollingPartition,
     collect_page_objects, decode_page_record, decode_ring_shape, page_id, page_location,
     parse_metadata, partition_index, partition_root_object, persist_page_handles, persist_roots,
-    read_record, slot_allocator, snapshot_from_lineage,
+    slot_allocator, snapshot_from_lineage,
 };
 use crate::{
     EventTime, JsonMap, OperatorStateSnapshot, Result, StateSegment,
@@ -37,6 +36,10 @@ use crate::{
         },
     },
 };
+
+mod record;
+
+use record::read_rolling_record;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RollingPageHandles(Arc<PageHandles>);
@@ -156,17 +159,7 @@ impl RollingPagesCapture {
         progress: BTreeMap<String, OperatorIngressManifestEntry>,
         output_frontier: Option<EventTime>,
     ) -> Result<(OperatorV4, PublishedRollingPages)> {
-        let frozen = self
-            .frozen
-            .lock()
-            .expect("frozen table lock")
-            .take()
-            .ok_or_else(|| mismatch("Rolling checkpoint capture was already consumed".into()))?;
-        if frozen.epoch() != epoch || frozen.partition_count() != 1 {
-            return Err(mismatch(
-                "Rolling capture epoch or group count differs".into(),
-            ));
-        }
+        let frozen = self.take_frozen(epoch)?;
         let state_fingerprint = metadata_fingerprint(&self.metadata)?;
         let previous = Arc::clone(&self.previous.0);
         let owner_for_encoding = owner.to_owned();
@@ -178,12 +171,57 @@ impl RollingPagesCapture {
         let handles =
             persist_page_handles(store, epoch, objects, &identities, &self.previous.0).await?;
         let pending = self.persist_pending(store, owner, epoch).await?;
+        let (root, live_handles) = self
+            .persist_partition(store, owner, epoch, &lineage, &handles, pending)
+            .await?;
+        let epoch_state = OperatorV4::Table {
+            state_fingerprint,
+            progress,
+            output_frontier,
+            partitions: vec![PartitionV4 { key_group: 0, root }],
+        };
+        Ok((
+            epoch_state,
+            PublishedRollingPages {
+                settlement: self.settlement.clone(),
+                base: RollingPageBase {
+                    lineage,
+                    handles: RollingPageHandles(Arc::new(live_handles)),
+                },
+            },
+        ))
+    }
+
+    fn take_frozen(&self, epoch: u64) -> Result<TableFreeze> {
+        let frozen = self
+            .frozen
+            .lock()
+            .expect("frozen table lock")
+            .take()
+            .ok_or_else(|| mismatch("Rolling checkpoint capture was already consumed".into()))?;
+        if frozen.epoch() != epoch || frozen.partition_count() != 1 {
+            return Err(mismatch(
+                "Rolling capture epoch or group count differs".into(),
+            ));
+        }
+        Ok(frozen)
+    }
+
+    async fn persist_partition(
+        &self,
+        store: &mut impl V4ObjectStore,
+        owner: &str,
+        epoch: u64,
+        lineage: &TableLineage,
+        handles: &PageHandles,
+        pending: Vec<V4Handle>,
+    ) -> Result<(V4Handle, PageHandles)> {
         let group = KeyGroupId(0);
         let partition = lineage
             .partitions
             .get(&group)
             .ok_or_else(|| mismatch("Rolling checkpoint is missing group 0".into()))?;
-        let mut index = partition_index(group, partition, &handles, epoch)?;
+        let mut index = partition_index(group, partition, handles, epoch)?;
         let live_handles = index
             .pages
             .iter()
@@ -201,25 +239,7 @@ impl RollingPagesCapture {
                 .filter(|&(id, handle)| self.previous.0.get(id) == Some(handle))
                 .count(),
         );
-        let epoch_state = OperatorV4::Table {
-            state_fingerprint,
-            progress,
-            output_frontier,
-            partitions: vec![PartitionV4 {
-                key_group: 0,
-                root: roots[&group].clone(),
-            }],
-        };
-        Ok((
-            epoch_state,
-            PublishedRollingPages {
-                settlement: self.settlement.clone(),
-                base: RollingPageBase {
-                    lineage,
-                    handles: RollingPageHandles(Arc::new(live_handles)),
-                },
-            },
-        ))
+        Ok((roots[&group].clone(), live_handles))
     }
 
     async fn persist_pending(
@@ -274,17 +294,7 @@ pub(crate) fn load_rolling_pages(
     };
     let epoch = manifest.epoch;
     let (root_receipt, bytes, index) = read_rolling_root(store, root, owner, epoch, budget)?;
-    let rolling = index
-        .rolling
-        .as_ref()
-        .ok_or_else(|| mismatch("Rolling partition representation is absent".into()))?;
-    if index.key_group != 0 || metadata_fingerprint(&rolling.metadata)? != *state_fingerprint {
-        return Err(mismatch(
-            "Rolling partition group or metadata fingerprint differs".into(),
-        ));
-    }
-    validate_cut_metadata(&rolling.metadata, progress, manifest, owner)?;
-    validate_page_handles(&index, rolling, owner, epoch)?;
+    let rolling = validate_loaded_partition(&index, state_fingerprint, progress, manifest, owner)?;
     let segments_receipt = budget.reserve(rolling_restore_bytes(&index, rolling, max_window)?)?;
     let mut segments = BTreeMap::from([(
         ROLLING_PARTITION_SEGMENT.to_owned(),
@@ -297,6 +307,27 @@ pub(crate) fn load_rolling_pages(
     })
 }
 
+fn validate_loaded_partition<'a>(
+    index: &'a PartitionIndex,
+    state_fingerprint: &str,
+    progress: &BTreeMap<String, OperatorIngressManifestEntry>,
+    manifest: &V4Manifest,
+    owner: &str,
+) -> Result<&'a RollingPartition> {
+    let rolling = index
+        .rolling
+        .as_ref()
+        .ok_or_else(|| mismatch("Rolling partition representation is absent".into()))?;
+    if index.key_group != 0 || metadata_fingerprint(&rolling.metadata)? != state_fingerprint {
+        return Err(mismatch(
+            "Rolling partition group or metadata fingerprint differs".into(),
+        ));
+    }
+    validate_cut_metadata(&rolling.metadata, progress, manifest, owner)?;
+    validate_page_handles(index, rolling, owner, manifest.epoch)?;
+    Ok(rolling)
+}
+
 fn read_rolling_root(
     store: &mut V4Store,
     root: &PartitionV4,
@@ -304,6 +335,14 @@ fn read_rolling_root(
     epoch: u64,
     budget: &V4InflightBudget,
 ) -> Result<(V4CaptureReservation, Vec<u8>, PartitionIndex)> {
+    validate_root_handle(root, owner, epoch)?;
+    let root_receipt = budget.reserve(restore_bytes(root.root.byte_len)?)?;
+    let bytes = store.read_typed_object(&root.root, ObjectKind::PartitionIndex, epoch)?;
+    let index = PartitionIndex::from_bytes(&bytes, epoch)?;
+    Ok((root_receipt, bytes, index))
+}
+
+fn validate_root_handle(root: &PartitionV4, owner: &str, epoch: u64) -> Result<()> {
     if root.key_group != 0
         || root.root.owner != owner
         || root.root.object_id != "0"
@@ -314,10 +353,7 @@ fn read_rolling_root(
             "Rolling partition root identity or length differs".into(),
         ));
     }
-    let root_receipt = budget.reserve(restore_bytes(root.root.byte_len)?)?;
-    let bytes = store.read_typed_object(&root.root, ObjectKind::PartitionIndex, epoch)?;
-    let index = PartitionIndex::from_bytes(&bytes, epoch)?;
-    Ok((root_receipt, bytes, index))
+    Ok(())
 }
 
 fn rolling_restore_bytes(
@@ -424,7 +460,11 @@ fn validate_page_handles(
             ));
         }
     }
-    for (index, handle) in rolling.pending.iter().enumerate() {
+    validate_pending_handles(&rolling.pending, owner, epoch)
+}
+
+fn validate_pending_handles(handles: &[V4Handle], owner: &str, epoch: u64) -> Result<()> {
+    for (index, handle) in handles.iter().enumerate() {
         handle.validate(epoch)?;
         if handle.owner != owner
             || handle.epoch != epoch
@@ -445,6 +485,26 @@ pub(crate) fn restore_rolling_pages(
 ) -> Result<(RollingPageHandles, Vec<RecordBatch>)> {
     let index =
         PartitionIndex::from_bytes(segment_bytes(snapshot, ROLLING_PARTITION_SEGMENT)?, epoch)?;
+    let rolling = validate_snapshot_partition(snapshot, &index, owner, epoch)?;
+    let table_snapshot = decode_rolling_table(table, snapshot, &index, epoch)?;
+    let handles = RollingPageHandles(Arc::new(
+        index
+            .pages
+            .iter()
+            .map(|entry| (page_id(entry), entry.handle.clone()))
+            .collect(),
+    ));
+    let pending = decode_pending_rows(snapshot, &rolling.pending, input_schema)?;
+    table.restore(table_snapshot)?;
+    Ok((handles, pending))
+}
+
+fn validate_snapshot_partition<'a>(
+    snapshot: &OperatorStateSnapshot,
+    index: &'a PartitionIndex,
+    owner: &str,
+    epoch: u64,
+) -> Result<&'a RollingPartition> {
     let rolling = index
         .rolling
         .as_ref()
@@ -456,26 +516,26 @@ pub(crate) fn restore_rolling_pages(
             "Rolling page inventory differs from the snapshot".into(),
         ));
     }
-    validate_page_handles(&index, rolling, owner, epoch)?;
+    validate_page_handles(index, rolling, owner, epoch)?;
+    Ok(rolling)
+}
+
+fn decode_rolling_table(
+    table: &StateTable,
+    snapshot: &OperatorStateSnapshot,
+    index: &PartitionIndex,
+    epoch: u64,
+) -> Result<TableSnapshot> {
     let schema = table
         .layout7_schema()
         .ok_or_else(|| mismatch("Rolling page restore requires a prepared numeric table".into()))?;
     let Retention::Rows(window) = schema.retention else {
         return Err(mismatch("Rolling pages require a fixed row window".into()));
     };
-    let lineage = decode_lineage(snapshot, &index, epoch, window)?;
+    let lineage = decode_lineage(snapshot, index, epoch, window)?;
     let table_snapshot = snapshot_from_lineage(table, lineage)?;
     validate_numeric(&schema, &table_snapshot)?;
-    let handles = RollingPageHandles(Arc::new(
-        index
-            .pages
-            .iter()
-            .map(|entry| (page_id(entry), entry.handle.clone()))
-            .collect(),
-    ));
-    let pending = decode_pending_rows(snapshot, &rolling.pending, input_schema)?;
-    table.restore(table_snapshot)?;
-    Ok((handles, pending))
+    Ok(table_snapshot)
 }
 
 fn decode_pending_rows(
@@ -515,34 +575,8 @@ fn decode_lineage(
         return Err(mismatch("Rolling partition has no metadata page".into()));
     };
     let (metadata_page, entity_count) = decode_rolling_metadata(snapshot, metadata)?;
-    let mut retained_bytes = metadata_page.logical_bytes();
-    let mut pages = BTreeMap::from([(0, metadata_page)]);
-    let mut keyed_pages = BTreeSet::new();
-    let mut ring_rows = BTreeSet::new();
-    for entry in remaining {
-        let record = read_rolling_record(segment_bytes(snapshot, &entry.handle.object_id)?)?;
-        match (entry.kind.as_str(), entry.column.as_str()) {
-            ("keyed", "0") => validate_keyed_page(&record, &mut keyed_pages, entity_count)?,
-            ("ring", "0") => validate_ring_page(&record, &mut ring_rows, entity_count, window)?,
-            _ => {
-                return Err(mismatch(
-                    "Rolling partition contains an unexpected page".into(),
-                ));
-            }
-        }
-        let page = decode_checked_page(&record, entry)?;
-        retained_bytes = retained_bytes
-            .checked_add(page.logical_bytes())
-            .ok_or_else(|| mismatch("Rolling page restore accounting overflowed".into()))?;
-        pages.insert(entry.page_id.slot, page);
-    }
-    if ring_rows.len() != entity_count
-        || keyed_pages.len() != entity_count.div_ceil(KEYED_PAGE_ROWS)
-    {
-        return Err(mismatch(
-            "Rolling checkpoint entity page inventory is incomplete".into(),
-        ));
-    }
+    let (pages, retained_bytes) =
+        decode_entity_pages(snapshot, remaining, metadata_page, entity_count, window)?;
     let group = KeyGroupId(0);
     Ok(TableLineage {
         epoch,
@@ -555,6 +589,62 @@ fn decode_lineage(
             },
         )]),
     })
+}
+
+fn decode_entity_pages(
+    snapshot: &OperatorStateSnapshot,
+    entries: &[PageEntry],
+    metadata_page: PageRef,
+    entity_count: usize,
+    window: usize,
+) -> Result<(BTreeMap<u32, PageRef>, usize)> {
+    let mut retained_bytes = metadata_page.logical_bytes();
+    let mut pages = BTreeMap::from([(0, metadata_page)]);
+    let mut keyed_pages = BTreeSet::new();
+    let mut ring_rows = BTreeSet::new();
+    for entry in entries {
+        let page = decode_entity_page(
+            snapshot,
+            entry,
+            &mut keyed_pages,
+            &mut ring_rows,
+            entity_count,
+            window,
+        )?;
+        retained_bytes = retained_bytes
+            .checked_add(page.logical_bytes())
+            .ok_or_else(|| mismatch("Rolling page restore accounting overflowed".into()))?;
+        pages.insert(entry.page_id.slot, page);
+    }
+    if ring_rows.len() != entity_count
+        || keyed_pages.len() != entity_count.div_ceil(KEYED_PAGE_ROWS)
+    {
+        return Err(mismatch(
+            "Rolling checkpoint entity page inventory is incomplete".into(),
+        ));
+    }
+    Ok((pages, retained_bytes))
+}
+
+fn decode_entity_page(
+    snapshot: &OperatorStateSnapshot,
+    entry: &PageEntry,
+    keyed_pages: &mut BTreeSet<usize>,
+    ring_rows: &mut BTreeSet<usize>,
+    entity_count: usize,
+    window: usize,
+) -> Result<PageRef> {
+    let record = read_rolling_record(segment_bytes(snapshot, &entry.handle.object_id)?)?;
+    match (entry.kind.as_str(), entry.column.as_str()) {
+        ("keyed", "0") => validate_keyed_page(&record, keyed_pages, entity_count)?,
+        ("ring", "0") => validate_ring_page(&record, ring_rows, entity_count, window)?,
+        _ => {
+            return Err(mismatch(
+                "Rolling partition contains an unexpected page".into(),
+            ));
+        }
+    }
+    decode_checked_page(&record, entry)
 }
 
 fn decode_rolling_metadata(
@@ -576,7 +666,12 @@ fn decode_rolling_metadata(
     )?;
     let entity_count = record.num_rows();
     let metadata_page = decode_checked_page(&record, entry)?;
-    let PageRef::Metadata(metadata) = &metadata_page else {
+    validate_numeric_metadata_page(&metadata_page)?;
+    Ok((metadata_page, entity_count))
+}
+
+fn validate_numeric_metadata_page(page: &PageRef) -> Result<()> {
+    let PageRef::Metadata(metadata) = page else {
         return Err(mismatch("Rolling partition metadata page is absent".into()));
     };
     if !metadata.value.value_log_lengths.is_empty() {
@@ -584,7 +679,7 @@ fn decode_rolling_metadata(
             "Rolling numeric state cannot contain a value log".into(),
         ));
     }
-    Ok((metadata_page, entity_count))
+    Ok(())
 }
 
 fn validate_keyed_page(
@@ -616,13 +711,10 @@ fn validate_ring_page(
     let schema = record.schema();
     let metadata = schema.metadata();
     let row: usize = parse_metadata(metadata, "row")?;
-    let (head, len, capacity) = decode_ring_shape(metadata)?;
+    let shape = decode_ring_shape(metadata)?;
     if row >= entity_count
         || !ring_rows.insert(row)
-        || capacity != window
-        || head >= capacity
-        || len > capacity
-        || len != record.num_rows()
+        || !ring_page_matches_window(shape, window, record)
     {
         return Err(mismatch(
             "Rolling ring page position or window shape differs".into(),
@@ -631,13 +723,17 @@ fn validate_ring_page(
     Ok(())
 }
 
+fn ring_page_matches_window(
+    (head, len, capacity): (usize, usize, usize),
+    window: usize,
+    record: &RecordBatch,
+) -> bool {
+    capacity == window && head < capacity && len <= capacity && len == record.num_rows()
+}
+
 fn check_field_layout(record: &RecordBatch, fields: &[Field]) -> Result<()> {
     let schema = record.schema();
-    if schema
-        .fields()
-        .iter()
-        .map(|field| field.as_ref())
-        .ne(fields)
+    if schema.fields().iter().map(AsRef::as_ref).ne(fields)
         || record
             .columns()
             .iter()
@@ -663,98 +759,6 @@ fn decode_checked_page(record: &RecordBatch, entry: &PageEntry) -> Result<PageRe
         ));
     }
     Ok(page)
-}
-
-fn read_rolling_record(bytes: &[u8]) -> Result<RecordBatch> {
-    let trailer_start = bytes
-        .len()
-        .checked_sub(10)
-        .ok_or_else(|| mismatch("Rolling Arrow footer length is absent".into()))?;
-    let trailer: [u8; 10] = bytes[trailer_start..]
-        .try_into()
-        .expect("checked trailer size");
-    let footer_len = ipc::reader::read_footer_length(trailer)
-        .map_err(|_| mismatch("Rolling Arrow footer length is invalid".into()))?;
-    let footer_start = trailer_start
-        .checked_sub(footer_len)
-        .filter(|start| *start >= 8)
-        .ok_or_else(|| mismatch("Rolling Arrow footer length exceeds the page".into()))?;
-    if !bytes.starts_with(b"ARROW1") {
-        return Err(mismatch("Rolling Arrow file magic differs".into()));
-    }
-    let footer = ipc::root_as_footer(&bytes[footer_start..trailer_start])
-        .map_err(|_| mismatch("Rolling Arrow footer is invalid".into()))?;
-    let records = footer
-        .recordBatches()
-        .filter(|records| records.len() == 1)
-        .ok_or_else(|| mismatch("Rolling Arrow page requires one record".into()))?;
-    if footer.schema().is_none() {
-        return Err(mismatch("Rolling Arrow footer schema is absent".into()));
-    }
-    for block in footer.dictionaries().into_iter().flatten().chain(records) {
-        validate_arrow_block(&bytes[..footer_start], block)?;
-    }
-    read_record(bytes)
-}
-
-fn read_arrow_block_message<'a>(bytes: &'a [u8], block: &ipc::Block) -> Result<ipc::Message<'a>> {
-    let offset = usize::try_from(block.offset()).map_err(|_| invalid_arrow_block())?;
-    let metadata_len =
-        usize::try_from(block.metaDataLength()).map_err(|_| invalid_arrow_block())?;
-    let body_len = usize::try_from(block.bodyLength()).map_err(|_| invalid_arrow_block())?;
-    let metadata_end = offset
-        .checked_add(metadata_len)
-        .ok_or_else(invalid_arrow_block)?;
-    let body_end = metadata_end
-        .checked_add(body_len)
-        .ok_or_else(invalid_arrow_block)?;
-    if offset < 8 || body_end > bytes.len() {
-        return Err(invalid_arrow_block());
-    }
-    let metadata = &bytes[offset..metadata_end];
-    let prefix = if metadata.starts_with(&[255; 4]) {
-        8
-    } else {
-        4
-    };
-    ipc::root_as_message(metadata.get(prefix..).ok_or_else(invalid_arrow_block)?)
-        .map_err(|_| mismatch("Rolling Arrow block metadata is invalid".into()))
-}
-
-fn invalid_arrow_block() -> crate::CalcFlowError {
-    mismatch("Rolling Arrow block exceeds its page bounds".into())
-}
-
-fn validate_arrow_block(bytes: &[u8], block: &ipc::Block) -> Result<()> {
-    let message = read_arrow_block_message(bytes, block)?;
-    let record = message
-        .header_as_record_batch()
-        .or_else(|| {
-            message
-                .header_as_dictionary_batch()
-                .and_then(|value| value.data())
-        })
-        .ok_or_else(|| mismatch("Rolling Arrow block record is absent".into()))?;
-    if message.bodyLength() != block.bodyLength() || record.length() < 0 {
-        return Err(invalid_arrow_block());
-    }
-    if record.compression().is_some() {
-        return Err(mismatch(
-            "Rolling Arrow page compression is unsupported".into(),
-        ));
-    }
-    for buffer in record.buffers().into_iter().flatten() {
-        if buffer.offset() < 0
-            || buffer.length() < 0
-            || buffer
-                .offset()
-                .checked_add(buffer.length())
-                .is_none_or(|end| end > block.bodyLength())
-        {
-            return Err(invalid_arrow_block());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

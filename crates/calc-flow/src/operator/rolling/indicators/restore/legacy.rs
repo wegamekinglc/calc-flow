@@ -1,14 +1,14 @@
 use super::{StateOwner, empty};
 use crate::operator::rolling::{
-    DecodedRollingState, ROLLING_STATE_TABLE_LAYOUT_VERSION, RecordBatch, RollingOperator,
-    RollingSnapshotMetadata, RollingStreamState,
+    DecodedRollingState, ROLLING_STATE_TABLE_LAYOUT_VERSION, RecordBatch, RollingKernelPlan,
+    RollingOperator, RollingSnapshotMetadata, RollingStreamState,
     budget::{self, StateCharge},
     state_codec,
 };
 use crate::{
     CalcFlowError, OperatorStateSnapshot, Result, StreamOperator,
     operator::checkpoint::checkpoint_mismatch,
-    state::{ROLLING_PARTITION_SEGMENT, restore_rolling_pages},
+    state::{ROLLING_PARTITION_SEGMENT, RollingPageHandles, restore_rolling_pages},
 };
 
 impl RollingOperator {
@@ -28,6 +28,22 @@ impl RollingOperator {
     }
 
     pub(crate) fn restore_paged(&mut self, snapshot: &OperatorStateSnapshot) -> Result<()> {
+        let metadata = self.paged_restore_metadata(snapshot)?;
+        let (handles, mut restored) = self.decode_paged_restore(snapshot, &metadata)?;
+        let next_late = crate::operator::late_output::LateOutputSnapshot::restore_sequence(
+            self.spec.late_policy,
+            metadata.late_output.as_ref(),
+        )?;
+        let charge = self.legacy_restore_charge(&mut restored)?;
+        self.state = StateOwner::new(legacy_state(restored, metadata, next_late, charge), false);
+        self.paged_checkpoint.handles = handles;
+        Ok(())
+    }
+
+    fn paged_restore_metadata(
+        &self,
+        snapshot: &OperatorStateSnapshot,
+    ) -> Result<RollingSnapshotMetadata> {
         let metadata = state_codec::parse_snapshot_metadata(snapshot)?;
         state_codec::validate_metadata_header(&metadata, &self.compiled)?;
         if !self.supports_paged_checkpoint()
@@ -38,6 +54,14 @@ impl RollingOperator {
                 "Rolling native page layout differs from the plan",
             ));
         }
+        Ok(metadata)
+    }
+
+    fn decode_paged_restore(
+        &self,
+        snapshot: &OperatorStateSnapshot,
+        metadata: &RollingSnapshotMetadata,
+    ) -> Result<(RollingPageHandles, DecodedRollingState)> {
         let owner = metadata
             .operator_id
             .as_deref()
@@ -45,7 +69,7 @@ impl RollingOperator {
         let plan = &self.compiled.kernel_plan;
         let mut kernel = plan.prepare_paged_restore(metadata.typed_last_identity.clone())?;
         let (handles, pending) = restore_rolling_pages(
-            plan.paged_table_mut(&mut kernel)?,
+            RollingKernelPlan::paged_table_mut(&mut kernel)?,
             snapshot,
             owner,
             metadata.epoch.as_u64(),
@@ -56,16 +80,9 @@ impl RollingOperator {
             deferred_history: true,
             ..DecodedRollingState::default()
         };
-        let last = self.validate_paged_pending(&pending, &metadata)?;
+        let last = self.validate_paged_pending(&pending, metadata)?;
         restored.ordered.restore_pending(pending, last);
-        let next_late = crate::operator::late_output::LateOutputSnapshot::restore_sequence(
-            self.spec.late_policy,
-            metadata.late_output.as_ref(),
-        )?;
-        let charge = self.legacy_restore_charge(&mut restored)?;
-        self.state = StateOwner::new(legacy_state(restored, metadata, next_late, charge), false);
-        self.paged_checkpoint.handles = handles;
-        Ok(())
+        Ok((handles, restored))
     }
 
     fn validate_paged_pending(
@@ -137,7 +154,7 @@ impl RollingOperator {
     }
 
     fn slab_typed_charge(&self, restored: &DecodedRollingState) -> Result<StateCharge> {
-        crate::operator::rolling::kernel::RollingKernelPlan::slab_charge(
+        RollingKernelPlan::slab_charge(
             restored.typed_kernel_state.as_deref().ok_or_else(|| {
                 checkpoint_mismatch("rolling layout-7 restore is missing typed state")
             })?,

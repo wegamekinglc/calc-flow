@@ -413,15 +413,14 @@ impl RollingKernelPlan {
             ));
         }
         self.ensure_slab(state);
-        let table = self.paged_table_mut(state)?;
+        let table = Self::paged_table_mut(state)?;
         table.enable_checkpointing();
         Ok(table)
     }
 
-    pub(in crate::operator::rolling) fn paged_table_mut<'a>(
-        &self,
-        state: &'a mut RollingKernelState,
-    ) -> Result<&'a mut StateTable> {
+    pub(in crate::operator::rolling) fn paged_table_mut(
+        state: &mut RollingKernelState,
+    ) -> Result<&mut StateTable> {
         state
             .slab
             .as_mut()
