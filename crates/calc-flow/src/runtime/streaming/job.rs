@@ -497,8 +497,11 @@ pub(crate) fn preflight_job(spec: ContinuousJobSpec) -> Result<ValidatedContinuo
     validate_runtime_topology(&plan)?;
     let (validated_sources, progress) = validate_sources(&plan, sources)?;
     asof::validate_progress(&plan, &progress)?;
-    distinct::validate_progress(&plan, &validated_sources, &progress)?;
-    order::validate_progress(&plan, &validated_sources, &progress)?;
+    {
+        let mut window_columns = finality::WindowColumnMappings::new();
+        distinct::validate_progress(&plan, &validated_sources, &progress, &mut window_columns)?;
+        order::validate_progress(&plan, &validated_sources, &progress, &mut window_columns)?;
+    }
     let validated_sinks = validate_sinks(&plan, sinks)?;
     validate_state_owner_ids(&plan, &validated_sinks)?;
     let delivery_proofs =

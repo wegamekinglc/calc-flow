@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use crate::{
     OperatorMetadata, Result, SourceBoundedness,
@@ -12,19 +12,24 @@ use crate::{
     },
 };
 
-pub(super) fn validate_window_progress(
-    plan: &StreamRuntimePlanParts,
+pub(super) type WindowColumnMappings<'plan> =
+    BTreeMap<&'plan str, BTreeMap<String, Option<String>>>;
+
+pub(super) fn validate_window_progress<'plan>(
+    plan: &'plan StreamRuntimePlanParts,
     bindings: &BTreeMap<String, SourceBinding>,
     progress: &PreparedStreamJob,
     node: &RuntimeStreamNode,
     event_time_column: &str,
     history_field: &str,
+    window_columns: &mut WindowColumnMappings<'plan>,
 ) -> Result<()> {
     let (source, time) = source_time(
         plan,
         node.ingress_edges.values().next().unwrap(),
         event_time_column,
         history_field,
+        window_columns,
     )?;
     let prepared = progress
         .bindings
@@ -56,6 +61,7 @@ fn source_time<'a>(
     edge: &str,
     time: &str,
     history_field: &str,
+    window_columns: &mut WindowColumnMappings<'a>,
 ) -> Result<(&'a str, String)> {
     match &plan.edges[edge].producer {
         RuntimeProducer::Source { binding_id } => Ok((binding_id, time.into())),
@@ -65,23 +71,33 @@ fn source_time<'a>(
                 .iter()
                 .find(|node| node.node_id == *node_id)
                 .unwrap();
-            let (query, alias) = match &node.operator {
-                CompiledStreamOperator::Expression(op) => (op.query_text(), "input"),
-                CompiledStreamOperator::Sql(op) => (op.query_text(), op.input_ports()[0].name()),
-                _ => {
-                    return Err(invalid(
-                        history_field,
-                        "capability_mismatch",
-                        "window time lineage is not row-local",
-                    ));
+            let columns = match window_columns.entry(node_id.as_str()) {
+                Entry::Occupied(entry) => Some(&*entry.into_mut()),
+                Entry::Vacant(entry) => {
+                    let (query, alias) = match &node.operator {
+                        CompiledStreamOperator::Expression(op) => (op.query_text(), "input"),
+                        CompiledStreamOperator::Sql(op) => {
+                            (op.query_text(), op.input_ports()[0].name())
+                        }
+                        _ => {
+                            return Err(invalid(
+                                history_field,
+                                "capability_mismatch",
+                                "window time lineage is not row-local",
+                            ));
+                        }
+                    };
+                    crate::sql::sql_passthrough_columns(query, alias)?
+                        .map(|columns| &*entry.insert(columns))
                 }
             };
-            let original = crate::sql::window_time_column(query, alias, time)?;
+            let original = crate::sql::window_time_from_columns(columns, time)?;
             source_time(
                 plan,
                 node.ingress_edges.values().next().unwrap(),
                 &original,
                 history_field,
+                window_columns,
             )
         }
     }

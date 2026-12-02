@@ -1,5 +1,5 @@
 //! Source obligations are mandatory for every runner, independently of requests.
-use super::finality::{upstream_sources, validate_window_progress};
+use super::finality::{WindowColumnMappings, upstream_sources, validate_window_progress};
 use crate::runtime::streaming::progress::PreparedStreamJob;
 use crate::{
     Result, SourceBoundedness,
@@ -10,10 +10,11 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub(super) fn validate_progress(
-    plan: &StreamRuntimePlanParts,
+pub(super) fn validate_progress<'plan>(
+    plan: &'plan StreamRuntimePlanParts,
     bindings: &BTreeMap<String, SourceBinding>,
     progress: &PreparedStreamJob,
+    window_columns: &mut WindowColumnMappings<'plan>,
 ) -> Result<()> {
     for node in &plan.nodes {
         let CompiledStreamOperator::Distinct(operator) = &node.operator else {
@@ -32,6 +33,7 @@ pub(super) fn validate_progress(
             node,
             event_time_column,
             "distinct.spec.history",
+            window_columns,
         )?;
     }
     Ok(())
