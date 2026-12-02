@@ -1767,8 +1767,8 @@ uv run --no-sync python examples/08_streaming_recovery.py
 
 ### Inspect an offline checkpoint
 
-After a runner or session releases its checkpoint root, inspect the root from
-the repository checkout:
+After a runner or session releases its checkpoint root, run the inspection
+command from the repository checkout.
 
 ```bash
 cargo run --locked -p calc-flow --bin calc-flow-checkpoint -- inspect .calc-flow-state/orders

@@ -32,6 +32,17 @@ fn write_manifest(root: &Path, epoch: u64, change: impl FnOnce(&mut Value)) -> P
     path
 }
 
+fn object_reference(owner: &str, byte_len: u64) -> Value {
+    json!({
+        "owner": owner,
+        "epoch": 7,
+        "object_id": "private-test-payload",
+        "relative_path": format!("lineage/epochs/7/{owner}/private-test-payload.cfst4"),
+        "byte_len": byte_len,
+        "sha256": "0".repeat(64),
+    })
+}
+
 fn inspect(root: &Path) -> Output {
     Command::new(BINARY)
         .arg("inspect")
@@ -71,8 +82,15 @@ fn inspects_the_highest_epoch_and_only_prints_report_fields() {
         manifest["pipeline_name"] = json!("private-test-payload");
         manifest["sources"]["input"]["cursor"]["payload"] =
             json!({"token": "private-test-payload"});
+        manifest["sources"]["input"]["history"] = json!({
+            "format_version": 1,
+            "contract": "private-test-payload",
+            "inline_metadata": {},
+            "segments": [object_reference("input", 31)],
+        });
         manifest["sinks"]["output"]["delivery"] = json!({"kind": "transactional"});
         manifest["sinks"]["output"]["pre_commit"] = json!({"transaction": "private-test-payload"});
+        manifest["sinks"]["output"]["blocks"] = json!([object_reference("output", 14)]);
     });
     let temporary = manifest_directory(root.path()).join("epoch-11.tmp");
     fs::write(&temporary, b"interrupted write").unwrap();
@@ -101,10 +119,10 @@ fn inspects_the_highest_epoch_and_only_prints_report_fields() {
                 "static_inputs": 0,
             },
             "direct_object_references": {
-                "source_history": {"count": 0, "declared_bytes": 0},
+                "source_history": {"count": 1, "declared_bytes": 31},
                 "operator_blocks": {"count": 0, "declared_bytes": 0},
                 "operator_partition_roots": {"count": 2, "declared_bytes": 654},
-                "sink_blocks": {"count": 0, "declared_bytes": 0},
+                "sink_blocks": {"count": 1, "declared_bytes": 14},
             },
         })
     );
@@ -131,13 +149,15 @@ fn reports_terminal_runner_and_session_progress() {
     write_manifest(session.path(), 7, |manifest| {
         manifest["job_kind"] = json!("session");
         manifest["sources"]["input"]["cursor"] = Value::Null;
+        let metadata = json!({"raw": "private-test-payload"});
+        let fingerprint = hex::encode(Sha256::digest(canonical_json(&metadata).unwrap()));
         manifest["operators"]["rolling"] = json!({
             "kind": "opaque",
             "progress": {},
             "output_frontier": null,
-            "state_fingerprint": "private-test-payload",
-            "inline_metadata": {"raw": "private-test-payload"},
-            "blocks": [],
+            "state_fingerprint": fingerprint,
+            "inline_metadata": metadata,
+            "blocks": [object_reference("rolling", 23)],
         });
         manifest["sinks"] = json!({});
     });
@@ -149,6 +169,10 @@ fn reports_terminal_runner_and_session_progress() {
     assert_eq!(value["job_kind"], "session");
     assert_eq!(value["terminal"], false);
     assert_eq!(value["participants"]["sinks"], 0);
+    assert_eq!(
+        value["direct_object_references"]["operator_blocks"],
+        json!({"count": 1, "declared_bytes": 23})
+    );
 }
 
 #[test]
