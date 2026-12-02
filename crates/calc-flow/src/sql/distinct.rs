@@ -9,7 +9,7 @@ use datafusion::sql::{
     },
 };
 use serde::Serialize;
-use std::ops::ControlFlow;
+use std::{collections::BTreeMap, ops::ControlFlow};
 
 /// A data-only description of the explicit final DISTINCT dialect.
 #[doc(hidden)]
@@ -50,6 +50,14 @@ fn error(message: impl std::fmt::Display) -> crate::CalcFlowError {
     invalid("sql.distinct", "capability_mismatch", message)
 }
 pub(crate) fn window_time_column(text: &str, alias: &str, time: &str) -> Result<String> {
+    let columns = super::sql_passthrough_columns(text, alias)?;
+    window_time_from_columns(columns.as_ref(), time)
+}
+
+pub(crate) fn window_time_from_columns(
+    columns: Option<&BTreeMap<String, Option<String>>>,
+    time: &str,
+) -> Result<String> {
     let invalid = || {
         invalid(
             "distinct.spec.history",
@@ -57,7 +65,7 @@ pub(crate) fn window_time_column(text: &str, alias: &str, time: &str) -> Result<
             "window time must be an unchanged input timestamp or pure rename",
         )
     };
-    let columns = super::sql_passthrough_columns(text, alias)?.ok_or_else(invalid)?;
+    let columns = columns.ok_or_else(invalid)?;
     match columns.get(time) {
         Some(Some(original)) => Ok(original.clone()),
         None if columns.contains_key("*") => Ok(time.into()),

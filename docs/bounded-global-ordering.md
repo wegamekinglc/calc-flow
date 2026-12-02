@@ -9,19 +9,20 @@ existing per-batch stream behavior.
 import pyarrow as pa
 import calc_flow as cf
 
-schema = pa.schema([
-    pa.field("x", pa.int64()),
-    pa.field("seq", pa.uint64(), nullable=False),
-])
-events = cf.table_input("events", schema=schema)
-spec = cf.SortSpec.bounded_source(
-    cf.StateBudget(1000, 8 << 20), sequence_by=["seq"]
+schema = pa.schema(
+    [
+        pa.field("x", pa.int64()),
+        pa.field("seq", pa.uint64(), nullable=False),
+    ]
 )
+events = cf.table_input("events", schema=schema)
+spec = cf.SortSpec.bounded_source(cf.StateBudget(1000, 8 << 20), sequence_by=["seq"])
 out = events.top_k(1, [cf.SortKey("x")], spec=spec)
 program = cf.Program("smallest", mode="batch", outputs={"out": out})
 data = pa.Table.from_pydict({"x": [3, 1, 2], "seq": [10, 11, 12]}, schema)
 assert program.collect({"events": data})["out"].to_pydict() == {
-    "x": [1], "seq": [11],
+    "x": [1],
+    "seq": [11],
 }
 ```
 

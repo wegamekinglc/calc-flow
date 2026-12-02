@@ -59,9 +59,7 @@ def _sql_declaration(
     }
     if aggregate_output is not None:
         attrs["aggregate_output"] = CStr(aggregate_output)
-    return TableExpr(
-        build(kind, tuple(tables[name]._node for name in names), attrs)
-    )
+    return TableExpr(build(kind, tuple(tables[name]._node for name in names), attrs))
 
 
 def _sql_aliases(kind: str, tables: dict[str, TableExpr]) -> list[str]:
