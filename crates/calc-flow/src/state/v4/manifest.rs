@@ -2,7 +2,10 @@
     dead_code,
     reason = "P3.4 wires these production v4 APIs into the checkpoint coordinator"
 )]
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,6 +20,24 @@ use super::{MAX_MANIFEST_DOCUMENT_BYTES, Result, V4Handle, format_error, mismatc
 use crate::{
     CalcFlowError, EventTime, JsonMap, StaticInputDigest, canonical_json, json::parse_json_value,
 };
+
+pub(crate) fn manifest_epoch(path: &Path) -> Option<u64> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("epoch-")?
+        .strip_suffix(".json")?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn is_legacy_manifest(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("manifest-"))
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
