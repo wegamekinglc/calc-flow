@@ -505,13 +505,12 @@ def runner_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-async def runner(args: argparse.Namespace) -> None:
-    started = time.monotonic()
-    binary = _native_binary_identity(args.binary, "checkpoint-v4-runner")
-    work = args.work_dir.resolve()
+def _prepare_runner_artifacts(
+    work: Path, output: Path
+) -> tuple[Path, Path, Path, Path]:
     if work.exists() and any(work.iterdir()):
         raise FileExistsError(f"runner work directory is not empty: {work}")
-    output = args.output.absolute()
+    output = output.absolute()
     markdown = output.with_suffix(".md")
     path = work / "runner.json"
     log = path.with_suffix(".log")
@@ -523,6 +522,14 @@ async def runner(args: argparse.Namespace) -> None:
             raise FileExistsError(f"refusing to overwrite runner report: {report_path}")
     work.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
+    return output, markdown, path, log
+
+
+async def runner(args: argparse.Namespace) -> None:
+    started = time.monotonic()
+    binary = _native_binary_identity(args.binary, "checkpoint-v4-runner")
+    work = args.work_dir.resolve()
+    output, markdown, path, log = _prepare_runner_artifacts(work, args.output)
     provenance = _runner_provenance(work)
     evidence = None
     error = None
