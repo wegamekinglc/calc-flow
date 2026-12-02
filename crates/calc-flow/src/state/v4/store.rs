@@ -281,7 +281,17 @@ impl V4Store {
         self.stats.manifest_file_syncs += 1;
         link_file(&temporary, &committed, &bytes)?;
         remove_staging_file(&temporary)
-            .and_then(|()| self.sync_manifest_directory(&directory))
+            .and_then(|()| {
+                #[cfg(all(test, unix))]
+                if let Some(probe) = &self.real_parent_sync_failure {
+                    probe.record();
+                    return Err(io_error(
+                        &directory,
+                        std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                    ));
+                }
+                sync_directory(&directory)
+            })
             .map_err(|_| CalcFlowError::RecoveryRequired {
                 pipeline_name: manifest.pipeline_name.clone(),
                 message: "v4 manifest was installed but publication durability is unknown".into(),
@@ -289,18 +299,6 @@ impl V4Store {
         self.stats.manifest_root_syncs += 1;
         self.stats.published_manifest_bytes = bytes.len() as u64;
         Ok(committed)
-    }
-
-    fn sync_manifest_directory(&self, directory: &Path) -> Result<()> {
-        #[cfg(all(test, unix))]
-        if let Some(probe) = &self.real_parent_sync_failure {
-            probe.record();
-            return Err(io_error(
-                directory,
-                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-            ));
-        }
-        sync_directory(directory)
     }
 
     pub(crate) fn read_manifest(path: &Path) -> Result<V4Manifest> {
