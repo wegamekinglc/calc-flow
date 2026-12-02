@@ -1365,6 +1365,7 @@ pub struct RollingOperator {
     indicator_late_failed: bool,
     checkpoint_workers: Option<Arc<crate::array::RollingWorkers>>,
     checkpoint_pending: Option<Arc<crate::array::RollingPending>>,
+    paged_checkpoint: checkpoint::PagedCheckpointState,
 }
 
 impl RollingOperator {
@@ -1412,6 +1413,7 @@ impl RollingOperator {
             indicator_capture: None,
             indicator_checkpoint_epoch: None,
             indicator_late_failed: false,
+            paged_checkpoint: checkpoint::PagedCheckpointState::default(),
         })
     }
 
@@ -1987,6 +1989,7 @@ impl StreamOperator for RollingOperator {
     }
 
     fn reset(&mut self) -> Result<()> {
+        self.paged_checkpoint = checkpoint::PagedCheckpointState::default();
         if let Some(resources) = &self.indicator_resources {
             let state = indicators::StateOwner::Shared(resources.empty_state());
             resources.cancel_pending();

@@ -647,12 +647,29 @@ impl CompiledStreamOperator {
     pub(crate) fn native_checkpoint(
         &mut self,
         epoch: crate::Epoch,
-    ) -> Result<Option<crate::state::v4::native::NativeCapture>> {
+        operator_id: &str,
+        job: &crate::StreamJobContext,
+    ) -> Result<Option<crate::state::v4::native::ManagedOperatorCapture>> {
+        use crate::state::v4::native::ManagedOperatorCapture;
+
         match self {
-            Self::StreamJoin(operator) => operator.native_checkpoint(epoch),
+            Self::StreamJoin(operator) => operator
+                .native_checkpoint(epoch)
+                .map(|capture| capture.map(ManagedOperatorCapture::Standard)),
+            Self::SyncRolling(node) => node
+                .operator_mut()
+                .capture_native_pages(epoch, operator_id, job)
+                .map(|capture| capture.map(ManagedOperatorCapture::Rolling)),
             Self::CheckpointLoan => Err(checkpoint_loan_error()),
             _ => Ok(None),
         }
+    }
+
+    pub(crate) fn abort_native_checkpoint(&mut self, epoch: crate::Epoch) -> Result<()> {
+        if let Self::SyncRolling(node) = self {
+            node.operator_mut().abort_native_pages(epoch)?;
+        }
+        Ok(())
     }
 
     #[allow(
@@ -736,6 +753,20 @@ impl CompiledStreamOperator {
             Self::StreamJoin(operator) => operator.restore(snapshot),
             Self::StreamAsofJoin(operator) => operator.restore(snapshot),
         }
+    }
+
+    pub(crate) fn restore_rolling_pages(
+        &mut self,
+        snapshot: &crate::state::PreloadedSnapshot,
+    ) -> Result<()> {
+        if let Self::Rolling(operator) = self
+            && snapshot.is_rolling_pages()
+        {
+            return operator.restore_paged(snapshot);
+        }
+        Err(CalcFlowError::CheckpointMismatch {
+            message: "Rolling page recovery requires a prepared Rolling Table checkpoint".into(),
+        })
     }
 
     pub(crate) async fn restore_async(

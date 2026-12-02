@@ -636,13 +636,28 @@ commit attempt or leaves the job in `RecoveryRequired`.
 
 The runner's sole durable recovery truth is its canonical manifest v4 with
 `job_kind="runner"`. V4 storage persists source cuts, native source-history
-handles, opaque operator snapshots with ingress and output-frontier progress,
+handles, native or opaque operator state with ingress and output-frontier progress,
 and sink recovery blocks. Final manifest publication runs on a blocking worker.
 Recovery selects the highest complete epoch and validates semantic identity,
 exact participant sets, handles, lengths, and checksums. Legacy v3 manifests and
 source history are rejected rather than converted; corrupt higher candidates
 fail closed. A `runtime_config_hash` mismatch remains a non-blocking private
 diagnostic.
+
+Managed Rolling can persist native StateTable pages for two Float64 row-window
+means over the same input column with the error late policy. The node's
+partition index identifies the state pages, operator progress metadata, and
+pending rows at the cut. An unchanged finalized StateTable page keeps its
+immutable handle across epochs. Each cut writes its pending Arrow objects and
+partition index. Retention follows all page handles to the epochs that wrote
+them. Rolling's pending rows retain their original watermark finality after
+recovery. The managed Runner selects the page reader from the Table manifest
+entry and the prepared Rolling node.
+
+A compatible opaque Rolling checkpoint remains readable. The first native cut
+after that restore publishes a complete page inventory, which becomes the base
+for later cuts. Once a native Rolling cut becomes durable, restart of the
+lineage requires a binary that supports the Rolling page representation.
 
 `SourceHistoryContext` archives each regular file directly as an immutable v4
 object and returns a public `SourceHistorySegmentHandle`.
@@ -754,8 +769,8 @@ transactional recovery before the data gate is released. Ended sources are
 removed before connector ownership.
 
 The durable projection contains source cursor/sequence/end/watermark policy and
-native history handles, operator ingress progress, output frontiers and opaque
-state handles, and sink recovery metadata and blocks; it never serializes execution trace history,
+native history handles, operator ingress progress, output frontiers and state
+handles, and sink recovery metadata and blocks. It never serializes execution trace history,
 pending receipts, or process-local timer coordinates. Restored timers re-arm
 from a fresh origin with their complete configured delay. A zero-interval
 generated binding has no watermark timer, so restore arms no watermark

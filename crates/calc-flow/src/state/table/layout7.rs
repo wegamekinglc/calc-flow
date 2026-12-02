@@ -761,7 +761,7 @@ fn validate_rebuild_cadence(parts: &NumericAccumulatorLayout7, window: usize) ->
     Ok(())
 }
 
-fn validate_numeric(schema: &Layout7Schema, snapshot: &TableSnapshot) -> Result<()> {
+pub(super) fn validate_numeric(schema: &Layout7Schema, snapshot: &TableSnapshot) -> Result<()> {
     let Retention::Rows(_) = schema.retention else {
         return Err(layout7_error("rolling layout-7 numeric frame mismatch"));
     };
