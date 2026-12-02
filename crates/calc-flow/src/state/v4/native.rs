@@ -13,8 +13,8 @@ use std::{
     mem::{size_of, size_of_val},
 };
 
-const METADATA_COLUMN: &str = "__cf_operator_metadata";
-const MAX_METADATA_BYTES: usize = 64 * 1024;
+pub(super) const METADATA_COLUMN: &str = "__cf_operator_metadata";
+pub(super) const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 #[async_trait::async_trait]
 pub(crate) trait V4ObjectStore: Send {
@@ -31,6 +31,9 @@ pub(crate) trait V4ObjectStore: Send {
     fn record_carried(&mut self, count: usize);
     fn read_epoch_manifest(&self, epoch: u64) -> Result<Option<V4Manifest>>;
     fn read_object(&mut self, handle: &V4Handle) -> Result<ObjectPayload>;
+    fn compact_sql_root(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 #[async_trait::async_trait]
@@ -62,6 +65,10 @@ impl V4ObjectStore for V4Store {
     fn read_object(&mut self, handle: &V4Handle) -> Result<ObjectPayload> {
         V4Store::read_object(self, handle)
     }
+
+    fn compact_sql_root(&self) -> Option<&std::path::Path> {
+        Some(self.root())
+    }
 }
 
 mod pages;
@@ -73,6 +80,7 @@ pub(crate) use pages::{materializations, reset_materializations};
 pub(crate) enum ManagedOperatorCapture {
     Standard(NativeCapture),
     Rolling(crate::state::RollingPagesCapture),
+    CompactSql(super::compact_sql::CompactSqlCapture),
 }
 
 impl ManagedOperatorCapture {
@@ -80,12 +88,14 @@ impl ManagedOperatorCapture {
         match self {
             Self::Standard(capture) => capture.metadata(),
             Self::Rolling(capture) => capture.metadata(),
+            Self::CompactSql(capture) => capture.metadata(),
         }
     }
 
     pub(crate) fn with_metadata(self, metadata: JsonMap) -> Result<Self> {
         match self {
             Self::Standard(capture) => capture.with_metadata(metadata).map(Self::Standard),
+            Self::CompactSql(capture) => capture.with_metadata(metadata).map(Self::CompactSql),
             Self::Rolling(capture) => {
                 metadata_fingerprint(&metadata)?;
                 Ok(Self::Rolling(capture.with_metadata(metadata)))
@@ -97,12 +107,13 @@ impl ManagedOperatorCapture {
         match self {
             Self::Standard(capture) => capture.reservation_bytes(),
             Self::Rolling(capture) => Ok(capture.reservation_bytes()),
+            Self::CompactSql(capture) => capture.reservation_bytes(),
         }
     }
 
     pub(crate) fn precharged_bytes(&self) -> u64 {
         match self {
-            Self::Standard(_) => 0,
+            Self::Standard(_) | Self::CompactSql(_) => 0,
             Self::Rolling(capture) => capture.precharged_bytes(),
         }
     }
@@ -266,9 +277,9 @@ impl NativePage {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NativeMetadata {
-    state_fingerprint: String,
-    inline_metadata: JsonMap,
+pub(super) struct NativeMetadata {
+    pub(super) state_fingerprint: String,
+    pub(super) inline_metadata: JsonMap,
 }
 
 #[derive(Default)]
