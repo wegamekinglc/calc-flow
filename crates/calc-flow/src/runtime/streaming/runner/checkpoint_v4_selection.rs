@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use crate::state::PreparedManifestIdentity;
+use crate::state::v4::manifest::{is_legacy_manifest, manifest_epoch};
 use crate::state::v4::{JobKind, ManifestExpectationV4, V4Manifest, mismatch};
 use crate::{Epoch, Result};
 
@@ -40,14 +41,7 @@ pub(super) async fn select_latest(
             })?
     {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(epoch) = name
-            .strip_prefix("epoch-")
-            .and_then(|value| value.strip_suffix(".json"))
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
+        let Some(epoch) = manifest_epoch(&path) else {
             continue;
         };
         let document = tokio::fs::read(&path)
@@ -115,17 +109,7 @@ async fn reject_legacy_manifests(manifest_root: &Path) -> Result<()> {
                 source: error,
             })?
     {
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.starts_with("manifest-")
-                    && Path::new(name)
-                        .extension()
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
-            })
-        {
+        if is_legacy_manifest(&entry.path()) {
             return Err(mismatch(V4Manifest::v3_rejection_message().into()));
         }
     }
