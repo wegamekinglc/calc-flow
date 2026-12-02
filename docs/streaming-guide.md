@@ -1003,6 +1003,15 @@ would compact in a fresh job. An explicit compact budget rejects that restore;
 switching requires a new lineage/state root and replayable input, rather than
 discarding history during restore.
 
+For a managed Runner, an append snapshot with one direct non-null Int64 key
+and one direct nullable Int64 `SUM` operand can persist layout-3 state as native
+v4 pages. The admitted query projects the key and sum and has no filter,
+ordering, or computed operand. Unchanged group bases and log frames keep
+their previous object handles. The existing group-log compaction policy
+still governs when the base changes. Compatible opaque layout-3 checkpoints
+resume and publish a complete inventory on the first native cut. A rollback
+to a reader that predates SQL native pages uses a verified opaque backup.
+
 Ordered compact checkpoints use layout 5, including full/delta captures. Their
 identity binds query/aliases, schemas, resolved ordering columns/options,
 Timestamp units/timezones, null treatment, tie/grouped execution model and

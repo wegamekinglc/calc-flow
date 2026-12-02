@@ -1,14 +1,14 @@
 //! The deliberately finite single-alias replacement aggregate language.
 use super::{
-    DFStatement, Expr, Function, GroupByExpr, Ident, Select, SelectItem, SetExpr, Statement,
-    expression, parse_select_query, simple_aggregate_function, simple_query,
+    DFStatement, Expr, GroupByExpr, Ident, Select, SelectItem, SetExpr, Statement, expression,
+    parse_select_query, simple_aggregate_function, simple_query,
 };
 use crate::ArrowFieldSpec;
 use datafusion::{
     common::TableReference,
     sql::sqlparser::ast::{
-        FunctionArg, FunctionArgExpr, FunctionArguments, Query, TableAlias, TableFactor, Visit,
-        Visitor,
+        Function, FunctionArg, FunctionArgExpr, FunctionArguments, Query, TableAlias, TableFactor,
+        Visit, Visitor,
     },
 };
 use std::ops::ControlFlow;

@@ -1,4 +1,5 @@
 pub(crate) mod budget;
+pub(crate) mod compact_sql;
 pub(crate) mod coordinator;
 pub(crate) mod manifest;
 pub(crate) mod native;

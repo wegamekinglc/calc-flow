@@ -27,6 +27,13 @@ pub(in crate::operator::sql) struct CompactCapture {
 }
 
 impl CompactCapture {
+    pub(super) fn page_layout(&self) -> crate::state::v4::compact_sql::CompactSqlPageLayout {
+        crate::state::v4::compact_sql::CompactSqlPageLayout {
+            base_generation: self.group_state.descriptor.base_generation,
+            frame_count: self.group_state.frames.len(),
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::operator::sql) fn checkpoint_fee_for_test(&self) -> &Arc<MemoryReservation> {
         let Self {

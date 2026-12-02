@@ -2787,8 +2787,12 @@ async fn restore_v4_terminal_operators(
         .as_ref()
         .expect("terminal v4 restore requires a selected manifest");
     checkpoint_v4_metadata::prepare_join_preloads(plan, &selected.manifest)?;
+    let nodes = plan
+        .nodes
+        .iter()
+        .filter(|node| !statuses.contains_key(&node.node_id));
     let mut snapshots =
-        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, &plan.nodes).await?;
+        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, nodes).await?;
     for node in &mut plan.nodes {
         if statuses.contains_key(&node.node_id) {
             continue;
