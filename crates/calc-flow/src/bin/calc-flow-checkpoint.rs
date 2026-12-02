@@ -5,14 +5,16 @@ use std::{
     process::ExitCode,
 };
 
-use calc_flow::{CalcFlowError, inspect_checkpoint};
-use serde_json::json;
+use calc_flow::{CalcFlowError, Result, inspect_checkpoint, verify_checkpoint};
+use serde_json::{Value, json};
 
-const USAGE: &str = "Usage: calc-flow-checkpoint inspect <ROOT>";
+const USAGE: &str =
+    "Usage: calc-flow-checkpoint inspect <ROOT>\n       calc-flow-checkpoint verify <ROOT>";
 
 enum Command<'a> {
     Help,
     Inspect(&'a Path),
+    Verify(&'a Path),
 }
 
 fn main() -> ExitCode {
@@ -23,10 +25,8 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>();
     match parse_command(&args) {
         Some(Command::Help) => print_line(USAGE),
-        Some(Command::Inspect(root)) => match inspect_checkpoint(root) {
-            Ok(report) => print_line(report),
-            Err(error) => report_error(&error),
-        },
+        Some(Command::Inspect(root)) => print_result(inspect_checkpoint(root)),
+        Some(Command::Verify(root)) => print_result(verify_checkpoint(root)),
         _ => {
             eprintln!("{}", json!({"error": "usage", "message": USAGE}));
             ExitCode::from(2)
@@ -37,11 +37,16 @@ fn main() -> ExitCode {
 fn parse_command(args: &[OsString]) -> Option<Command<'_>> {
     match args {
         [flag] if is_help(flag) => Some(Command::Help),
-        [command, root] if command == "inspect" => Some(if is_help(root) {
-            Command::Help
-        } else {
-            Command::Inspect(Path::new(root))
-        }),
+        [command, root] => parse_action(command, root),
+        _ => None,
+    }
+}
+
+fn parse_action<'a>(command: &OsStr, root: &'a OsStr) -> Option<Command<'a>> {
+    match (command.to_str()?, is_help(root)) {
+        ("inspect" | "verify", true) => Some(Command::Help),
+        ("inspect", false) => Some(Command::Inspect(Path::new(root))),
+        ("verify", false) => Some(Command::Verify(Path::new(root))),
         _ => None,
     }
 }
@@ -57,8 +62,30 @@ fn print_line(value: impl std::fmt::Display) -> ExitCode {
     }
 }
 
+fn print_result(result: Result<Value>) -> ExitCode {
+    match result {
+        Ok(report) => print_line(report),
+        Err(error) => report_error(&error),
+    }
+}
+
 fn report_error(error: &CalcFlowError) -> ExitCode {
     let (category, message) = match error {
+        CalcFlowError::NotFound { resource, .. } if resource == "checkpoint object" => (
+            "missing_checkpoint_object",
+            "A referenced checkpoint object was not found.".into(),
+        ),
+        CalcFlowError::CheckpointMismatch { message } => {
+            ("corrupt_checkpoint_object", message.clone())
+        }
+        _ => manifest_error(error),
+    };
+    eprintln!("{}", json!({"error": category, "message": message}));
+    ExitCode::FAILURE
+}
+
+fn manifest_error(error: &CalcFlowError) -> (&'static str, String) {
+    match error {
         CalcFlowError::NotFound { .. } => (
             "missing_checkpoint",
             "No complete v4 checkpoint manifest was found.".into(),
@@ -75,13 +102,11 @@ fn report_error(error: &CalcFlowError) -> ExitCode {
         CalcFlowError::InvalidArgument { message, .. } => ("unsafe_artifact", message.clone()),
         CalcFlowError::Io { .. } => (
             "checkpoint_io",
-            "Could not read a checkpoint directory or manifest.".into(),
+            "Could not read a checkpoint directory, manifest, or object.".into(),
         ),
         _ => (
             "checkpoint_inspect_failed",
             "Checkpoint inspection failed.".into(),
         ),
-    };
-    eprintln!("{}", json!({"error": category, "message": message}));
-    ExitCode::FAILURE
+    }
 }

@@ -18,6 +18,7 @@ mod source_history;
 mod table;
 mod transaction;
 pub(crate) mod v4;
+mod verify;
 
 pub(crate) use preloaded_snapshot::PreloadedSnapshot;
 pub(crate) use table::{
@@ -60,3 +61,4 @@ pub use source_history::{
     SourceHistoryBytes, SourceHistoryContext, SourceHistoryLimits, SourceHistorySpec,
 };
 pub use v4::SourceHistorySegmentHandle;
+pub use verify::verify_checkpoint;

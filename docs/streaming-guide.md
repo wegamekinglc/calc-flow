@@ -37,6 +37,7 @@ On this page:
 - [Bounded backward ASOF Join](#bounded-backward-asof-join)
 - [Checkpoints and recovery](#checkpoints-and-recovery)
   - [Inspect an offline checkpoint](#inspect-an-offline-checkpoint)
+  - [Verify checkpoint objects](#verify-checkpoint-objects)
 - [Job lifecycle](#job-lifecycle)
 - [Runtime tuning and backpressure](#runtime-tuning-and-backpressure)
 - [Native array sequence recovery](#native-array-sequence-recovery)
@@ -1791,6 +1792,28 @@ produce distinct error codes in JSON on standard error and a nonzero exit
 status. A corrupt higher epoch fails inspection even when an older manifest is
 readable. Rust callers can request the same projection with the blocking
 `calc_flow::inspect_checkpoint(root)` function.
+
+### Verify checkpoint objects
+
+Use the verify command on the same offline, stable root to check the objects
+reachable from its latest manifest.
+
+```bash
+cargo run --locked -p calc-flow --bin calc-flow-checkpoint -- verify .calc-flow-state/orders
+```
+
+Verification checks regular-file paths, lengths, and SHA-256 values for source
+history, operator blocks, sink blocks, and native table state. It reads each
+native partition index and follows its page references, including objects
+written in earlier epochs. Object checks stream the bytes from disk. The
+partition-index parser has a 64 MiB limit per index.
+
+The JSON report adds a `verification` object with counts of distinct verified
+files, native indexes and pages, and the total verified object bytes. Missing
+or damaged objects cause a failed command with a payload-safe JSON error.
+The check covers artifact integrity. Startup validates the execution plan and
+connector recovery. In Rust, use the blocking
+`calc_flow::verify_checkpoint(root)` function.
 
 ## Job lifecycle
 

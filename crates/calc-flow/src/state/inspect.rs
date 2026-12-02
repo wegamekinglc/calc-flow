@@ -35,7 +35,12 @@ use crate::{CalcFlowError, ManifestIngressState, Result};
 /// # Ok::<(), calc_flow::CalcFlowError>(())
 /// ```
 pub fn inspect_checkpoint(root: impl AsRef<Path>) -> Result<Value> {
-    let root: PathBuf = root.as_ref().components().collect();
+    let (_, manifest) = select_checkpoint(root.as_ref())?;
+    summarize(&manifest)
+}
+
+pub(super) fn select_checkpoint(root: &Path) -> Result<(PathBuf, V4Manifest)> {
+    let root: PathBuf = root.components().collect();
     directory_metadata(&root, "checkpoint root")?;
     let manifest_root = root.join("manifests");
     directory_metadata(&manifest_root, "checkpoint manifest root")?;
@@ -43,7 +48,7 @@ pub fn inspect_checkpoint(root: impl AsRef<Path>) -> Result<Value> {
     let lineage = manifest_root.join("lineage");
     directory_metadata(&lineage, "checkpoint lineage")?;
     let manifest = latest_manifest(&lineage.join("manifests"))?;
-    summarize(&manifest)
+    Ok((manifest_root, manifest))
 }
 
 fn directory_metadata(path: &Path, label: &'static str) -> Result<()> {
@@ -152,7 +157,7 @@ fn validate_manifest_file(metadata: &Metadata, epoch: u64) -> Result<()> {
     Ok(())
 }
 
-fn summarize(manifest: &V4Manifest) -> Result<Value> {
+pub(super) fn summarize(manifest: &V4Manifest) -> Result<Value> {
     let ingresses = manifest
         .operators
         .values()
@@ -249,7 +254,7 @@ fn missing_manifest() -> CalcFlowError {
     }
 }
 
-fn unsafe_artifact(label: &str) -> CalcFlowError {
+pub(super) fn unsafe_artifact(label: &str) -> CalcFlowError {
     CalcFlowError::InvalidArgument {
         field: "checkpoint root".into(),
         message: format!("{label} is a link or has an unexpected file type"),
@@ -262,7 +267,7 @@ fn corrupt_manifest(epoch: u64) -> CalcFlowError {
     }
 }
 
-fn safe_io(label: &str, error: io::Error) -> CalcFlowError {
+pub(super) fn safe_io(label: &str, error: io::Error) -> CalcFlowError {
     CalcFlowError::Io {
         path: label.into(),
         source: error,
