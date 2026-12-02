@@ -134,6 +134,8 @@ use std::{
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 
+#[cfg(test)]
+use crate::runtime::streaming::runner::CheckpointMetrics;
 use crate::{
     Batch, CalcFlowError, CancellationToken, Epoch, JsonMap, ManifestIngressState, Result,
     RetentionClass, StaticInputDigest, StreamExecutionPlan, StreamJobContext, StreamJoinStatus,
@@ -1504,6 +1506,11 @@ impl StreamingJob {
     /// Returns a cloned, data-only status snapshot without blocking.
     pub fn status(&self) -> JobStatus {
         self.inner.status()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_with_checkpoint_metrics_for_test(&self) -> (JobStatus, CheckpointMetrics) {
+        self.inner.status_with_checkpoint_metrics_for_test()
     }
 
     /// Returns each Join node's payload-free status keyed by stable node ID.
