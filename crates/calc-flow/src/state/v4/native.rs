@@ -1,9 +1,9 @@
 use super::{
     EncodedObject, NewObject, ObjectKind, ObjectPayload, OperatorV4, Result, V4Handle, V4Manifest,
-    V4Store, mismatch,
+    V4Store, mismatch, object::HEADER_BYTES,
 };
 use crate::state::manifest::OperatorIngressManifestEntry;
-use crate::state::table::v4::{LogicalRange, PageEntry, PartitionIndex, V4PageId};
+use crate::state::table::v4::{LogicalRange, MAX_INDEX_BYTES, PageEntry, PartitionIndex, V4PageId};
 use crate::{EventTime, JsonMap, OperatorStateSnapshot, StateSegment};
 use datafusion::arrow::{array::Array, record_batch::RecordBatch};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,45 @@ mod pages;
 pub(crate) use pages::{NativePageChange, NativePageSet};
 #[cfg(test)]
 pub(crate) use pages::{materializations, reset_materializations};
+
+#[derive(Clone, Debug)]
+pub(crate) enum ManagedOperatorCapture {
+    Standard(NativeCapture),
+    Rolling(crate::state::RollingPagesCapture),
+}
+
+impl ManagedOperatorCapture {
+    pub(crate) fn metadata(&self) -> JsonMap {
+        match self {
+            Self::Standard(capture) => capture.metadata(),
+            Self::Rolling(capture) => capture.metadata(),
+        }
+    }
+
+    pub(crate) fn with_metadata(self, metadata: JsonMap) -> Result<Self> {
+        match self {
+            Self::Standard(capture) => capture.with_metadata(metadata).map(Self::Standard),
+            Self::Rolling(capture) => {
+                metadata_fingerprint(&metadata)?;
+                Ok(Self::Rolling(capture.with_metadata(metadata)))
+            }
+        }
+    }
+
+    pub(crate) fn reservation_bytes(&self) -> Result<u64> {
+        match self {
+            Self::Standard(capture) => capture.reservation_bytes(),
+            Self::Rolling(capture) => Ok(capture.reservation_bytes()),
+        }
+    }
+
+    pub(crate) fn precharged_bytes(&self) -> u64 {
+        match self {
+            Self::Standard(_) => 0,
+            Self::Rolling(capture) => capture.precharged_bytes(),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct NativeCapture {
@@ -607,6 +646,7 @@ fn finish_partition_index(
         pages: entries,
         next_generations,
         free_slots,
+        rolling: None,
     };
     index.validate(epoch)?;
     Ok((index, carried))
@@ -630,12 +670,7 @@ pub(crate) fn load_native(
     let mut metadata = None;
     let mut segments = BTreeMap::new();
     for partition in partitions {
-        if partition.root.owner != owner
-            || partition.root.object_id != partition.key_group.to_string()
-        {
-            return Err(mismatch("partition root owner or identity differs".into()));
-        }
-        let index = read_partition_index(store, partition, manifest.epoch)?;
+        let index = load_native_partition(store, partition, owner, manifest.epoch)?;
         for page in index.pages {
             if page.handle.owner != owner {
                 return Err(mismatch("native page owner differs".into()));
@@ -675,16 +710,37 @@ pub(crate) fn load_native(
     })
 }
 
+fn load_native_partition(
+    store: &mut V4Store,
+    partition: &super::manifest::PartitionV4,
+    owner: &str,
+    epoch: u64,
+) -> Result<PartitionIndex> {
+    if partition.root.owner != owner || partition.root.object_id != partition.key_group.to_string()
+    {
+        return Err(mismatch("partition root owner or identity differs".into()));
+    }
+    let index = read_partition_index(store, partition, epoch)?;
+    if index.rolling.is_some() {
+        return Err(mismatch(
+            "StateTable partition requires the Rolling reader".into(),
+        ));
+    }
+    Ok(index)
+}
+
 pub(crate) fn native_partition_handles(
     store: &mut V4Store,
     partition: &super::manifest::PartitionV4,
     epoch: u64,
 ) -> Result<Vec<V4Handle>> {
-    Ok(read_partition_index(store, partition, epoch)?
-        .pages
-        .into_iter()
-        .map(|page| page.handle)
-        .collect())
+    let root = &partition.root;
+    if root.byte_len > (HEADER_BYTES + MAX_INDEX_BYTES) as u64 {
+        return Err(mismatch("partition index exceeds its byte limit".into()));
+    }
+    let bytes = store.read_typed_object(root, ObjectKind::PartitionIndex, root.epoch)?;
+    let index = parse_partition_index(&bytes, partition.key_group, epoch)?;
+    Ok(index.object_handles().cloned().collect())
 }
 
 fn read_partition_index<S: V4ObjectStore>(
@@ -742,7 +798,7 @@ fn map_reservation_bytes(
     Ok(bytes)
 }
 
-fn metadata_fingerprint(metadata: &JsonMap) -> Result<String> {
+pub(in crate::state) fn metadata_fingerprint(metadata: &JsonMap) -> Result<String> {
     let bytes = crate::canonical_json(
         &serde_json::to_value(metadata)
             .map_err(|error| mismatch(format!("native metadata is not serializable: {error}")))?,

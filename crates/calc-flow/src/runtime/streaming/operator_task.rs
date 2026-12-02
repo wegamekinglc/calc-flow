@@ -43,6 +43,7 @@ use crate::{
         },
     },
     pipeline::{CompiledStreamOperator, OperatorCheckpointCapability},
+    state::v4::native::ManagedOperatorCapture,
 };
 
 #[cfg(test)]
@@ -80,7 +81,7 @@ pub(crate) struct OperatorCheckpointAck {
     pub(crate) epoch: Epoch,
     pub(crate) state: crate::OperatorManifestEntry,
     pub(crate) snapshot: crate::OperatorStateSnapshot,
-    pub(crate) native: Option<crate::state::v4::native::NativeCapture>,
+    pub(crate) native: Option<ManagedOperatorCapture>,
     pub(crate) output_frontier: Option<EventTime>,
     pub(crate) working: Option<Arc<crate::state::WorkingStatePins>>,
     pub(crate) capture_credit: Option<OperatorCheckpointCredit>,
@@ -830,12 +831,19 @@ async fn prepare_operator_for_entry(
 ) -> Result<OperatorInputProgress> {
     reset_operator(inputs, task_id).await?;
     sync_adapter::prepare(inputs).await?;
-    match &inputs.restore {
-        Some(restore) => OperatorInputProgress::restore(
-            inputs.ingresses.keys(),
-            &restore.progress,
-            restore.output_frontier,
-        ),
+    match &mut inputs.restore {
+        Some(restore) => {
+            if restore.snapshot.is_rolling_pages() {
+                restore.snapshot = Arc::new(crate::state::PreloadedSnapshot::uncredited(
+                    crate::OperatorStateSnapshot::default(),
+                ));
+            }
+            OperatorInputProgress::restore(
+                inputs.ingresses.keys(),
+                &restore.progress,
+                restore.output_frontier,
+            )
+        }
         None => Ok(OperatorInputProgress::new(inputs.ingresses.keys())),
     }
 }
@@ -1003,6 +1011,9 @@ fn restore_operator_state(
     ingresses: &BTreeMap<String, OperatorIngress>,
     restore: &OperatorRestoreState,
 ) -> Result<()> {
+    if restore.snapshot.is_rolling_pages() {
+        return operator.restore_rolling_pages(&restore.snapshot);
+    }
     if !matches!(operator, CompiledStreamOperator::StreamAsofJoin(_)) {
         return operator.restore(&restore.snapshot);
     }
@@ -1896,9 +1907,23 @@ async fn capture_operator_checkpoint(
     input_progress: &OperatorInputProgress,
     epoch: Epoch,
 ) -> Result<OperatorCheckpointAck> {
+    let result = capture_operator_checkpoint_inner(inputs, input_progress, epoch).await;
+    if result.is_err() {
+        inputs.operator.abort_native_checkpoint(epoch)?;
+    }
+    result
+}
+
+async fn capture_operator_checkpoint_inner(
+    inputs: &mut OperatorTaskInputs,
+    input_progress: &OperatorInputProgress,
+    epoch: Epoch,
+) -> Result<OperatorCheckpointAck> {
     let cancellation = inputs.context.job().cancellation().clone();
     inputs.context.job().check_cancelled()?;
-    let native = inputs.operator.native_checkpoint(epoch)?;
+    let native = inputs
+        .operator
+        .native_checkpoint(epoch, &inputs.node_id, inputs.context.job())?;
     inputs.context.job().check_cancelled()?;
     let (snapshot, capture_credit) = if let Some(capture) = &native {
         (
@@ -1919,37 +1944,19 @@ async fn capture_operator_checkpoint(
     };
     let snapshot =
         encode_operator_snapshot(inputs, input_progress, snapshot, capture_credit.as_ref())?;
-    let native = native
-        .map(|capture| {
-            let mut metadata = capture.metadata();
-            for key in [
-                crate::pipeline::OPERATOR_STATE_VERSION_KEY,
-                crate::pipeline::OUTPUT_FRONTIER_METADATA_KEY_V1,
-            ] {
-                if let Some(value) = snapshot.inline_metadata.get(key) {
-                    metadata.insert(key.into(), value.clone());
-                }
-            }
-            capture.with_metadata(metadata)
-        })
-        .transpose()?;
-    let snapshot = if let Some(capture) = &native {
-        crate::OperatorStateSnapshot {
-            inline_metadata: capture.metadata(),
-            ..snapshot
-        }
-    } else {
-        snapshot
-    };
-    let native_bytes = native.as_ref().map_or(
-        Ok(0),
-        crate::state::v4::native::NativeCapture::reservation_bytes,
-    )?;
+    let (snapshot, native) = encode_native_checkpoint_metadata(snapshot, native)?;
+    let native_bytes = native
+        .as_ref()
+        .map_or(Ok(0), ManagedOperatorCapture::reservation_bytes)?;
+    let precharged = native
+        .as_ref()
+        .map_or(0, ManagedOperatorCapture::precharged_bytes);
     let reservation_bytes = opaque_capture_reservation(&snapshot)?
         .checked_add(native_bytes)
         .ok_or_else(|| CalcFlowError::CheckpointMismatch {
             message: "native checkpoint reservation overflow".into(),
-        })?;
+        })?
+        .saturating_sub(precharged);
     let reservation = inputs
         .context
         .job()
@@ -1966,15 +1973,39 @@ async fn capture_operator_checkpoint(
         state,
         snapshot,
         native,
-        output_frontier: if inputs.operator.requires_output_frontier_state() {
-            input_progress.output_frontier
-        } else {
-            None
-        },
+        output_frontier: inputs
+            .operator
+            .requires_output_frontier_state()
+            .then_some(input_progress.output_frontier)
+            .flatten(),
         working: None,
         capture_credit,
         reservation,
     })
+}
+
+fn encode_native_checkpoint_metadata(
+    snapshot: crate::OperatorStateSnapshot,
+    native: Option<ManagedOperatorCapture>,
+) -> Result<(crate::OperatorStateSnapshot, Option<ManagedOperatorCapture>)> {
+    let Some(capture) = native else {
+        return Ok((snapshot, None));
+    };
+    let mut metadata = capture.metadata();
+    for key in [
+        crate::pipeline::OPERATOR_STATE_VERSION_KEY,
+        crate::pipeline::OUTPUT_FRONTIER_METADATA_KEY_V1,
+    ] {
+        if let Some(value) = snapshot.inline_metadata.get(key) {
+            metadata.insert(key.into(), value.clone());
+        }
+    }
+    let capture = capture.with_metadata(metadata)?;
+    let snapshot = crate::OperatorStateSnapshot {
+        inline_metadata: capture.metadata(),
+        ..snapshot
+    };
+    Ok((snapshot, Some(capture)))
 }
 
 fn opaque_capture_reservation(snapshot: &crate::OperatorStateSnapshot) -> Result<u64> {

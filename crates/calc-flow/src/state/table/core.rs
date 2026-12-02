@@ -16,7 +16,7 @@ use crate::{Result, accumulate::NumericAccumulator};
 
 pub(crate) use super::pages::{KeyGroupId, PageId};
 
-const KEYED_PAGE_ROWS: usize = 1_024;
+pub(super) const KEYED_PAGE_ROWS: usize = 1_024;
 const VALUE_LOG_PAGE_BYTES: usize = 64 * 1_024;
 const PAGE_DESCRIPTOR_BYTES: usize = 64;
 
@@ -968,6 +968,22 @@ impl StateTable {
 
     pub(crate) fn with_checkpointing(checkpointing: bool) -> Self {
         Self::with_key_groups(checkpointing, &[KeyGroupId(0)]).expect("default key group is valid")
+    }
+
+    pub(crate) fn enable_checkpointing(&mut self) {
+        if self.checkpointing {
+            return;
+        }
+        assert!(
+            self.transaction.is_none(),
+            "enable checkpointing between transactions"
+        );
+        self.checkpointing = true;
+        for partition in self.partitions.values_mut() {
+            for slot in partition.locations.keys().copied() {
+                partition.dirty.mark(slot);
+            }
+        }
     }
 
     pub(crate) fn with_key_groups(checkpointing: bool, groups: &[KeyGroupId]) -> Result<Self> {
