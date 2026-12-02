@@ -2787,7 +2787,8 @@ async fn restore_v4_terminal_operators(
         .as_ref()
         .expect("terminal v4 restore requires a selected manifest");
     checkpoint_v4_metadata::prepare_join_preloads(plan, &selected.manifest)?;
-    let mut snapshots = checkpoint_v4::load_snapshots(checkpoint, &selected.manifest).await?;
+    let mut snapshots =
+        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, &plan.nodes).await?;
     for node in &mut plan.nodes {
         if statuses.contains_key(&node.node_id) {
             continue;
@@ -2837,12 +2838,12 @@ async fn restore_v4_terminal_operators(
                 node.ingress_edges.keys(),
                 entry.progress(),
             )?;
-            node.operator
-                .restore_async(
-                    &snapshot,
-                    &crate::StreamOperatorContext::new(context, id.as_str(), None),
-                )
-                .await?;
+            restore_v4_terminal_snapshot(
+                &mut node.operator,
+                &snapshot,
+                &crate::StreamOperatorContext::new(context, id.as_str(), None),
+            )
+            .await?;
             if let crate::pipeline::CompiledStreamOperator::StreamJoin(operator) = &node.operator {
                 operator.validate_terminal_recovery_state()?;
             }
@@ -2862,6 +2863,19 @@ async fn restore_v4_terminal_operators(
         statuses.insert(node.node_id.clone(), progress);
     }
     Ok(statuses)
+}
+
+async fn restore_v4_terminal_snapshot(
+    operator: &mut crate::pipeline::CompiledStreamOperator,
+    snapshot: &crate::state::PreloadedSnapshot,
+    context: &crate::StreamOperatorContext<'_>,
+) -> crate::Result<()> {
+    if snapshot.is_rolling_pages() {
+        context.job().check_cancelled()?;
+        operator.restore_rolling_pages(snapshot)
+    } else {
+        operator.restore_async(snapshot, context).await
+    }
 }
 
 async fn recover_terminal_manifest_v4(
@@ -3101,6 +3115,14 @@ fn admit_v4_snapshot(
             &snapshot.inline_metadata,
             snapshot.segments.is_empty(),
         )?;
+        if matches!(
+            node.operator,
+            crate::pipeline::CompiledStreamOperator::Rolling(_)
+        ) {
+            return Ok(crate::state::PreloadedSnapshot::from_rolling_pages(
+                snapshot,
+            ));
+        }
         return Ok(crate::state::PreloadedSnapshot::uncredited(snapshot));
     }
     let crate::state::v4::OperatorV4::Opaque {
@@ -3184,7 +3206,8 @@ async fn prepare_v4_checkpoint_recovery(
             run_id: "checkpoint-v4-restore".into(),
         }));
     }
-    let mut snapshots = checkpoint_v4::load_snapshots(checkpoint, &selected.manifest).await?;
+    let mut snapshots =
+        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, &plan.nodes).await?;
     if cancellation.is_cancelled() {
         return Err(NativeRecoveryError::Legacy(CalcFlowError::Cancelled {
             run_id: "checkpoint-v4-restore".into(),

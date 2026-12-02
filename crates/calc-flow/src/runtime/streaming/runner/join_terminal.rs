@@ -115,8 +115,12 @@ async fn load_restore(
                 true,
             )
         } else {
-            let mut snapshots =
-                super::checkpoint_v4::load_snapshots(checkpoint, &selected.manifest).await?;
+            let mut snapshots = super::checkpoint_v4::load_snapshots(
+                checkpoint,
+                &selected.manifest,
+                std::iter::once(node),
+            )
+            .await?;
             (
                 snapshots
                     .remove(id)

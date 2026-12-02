@@ -4,6 +4,7 @@
 )]
 use std::{
     collections::BTreeSet,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -324,6 +325,60 @@ impl V4Store {
         let bytes = std::fs::read(&path).map_err(|source| io_error(&path, source))?;
         self.stats.recovery_hashes += 1;
         Ok(ObjectPayload::Bytes(decode_object(handle, &bytes)?.body))
+    }
+
+    pub(crate) fn read_typed_object(
+        &mut self,
+        handle: &V4Handle,
+        kind: super::ObjectKind,
+        generation: u64,
+    ) -> Result<Vec<u8>> {
+        let lineage = self
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| mismatch("checkpoint-v4 lineage name is absent".into()))?;
+        let expected = format!(
+            "{lineage}/epochs/{}/{}/{}/{}/{generation}/{}.cfst4",
+            handle.epoch,
+            handle.owner,
+            kind.directory(),
+            handle.object_id,
+            handle.sha256
+        );
+        if handle.relative_path != expected {
+            return Err(mismatch(
+                "checkpoint-v4 typed object path differs from its identity".into(),
+            ));
+        }
+        let path = self.absolute(handle);
+        let limit = handle
+            .byte_len
+            .checked_add(1)
+            .ok_or_else(|| mismatch("checkpoint-v4 typed object length overflowed".into()))?;
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?;
+        if !metadata.is_file() {
+            return Err(mismatch(
+                "checkpoint-v4 typed object is not a regular file".into(),
+            ));
+        }
+        if metadata.len() != handle.byte_len {
+            return Err(mismatch(
+                "checkpoint-v4 typed object length differs from its handle".into(),
+            ));
+        }
+        let file = std::fs::File::open(&path).map_err(|source| io_error(&path, source))?;
+        let mut bytes = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|source| io_error(&path, source))?;
+        self.stats.recovery_hashes += 1;
+        let decoded = decode_object(handle, &bytes)?;
+        if decoded.kind != kind {
+            return Err(mismatch("checkpoint-v4 typed object kind differs".into()));
+        }
+        Ok(decoded.body)
     }
 
     fn absolute(&self, handle: &V4Handle) -> PathBuf {

@@ -58,8 +58,11 @@ struct Fixture {
 }
 
 fn fixture(hold_open: bool) -> Fixture {
+    fixture_with_plan(hold_open, plan())
+}
+
+fn fixture_with_plan(hold_open: bool, plan: StreamExecutionPlan) -> Fixture {
     let input = input();
-    let plan = plan();
     let records = Arc::new(Mutex::new(Vec::new()));
     let start = Arc::new(Notify::new());
     let source = GatedSource {

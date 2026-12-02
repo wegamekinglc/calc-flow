@@ -1,14 +1,180 @@
-//! Retained-only checkpoint capture for legacy rolling outputs.
+//! Rolling checkpoint capture for retained state and pending rows.
 
 use super::{
-    BTreeMap, Epoch, RollingOperator, RollingSnapshotMetadata, SegmentDescriptor, StateInventory,
-    Value, budget, checkpoint_mismatch, format_error, internal_error,
+    BTreeMap, Epoch, RecordBatch, RollingOperator, RollingSnapshotMetadata, SegmentDescriptor,
+    StateInventory, Value, budget, checkpoint_mismatch, format_error, internal_error,
 };
-use crate::{OperatorStateSnapshot, Result, StateSegment};
+use crate::{
+    OperatorStateSnapshot, Result, StateSegment, StreamJobContext,
+    state::{
+        RollingPageHandles, RollingPageSettlement, RollingPagesCapture, StateTable,
+        v4::V4CaptureReservation,
+    },
+};
 
 type Segments = BTreeMap<String, StateSegment>;
 
+#[derive(Default)]
+pub(super) struct PagedCheckpointState {
+    pub(super) handles: RollingPageHandles,
+    pending: Option<(Epoch, RollingPageSettlement)>,
+}
+
 impl RollingOperator {
+    pub(crate) fn supports_paged_checkpoint(&self) -> bool {
+        self.supports_sync()
+            && self
+                .compiled
+                .kernel_plan
+                .supports_paged_means(self.input_ports[0].schema().expect("rolling input schema"))
+    }
+
+    pub(crate) fn paged_checkpoint_window(&self) -> Option<usize> {
+        self.supports_paged_checkpoint()
+            .then(|| self.compiled.kernel_plan.paged_max_window())
+    }
+
+    pub(crate) fn capture_native_pages(
+        &mut self,
+        epoch: Epoch,
+        owner: &str,
+        job: &StreamJobContext,
+    ) -> Result<Option<RollingPagesCapture>> {
+        if !self.supports_paged_checkpoint() {
+            return Ok(None);
+        }
+        self.admit_paged_cut(owner, job.fingerprint())?;
+        self.settle_previous_paged_cut(epoch)?;
+        self.validate_legacy_epoch(epoch)?;
+        let early_reservation = self.reserve_paged_metadata_and_pending(owner, job)?;
+        let metadata = self
+            .legacy_snapshot(epoch, Vec::new(), BTreeMap::new())?
+            .inline_metadata;
+        let pending = self.capture_pending_pages(owner)?;
+        let frozen = self.paged_table()?.freeze(epoch.as_u64())?;
+        let settlement = RollingPageSettlement::default();
+        let capture = RollingPagesCapture::new(
+            frozen,
+            pending,
+            metadata,
+            self.paged_checkpoint.handles.clone(),
+            settlement.clone(),
+            early_reservation,
+        );
+        match capture {
+            Ok(capture) => {
+                self.paged_checkpoint.pending = Some((epoch, settlement));
+                Ok(Some(capture))
+            }
+            Err(error) => {
+                self.paged_table()?.abort_freeze(epoch.as_u64())?;
+                Err(error)
+            }
+        }
+    }
+
+    fn settle_previous_paged_cut(&mut self, epoch: Epoch) -> Result<()> {
+        let Some((previous, settlement)) = self.paged_checkpoint.pending.take() else {
+            return Ok(());
+        };
+        if previous >= epoch {
+            return Err(checkpoint_mismatch(
+                "Rolling checkpoint epoch did not advance",
+            ));
+        }
+        self.paged_checkpoint.handles =
+            settlement.settle(self.paged_table()?, previous.as_u64())?;
+        self.state.owned_mut()?.last_checkpoint_epoch = Some(previous);
+        Ok(())
+    }
+
+    fn capture_pending_pages(&self, owner: &str) -> Result<Vec<RecordBatch>> {
+        let mut pending = self.state.ordered.records().cloned().collect::<Vec<_>>();
+        if !self.state.buffer.is_empty() {
+            let rows = self.state.buffer.values().cloned().collect::<Vec<_>>();
+            pending.push(self.slab_input_record(&rows, owner)?);
+        }
+        Ok(pending)
+    }
+
+    fn reserve_paged_metadata_and_pending(
+        &self,
+        owner: &str,
+        job: &StreamJobContext,
+    ) -> Result<V4CaptureReservation> {
+        let identity_bytes = self
+            .state
+            .typed_kernel_state
+            .as_deref()
+            .map_or(0, super::RollingKernelPlan::slab_last_identity_bytes);
+        let identifier_bytes = owner.len().checked_add(job.fingerprint().len());
+        let control = identifier_bytes
+            .and_then(|bytes| bytes.checked_mul(6))
+            .and_then(|bytes| bytes.checked_add(identity_bytes.checked_mul(4)?))
+            .and_then(|bytes| bytes.checked_add(4096))
+            .and_then(|bytes| u64::try_from(bytes).ok());
+        let buffered = budget::buffered_charge(self.state.buffer.values(), owner)?.bytes;
+        let pending = self
+            .state
+            .ordered
+            .records()
+            .try_fold(buffered, |bytes, record| {
+                bytes.checked_add(u64::try_from(record.get_array_memory_size()).ok()?)
+            });
+        let reservation = pending
+            .and_then(|bytes| bytes.checked_mul(3))
+            .and_then(|bytes| bytes.checked_add(control?))
+            .ok_or_else(|| checkpoint_mismatch("Rolling pre-capture reservation overflowed"))?;
+        job.checkpoint_budget().reserve(reservation)
+    }
+
+    pub(crate) fn abort_native_pages(&mut self, epoch: Epoch) -> Result<()> {
+        if self
+            .paged_checkpoint
+            .pending
+            .as_ref()
+            .map(|(pending, _)| *pending)
+            == Some(epoch)
+        {
+            self.paged_table()?.abort_freeze(epoch.as_u64())?;
+            self.paged_checkpoint.pending = None;
+        }
+        Ok(())
+    }
+
+    fn admit_paged_cut(&mut self, owner: &str, pipeline_fingerprint: &str) -> Result<()> {
+        let plan = &self.compiled.kernel_plan;
+        let state = self.state.owned_mut()?;
+        if state.operator_id.as_deref().is_some_and(|id| id != owner)
+            || state
+                .pipeline_fingerprint
+                .as_deref()
+                .is_some_and(|value| value != pipeline_fingerprint)
+            || !state.histories.by_entity.is_empty()
+        {
+            return Err(checkpoint_mismatch(
+                "Rolling page capture identity or history differs",
+            ));
+        }
+        let kernel = state.typed_kernel_state.get_or_insert_with(Box::default);
+        plan.enable_paged_table(kernel)?;
+        state.deferred_history = true;
+        state.operator_id.get_or_insert_with(|| owner.to_owned());
+        state
+            .pipeline_fingerprint
+            .get_or_insert_with(|| pipeline_fingerprint.to_owned());
+        Ok(())
+    }
+
+    fn paged_table(&mut self) -> Result<&mut StateTable> {
+        let state = self.state.owned_mut()?;
+        let kernel = state
+            .typed_kernel_state
+            .as_deref_mut()
+            .ok_or_else(|| internal_error("Rolling paged checkpoint has no kernel state"))?;
+        self.compiled.kernel_plan.paged_table_mut(kernel)
+    }
+
     pub(super) fn checkpoint_legacy(&mut self, epoch: Epoch) -> Result<OperatorStateSnapshot> {
         self.validate_checkpoint_admission()?;
         self.validate_legacy_epoch(epoch)?;

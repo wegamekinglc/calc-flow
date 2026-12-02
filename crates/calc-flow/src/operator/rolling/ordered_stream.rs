@@ -219,7 +219,7 @@ impl RollingOperator {
         }))
     }
 
-    fn buffered_order_bounds(
+    pub(super) fn buffered_order_bounds(
         &self,
         record: &RecordBatch,
         watermark: Option<EventTime>,

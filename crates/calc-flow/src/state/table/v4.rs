@@ -15,22 +15,26 @@ use serde::{Deserialize, Serialize};
 use super::{
     StateTable,
     core::{
-        FrozenChange, KeyedSnapshot, PageRef, RingSnapshot, TableFreeze, TableLineage,
-        TableSnapshot,
+        FrozenChange, KEYED_PAGE_ROWS, KeyedSnapshot, PageRef, RingSnapshot, TableFreeze,
+        TableLineage, TableSnapshot,
     },
     keyed_array, ring_array,
 };
 use crate::{
-    Result,
+    JsonMap, Result,
     accumulate::{NumericAccumulator, NumericAccumulatorLayout7},
     json::parse_json_value,
     state::v4::{
         ArrowPayload, NewObject, ObjectKind, ObjectPayload, OperatorV4, V4Handle, V4Manifest,
         V4Store, format_error, manifest::PartitionV4, manifest_fingerprint, mismatch,
+        native::V4ObjectStore,
     },
 };
 
 pub(in crate::state) const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const NUMERIC_GROUP_FIELDS: usize = 16;
+
+pub(in crate::state) mod rolling;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,9 +72,25 @@ pub(in crate::state) struct PartitionIndex {
     pub(in crate::state) pages: Vec<PageEntry>,
     pub(in crate::state) next_generations: BTreeMap<u32, u64>,
     pub(in crate::state) free_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::state) rolling: Option<RollingPartition>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::state) struct RollingPartition {
+    pub(in crate::state) metadata: JsonMap,
+    pub(in crate::state) pending: Vec<V4Handle>,
 }
 
 impl PartitionIndex {
+    pub(in crate::state) fn object_handles(&self) -> impl Iterator<Item = &V4Handle> {
+        self.pages
+            .iter()
+            .map(|page| &page.handle)
+            .chain(self.rolling.iter().flat_map(|rolling| &rolling.pending))
+    }
+
     pub(in crate::state) fn from_bytes(bytes: &[u8], epoch: u64) -> Result<Self> {
         if bytes.len() > MAX_INDEX_BYTES {
             return Err(format_error(
@@ -190,10 +210,11 @@ impl V4TableCapture {
         manifest: &V4Manifest,
     ) -> Result<(V4PersistedTable, V4Manifest)> {
         let epoch = self.freeze.epoch;
-        let (lineage, objects, identities) = collect_page_objects(self.freeze, &self.previous);
+        let (lineage, objects, identities) =
+            collect_page_objects(self.freeze, &self.previous, "rolling");
         let handles =
             persist_page_handles(store, epoch, objects, &identities, &self.previous).await?;
-        let (root_objects, live) = build_root_objects(&lineage, &handles, epoch)?;
+        let (root_objects, live) = build_root_objects(&lineage, &handles, epoch, "rolling")?;
         let roots = persist_roots(store, epoch, root_objects).await?;
         store.record_carried(
             live.keys()
@@ -250,19 +271,19 @@ type PageHandles = BTreeMap<super::core::PageId, V4Handle>;
 type PageIdentities = BTreeMap<ObjectIdentity, super::core::PageId>;
 type PageCandidate = (ObjectIdentity, super::core::PageId, NewObject);
 
-fn page_candidate(page: &PageRef) -> PageCandidate {
-    let object = page_object(page);
+fn page_candidate(page: &PageRef, owner: &str) -> PageCandidate {
+    let object = page_object(page, owner);
     let identity = (object.owner.clone(), object.object_id.clone());
     (identity, page.id(), object)
 }
 
-fn changed_page_objects(freeze: &TableFreeze) -> (Vec<NewObject>, PageIdentities) {
+fn changed_page_objects(freeze: &TableFreeze, owner: &str) -> (Vec<NewObject>, PageIdentities) {
     let mut objects = Vec::new();
     let mut identities = BTreeMap::new();
     for partition in &freeze.partitions {
         for change in &partition.changes {
             if let FrozenChange::Write(page) = change {
-                let (identity, id, object) = page_candidate(page);
+                let (identity, id, object) = page_candidate(page, owner);
                 identities.insert(identity, id);
                 objects.push(object);
             }
@@ -274,22 +295,24 @@ fn changed_page_objects(freeze: &TableFreeze) -> (Vec<NewObject>, PageIdentities
 fn lineage_page_candidates<'a>(
     lineage: &'a TableLineage,
     previous: &'a PageHandles,
+    owner: &'a str,
 ) -> impl Iterator<Item = PageCandidate> + 'a {
     lineage
         .partitions
         .values()
         .flat_map(|partition| partition.pages.values())
         .filter(move |page| !previous.contains_key(&page.id()))
-        .map(page_candidate)
+        .map(move |page| page_candidate(page, owner))
 }
 
 fn collect_page_objects(
     freeze: TableFreeze,
     previous: &PageHandles,
+    owner: &str,
 ) -> (TableLineage, Vec<NewObject>, PageIdentities) {
-    let (mut objects, mut identities) = changed_page_objects(&freeze);
+    let (mut objects, mut identities) = changed_page_objects(&freeze, owner);
     let lineage = freeze.complete();
-    for (identity, id, object) in lineage_page_candidates(&lineage, previous) {
+    for (identity, id, object) in lineage_page_candidates(&lineage, previous, owner) {
         if let std::collections::btree_map::Entry::Vacant(entry) = identities.entry(identity) {
             entry.insert(id);
             objects.push(object);
@@ -299,7 +322,7 @@ fn collect_page_objects(
 }
 
 async fn persist_page_handles(
-    store: &mut V4Store,
+    store: &mut impl V4ObjectStore,
     epoch: u64,
     objects: Vec<NewObject>,
     identities: &PageIdentities,
@@ -322,6 +345,7 @@ fn build_root_objects(
     lineage: &TableLineage,
     handles: &PageHandles,
     epoch: u64,
+    owner: &str,
 ) -> Result<(Vec<NewObject>, PageHandles)> {
     let mut live = BTreeMap::new();
     let mut root_objects = Vec::new();
@@ -333,7 +357,7 @@ fn build_root_objects(
                 .iter()
                 .map(|entry| (page_id(entry), entry.handle.clone())),
         );
-        root_objects.push(partition_root_object(*group, index, epoch)?);
+        root_objects.push(partition_root_object(*group, index, epoch, owner)?);
     }
     Ok((root_objects, live))
 }
@@ -359,6 +383,7 @@ fn partition_index(
         pages: entries,
         next_generations: partition.allocator.next_generations.clone(),
         free_slots: partition.allocator.free_slots.iter().copied().collect(),
+        rolling: None,
     };
     index.validate(epoch)?;
     Ok(index)
@@ -368,10 +393,11 @@ fn partition_root_object(
     group: super::core::KeyGroupId,
     index: PartitionIndex,
     epoch: u64,
+    owner: &str,
 ) -> Result<NewObject> {
     Ok(NewObject {
         kind: ObjectKind::PartitionIndex,
-        owner: "rolling".into(),
+        owner: owner.to_owned(),
         object_id: group.0.to_string(),
         generation: epoch,
         payload: ObjectPayload::Json(serde_json::to_value(index).map_err(|error| {
@@ -381,7 +407,7 @@ fn partition_root_object(
 }
 
 async fn persist_roots(
-    store: &mut V4Store,
+    store: &mut impl V4ObjectStore,
     epoch: u64,
     objects: Vec<NewObject>,
 ) -> Result<BTreeMap<super::core::KeyGroupId, V4Handle>> {
@@ -550,6 +576,67 @@ fn ordered_entities(lineage: &TableLineage) -> Vec<OrderedEntity> {
     ordered
 }
 
+#[derive(Default)]
+struct Layout7Pages<'a> {
+    counter_pages: HashMap<usize, &'a [super::core::KeyedValue]>,
+    rings: HashMap<usize, &'a super::core::RingPage>,
+}
+
+impl<'a> Layout7Pages<'a> {
+    fn new(partition: &'a super::core::PartitionLineage) -> Self {
+        let mut indexed = Self::default();
+        // Slot order preserves the first page at each position.
+        for page in partition.pages.values() {
+            match page {
+                PageRef::Keyed {
+                    page_index, page, ..
+                } => {
+                    indexed
+                        .counter_pages
+                        .entry(*page_index)
+                        .or_insert(&page.value.values);
+                }
+                PageRef::Ring { row, page, .. } => {
+                    indexed.rings.entry(*row).or_insert(page.value.as_ref());
+                }
+                _ => {}
+            }
+        }
+        indexed
+    }
+
+    fn counter(&self, row: usize) -> Result<u64> {
+        let counter = self
+            .counter_pages
+            .get(&(row / KEYED_PAGE_ROWS))
+            .and_then(|values| values.get(row % KEYED_PAGE_ROWS));
+        let Some(super::core::KeyedValue::UInt64(counter)) = counter else {
+            return Err(mismatch("layout-7 counter is absent".into()));
+        };
+        Ok(*counter)
+    }
+
+    fn row(&self, row: usize) -> Result<Layout7Row> {
+        let counter = self.counter(row)?;
+        let ring = self
+            .rings
+            .get(&row)
+            .ok_or_else(|| mismatch("layout-7 ring is absent".into()))?;
+        let values = ring.ring.history();
+        let capacity = ring.ring.capacity();
+        let numeric = ring
+            .numeric
+            .clone()
+            .ok_or_else(|| mismatch("numeric group is absent".into()))?;
+        Ok(Layout7Row {
+            counter,
+            values,
+            capacity,
+            numeric,
+        })
+    }
+}
+
 fn layout7_snapshots(
     table: &StateTable,
     lineage: &TableLineage,
@@ -558,13 +645,25 @@ fn layout7_snapshots(
     let Some(schema) = table.layout7_schema() else {
         return Ok((Vec::new(), Vec::new()));
     };
+    let pages = lineage
+        .partitions
+        .iter()
+        .map(|(group, partition)| (*group, Layout7Pages::new(partition)))
+        .collect::<BTreeMap<_, _>>();
     let mut counters = Vec::new();
     let mut values = Vec::new();
     let mut offsets = vec![0];
     let mut capacities = Vec::new();
     let mut numeric = Vec::new();
     for (_, group, row, _) in ordered {
-        let row = layout7_row(&lineage.partitions[group], *row)?;
+        let row = pages[group].row(*row)?;
+        if row.numeric.len() != schema.numeric_windows.len() {
+            return Err(mismatch(format!(
+                "Rolling page numeric window count {} differs from the prepared count {}",
+                row.numeric.len(),
+                schema.numeric_windows.len()
+            )));
+        }
         counters.push(row.counter);
         values.extend(row.values);
         offsets.push(values.len());
@@ -588,58 +687,12 @@ fn layout7_snapshots(
     Ok((keyed, rings))
 }
 
-fn layout7_row(partition: &super::core::PartitionLineage, row: usize) -> Result<Layout7Row> {
-    let counter = layout7_counter(partition, row)?;
-    let ring = layout7_ring(partition, row)?;
-    let values = ring.ring.history();
-    let capacity = ring.ring.capacity();
-    let numeric = ring
-        .numeric
-        .clone()
-        .ok_or_else(|| mismatch("numeric group is absent".into()))?;
-    Ok(Layout7Row {
-        counter,
-        values,
-        capacity,
-        numeric,
-    })
-}
-
-fn layout7_counter(partition: &super::core::PartitionLineage, row: usize) -> Result<u64> {
-    let counter = partition.pages.values().find_map(|page| match page {
-        PageRef::Keyed {
-            page_index, page, ..
-        } if *page_index == row / 1024 => Some(page.value.values[row % 1024]),
-        _ => None,
-    });
-    let Some(super::core::KeyedValue::UInt64(counter)) = counter else {
-        return Err(mismatch("layout-7 counter is absent".into()));
-    };
-    Ok(counter)
-}
-
-fn layout7_ring(
-    partition: &super::core::PartitionLineage,
-    row: usize,
-) -> Result<&super::core::RingPage> {
-    partition
-        .pages
-        .values()
-        .find_map(|page| match page {
-            PageRef::Ring {
-                row: found, page, ..
-            } if *found == row => Some(page.value.as_ref()),
-            _ => None,
-        })
-        .ok_or_else(|| mismatch("layout-7 ring is absent".into()))
-}
-
-fn page_object(page: &PageRef) -> NewObject {
+fn page_object(page: &PageRef, owner: &str) -> NewObject {
     let id = page.id();
     let payload = page_payload(page);
     NewObject {
         kind: ObjectKind::Page,
-        owner: "rolling".into(),
+        owner: owner.to_owned(),
         object_id: format!("{}/{}/{}", id.key_group.0, id.slot, id.generation),
         generation: id.generation,
         payload: ObjectPayload::Arrow(payload),
@@ -752,9 +805,7 @@ fn page_payload(page: &PageRef) -> ArrowPayload {
             metadata.insert("len".into(), page.value.ring.len.to_string());
             metadata.insert("capacity".into(), page.value.ring.capacity().to_string());
             if let Some(numeric) = &page.value.numeric {
-                for value in numeric {
-                    metadata.extend(numeric_metadata(&value.layout7()));
-                }
+                write_numeric_groups(&mut metadata, numeric);
             }
             (
                 vec![Field::new(
@@ -804,6 +855,21 @@ fn page_metadata(page: &PageRef) -> HashMap<String, String> {
     metadata
 }
 
+fn write_numeric_groups(metadata: &mut HashMap<String, String>, numeric: &[NumericAccumulator]) {
+    if let [value] = numeric {
+        metadata.extend(numeric_metadata(&value.layout7()));
+        return;
+    }
+    metadata.insert("numeric_count".into(), numeric.len().to_string());
+    for (index, value) in numeric.iter().enumerate() {
+        metadata.extend(
+            numeric_metadata(&value.layout7())
+                .into_iter()
+                .map(|(key, value)| (format!("numeric.{index}.{key}"), value)),
+        );
+    }
+}
+
 fn numeric_metadata(parts: &NumericAccumulatorLayout7) -> HashMap<String, String> {
     HashMap::from([
         ("valid_count".into(), parts.valid_count.to_string()),
@@ -847,13 +913,17 @@ fn numeric_metadata(parts: &NumericAccumulatorLayout7) -> HashMap<String, String
 
 fn decode_page(entry: &PageEntry, bytes: &[u8]) -> Result<PageRef> {
     let record = read_record(bytes)?;
+    decode_page_record(entry, &record)
+}
+
+fn decode_page_record(entry: &PageEntry, record: &RecordBatch) -> Result<PageRef> {
     let schema = record.schema();
     let metadata = schema.metadata();
     match metadata.get("page_kind").map(String::as_str) {
-        Some("metadata") => decode_metadata(&record, entry),
-        Some("keyed") => decode_keyed(&record, entry),
-        Some("ring") => decode_ring(&record, entry),
-        Some("value_log") => decode_value_log(&record, entry),
+        Some("metadata") => decode_metadata(record, entry),
+        Some("keyed") => decode_keyed(record, entry),
+        Some("ring") => decode_ring(record, entry),
+        Some("value_log") => decode_value_log(record, entry),
         _ => Err(mismatch("unknown checkpoint-v4 page kind".into())),
     }
 }
@@ -867,20 +937,14 @@ fn page_id(entry: &PageEntry) -> super::core::PageId {
 }
 
 fn decode_metadata(record: &RecordBatch, entry: &PageEntry) -> Result<PageRef> {
-    let indices = column::<UInt64Array>(record, 0)?;
-    let keys = column::<BinaryArray>(record, 1)?;
-    let entities = (0..record.num_rows())
-        .map(|row| {
-            Ok(super::core::PartitionEntity {
-                index: u32::try_from(indices.value(row))
-                    .map_err(|_| mismatch("entity index exceeds u32".into()))?,
-                key: super::EntityKey::new(keys.value(row).to_vec()),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (entities, dictionary_bytes) = decode_partition_entities(record)?;
     let schema = record.schema();
     let metadata = schema.metadata();
-    let dictionary_bytes = parse_metadata(metadata, "dictionary_bytes")?;
+    if parse_metadata::<usize>(metadata, "dictionary_bytes")? != dictionary_bytes {
+        return Err(mismatch(
+            "metadata dictionary byte count differs from decoded keys".into(),
+        ));
+    }
     let value_log_lengths = parse_metadata::<String>(metadata, "value_log_lengths")?;
     let value_log_lengths = parse_u32_list(&value_log_lengths)?;
     Ok(PageRef::Metadata(super::pages::Page::new(
@@ -891,6 +955,27 @@ fn decode_metadata(record: &RecordBatch, entry: &PageEntry) -> Result<PageRef> {
             value_log_lengths,
         },
     )))
+}
+
+fn decode_partition_entities(
+    record: &RecordBatch,
+) -> Result<(Vec<super::core::PartitionEntity>, usize)> {
+    let indices = column::<UInt64Array>(record, 0)?;
+    let keys = column::<BinaryArray>(record, 1)?;
+    let mut dictionary_bytes = 0usize;
+    let mut entities = Vec::with_capacity(record.num_rows());
+    for row in 0..record.num_rows() {
+        let key = keys.value(row);
+        dictionary_bytes = dictionary_bytes
+            .checked_add(key.len())
+            .ok_or_else(|| mismatch("metadata dictionary byte count overflowed".into()))?;
+        entities.push(super::core::PartitionEntity {
+            index: u32::try_from(indices.value(row))
+                .map_err(|_| mismatch("entity index exceeds u32".into()))?,
+            key: super::EntityKey::new(key.to_vec()),
+        });
+    }
+    Ok((entities, dictionary_bytes))
 }
 
 fn decode_keyed(record: &RecordBatch, entry: &PageEntry) -> Result<PageRef> {
@@ -1011,7 +1096,7 @@ fn decode_ring_state(
     let metadata = schema.metadata();
     let ring = decode_ring_metadata(metadata, kind, values.len())?;
     let ring = populate_ring(ring, values);
-    let numeric = decode_numeric_metadata(metadata)?.map(|value| vec![value]);
+    let numeric = decode_numeric_groups(metadata)?;
     Ok((ring, numeric))
 }
 
@@ -1142,6 +1227,59 @@ fn decode_value_log(record: &RecordBatch, entry: &PageEntry) -> Result<PageRef> 
             },
         ),
     })
+}
+
+fn decode_numeric_groups(
+    metadata: &HashMap<String, String>,
+) -> Result<Option<Vec<NumericAccumulator>>> {
+    if !metadata.contains_key("numeric_count") {
+        return Ok(decode_numeric_metadata(metadata)?.map(|value| vec![value]));
+    }
+    let count: usize = parse_metadata(metadata, "numeric_count")?;
+    if count < 2
+        || count > metadata.len() / NUMERIC_GROUP_FIELDS
+        || metadata.contains_key("valid_count")
+    {
+        return Err(mismatch("numeric page group count is invalid".into()));
+    }
+    numeric_group_fields(metadata, count)?
+        .iter()
+        .map(decode_numeric_group)
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+fn numeric_group_fields(
+    metadata: &HashMap<String, String>,
+    count: usize,
+) -> Result<Vec<HashMap<String, String>>> {
+    let mut groups = vec![HashMap::new(); count];
+    for (key, value) in metadata {
+        let Some(key) = key.strip_prefix("numeric.") else {
+            continue;
+        };
+        let (index, key) = key
+            .split_once('.')
+            .ok_or_else(|| mismatch("numeric page group field is invalid".into()))?;
+        let index = index
+            .parse::<usize>()
+            .map_err(|_| mismatch("numeric page group index is invalid".into()))?;
+        let group = groups
+            .get_mut(index)
+            .ok_or_else(|| mismatch("numeric page group index exceeds its count".into()))?;
+        if group.insert(key.to_owned(), value.clone()).is_some() {
+            return Err(mismatch("numeric page group field is duplicated".into()));
+        }
+    }
+    Ok(groups)
+}
+
+fn decode_numeric_group(metadata: &HashMap<String, String>) -> Result<NumericAccumulator> {
+    if metadata.len() != NUMERIC_GROUP_FIELDS {
+        return Err(mismatch("numeric page group fields are incomplete".into()));
+    }
+    decode_numeric_metadata(metadata)?
+        .ok_or_else(|| mismatch("numeric page group is missing its accumulator".into()))
 }
 
 fn decode_numeric_metadata(
@@ -1348,6 +1486,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_ring_page_restores_both_numeric_windows() {
+        fn dual_schema() -> StateTable {
+            let mut table = schema();
+            table.add_numeric_window(0, 5);
+            table
+        }
+
+        let mut source = dual_schema();
+        let key = super::super::EntityKey::new(b"a".to_vec());
+        source.begin().unwrap();
+        let entity = source.resolve_or_append(key).unwrap();
+        for value in [Some(2.0), Some(-1.0), None, Some(7.0), Some(3.0)] {
+            source.push_numeric_rows(0, entity, value).unwrap();
+        }
+        source.set_u64(0, entity, 5).unwrap();
+        source.commit().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(temporary.path().join("lineage"));
+        let persisted = V4TableCapture::new(source.freeze(7).unwrap(), None)
+            .persist(&mut store, &manifest())
+            .await
+            .unwrap();
+
+        let stored_manifest = V4Store::read_manifest(&persisted.manifest_path).unwrap();
+        let mut restored = dual_schema();
+        let snapshot = restore_table_v4(&mut store, &restored, &stored_manifest)
+            .await
+            .expect("the page must contain an accumulator for each window");
+        restored.restore(snapshot).unwrap();
+        assert_eq!(
+            restored.canonical_state_for_test(),
+            source.canonical_state_for_test()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_ring_page_rejects_incompatible_numeric_window_count() {
+        let mut source = schema();
+        source.add_numeric_window(0, 5);
+        source.begin().unwrap();
+        let entity = source
+            .resolve_or_append(super::super::EntityKey::new(b"a".to_vec()))
+            .unwrap();
+        source.push_numeric_rows(0, entity, Some(1.0)).unwrap();
+        source.set_u64(0, entity, 1).unwrap();
+        source.commit().unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(temporary.path().join("lineage"));
+        let persisted = V4TableCapture::new(source.freeze(7).unwrap(), None)
+            .persist(&mut store, &manifest())
+            .await
+            .unwrap();
+        let stored_manifest = V4Store::read_manifest(&persisted.manifest_path).unwrap();
+
+        let mut target = schema();
+        target.add_numeric_window(0, 3);
+        target.add_numeric_window(0, 5);
+        let error = restore_table_v4(&mut store, &target, &stored_manifest)
+            .await
+            .err()
+            .expect("a two-window checkpoint cannot supply a three-window table");
+        assert!(matches!(
+            error,
+            crate::CalcFlowError::CheckpointMismatch { message }
+                if message.contains("numeric window count")
+        ));
+        assert_eq!(target.entity_count(), 0);
+    }
+
+    #[tokio::test]
     async fn restore_rejects_corrupt_partition_root_and_page() {
         let mut source = schema();
         source.begin().unwrap();
@@ -1411,6 +1619,50 @@ mod tests {
         assert_eq!(second_store.stats().content_hashes, 3);
         assert_eq!(second_store.stats().carried_objects, 3);
         assert_eq!(second_store.stats().read_back_hashes, 0);
+    }
+
+    #[test]
+    fn metadata_rejects_dictionary_byte_count_that_differs_from_the_keys() {
+        use datafusion::arrow::datatypes::Schema;
+
+        use super::{
+            ArrayRef, BinaryArray, DataType, Field, RecordBatch, UInt64Array, decode_metadata,
+        };
+        use std::{collections::HashMap, sync::Arc};
+
+        let document = include_bytes!("../../../tests/fixtures/checkpoint-v4/partition-0.json");
+        let index = PartitionIndex::from_bytes(document, 7).unwrap();
+        let entry = &index.pages[0];
+        let record = |dictionary_bytes: u32| {
+            let metadata = HashMap::from([
+                ("dictionary_bytes".into(), dictionary_bytes.to_string()),
+                ("value_log_lengths".into(), "[3]".into()),
+            ]);
+            let schema = Arc::new(Schema::new_with_metadata(
+                vec![
+                    Field::new("entity_index", DataType::UInt64, false),
+                    Field::new("entity_key", DataType::Binary, false),
+                ],
+                metadata,
+            ));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(UInt64Array::from(vec![0, 1])) as ArrayRef,
+                    Arc::new(BinaryArray::from_iter_values([b"ab".as_slice(), b"xyz"])),
+                ],
+            )
+            .unwrap()
+        };
+
+        assert!(decode_metadata(&record(5), entry).is_ok());
+        for declared in [0, 6] {
+            assert!(matches!(
+                decode_metadata(&record(declared), entry),
+                Err(crate::CalcFlowError::CheckpointMismatch { message })
+                    if message.contains("dictionary byte count")
+            ));
+        }
     }
 
     #[test]

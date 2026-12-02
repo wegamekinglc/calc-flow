@@ -95,7 +95,7 @@ struct EpochManifestAssembly {
     sources: BTreeMap<String, SourceManifestEntry>,
     operators: BTreeMap<String, OperatorManifestEntry>,
     operator_snapshots: BTreeMap<String, crate::OperatorStateSnapshot>,
-    native_captures: BTreeMap<String, crate::state::v4::native::NativeCapture>,
+    native_captures: BTreeMap<String, crate::state::v4::native::ManagedOperatorCapture>,
     operator_frontiers: BTreeMap<String, Option<EventTime>>,
     capture_reservations: Vec<crate::state::v4::V4CaptureReservation>,
     sink_captures: BTreeMap<String, BTreeMap<String, Vec<u8>>>,

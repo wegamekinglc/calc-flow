@@ -12,6 +12,7 @@ use crate::{CalcFlowError, OperatorStateSnapshot, Result};
 pub(crate) struct PreloadedSnapshot {
     snapshot: OperatorStateSnapshot,
     receipt: Option<Arc<dyn Any + Send + Sync>>,
+    rolling_pages: bool,
 }
 
 impl PreloadedSnapshot {
@@ -19,11 +20,26 @@ impl PreloadedSnapshot {
         snapshot: OperatorStateSnapshot,
         receipt: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Self {
-        Self { snapshot, receipt }
+        Self {
+            snapshot,
+            receipt,
+            rolling_pages: false,
+        }
     }
 
     pub(crate) fn uncredited(snapshot: OperatorStateSnapshot) -> Self {
         Self::new(snapshot, None)
+    }
+
+    pub(crate) fn from_rolling_pages(snapshot: OperatorStateSnapshot) -> Self {
+        Self {
+            rolling_pages: true,
+            ..Self::uncredited(snapshot)
+        }
+    }
+
+    pub(crate) const fn is_rolling_pages(&self) -> bool {
+        self.rolling_pages
     }
 
     pub(crate) fn allocation_bytes() -> u64 {
@@ -35,9 +51,17 @@ impl PreloadedSnapshot {
         self,
         transform: impl FnOnce(OperatorStateSnapshot) -> Result<OperatorStateSnapshot>,
     ) -> Result<Self> {
-        let Self { snapshot, receipt } = self;
+        let Self {
+            snapshot,
+            receipt,
+            rolling_pages,
+        } = self;
         let snapshot = transform(snapshot)?;
-        Ok(Self { snapshot, receipt })
+        Ok(Self {
+            snapshot,
+            receipt,
+            rolling_pages,
+        })
     }
 
     pub(crate) fn snapshot_mut(&mut self) -> &mut OperatorStateSnapshot {
@@ -65,7 +89,7 @@ impl PreloadedSnapshot {
     }
 
     fn require_uncredited(&self) -> Result<()> {
-        if self.receipt.is_some() {
+        if self.receipt.is_some() || self.rolling_pages {
             return Err(CalcFlowError::Internal {
                 message: "credited native recovery snapshots must remain shared".into(),
             });
