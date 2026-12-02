@@ -286,7 +286,7 @@ pub(super) async fn persist_epoch(
     if real_parent_sync_failure {
         store.fail_parent_sync_for_test(checkpoint.faults.parent_sync_os_failure_probe());
     }
-    let publication = tokio::task::spawn_blocking(move || {
+    let publication = tokio::task::spawn_blocking(move || -> Result<PublishedEpochSizes> {
         store.publish_manifest(&manifest)?;
         Ok(PublishedEpochSizes {
             state_bytes: store.stats().object_bytes_written,
