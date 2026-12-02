@@ -294,24 +294,20 @@ pub(super) async fn persist_epoch(
         })
     })
     .await
-    .map_err(|error| CalcFlowError::Internal {
-        message: format!("checkpoint-v4 manifest worker failed: {error}"),
+    .map_err(|_| CalcFlowError::RecoveryRequired {
+        pipeline_name: checkpoint.identity.pipeline_name.clone(),
+        message: "v4 manifest worker exited without reporting the publication outcome".into(),
     })?;
-    let sizes = match publication {
-        Ok(sizes) => sizes,
-        #[cfg(all(test, unix))]
-        Err(_) if real_parent_sync_failure => {
-            let _ = checkpoint.inject_fault(
-                super::CheckpointFaultPoint::ManifestParentSync,
-                cancellation,
-            );
-            return Err(CalcFlowError::RecoveryRequired {
-                pipeline_name: checkpoint.identity.pipeline_name.clone(),
-                message: "v4 manifest parent sync failed after installation".into(),
-            });
-        }
-        Err(error) => return Err(error),
-    };
+    #[cfg(all(test, unix))]
+    if real_parent_sync_failure
+        && matches!(publication, Err(CalcFlowError::RecoveryRequired { .. }))
+    {
+        let _ = checkpoint.inject_fault(
+            super::CheckpointFaultPoint::ManifestParentSync,
+            cancellation,
+        );
+    }
+    let sizes = publication?;
     #[cfg(test)]
     if !matches!(
         checkpoint.inject_fault(super::CheckpointFaultPoint::ManifestRename, cancellation),

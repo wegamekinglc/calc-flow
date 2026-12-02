@@ -279,19 +279,28 @@ impl V4Store {
         write_new_file(&temporary, &bytes)?;
         sync_file(&temporary)?;
         self.stats.manifest_file_syncs += 1;
-        install_file(&temporary, &committed, &bytes)?;
+        link_file(&temporary, &committed, &bytes)?;
+        remove_staging_file(&temporary)
+            .and_then(|()| self.sync_manifest_directory(&directory))
+            .map_err(|_| CalcFlowError::RecoveryRequired {
+                pipeline_name: manifest.pipeline_name.clone(),
+                message: "v4 manifest was installed but publication durability is unknown".into(),
+            })?;
+        self.stats.manifest_root_syncs += 1;
+        self.stats.published_manifest_bytes = bytes.len() as u64;
+        Ok(committed)
+    }
+
+    fn sync_manifest_directory(&self, directory: &Path) -> Result<()> {
         #[cfg(all(test, unix))]
         if let Some(probe) = &self.real_parent_sync_failure {
             probe.record();
             return Err(io_error(
-                &directory,
+                directory,
                 std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             ));
         }
-        sync_directory(&directory)?;
-        self.stats.manifest_root_syncs += 1;
-        self.stats.published_manifest_bytes = bytes.len() as u64;
-        Ok(committed)
+        sync_directory(directory)
     }
 
     pub(crate) fn read_manifest(path: &Path) -> Result<V4Manifest> {
@@ -491,16 +500,21 @@ fn sync_directory(_path: &Path) -> Result<()> {
 }
 
 fn install_file(staging: &Path, committed: &Path, bytes: &[u8]) -> Result<()> {
+    link_file(staging, committed, bytes)?;
+    remove_staging_file(staging)
+}
+
+fn remove_staging_file(staging: &Path) -> Result<()> {
+    std::fs::remove_file(staging).map_err(|source| io_error(staging, source))
+}
+
+fn link_file(staging: &Path, committed: &Path, bytes: &[u8]) -> Result<()> {
     match std::fs::hard_link(staging, committed) {
-        Ok(()) => {
-            std::fs::remove_file(staging).map_err(|source| io_error(staging, source))?;
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing =
                 std::fs::read(committed).map_err(|source| io_error(committed, source))?;
             if existing == bytes {
-                std::fs::remove_file(staging).map_err(|source| io_error(staging, source))?;
                 Ok(())
             } else {
                 Err(CalcFlowError::Conflict {
@@ -540,6 +554,32 @@ mod tests {
             generation: 1,
             payload: ObjectPayload::Bytes(id.as_bytes().to_vec()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_manifest_with_failed_parent_sync_requires_recovery() {
+        use crate::state::{ManifestParentSyncOsFailureProbe, v4::V4Manifest};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("lineage");
+        let mut store = V4Store::new(&root);
+        let manifest = V4Manifest::from_bytes(include_bytes!(
+            "../../../tests/fixtures/checkpoint-v4/manifest-v4.json"
+        ))
+        .unwrap();
+        let probe = ManifestParentSyncOsFailureProbe::default();
+        store.fail_parent_sync_for_test(probe.clone());
+
+        let error = store.publish_manifest(&manifest).unwrap_err();
+
+        assert_eq!(probe.count(), 1);
+        assert!(root.join("manifests/epoch-7.json").is_file());
+        assert!(matches!(
+            error,
+            CalcFlowError::RecoveryRequired { pipeline_name, .. }
+                if pipeline_name == manifest.pipeline_name
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
