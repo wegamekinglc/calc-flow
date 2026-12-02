@@ -356,6 +356,77 @@ impl RollingKernelPlan {
         indicator::supports_plan(&self.groups, &self.outputs)
     }
 
+    pub(in crate::operator::rolling) fn supports_paged_means(
+        &self,
+        schema: &datafusion::arrow::datatypes::Schema,
+    ) -> bool {
+        self.supports_slab()
+            && self.outputs.len() == 2
+            && self.outputs.iter().all(|output| {
+                output.kind == TypedOutputKind::Statistic(Statistic::Mean)
+                    && output.storage == OutputStorage::Float64
+            })
+            && self.groups.iter().all(|group| {
+                matches!(
+                    group,
+                    TypedGroupPlan::Numeric { input_index, frame: TypedFrame::Rows(_), .. }
+                        if schema.field(*input_index).data_type()
+                            == &datafusion::arrow::datatypes::DataType::Float64
+                )
+            })
+    }
+
+    pub(in crate::operator::rolling) fn paged_max_window(&self) -> usize {
+        self.groups
+            .iter()
+            .filter_map(|group| match group {
+                TypedGroupPlan::Numeric {
+                    frame: TypedFrame::Rows(window),
+                    ..
+                } => Some(*window),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(in crate::operator::rolling) fn prepare_paged_restore(
+        &self,
+        last_identity: Option<Vec<u8>>,
+    ) -> Result<RollingKernelState> {
+        let mut state = RollingKernelState {
+            kernel_fingerprint: Some(self.fingerprint.clone()),
+            last_identity,
+            ..RollingKernelState::default()
+        };
+        self.enable_paged_table(&mut state)?;
+        Ok(state)
+    }
+
+    pub(in crate::operator::rolling) fn enable_paged_table<'a>(
+        &self,
+        state: &'a mut RollingKernelState,
+    ) -> Result<&'a mut StateTable> {
+        if !self.can_use_slab(state) {
+            return Err(crate::operator::checkpoint::checkpoint_mismatch(
+                "Rolling paged checkpoint requires StateTable execution",
+            ));
+        }
+        self.ensure_slab(state);
+        let table = Self::paged_table_mut(state)?;
+        table.enable_checkpointing();
+        Ok(table)
+    }
+
+    pub(in crate::operator::rolling) fn paged_table_mut(
+        state: &mut RollingKernelState,
+    ) -> Result<&mut StateTable> {
+        state
+            .slab
+            .as_mut()
+            .ok_or_else(|| internal_error("rolling slab is absent"))
+    }
+
     pub(in crate::operator::rolling) fn can_use_slab(&self, state: &RollingKernelState) -> bool {
         self.supports_slab() && (state.slab.is_some() || state.states.is_empty())
     }
@@ -483,6 +554,12 @@ impl RollingKernelPlan {
     ) -> Option<Vec<u8>> {
         state.slab.as_ref()?;
         state.last_identity.clone()
+    }
+
+    pub(in crate::operator::rolling) fn slab_last_identity_bytes(
+        state: &RollingKernelState,
+    ) -> usize {
+        state.last_identity.as_ref().map_or(0, Vec::len)
     }
 
     #[cfg(test)]

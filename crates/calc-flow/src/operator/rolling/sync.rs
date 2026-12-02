@@ -36,6 +36,19 @@ impl RollingOperator {
 }
 
 impl SyncRollingOperator {
+    pub(crate) fn capture_native_pages(
+        &mut self,
+        epoch: Epoch,
+        owner: &str,
+        job: &StreamJobContext,
+    ) -> Result<Option<crate::state::RollingPagesCapture>> {
+        self.inner.capture_native_pages(epoch, owner, job)
+    }
+
+    pub(crate) fn abort_native_pages(&mut self, epoch: Epoch) -> Result<()> {
+        self.inner.abort_native_pages(epoch)
+    }
+
     fn observe(&self, context: &SyncContext<'_>) -> Result<()> {
         late_output::ensure_can_continue(
             self.inner.state.late_output_failed || self.inner.indicator_late_failed,

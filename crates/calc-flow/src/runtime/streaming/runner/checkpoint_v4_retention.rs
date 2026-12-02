@@ -180,7 +180,8 @@ mod tests {
 
     use super::retain_root;
     use crate::state::v4::{
-        JobKind, OperatorV4, SinkV4, SourceV4, V4Handle, V4Manifest, V4Store, manifest_fingerprint,
+        JobKind, NewObject, ObjectKind, ObjectPayload, OperatorV4, SinkV4, SourceV4, V4Handle,
+        V4Manifest, V4Store, manifest::PartitionV4, manifest_fingerprint,
     };
     use crate::{JsonMap, SinkDeliveryManifest, SourceWatermarkManifestState};
 
@@ -317,5 +318,76 @@ mod tests {
         let snapshot =
             crate::state::v4::native::load_native(&mut store, &manifest, "operator").unwrap();
         assert_eq!(snapshot.segments["run-0"].bytes(), br#"{"rows":1}"#);
+    }
+
+    async fn empty_partition_root(store: &mut V4Store) -> V4Handle {
+        let object = NewObject {
+            kind: ObjectKind::PartitionIndex,
+            owner: "operator".into(),
+            object_id: "0".into(),
+            generation: 1,
+            payload: ObjectPayload::Json(serde_json::json!({
+                "format_version": 4, "kind": "partition_index", "key_group": 0,
+                "next_generations": {}, "free_slots": [], "pages": [],
+            })),
+        };
+        store
+            .write_objects(1, vec![object])
+            .await
+            .unwrap()
+            .remove(0)
+            .handle
+    }
+
+    fn publish_partition(store: &mut V4Store, root: V4Handle) {
+        let mut manifest = manifest(1, Vec::new());
+        manifest.operators.insert(
+            "operator".into(),
+            OperatorV4::Table {
+                progress: BTreeMap::new(),
+                output_frontier: None,
+                state_fingerprint: "0".repeat(64),
+                partitions: vec![PartitionV4 { key_group: 0, root }],
+            },
+        );
+        manifest.manifest_fingerprint = manifest_fingerprint(&manifest).unwrap();
+        store.publish_manifest(&manifest).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retention_rejects_oversized_partition_index_before_read() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest_root = root.path().join("manifests");
+        let mut store = V4Store::new(manifest_root.join("lineage"));
+        let mut partition = empty_partition_root(&mut store).await;
+        tokio::fs::remove_file(manifest_root.join(&partition.relative_path))
+            .await
+            .unwrap();
+        partition.byte_len = 128 * 1024 * 1024;
+        publish_partition(&mut store, partition);
+        assert!(matches!(
+            retain_root(&manifest_root, 1).await,
+            Err(crate::CalcFlowError::CheckpointMismatch { message })
+                if message.contains("partition index exceeds its byte limit")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retention_rejects_symlink_partition_index_before_open() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest_root = root.path().join("manifests");
+        let mut store = V4Store::new(manifest_root.join("lineage"));
+        let partition = empty_partition_root(&mut store).await;
+        let path = manifest_root.join(&partition.relative_path);
+        let external = root.path().join("partition-copy");
+        std::fs::rename(&path, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &path).unwrap();
+        publish_partition(&mut store, partition);
+        assert!(matches!(
+            retain_root(&manifest_root, 1).await,
+            Err(crate::CalcFlowError::CheckpointMismatch { message })
+                if message.contains("is not a regular file")
+        ));
     }
 }

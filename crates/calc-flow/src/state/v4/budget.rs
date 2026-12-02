@@ -69,7 +69,6 @@ fn budget_error(limit: u64) -> crate::CalcFlowError {
 
 #[derive(Clone, Debug)]
 pub(crate) struct V4CaptureReservation {
-    #[allow(dead_code, reason = "the owned Arc releases the reservation on drop")]
     inner: Arc<ReservationInner>,
 }
 
@@ -86,7 +85,6 @@ impl Drop for ReservationInner {
 }
 
 impl V4CaptureReservation {
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.inner.bytes
     }

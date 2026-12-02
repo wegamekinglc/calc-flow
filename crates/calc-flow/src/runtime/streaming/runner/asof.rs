@@ -284,8 +284,12 @@ async fn restore_terminal_v4(
 ) -> Result<BTreeMap<String, OperatorProgress>> {
     let selected = checkpoint.selected_v4.as_ref().unwrap();
     restore_durable_progress_v4(prepared, &selected.manifest.sources, LogicalInstant::ZERO)?;
-    let mut snapshots =
-        super::checkpoint_v4::load_snapshots(checkpoint, &selected.manifest).await?;
+    let mut snapshots = super::checkpoint_v4::load_snapshots(
+        checkpoint,
+        &selected.manifest,
+        plan.nodes.iter().filter(|node| is_asof(&node.operator)),
+    )
+    .await?;
     let mut statuses = BTreeMap::new();
     for node in &mut plan.nodes {
         if !is_asof(&node.operator) {
