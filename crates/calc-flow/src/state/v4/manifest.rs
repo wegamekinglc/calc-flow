@@ -188,6 +188,12 @@ impl V4Manifest {
         crate::Epoch::new(self.epoch).expect("v4 manifest epoch is nonzero")
     }
 
+    pub(crate) fn next_runner_epoch(&self) -> Result<crate::Epoch> {
+        self.epoch()
+            .next()
+            .map_err(|_| mismatch("selected checkpoint epoch overflows the next epoch".into()))
+    }
+
     pub(crate) fn sources(&self) -> &BTreeMap<String, SourceV4> {
         &self.sources
     }

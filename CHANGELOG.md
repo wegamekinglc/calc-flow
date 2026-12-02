@@ -21,6 +21,11 @@ measurements. Use the current guides for supported behavior.
   to their pages and includes references to earlier epochs. See
   [checkpoint object verification](docs/streaming-guide.md#verify-checkpoint-objects).
 
+- 2026-12-02: Add `StreamingRunner::preflight_checkpoint` to compare an offline
+  managed v4 checkpoint with a target runner's plan, bindings, and static
+  inputs before starting the job. See
+  [Runner checkpoint identity preflight](docs/rust-api.md#runner-checkpoint-identity-preflight).
+
 - 2026-12-02: Add `calc-flow-checkpoint inspect` and the Rust
   `inspect_checkpoint` function for payload-safe JSON summaries of offline
   managed runner and session manifests. See

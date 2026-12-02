@@ -1545,20 +1545,15 @@ fn checkpoint_identity(
             }
         }
     }
-    Ok(PreparedManifestIdentity {
-        pipeline_name: job.plan.name.clone(),
-        pipeline_fingerprint: job.plan.fingerprint.clone(),
+    Ok(PreparedManifestIdentity::new(
+        &job.plan.name,
+        &job.plan.fingerprint,
         runtime_config_hash,
-        source_ids: job.plan.source_routes.keys().cloned().collect(),
-        operator_ids: job
-            .plan
-            .nodes
-            .iter()
-            .map(|node| node.operator_id.as_str().to_owned())
-            .collect(),
-        sink_ids: sink_outputs.into_keys().collect(),
-        static_inputs: job.static_inputs.digests.clone(),
-    })
+        job.plan.source_routes.keys().map(String::as_str),
+        job.plan.nodes.iter().map(|node| node.operator_id.as_str()),
+        sink_outputs.keys().map(String::as_str),
+        job.static_inputs.digests.clone(),
+    ))
 }
 
 pub(crate) struct RunnerShutdownObserver {

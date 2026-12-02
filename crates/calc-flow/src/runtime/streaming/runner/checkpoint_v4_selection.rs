@@ -1,10 +1,10 @@
 //! Native selection of the highest complete runner checkpoint-v4 manifest.
 
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 use crate::state::PreparedManifestIdentity;
 use crate::state::v4::manifest::{is_legacy_manifest, manifest_epoch};
-use crate::state::v4::{JobKind, ManifestExpectationV4, V4Manifest, mismatch};
+use crate::state::v4::{V4Manifest, mismatch};
 use crate::{Epoch, Result};
 
 #[derive(Debug)]
@@ -51,21 +51,7 @@ pub(super) async fn select_latest(
                 source: error,
             })?;
         let manifest = V4Manifest::from_bytes(&document)?;
-        if manifest.job_kind != JobKind::Runner || manifest.recovery_status != "final" {
-            return Err(mismatch("selected runner manifest is not complete".into()));
-        }
-        manifest.validate(&ManifestExpectationV4 {
-            pipeline_name: identity.pipeline_name.clone(),
-            pipeline_fingerprint: identity.pipeline_fingerprint.clone(),
-            recovery_fingerprint: identity.pipeline_fingerprint.clone(),
-            job_kind: JobKind::Runner,
-            epoch,
-            source_ids: identity.source_ids.clone(),
-            operator_ids: identity.operator_ids.clone(),
-            sink_ids: identity.sink_ids.clone(),
-            static_inputs: identity.static_inputs.clone(),
-            table_partitions: BTreeMap::new(),
-        })?;
+        identity.validate_runner_checkpoint(&manifest, epoch)?;
         if selected
             .as_ref()
             .is_none_or(|(current, _)| epoch > *current)
@@ -74,11 +60,8 @@ pub(super) async fn select_latest(
         }
     }
     selected
-        .map(|(epoch, manifest)| {
-            let next_epoch = Epoch::new(epoch.checked_add(1).ok_or_else(|| {
-                mismatch("selected checkpoint epoch overflows the next epoch".into())
-            })?)
-            .expect("epoch plus one is nonzero");
+        .map(|(_, manifest)| {
+            let next_epoch = manifest.next_runner_epoch()?;
             Ok(SelectedRunnerV4 {
                 runtime_config_changed: manifest.runtime_config_hash
                     != identity.runtime_config_hash,
@@ -124,7 +107,7 @@ mod tests {
 
     use super::{select_latest, *};
     use crate::JsonMap;
-    use crate::state::v4::{OperatorV4, SinkV4, SourceV4, V4Store, manifest_fingerprint};
+    use crate::state::v4::{JobKind, OperatorV4, SinkV4, SourceV4, V4Store, manifest_fingerprint};
     use crate::state::{SinkDeliveryManifest, SourceWatermarkManifestState};
 
     fn identity() -> PreparedManifestIdentity {

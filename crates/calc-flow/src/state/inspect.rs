@@ -8,9 +8,12 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::v4::{
-    JobKind, MAX_MANIFEST_DOCUMENT_BYTES, OperatorV4, V4Handle, V4Manifest,
-    manifest::{is_legacy_manifest, manifest_epoch},
+use super::{
+    PreparedManifestIdentity,
+    v4::{
+        JobKind, MAX_MANIFEST_DOCUMENT_BYTES, OperatorV4, V4Handle, V4Manifest,
+        manifest::{is_legacy_manifest, manifest_epoch},
+    },
 };
 use crate::{CalcFlowError, ManifestIngressState, Result};
 
@@ -40,6 +43,30 @@ pub fn inspect_checkpoint(root: impl AsRef<Path>) -> Result<Value> {
 }
 
 pub(super) fn select_checkpoint(root: &Path) -> Result<(PathBuf, V4Manifest)> {
+    select_checkpoint_with(root, |_| Ok(()))
+}
+
+pub(crate) fn select_runner_checkpoint(
+    root: &Path,
+    identity: &PreparedManifestIdentity,
+) -> Result<V4Manifest> {
+    let (_, manifest) = select_checkpoint_with(root, |candidate| {
+        identity
+            .validate_runner_checkpoint(candidate, candidate.epoch)
+            .map_err(|_| CalcFlowError::CheckpointMismatch {
+                message: format!(
+                    "checkpoint epoch {} does not match the target runner identity",
+                    candidate.epoch
+                ),
+            })
+    })?;
+    Ok(manifest)
+}
+
+fn select_checkpoint_with(
+    root: &Path,
+    check: impl Fn(&V4Manifest) -> Result<()>,
+) -> Result<(PathBuf, V4Manifest)> {
     let root: PathBuf = root.components().collect();
     directory_metadata(&root, "checkpoint root")?;
     let manifest_root = root.join("manifests");
@@ -47,7 +74,7 @@ pub(super) fn select_checkpoint(root: &Path) -> Result<(PathBuf, V4Manifest)> {
     reject_legacy_manifests(&manifest_root)?;
     let lineage = manifest_root.join("lineage");
     directory_metadata(&lineage, "checkpoint lineage")?;
-    let manifest = latest_manifest(&lineage.join("manifests"))?;
+    let manifest = latest_manifest(&lineage.join("manifests"), check)?;
     Ok((manifest_root, manifest))
 }
 
@@ -87,16 +114,29 @@ fn reject_legacy_manifests(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn latest_manifest(directory: &Path) -> Result<V4Manifest> {
+fn latest_manifest(
+    directory: &Path,
+    check: impl Fn(&V4Manifest) -> Result<()>,
+) -> Result<V4Manifest> {
     let mut candidates = candidate_paths(directory)?.into_iter();
     let (epoch, path) = candidates.next().ok_or_else(missing_manifest)?;
-    let selected = read_manifest(epoch, &path)?;
+    let selected = checked_candidate(epoch, &path, &check)?;
     for (epoch, path) in candidates {
-        if read_manifest(epoch, &path)?.job_kind != selected.job_kind {
+        if checked_candidate(epoch, &path, &check)?.job_kind != selected.job_kind {
             return Err(corrupt_manifest(epoch));
         }
     }
     Ok(selected)
+}
+
+fn checked_candidate(
+    epoch: u64,
+    path: &Path,
+    check: &impl Fn(&V4Manifest) -> Result<()>,
+) -> Result<V4Manifest> {
+    let manifest = read_manifest(epoch, path)?;
+    check(&manifest)?;
+    Ok(manifest)
 }
 
 fn candidate_paths(directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
