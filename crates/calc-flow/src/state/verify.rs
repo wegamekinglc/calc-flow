@@ -130,8 +130,8 @@ impl ObjectVerifier<'_, '_> {
             &partition.root,
             Encoding::Native(ObjectKind::PartitionIndex),
         )?;
-        for page in index.pages {
-            self.verify_object(owner, &page.handle, Encoding::Native(ObjectKind::Page))?;
+        for handle in index.object_handles() {
+            self.verify_object(owner, handle, Encoding::Native(ObjectKind::Page))?;
         }
         Ok(())
     }

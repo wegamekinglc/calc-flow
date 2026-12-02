@@ -1,4 +1,4 @@
-//! Live runner persistence for opaque checkpoint-v4 participant state.
+//! Live Runner persistence and recovery for checkpoint-v4 participant state.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,23 +9,27 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 
 use super::super::checkpoint_runtime::OpenedCheckpointRuntime;
+use crate::pipeline::{CompiledStreamOperator, RuntimeStreamNode};
 use crate::runtime::streaming::morsel_pool::{
     ManagedMorsel, MorselCost, MorselLease, execute_managed,
 };
 use crate::state::v4::{
     EncodedObject, JobKind, NewObject, ObjectPayload, OpaqueObject, OperatorV4, SinkV4, SourceV4,
-    V4Handle, V4Manifest, V4OpaqueAdapter, V4Store, encode_object, encode_opaque,
+    V4Handle, V4InflightBudget, V4Manifest, V4OpaqueAdapter, V4Store, encode_object, encode_opaque,
     manifest_fingerprint,
-    native::{NativeCapture, V4ObjectStore, load_native, persist_native},
+    native::{ManagedOperatorCapture, V4ObjectStore, load_native, persist_native},
 };
-use crate::state::{OperatorManifestEntry, SinkManifestEntry, SourceManifestEntry};
+use crate::state::{
+    OperatorManifestEntry, PublishedRollingPages, SinkManifestEntry, SourceManifestEntry,
+    load_rolling_pages,
+};
 use crate::{CalcFlowError, EventTime, OperatorStateSnapshot, Result, StreamJobContext};
 
 #[derive(Clone, Copy)]
 pub(super) struct AssemblyView<'a> {
     pub sources: &'a BTreeMap<String, SourceManifestEntry>,
     pub operator_snapshots: &'a BTreeMap<String, OperatorStateSnapshot>,
-    pub native_captures: &'a BTreeMap<String, NativeCapture>,
+    pub native_captures: &'a BTreeMap<String, ManagedOperatorCapture>,
     pub operator_progress: &'a BTreeMap<String, OperatorManifestEntry>,
     pub operator_frontiers: &'a BTreeMap<String, Option<EventTime>>,
     pub sink_outputs: &'a BTreeMap<String, BTreeMap<String, SinkManifestEntry>>,
@@ -190,25 +194,51 @@ fn store_root(checkpoint: &OpenedCheckpointRuntime) -> PathBuf {
     checkpoint.manifest_root.join("lineage")
 }
 
-pub(super) async fn load_snapshots(
+pub(super) async fn load_snapshots<'a>(
     checkpoint: &OpenedCheckpointRuntime,
     manifest: &V4Manifest,
+    nodes: impl IntoIterator<Item = &'a RuntimeStreamNode>,
 ) -> Result<BTreeMap<String, OperatorStateSnapshot>> {
     let root = store_root(checkpoint);
     let manifest = manifest.clone();
+    let windows = nodes
+        .into_iter()
+        .map(|node| {
+            let rolling_window = match &node.operator {
+                CompiledStreamOperator::Rolling(rolling) => Some(rolling.paged_checkpoint_window()),
+                _ => None,
+            };
+            (node.operator_id.as_str().to_owned(), rolling_window)
+        })
+        .collect::<Vec<_>>();
+    let budget = V4InflightBudget::new(checkpoint.config.checkpoint_inflight_max_bytes);
     tokio::task::spawn_blocking(move || {
         let mut store = V4Store::new(root);
-        manifest
-            .operators
-            .keys()
-            .map(|operator_id| {
-                match &manifest.operators[operator_id] {
-                    OperatorV4::Table { .. } => load_native(&mut store, &manifest, operator_id),
-                    OperatorV4::Opaque { .. } => {
-                        V4OpaqueAdapter::restore(&mut store, &manifest, operator_id)
+        windows
+            .into_iter()
+            .map(|(operator_id, rolling_window)| {
+                let operator = manifest.operators.get(&operator_id).ok_or_else(|| {
+                    CalcFlowError::CheckpointMismatch {
+                        message: format!("checkpoint lacks state for operator {operator_id:?}"),
                     }
-                }
-                .map(|snapshot| (operator_id.clone(), snapshot))
+                })?;
+                let snapshot = match operator {
+                    OperatorV4::Table { .. } => match rolling_window {
+                        Some(Some(window)) => {
+                            load_rolling_pages(&mut store, &manifest, &operator_id, window, &budget)
+                        }
+                        Some(None) => Err(CalcFlowError::CheckpointMismatch {
+                            message: format!(
+                                "Rolling operator {operator_id:?} has no native page layout"
+                            ),
+                        }),
+                        None => load_native(&mut store, &manifest, &operator_id),
+                    },
+                    OperatorV4::Opaque { .. } => {
+                        V4OpaqueAdapter::restore(&mut store, &manifest, &operator_id)
+                    }
+                }?;
+                Ok((operator_id, snapshot))
             })
             .collect()
     })
@@ -257,7 +287,7 @@ pub(super) async fn persist_epoch(
     let _ = cancellation;
     let mut store = V4Store::new(store_root(checkpoint));
     let sources = persist_sources(view.sources);
-    let operators = persist_operators(&mut store, job, view, epoch).await?;
+    let (operators, rolling_pages) = persist_operators(&mut store, job, view, epoch).await?;
     let sinks = persist_sinks(&mut store, job, view, epoch).await?;
     let mut manifest = V4Manifest {
         format_version: 4,
@@ -331,6 +361,9 @@ pub(super) async fn persist_epoch(
             message: "v4 manifest parent sync outcome is unknown".into(),
         });
     }
+    for pages in rolling_pages {
+        pages.publish();
+    }
     Ok(sizes)
 }
 
@@ -359,47 +392,59 @@ async fn persist_operators(
     job: &StreamJobContext,
     view: AssemblyView<'_>,
     epoch: u64,
-) -> Result<BTreeMap<String, OperatorV4>> {
+) -> Result<(BTreeMap<String, OperatorV4>, Vec<PublishedRollingPages>)> {
     let mut operators = BTreeMap::new();
+    let mut rolling_pages = Vec::new();
     for (node_id, snapshot) in view.operator_snapshots {
         let progress = view.operator_progress[node_id].progress.clone();
         let output_frontier = view.operator_frontiers.get(node_id).copied().flatten();
-        let operator = if let Some(capture) = view.native_captures.get(node_id) {
-            let mut managed = ManagedNativeStore::new(store, job);
-            persist_native(
-                &mut managed,
-                node_id,
-                capture.clone(),
-                epoch,
-                progress,
-                output_frontier,
-            )
-            .await?
-        } else {
-            let adapter = V4OpaqueAdapter::from_snapshot(node_id, snapshot);
-            let encoded = encode_objects(
-                job,
-                node_id,
-                adapter.blocks_for_encoding(),
-                store.root().to_owned(),
-                epoch,
-            )
-            .await?;
-            let (mut operator, _) = adapter.persist_preencoded(store, encoded).await?;
-            if let OperatorV4::Opaque {
-                progress: current,
-                output_frontier: frontier,
-                ..
-            } = &mut operator
-            {
-                *current = progress;
-                *frontier = output_frontier;
+        let operator = match view.native_captures.get(node_id) {
+            Some(ManagedOperatorCapture::Standard(capture)) => {
+                let mut managed = ManagedNativeStore::new(store, job);
+                persist_native(
+                    &mut managed,
+                    node_id,
+                    capture.clone(),
+                    epoch,
+                    progress,
+                    output_frontier,
+                )
+                .await?
             }
-            operator
+            Some(ManagedOperatorCapture::Rolling(capture)) => {
+                let mut managed = ManagedNativeStore::new(store, job);
+                let (operator, pages) = capture
+                    .persist(&mut managed, node_id, epoch, progress, output_frontier)
+                    .await?;
+                rolling_pages.push(pages);
+                operator
+            }
+            None => {
+                let adapter = V4OpaqueAdapter::from_snapshot(node_id, snapshot);
+                let encoded = encode_objects(
+                    job,
+                    node_id,
+                    adapter.blocks_for_encoding(),
+                    store.root().to_owned(),
+                    epoch,
+                )
+                .await?;
+                let (mut operator, _) = adapter.persist_preencoded(store, encoded).await?;
+                if let OperatorV4::Opaque {
+                    progress: current,
+                    output_frontier: frontier,
+                    ..
+                } = &mut operator
+                {
+                    *current = progress;
+                    *frontier = output_frontier;
+                }
+                operator
+            }
         };
         operators.insert(node_id.clone(), operator);
     }
-    Ok(operators)
+    Ok((operators, rolling_pages))
 }
 
 async fn persist_sinks(
@@ -523,7 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_write_requires_an_open_job_morsel_pool() {
-        use crate::state::v4::native::{NativePage, NativePageSet, NativePartition};
+        use crate::state::v4::native::{NativeCapture, NativePage, NativePageSet, NativePartition};
 
         let directory = tempfile::tempdir().unwrap();
         let mut store = V4Store::new(directory.path().join("lineage"));

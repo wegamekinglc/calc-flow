@@ -90,7 +90,16 @@ pub(super) async fn restore_terminal(
     launch_cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, OperatorProgress>> {
     let mut v4_snapshots = if let Some(selected) = &checkpoint.selected_v4 {
-        Some(super::checkpoint_v4::load_snapshots(checkpoint, &selected.manifest).await?)
+        Some(
+            super::checkpoint_v4::load_snapshots(
+                checkpoint,
+                &selected.manifest,
+                plan.nodes
+                    .iter()
+                    .filter(|node| CheckpointWorkOperator::handles(&node.operator)),
+            )
+            .await?,
+        )
     } else {
         None
     };
