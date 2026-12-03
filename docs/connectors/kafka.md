@@ -90,7 +90,9 @@ the message count, `options.max_batch_rows`, and `options.max_batch_bytes`.
 The connector byte bound sums the Arrow array memory sizes of the decoded
 record batches. Groups also obey the compiled project's ingress row and
 byte limits, using the runtime's batch byte estimate. Each message goes
-through the selected decoder independently.
+through the selected decoder independently. To use the fixed JSON decoder
+with batching, set both options and keep the matching schema required by
+the compiled source binding.
 A record that fits on its own but would exceed the current group's row or
 byte bound becomes the first record of the next group.
 
@@ -109,6 +111,43 @@ after cancellation, and fails if Kafka reports the offset is out of range.
 Without a saved cursor, the source starts from the earliest retained offset.
 `KafkaSourceConfig::from_options` and standalone Rust factory open methods
 accept limits up to one. Use a compiled project binding for higher limits.
+
+## Fixed-schema JSON decoding
+
+The Kafka source uses the JSON Lines decoder when `fixed_json_schema` is
+omitted or `false`. With an explicit `options.schema`, that decoder checks
+that the payload's inferred field set equals the declared field set.
+
+To decode directly against a fixed Arrow schema, set `fixed_json_schema` to
+the JSON boolean `true` in `sources[].options` alongside `format` and `schema`.
+
+```json
+{
+  "format": "json",
+  "fixed_json_schema": true,
+  "schema": [
+    {"name": "id", "data_type": "int64", "nullable": false},
+    {"name": "label", "data_type": "string", "nullable": true}
+  ]
+}
+```
+
+The opt-in requires `"format": "json"` and a nonempty `options.schema` with
+unique field names. If `sources[].schema` is declared, project compilation
+requires it to match the same fields, types, nullability, and ordering.
+The wire format identity is
+`{"name": "json", "version": "1"}`.
+
+Each Kafka record value must contain at least one JSON object and is decoded
+independently within `max_batch_rows` and `max_batch_bytes`. Omitted nullable
+fields become null. Unknown fields and missing or null required fields fail
+decoding.
+JSON numbers for integer columns must use integer notation and fit the declared
+type. Record decode errors report the topic, partition, and offset.
+
+Project source bindings and Rust callers using `KafkaSourceFactory` can
+select this option. `KafkaSourceConfig::from_options` and direct `KafkaSource`
+constructors use the legacy decoder for `json`. Kafka sinks reject the option.
 
 ## TLS and SASL
 

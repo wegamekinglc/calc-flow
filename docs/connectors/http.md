@@ -91,10 +91,17 @@ needs an Authorization header. Bounded polling options also include
 `retry_backoff_ms`. TLS verification is enabled unless `insecure` is
 explicitly true.
 
-ETag and Last-Modified validators can suppress an unchanged response, but
-cannot seek historical endpoint representations. HTTP remains unreplayable;
-its output route should request `"delivery": "best_effort"`. The source
-does not provide an HTTP sink.
+The source returns a data batch as soon as it decodes the response.
+`poll_interval_ms` sets the earliest time for the next request, measured
+from when the batch is ready. Cancelling a poll during that wait preserves
+the deadline for the next poll. A `304 Not Modified` response waits one poll
+interval before emitting `Idle`. If that wait is cancelled, the next call
+finishes the pending wait and returns `Idle`.
+
+The source updates ETag and Last-Modified validators only after successfully
+decoding a response body. These validators can suppress unchanged responses.
+HTTP polling is unreplayable, so its output route should request
+`"delivery": "best_effort"`.
 
 See the [connector overview](README.md) for shared delivery, secret,
 and recovery rules.

@@ -7,11 +7,12 @@
 //! sink commits through Kafka transactions with a transactional ID
 //! derived from the pipeline and sink identity, never from secrets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use calc_flow::{
     ArrowFieldSpec, Batch, CalcFlowError, CompiledProjectSource, ConnectorError, ConnectorIdentity,
@@ -45,6 +46,8 @@ pub const IDENTITY_VERSION: &str = "2.0.0";
 
 /// How long one source poll waits before reporting idleness.
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
+
+const FIXED_JSON_SCHEMA_OPTION: &str = "fixed_json_schema";
 
 fn connector_identity() -> ConnectorIdentity {
     ConnectorIdentity::new("calc-flow-connectors", "kafka", IDENTITY_VERSION)
@@ -507,16 +510,15 @@ impl KafkaSourceConfig {
     /// Ready-message batching is configured through a compiled project source
     /// binding, which validates the graph and watermark policy.
     ///
+    /// `fixed_json_schema` is a factory option. Use [`KafkaSourceFactory`]
+    /// or a project source binding to select that decoder.
+    ///
     /// # Errors
     ///
     /// Returns [`CalcFlowError::InvalidArgument`] naming the offending
     /// option for a missing or malformed value or a batching limit above one.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
-        if message_limit(options)? > 1 {
-            return Err(ready_batch::option_error(
-                "values above 1 require a compiled project source binding",
-            ));
-        }
+        require_single_message_limit(options)?;
         Self::parse_options(options)
     }
 
@@ -592,20 +594,50 @@ impl KafkaSourceConfig {
     }
 }
 
-/// The prepared payload decoders, built once when a source opens so the
-/// protobuf descriptor pool loads exactly once per job.
+/// The payload decoder prepared once per source, including the exact JSON
+/// schema or the protobuf descriptor pool when selected.
 enum KafkaDecoder {
     Json(JsonLinesCodec),
+    FixedJson(SchemaRef),
     Csv(CsvCodec),
     Protobuf(ProtobufCodec),
     Custom(Arc<dyn FormatDecoder>),
 }
 
 impl KafkaDecoder {
+    fn prepare(
+        config: &KafkaSourceConfig,
+        decoders: &KafkaDecoderRegistry,
+        fixed_json_schema: Option<SchemaRef>,
+    ) -> Result<(SourceSchema, Self)> {
+        if let Some(schema) = fixed_json_schema {
+            return Ok((
+                SourceSchema::Exact(Arc::clone(&schema)),
+                Self::FixedJson(schema),
+            ));
+        }
+        let schema = if config.schema.is_empty() {
+            SourceSchema::DynamicOrUnknown
+        } else {
+            SourceSchema::Exact(schema_from_spec(&config.schema)?)
+        };
+        Ok((schema, config.decoder(decoders)?))
+    }
+
     fn decode(&self, payload: &[u8], config: &KafkaSourceConfig) -> Result<Batch> {
         let bounds = DecodeBounds::new(config.max_batch_rows, config.max_batch_bytes)?;
         match self {
             Self::Json(codec) => codec.decode(payload, &bounds, &config.schema),
+            Self::FixedJson(schema) => {
+                let record = crate::fixed_json::decode(
+                    payload,
+                    schema,
+                    usize::try_from(bounds.max_rows).unwrap_or(usize::MAX),
+                    usize::try_from(bounds.max_bytes).unwrap_or(usize::MAX),
+                )
+                .map_err(|detail| fail("decode", detail))?;
+                Batch::table(vec![record], calc_flow::BatchMetadata::default())
+            }
             Self::Csv(codec) => codec.decode(payload, &bounds, &config.schema),
             Self::Protobuf(codec) => codec.decode(payload, &bounds, &config.schema),
             Self::Custom(decoder) => decoder.decode(payload, &bounds, &config.schema),
@@ -746,22 +778,28 @@ impl KafkaSource {
         config: KafkaSourceConfig,
         decoders: &KafkaDecoderRegistry,
     ) -> Result<Self> {
-        Self::with_decoders_and_password(config, decoders, None, None)
+        Self::with_decoders_and_password(
+            KafkaSourceSettings {
+                config,
+                fixed_json_schema: None,
+                ready_batching: None,
+            },
+            decoders,
+            None,
+        )
     }
 
     fn with_decoders_and_password(
-        config: KafkaSourceConfig,
+        KafkaSourceSettings {
+            config,
+            fixed_json_schema,
+            ready_batching,
+        }: KafkaSourceSettings,
         decoders: &KafkaDecoderRegistry,
         password: Option<&SecretHandle>,
-        ready_batching: Option<ReadyBatching>,
     ) -> Result<Self> {
-        let schema = if config.schema.is_empty() {
-            SourceSchema::DynamicOrUnknown
-        } else {
-            SourceSchema::Exact(schema_from_spec(&config.schema)?)
-        };
         let bounds = DecodeBounds::new(config.max_batch_rows, config.max_batch_bytes)?;
-        let decoder = config.decoder(decoders)?;
+        let (schema, decoder) = KafkaDecoder::prepare(&config, decoders, fixed_json_schema)?;
         let mut client =
             kafka_client_config(&config.bootstrap_servers, &config.security, password)?;
         client.set("group.id", "calc-flow-kafka-source");
@@ -1125,6 +1163,12 @@ fn ensure_sink_format(format: KafkaFormat) -> Result<()> {
 
 /// Parses the sink payload format, rejecting the source-only codecs.
 fn parse_sink_format(options: &JsonMap) -> Result<KafkaFormat> {
+    if options.contains_key(FIXED_JSON_SCHEMA_OPTION) {
+        return Err(CalcFlowError::InvalidArgument {
+            field: FIXED_JSON_SCHEMA_OPTION.into(),
+            message: "option applies to Kafka sources only".into(),
+        });
+    }
     let format = KafkaFormat::parse(&required_string(options, "format")?)?;
     ensure_sink_format(format)?;
     Ok(format)
@@ -1264,6 +1308,44 @@ fn parse_kafka_schema(options: &JsonMap) -> Result<Vec<ArrowFieldSpec>> {
                 }
             })
         }
+    }
+}
+
+fn require_single_message_limit(options: &JsonMap) -> Result<()> {
+    if message_limit(options)? > 1 {
+        return Err(ready_batch::option_error(
+            "values above 1 require a compiled project source binding",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_fixed_json_schema(
+    options: &JsonMap,
+    config: &KafkaSourceConfig,
+) -> Result<Option<SchemaRef>> {
+    match options.get(FIXED_JSON_SCHEMA_OPTION) {
+        None | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => {
+            if !matches!(config.format, KafkaFormat::Json) {
+                return Err(CalcFlowError::InvalidArgument {
+                    field: FIXED_JSON_SCHEMA_OPTION.into(),
+                    message: "option requires the json payload format".into(),
+                });
+            }
+            let names: BTreeSet<_> = config.schema.iter().map(|field| &field.name).collect();
+            if names.is_empty() || names.len() != config.schema.len() {
+                return Err(CalcFlowError::InvalidArgument {
+                    field: "schema".into(),
+                    message: "fixed JSON requires a nonempty schema with unique field names".into(),
+                });
+            }
+            schema_from_spec(&config.schema).map(Some)
+        }
+        Some(_) => Err(CalcFlowError::InvalidArgument {
+            field: FIXED_JSON_SCHEMA_OPTION.into(),
+            message: "option must be a boolean".into(),
+        }),
     }
 }
 
@@ -2031,9 +2113,6 @@ impl StreamSink for OrdinaryKafkaSink {
     }
 }
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
-
 use calc_flow::{
     ConnectorCapabilities, ConnectorDescriptor, ConnectorFactories, ConnectorKind,
     ConnectorRegistry, ConnectorSinkFactory, ConnectorSourceFactory, DeliveryCapability,
@@ -2047,9 +2126,18 @@ use crate::{csv, json_lines};
 pub const KAFKA_CONNECTOR_VERSION: &str = IDENTITY_VERSION;
 
 /// Trusted source factory for the Kafka transport (feature `kafka`).
+///
+/// Set the boolean connector option `fixed_json_schema` to `true` to
+/// decode `json` payloads against a nonempty, explicit `schema` option.
 pub struct KafkaSourceFactory {
     descriptor: ConnectorDescriptor,
     decoders: KafkaDecoderRegistry,
+}
+
+struct KafkaSourceSettings {
+    config: KafkaSourceConfig,
+    fixed_json_schema: Option<SchemaRef>,
+    ready_batching: Option<ReadyBatching>,
 }
 
 impl KafkaSourceFactory {
@@ -2084,27 +2172,45 @@ impl KafkaSourceFactory {
         &self.decoders
     }
 
-    fn parse_source_options(
-        options: &JsonMap,
-    ) -> Result<(KafkaSourceConfig, Option<ReadyBatching>)> {
+    fn parse_source_options(options: &JsonMap) -> Result<KafkaSourceSettings> {
         let limit = message_limit(options)?;
         let config = KafkaSourceConfig::parse_options(options)?;
-        let batching = if limit > 1 {
+        let fixed_json_schema = parse_fixed_json_schema(options, &config)?;
+        let ready_batching = if limit > 1 {
             Some(ReadyBatching::new(&config, options, limit)?)
         } else {
             None
         };
-        Ok((config, batching))
+        Ok(KafkaSourceSettings {
+            config,
+            fixed_json_schema,
+            ready_batching,
+        })
     }
 
-    fn project_settings(
-        binding: &ProjectSourceBinding,
-    ) -> Result<(KafkaSourceConfig, Option<ReadyBatching>)> {
-        let (config, batching) = Self::parse_source_options(&binding.options)?;
-        if let Some(batching) = &batching {
+    fn project_settings(binding: &ProjectSourceBinding) -> Result<KafkaSourceSettings> {
+        let settings = Self::parse_source_options(&binding.options)?;
+        if let Some(batching) = &settings.ready_batching {
             batching.validate_binding(binding)?;
+        } else if let Some(schema) = &settings.fixed_json_schema
+            && !binding.schema.is_empty()
+            && schema_from_spec(&binding.schema)?.as_ref() != schema.as_ref()
+        {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "schema".into(),
+                message: "fixed JSON options.schema must match the source binding schema".into(),
+            });
         }
-        Ok((config, batching))
+        Ok(settings)
+    }
+
+    fn build_source(
+        &self,
+        settings: KafkaSourceSettings,
+        secrets: &dyn SecretResolver,
+    ) -> Result<KafkaSource> {
+        let password = settings.config.security.resolve_password(secrets)?;
+        KafkaSource::with_decoders_and_password(settings, &self.decoders, password.as_ref())
     }
 }
 
@@ -2129,8 +2235,8 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
         binding: &ProjectSourceBinding,
         may_coalesce: bool,
     ) -> Result<()> {
-        let (_, batching) = Self::project_settings(binding)?;
-        if batching.is_some() && !may_coalesce {
+        let settings = Self::project_settings(binding)?;
+        if settings.ready_batching.is_some() && !may_coalesce {
             return Err(ready_batch::option_error(
                 "requires row-local append expressions and disabled watermarks",
             ));
@@ -2143,14 +2249,19 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
         options: &JsonMap,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = KafkaSourceConfig::from_options(options)?;
-        let password = config.security.resolve_password(secrets)?;
-        Ok(Box::new(KafkaSource::with_decoders_and_password(
-            config,
-            &self.decoders,
-            password.as_ref(),
-            None,
-        )?))
+        require_single_message_limit(options)?;
+        let settings = Self::parse_source_options(options)?;
+        Ok(Box::new(self.build_source(settings, secrets)?))
+    }
+
+    async fn open_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Box<dyn StreamSource>> {
+        require_single_message_limit(&binding.options)?;
+        let settings = Self::project_settings(binding)?;
+        Ok(Box::new(self.build_source(settings, secrets)?))
     }
 
     async fn open_compiled_project_source(
@@ -2158,21 +2269,16 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
         project: CompiledProjectSource<'_>,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let (mut config, mut batching) = Self::project_settings(project.binding())?;
-        if let Some(batching) = &mut batching {
+        let mut settings = Self::project_settings(project.binding())?;
+        if let Some(batching) = &mut settings.ready_batching {
             let capabilities = project.capabilities();
-            config.max_batch_rows = config
+            settings.config.max_batch_rows = settings
+                .config
                 .max_batch_rows
                 .min(u64::try_from(capabilities.max_batch_rows).unwrap_or(u64::MAX));
             batching.set_ingress_byte_limit(capabilities.max_batch_bytes);
         }
-        let password = config.security.resolve_password(secrets)?;
-        Ok(Box::new(KafkaSource::with_decoders_and_password(
-            config,
-            &self.decoders,
-            password.as_ref(),
-            batching,
-        )?))
+        Ok(Box::new(self.build_source(settings, secrets)?))
     }
 }
 
@@ -2266,6 +2372,10 @@ fn kafka_connector_descriptor() -> ConnectorDescriptor {
             ("partitions".to_string(), serde_json::json!("array")),
             ("auto_offset_reset".to_string(), serde_json::json!("string")),
             ("format".to_string(), serde_json::json!("string")),
+            (
+                FIXED_JSON_SCHEMA_OPTION.to_string(),
+                serde_json::json!("boolean"),
+            ),
             ("descriptor_set".to_string(), serde_json::json!("string")),
             ("message".to_string(), serde_json::json!("string")),
             ("decoder".to_string(), serde_json::json!("object")),
@@ -2435,6 +2545,186 @@ mod tests {
         );
     }
 
+    fn fixed_json_source_options() -> JsonMap {
+        let mut options = source_options("json");
+        options.insert("fixed_json_schema".into(), Value::Bool(true));
+        options.insert(
+            "schema".into(),
+            serde_json::json!([
+                {"name": "id", "data_type": "int64", "nullable": false},
+                {"name": "label", "data_type": "string", "nullable": true},
+                {"name": "price", "data_type": "float64", "nullable": false}
+            ]),
+        );
+        options
+    }
+
+    fn test_source(factory: &KafkaSourceFactory, options: &JsonMap) -> KafkaSource {
+        factory
+            .build_source(
+                KafkaSourceFactory::parse_source_options(options).unwrap(),
+                &NoSecrets,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn fixed_json_schema_option_is_strict_and_source_only() {
+        let factory = KafkaSourceFactory::new();
+        let mut options = fixed_json_source_options();
+        calc_flow::validate_connector_options(factory.descriptor(), &options).unwrap();
+        factory.validate(&options).unwrap();
+
+        for value in [Value::Null, Value::from("true"), Value::from(1)] {
+            options.insert("fixed_json_schema".into(), value);
+            let error = factory.validate(&options).unwrap_err();
+            assert!(error.to_string().contains("fixed_json_schema"), "{error}");
+        }
+
+        options.insert("fixed_json_schema".into(), Value::Bool(true));
+        options.insert("format".into(), Value::from("csv"));
+        let error = factory.validate(&options).unwrap_err();
+        assert!(error.to_string().contains("fixed_json_schema"), "{error}");
+
+        let mut sink = sink_options("json");
+        for enabled in [true, false] {
+            sink.insert("fixed_json_schema".into(), Value::Bool(enabled));
+            let error = KafkaSinkFactory::new().validate(&sink).unwrap_err();
+            assert!(error.to_string().contains("fixed_json_schema"), "{error}");
+        }
+    }
+
+    #[test]
+    fn fixed_json_schema_requires_a_nonempty_unique_valid_schema() {
+        let factory = KafkaSourceFactory::new();
+        let mut options = fixed_json_source_options();
+        options.remove("schema");
+        let error = factory.validate(&options).unwrap_err();
+        assert!(error.to_string().contains("schema"), "{error}");
+
+        for schema in [
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!([{"name": "", "data_type": "int64"}]),
+            serde_json::json!([{"name": "id", "data_type": "unknown"}]),
+            serde_json::json!([
+                {"name": "id", "data_type": "int64"},
+                {"name": "id", "data_type": "string"}
+            ]),
+        ] {
+            options.insert("schema".into(), schema);
+            let error = factory.validate(&options).unwrap_err();
+            assert!(error.to_string().contains("schema"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_json_schema_is_opt_in_and_shares_the_source_schema() {
+        use arrow::array::{Float64Array, Int64Array};
+
+        let factory = KafkaSourceFactory::new();
+        let mut options = fixed_json_source_options();
+        let payload = br#"{"price":1.5,"id":9007199254740993}"#;
+        let source = test_source(&factory, &options);
+        let SourceSchema::Exact(schema) = source.capabilities().schema else {
+            panic!("fixed JSON needs an exact source schema");
+        };
+        let batch = source.decoder.decode(payload, &source.config).unwrap();
+        let table = batch.table_payload().unwrap();
+        assert!(Arc::ptr_eq(table.schema(), &schema));
+        let record = &table.batches()[0];
+        assert_eq!(record.num_rows(), 1);
+        assert_eq!(record.column(1).null_count(), 1);
+        assert_eq!(
+            record.column(0).as_any().downcast_ref::<Int64Array>(),
+            Some(&Int64Array::from(vec![9_007_199_254_740_993]))
+        );
+        assert_eq!(
+            record.column(2).as_any().downcast_ref::<Float64Array>(),
+            Some(&Float64Array::from(vec![1.5]))
+        );
+
+        for choice in [Some(Value::Bool(false)), None] {
+            if let Some(value) = choice {
+                options.insert("fixed_json_schema".into(), value);
+            } else {
+                options.remove("fixed_json_schema");
+            }
+            let legacy = test_source(&factory, &options);
+            let error = legacy.decoder.decode(payload, &legacy.config).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("payload fields do not match the explicit schema"),
+                "{error}"
+            );
+        }
+
+        options.remove("schema");
+        let inferred = test_source(&factory, &options);
+        assert!(matches!(
+            inferred.capabilities().schema,
+            SourceSchema::DynamicOrUnknown
+        ));
+        assert_eq!(
+            inferred
+                .decoder
+                .decode(payload, &inferred.config)
+                .unwrap()
+                .num_rows(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn fixed_json_schema_enforces_fields_numbers_and_decode_bounds() {
+        let factory = KafkaSourceFactory::new();
+        let mut options = fixed_json_source_options();
+        options.insert("max_batch_rows".into(), Value::from(2));
+        let source = test_source(&factory, &options);
+        for payload in [
+            r#"{"id":1,"price":1.5,"sentinel-field":0}"#,
+            r#"{"price":1.5}"#,
+            r#"{"id":null,"price":1.5}"#,
+            r#"{"id":1.5,"price":1.5}"#,
+            r#"{"id":1e0,"price":1}"#,
+            r#"{"id":-9223372036854775809,"price":1}"#,
+            r#"{"id":1,"price":1,}"#,
+            r#"{"id":1,"price":1.5,}"#,
+            "",
+        ] {
+            let error = source
+                .decoder
+                .decode(payload.as_bytes(), &source.config)
+                .unwrap_err();
+            assert!(!error.to_string().contains("sentinel-field"), "{error}");
+        }
+
+        let two_rows = br#"{"id":1,"price":1.5}
+{"id":2,"price":2.5,"label":null}"#;
+        let batch = source.decoder.decode(two_rows, &source.config).unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        let three_rows = br#"{"id":1,"price":1.5}
+{"id":2,"price":2.5}
+{"id":3,"price":3.5}"#;
+        let error = source
+            .decoder
+            .decode(three_rows, &source.config)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("batch row or byte limits"),
+            "{error}"
+        );
+
+        options.insert("max_batch_bytes".into(), Value::from(1));
+        let source = test_source(&factory, &options);
+        let error = source.decoder.decode(two_rows, &source.config).unwrap_err();
+        assert!(
+            error.to_string().contains("batch row or byte limits"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn decode_failures_carry_record_coordinates_without_payload() {
         let decoders = KafkaDecoderRegistry::default();
@@ -2450,6 +2740,21 @@ mod tests {
         assert!(message.contains("partition 3"), "{message}");
         assert!(message.contains("offset 42"), "{message}");
         assert!(!message.contains("sentinel-leak-marker"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn fixed_json_decode_errors_keep_coordinates_without_payloads() {
+        let source = test_source(&KafkaSourceFactory::new(), &fixed_json_source_options());
+        let error = source
+            .decoder
+            .decode(
+                br#"{"id":1,"price":2,"private-payload-key":0}"#,
+                &source.config,
+            )
+            .unwrap_err();
+        let message = decode_failure(&source.config.topic, 3, 42, error).to_string();
+        assert!(message.contains("partition 3 offset 42"), "{message}");
+        assert!(!message.contains("private-payload-key"), "{message}");
     }
 
     #[test]
@@ -2947,6 +3252,18 @@ mod tests {
         let mut public_config = KafkaSinkConfig::from_options(&sink_options("json")).unwrap();
         public_config.security.protocol = KafkaSecurityProtocol::SaslSsl;
         assert!(OrdinaryKafkaSink::new(public_config).is_err());
+    }
+
+    struct NoSecrets;
+
+    impl SecretResolver for NoSecrets {
+        fn has_reference(&self, _reference: &SecretReference) -> Option<bool> {
+            Some(false)
+        }
+
+        fn resolve(&self, _reference: &SecretReference) -> Result<SecretHandle> {
+            unreachable!("plaintext must not resolve a password")
+        }
     }
 
     struct PasswordResolver;
