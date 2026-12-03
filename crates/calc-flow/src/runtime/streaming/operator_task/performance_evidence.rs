@@ -1459,10 +1459,8 @@ async fn runner_arm(
     let sink_id = plan.sink_binding_ids()[0].to_owned();
     let source = SourceBinding::new(source).with_watermark_policy(WatermarkPolicy::SourceProvided);
     let sources = BTreeMap::from([(source_id, source)]);
-    let sinks = BTreeMap::from([(
-        sink_id,
-        vec![SinkBinding::ordinary("checkpoint-v4-sink", sink.clone()).unwrap()],
-    )]);
+    let sink_binding = SinkBinding::ordinary("checkpoint-v4-sink", sink.clone()).unwrap();
+    let sinks = BTreeMap::from([(sink_id, vec![sink_binding])]);
     let config = StreamRuntimeConfig {
         checkpointing,
         checkpoint_interval: Duration::from_millis(checkpoint_ms),
