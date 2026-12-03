@@ -292,13 +292,13 @@ impl StreamSource for FixedWebSocket {
             };
             let read = read_record(socket, &self.schema, &self.settings);
             let result = match self.pending.deadline {
-                Some(deadline) => match timeout_at(deadline, read).await {
-                    Ok(result) => result,
-                    Err(_) => {
+                Some(deadline) => {
+                    let Ok(result) = timeout_at(deadline, read).await else {
                         let batches = self.pending.take();
                         return self.emit(batches);
-                    }
-                },
+                    };
+                    result
+                }
                 None => read.await,
             };
             match result {
