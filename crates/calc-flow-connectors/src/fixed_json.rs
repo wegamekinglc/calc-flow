@@ -33,7 +33,13 @@ pub(crate) fn decode(
         .any(|field| field.data_type().is_integer())
         && may_need_integer_validation(payload)
     {
-        validate_integer_tokens(payload, schema, record.num_rows())?;
+        validate_integer_tokens(payload, schema)?;
+    } else {
+        // Arrow's strict mode checks the schema, but accepts some invalid JSON
+        // syntax such as missing and trailing commas. Check syntax without a DOM.
+        for row in serde_json::Deserializer::from_slice(payload).into_iter::<&RawValue>() {
+            row.map_err(|_| "invalid NDJSON")?;
+        }
     }
     Ok(record)
 }
@@ -57,18 +63,14 @@ fn may_need_integer_validation(payload: &[u8]) -> bool {
     false
 }
 
-fn validate_integer_tokens(
-    payload: &[u8],
-    schema: &SchemaRef,
-    row_count: usize,
-) -> Result<(), &'static str> {
+fn validate_integer_tokens(payload: &[u8], schema: &SchemaRef) -> Result<(), &'static str> {
     let rows =
         serde_json::Deserializer::from_slice(payload).into_iter::<BTreeMap<String, &RawValue>>();
     let integers = schema
         .fields()
         .iter()
         .filter(|field| field.data_type().is_integer());
-    for row in rows.take(row_count) {
+    for row in rows {
         let row = row.map_err(|_| "invalid NDJSON")?;
         for field in integers.clone() {
             if let Some(value) = row.get(field.name())
@@ -79,6 +81,35 @@ fn validate_integer_tokens(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{Field, Schema};
+
+    use super::*;
+
+    #[test]
+    fn exact_decode_rejects_malformed_json_with_or_without_integer_checks() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        for malformed in [
+            br#"{"id":1,}"#.as_slice(),
+            br#"{"id":1 "label":"one"}"#,
+            br#"{"id":1,,"label":"one"}"#,
+            br#"{"id":1,"label":".",}"#,
+        ] {
+            assert!(
+                decode(malformed, &schema, 2, 4096).is_err(),
+                "{malformed:?}"
+            );
+        }
+        assert!(decode(br#"{"id":1,"label":"text,}"}"#, &schema, 2, 4096).is_ok());
+    }
 }
 
 fn integer_token_fits(value: &str, data_type: &DataType) -> bool {
