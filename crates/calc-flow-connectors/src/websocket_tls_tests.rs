@@ -17,6 +17,7 @@ async fn tls_default_rejects_untrusted_websocket_server() {
     let result = bounded(Box::pin(connect_websocket(
         &format!("wss://localhost:{port}"),
         false,
+        None,
     )))
     .await;
     let accepted = bounded(peer).await.unwrap();
@@ -32,6 +33,7 @@ async fn tls_explicit_insecure_accepts_untrusted_websocket_server() {
     let result = bounded(Box::pin(connect_websocket(
         &format!("wss://localhost:{port}"),
         true,
+        Some(tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()),
     )))
     .await;
     let accepted = bounded(peer).await.unwrap();
@@ -70,6 +72,7 @@ async fn tls_configuration_keeps_plain_websocket_support() {
     let result = bounded(Box::pin(connect_websocket(
         &format!("ws://localhost:{port}"),
         false,
+        None,
     )))
     .await;
     let accepted = bounded(peer).await.unwrap();
