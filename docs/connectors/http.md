@@ -43,9 +43,8 @@ format. Validators do not make historical representations replayable.
 The calculation uses `cf.table_input`, `pipe(order_totals)`, overloaded
 arithmetic/comparison, and `with_columns` → `filter` → `select`, then exports
 with `Program.to_project()`. The JSON decoder infers fields in
-name order: `id`, `price`, `quantity`. Its declared schema follows that order;
-there is no transport option to override the inferred JSON schema. Quantity
-is `int64` and is explicitly cast to `float64` before multiplication.
+name order (`id`, `price`, `quantity`). The declared schema follows that order.
+Quantity is `int64` and is explicitly cast to `float64` before multiplication.
 
 The native connector has no sink direction; this example writes its result
 through the file connector. Output files and temporary checkpoints are
@@ -95,6 +94,35 @@ ETag and Last-Modified validators can suppress an unchanged response, but
 cannot seek historical endpoint representations. HTTP remains unreplayable;
 its output route should request `"delivery": "best_effort"`. The source
 does not provide an HTTP sink.
+
+### Fixed-schema NDJSON
+
+By default, HTTP infers the schema from each response, including when the
+project binding declares a schema. To decode against that declaration, add
+`"fixed_json_schema": true` to the source's `options` and declare its fields
+in `sources[].schema`. The following fragment shows both members of the same
+source binding. Keep the other binding members and options from above.
+
+```json
+{
+  "options": {"fixed_json_schema": true},
+  "schema": [
+    {"name": "id", "data_type": "int64", "nullable": true},
+    {"name": "price", "data_type": "float64", "nullable": true},
+    {"name": "quantity", "data_type": "int64", "nullable": true}
+  ]
+}
+```
+
+The flag accepts only JSON booleans. Omit it or set it to `false` to use
+inference. With the flag enabled, the source requires a nonempty schema with
+unique field names and validates it before opening. It decodes each changed
+response as NDJSON using the declared field order, Arrow types, and
+nullability. Unexpected fields and records that fail schema validation cause
+a decode error. `max_batch_rows` still limits decoded rows, and
+`max_response_bytes` limits both the response body and decoded Arrow memory.
+The Rust `http` Cargo feature includes the fixed decoder. Python wheels built
+with `connector-http` expose the same project binding option.
 
 See the [connector overview](README.md) for shared delivery, secret,
 and recovery rules.

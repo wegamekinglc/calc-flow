@@ -6,18 +6,20 @@
 //! verification is on by default — `insecure` must be set explicitly
 //! and emits a warning. Authorization headers and credentialed URLs
 //! never enter errors, logs, or cursor payloads.
+//! Project source bindings can opt into decoding NDJSON with their declared
+//! Arrow schema by setting `fixed_json_schema` to `true`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use calc_flow::{
-    Batch, BatchMetadata, CalcFlowError, ConnectorCapabilities, ConnectorDescriptor,
-    ConnectorError, ConnectorFactories, ConnectorIdentity, ConnectorKind, ConnectorOperation,
-    ConnectorRegistry, ConnectorSinkFactory, ConnectorSourceFactory, Cursor, DeliveryCapability,
-    FormatDecoder, FormatIdentity, JsonMap, Result, SecretHandle, SecretReference, SecretResolver,
-    SecretResolverKind, SourceCapabilities, SourceEvent, SourceSchema, StreamSource,
-    TransactionSupport, WatermarkSupport,
+    ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, ConnectorCapabilities,
+    ConnectorDescriptor, ConnectorError, ConnectorFactories, ConnectorIdentity, ConnectorKind,
+    ConnectorOperation, ConnectorRegistry, ConnectorSinkFactory, ConnectorSourceFactory, Cursor,
+    DeliveryCapability, FormatDecoder, FormatIdentity, JsonMap, ProjectSourceBinding, Result,
+    SecretHandle, SecretReference, SecretResolver, SecretResolverKind, SourceCapabilities,
+    SourceEvent, SourceSchema, StreamSource, TransactionSupport, WatermarkSupport,
 };
 use serde_json::Value;
 
@@ -38,6 +40,36 @@ fn fail(operation: &str, detail: &str) -> CalcFlowError {
         ConnectorOperation::new(operation).expect("operation name is non-empty"),
         detail,
     ))
+}
+
+fn fixed_json_enabled(options: &JsonMap) -> Result<bool> {
+    match options.get("fixed_json_schema") {
+        None => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        Some(_) => Err(CalcFlowError::InvalidArgument {
+            field: "fixed_json_schema".into(),
+            message: "option must be a boolean".into(),
+        }),
+    }
+}
+
+fn source_schema(options: &JsonMap, fields: &[ArrowFieldSpec]) -> Result<SourceSchema> {
+    if !fixed_json_enabled(options)? {
+        return Ok(SourceSchema::DynamicOrUnknown);
+    }
+    let names: BTreeSet<_> = fields.iter().map(|field| &field.name).collect();
+    if names.is_empty() || names.len() != fields.len() {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "sources[].schema".into(),
+            message: "fixed_json_schema requires a nonempty schema with unique field names".into(),
+        });
+    }
+    crate::arrow_schema::schema_from_spec(fields)
+        .map(SourceSchema::Exact)
+        .map_err(|_| CalcFlowError::InvalidArgument {
+            field: "sources[].schema".into(),
+            message: "schema fields must have nonempty names and supported Arrow types".into(),
+        })
 }
 
 /// Resolves the `HTTP` endpoint URL from a secret reference.
@@ -153,12 +185,16 @@ pub struct HttpSource {
 }
 
 impl HttpSource {
-    /// Builds the source; TLS verification defaults to on.
+    /// Builds a source that infers its schema. TLS verification defaults to on.
     ///
     /// # Errors
     ///
     /// Returns the client construction error.
     pub fn new(config: HttpSourceConfig) -> Result<Self> {
+        Self::new_with_schema(config, SourceSchema::DynamicOrUnknown)
+    }
+
+    fn new_with_schema(config: HttpSourceConfig, schema: SourceSchema) -> Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(config.timeout);
         if config.insecure {
             builder = builder.danger_accept_invalid_certs(true);
@@ -171,7 +207,7 @@ impl HttpSource {
             delivery: calc_flow::SourceDeliveryCapability::Lossy,
             max_batch_rows: usize::try_from(config.max_batch_rows).unwrap_or(usize::MAX),
             max_batch_bytes: usize::try_from(config.max_response_bytes).unwrap_or(usize::MAX),
-            schema: SourceSchema::DynamicOrUnknown,
+            schema,
             native_watermarks: calc_flow::NativeWatermarkCapability::NeverEmits,
         };
         Ok(Self {
@@ -342,12 +378,7 @@ impl HttpSource {
     }
 
     fn decode_body(&mut self, body: &[u8]) -> Result<Batch> {
-        let codec = JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?;
-        let bounds = calc_flow::DecodeBounds::new(
-            self.config.max_batch_rows,
-            self.config.max_response_bytes,
-        )?;
-        let batch = codec.decode(body, &bounds, &[])?;
+        let batch = self.decode_document(body)?;
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -355,6 +386,30 @@ impl HttpSource {
         let metadata = BatchMetadata::new("http", self.sequence, BTreeMap::new())
             .map_err(|error| fail("poll", &error.to_string()))?;
         Ok(batch.with_metadata(metadata))
+    }
+
+    fn decode_document(&self, body: &[u8]) -> Result<Batch> {
+        if let SourceSchema::Exact(schema) = &self.capabilities.schema {
+            let record = crate::fixed_json::decode(
+                body,
+                schema,
+                self.capabilities.max_batch_rows,
+                self.capabilities.max_batch_bytes,
+            )
+            .map_err(|detail| fail("decode", detail))?;
+            return Batch::table(vec![record], BatchMetadata::default());
+        }
+        let codec = JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?;
+        let bounds = calc_flow::DecodeBounds::new(
+            self.config.max_batch_rows,
+            self.config.max_response_bytes,
+        )?;
+        codec.decode(body, &bounds, &[]).map_err(|_| {
+            fail(
+                "decode",
+                "HTTP response is invalid NDJSON or exceeds batch limits",
+            )
+        })
     }
 
     fn cursor_from_state(&self) -> Result<Cursor> {
@@ -433,6 +488,20 @@ impl HttpSourceFactory {
             descriptor: http_connector_descriptor(),
         }
     }
+
+    fn open_source(
+        options: &JsonMap,
+        schema: SourceSchema,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Box<dyn StreamSource>> {
+        let config = HttpSourceConfig::from_options(options)?;
+        let endpoint_url = resolve_http_url(secrets, "url")?;
+        let authorization = resolve_auth_header(secrets, "authorization")?;
+        Ok(Box::new(
+            HttpSource::new_with_schema(config, schema)?
+                .with_credentials(endpoint_url, authorization),
+        ))
+    }
 }
 
 impl Default for HttpSourceFactory {
@@ -448,11 +517,21 @@ impl ConnectorSourceFactory for HttpSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
+        fixed_json_enabled(options)?;
         HttpSourceConfig::from_options(options).map(drop)
     }
 
+    fn validate_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        _may_coalesce: bool,
+    ) -> Result<()> {
+        source_schema(&binding.options, &binding.schema)?;
+        HttpSourceConfig::from_options(&binding.options).map(drop)
+    }
+
     fn capabilities(&self, options: &JsonMap) -> Result<ConnectorCapabilities> {
-        HttpSourceConfig::from_options(options)?;
+        self.validate(options)?;
         Ok(self.descriptor.capabilities)
     }
 
@@ -461,12 +540,16 @@ impl ConnectorSourceFactory for HttpSourceFactory {
         options: &JsonMap,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = HttpSourceConfig::from_options(options)?;
-        let endpoint_url = resolve_http_url(secrets, "url")?;
-        let authorization = resolve_auth_header(secrets, "authorization")?;
-        Ok(Box::new(
-            HttpSource::new(config)?.with_credentials(endpoint_url, authorization),
-        ))
+        Self::open_source(options, source_schema(options, &[])?, secrets)
+    }
+
+    async fn open_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Box<dyn StreamSource>> {
+        let schema = source_schema(&binding.options, &binding.schema)?;
+        Self::open_source(&binding.options, schema, secrets)
     }
 }
 
@@ -535,6 +618,10 @@ fn http_connector_descriptor() -> ConnectorDescriptor {
             ("retry_backoff_ms".to_string(), serde_json::json!("u64")),
             ("insecure".to_string(), serde_json::json!("boolean")),
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
+            (
+                "fixed_json_schema".to_string(),
+                serde_json::json!("boolean"),
+            ),
         ]),
         secret_slots: ["url".to_string(), "authorization".to_string()]
             .into_iter()
@@ -554,4 +641,267 @@ pub fn register_http_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
         http_connector_descriptor(),
         ConnectorFactories::source_only(std::sync::Arc::new(HttpSourceFactory::new())),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use serde_json::json;
+    use tokio::{
+        io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+        net::TcpListener,
+        task::JoinHandle,
+    };
+
+    use super::*;
+
+    fn binding() -> ProjectSourceBinding {
+        serde_json::from_value(json!({
+            "binding": "input",
+            "connector": {
+                "provider": "calc-flow-connectors", "name": "http", "version": "2.0.0"
+            },
+            "schema": [
+                {"name": "label", "data_type": "string", "nullable": true},
+                {"name": "id", "data_type": "int32", "nullable": false}
+            ],
+            "options": {
+                "fixed_json_schema": true, "poll_interval_ms": 1, "timeout_seconds": 2,
+                "retry_backoff_ms": 1, "max_retries": 1
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn project_validation_requires_a_boolean_flag_and_unique_declared_fields() {
+        let factory = HttpSourceFactory::new();
+        let mut binding = binding();
+        factory.validate_project_source(&binding, false).unwrap();
+        for malformed in [json!("private-option-value"), Value::Null] {
+            binding
+                .options
+                .insert("fixed_json_schema".into(), malformed);
+            let error = factory
+                .validate_project_source(&binding, false)
+                .unwrap_err();
+            assert!(error.to_string().contains("fixed_json_schema"));
+            assert!(!error.to_string().contains("private-option-value"));
+        }
+        binding
+            .options
+            .insert("fixed_json_schema".into(), json!(true));
+        binding.schema[1].name = binding.schema[0].name.clone();
+        let error = factory
+            .validate_project_source(&binding, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("unique"));
+        binding.schema.clear();
+        let error = factory
+            .validate_project_source(&binding, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("sources[].schema"));
+    }
+
+    #[tokio::test]
+    async fn invalid_fixed_bindings_fail_before_resolving_secrets() {
+        struct UnreachableResolver;
+        impl SecretResolver for UnreachableResolver {
+            fn resolve(&self, _: &SecretReference) -> Result<SecretHandle> {
+                panic!("invalid bindings must fail before resolving secrets");
+            }
+        }
+
+        let factory = HttpSourceFactory::new();
+        let mut binding = binding();
+        assert!(
+            factory
+                .open(&binding.options, &UnreachableResolver)
+                .await
+                .is_err()
+        );
+        binding.schema.clear();
+        assert!(
+            factory
+                .open_project_source(&binding, &UnreachableResolver)
+                .await
+                .is_err()
+        );
+    }
+
+    struct Endpoint(String);
+
+    impl SecretResolver for Endpoint {
+        fn resolve(&self, reference: &SecretReference) -> Result<SecretHandle> {
+            match reference.key.as_str() {
+                "url" => Ok(SecretHandle::from_bytes(self.0.as_bytes())),
+                "authorization" => Ok(SecretHandle::from_bytes(b"Bearer private-test-token")),
+                _ => panic!("unexpected secret slot"),
+            }
+        }
+    }
+
+    async fn serve(
+        polls: Vec<(Option<&'static str>, &'static str, &'static str)>,
+    ) -> (Endpoint, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint(format!(
+            "http://{}/private-path",
+            listener.local_addr().unwrap()
+        ));
+        let server = tokio::spawn(async move {
+            for (etag, status_and_headers, body) in polls {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+                }
+                let request = request.to_ascii_lowercase();
+                assert!(request.contains("\r\nauthorization: bearer private-test-token\r\n"));
+                assert_eq!(
+                    request
+                        .lines()
+                        .find_map(|line| line.strip_prefix("if-none-match: ")),
+                    etag
+                );
+                let response = format!(
+                    "HTTP/1.1 {status_and_headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        (endpoint, server)
+    }
+
+    #[tokio::test]
+    async fn fixed_project_polls_emit_the_declared_schema_with_conditional_retry() {
+        let (endpoint, server) = serve(vec![
+            (None, "503 Service Unavailable", ""),
+            (None, "200 OK\r\nETag: \"v1\"", r#"{"id":1,"label":"one"}"#),
+            (Some("\"v1\""), "304 Not Modified", ""),
+            (Some("\"v1\""), "200 OK\r\nETag: \"v2\"", r#"{"id":2}"#),
+            (
+                Some("\"v2\""),
+                "200 OK",
+                r#"{"id":3,"private-payload-key":4}"#,
+            ),
+        ])
+        .await;
+        let mut source = HttpSourceFactory::new()
+            .open_project_source(&binding(), &endpoint)
+            .await
+            .unwrap();
+        let SourceSchema::Exact(schema) = source.capabilities().schema else {
+            panic!("fixed HTTP must advertise an exact schema before polling");
+        };
+        assert_eq!(
+            schema.as_ref(),
+            &Schema::new(vec![
+                Field::new("label", DataType::Utf8, true),
+                Field::new("id", DataType::Int32, false),
+            ])
+        );
+        source.open(None).await.unwrap();
+        for (sequence, etag, null_count) in [(1, "\"v1\"", 0), (2, "\"v2\"", 1)] {
+            if sequence == 2 {
+                assert!(matches!(
+                    source.next().await.unwrap(),
+                    Some(SourceEvent::Idle)
+                ));
+            }
+            let Some(SourceEvent::Data { batch, cursor }) = source.next().await.unwrap() else {
+                panic!("expected one data event per changed response");
+            };
+            let record = &batch.table_payload().unwrap().batches()[0];
+            assert_eq!(record.schema(), schema);
+            assert_eq!(record.column(0).null_count(), null_count);
+            assert_eq!(cursor.payload()["sequence"], json!(sequence));
+            assert_eq!(cursor.payload()["etag"], json!(etag));
+        }
+        let error = source.next().await.unwrap_err().to_string();
+        assert!(error.contains("does not conform to the declared schema"));
+        for secret in ["private-payload-key", "private-test-token", "private-path"] {
+            assert!(!error.contains(secret));
+        }
+        let SourceSchema::Exact(after_poll) = source.capabilities().schema else {
+            panic!("fixed HTTP must retain its exact schema");
+        };
+        assert!(Arc::ptr_eq(&schema, &after_poll));
+        source.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_infers_by_default_even_with_a_project_schema() {
+        let (endpoint, server) = serve(vec![
+            (None, "200 OK", r#"{"label":"one","id":1}"#),
+            (None, "200 OK", r#"["private-payload-value"]"#),
+            (None, "200 OK", r#"{"label":"two","id":2}"#),
+            (None, "200 OK", r#"["private-payload-value"]"#),
+        ])
+        .await;
+        let factory = HttpSourceFactory::new();
+        let mut binding = binding();
+        for setting in [None, Some(json!(false))] {
+            binding.options.remove("fixed_json_schema");
+            if let Some(setting) = setting {
+                binding.options.insert("fixed_json_schema".into(), setting);
+            }
+            factory.validate_project_source(&binding, false).unwrap();
+            let mut source = factory
+                .open_project_source(&binding, &endpoint)
+                .await
+                .unwrap();
+            assert!(matches!(
+                source.capabilities().schema,
+                SourceSchema::DynamicOrUnknown
+            ));
+            source.open(None).await.unwrap();
+            let Some(SourceEvent::Data { batch, .. }) = source.next().await.unwrap() else {
+                panic!("expected data");
+            };
+            let schema = batch.table_payload().unwrap().schema();
+            assert_eq!(schema.field(0).name(), "id");
+            assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+            assert_eq!(schema.field(1).name(), "label");
+            let error = source.next().await.unwrap_err().to_string();
+            assert!(error.contains("HTTP response is invalid NDJSON"));
+            assert!(!error.contains("private-payload-value"));
+            source.close().await.unwrap();
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixed_http_enforces_transport_bytes_and_decoded_rows_and_bytes() {
+        let mut binding = binding();
+        let factory = HttpSourceFactory::new();
+        for (rows, bytes, body, detail) in [
+            (2, 4, r#"{"id":1}"#, "response body"),
+            (1, 4096, "{\"id\":1}\n{\"id\":2}\n", "decoded frame exceeds"),
+            (2, 32, r#"{"id":1}"#, "decoded frame exceeds"),
+        ] {
+            binding.options.insert("max_batch_rows".into(), json!(rows));
+            binding
+                .options
+                .insert("max_response_bytes".into(), json!(bytes));
+            let (endpoint, server) = serve(vec![(None, "200 OK", body)]).await;
+            let mut source = factory
+                .open_project_source(&binding, &endpoint)
+                .await
+                .unwrap();
+            assert_eq!(source.capabilities().max_batch_rows, rows);
+            assert_eq!(source.capabilities().max_batch_bytes, bytes);
+            source.open(None).await.unwrap();
+            let error = source.next().await.unwrap_err();
+            assert!(error.to_string().contains(detail), "{error}");
+            source.close().await.unwrap();
+            server.await.unwrap();
+        }
+    }
 }
