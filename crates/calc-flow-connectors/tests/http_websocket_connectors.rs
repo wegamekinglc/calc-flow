@@ -451,14 +451,18 @@ fn url_redaction_truncates_errors() {
 }
 
 mod http_polling {
-    use std::collections::BTreeMap;
+    use std::future::Future;
     use std::time::Duration;
 
-    use calc_flow::{CalcFlowError, ConnectorSourceFactory as _, SourceEvent};
+    use arrow::datatypes::DataType;
+    use calc_flow::{
+        CalcFlowError, ConnectorSourceFactory as _, ProjectSourceBinding, SourceEvent, StreamSource,
+    };
     use calc_flow_connectors::http::{HttpSource, HttpSourceConfig, HttpSourceFactory};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
     use tokio::time::{Instant, timeout};
 
     use super::{Endpoint, http_options};
@@ -466,6 +470,9 @@ mod http_polling {
     const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(10);
     const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
     const HTTP_BODY: &[u8] = b"{\"value\":1}\n";
+    const INVALID_BODY: &[u8] = br#"["private-payload-value"]"#;
+    const FIRST_VALIDATORS: (&str, &str) = ("\"v1\"", LAST_MODIFIED);
+    const NEXT_VALIDATORS: (&str, &str) = ("\"v2\"", "Thu, 22 Oct 2015 07:28:00 GMT");
 
     async fn accept_http_request(listener: &TcpListener) -> (TcpStream, String) {
         let (socket, _) = listener.accept().await.expect("accepts HTTP connection");
@@ -490,10 +497,14 @@ mod http_polling {
         (header("If-None-Match"), header("If-Modified-Since"))
     }
 
-    async fn write_http_data_headers(socket: &mut TcpStream, content_length: usize) {
+    async fn write_http_data_headers(
+        socket: &mut TcpStream,
+        content_length: usize,
+        (etag, last_modified): (&str, &str),
+    ) {
         let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nETag: \"v1\"\r\n\
-             Last-Modified: {LAST_MODIFIED}\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nETag: {etag}\r\n\
+             Last-Modified: {last_modified}\r\nConnection: close\r\n\r\n"
         );
         socket
             .write_all(headers.as_bytes())
@@ -501,18 +512,73 @@ mod http_polling {
             .expect("writes response headers");
     }
 
+    async fn open_project_http_source(
+        endpoint: &Endpoint,
+        fixed_json_schema: bool,
+        poll_interval_ms: u64,
+    ) -> Box<dyn StreamSource> {
+        let mut binding: ProjectSourceBinding = serde_json::from_value(json!({
+            "binding": "input",
+            "connector": {
+                "provider": "calc-flow-connectors", "name": "http", "version": "2.0.0"
+            },
+            "schema": [{"name": "value", "data_type": "int32", "nullable": false}],
+            "options": {"poll_interval_ms": poll_interval_ms}
+        }))
+        .expect("parses the project source");
+        if fixed_json_schema {
+            binding
+                .options
+                .insert("fixed_json_schema".into(), json!(true));
+        }
+        let mut source = HttpSourceFactory::new()
+            .open_project_source(&binding, endpoint)
+            .await
+            .expect("factory opens the project source");
+        source.open(None).await.expect("source opens");
+        source
+    }
+
+    fn assert_http_data(
+        event: Option<SourceEvent>,
+        value_type: &DataType,
+        sequence: u64,
+        (etag, last_modified): (&str, &str),
+    ) {
+        let Some(SourceEvent::Data { batch, cursor }) = event else {
+            panic!("200 must produce data");
+        };
+        assert_eq!(batch.num_rows(), 1);
+        let schema = batch.table_payload().expect("table data").schema();
+        assert_eq!(schema.field(0).data_type(), value_type);
+        assert_eq!(batch.metadata().sequence(), sequence);
+        assert_eq!(cursor.order(), &sequence.to_be_bytes());
+        assert_eq!(cursor.payload()["sequence"], json!(sequence));
+        assert_eq!(cursor.payload()["etag"], json!(etag));
+        assert_eq!(cursor.payload()["last_modified"], json!(last_modified));
+    }
+
     #[tokio::test]
     async fn registered_http_source_delivers_data_before_waiting_for_next_poll() {
+        assert_paced_http_polling(false, &DataType::Int64).await;
+    }
+
+    #[tokio::test]
+    async fn fixed_http_source_delivers_data_before_waiting_for_next_poll() {
+        assert_paced_http_polling(true, &DataType::Int32).await;
+    }
+
+    async fn assert_paced_http_polling(fixed_json_schema: bool, value_type: &DataType) {
         let poll_interval_ms = 2_000;
         let poll_interval = Duration::from_millis(poll_interval_ms);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let address = listener.local_addr().expect("address");
-        let (sent_not_modified, not_modified_sent) = tokio::sync::oneshot::channel();
+        let (sent_not_modified, not_modified_sent) = oneshot::channel();
         let server = tokio::spawn(async move {
             let validators = (Some("\"v1\""), Some(LAST_MODIFIED));
             let (mut first, request) = accept_http_request(&listener).await;
             assert_eq!(request_validators(&request), (None, None));
-            write_http_data_headers(&mut first, HTTP_BODY.len()).await;
+            write_http_data_headers(&mut first, HTTP_BODY.len(), FIRST_VALIDATORS).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             let sent_body_at = Instant::now();
             first.write_all(HTTP_BODY).await.expect("writes body");
@@ -535,30 +601,19 @@ mod http_polling {
             let (mut third, request) = accept_http_request(&listener).await;
             assert!(sent_304_at.elapsed() >= poll_interval);
             assert_eq!(request_validators(&request), validators);
-            write_http_data_headers(&mut third, HTTP_BODY.len()).await;
+            write_http_data_headers(&mut third, HTTP_BODY.len(), NEXT_VALIDATORS).await;
             third.write_all(HTTP_BODY).await.expect("writes body");
             sent_304_at
         });
 
-        let options = BTreeMap::from([("poll_interval_ms".into(), json!(poll_interval_ms))]);
-        let mut source = HttpSourceFactory::new()
-            .open(&options, &Endpoint(format!("http://{address}/events")))
-            .await
-            .expect("factory opens");
-        source.open(None).await.expect("source opens");
-
-        let Some(SourceEvent::Data { batch, cursor }) = timeout(poll_interval / 2, source.next())
+        let endpoint = Endpoint(format!("http://{address}/events"));
+        let mut source =
+            open_project_http_source(&endpoint, fixed_json_schema, poll_interval_ms).await;
+        let first_data = timeout(poll_interval / 2, source.next())
             .await
             .expect("data arrives before the poll interval")
-            .expect("reads 200")
-        else {
-            panic!("200 must produce data");
-        };
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(batch.metadata().sequence(), 1);
-        assert_eq!(cursor.order(), &1_u64.to_be_bytes());
-        assert_eq!(cursor.payload()["etag"], json!("\"v1\""));
-        assert_eq!(cursor.payload()["last_modified"], json!(LAST_MODIFIED));
+            .expect("reads 200");
+        assert_http_data(first_data, value_type, 1, FIRST_VALIDATORS);
 
         assert!(
             timeout(poll_interval / 2, source.next()).await.is_err(),
@@ -582,31 +637,119 @@ mod http_polling {
             .await
             .expect("polling after Idle adds no extra interval")
             .expect("reads the next 200");
-        let Some(SourceEvent::Data { cursor, .. }) = event else {
-            panic!("the next 200 must produce data");
-        };
-        assert_eq!(cursor.payload()["sequence"], json!(2));
+        assert_http_data(event, value_type, 2, NEXT_VALIDATORS);
         source.close().await.expect("closes");
         let sent_304_at = server.await.expect("server joins");
         assert!(idle_at.duration_since(sent_304_at) >= poll_interval);
     }
 
+    async fn cancel_after_partial_body(
+        next_event: impl Future<Output = calc_flow::Result<Option<SourceEvent>>>,
+        partial_sent: oneshot::Receiver<()>,
+    ) {
+        let mut read = std::pin::pin!(next_event);
+        tokio::select! {
+            _ = &mut read => panic!("a partial body must keep the poll pending"),
+            result = timeout(HTTP_TEST_TIMEOUT, partial_sent) => {
+                result.expect("server sends partial body").expect("sender is live");
+            }
+        }
+        assert!(
+            timeout(Duration::from_millis(100), &mut read)
+                .await
+                .is_err(),
+            "cancels while the rest of the response body is pending"
+        );
+    }
+
     #[tokio::test]
-    async fn http_source_with_secrets_commits_validators_after_body_decode() {
-        const INVALID_BODY: &[u8] = br#"["private-payload-value"]"#;
+    async fn inferred_http_source_retries_same_etag_after_cancelled_and_bad_bodies() {
+        assert_http_retries_same_etag(false, &DataType::Int64).await;
+    }
+
+    #[tokio::test]
+    async fn fixed_http_source_retries_same_etag_after_cancelled_and_bad_bodies() {
+        assert_http_retries_same_etag(true, &DataType::Int32).await;
+    }
+
+    async fn assert_http_retries_same_etag(fixed_json_schema: bool, value_type: &DataType) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let address = listener.local_addr().expect("address");
-        let (sent_partial, partial_sent) = tokio::sync::oneshot::channel();
+        let (sent_partial, partial_sent) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut first, request) = accept_http_request(&listener).await;
+            assert_eq!(request_validators(&request), (None, None));
+            write_http_data_headers(&mut first, HTTP_BODY.len(), FIRST_VALIDATORS).await;
+            first.write_all(HTTP_BODY).await.expect("writes first body");
+            drop(first);
+
+            let accepted_validators = (Some(FIRST_VALIDATORS.0), Some(FIRST_VALIDATORS.1));
+            let (mut stalled, request) = accept_http_request(&listener).await;
+            assert_eq!(request_validators(&request), accepted_validators);
+            write_http_data_headers(&mut stalled, HTTP_BODY.len(), NEXT_VALIDATORS).await;
+            stalled.write_all(b"{").await.expect("writes partial body");
+            sent_partial.send(()).expect("test waits for partial body");
+
+            let (mut invalid, request) = accept_http_request(&listener).await;
+            drop(stalled);
+            assert_eq!(request_validators(&request), accepted_validators);
+            write_http_data_headers(&mut invalid, INVALID_BODY.len(), NEXT_VALIDATORS).await;
+            invalid
+                .write_all(INVALID_BODY)
+                .await
+                .expect("writes bad body");
+            drop(invalid);
+
+            let (mut valid, request) = accept_http_request(&listener).await;
+            assert_eq!(request_validators(&request), accepted_validators);
+            write_http_data_headers(&mut valid, HTTP_BODY.len(), NEXT_VALIDATORS).await;
+            valid
+                .write_all(HTTP_BODY)
+                .await
+                .expect("writes retried body");
+        });
+
+        let endpoint = Endpoint(format!("http://{address}/events"));
+        let mut source = open_project_http_source(&endpoint, fixed_json_schema, 20).await;
+        let first_data = timeout(HTTP_TEST_TIMEOUT, source.next())
+            .await
+            .expect("first response completes")
+            .expect("reads first 200");
+        assert_http_data(first_data, value_type, 1, FIRST_VALIDATORS);
+        cancel_after_partial_body(source.next(), partial_sent).await;
+        let error = timeout(HTTP_TEST_TIMEOUT, source.next())
+            .await
+            .expect("bad response completes")
+            .expect_err("invalid JSON is rejected");
+        assert!(!error.to_string().contains("private-payload-value"));
+        assert!(matches!(
+            error,
+            CalcFlowError::Connector(error) if error.operation.as_str() == "decode"
+        ));
+        let retried_data = timeout(HTTP_TEST_TIMEOUT, source.next())
+            .await
+            .expect("retried response completes")
+            .expect("reads valid response with the same ETag");
+        assert_http_data(retried_data, value_type, 2, NEXT_VALIDATORS);
+        source.close().await.expect("closes");
+        server.await.expect("server joins");
+    }
+
+    #[tokio::test]
+    async fn http_source_with_secrets_commits_validators_after_body_decode() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let address = listener.local_addr().expect("address");
+        let (sent_partial, partial_sent) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stalled, _) = accept_http_request(&listener).await;
-            write_http_data_headers(&mut stalled, HTTP_BODY.len()).await;
+            write_http_data_headers(&mut stalled, HTTP_BODY.len(), FIRST_VALIDATORS).await;
             stalled.write_all(b"{").await.expect("writes partial body");
             sent_partial.send(()).expect("test waits for partial body");
 
             let (mut invalid, request) = accept_http_request(&listener).await;
             drop(stalled);
             assert_eq!(request_validators(&request), (None, None));
-            write_http_data_headers(&mut invalid, INVALID_BODY.len()).await;
+            write_http_data_headers(&mut invalid, INVALID_BODY.len(), FIRST_VALIDATORS).await;
             invalid
                 .write_all(INVALID_BODY)
                 .await
@@ -615,7 +758,7 @@ mod http_polling {
 
             let (mut valid, request) = accept_http_request(&listener).await;
             assert_eq!(request_validators(&request), (None, None));
-            write_http_data_headers(&mut valid, HTTP_BODY.len()).await;
+            write_http_data_headers(&mut valid, HTTP_BODY.len(), FIRST_VALIDATORS).await;
             valid.write_all(HTTP_BODY).await.expect("writes valid JSON");
         });
 
@@ -628,21 +771,7 @@ mod http_polling {
             .open_with_secrets(None, &endpoint)
             .expect("source opens");
 
-        {
-            let mut read = std::pin::pin!(source.next_with_secrets(&endpoint));
-            tokio::select! {
-                _ = &mut read => panic!("a partial body must keep the poll pending"),
-                result = timeout(HTTP_TEST_TIMEOUT, partial_sent) => {
-                    result.expect("server sends partial body").expect("sender is live");
-                }
-            }
-            assert!(
-                timeout(Duration::from_millis(100), &mut read)
-                    .await
-                    .is_err(),
-                "cancels while the rest of the response body is pending"
-            );
-        }
+        cancel_after_partial_body(source.next_with_secrets(&endpoint), partial_sent).await;
 
         let error = timeout(HTTP_TEST_TIMEOUT, source.next_with_secrets(&endpoint))
             .await
