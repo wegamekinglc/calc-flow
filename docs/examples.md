@@ -78,6 +78,12 @@ Use an explicit [watermark policy](streaming-guide.md#watermark-policies) for
 disorder or source-provided progress. Async iterables have no replay; use explicit
 sinks and a stable checkpoint root for durable recovery.
 
+Run [03_registered_udf.py](../examples/03_registered_udf.py) with `--native`
+to migrate a checked Int64 absolute-value callback to a DataFusion SQL
+projection in an owned stream. It checks `magnitude=[100, None, 0, 250]`
+without Python scalar UDF registration. See the
+[Int64 migration guide](streaming-guide.md#migrate-a-checked-int64-absolute-value-callback).
+
 Run [26_late_side_output.py](../examples/26_late_side_output.py) for paired
 normal/late outputs of one rolling stage. A single Program iterator checks
 `normal=[20.0]` and `late=[10.0]` using explicit source watermarks; the
