@@ -1396,14 +1396,55 @@ fn checkpoint_metrics_evidence(metrics: &CheckpointMetrics) -> Value {
     })
 }
 
+#[derive(Clone, Copy)]
+enum RunnerCutoff {
+    Timed { seconds: u64 },
+    AfterProgress,
+}
+
+impl RunnerCutoff {
+    async fn wait(
+        self,
+        cutoff_tx: &watch::Sender<Option<Instant>>,
+        made_progress: impl Fn() -> bool,
+    ) -> (Instant, Duration) {
+        let started = Instant::now();
+        match self {
+            Self::Timed { seconds } => {
+                assert!(seconds > 0);
+                let duration = Duration::from_secs(seconds);
+                let cutoff = started + duration;
+                cutoff_tx.send(Some(cutoff)).unwrap();
+                tokio::time::sleep_until(tokio::time::Instant::from_std(cutoff)).await;
+                (cutoff, duration)
+            }
+            Self::AfterProgress => {
+                // Give the runner time to make progress even under CI load.
+                let deadline = started + Duration::from_secs(30);
+                cutoff_tx.send(Some(deadline)).unwrap();
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+                    while !made_progress() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("runner did not deliver rows and settle any required checkpoint");
+                let cutoff = Instant::now();
+                cutoff_tx.send(Some(cutoff)).unwrap();
+                (cutoff, cutoff.duration_since(started))
+            }
+        }
+    }
+}
+
 async fn runner_arm(
     workload: Workload,
     checkpointing: bool,
-    seconds: u64,
+    cutoff: RunnerCutoff,
     checkpoint_ms: u64,
     minimum_epochs: usize,
 ) -> Value {
-    assert!(seconds > 0 && checkpoint_ms > 0);
+    assert!(checkpoint_ms > 0);
     let root = tempfile::tempdir().unwrap();
     let (cutoff_tx, cutoff_rx) = watch::channel(None);
     let sink = RunnerSink::new(workload.entities, cutoff_rx.clone());
@@ -1418,10 +1459,8 @@ async fn runner_arm(
     let sink_id = plan.sink_binding_ids()[0].to_owned();
     let source = SourceBinding::new(source).with_watermark_policy(WatermarkPolicy::SourceProvided);
     let sources = BTreeMap::from([(source_id, source)]);
-    let sinks = BTreeMap::from([(
-        sink_id,
-        vec![SinkBinding::ordinary("checkpoint-v4-sink", sink.clone()).unwrap()],
-    )]);
+    let sink_binding = SinkBinding::ordinary("checkpoint-v4-sink", sink.clone()).unwrap();
+    let sinks = BTreeMap::from([(sink_id, vec![sink_binding])]);
     let config = StreamRuntimeConfig {
         checkpointing,
         checkpoint_interval: Duration::from_millis(checkpoint_ms),
@@ -1446,9 +1485,12 @@ async fn runner_arm(
     .with_runtime_config(config)
     .unwrap();
     let job = runner.start().await.unwrap();
-    let cutoff = Instant::now() + Duration::from_secs(seconds);
-    cutoff_tx.send(Some(cutoff)).unwrap();
-    tokio::time::sleep_until(tokio::time::Instant::from_std(cutoff)).await;
+    let (cutoff, duration) = cutoff
+        .wait(&cutoff_tx, || {
+            sink.progress().delivered_by_cutoff > 0
+                && (!checkpointing || job.status().checkpoint.last_completed_epoch.is_some())
+        })
+        .await;
     let (status_at_cutoff, checkpoint_metrics_at_cutoff) =
         job.status_with_checkpoint_metrics_for_test();
     let cutoff_observation_lag_seconds = cutoff.elapsed().as_secs_f64();
@@ -1481,11 +1523,11 @@ async fn runner_arm(
     root.close().unwrap();
     json!({
         "checkpointing": checkpointing,
-        "seconds": seconds,
+        "seconds": duration.as_secs(),
         "checkpoint_interval_ms": checkpoint_ms,
         "sink_rows_at_cutoff": sink_rows_at_cutoff,
         "settled_rows_after_cancel": settled_rows_after_cancel,
-        "rows_per_second": f64::from(u32::try_from(sink_rows_at_cutoff).unwrap()) / f64::from(u32::try_from(seconds).unwrap()),
+        "rows_per_second": f64::from(u32::try_from(sink_rows_at_cutoff).unwrap()) / duration.as_secs_f64(),
         "completed_nonterminal_epochs": completed_nonterminal_epochs,
         "retained_nonterminal_epochs_after_cutoff": post_cutoff_epochs.len(),
         "retained_nonterminal_epochs": retained_nonterminal_epochs,
@@ -1503,8 +1545,8 @@ async fn runner_arm(
 
 #[tokio::test]
 async fn runner_checkpoint_arms_cover_epoch_and_off_cleanup() {
-    let workload = dual(6_400, 64, false);
-    let on = runner_arm(workload, true, 2, 50, 1).await;
+    let workload = dual(128, 4, false);
+    let on = runner_arm(workload, true, RunnerCutoff::AfterProgress, 50, 1).await;
     assert!(on["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
     assert!(
         on["retained_nonterminal_epochs_after_cutoff"]
@@ -1524,7 +1566,7 @@ async fn runner_checkpoint_arms_cover_epoch_and_off_cleanup() {
     assert!(checkpoint["manifest_bytes"].as_u64().unwrap() > 0);
     assert!(checkpoint["phase_duration"]["sinks_precommitted"].is_object());
 
-    let off = runner_arm(workload, false, 2, 10, 4).await;
+    let off = runner_arm(workload, false, RunnerCutoff::AfterProgress, 10, 4).await;
     assert!(off["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
     assert_eq!(off["completed_nonterminal_epochs"], 0);
     assert_eq!(off["checkpoint_objects"], 0);
@@ -1545,6 +1587,7 @@ async fn runner_round(
     warmups: usize,
     minimum_epochs: usize,
 ) -> Value {
+    let cutoff = RunnerCutoff::Timed { seconds };
     let mut warmup_evidence = Vec::new();
     for checkpointing in [true, false] {
         let mut arms = Vec::with_capacity(warmups);
@@ -1553,7 +1596,7 @@ async fn runner_round(
                 runner_arm(
                     workload,
                     checkpointing,
-                    seconds,
+                    cutoff,
                     checkpoint_ms,
                     minimum_epochs,
                 )
@@ -1574,7 +1617,7 @@ async fn runner_round(
             let arm = runner_arm(
                 workload,
                 checkpointing,
-                seconds,
+                cutoff,
                 checkpoint_ms,
                 minimum_epochs,
             )

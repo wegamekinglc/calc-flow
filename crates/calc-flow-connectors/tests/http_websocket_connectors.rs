@@ -1,5 +1,5 @@
 //! Integration tests for the M6.6 HTTP polling and WebSocket
-//! connectors: offline configuration, capability, TLS, and backpressure
+//! connectors: configuration, capability, TLS, polling, and backpressure
 //! contracts.
 
 #![cfg(all(feature = "http", feature = "websocket"))]
@@ -448,4 +448,223 @@ fn url_redaction_truncates_errors() {
         error.to_string().contains("could not be resolved"),
         "{error}"
     );
+}
+
+mod http_polling {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use calc_flow::{CalcFlowError, ConnectorSourceFactory as _, SourceEvent};
+    use calc_flow_connectors::http::{HttpSource, HttpSourceConfig, HttpSourceFactory};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Instant, timeout};
+
+    use super::{Endpoint, http_options};
+
+    const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+    const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    const HTTP_BODY: &[u8] = b"{\"value\":1}\n";
+
+    async fn accept_http_request(listener: &TcpListener) -> (TcpStream, String) {
+        let (socket, _) = listener.accept().await.expect("accepts HTTP connection");
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        loop {
+            let start = request.len();
+            assert!(reader.read_line(&mut request).await.expect("reads header") > 0);
+            if &request[start..] == "\r\n" {
+                return (reader.into_inner(), request);
+            }
+        }
+    }
+
+    fn request_validators(request: &str) -> (Option<&str>, Option<&str>) {
+        let header = |name: &str| {
+            request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find_map(|(field, value)| field.eq_ignore_ascii_case(name).then(|| value.trim()))
+        };
+        (header("If-None-Match"), header("If-Modified-Since"))
+    }
+
+    async fn write_http_data_headers(socket: &mut TcpStream, content_length: usize) {
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nETag: \"v1\"\r\n\
+             Last-Modified: {LAST_MODIFIED}\r\nConnection: close\r\n\r\n"
+        );
+        socket
+            .write_all(headers.as_bytes())
+            .await
+            .expect("writes response headers");
+    }
+
+    #[tokio::test]
+    async fn registered_http_source_delivers_data_before_waiting_for_next_poll() {
+        let poll_interval_ms = 2_000;
+        let poll_interval = Duration::from_millis(poll_interval_ms);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let address = listener.local_addr().expect("address");
+        let (sent_not_modified, not_modified_sent) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let validators = (Some("\"v1\""), Some(LAST_MODIFIED));
+            let (mut first, request) = accept_http_request(&listener).await;
+            assert_eq!(request_validators(&request), (None, None));
+            write_http_data_headers(&mut first, HTTP_BODY.len()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let sent_body_at = Instant::now();
+            first.write_all(HTTP_BODY).await.expect("writes body");
+            drop(first);
+
+            let (mut second, request) = accept_http_request(&listener).await;
+            assert!(
+                sent_body_at.elapsed() >= poll_interval,
+                "the next request must wait a full interval after the successful body"
+            );
+            assert_eq!(request_validators(&request), validators);
+            let sent_304_at = Instant::now();
+            second
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("writes 304");
+            drop(second);
+            sent_not_modified.send(()).expect("reports 304");
+
+            let (mut third, request) = accept_http_request(&listener).await;
+            assert!(sent_304_at.elapsed() >= poll_interval);
+            assert_eq!(request_validators(&request), validators);
+            write_http_data_headers(&mut third, HTTP_BODY.len()).await;
+            third.write_all(HTTP_BODY).await.expect("writes body");
+            sent_304_at
+        });
+
+        let options = BTreeMap::from([("poll_interval_ms".into(), json!(poll_interval_ms))]);
+        let mut source = HttpSourceFactory::new()
+            .open(&options, &Endpoint(format!("http://{address}/events")))
+            .await
+            .expect("factory opens");
+        source.open(None).await.expect("source opens");
+
+        let Some(SourceEvent::Data { batch, cursor }) = timeout(poll_interval / 2, source.next())
+            .await
+            .expect("data arrives before the poll interval")
+            .expect("reads 200")
+        else {
+            panic!("200 must produce data");
+        };
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.metadata().sequence(), 1);
+        assert_eq!(cursor.order(), &1_u64.to_be_bytes());
+        assert_eq!(cursor.payload()["etag"], json!("\"v1\""));
+        assert_eq!(cursor.payload()["last_modified"], json!(LAST_MODIFIED));
+
+        assert!(
+            timeout(poll_interval / 2, source.next()).await.is_err(),
+            "cancels the next poll during its deadline wait"
+        );
+        assert!(
+            timeout(poll_interval, source.next()).await.is_err(),
+            "cancels the 304 wait"
+        );
+        not_modified_sent
+            .await
+            .expect("wire 304 preceded cancellation");
+        let event = timeout(poll_interval, source.next())
+            .await
+            .expect("resumed poll completes the pending Idle")
+            .expect("reads 304");
+        let idle_at = Instant::now();
+        assert!(matches!(event, Some(SourceEvent::Idle)));
+
+        let event = timeout(poll_interval / 2, source.next())
+            .await
+            .expect("polling after Idle adds no extra interval")
+            .expect("reads the next 200");
+        let Some(SourceEvent::Data { cursor, .. }) = event else {
+            panic!("the next 200 must produce data");
+        };
+        assert_eq!(cursor.payload()["sequence"], json!(2));
+        source.close().await.expect("closes");
+        let sent_304_at = server.await.expect("server joins");
+        assert!(idle_at.duration_since(sent_304_at) >= poll_interval);
+    }
+
+    #[tokio::test]
+    async fn http_source_with_secrets_commits_validators_after_body_decode() {
+        const INVALID_BODY: &[u8] = br#"["private-payload-value"]"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let address = listener.local_addr().expect("address");
+        let (sent_partial, partial_sent) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stalled, _) = accept_http_request(&listener).await;
+            write_http_data_headers(&mut stalled, HTTP_BODY.len()).await;
+            stalled.write_all(b"{").await.expect("writes partial body");
+            sent_partial.send(()).expect("test waits for partial body");
+
+            let (mut invalid, request) = accept_http_request(&listener).await;
+            drop(stalled);
+            assert_eq!(request_validators(&request), (None, None));
+            write_http_data_headers(&mut invalid, INVALID_BODY.len()).await;
+            invalid
+                .write_all(INVALID_BODY)
+                .await
+                .expect("writes invalid JSON");
+            drop(invalid);
+
+            let (mut valid, request) = accept_http_request(&listener).await;
+            assert_eq!(request_validators(&request), (None, None));
+            write_http_data_headers(&mut valid, HTTP_BODY.len()).await;
+            valid.write_all(HTTP_BODY).await.expect("writes valid JSON");
+        });
+
+        let endpoint = Endpoint(format!("http://{address}/events"));
+        let poll_interval = Duration::from_secs(2);
+        let mut config = HttpSourceConfig::from_options(&http_options()).expect("parses");
+        config.poll_interval = poll_interval;
+        let mut source = HttpSource::new(config).expect("builds");
+        source
+            .open_with_secrets(None, &endpoint)
+            .expect("source opens");
+
+        {
+            let mut read = std::pin::pin!(source.next_with_secrets(&endpoint));
+            tokio::select! {
+                _ = &mut read => panic!("a partial body must keep the poll pending"),
+                result = timeout(HTTP_TEST_TIMEOUT, partial_sent) => {
+                    result.expect("server sends partial body").expect("sender is live");
+                }
+            }
+            assert!(
+                timeout(Duration::from_millis(100), &mut read)
+                    .await
+                    .is_err(),
+                "cancels while the rest of the response body is pending"
+            );
+        }
+
+        let error = timeout(HTTP_TEST_TIMEOUT, source.next_with_secrets(&endpoint))
+            .await
+            .expect("invalid response completes")
+            .expect_err("invalid JSON is rejected");
+        assert!(!error.to_string().contains("private-payload-value"));
+        assert!(matches!(
+            error,
+            CalcFlowError::Connector(error) if error.operation.as_str() == "decode"
+        ));
+        let Some(SourceEvent::Data { batch, cursor }) =
+            timeout(poll_interval / 2, source.next_with_secrets(&endpoint))
+                .await
+                .expect("data arrives before the poll interval")
+                .expect("reads valid response with the same validators")
+        else {
+            panic!("successful decode must produce data");
+        };
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(cursor.payload()["sequence"], json!(1));
+        assert_eq!(cursor.payload()["etag"], json!("\"v1\""));
+        assert_eq!(cursor.payload()["last_modified"], json!(LAST_MODIFIED));
+        server.await.expect("server joins");
+    }
 }
