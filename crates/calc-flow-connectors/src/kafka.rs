@@ -15,9 +15,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use calc_flow::{
     ArrowFieldSpec, Batch, CalcFlowError, ConnectorError, ConnectorIdentity, ConnectorOperation,
-    Cursor, DecodeBounds, FormatDecoder, JsonMap, Result, SecretHandle, SecretReference,
-    SecretResolver, SecretResolverKind, SinkRecovery, SourceCapabilities, SourceEvent,
-    SourceSchema, StreamSink, StreamSource, TransactionalStreamSink,
+    Cursor, DecodeBounds, FormatDecoder, JsonMap, ProjectSourceBinding, Result, SecretHandle,
+    SecretReference, SecretResolver, SecretResolverKind, SinkRecovery, SourceCapabilities,
+    SourceEvent, SourceSchema, StreamSink, StreamSource, TransactionalStreamSink,
 };
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
@@ -35,6 +35,10 @@ use crate::json_lines::JsonLinesCodec;
 use crate::options::{required_string, u64_option};
 use crate::protobuf::{self, ProtobufCodec};
 
+mod ready_batch;
+
+use ready_batch::{MESSAGE_LIMIT_OPTION, ReadyBatching, message_limit};
+
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
 
@@ -47,11 +51,15 @@ fn connector_identity() -> ConnectorIdentity {
 }
 
 fn fail(operation: &str, detail: &str) -> CalcFlowError {
-    CalcFlowError::Connector(ConnectorError::new(
+    connector_failure(operation, detail).into()
+}
+
+fn connector_failure(operation: &str, detail: &str) -> ConnectorError {
+    ConnectorError::new(
         connector_identity(),
         ConnectorOperation::new(operation).expect("operation name is non-empty"),
         detail,
-    ))
+    )
 }
 
 type ProducerCall =
@@ -150,17 +158,20 @@ async fn blocking_producer_call(
 /// must stay payload-free. The codec identity and operation survive, and
 /// the topic, partition, and offset pinpoint the poison record for
 /// triage and dead-lettering.
-fn decode_failure(topic: &str, partition: i32, offset: i64, error: CalcFlowError) -> CalcFlowError {
+fn decode_failure(
+    topic: &str,
+    partition: i32,
+    offset: i64,
+    error: CalcFlowError,
+) -> ConnectorError {
     let detail = format!(
         "topic {topic:?} partition {partition} offset {offset}: record payload could not be decoded"
     );
     match error {
-        CalcFlowError::Connector(inner) => CalcFlowError::Connector(ConnectorError::new(
-            inner.identity,
-            inner.operation,
-            &detail,
-        )),
-        _ => fail("poll", &detail),
+        CalcFlowError::Connector(inner) => {
+            ConnectorError::new(inner.identity, inner.operation, &detail)
+        }
+        _ => connector_failure("poll", &detail),
     }
 }
 
@@ -490,13 +501,25 @@ impl KafkaOffsetReset {
 }
 
 impl KafkaSourceConfig {
-    /// Parses the source configuration from connector options.
+    /// Parses the source configuration for single-message polling.
+    ///
+    /// Ready-message batching is configured through a compiled project source
+    /// binding, which validates the graph and watermark policy.
     ///
     /// # Errors
     ///
     /// Returns [`CalcFlowError::InvalidArgument`] naming the offending
-    /// option for a missing or malformed value.
+    /// option for a missing or malformed value or a batching limit above one.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
+        if message_limit(options)? > 1 {
+            return Err(ready_batch::option_error(
+                "values above 1 require a compiled project source binding",
+            ));
+        }
+        Self::parse_options(options)
+    }
+
+    fn parse_options(options: &JsonMap) -> Result<Self> {
         let (bootstrap_servers, topic, format) = parse_kafka_endpoint(options)?;
         let (max_batch_rows, max_batch_bytes) = parse_kafka_bounds(options)?;
         let schema = parse_kafka_schema(options)?;
@@ -692,6 +715,7 @@ pub struct KafkaSource {
     consumer: StreamConsumer,
     offsets: BTreeMap<i32, i64>,
     sequence: u64,
+    ready_batching: Option<ReadyBatching>,
 }
 
 impl KafkaSource {
@@ -721,13 +745,14 @@ impl KafkaSource {
         config: KafkaSourceConfig,
         decoders: &KafkaDecoderRegistry,
     ) -> Result<Self> {
-        Self::with_decoders_and_password(config, decoders, None)
+        Self::with_decoders_and_password(config, decoders, None, None)
     }
 
     fn with_decoders_and_password(
         config: KafkaSourceConfig,
         decoders: &KafkaDecoderRegistry,
         password: Option<&SecretHandle>,
+        ready_batching: Option<ReadyBatching>,
     ) -> Result<Self> {
         let schema = if config.schema.is_empty() {
             SourceSchema::DynamicOrUnknown
@@ -740,10 +765,17 @@ impl KafkaSource {
             kafka_client_config(&config.bootstrap_servers, &config.security, password)?;
         client.set("group.id", "calc-flow-kafka-source");
         client.set("enable.auto.commit", "false");
-        client.set(
-            "auto.offset.reset",
-            config.auto_offset_reset.librdkafka_value(),
-        );
+        if ready_batching.is_some() {
+            // The start assignment supplies Beginning/End explicitly. An
+            // out-of-range seek must fail rather than silently reset.
+            client.set("auto.offset.reset", "error");
+            client.set("enable.auto.offset.store", "false");
+        } else {
+            client.set(
+                "auto.offset.reset",
+                config.auto_offset_reset.librdkafka_value(),
+            );
+        }
         client.set("enable.partition.eof", "false");
         let consumer: StreamConsumer = client
             .create()
@@ -755,10 +787,13 @@ impl KafkaSource {
             consumer,
             offsets: BTreeMap::new(),
             sequence: 0,
+            ready_batching,
         };
-        source
-            .assign_partitions(None)
-            .map_err(|error| fail("open", &format!("partition assignment failed: {error}")))?;
+        if source.ready_batching.is_none() {
+            source
+                .assign_partitions(None)
+                .map_err(|error| fail("open", &format!("partition assignment failed: {error}")))?;
+        }
         Ok(source)
     }
 
@@ -781,18 +816,7 @@ impl KafkaSource {
     }
 
     fn cursor_from_offsets(&self) -> Result<Cursor> {
-        let offsets: serde_json::Map<String, Value> = self
-            .offsets
-            .iter()
-            .map(|(partition, offset)| (partition.to_string(), Value::from(*offset)))
-            .collect();
-        Cursor::unbound(
-            self.sequence.to_be_bytes().to_vec(),
-            BTreeMap::from([
-                ("offsets".to_string(), Value::Object(offsets)),
-                ("sequence".to_string(), Value::from(self.sequence)),
-            ]),
-        )
+        kafka_cursor(&self.offsets, self.sequence)
     }
 
     fn refresh_assigned_positions(&mut self) -> Result<()> {
@@ -870,6 +894,24 @@ impl KafkaSource {
     }
 }
 
+fn kafka_cursor(offsets: &BTreeMap<i32, i64>, sequence: u64) -> Result<Cursor> {
+    Cursor::unbound(
+        sequence.to_be_bytes().to_vec(),
+        BTreeMap::from([
+            (
+                "offsets".into(),
+                Value::Object(
+                    offsets
+                        .iter()
+                        .map(|(partition, offset)| (partition.to_string(), Value::from(*offset)))
+                        .collect(),
+                ),
+            ),
+            ("sequence".into(), Value::from(sequence)),
+        ]),
+    )
+}
+
 /// Whether a poll error reflects a broker outage rather than a
 /// protocol failure.
 fn is_transient_transport_error(error: &rdkafka::error::KafkaError) -> bool {
@@ -900,17 +942,32 @@ impl StreamSource for KafkaSource {
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
-        if let Some(cursor) = cursor {
-            let (resume, sequence) = self.state_from_cursor(&cursor)?;
+        if cursor.is_none() && self.ready_batching.is_none() {
+            return Ok(());
+        }
+        let (resume, sequence) = cursor
+            .as_ref()
+            .map(|cursor| self.state_from_cursor(cursor))
+            .transpose()?
+            .unwrap_or_default();
+        self.assign_partitions(cursor.map(|_| &resume))
+            .map_err(|error| fail("open", &error.to_string()))?;
+        if let Some(batching) = &mut self.ready_batching {
+            batching.reset(&resume, sequence);
+        } else {
             self.offsets = resume;
             self.sequence = sequence;
-            self.assign_partitions(Some(&self.offsets))
-                .map_err(|error| fail("open", &error.to_string()))?;
         }
         Ok(())
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
+        if let Some(batching) = &mut self.ready_batching {
+            return batching
+                .next(&self.consumer, &self.decoder, &self.config)
+                .await
+                .map(Some);
+        }
         let message = match tokio::time::timeout(POLL_TIMEOUT, self.consumer.recv()).await {
             Err(_) => return Ok(Some(SourceEvent::Idle)),
             Ok(Ok(message)) => message.detach(),
@@ -1022,6 +1079,12 @@ impl KafkaSinkConfig {
     /// Returns [`CalcFlowError::InvalidArgument`] naming the offending
     /// option for a missing or malformed value.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
+        if options.contains_key(MESSAGE_LIMIT_OPTION) {
+            return Err(CalcFlowError::InvalidArgument {
+                field: MESSAGE_LIMIT_OPTION.into(),
+                message: "option is available for Kafka sources only".into(),
+            });
+        }
         if options.contains_key("transactional_id") {
             return Err(CalcFlowError::InvalidArgument {
                 field: "transactional_id".into(),
@@ -2019,6 +2082,29 @@ impl KafkaSourceFactory {
     pub fn decoders(&self) -> &KafkaDecoderRegistry {
         &self.decoders
     }
+
+    fn parse_source_options(
+        options: &JsonMap,
+    ) -> Result<(KafkaSourceConfig, Option<ReadyBatching>)> {
+        let limit = message_limit(options)?;
+        let config = KafkaSourceConfig::parse_options(options)?;
+        let batching = if limit > 1 {
+            Some(ReadyBatching::new(&config, options, limit)?)
+        } else {
+            None
+        };
+        Ok((config, batching))
+    }
+
+    fn project_settings(
+        binding: &ProjectSourceBinding,
+    ) -> Result<(KafkaSourceConfig, Option<ReadyBatching>)> {
+        let (config, batching) = Self::parse_source_options(&binding.options)?;
+        if let Some(batching) = &batching {
+            batching.validate_binding(binding)?;
+        }
+        Ok((config, batching))
+    }
 }
 
 impl Default for KafkaSourceFactory {
@@ -2034,7 +2120,21 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        KafkaSourceConfig::from_options(options).map(drop)
+        Self::parse_source_options(options).map(drop)
+    }
+
+    fn validate_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        may_coalesce: bool,
+    ) -> Result<()> {
+        let (_, batching) = Self::project_settings(binding)?;
+        if batching.is_some() && !may_coalesce {
+            return Err(ready_batch::option_error(
+                "requires row-local append expressions and disabled watermarks",
+            ));
+        }
+        Ok(())
     }
 
     async fn open(
@@ -2048,6 +2148,22 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
             config,
             &self.decoders,
             password.as_ref(),
+            None,
+        )?))
+    }
+
+    async fn open_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Box<dyn StreamSource>> {
+        let (config, batching) = Self::project_settings(binding)?;
+        let password = config.security.resolve_password(secrets)?;
+        Ok(Box::new(KafkaSource::with_decoders_and_password(
+            config,
+            &self.decoders,
+            password.as_ref(),
+            batching,
         )?))
     }
 }
@@ -2148,6 +2264,7 @@ fn kafka_connector_descriptor() -> ConnectorDescriptor {
             ("schema".to_string(), serde_json::json!("array")),
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
             ("max_batch_bytes".to_string(), serde_json::json!("u64")),
+            (MESSAGE_LIMIT_OPTION.to_string(), serde_json::json!("u64")),
             ("ledger_topic".to_string(), serde_json::json!("string")),
             ("pipeline".to_string(), serde_json::json!("string")),
             ("output".to_string(), serde_json::json!("string")),
@@ -2325,7 +2442,6 @@ mod tests {
         assert!(message.contains("partition 3"), "{message}");
         assert!(message.contains("offset 42"), "{message}");
         assert!(!message.contains("sentinel-leak-marker"), "{message}");
-        assert!(matches!(wrapped, CalcFlowError::Connector(_)), "{wrapped}");
     }
 
     #[test]

@@ -68,6 +68,45 @@ demo topic. The graph and JSON codec share an explicit `id`, `quantity`,
 `price` schema; the calculation casts quantity to `float64` before multiplying.
 The transactional write example below uses separate target and ledger topics.
 
+## Ready-message batching
+
+Kafka sources emit one batch per message by default. To opt in, set
+`options.max_messages_per_batch` to an integer from 2 through 1024 in a
+compiled stream project. Omit it or set it to `1` for single-message polling.
+The opt-in requires all of the following:
+
+- One explicitly assigned non-negative partition in `options.partitions`.
+- A non-empty exact Arrow field list in `options.schema`. If the source
+  binding also declares `schema`, the two schemas must match.
+- `"watermark": {"policy": "disabled"}` on the source binding and a graph
+  composed of row-local append expressions. Project preflight checks this
+  before the connector opens.
+
+The source waits for the first message using its normal poll timeout and
+then polls only for immediately available messages. A group is bounded by
+the message count, `options.max_batch_rows`, and `options.max_batch_bytes`.
+The byte bound sums the Arrow array memory sizes of the decoded record
+batches. Set the connector row and byte bounds within any tighter project or
+edge limits. Each message goes through the selected decoder independently.
+A record that fits on its own but would exceed the current group's row or
+byte bound becomes the first record of the next group.
+
+With batching enabled, each source batch has `topic` and `messages` metadata.
+For example, `"messages": [[0, 42, 2], [0, 43, 0]]` describes two Kafka
+records in delivery order. Each entry carries its partition, offset, and
+decoded row count, including zero-row records. This shape also applies to
+groups of one. With the default limit, the attributes are `topic`,
+`partition`, and `offset`.
+
+The cursor advances to the last admitted message's offset plus one, and its
+sequence advances once per admitted message. A deferred record or fatal poll
+or decode error stays behind the cursor. The source emits any valid prefix
+before surfacing the failure. Recovery seeks to the saved offset, including
+after cancellation, and fails if Kafka reports the offset is out of range.
+Without a saved cursor, the configured `earliest` or `latest` start applies.
+`KafkaSourceConfig::from_options` and the generic Rust factory open accept
+limits up to one. Use a compiled project binding for higher limits.
+
 ## TLS and SASL
 
 Kafka bindings default to `"security_protocol": "plaintext"`. Set it to

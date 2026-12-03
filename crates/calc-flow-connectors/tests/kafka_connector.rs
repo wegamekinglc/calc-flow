@@ -6,9 +6,15 @@
 
 use std::collections::BTreeMap;
 
-use calc_flow::{StreamSink as _, StreamSource as _, TransactionalStreamSink as _};
+use calc_flow::{
+    Batch, ConnectorRegistry, ConnectorSourceFactory as _, Cursor, EnvironmentSecretResolver,
+    ProjectSourceBinding, ProjectSpec, ProviderRegistry, SourceEvent, StreamRequirements,
+    StreamSink as _, StreamSource, TransactionalStreamSink as _, UdfRegistry,
+    compile_stream_project,
+};
 use calc_flow_connectors::kafka::{
-    KafkaFormat, KafkaOffsetReset, KafkaSinkConfig, KafkaSourceConfig, transactional_id,
+    KafkaFormat, KafkaOffsetReset, KafkaSinkConfig, KafkaSourceConfig, KafkaSourceFactory,
+    register_kafka_connectors, transactional_id,
 };
 use serde_json::{Value, json};
 
@@ -71,6 +77,154 @@ fn source_config_parses_and_normalizes_partitions() {
     let error =
         KafkaSourceConfig::from_options(&empty_partitions).expect_err("empty assignment rejected");
     assert!(error.to_string().contains("partition"), "{error}");
+}
+
+fn ready_batch_project() -> Value {
+    let schema = json!([{"name": "a", "data_type": "int64", "nullable": false}]);
+    json!({
+        "format_version": 3,
+        "id": "kafka-ready",
+        "name": "kafka-ready",
+        "runtime": {"mode": "stream", "options": {}},
+        "graph": {
+            "name": "kafka-ready",
+            "nodes": [{
+                "id": "calc",
+                "operator": {"kind": "expression", "select": ["a"]},
+                "input_ports": [{"name": "input", "kind": "table", "schema": schema}],
+            }]
+        },
+        "sources": [{
+            "binding": "input",
+            "connector": {"provider": "calc-flow-connectors", "name": "kafka", "version": "2.0.0"},
+            "schema": schema,
+            "watermark": {"policy": "disabled"},
+            "options": {
+                "bootstrap_servers": "localhost:1",
+                "topic": "orders",
+                "partitions": [0],
+                "format": "json",
+                "schema": schema,
+                "max_messages_per_batch": 4,
+            }
+        }],
+        "sinks": [{
+            "binding": "output",
+            "connector": {"provider": "calc-flow-connectors", "name": "kafka", "version": "2.0.0"},
+            "delivery": "at_least_once",
+            "options": sink_options()
+        }]
+    })
+}
+
+#[test]
+fn kafka_ready_batch_project_preflight() {
+    let mut registry = ConnectorRegistry::new();
+    register_kafka_connectors(&mut registry).unwrap();
+    let compile = |value| {
+        let project: ProjectSpec = serde_json::from_value(value).unwrap();
+        compile_stream_project(
+            &project,
+            &ProviderRegistry::default(),
+            &UdfRegistry::new().snapshot(),
+            &registry.snapshot(),
+            &StreamRequirements::default(),
+        )
+    };
+    let project = ready_batch_project();
+    compile(project.clone()).expect("exact row-local project opts in without a broker");
+
+    for (path, value, detail) in [
+        ("/sources/0/watermark", Value::Null, "disabled watermarks"),
+        (
+            "/sources/0/watermark",
+            json!({"policy": "source_provided"}),
+            "disabled watermarks",
+        ),
+        (
+            "/graph/nodes/0/operator",
+            json!({"kind": "sql", "query": "SELECT a FROM input", "aliases": ["input"]}),
+            "row-local append",
+        ),
+        ("/sources/0/options/schema", json!([]), "exact schema"),
+        (
+            "/sources/0/options/schema",
+            json!([{"name": "a", "data_type": "int32", "nullable": false}]),
+            "source binding schema",
+        ),
+        (
+            "/sources/0/options/partitions",
+            json!([0, 1]),
+            "one partition",
+        ),
+        (
+            "/sources/0/options/partitions",
+            json!([-1]),
+            "non-negative partition",
+        ),
+        (
+            "/sources/0/options/max_messages_per_batch",
+            json!(0),
+            "1 through 1024",
+        ),
+        (
+            "/sources/0/options/max_messages_per_batch",
+            json!(1025),
+            "1 through 1024",
+        ),
+        (
+            "/sources/0/options/max_messages_per_batch",
+            json!("4"),
+            "max_messages_per_batch",
+        ),
+    ] {
+        let mut invalid = project.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        let error = compile(invalid).expect_err("unsafe options fail during project compilation");
+        assert!(error.to_string().contains(detail), "{path}: {error}");
+    }
+
+    let mut implicit_partition = project.clone();
+    implicit_partition["sources"][0]["options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("partitions");
+    let error = compile(implicit_partition).expect_err("batching requires an explicit assignment");
+    assert!(error.to_string().contains("explicitly assigned"), "{error}");
+
+    for limit in [Some(json!(1)), None] {
+        let mut ordinary = project.clone();
+        ordinary["sources"][0]["watermark"] = Value::Null;
+        let options = ordinary["sources"][0]["options"].as_object_mut().unwrap();
+        options.remove("schema");
+        options.insert("partitions".into(), json!([0, 1]));
+        if let Some(limit) = limit {
+            options.insert("max_messages_per_batch".into(), limit);
+        } else {
+            options.remove("max_messages_per_batch");
+        }
+        compile(ordinary).expect("single-message polling retains existing admission");
+    }
+}
+
+#[tokio::test]
+async fn kafka_ready_batching_requires_project_preflight() {
+    let binding: ProjectSourceBinding =
+        serde_json::from_value(ready_batch_project()["sources"][0].clone()).unwrap();
+    let error = KafkaSourceConfig::from_options(&binding.options).unwrap_err();
+    assert!(error.to_string().contains("compiled project"), "{error}");
+
+    let factory = KafkaSourceFactory::new();
+    let result = factory
+        .open(&binding.options, &EnvironmentSecretResolver)
+        .await;
+    let error = result.err().expect("generic factory open must fail");
+    assert!(error.to_string().contains("compiled project"), "{error}");
+
+    let mut sink = sink_options();
+    sink.insert("max_messages_per_batch".into(), json!(1));
+    let error = KafkaSinkConfig::from_options(&sink).unwrap_err();
+    assert!(error.to_string().contains("Kafka sources only"), "{error}");
 }
 
 #[test]
@@ -193,7 +347,7 @@ async fn unreachable_broker_surfaces_as_idleness() {
     // The unreachable broker must surface as Idle (outage resilience),
     // never as data and never as a job-fatal poll error.
     match source.next().await.expect("poll stays healthy") {
-        Some(calc_flow::SourceEvent::Idle) => {}
+        Some(SourceEvent::Idle) => {}
         _ => panic!("an unreachable broker reports idleness"),
     }
 }
@@ -325,9 +479,7 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
         source.open(None).await.expect("assigns earliest offsets");
         let mut seen = 0;
         for _ in 0..64 {
-            if let Some(calc_flow::SourceEvent::Data { batch, cursor }) =
-                source.next().await.expect("polls")
-            {
+            if let Some(SourceEvent::Data { batch, cursor }) = source.next().await.expect("polls") {
                 seen += batch.num_rows();
                 let offsets = cursor.payload().get("offsets").expect("offset map");
                 assert!(offsets.is_object(), "cursor carries partition offsets");
@@ -358,7 +510,164 @@ async fn provision_ledger(bootstrap_servers: &str, topic: &str) {
         .expect("ledger topic is created");
 }
 
-fn sample_batch() -> calc_flow::Batch {
+async fn seed_ready_batch_topic(bootstrap_servers: &str, topic: &str) {
+    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::client::DefaultClientContext;
+    use rdkafka::config::ClientConfig;
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+    use std::time::Duration;
+
+    let mut client = ClientConfig::new();
+    client
+        .set("bootstrap.servers", bootstrap_servers)
+        .set("delivery.timeout.ms", "10000");
+    let admin: AdminClient<DefaultClientContext> = client.create().unwrap();
+    admin
+        .create_topics(
+            &[NewTopic::new(topic, 1, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    let producer: FutureProducer = client.create().unwrap();
+    for (offset, payload) in [
+        "{\"a\":0}\n{\"a\":1}",
+        "{\"a\":2}\n{\"a\":3}",
+        "private poison payload",
+        r#"{"a":4}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = FutureRecord::<(), _>::to(topic)
+            .partition(0)
+            .payload(payload);
+        let delivery = producer.send(record, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(delivery.offset, i64::try_from(offset).unwrap());
+    }
+}
+
+async fn next_kafka_data(source: &mut dyn StreamSource) -> calc_flow::Result<(Batch, Cursor)> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match source.next().await? {
+                Some(SourceEvent::Idle) => {}
+                Some(SourceEvent::Data { batch, cursor }) => return Ok((batch, cursor)),
+                other => panic!("unexpected Kafka event: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("Kafka fixture has ready records")
+}
+
+#[tokio::test]
+#[ignore = "broker-backed; set CALC_FLOW_CONNECTOR_CONTAINERS=1 with a Kafka/Redpanda service"]
+async fn kafka_ready_batch_replays_after_cap_and_poison() {
+    if !containers_enabled() {
+        return;
+    }
+    let topic = tempfile::Builder::new()
+        .prefix("calc-flow-kafka-ready-")
+        .tempdir()
+        .unwrap();
+    let topic_name = topic.path().file_name().unwrap().to_str().unwrap();
+    let brokers = bootstrap();
+    seed_ready_batch_topic(&brokers, topic_name).await;
+    let mut binding: ProjectSourceBinding =
+        serde_json::from_value(ready_batch_project()["sources"][0].clone()).unwrap();
+    binding.options.insert("topic".into(), json!(topic_name));
+    binding
+        .options
+        .insert("bootstrap_servers".into(), json!(brokers));
+    binding.options.insert("max_batch_rows".into(), json!(3));
+    let factory = KafkaSourceFactory::new();
+
+    assert_ordinary_metadata(&factory, &binding, topic_name).await;
+
+    factory.validate_project_source(&binding, true).unwrap();
+    let mut source = factory
+        .open_project_source(&binding, &EnvironmentSecretResolver)
+        .await
+        .unwrap();
+    source.open(None).await.unwrap();
+    let (batch, cut) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(
+        batch.metadata().attributes()["messages"],
+        json!([[0, 0, 2]])
+    );
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(cut.payload()["offsets"], json!({"0": 1}));
+    drop(source);
+
+    let mut source = factory
+        .open_project_source(&binding, &EnvironmentSecretResolver)
+        .await
+        .unwrap();
+    source.open(Some(cut)).await.unwrap();
+    let (batch, cursor) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(
+        batch.metadata().attributes()["messages"],
+        json!([[0, 1, 2]])
+    );
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(cursor.payload()["offsets"], json!({"0": 2}));
+    for _ in 0..2 {
+        assert_ready_batch_poison(source.as_mut()).await;
+    }
+    source.open(Some(cursor)).await.unwrap();
+    assert_ready_batch_poison(source.as_mut()).await;
+
+    let outside_log = Cursor::unbound(
+        2_u64.to_be_bytes().to_vec(),
+        BTreeMap::from([
+            ("offsets".into(), json!({"0": 9999})),
+            ("sequence".into(), json!(2)),
+        ]),
+    )
+    .unwrap();
+    source.open(Some(outside_log)).await.unwrap();
+    let error = next_kafka_data(source.as_mut())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.to_lowercase().contains("offset"), "{error}");
+}
+
+async fn assert_ordinary_metadata(
+    factory: &KafkaSourceFactory,
+    binding: &ProjectSourceBinding,
+    topic: &str,
+) {
+    let mut options = binding.options.clone();
+    options.remove("max_messages_per_batch");
+    let mut source = factory
+        .open(&options, &EnvironmentSecretResolver)
+        .await
+        .unwrap();
+    source.open(None).await.unwrap();
+    let (batch, cursor) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(
+        batch.metadata().attributes(),
+        &BTreeMap::from([
+            ("topic".into(), json!(topic)),
+            ("partition".into(), json!(0)),
+            ("offset".into(), json!(0)),
+        ])
+    );
+    assert_eq!(cursor.payload()["offsets"], json!({"0": 1}));
+}
+
+async fn assert_ready_batch_poison(source: &mut dyn StreamSource) {
+    let error = next_kafka_data(source).await.unwrap_err().to_string();
+    assert!(error.contains("partition 0 offset 2"), "{error}");
+    assert!(!error.contains("private poison payload"), "{error}");
+}
+
+fn sample_batch() -> Batch {
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -366,7 +675,7 @@ fn sample_batch() -> calc_flow::Batch {
     let schema = StdArc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
     let array = Int64Array::from(vec![1, 2]);
     let record = RecordBatch::try_new(schema, vec![StdArc::new(array)]).expect("record batch");
-    calc_flow::Batch::table(
+    Batch::table(
         vec![record],
         calc_flow::BatchMetadata::new("test", 1, BTreeMap::new()).unwrap(),
     )
@@ -384,9 +693,9 @@ async fn offline_source_reports_idle_and_replays_cursors() {
     // A broker-less poll must surface Idle, not an error and not data.
     for _ in 0..3 {
         match source.next().await.expect("poll stays healthy") {
-            Some(calc_flow::SourceEvent::Idle) => {}
-            Some(calc_flow::SourceEvent::Data { .. }) => panic!("no broker can deliver data"),
-            Some(calc_flow::SourceEvent::Watermark(_)) => panic!("kafka never emits watermarks"),
+            Some(SourceEvent::Idle) => {}
+            Some(SourceEvent::Data { .. }) => panic!("no broker can deliver data"),
+            Some(SourceEvent::Watermark(_)) => panic!("kafka never emits watermarks"),
             None => panic!("a kafka source never ends"),
         }
     }
@@ -400,7 +709,7 @@ async fn offline_source_reports_idle_and_replays_cursors() {
     ]
     .into_iter()
     .collect();
-    let cursor = calc_flow::Cursor::unbound(
+    let cursor = Cursor::unbound(
         7_u64.to_be_bytes().to_vec(),
         BTreeMap::from([
             ("offsets".to_string(), Value::Object(offsets)),
@@ -410,7 +719,7 @@ async fn offline_source_reports_idle_and_replays_cursors() {
     .expect("cursor");
     source.open(Some(cursor)).await.expect("replay assignment");
 
-    let malformed = calc_flow::Cursor::unbound(
+    let malformed = Cursor::unbound(
         8_u64.to_be_bytes().to_vec(),
         BTreeMap::from([
             ("offsets".to_string(), json!({"0": 8, "1": 4})),
@@ -477,7 +786,7 @@ fn malformed_options_fail_closed() {
 async fn factories_register_and_resolve_offline() {
     use calc_flow_connectors::register_kafka_connectors;
 
-    let mut registry = calc_flow::ConnectorRegistry::new();
+    let mut registry = ConnectorRegistry::new();
     register_kafka_connectors(&mut registry).expect("registers");
     let snapshot = registry.snapshot();
     let identity = calc_flow::ConnectorIdentity::new(
