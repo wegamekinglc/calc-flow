@@ -17,7 +17,7 @@ use crate::connector::capability::{
 use crate::connector::secret::SecretResolver;
 use crate::continuous::{StreamSink, StreamSource, TransactionalStreamSink};
 use crate::json::JsonMap;
-use crate::{CalcFlowError, Result};
+use crate::{CalcFlowError, CompiledProjectSource, Result};
 
 /// Opens source connectors for one registered identity.
 #[async_trait]
@@ -84,6 +84,18 @@ pub trait ConnectorSourceFactory: Send + Sync {
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
         self.open(&binding.options, secrets).await
+    }
+
+    /// Opens a source from a validated project with its ingress capabilities.
+    ///
+    /// # Errors
+    /// Returns a safe configuration or connector-open error.
+    async fn open_compiled_project_source(
+        &self,
+        project: CompiledProjectSource<'_>,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Box<dyn StreamSource>> {
+        self.open_project_source(project.binding(), secrets).await
     }
 }
 

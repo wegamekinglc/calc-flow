@@ -68,6 +68,50 @@ demo topic. The graph and JSON codec share an explicit `id`, `quantity`,
 `price` schema; the calculation casts quantity to `float64` before multiplying.
 The transactional write example below uses separate target and ledger topics.
 
+## Ready-message batching
+
+Kafka sources emit one batch per message by default. To opt in, set
+`options.max_messages_per_batch` to an integer from 2 through 1024 in a
+compiled stream project. Omit it or set it to `1` for single-message polling.
+The opt-in requires all of the following:
+
+- One explicitly assigned non-negative partition in `options.partitions`.
+- Matching nonempty exact Arrow field lists in `options.schema` and the
+  source binding's `schema`.
+- The `earliest` offset reset policy, which is the default. A run restored
+  before its first committed data cursor starts from the earliest retained offset.
+- `"watermark": {"policy": "disabled"}` on the source binding and a graph
+  composed of row-local append expressions. Project preflight checks this
+  before the connector opens.
+
+The source waits for the first message using its normal poll timeout and
+then polls only for immediately available messages. A group is bounded by
+the message count, `options.max_batch_rows`, and `options.max_batch_bytes`.
+The connector byte bound sums the Arrow array memory sizes of the decoded
+record batches. Groups also obey the compiled project's ingress row and
+byte limits, using the runtime's batch byte estimate. Each message goes
+through the selected decoder independently. To use the fixed JSON decoder
+with batching, set both options and keep the matching schema required by
+the compiled source binding.
+A record that fits on its own but would exceed the current group's row or
+byte bound becomes the first record of the next group.
+
+With batching enabled, each source batch has `topic` and `messages` metadata.
+For example, `"messages": [[0, 42, 2], [0, 43, 0]]` describes two Kafka
+records in delivery order. Each entry carries its partition, offset, and
+decoded row count, including zero-row records. This shape also applies to
+groups of one. With the default limit, the attributes are `topic`,
+`partition`, and `offset`.
+
+The cursor advances to the last admitted message's offset plus one, and its
+sequence advances once per admitted message. A deferred record or fatal poll
+or decode error stays behind the cursor. The source emits any valid prefix
+before surfacing the failure. Recovery seeks to the saved offset, including
+after cancellation, and fails if Kafka reports the offset is out of range.
+Without a saved cursor, the source starts from the earliest retained offset.
+`KafkaSourceConfig::from_options` and standalone Rust factory open methods
+accept limits up to one. Use a compiled project binding for higher limits.
+
 ## Fixed-schema JSON decoding
 
 The Kafka source uses the JSON Lines decoder when `fixed_json_schema` is
@@ -94,9 +138,10 @@ requires it to match the same fields, types, nullability, and ordering.
 The wire format identity is
 `{"name": "json", "version": "1"}`.
 
-Each Kafka record value must contain at least one JSON object and produces one
-batch within `max_batch_rows` and `max_batch_bytes`. Omitted nullable fields
-become null. Unknown fields and missing or null required fields fail decoding.
+Each Kafka record value must contain at least one JSON object and is decoded
+independently within `max_batch_rows` and `max_batch_bytes`. Omitted nullable
+fields become null. Unknown fields and missing or null required fields fail
+decoding.
 JSON numbers for integer columns must use integer notation and fit the declared
 type. Record decode errors report the topic, partition, and offset.
 
