@@ -294,6 +294,24 @@ pub struct ProjectSourceBinding {
     pub schema: Vec<ArrowFieldSpec>,
 }
 
+/// Read-only source binding and ingress limits from a validated stream project.
+pub struct CompiledProjectSource<'a> {
+    binding: &'a ProjectSourceBinding,
+    capabilities: &'a SourceCapabilities,
+}
+
+impl<'a> CompiledProjectSource<'a> {
+    /// The binding validated by project compilation.
+    pub const fn binding(&self) -> &'a ProjectSourceBinding {
+        self.binding
+    }
+
+    /// The source capabilities used when validating runtime ingress.
+    pub const fn capabilities(&self) -> &'a SourceCapabilities {
+        self.capabilities
+    }
+}
+
 /// A data-only sink binding to one registered connector.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1158,9 +1176,13 @@ impl StreamSource for DeferredProjectSource {
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
+        let project = CompiledProjectSource {
+            binding: &self.binding,
+            capabilities: &self.capabilities,
+        };
         let mut source = self
             .factory
-            .open_project_source(&self.binding, &self.secrets)
+            .open_compiled_project_source(project, &self.secrets)
             .await?;
         if let Err(error) = source.open(cursor).await {
             let _cleanup = source.close().await;

@@ -67,11 +67,12 @@ pub use batch::{
     TableBatch,
 };
 pub use config::{
-    ArrowFieldSpec, ConnectorRef, DataSourceSpec, DeliveryRequest, EdgeSpec, FormatRef, NodeSpec,
-    OperatorSpec, PROJECT_FORMAT_VERSION, PipelineSpec, PortSpec, PositionSpec, ProjectSinkBinding,
-    ProjectSourceBinding, ProjectSpec, ProjectWatermarkPolicy, RunOptions, RuntimeSpec,
-    StateConfig, StreamRunOptions, ValidationIssue, ValidationReport, compile_project,
-    compile_stream_project, compile_stream_project_graph, project_json_schema, validate_project,
+    ArrowFieldSpec, CompiledProjectSource, ConnectorRef, DataSourceSpec, DeliveryRequest, EdgeSpec,
+    FormatRef, NodeSpec, OperatorSpec, PROJECT_FORMAT_VERSION, PipelineSpec, PortSpec,
+    PositionSpec, ProjectSinkBinding, ProjectSourceBinding, ProjectSpec, ProjectWatermarkPolicy,
+    RunOptions, RuntimeSpec, StateConfig, StreamRunOptions, ValidationIssue, ValidationReport,
+    compile_project, compile_stream_project, compile_stream_project_graph, project_json_schema,
+    validate_project,
 };
 pub use connector::{
     ConnectorCapabilities, ConnectorDescriptor, ConnectorError, ConnectorFactories,

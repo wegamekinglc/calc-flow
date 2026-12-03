@@ -76,8 +76,10 @@ compiled stream project. Omit it or set it to `1` for single-message polling.
 The opt-in requires all of the following:
 
 - One explicitly assigned non-negative partition in `options.partitions`.
-- A non-empty exact Arrow field list in `options.schema`. If the source
-  binding also declares `schema`, the two schemas must match.
+- Matching nonempty exact Arrow field lists in `options.schema` and the
+  source binding's `schema`.
+- The `earliest` offset reset policy, which is the default. A run restored
+  before its first committed data cursor starts from the earliest retained offset.
 - `"watermark": {"policy": "disabled"}` on the source binding and a graph
   composed of row-local append expressions. Project preflight checks this
   before the connector opens.
@@ -85,9 +87,10 @@ The opt-in requires all of the following:
 The source waits for the first message using its normal poll timeout and
 then polls only for immediately available messages. A group is bounded by
 the message count, `options.max_batch_rows`, and `options.max_batch_bytes`.
-The byte bound sums the Arrow array memory sizes of the decoded record
-batches. Set the connector row and byte bounds within any tighter project or
-edge limits. Each message goes through the selected decoder independently.
+The connector byte bound sums the Arrow array memory sizes of the decoded
+record batches. Groups also obey the compiled project's ingress row and
+byte limits, using the runtime's batch byte estimate. Each message goes
+through the selected decoder independently.
 A record that fits on its own but would exceed the current group's row or
 byte bound becomes the first record of the next group.
 
@@ -103,9 +106,9 @@ sequence advances once per admitted message. A deferred record or fatal poll
 or decode error stays behind the cursor. The source emits any valid prefix
 before surfacing the failure. Recovery seeks to the saved offset, including
 after cancellation, and fails if Kafka reports the offset is out of range.
-Without a saved cursor, the configured `earliest` or `latest` start applies.
-`KafkaSourceConfig::from_options` and the generic Rust factory open accept
-limits up to one. Use a compiled project binding for higher limits.
+Without a saved cursor, the source starts from the earliest retained offset.
+`KafkaSourceConfig::from_options` and standalone Rust factory open methods
+accept limits up to one. Use a compiled project binding for higher limits.
 
 ## TLS and SASL
 

@@ -5,11 +5,15 @@
 #![cfg(feature = "kafka")]
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use calc_flow::{
-    Batch, ConnectorRegistry, ConnectorSourceFactory as _, Cursor, EnvironmentSecretResolver,
-    ProjectSourceBinding, ProjectSpec, ProviderRegistry, SourceEvent, StreamRequirements,
-    StreamSink as _, StreamSource, TransactionalStreamSink as _, UdfRegistry,
+    Batch, CalcFlowError, CompiledProjectSource, ConnectorCapabilities, ConnectorDescriptor,
+    ConnectorFactories, ConnectorRegistry, ConnectorSinkFactory, ConnectorSourceFactory, Cursor,
+    EnvironmentSecretResolver, JsonMap, ProjectSourceBinding, ProjectSpec, ProviderRegistry,
+    SecretResolver, SourceEvent, StreamExecutionPlan, StreamRequirements, StreamSink, StreamSource,
+    StreamingRunner, TransactionSupport, TransactionalStreamSink as _, UdfRegistry,
     compile_stream_project,
 };
 use calc_flow_connectors::kafka::{
@@ -117,20 +121,25 @@ fn ready_batch_project() -> Value {
     })
 }
 
+fn compile_ready_batch_project(
+    project: Value,
+    registry: &ConnectorRegistry,
+) -> calc_flow::Result<StreamExecutionPlan> {
+    let project: ProjectSpec = serde_json::from_value(project).unwrap();
+    compile_stream_project(
+        &project,
+        &ProviderRegistry::default(),
+        &UdfRegistry::new().snapshot(),
+        &registry.snapshot(),
+        &StreamRequirements::default(),
+    )
+}
+
 #[test]
 fn kafka_ready_batch_project_preflight() {
     let mut registry = ConnectorRegistry::new();
     register_kafka_connectors(&mut registry).unwrap();
-    let compile = |value| {
-        let project: ProjectSpec = serde_json::from_value(value).unwrap();
-        compile_stream_project(
-            &project,
-            &ProviderRegistry::default(),
-            &UdfRegistry::new().snapshot(),
-            &registry.snapshot(),
-            &StreamRequirements::default(),
-        )
-    };
+    let compile = |project| compile_ready_batch_project(project, &registry);
     let project = ready_batch_project();
     compile(project.clone()).expect("exact row-local project opts in without a broker");
 
@@ -184,6 +193,22 @@ fn kafka_ready_batch_project_preflight() {
         assert!(error.to_string().contains(detail), "{path}: {error}");
     }
 
+    let mut missing_binding_schema = project.clone();
+    missing_binding_schema["sources"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("schema");
+    let error = compile(missing_binding_schema).expect_err("batching requires a binding schema");
+    assert!(
+        error.to_string().contains("source binding schema"),
+        "{error}"
+    );
+
+    let mut latest = project.clone();
+    latest["sources"][0]["options"]["auto_offset_reset"] = json!("latest");
+    let error = compile(latest).expect_err("batching requires earliest offsets");
+    assert!(error.to_string().contains("earliest"), "{error}");
+
     let mut implicit_partition = project.clone();
     implicit_partition["sources"][0]["options"]
         .as_object_mut()
@@ -198,6 +223,7 @@ fn kafka_ready_batch_project_preflight() {
         let options = ordinary["sources"][0]["options"].as_object_mut().unwrap();
         options.remove("schema");
         options.insert("partitions".into(), json!([0, 1]));
+        options.insert("auto_offset_reset".into(), json!("latest"));
         if let Some(limit) = limit {
             options.insert("max_messages_per_batch".into(), limit);
         } else {
@@ -219,6 +245,13 @@ async fn kafka_ready_batching_requires_project_preflight() {
         .open(&binding.options, &EnvironmentSecretResolver)
         .await;
     let error = result.err().expect("generic factory open must fail");
+    assert!(error.to_string().contains("compiled project"), "{error}");
+
+    factory.validate_project_source(&binding, true).unwrap();
+    let result = factory
+        .open_project_source(&binding, &EnvironmentSecretResolver)
+        .await;
+    let error = result.err().expect("raw project source open must fail");
     assert!(error.to_string().contains("compiled project"), "{error}");
 
     let mut sink = sink_options();
@@ -535,8 +568,9 @@ async fn seed_ready_batch_topic(bootstrap_servers: &str, topic: &str) {
     for (offset, payload) in [
         "{\"a\":0}\n{\"a\":1}",
         "{\"a\":2}\n{\"a\":3}",
-        "private poison payload",
         r#"{"a":4}"#,
+        "private poison payload",
+        r#"{"a":5}"#,
     ]
     .into_iter()
     .enumerate()
@@ -547,6 +581,118 @@ async fn seed_ready_batch_topic(bootstrap_servers: &str, topic: &str) {
         let delivery = producer.send(record, Duration::from_secs(5)).await.unwrap();
         assert_eq!(delivery.offset, i64::try_from(offset).unwrap());
     }
+}
+
+#[derive(Default)]
+struct CapturingKafkaFactory {
+    kafka: KafkaSourceFactory,
+    captured: Mutex<Option<calc_flow::Result<Box<dyn StreamSource>>>>,
+}
+
+#[async_trait]
+impl ConnectorSourceFactory for CapturingKafkaFactory {
+    fn descriptor(&self) -> &ConnectorDescriptor {
+        self.kafka.descriptor()
+    }
+
+    fn capabilities(&self, options: &JsonMap) -> calc_flow::Result<ConnectorCapabilities> {
+        self.kafka.capabilities(options)
+    }
+
+    fn validate_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        may_coalesce: bool,
+    ) -> calc_flow::Result<()> {
+        self.kafka.validate_project_source(binding, may_coalesce)
+    }
+
+    async fn open(
+        &self,
+        options: &JsonMap,
+        secrets: &dyn SecretResolver,
+    ) -> calc_flow::Result<Box<dyn StreamSource>> {
+        self.kafka.open(options, secrets).await
+    }
+
+    async fn open_compiled_project_source(
+        &self,
+        project: CompiledProjectSource<'_>,
+        secrets: &dyn SecretResolver,
+    ) -> calc_flow::Result<Box<dyn StreamSource>> {
+        let result = self
+            .kafka
+            .open_compiled_project_source(project, secrets)
+            .await;
+        *self.captured.lock().unwrap() = Some(result);
+        // Stop startup at the handoff so the test can drive Kafka's cursor directly.
+        Err(CalcFlowError::Internal {
+            message: "Kafka source handed off to the test".into(),
+        })
+    }
+}
+
+struct DiscardSinkFactory(ConnectorDescriptor);
+struct DiscardSink;
+
+#[async_trait]
+impl ConnectorSinkFactory for DiscardSinkFactory {
+    fn descriptor(&self) -> &ConnectorDescriptor {
+        &self.0
+    }
+
+    async fn open(
+        &self,
+        _: &JsonMap,
+        _: &dyn SecretResolver,
+    ) -> calc_flow::Result<Box<dyn StreamSink>> {
+        Ok(Box::new(DiscardSink))
+    }
+}
+
+#[async_trait]
+impl StreamSink for DiscardSink {
+    async fn open(&mut self) -> calc_flow::Result<()> {
+        Ok(())
+    }
+
+    async fn write(&mut self, _: &Batch) -> calc_flow::Result<()> {
+        Ok(())
+    }
+
+    async fn close(&mut self) -> calc_flow::Result<()> {
+        Ok(())
+    }
+}
+
+async fn capture_compiled_kafka_source(project: Value) -> Box<dyn StreamSource> {
+    let factory = Arc::new(CapturingKafkaFactory::default());
+    let descriptor = factory.descriptor().clone();
+    let mut sink_descriptor = descriptor.clone();
+    sink_descriptor.capabilities.transaction = TransactionSupport::None;
+    let mut registry = ConnectorRegistry::new();
+    registry
+        .register_connector(
+            descriptor,
+            ConnectorFactories::both(
+                factory.clone(),
+                Arc::new(DiscardSinkFactory(sink_descriptor)),
+            ),
+        )
+        .unwrap();
+    let plan = compile_ready_batch_project(project, &registry).unwrap();
+    let error = StreamingRunner::without_checkpoints(plan, BTreeMap::new(), BTreeMap::new())
+        .unwrap()
+        .start()
+        .await
+        .expect_err("startup stops when the factory hands off the Kafka source");
+    factory
+        .captured
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| panic!("compiled Kafka source was not captured: {error}"))
+        .expect("Kafka opens a compiled source")
 }
 
 async fn next_kafka_data(source: &mut dyn StreamSource) -> calc_flow::Result<(Batch, Cursor)> {
@@ -576,22 +722,18 @@ async fn kafka_ready_batch_replays_after_cap_and_poison() {
     let topic_name = topic.path().file_name().unwrap().to_str().unwrap();
     let brokers = bootstrap();
     seed_ready_batch_topic(&brokers, topic_name).await;
-    let mut binding: ProjectSourceBinding =
-        serde_json::from_value(ready_batch_project()["sources"][0].clone()).unwrap();
-    binding.options.insert("topic".into(), json!(topic_name));
-    binding
-        .options
-        .insert("bootstrap_servers".into(), json!(brokers));
-    binding.options.insert("max_batch_rows".into(), json!(3));
-    let factory = KafkaSourceFactory::new();
+    let mut project = ready_batch_project();
+    project["runtime"]["options"]["max_batch_rows"] = json!(3);
+    project["sinks"][0]["delivery"] = json!("best_effort");
+    let options = &mut project["sources"][0]["options"];
+    options["topic"] = json!(topic_name);
+    options["bootstrap_servers"] = json!(brokers);
+    options["max_batch_rows"] = json!(8);
+    let binding: ProjectSourceBinding =
+        serde_json::from_value(project["sources"][0].clone()).unwrap();
+    assert_ordinary_metadata(&KafkaSourceFactory::new(), &binding, topic_name).await;
 
-    assert_ordinary_metadata(&factory, &binding, topic_name).await;
-
-    factory.validate_project_source(&binding, true).unwrap();
-    let mut source = factory
-        .open_project_source(&binding, &EnvironmentSecretResolver)
-        .await
-        .unwrap();
+    let mut source = capture_compiled_kafka_source(project.clone()).await;
     source.open(None).await.unwrap();
     let (batch, cut) = next_kafka_data(source.as_mut()).await.unwrap();
     assert_eq!(
@@ -600,20 +742,25 @@ async fn kafka_ready_batch_replays_after_cap_and_poison() {
     );
     assert_eq!(batch.num_rows(), 2);
     assert_eq!(cut.payload()["offsets"], json!({"0": 1}));
+
+    let (group, group_cursor) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(group.num_rows(), 3);
+    assert_eq!(
+        group.metadata().attributes()["messages"],
+        json!([[0, 1, 2], [0, 2, 1]])
+    );
+    assert_eq!(group_cursor.payload()["offsets"], json!({"0": 3}));
     drop(source);
 
-    let mut source = factory
-        .open_project_source(&binding, &EnvironmentSecretResolver)
-        .await
-        .unwrap();
+    // Replay with a looser row bound and a byte budget that permits this group.
+    project["runtime"]["options"]["max_batch_rows"] = json!(8);
+    project["runtime"]["options"]["max_batch_bytes"] = json!(group.estimated_bytes().unwrap());
+    let mut source = capture_compiled_kafka_source(project).await;
     source.open(Some(cut)).await.unwrap();
     let (batch, cursor) = next_kafka_data(source.as_mut()).await.unwrap();
-    assert_eq!(
-        batch.metadata().attributes()["messages"],
-        json!([[0, 1, 2]])
-    );
-    assert_eq!(batch.num_rows(), 2);
-    assert_eq!(cursor.payload()["offsets"], json!({"0": 2}));
+    assert_eq!(batch.metadata().attributes(), group.metadata().attributes());
+    assert_eq!(batch.num_rows(), group.num_rows());
+    assert_eq!(cursor, group_cursor);
     for _ in 0..2 {
         assert_ready_batch_poison(source.as_mut()).await;
     }
@@ -621,10 +768,10 @@ async fn kafka_ready_batch_replays_after_cap_and_poison() {
     assert_ready_batch_poison(source.as_mut()).await;
 
     let outside_log = Cursor::unbound(
-        2_u64.to_be_bytes().to_vec(),
+        3_u64.to_be_bytes().to_vec(),
         BTreeMap::from([
             ("offsets".into(), json!({"0": 9999})),
-            ("sequence".into(), json!(2)),
+            ("sequence".into(), json!(3)),
         ]),
     )
     .unwrap();
@@ -663,7 +810,7 @@ async fn assert_ordinary_metadata(
 
 async fn assert_ready_batch_poison(source: &mut dyn StreamSource) {
     let error = next_kafka_data(source).await.unwrap_err().to_string();
-    assert!(error.contains("partition 0 offset 2"), "{error}");
+    assert!(error.contains("partition 0 offset 3"), "{error}");
     assert!(!error.contains("private poison payload"), "{error}");
 }
 
@@ -800,7 +947,7 @@ async fn factories_register_and_resolve_offline() {
     assert!(!source.descriptor().capabilities.snapshot);
     assert_eq!(
         sink.descriptor().capabilities.transaction,
-        calc_flow::TransactionSupport::LedgerIdempotent
+        TransactionSupport::LedgerIdempotent
     );
     let protobuf = calc_flow::FormatIdentity::new("protobuf", "1").expect("protobuf identity");
     assert!(
@@ -819,10 +966,7 @@ async fn factories_register_and_resolve_offline() {
 
     // Duplicate registration conflicts atomically.
     let error = register_kafka_connectors(&mut registry).expect_err("slot occupied");
-    assert!(
-        matches!(error, calc_flow::CalcFlowError::Conflict { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, CalcFlowError::Conflict { .. }), "{error}");
 
     // The source factory validates options without a broker.
     let outcome = source
@@ -851,7 +995,7 @@ async fn factories_register_and_resolve_offline() {
 
 struct NoSecrets;
 
-impl calc_flow::SecretResolver for NoSecrets {
+impl SecretResolver for NoSecrets {
     fn has_reference(&self, _reference: &calc_flow::SecretReference) -> Option<bool> {
         Some(false)
     }
@@ -860,7 +1004,7 @@ impl calc_flow::SecretResolver for NoSecrets {
         &self,
         reference: &calc_flow::SecretReference,
     ) -> calc_flow::Result<calc_flow::SecretHandle> {
-        Err(calc_flow::CalcFlowError::NotFound {
+        Err(CalcFlowError::NotFound {
             resource: "secret".into(),
             key: reference.key.clone(),
         })

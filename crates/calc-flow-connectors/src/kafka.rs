@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use calc_flow::{
-    ArrowFieldSpec, Batch, CalcFlowError, ConnectorError, ConnectorIdentity, ConnectorOperation,
-    Cursor, DecodeBounds, FormatDecoder, JsonMap, ProjectSourceBinding, Result, SecretHandle,
-    SecretReference, SecretResolver, SecretResolverKind, SinkRecovery, SourceCapabilities,
-    SourceEvent, SourceSchema, StreamSink, StreamSource, TransactionalStreamSink,
+    ArrowFieldSpec, Batch, CalcFlowError, CompiledProjectSource, ConnectorError, ConnectorIdentity,
+    ConnectorOperation, Cursor, DecodeBounds, FormatDecoder, JsonMap, ProjectSourceBinding, Result,
+    SecretHandle, SecretReference, SecretResolver, SecretResolverKind, SinkRecovery,
+    SourceCapabilities, SourceEvent, SourceSchema, StreamSink, StreamSource,
+    TransactionalStreamSink,
 };
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
@@ -2152,12 +2153,19 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
         )?))
     }
 
-    async fn open_project_source(
+    async fn open_compiled_project_source(
         &self,
-        binding: &ProjectSourceBinding,
+        project: CompiledProjectSource<'_>,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let (config, batching) = Self::project_settings(binding)?;
+        let (mut config, mut batching) = Self::project_settings(project.binding())?;
+        if let Some(batching) = &mut batching {
+            let capabilities = project.capabilities();
+            config.max_batch_rows = config
+                .max_batch_rows
+                .min(u64::try_from(capabilities.max_batch_rows).unwrap_or(u64::MAX));
+            batching.set_ingress_byte_limit(capabilities.max_batch_bytes);
+        }
         let password = config.security.resolve_password(secrets)?;
         Ok(Box::new(KafkaSource::with_decoders_and_password(
             config,

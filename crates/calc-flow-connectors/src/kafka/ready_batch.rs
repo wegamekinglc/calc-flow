@@ -16,8 +16,8 @@ use rdkafka::message::{BorrowedMessage, Message};
 use serde_json::json;
 
 use super::{
-    KafkaDecoder, KafkaSourceConfig, POLL_TIMEOUT, connector_failure, decode_failure,
-    is_transient_transport_error, kafka_cursor, schema_from_spec,
+    KafkaDecoder, KafkaOffsetReset, KafkaSourceConfig, POLL_TIMEOUT, connector_failure,
+    decode_failure, is_transient_transport_error, kafka_cursor, schema_from_spec,
 };
 
 pub(super) const MESSAGE_LIMIT_OPTION: &str = "max_messages_per_batch";
@@ -51,6 +51,7 @@ pub(super) struct ReadyBatching {
     limit: usize,
     partition: i32,
     schema: SchemaRef,
+    max_ingress_bytes: usize,
     // Only emitted records advance these values. The consumer can be one
     // record ahead while a decoded record waits for the next group.
     next_offset: Option<i64>,
@@ -74,10 +75,14 @@ impl ReadyBatching {
         if config.schema.is_empty() {
             return Err(option_error("requires an exact schema in options.schema"));
         }
+        if config.auto_offset_reset != KafkaOffsetReset::Earliest {
+            return Err(option_error("requires auto_offset_reset to be earliest"));
+        }
         Ok(Self {
             limit,
             partition: *partition,
             schema: schema_from_spec(&config.schema)?,
+            max_ingress_bytes: usize::MAX,
             next_offset: None,
             sequence: 0,
             pending: None,
@@ -91,12 +96,16 @@ impl ReadyBatching {
                 "requires row-local append expressions and disabled watermarks",
             ));
         }
-        if !binding.schema.is_empty() && schema_from_spec(&binding.schema)? != self.schema {
+        if binding.schema.is_empty() || schema_from_spec(&binding.schema)? != self.schema {
             return Err(option_error(
                 "options.schema must match the source binding schema",
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn set_ingress_byte_limit(&mut self, max_bytes: usize) {
+        self.max_ingress_bytes = max_bytes;
     }
 
     pub(super) fn reset(&mut self, offsets: &BTreeMap<i32, i64>, sequence: u64) {
@@ -151,6 +160,14 @@ impl ReadyBatching {
         let mut sequence = self.sequence;
         loop {
             let (record, next_sequence) = match candidate.and_then(|record| {
+                if record.ingress_bytes > self.max_ingress_bytes {
+                    return Err(record_error(
+                        &config.topic,
+                        self.partition,
+                        record.offset,
+                        "decoded table exceeds the project ingress byte limit",
+                    ));
+                }
                 let next_sequence =
                     record.validate_position(next_offset, sequence, config, self.partition)?;
                 Ok((record, next_sequence))
@@ -165,7 +182,7 @@ impl ReadyBatching {
                 }
             };
             let record_end = record.next_offset;
-            if let Some(deferred) = group.try_append(record, config) {
+            if let Some(deferred) = group.try_append(record, config, self.max_ingress_bytes) {
                 self.pending = Some(deferred);
                 break;
             }
@@ -221,6 +238,7 @@ struct DecodedRecord {
     next_offset: i64,
     rows: u64,
     bytes: u64,
+    ingress_bytes: usize,
     batch: Batch,
 }
 
@@ -274,11 +292,15 @@ impl DecodedRecord {
         if rows > config.max_batch_rows || bytes > config.max_batch_bytes {
             return Err(invalid("decoded table exceeds the Kafka batch bounds"));
         }
+        let ingress_bytes = batch
+            .estimated_bytes()
+            .map_err(|_| invalid("decoded table ingress byte size could not be measured"))?;
         Ok(Self {
             offset,
             next_offset,
             rows,
             bytes,
+            ingress_bytes,
             batch,
         })
     }
@@ -312,6 +334,7 @@ struct ReadyGroup {
     records: Vec<DecodedRecord>,
     rows: u64,
     bytes: u64,
+    ingress_bytes: usize,
 }
 
 impl ReadyGroup {
@@ -319,14 +342,17 @@ impl ReadyGroup {
         &mut self,
         record: DecodedRecord,
         config: &KafkaSourceConfig,
+        max_ingress_bytes: usize,
     ) -> Option<DecodedRecord> {
         if record.rows > config.max_batch_rows - self.rows
             || record.bytes > config.max_batch_bytes - self.bytes
+            || record.ingress_bytes > max_ingress_bytes - self.ingress_bytes
         {
             return Some(record);
         }
         self.rows += record.rows;
         self.bytes += record.bytes;
+        self.ingress_bytes += record.ingress_bytes;
         self.records.push(record);
         None
     }
@@ -446,14 +472,14 @@ mod tests {
 
     #[test]
     fn ready_batch_row_and_byte_caps_defer_the_record_without_advancing() {
-        for byte_bound in [false, true] {
+        for bound in ["rows", "kafka bytes", "ingress bytes"] {
             let (mut config, mut batching) = source();
             let first = record(&config, 2, vec![20, 21]);
             let next = record(&config, 3, vec![30, 31]);
-            if byte_bound {
-                config.max_batch_bytes = first.bytes.max(next.bytes);
-            } else {
-                config.max_batch_rows = 3;
+            match bound {
+                "rows" => config.max_batch_rows = 3,
+                "kafka bytes" => config.max_batch_bytes = first.bytes.max(next.bytes),
+                _ => batching.set_ingress_byte_limit(first.ingress_bytes.max(next.ingress_bytes)),
             }
             let mut ready = Some(next);
             let (_, cursor) = data(
