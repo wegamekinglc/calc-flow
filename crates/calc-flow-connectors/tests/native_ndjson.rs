@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use calc_flow::{
-    ConnectorIdentity, ConnectorRegistry, ProjectSourceBinding, SecretHandle, SecretReference,
-    SecretResolver, SourceEvent,
+    ConnectorIdentity, ConnectorRegistry, DecodeBounds, FormatDecoder, ProjectSourceBinding,
+    SecretHandle, SecretReference, SecretResolver, SourceEvent,
 };
 use calc_flow_connectors::{register_fixed_websocket_connector, register_websocket_connectors};
 use futures_util::SinkExt;
@@ -37,6 +37,26 @@ fn fixed_websocket_is_an_opt_in_identity() {
             "{identity}"
         );
     }
+}
+
+#[test]
+fn inferred_json_uses_documented_field_order() {
+    let codec = calc_flow_connectors::json_lines::JsonLinesCodec::new("1").unwrap();
+    let batch = codec
+        .decode(
+            br#"{"ts":1,"price":2,"id":3,"event":4,"quantity":5}"#,
+            &DecodeBounds::new(1, 8192).unwrap(),
+            &[],
+        )
+        .unwrap();
+    let record = &batch.table_payload().unwrap().batches()[0];
+    let schema = record.schema();
+    let names = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["event", "id", "price", "quantity", "ts"]);
 }
 
 #[test]

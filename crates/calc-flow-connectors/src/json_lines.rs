@@ -8,7 +8,7 @@
 
 use std::io::{Cursor, Write};
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow_json::reader::infer_json_schema_from_iterator;
 use arrow_json::{ReaderBuilder, WriterBuilder, writer::LineDelimited};
 use calc_flow::{
@@ -60,7 +60,12 @@ impl JsonLinesCodec {
         let inferred = infer_json_schema_from_iterator(values)
             .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
         if schema.is_empty() {
-            return Ok(SchemaRef::from(inferred));
+            let mut fields = inferred.fields().iter().cloned().collect::<Vec<_>>();
+            fields.sort_unstable_by(|left, right| left.name().cmp(right.name()));
+            return Ok(SchemaRef::from(Schema::new_with_metadata(
+                fields,
+                inferred.metadata().clone(),
+            )));
         }
         let expected = schema_from_spec(schema)?;
         let expected_names = expected
