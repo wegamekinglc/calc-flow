@@ -1,8 +1,14 @@
 //! Demand-driven WebSocket ingestion for projects with an exact Arrow schema.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
-use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow::{
+    datatypes::{DataType, SchemaRef},
+    record_batch::RecordBatch,
+};
 use arrow_json::ReaderBuilder;
 use async_trait::async_trait;
 use calc_flow::{
@@ -12,8 +18,9 @@ use calc_flow::{
     ReplayPositioning, Result, SecretResolver, SourceCapabilities, SourceDeliveryCapability,
     SourceEvent, SourceSchema, StreamSource, validate_connector_options,
 };
-use futures_util::StreamExt;
-use tokio::time::{Instant, timeout_at};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::value::RawValue;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 use super::{Socket, connect_websocket, resolve_ws_url, websocket_connector_descriptor};
@@ -262,14 +269,16 @@ impl FixedWebSocket {
         Ok(Some(SourceEvent::Data { batch, cursor }))
     }
 
-    fn finish_read(&mut self, terminal: Result<()>) -> Result<Option<SourceEvent>> {
-        self.socket = None;
-        if self.pending.batches.is_empty() {
-            return terminal.map(|()| None);
+    async fn finish(&mut self) -> Result<Option<SourceEvent>> {
+        if matches!(self.terminal, Some(Ok(())))
+            && let Some(socket) = self.socket.as_mut()
+        {
+            // Tungstenite queues the reply when it reads a peer's Close frame.
+            let _ = timeout(Duration::from_secs(1), socket.flush()).await;
         }
-        self.terminal = Some(terminal);
-        let batches = self.pending.take();
-        self.emit(batches)
+        self.socket = None;
+        self.terminal.take().transpose()?;
+        Ok(None)
     }
 }
 
@@ -306,10 +315,10 @@ impl StreamSource for FixedWebSocket {
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
-        if let Some(terminal) = self.terminal.take() {
-            return terminal.map(|()| None);
-        }
         loop {
+            if self.terminal.is_some() {
+                return self.finish().await;
+            }
             if self.pending.ready(&self.settings) {
                 let batches = self.pending.take();
                 return self.emit(batches);
@@ -324,7 +333,13 @@ impl StreamSource for FixedWebSocket {
                     let batches = self.pending.take();
                     return self.emit(batches);
                 }
-                ReadOutcome::End(terminal) => return self.finish_read(terminal),
+                ReadOutcome::End(terminal) => {
+                    self.terminal = Some(terminal);
+                    if !self.pending.batches.is_empty() {
+                        let batches = self.pending.take();
+                        return self.emit(batches);
+                    }
+                }
             }
         }
     }
@@ -372,7 +387,69 @@ fn decode(payload: &[u8], schema: &SchemaRef, settings: &Settings) -> Result<Rec
             "decoded frame exceeds batch row or byte limits",
         ));
     }
+    if schema
+        .fields()
+        .iter()
+        .any(|field| field.data_type().is_integer())
+        && may_need_integer_validation(payload)
+    {
+        validate_integer_tokens(payload, schema, record.num_rows())?;
+    }
     Ok(record)
+}
+
+fn may_need_integer_validation(payload: &[u8]) -> bool {
+    // Arrow can fall back to f64 for decimal, exponent, and out-of-range integer tokens.
+    let mut digits = 0;
+    for byte in payload {
+        match byte {
+            b'0'..=b'9' => {
+                digits += 1;
+                if digits == 19 {
+                    return true;
+                }
+            }
+            b'.' => return true,
+            b'e' | b'E' if digits > 0 => return true,
+            _ => digits = 0,
+        }
+    }
+    false
+}
+
+fn validate_integer_tokens(payload: &[u8], schema: &SchemaRef, row_count: usize) -> Result<()> {
+    let rows =
+        serde_json::Deserializer::from_slice(payload).into_iter::<BTreeMap<String, &RawValue>>();
+    let integers = schema
+        .fields()
+        .iter()
+        .filter(|field| field.data_type().is_integer());
+    for row in rows.take(row_count) {
+        let row = row.map_err(|_| fail("decode", "invalid NDJSON"))?;
+        for field in integers.clone() {
+            if let Some(value) = row.get(field.name())
+                && !integer_token_fits(value.get(), field.data_type())
+            {
+                return Err(fail(
+                    "decode",
+                    "expected a JSON integer in the declared range",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn integer_token_fits(value: &str, data_type: &DataType) -> bool {
+    if !matches!(value.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+        return true;
+    }
+    // Arrow still validates narrower integer ranges and all non-number values.
+    if data_type.is_signed_integer() {
+        value.parse::<i64>().is_ok()
+    } else {
+        value == "-0" || value.parse::<u64>().is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -380,12 +457,12 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType, Field, Schema};
-    use futures_util::SinkExt;
-    use tokio_tungstenite::{Connector, accept_async, connect_async_tls_with_config};
+    use calc_flow::{SecretHandle, SecretReference};
+    use serde_json::json;
+    use tokio_tungstenite::accept_async;
 
-    use super::super::websocket_tls_config;
     use super::*;
-    use crate::tls_test_support::{bounded, listener, roots};
+    use crate::tls_test_support::{bounded, listener};
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -414,11 +491,42 @@ mod tests {
                 "{payload}"
             );
         }
+        let only_integer = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        assert!(decode(br#"{"id":-.5}"#, &only_integer, &settings).is_err());
         settings.rows = 1;
         assert!(decode(valid, &schema, &settings).is_err());
         settings.rows = 2;
         settings.bytes = record.get_array_memory_size() - 1;
         assert!(decode(valid, &schema, &settings).is_err());
+    }
+
+    #[test]
+    fn integer_columns_reject_lossy_numbers_without_restricting_float_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let settings = Settings::from_options(&JsonMap::new()).unwrap();
+        assert!(decode(br#"{"id":1,"price":1.5}"#, &schema, &settings).is_ok());
+        assert!(decode(br#"{"id":-0,"price":1.5}"#, &schema, &settings).is_ok());
+        assert!(
+            decode(
+                br#"{"id":-9223372036854775808,"price":1.5}"#,
+                &schema,
+                &settings,
+            )
+            .is_ok()
+        );
+        for payload in [
+            r#"{"id":1.5,"price":1.5}"#,
+            r#"{"id":1e-1,"price":1.5}"#,
+            r#"{"id":-9223372036854775809,"price":1.5}"#,
+        ] {
+            assert!(
+                decode(payload.as_bytes(), &schema, &settings).is_err(),
+                "{payload}"
+            );
+        }
     }
 
     #[test]
@@ -444,13 +552,31 @@ mod tests {
         assert!(pending.deadline.is_none());
     }
 
+    struct TestEndpoint(String);
+
+    impl SecretResolver for TestEndpoint {
+        fn resolve(&self, _: &SecretReference) -> Result<SecretHandle> {
+            Ok(SecretHandle::from_bytes(self.0.as_bytes()))
+        }
+    }
+
     #[tokio::test]
     async fn timed_batch_flushes_while_the_connection_is_still_open() {
+        assert_wss_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn pending_batch_precedes_eof_on_peer_close() {
+        assert_wss_batch(true).await;
+    }
+
+    async fn assert_wss_batch(peer_closes_first: bool) {
         let (listener, acceptor) = listener().await;
         let port = listener.local_addr().unwrap().port();
         let (close, hold) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
+            tcp.set_nodelay(true).unwrap();
             let mut socket = accept_async(acceptor.accept(tcp).await.unwrap())
                 .await
                 .unwrap();
@@ -459,33 +585,40 @@ mod tests {
             }
             hold.await.unwrap();
             socket.close(None).await.unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
         });
-        let endpoint = format!("wss://localhost:{port}");
-        let connector = Connector::Rustls(Arc::new(websocket_tls_config(roots(), false)));
-        let (socket, _) = bounded(connect_async_tls_with_config(
-            &endpoint,
-            None,
-            true,
-            Some(connector),
-        ))
-        .await
+        let endpoint = TestEndpoint(format!("wss://localhost:{port}"));
+        // The fixture CA is intentionally absent from the connector's public trust store.
+        let binding = serde_json::from_value(json!({
+            "binding": "input",
+            "connector": {
+                "provider": "calc-flow-connectors", "name": "websocket-fixed", "version": "1.0.0"
+            },
+            "schema": [{"name": "id", "data_type": "int64", "nullable": false}],
+            "watermark": {"policy": "disabled"},
+            "options": {"batch_linger_ms": 50, "insecure": true},
+        }))
         .unwrap();
-        let mut settings = Settings::from_options(&JsonMap::new()).unwrap();
-        settings.linger = Duration::from_millis(50);
-        let mut source = FixedWebSocket {
-            settings,
-            schema: schema(),
-            endpoint,
-            socket: Some(socket),
-            pending: Pending::default(),
-            terminal: None,
-            sequence: 0,
-        };
+        let mut registry = ConnectorRegistry::new();
+        register_fixed_websocket_connector(&mut registry).unwrap();
+        let factory = registry.snapshot().resolve_source(&identity()).unwrap();
+        factory.validate_project_source(&binding, true).unwrap();
+        let mut source = factory
+            .open_project_source(&binding, &endpoint)
+            .await
+            .unwrap();
+        bounded(source.open(None)).await.unwrap();
+        let mut close = Some(close);
+        if peer_closes_first {
+            close.take().unwrap().send(()).unwrap();
+        }
         let Some(SourceEvent::Data { batch, .. }) = bounded(source.next()).await.unwrap() else {
             panic!("expected data before EOF");
         };
         assert_eq!(batch.num_rows(), 2);
-        close.send(()).unwrap();
+        if let Some(close) = close {
+            close.send(()).unwrap();
+        }
         assert!(bounded(source.next()).await.unwrap().is_none());
         source.close().await.unwrap();
         bounded(server).await.unwrap();

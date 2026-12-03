@@ -33,6 +33,7 @@ websocket = [
     "dep:tokio-tungstenite",
     "dep:tracing",
     "dep:webpki-roots",
+    "serde_json/raw_value",
     "tokio/io-util",
     "tokio/net",
 ]

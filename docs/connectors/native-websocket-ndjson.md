@@ -44,8 +44,9 @@ Put the Arrow fields in `sources[].schema` in the graph input's order.
 The connector decodes text and binary WebSocket messages as NDJSON using
 that schema. Each message must contain at least one object. A missing
 nullable field becomes null. An unknown field, missing required field,
-or incompatible value fails the batch. TLS verification is enabled by
-default. Resolve the endpoint using the `url` secret slot.
+or incompatible value fails the batch. Numbers in integer fields must
+use integer notation and fit the declared type. TLS verification is
+enabled by default. Resolve the endpoint using the `url` secret slot.
 
 | Option             | Default | Effect                                                      |
 | ------------------ | ------: | ----------------------------------------------------------- |
