@@ -21,6 +21,7 @@ kafka = [
     "dep:rdkafka",
     "dep:serde",
     "dep:sha2",
+    "fixed-json",
 ]
 clickhouse = ["dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
 http = [

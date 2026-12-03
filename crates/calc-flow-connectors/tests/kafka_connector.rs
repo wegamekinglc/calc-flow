@@ -74,6 +74,72 @@ fn source_config_parses_and_normalizes_partitions() {
 }
 
 #[test]
+fn fixed_kafka_schema_matches_the_project_binding_before_open() {
+    use calc_flow::{
+        ConnectorRegistry, ProjectSpec, ProviderRegistry, StreamRequirements, UdfRegistry,
+        compile_stream_project,
+    };
+    use calc_flow_connectors::kafka::register_kafka_connectors;
+
+    let schema = json!([{"name": "id", "data_type": "int64", "nullable": false}]);
+    let connector =
+        json!({"provider": "calc-flow-connectors", "name": "kafka", "version": "2.0.0"});
+    let mut project = json!({
+        "format_version": 3,
+        "id": "kafka-fixed",
+        "name": "kafka-fixed",
+        "runtime": {"mode": "stream", "options": {}},
+        "graph": {
+            "name": "kafka-fixed",
+            "nodes": [{
+                "id": "calc",
+                "operator": {"kind": "expression", "select": ["id"]},
+                "input_ports": [{"name": "input", "kind": "table", "schema": schema}],
+            }]
+        },
+        "sources": [{
+            "binding": "input",
+            "connector": connector,
+            "schema": schema,
+            "options": {
+                "bootstrap_servers": "localhost:1",
+                "topic": "orders",
+                "format": "json",
+                "schema": schema,
+                "fixed_json_schema": true,
+            }
+        }],
+        "sinks": [{
+            "binding": "output",
+            "connector": connector,
+            "delivery": "at_least_once",
+            "options": sink_options()
+        }]
+    });
+    let mut registry = ConnectorRegistry::new();
+    register_kafka_connectors(&mut registry).unwrap();
+    let compile = |value| {
+        let project: ProjectSpec = serde_json::from_value(value).unwrap();
+        compile_stream_project(
+            &project,
+            &ProviderRegistry::default(),
+            &UdfRegistry::new().snapshot(),
+            &registry.snapshot(),
+            &StreamRequirements::default(),
+        )
+    };
+    compile(project.clone()).expect("matching schema compiles offline");
+    project["sources"][0]["options"]["schema"][0]["data_type"] = json!("string");
+    let error = compile(project).expect_err("mismatched decoder schema fails at compilation");
+    assert!(
+        error
+            .to_string()
+            .contains("must match the source binding schema"),
+        "{error}"
+    );
+}
+
+#[test]
 fn protobuf_config_validates_its_companions_offline() {
     let mut source = source_options();
     source.insert("format".to_string(), json!("protobuf"));
