@@ -27,21 +27,25 @@ pub(crate) fn decode(
     if record.num_rows() > max_rows || record.get_array_memory_size() > max_bytes {
         return Err("decoded frame exceeds batch row or byte limits");
     }
+    validate_json(payload, schema)?;
+    Ok(record)
+}
+
+fn validate_json(payload: &[u8], schema: &SchemaRef) -> Result<(), &'static str> {
     if schema
         .fields()
         .iter()
         .any(|field| field.data_type().is_integer())
         && may_need_integer_validation(payload)
     {
-        validate_integer_tokens(payload, schema)?;
-    } else {
-        // Arrow's strict mode checks the schema, but accepts some invalid JSON
-        // syntax such as missing and trailing commas. Check syntax without a DOM.
-        for row in serde_json::Deserializer::from_slice(payload).into_iter::<&RawValue>() {
-            row.map_err(|_| "invalid NDJSON")?;
-        }
+        return validate_integer_tokens(payload, schema);
     }
-    Ok(record)
+
+    // Arrow's strict mode checks the schema, but accepts some invalid JSON
+    // syntax such as missing and trailing commas. Check syntax without a DOM.
+    serde_json::Deserializer::from_slice(payload)
+        .into_iter::<&RawValue>()
+        .try_for_each(|row| row.map(|_| ()).map_err(|_| "invalid NDJSON"))
 }
 
 fn may_need_integer_validation(payload: &[u8]) -> bool {
@@ -83,6 +87,18 @@ fn validate_integer_tokens(payload: &[u8], schema: &SchemaRef) -> Result<(), &'s
     Ok(())
 }
 
+fn integer_token_fits(value: &str, data_type: &DataType) -> bool {
+    if !matches!(value.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+        return true;
+    }
+    // Arrow still validates narrower integer ranges and all non-number values.
+    if data_type.is_signed_integer() {
+        value.parse::<i64>().is_ok()
+    } else {
+        value == "-0" || value.parse::<u64>().is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -109,17 +125,5 @@ mod tests {
             );
         }
         assert!(decode(br#"{"id":1,"label":"text,}"}"#, &schema, 2, 4096).is_ok());
-    }
-}
-
-fn integer_token_fits(value: &str, data_type: &DataType) -> bool {
-    if !matches!(value.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
-        return true;
-    }
-    // Arrow still validates narrower integer ranges and all non-number values.
-    if data_type.is_signed_integer() {
-        value.parse::<i64>().is_ok()
-    } else {
-        value == "-0" || value.parse::<u64>().is_ok()
     }
 }
