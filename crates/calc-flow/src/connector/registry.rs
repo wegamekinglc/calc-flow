@@ -34,6 +34,21 @@ pub trait ConnectorSourceFactory: Send + Sync {
         validate_connector_options(self.descriptor(), options)
     }
 
+    /// Validates source configuration that depends on the project binding.
+    ///
+    /// `may_coalesce` indicates that input batching can change without
+    /// changing the graph's relational or watermark semantics.
+    ///
+    /// # Errors
+    /// Returns a configuration error without opening external resources.
+    fn validate_project_source(
+        &self,
+        binding: &crate::ProjectSourceBinding,
+        _may_coalesce: bool,
+    ) -> Result<()> {
+        self.validate(&binding.options)
+    }
+
     /// Derives source capability axes for the validated option set.
     ///
     /// # Errors
@@ -58,6 +73,18 @@ pub trait ConnectorSourceFactory: Send + Sync {
         options: &JsonMap,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>>;
+
+    /// Opens a source with access to its declared project schema.
+    ///
+    /// # Errors
+    /// Returns a safe configuration or connector-open error.
+    async fn open_project_source(
+        &self,
+        binding: &crate::ProjectSourceBinding,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Box<dyn StreamSource>> {
+        self.open(&binding.options, secrets).await
+    }
 }
 
 /// Opens sink connectors for one registered identity.

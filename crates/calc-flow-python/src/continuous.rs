@@ -1374,6 +1374,10 @@ impl PyContinuousStreamingRunner {
         config: &Bound<'_, PyDict>,
         static_inputs: &Bound<'_, PyDict>,
     ) -> PyResult<Self> {
+        #[cfg(feature = "benchmark-internals")]
+        let project_overrides = config
+            .get_item("benchmark_project_overrides")?
+            .is_some_and(|value| value.extract::<bool>().unwrap_or(false));
         let config = runtime_config(config)?;
         if config.checkpointing != checkpoints.is_some() {
             return Err(PyValueError::new_err(
@@ -1392,6 +1396,9 @@ impl PyContinuousStreamingRunner {
         let (sinks, sink_roots) = build_sinks(sinks, &awaits, &context, &ownership)?;
         roots.extend(sink_roots);
         let (plan, plan_owner) = plan.take()?;
+        #[cfg(feature = "benchmark-internals")]
+        let (plan, sources, sinks) =
+            benchmark_bindings(plan, sources, sinks, project_overrides, &config)?;
         roots.push(Arc::new(PythonRoot::new(plan_owner)));
         let checkpoints = checkpoints.map(|value| value.take()).transpose()?;
         let static_inputs = build_static_inputs(static_inputs)?;
@@ -1475,6 +1482,35 @@ impl PyContinuousStreamingRunner {
         self.inner.handoff.acknowledge(&job.job()?)
     }
 }
+
+#[cfg(feature = "benchmark-internals")]
+fn benchmark_bindings(
+    mut plan: calc_flow::StreamExecutionPlan,
+    sources: BTreeMap<String, calc_flow::SourceBinding>,
+    sinks: BTreeMap<String, Vec<calc_flow::SinkBinding>>,
+    overrides: bool,
+    config: &calc_flow::StreamRuntimeConfig,
+) -> PyResult<BenchmarkBindings> {
+    if !overrides {
+        return Ok((plan, sources, sinks));
+    }
+    if config.checkpointing {
+        return Err(PyValueError::new_err(
+            "connector benchmark overrides require checkpointing disabled",
+        ));
+    }
+    let (sources, sinks) = plan
+        .benchmark_project_overrides(sources, sinks)
+        .map_err(crate::error::to_py_err)?;
+    Ok((plan, sources, sinks))
+}
+
+#[cfg(feature = "benchmark-internals")]
+type BenchmarkBindings = (
+    calc_flow::StreamExecutionPlan,
+    BTreeMap<String, calc_flow::SourceBinding>,
+    BTreeMap<String, Vec<calc_flow::SinkBinding>>,
+);
 
 #[pymethods]
 impl PyStreamingStartAwaitable {

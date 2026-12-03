@@ -25,11 +25,15 @@ fn registered_connectors(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     let snapshot = registry.snapshot();
     let mut result = Vec::new();
     for identity in snapshot.identities() {
-        let descriptor = snapshot
-            .resolve_source(&identity)
-            .map_err(to_py_err)?
-            .descriptor()
-            .clone();
+        let descriptor = match snapshot.resolve_source(&identity) {
+            Ok(factory) => factory.descriptor().clone(),
+            Err(calc_flow::CalcFlowError::NotFound { .. }) => snapshot
+                .resolve_sink(&identity)
+                .map_err(to_py_err)?
+                .descriptor()
+                .clone(),
+            Err(error) => return Err(to_py_err(error)),
+        };
         result.push(connector_to_dict(py, &identity, &descriptor)?);
     }
     Ok(result)
@@ -136,7 +140,12 @@ pub(crate) fn register_builtin_connectors(
     #[cfg(feature = "connector-http")]
     calc_flow_connectors::register_http_connectors(registry)?;
     #[cfg(feature = "connector-websocket")]
-    calc_flow_connectors::register_websocket_connectors(registry)?;
+    {
+        calc_flow_connectors::register_websocket_connectors(registry)?;
+        calc_flow_connectors::register_fixed_websocket_connector(registry)?;
+        #[cfg(target_os = "linux")]
+        calc_flow_connectors::register_ndjson_stdout_connector(registry)?;
+    }
     #[cfg(feature = "connector-postgresql")]
     calc_flow_connectors::register_postgresql_connectors(registry)?;
     #[cfg(feature = "connector-mysql")]

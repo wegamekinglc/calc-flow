@@ -1,0 +1,426 @@
+//! Demand-driven WebSocket ingestion for projects with an exact Arrow schema.
+
+use std::{collections::BTreeSet, time::Duration};
+
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow_json::ReaderBuilder;
+use async_trait::async_trait;
+use calc_flow::{
+    Batch, BatchMetadata, CalcFlowError, ConnectorDescriptor, ConnectorError, ConnectorFactories,
+    ConnectorIdentity, ConnectorOperation, ConnectorRegistry, ConnectorSourceFactory, Cursor,
+    JsonMap, NativeWatermarkCapability, ProjectSourceBinding, ProjectWatermarkPolicy,
+    ReplayPositioning, Result, SecretResolver, SourceCapabilities, SourceDeliveryCapability,
+    SourceEvent, SourceSchema, StreamSource, validate_connector_options,
+};
+use futures_util::StreamExt;
+use tokio::time::{Instant, timeout_at};
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
+
+use super::{Socket, connect_websocket, resolve_ws_url, websocket_connector_descriptor};
+use crate::arrow_schema::schema_from_spec;
+
+fn identity() -> ConnectorIdentity {
+    ConnectorIdentity::new("calc-flow-connectors", "websocket-fixed", "1.0.0")
+        .expect("fixed WebSocket identity")
+}
+
+fn fail(operation: &str, message: &str) -> CalcFlowError {
+    ConnectorError::new(
+        identity(),
+        ConnectorOperation::new(operation).expect("fixed WebSocket operation"),
+        message,
+    )
+    .into()
+}
+
+struct Settings {
+    frame_bytes: usize,
+    rows: usize,
+    bytes: usize,
+    linger: Duration,
+    insecure: bool,
+}
+
+impl Settings {
+    fn from_options(options: &JsonMap) -> Result<Self> {
+        let limit = |name, default| {
+            let value = crate::options::positive_option(options, name, default)?;
+            usize::try_from(value)
+                .map_err(|_| fail("validate", "batch limit exceeds address space"))
+        };
+        let linger = options
+            .get("batch_linger_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if linger > 1_000 {
+            return Err(fail(
+                "validate",
+                "batch_linger_ms must be between 0 and 1000",
+            ));
+        }
+        Ok(Self {
+            frame_bytes: limit("max_frame_bytes", 1 << 20)?,
+            rows: limit("max_batch_rows", 8192)?,
+            bytes: limit("max_batch_bytes", 8 << 20)?,
+            linger: Duration::from_millis(linger),
+            insecure: options.get("insecure").and_then(serde_json::Value::as_bool) == Some(true),
+        })
+    }
+}
+
+struct FixedWebSocketFactory(ConnectorDescriptor);
+
+impl FixedWebSocketFactory {
+    fn new() -> Self {
+        let mut descriptor = websocket_connector_descriptor();
+        descriptor.identity = identity();
+        descriptor.config_schema.remove("backpressure");
+        descriptor
+            .config_schema
+            .insert("batch_linger_ms".into(), serde_json::json!("u64"));
+        Self(descriptor)
+    }
+
+    fn settings(&self, options: &JsonMap) -> Result<Settings> {
+        validate_connector_options(self.descriptor(), options)?;
+        Settings::from_options(options)
+    }
+}
+
+#[async_trait]
+impl ConnectorSourceFactory for FixedWebSocketFactory {
+    fn descriptor(&self) -> &ConnectorDescriptor {
+        &self.0
+    }
+
+    fn validate(&self, options: &JsonMap) -> Result<()> {
+        self.settings(options).map(drop)
+    }
+
+    fn validate_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        may_coalesce: bool,
+    ) -> Result<()> {
+        let settings = self.settings(&binding.options)?;
+        if !matches!(
+            binding.watermark,
+            Some(
+                ProjectWatermarkPolicy::Disabled
+                    | ProjectWatermarkPolicy::BoundedOutOfOrderness { .. }
+            )
+        ) {
+            return Err(fail(
+                "validate",
+                "select disabled or generated watermarks for websocket-fixed",
+            ));
+        }
+        if !settings.linger.is_zero() && !may_coalesce {
+            return Err(fail(
+                "validate",
+                "batch_linger_ms requires row-local append expressions and disabled watermarks",
+            ));
+        }
+        fixed_schema(binding).map(drop)
+    }
+
+    async fn open(&self, _: &JsonMap, _: &dyn SecretResolver) -> Result<Box<dyn StreamSource>> {
+        Err(fail(
+            "open",
+            "websocket-fixed requires a project source schema",
+        ))
+    }
+
+    async fn open_project_source(
+        &self,
+        binding: &ProjectSourceBinding,
+        secrets: &dyn SecretResolver,
+    ) -> Result<Box<dyn StreamSource>> {
+        let settings = self.settings(&binding.options)?;
+        let schema = fixed_schema(binding)?;
+        let endpoint = resolve_ws_url(secrets, "url")
+            .map_err(|_| fail("open", "the WebSocket URL secret could not be resolved"))?;
+        Ok(Box::new(FixedWebSocket {
+            settings,
+            schema,
+            endpoint,
+            socket: None,
+            pending: Pending::default(),
+            terminal: None,
+            sequence: 0,
+        }))
+    }
+}
+
+fn fixed_schema(binding: &ProjectSourceBinding) -> Result<SchemaRef> {
+    let names: BTreeSet<_> = binding.schema.iter().map(|field| &field.name).collect();
+    if names.is_empty() || names.len() != binding.schema.len() {
+        return Err(fail(
+            "validate",
+            "source schema must have unique, declared fields",
+        ));
+    }
+    schema_from_spec(&binding.schema)
+}
+
+/// Registers the fixed-schema WebSocket source alongside the legacy source.
+///
+/// # Errors
+/// Returns the registry error if the fixed source identity is already registered.
+pub fn register_fixed_websocket_connector(registry: &mut ConnectorRegistry) -> Result<()> {
+    let factory = FixedWebSocketFactory::new();
+    registry.register_connector(
+        factory.descriptor().clone(),
+        ConnectorFactories::source_only(std::sync::Arc::new(factory)),
+    )
+}
+
+#[derive(Default)]
+struct Pending {
+    batches: Vec<RecordBatch>,
+    rows: usize,
+    bytes: usize,
+    deadline: Option<Instant>,
+}
+
+impl Pending {
+    fn take(&mut self) -> Vec<RecordBatch> {
+        std::mem::take(self).batches
+    }
+
+    fn push(&mut self, batch: RecordBatch, settings: &Settings) -> Option<Vec<RecordBatch>> {
+        let rows = batch.num_rows();
+        let bytes = batch.get_array_memory_size();
+        let previous = (rows > settings.rows - self.rows || bytes > settings.bytes - self.bytes)
+            .then(|| self.take());
+        self.rows += rows;
+        self.bytes += bytes;
+        self.batches.push(batch);
+        self.deadline
+            .get_or_insert_with(|| Instant::now() + settings.linger);
+        previous.or_else(|| self.ready(settings).then(|| self.take()))
+    }
+
+    fn ready(&self, settings: &Settings) -> bool {
+        self.rows == settings.rows
+            || self.bytes == settings.bytes
+            || self
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+    }
+}
+
+struct FixedWebSocket {
+    settings: Settings,
+    schema: SchemaRef,
+    endpoint: String,
+    socket: Option<Socket>,
+    pending: Pending,
+    terminal: Option<Result<()>>,
+    sequence: u64,
+}
+
+impl FixedWebSocket {
+    fn emit(&mut self, batches: Vec<RecordBatch>) -> Result<Option<SourceEvent>> {
+        if batches.is_empty() {
+            return Ok(None);
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| fail("read", "cursor sequence exhausted"))?;
+        let metadata = BatchMetadata::new("websocket-fixed", self.sequence, JsonMap::new())?;
+        let batch = Batch::table(batches, metadata)?;
+        let cursor = Cursor::unbound(self.sequence.to_be_bytes().to_vec(), JsonMap::new())?;
+        Ok(Some(SourceEvent::Data { batch, cursor }))
+    }
+
+    fn finish_read(&mut self, terminal: Result<()>) -> Result<Option<SourceEvent>> {
+        self.socket = None;
+        if self.pending.batches.is_empty() {
+            return terminal.map(|()| None);
+        }
+        self.terminal = Some(terminal);
+        let batches = self.pending.take();
+        self.emit(batches)
+    }
+}
+
+#[async_trait]
+impl StreamSource for FixedWebSocket {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            replay_positioning: ReplayPositioning::Unsupported,
+            delivery: SourceDeliveryCapability::Lossy,
+            max_batch_rows: self.settings.rows,
+            max_batch_bytes: self.settings.bytes,
+            schema: SourceSchema::Exact(self.schema.clone()),
+            native_watermarks: NativeWatermarkCapability::NeverEmits,
+        }
+    }
+
+    async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
+        if cursor.is_some() || self.socket.is_some() {
+            return Err(fail("open", "expected a new connection without replay"));
+        }
+        if self.settings.insecure {
+            tracing::warn!("TLS certificate verification disabled for websocket-fixed");
+        }
+        let limit = self.settings.frame_bytes;
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(limit))
+            .max_message_size(Some(limit));
+        self.socket = Some(
+            connect_websocket(&self.endpoint, self.settings.insecure, Some(config))
+                .await
+                .map_err(|_| fail("open", "WebSocket connection failed"))?,
+        );
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<Option<SourceEvent>> {
+        if let Some(terminal) = self.terminal.take() {
+            return terminal.map(|()| None);
+        }
+        loop {
+            if self.pending.ready(&self.settings) {
+                let batches = self.pending.take();
+                return self.emit(batches);
+            }
+            let Some(socket) = self.socket.as_mut() else {
+                return Ok(None);
+            };
+            let read = read_record(socket, &self.schema, &self.settings);
+            let result = match self.pending.deadline {
+                Some(deadline) => match timeout_at(deadline, read).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let batches = self.pending.take();
+                        return self.emit(batches);
+                    }
+                },
+                None => read.await,
+            };
+            match result {
+                Ok(Some(batch)) => {
+                    if let Some(batches) = self.pending.push(batch, &self.settings) {
+                        return self.emit(batches);
+                    }
+                }
+                Ok(None) => return self.finish_read(Ok(())),
+                Err(error) => return self.finish_read(Err(error)),
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        self.socket = None;
+        self.pending = Pending::default();
+        self.terminal = None;
+        Ok(())
+    }
+}
+
+async fn read_record(
+    socket: &mut Socket,
+    schema: &SchemaRef,
+    settings: &Settings,
+) -> Result<Option<RecordBatch>> {
+    while let Some(message) = socket.next().await {
+        let payload = match message
+            .map_err(|_| fail("read", "WebSocket transport or frame limit failure"))?
+        {
+            Message::Text(text) => text.into(),
+            Message::Binary(bytes) => bytes,
+            Message::Close(_) => return Ok(None),
+            _ => continue,
+        };
+        return decode(&payload, schema, settings).map(Some);
+    }
+    Ok(None)
+}
+
+fn decode(payload: &[u8], schema: &SchemaRef, settings: &Settings) -> Result<RecordBatch> {
+    // Parse at most one row beyond the configured limit to detect overflow.
+    let size = settings.rows.min(payload.len()).saturating_add(1);
+    let record = ReaderBuilder::new(schema.clone())
+        .with_strict_mode(true)
+        .with_batch_size(size)
+        .build(std::io::Cursor::new(payload))
+        .and_then(|mut reader| reader.next().transpose())
+        .map_err(|_| fail("decode", "NDJSON does not conform to the declared schema"))?
+        .ok_or_else(|| fail("decode", "NDJSON frame must contain a record"))?;
+    if record.num_rows() > settings.rows || record.get_array_memory_size() > settings.bytes {
+        return Err(fail(
+            "decode",
+            "decoded frame exceeds batch row or byte limits",
+        ));
+    }
+    Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    use super::*;
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, true),
+        ]))
+    }
+
+    #[test]
+    fn decode_enforces_the_fixed_schema_and_both_limits() {
+        let schema = schema();
+        let mut settings = Settings::from_options(&JsonMap::new()).unwrap();
+        let valid = br#"{"value":"a","id":1}
+{"id":2,"value":null}"#;
+        let record = decode(valid, &schema, &settings).unwrap();
+        assert_eq!(record.schema(), schema);
+        assert_eq!(record.column(1).null_count(), 1);
+        for payload in [
+            r#"{"value":"a"}"#,
+            r#"{"id":2,"extra":1}"#,
+            r#"{"id":"bad"}"#,
+            "",
+        ] {
+            assert!(
+                decode(payload.as_bytes(), &schema, &settings).is_err(),
+                "{payload}"
+            );
+        }
+        settings.rows = 1;
+        assert!(decode(valid, &schema, &settings).is_err());
+        settings.rows = 2;
+        settings.bytes = record.get_array_memory_size() - 1;
+        assert!(decode(valid, &schema, &settings).is_err());
+    }
+
+    #[test]
+    fn coalescing_keeps_the_first_deadline_and_carries_over_a_whole_frame() {
+        let mut settings = Settings::from_options(&JsonMap::new()).unwrap();
+        settings.linger = Duration::from_millis(100);
+        settings.rows = 3;
+        let frame = decode(
+            br#"{"id":1}
+{"id":2}"#,
+            &schema(),
+            &settings,
+        )
+        .unwrap();
+        let mut pending = Pending::default();
+        assert!(pending.push(frame.clone(), &settings).is_none());
+        let first = pending.deadline.unwrap();
+        let flushed = pending.push(frame, &settings).unwrap();
+        assert_eq!(flushed.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        assert_eq!(pending.rows, 2);
+        assert!(pending.deadline.unwrap() >= first);
+        assert_eq!(pending.take().len(), 1);
+        assert!(pending.deadline.is_none());
+    }
+}

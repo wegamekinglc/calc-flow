@@ -38,7 +38,13 @@ class Case:
 CASES = (Case("sparse", 1, 192, 0.002), Case("burst", 512, 32, 0))
 
 
-def fixture(case: Case) -> tuple[tuple[bytes, ...], list[dict[str, int]]]:
+@dataclass(frozen=True)
+class Fixture:
+    frames: tuple[bytes, ...]
+    expected: list[dict[str, int]]
+
+
+def fixture(case: Case) -> Fixture:
     total = case.frame_rows * case.frame_count
     records = [
         {"id": i, "k": 0 if i < 0 or i == total - 1 else i % 16, "x": i % 101 - 50}
@@ -51,7 +57,7 @@ def fixture(case: Case) -> tuple[tuple[bytes, ...], list[dict[str, int]]]:
         for i in range(0, len(records), case.frame_rows)
     )
     expected = [{"id": r["id"], "y": r["x"] * 2 + 1} for r in records if r["k"] < 8]
-    return frames, expected
+    return Fixture(frames, expected)
 
 
 def write_python_output(table) -> None:
@@ -111,7 +117,15 @@ def worker_command(args, arm: str, case: Case, endpoint: str, root: Path):
         "ARROYO__CONTROLLER__BIND_ADDRESS": "127.0.0.1",
         "ARROYO__WORKER__BIND_ADDRESS": "127.0.0.1",
     }
-    if arm == "python":
+    if args.production:
+        environment["DAL_591_STATE_DIR"] = str(root / "state")
+        command = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--production-worker",
+            arm,
+        ]
+    elif arm == "python":
         command = [
             sys.executable,
             str(Path(__file__).resolve()),
@@ -145,44 +159,58 @@ SELECT id, x * 2 + 1 AS y FROM events WHERE k < 8;
     return command, environment
 
 
-async def observe(stream, expected, arrivals, warmed, observed, *, allow_cli_output):
+class OutputObserver:
+    def __init__(self, expected: list[dict[str, int]]) -> None:
+        self.expected = expected
+        self.arrivals: list[tuple[float, int]] = []
+        self.warmed = asyncio.Event()
+        self.finished = asyncio.Event()
+
+    async def read(self, stream, *, allow_cli_output: bool) -> None:
+        try:
+            while line := await stream.readline():
+                stamp = time.perf_counter()
+                row = output_record(line, allow_cli_output=allow_cli_output)
+                if row is not None:
+                    self.accept(row, stamp)
+        finally:
+            self.finished.set()
+
+    def accept(self, row, stamp: float) -> None:
+        index = len(self.arrivals)
+        if index >= len(self.expected) or row != self.expected[index]:
+            raise ValueError(f"output {index} differs from the ordered oracle: {row!r}")
+        self.arrivals.append((stamp, row["id"]))
+        if row["id"] == -1:
+            self.warmed.set()
+        if len(self.arrivals) == len(self.expected):
+            self.finished.set()
+
+
+def output_record(line: bytes, *, allow_cli_output: bool) -> dict | None:
     try:
-        while line := await stream.readline():
-            stamp = time.perf_counter()
-            try:
-                row = json.loads(line)
-            except ValueError as error:
-                if allow_cli_output:
-                    continue
-                raise ValueError(f"invalid NDJSON output: {line!r}") from error
-            if not isinstance(row, dict) or "id" not in row:
-                if allow_cli_output:
-                    continue
-                raise ValueError(f"unexpected NDJSON row: {row!r}")
-            index = len(arrivals)
-            if index >= len(expected) or row != expected[index]:
-                raise ValueError(
-                    f"output {index} differs from the ordered oracle: {row!r}"
-                )
-            arrivals.append((stamp, row["id"]))
-            if row["id"] == -1:
-                warmed.set()
-            if len(arrivals) == len(expected):
-                observed.set()
-    finally:
-        observed.set()
+        row = json.loads(line)
+    except ValueError as error:
+        if allow_cli_output:
+            return None
+        raise ValueError(f"invalid NDJSON output: {line!r}") from error
+    if isinstance(row, dict) and "id" in row:
+        return row
+    if allow_cli_output:
+        return None
+    raise ValueError(f"unexpected NDJSON row: {row!r}")
 
 
-async def run_once(args, arm, case, frames, expected, root):
-    warmed, sent_all, observed, close_source = (asyncio.Event() for _ in range(4))
+async def run_once(args, arm, case, scenario: Fixture, root):
+    sent_all, close_source = asyncio.Event(), asyncio.Event()
+    observer = OutputObserver(scenario.expected)
     sent: list[float] = []
-    arrivals: list[tuple[float, int]] = []
 
     async def publish(socket):
         try:
-            await socket.send(frames[0])
-            await warmed.wait()
-            for frame in frames[1:]:
+            await socket.send(scenario.frames[0])
+            await observer.warmed.wait()
+            for frame in scenario.frames[1:]:
                 sent.append(time.perf_counter())
                 await socket.send(frame)
                 await asyncio.sleep(case.gap_s)
@@ -200,21 +228,15 @@ async def run_once(args, arm, case, frames, expected, root):
                 *command, env=environment, stdout=asyncio.subprocess.PIPE, stderr=stderr
             )
             reader = asyncio.create_task(
-                observe(
-                    process.stdout,
-                    expected,
-                    arrivals,
-                    warmed,
-                    observed,
-                    allow_cli_output=arm == "arroyo",
-                )
+                observer.read(process.stdout, allow_cli_output=arm == "arroyo")
             )
             try:
-                await asyncio.wait_for(observed.wait(), 20)
-                if len(arrivals) != len(expected):
+                await asyncio.wait_for(observer.finished.wait(), 20)
+                if len(observer.arrivals) != len(scenario.expected):
                     await reader
                     raise ValueError(
-                        f"early output close after {len(arrivals)}/{len(expected)} rows"
+                        f"early output close after {len(observer.arrivals)}"
+                        f"/{len(scenario.expected)} rows"
                     )
                 await asyncio.wait_for(sent_all.wait(), 5)
                 if arm == "arroyo":
@@ -235,10 +257,10 @@ async def run_once(args, arm, case, frames, expected, root):
                 await asyncio.gather(reader, return_exceptions=True)
                 await process.stdout.read()
                 await process.wait()
-                warmed.set()
+                observer.warmed.set()
                 close_source.set()
 
-    formal = [(stamp, i) for stamp, i in arrivals if i >= 0]
+    formal = [(stamp, i) for stamp, i in observer.arrivals if i >= 0]
     latencies = sorted(
         (stamp - sent[i // case.frame_rows]) * 1000 for stamp, i in formal
     )
@@ -262,19 +284,27 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def summarize(samples: list[dict], case: Case) -> dict:
-    by_arm = {
+def grouped_samples(samples: list[dict], case: Case, arms: tuple[str, ...]) -> dict:
+    return {
         arm: [s for s in samples if s["case"] == case.name and s["arm"] == arm]
-        for arm in ARMS
+        for arm in arms
     }
+
+
+def summary_medians(by_arm: dict, case: Case) -> dict:
     clocks = ("first_output_ms", "p50_ms", "p95_ms", "p99_ms")
     metrics = (*clocks, "input_rows_per_s") if case.gap_s == 0 else clocks
-    summary = {
+    return {
         arm: {
             metric: statistics.median(s[metric] for s in values) for metric in metrics
         }
         for arm, values in by_arm.items()
     }
+
+
+def summarize(samples: list[dict], case: Case) -> dict:
+    by_arm = grouped_samples(samples, case, ARMS)
+    summary = summary_medians(by_arm, case)
     paired = list(
         zip(by_arm["python"], by_arm["native"], by_arm["arroyo"], strict=True)
     )
@@ -296,12 +326,46 @@ def summarize(samples: list[dict], case: Case) -> dict:
     return summary
 
 
+def production_summary(samples: list[dict], case: Case, arms: tuple[str, ...]) -> dict:
+    by_arm = grouped_samples(samples, case, arms)
+    summary = summary_medians(by_arm, case)
+    summary["paired_vs_python"] = {
+        arm: paired_vs_python(by_arm["python-both"], by_arm[arm], case)
+        for arm in arms[1:]
+    }
+    return summary
+
+
+def paired_vs_python(baseline, candidate, case: Case) -> dict:
+    pairs = list(zip(baseline, candidate, strict=True))
+    ratios = {
+        "p95_speedup": statistics.median(a["p95_ms"] / b["p95_ms"] for a, b in pairs)
+    }
+    if case.gap_s == 0:
+        ratios["throughput_speedup"] = statistics.median(
+            b["input_rows_per_s"] / a["input_rows_per_s"] for a, b in pairs
+        )
+    return ratios
+
+
+def arm_orders(args, arms: tuple[str, ...]):
+    if args.smoke:
+        return (arms,)
+    if args.production:
+        return tuple(arms[i:] + arms[:i] for i in range(len(arms)))
+    return itertools.permutations(arms)
+
+
 async def measure(args) -> dict:
     import pyarrow as pa
     import websockets
 
     import calc_flow._native as native
 
+    if args.production:
+        from production import ARMS as production_arms
+
+    arms = production_arms if args.production else ARMS
     identity = {
         "platform": platform.platform(),
         "python": platform.python_version(),
@@ -310,22 +374,23 @@ async def measure(args) -> dict:
         "calc_flow": native.version(),
         "worker_cpus": args.worker_cpus,
         "python_native_sha256": sha256(Path(native.__file__)),
-        "native_worker_sha256": sha256(args.native),
-        "arroyo_sha256": sha256(args.arroyo),
     }
+    if not args.production:
+        identity.update(
+            native_worker_sha256=sha256(args.native), arroyo_sha256=sha256(args.arroyo)
+        )
     samples = []
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(
         dir=args.output.parent, prefix="dal-591-workers-"
     ) as work:
         for case in CASES:
-            frames, expected = fixture(case)
-            orders = (ARMS,) if args.smoke else itertools.permutations(ARMS)
-            for round_id, order in enumerate(orders, 1):
+            scenario = fixture(case)
+            for round_id, order in enumerate(arm_orders(args, arms), 1):
                 for arm in order:
                     root = Path(work) / f"{case.name}-{round_id}-{arm}"
                     root.mkdir()
-                    metrics = await run_once(args, arm, case, frames, expected, root)
+                    metrics = await run_once(args, arm, case, scenario, root)
                     samples.append(
                         {"case": case.name, "round": round_id, "arm": arm, **metrics}
                     )
@@ -333,7 +398,12 @@ async def measure(args) -> dict:
     return {
         "identity": identity,
         "acquisition_seconds": time.perf_counter() - started,
-        "summary": {case.name: summarize(samples, case) for case in CASES},
+        "summary": {
+            case.name: production_summary(samples, case, arms)
+            if args.production
+            else summarize(samples, case)
+            for case in CASES
+        },
         "samples": samples,
     }
 
@@ -341,6 +411,10 @@ async def measure(args) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python-worker", help=argparse.SUPPRESS)
+    parser.add_argument("--production-worker", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--production", action="store_true", help="benchmark the production connectors"
+    )
     parser.add_argument("--native", type=lambda value: Path(value).resolve())
     parser.add_argument("--arroyo", type=lambda value: Path(value).resolve())
     parser.add_argument("--output", type=Path)
@@ -352,8 +426,23 @@ def main() -> None:
     if args.python_worker:
         asyncio.run(python_worker(args.python_worker))
         return
-    if not all((args.native, args.arroyo, args.output)):
-        parser.error("--native, --arroyo and --output are required")
+    if args.production_worker:
+        from production import run
+
+        asyncio.run(
+            run(
+                args.production_worker,
+                os.environ["DAL_591_WS_URL"],
+                Path(os.environ["DAL_591_STATE_DIR"]),
+            )
+        )
+        return
+    if args.output is None or (
+        not args.production and not (args.native and args.arroyo)
+    ):
+        parser.error(
+            "provide --output; the POC comparison also requires --native and --arroyo"
+        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result = asyncio.run(asyncio.wait_for(measure(args), 600))
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

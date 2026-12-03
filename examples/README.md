@@ -20,6 +20,10 @@ incremental input, [37_stream_session.py](37_stream_session.py) uses synchronous
 session calls. The async examples cover event-loop integration, streaming
 iterators, and connector lifecycle coordination.
 
+Use [native_websocket_ndjson.py](native_websocket_ndjson.py) with the
+[fixed-schema WebSocket and NDJSON pipe project guide](../docs/connectors/native-websocket-ndjson.md)
+to run a native transport pipeline on Linux.
+
 [`native_matrices.py`](native_matrices.py) demonstrates packed rank-2 multiplication,
 axis means, reshape and transpose using only Arrow and the native core.
 

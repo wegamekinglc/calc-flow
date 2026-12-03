@@ -35,7 +35,9 @@ zero-quantity order, and deliver only `(id, total) = (1, 20.0), (2, 60.0)` to
 an empty remote destination. Each checks two delivered rows and its effective
 delivery status; its connector page supplies the command to read back the
 remote values. File source and sink are both exercised by
-`15_file_source.py`. HTTP and WebSocket provide sources only.
+`15_file_source.py`. The HTTP and WebSocket transports provide sources.
+The [fixed-schema WebSocket and NDJSON pipe example](native-websocket-ndjson.md)
+uses an opt-in WebSocket source and a Linux stdout sink.
 
 Start with [example 04](../../examples/04_continuous_runtime.py) for a
 Python-owned source/sink lifecycle, or [example 08](../../examples/08_streaming_recovery.py)

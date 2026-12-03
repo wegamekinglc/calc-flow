@@ -42,6 +42,10 @@ pub mod csv;
 ))]
 mod evidence;
 pub mod json_lines;
+#[cfg(all(feature = "websocket", target_os = "linux"))]
+mod ndjson_stdout;
+#[cfg(all(feature = "websocket", target_os = "linux"))]
+pub use ndjson_stdout::register_ndjson_stdout_connector;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 #[cfg(feature = "mysql")]
@@ -89,7 +93,9 @@ pub use kafka::{
 #[cfg(feature = "postgresql")]
 pub use postgresql::{PostgresSinkFactory, PostgresSourceFactory, register_postgresql_connectors};
 #[cfg(feature = "websocket")]
-pub use websocket::{WebSocketSourceFactory, register_websocket_connectors};
+pub use websocket::{
+    WebSocketSourceFactory, register_fixed_websocket_connector, register_websocket_connectors,
+};
 
 #[cfg(feature = "file")]
 pub use file::{FileFormat, FileSource, FileSourceConfig, FrozenFileSource};

@@ -119,6 +119,10 @@ Kafka payload formats are source-only. The connector guides include optional
 native build features, service/data preparation, environment variables, and
 commands for each script.
 
+The [fixed-schema WebSocket to NDJSON example](connectors/native-websocket-ndjson.md)
+uses a data-only project with an exact source schema and an output pipe on
+Linux.
+
 Source examples verify Parquet totals `[20.0, 60.0]`. Run
 [22_kafka_sink.py](../examples/22_kafka_sink.py),
 [23_postgresql_sink.py](../examples/23_postgresql_sink.py),

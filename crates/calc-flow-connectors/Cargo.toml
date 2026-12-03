@@ -33,6 +33,8 @@ websocket = [
     "dep:tokio-tungstenite",
     "dep:tracing",
     "dep:webpki-roots",
+    "tokio/io-util",
+    "tokio/net",
 ]
 postgresql = [
     "dep:chrono",

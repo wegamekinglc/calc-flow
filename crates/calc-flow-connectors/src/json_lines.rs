@@ -6,11 +6,11 @@
 //! returned, and an explicit schema that disagrees with the payload fails
 //! closed.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 
 use arrow::datatypes::SchemaRef;
 use arrow_json::reader::infer_json_schema_from_iterator;
-use arrow_json::{LineDelimitedWriter, ReaderBuilder};
+use arrow_json::{ReaderBuilder, WriterBuilder, writer::LineDelimited};
 use calc_flow::{
     ArrowFieldSpec, Batch, DecodeBounds, FormatDecoder, FormatEncoder, FormatIdentity, Result,
 };
@@ -120,6 +120,17 @@ impl FormatEncoder for JsonLinesCodec {
     }
 
     fn encode(&self, batch: &Batch) -> Result<Vec<u8>> {
+        self.write(batch, Vec::new(), false)
+    }
+}
+
+impl JsonLinesCodec {
+    pub(crate) fn write<W: Write>(
+        &self,
+        batch: &Batch,
+        destination: W,
+        explicit_nulls: bool,
+    ) -> Result<W> {
         let payload = batch.table_payload().map_err(|_| {
             codec_error(
                 &self.identity,
@@ -127,7 +138,9 @@ impl FormatEncoder for JsonLinesCodec {
                 "newline JSON encodes table batches only",
             )
         })?;
-        let mut writer = LineDelimitedWriter::new(Vec::<u8>::new());
+        let mut writer = WriterBuilder::new()
+            .with_explicit_nulls(explicit_nulls)
+            .build::<_, LineDelimited>(destination);
         for record in payload.batches() {
             writer
                 .write(record)

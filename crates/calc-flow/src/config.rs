@@ -627,6 +627,8 @@ fn validate_project_connectors(
     plan: &StreamExecutionPlan,
 ) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
+    let row_local =
+        project.graph.update_semantics.is_legacy() && plan.has_only_row_local_expressions();
     for (index, binding) in project.sources.iter().enumerate() {
         let base = format!("sources[{index}]");
         let Some(identity) = connector_identity(&binding.connector, &base, &mut issues) else {
@@ -646,7 +648,10 @@ fn validate_project_connectors(
         validate_project_connector_config(
             &base,
             factory.descriptor(),
-            factory.validate(&binding.options),
+            factory.validate_project_source(
+                binding,
+                row_local && binding.watermark == Some(ProjectWatermarkPolicy::Disabled),
+            ),
             binding.format.as_ref(),
             &binding.secrets,
             connectors,
@@ -934,7 +939,7 @@ fn build_project_runtime_sources(
         let capabilities = source_capabilities(factory.as_ref(), binding, options)?;
         let source = DeferredProjectSource {
             factory,
-            options: binding.options.clone(),
+            binding: binding.clone(),
             secrets: ProjectBindingSecretResolver::new(
                 binding.secrets.clone(),
                 connectors.registered_secret_resolver(),
@@ -1140,7 +1145,7 @@ impl SecretResolver for ProjectBindingSecretResolver {
 
 struct DeferredProjectSource {
     factory: Arc<dyn ConnectorSourceFactory>,
-    options: JsonMap,
+    binding: ProjectSourceBinding,
     secrets: ProjectBindingSecretResolver,
     capabilities: SourceCapabilities,
     inner: Option<Box<dyn StreamSource>>,
@@ -1153,7 +1158,10 @@ impl StreamSource for DeferredProjectSource {
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
-        let mut source = self.factory.open(&self.options, &self.secrets).await?;
+        let mut source = self
+            .factory
+            .open_project_source(&self.binding, &self.secrets)
+            .await?;
         if let Err(error) = source.open(cursor).await {
             let _cleanup = source.close().await;
             return Err(error);
