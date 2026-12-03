@@ -156,6 +156,9 @@ For lifecycle-specific examples, see [02 SQL join](02_sql_join.py) and
    select a typed vectorized `double_amount` UDF. Checks totals
    `[200, 500, 800]`; prints registration metadata.
    Guide: [scalar functions](../docs/batch-guide.md#registered-scalar-functions).
+   With `--native`, stream nullable Int64 values through DataFusion SQL `abs`
+   and check `[100, None, 0, 250]` without Python scalar UDF registration.
+   See the [Int64 migration guide](../docs/streaming-guide.md#migrate-a-checked-int64-absolute-value-callback).
 4. [04_continuous_runtime.py](04_continuous_runtime.py) — start a runner and
    wait for completion synchronously. Its async source and sink callbacks use
    replay cursors and managed checkpoints. Checks lifecycle completion.

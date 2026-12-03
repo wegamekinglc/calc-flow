@@ -25,6 +25,7 @@ On this page:
 - [Materialized Arrow inputs](#materialized-arrow-inputs)
 - [Route late rows](#route-late-rows)
 - [Stream ownership and SQL boundaries](#stream-ownership-and-sql-boundaries)
+  - [Migrate a checked Int64 absolute-value callback](#migrate-a-checked-int64-absolute-value-callback)
 - [Explicit connectors and recovery](#explicit-connectors-and-recovery)
 - [Source contract](#source-contract)
 - [Watermark policies](#watermark-policies)
@@ -887,6 +888,29 @@ without temporary checkpoints, or provide exactly-once application delivery.
 Use explicit sinks and a stable checkpoint root for those guarantees. Arrow
 results omit the `Batch` envelope; use an explicit sink when application
 processing needs its metadata or delivery acknowledgement.
+
+### Migrate a checked Int64 absolute-value callback
+
+If a Python scalar UDF only applies `pyarrow.compute.abs_checked` to a
+nullable Arrow `int64` column, replace the call with a built-in SQL expression
+such as `SELECT abs(amount) AS magnitude FROM input` in `TableExpr.sql`.
+Preserve the output alias and any columns that downstream stages use. Remove
+the migrated call's UDF reference and drop its registration once every call
+site has migrated. Keep explicit registration for callbacks with custom
+behavior.
+
+`TableExpr.stream` runs this projection on each input batch in the native
+DataFusion job without registering a Python scalar UDF. For `int64`, `abs`
+preserves the type and nulls. The minimum value (`-9223372036854775808`)
+overflows and fails the stream with `StreamingRuntimeError`, matching the
+checked failure of PyArrow. The migration example is scoped to `int64`.
+
+Run the native path of [example 03](../examples/03_registered_udf.py) to check
+`magnitude=[100, None, 0, 250]` across two Arrow batches.
+
+```bash
+uv run --no-sync python examples/03_registered_udf.py --native
+```
 
 ### Changelog aggregate output
 
