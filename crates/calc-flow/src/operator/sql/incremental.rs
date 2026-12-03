@@ -1285,8 +1285,7 @@ impl IncrementalSql {
         })
     }
 
-    #[cfg(test)]
-    fn inline_integer_sum(&self) -> bool {
+    pub(super) const fn inline_integer_sum(&self) -> bool {
         self.keyed_sum.is_some()
     }
 

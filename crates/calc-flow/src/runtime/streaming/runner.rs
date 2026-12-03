@@ -140,6 +140,8 @@ use super::checkpoint_status::checkpoint_protocol_error;
 pub(crate) use super::checkpoint_status::{
     CheckpointFailureCategory, CheckpointStatus, CheckpointStatusHandle,
 };
+#[cfg(test)]
+pub(crate) use super::metrics::CheckpointMetrics;
 
 struct JobCoreState {
     owner: DriverOwnership,
@@ -645,6 +647,13 @@ impl ContinuousJob {
 
     pub(crate) fn public_status(&self) -> JobStatus {
         self.core.status_projection.project(&self.status())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_with_checkpoint_metrics_for_test(&self) -> (JobStatus, CheckpointMetrics) {
+        let status = self.status();
+        let public_status = self.core.status_projection.project(&status);
+        (public_status, status.metrics.checkpoints)
     }
 
     pub(crate) fn state(&self) -> ContinuousJobState {
@@ -2787,8 +2796,12 @@ async fn restore_v4_terminal_operators(
         .as_ref()
         .expect("terminal v4 restore requires a selected manifest");
     checkpoint_v4_metadata::prepare_join_preloads(plan, &selected.manifest)?;
+    let nodes = plan
+        .nodes
+        .iter()
+        .filter(|node| !statuses.contains_key(&node.node_id));
     let mut snapshots =
-        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, &plan.nodes).await?;
+        checkpoint_v4::load_snapshots(checkpoint, &selected.manifest, nodes).await?;
     for node in &mut plan.nodes {
         if statuses.contains_key(&node.node_id) {
             continue;

@@ -13,6 +13,7 @@ use datafusion::arrow::{
     ipc::writer::StreamWriter,
     record_batch::RecordBatch,
 };
+use serde::Serializer as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
@@ -31,6 +32,7 @@ use crate::{
     StreamSink, StreamSource, StreamingRunner, UdfRegistry, WatermarkPolicy,
     operator::rolling_metrics::RollingMetricsStore,
     pipeline::{CompiledStreamOperator, OperatorCheckpointCapability},
+    runtime::streaming::{projection::CheckpointPhase, runner::CheckpointMetrics},
     state::v4::{JobKind, V4Manifest, V4Store},
 };
 
@@ -1373,6 +1375,27 @@ async fn completed_epochs_at_cutoff(
     )
 }
 
+fn checkpoint_metrics_evidence(metrics: &CheckpointMetrics) -> Value {
+    let phase_duration = serde_json::value::Serializer
+        .collect_map(
+            metrics
+                .phase_duration
+                .iter()
+                .map(|(&phase, duration)| (CheckpointPhase::from(phase), duration)),
+        )
+        .expect("checkpoint phases and durations serialize as a JSON map");
+    json!({
+        "requested": metrics.requested,
+        "completed": metrics.completed,
+        "failed": metrics.failed,
+        "phase_duration": phase_duration,
+        "alignment_duration": metrics.alignment_duration,
+        "total_duration": metrics.total_duration,
+        "state_bytes": metrics.state_bytes,
+        "manifest_bytes": metrics.manifest_bytes,
+    })
+}
+
 async fn runner_arm(
     workload: Workload,
     checkpointing: bool,
@@ -1426,7 +1449,8 @@ async fn runner_arm(
     let cutoff = Instant::now() + Duration::from_secs(seconds);
     cutoff_tx.send(Some(cutoff)).unwrap();
     tokio::time::sleep_until(tokio::time::Instant::from_std(cutoff)).await;
-    let status_at_cutoff = job.status();
+    let (status_at_cutoff, checkpoint_metrics_at_cutoff) =
+        job.status_with_checkpoint_metrics_for_test();
     let cutoff_observation_lag_seconds = cutoff.elapsed().as_secs_f64();
     let sink_rows_at_cutoff = sink.progress().delivered_by_cutoff;
     assert!(sink_rows_at_cutoff > 0);
@@ -1471,6 +1495,7 @@ async fn runner_arm(
         "cutoff_observation_lag_seconds": cutoff_observation_lag_seconds,
         "cancel_seconds": cancel_seconds,
         "status_at_cutoff": status_at_cutoff,
+        "checkpoint_metrics_at_cutoff": checkpoint_metrics_evidence(&checkpoint_metrics_at_cutoff),
         "status_after_cancel": status_after_cancel,
         "cleanup_completed": true,
     })
@@ -1479,7 +1504,7 @@ async fn runner_arm(
 #[tokio::test]
 async fn runner_checkpoint_arms_cover_epoch_and_off_cleanup() {
     let workload = dual(6_400, 64, false);
-    let on = runner_arm(workload, true, 2, 10, 0).await;
+    let on = runner_arm(workload, true, 2, 50, 1).await;
     assert!(on["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
     assert!(
         on["retained_nonterminal_epochs_after_cutoff"]
@@ -1487,10 +1512,28 @@ async fn runner_checkpoint_arms_cover_epoch_and_off_cleanup() {
             .unwrap()
             >= 1
     );
+    let checkpoint = &on["checkpoint_metrics_at_cutoff"];
+    assert!(checkpoint.is_object(), "missing cutoff checkpoint metrics");
+    let completed = checkpoint["completed"].as_u64().unwrap();
+    let completed_after_cancel = on["status_after_cancel"]["checkpoint"]["last_completed_epoch"]
+        .as_u64()
+        .unwrap();
+    assert!((1..completed_after_cancel).contains(&completed));
+    assert!(checkpoint["requested"].as_u64().unwrap() >= completed);
+    assert!(checkpoint["state_bytes"].as_u64().unwrap() > 0);
+    assert!(checkpoint["manifest_bytes"].as_u64().unwrap() > 0);
+    assert!(checkpoint["phase_duration"]["sinks_precommitted"].is_object());
+
     let off = runner_arm(workload, false, 2, 10, 4).await;
     assert!(off["sink_rows_at_cutoff"].as_u64().unwrap() > 0);
     assert_eq!(off["completed_nonterminal_epochs"], 0);
     assert_eq!(off["checkpoint_objects"], 0);
+    let checkpoint = &off["checkpoint_metrics_at_cutoff"];
+    assert_eq!(checkpoint["requested"], 0);
+    assert_eq!(checkpoint["completed"], 0);
+    assert_eq!(checkpoint["state_bytes"], 0);
+    assert_eq!(checkpoint["manifest_bytes"], 0);
+    assert_eq!(checkpoint["phase_duration"], json!({}));
 }
 
 async fn runner_round(

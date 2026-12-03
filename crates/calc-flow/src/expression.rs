@@ -7,8 +7,8 @@ use datafusion::{
         parser::{DFParser, Statement as DFStatement},
         sqlparser::{
             ast::{
-                Expr, GroupByExpr, ObjectName, Query, Select, SelectFlavor, SelectItem, SetExpr,
-                Statement as SqlStatement, TableFactor, Visit, Visitor, visit_expressions,
+                Expr, Function, GroupByExpr, ObjectName, Query, Select, SelectFlavor, SelectItem,
+                SetExpr, Statement as SqlStatement, TableFactor, Visit, Visitor, visit_expressions,
             },
             dialect::GenericDialect,
         },
@@ -121,6 +121,12 @@ impl ValidatedQuery {
 }
 
 pub(crate) fn simple_query(query: &Query) -> bool {
+    plain_select(query).is_some_and(|select| {
+        matches!(select.group_by, GroupByExpr::Expressions(ref groups, _) if groups.is_empty())
+    })
+}
+
+pub(crate) fn plain_select(query: &Query) -> Option<&Select> {
     if ![
         query.with.is_none(),
         query.order_by.is_none(),
@@ -135,12 +141,29 @@ pub(crate) fn simple_query(query: &Query) -> bool {
     .into_iter()
     .all(std::convert::identity)
     {
-        return false;
+        return None;
     }
     let SetExpr::Select(select) = query.body.as_ref() else {
-        return false;
+        return None;
     };
-    simple_select(select)
+    simple_select(select).then_some(select.as_ref())
+}
+
+pub(crate) fn projection_expression(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+pub(crate) fn simple_aggregate_function(function: &Function) -> bool {
+    function.over.is_none()
+        && function.filter.is_none()
+        && function.within_group.is_empty()
+        && matches!(
+            function.name.to_string().to_ascii_lowercase().as_str(),
+            "sum" | "count" | "min" | "max" | "avg"
+        )
 }
 
 fn simple_select(select: &Select) -> bool {
@@ -155,7 +178,6 @@ fn simple_select(select: &Select) -> bool {
         select.prewhere.is_none(),
         select.selection.is_none(),
         select.connect_by.is_empty(),
-        matches!(select.group_by, GroupByExpr::Expressions(ref groups, _) if groups.is_empty()),
         select.cluster_by.is_empty(),
         select.distribute_by.is_empty(),
         select.sort_by.is_empty(),
@@ -227,7 +249,7 @@ impl Visitor for RowLocalVisitor {
     }
 }
 
-fn non_row_local_function(function: &datafusion::sql::sqlparser::ast::Function) -> bool {
+fn non_row_local_function(function: &Function) -> bool {
     if function.over.is_some() {
         return true;
     }
