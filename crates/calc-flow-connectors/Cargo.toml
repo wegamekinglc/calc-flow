@@ -27,13 +27,14 @@ http = [
     "dep:reqwest",
     "dep:tracing",
 ]
+fixed-json = ["serde_json/raw_value"]
 websocket = [
     "dep:futures-util",
     "dep:rustls",
     "dep:tokio-tungstenite",
     "dep:tracing",
     "dep:webpki-roots",
-    "serde_json/raw_value",
+    "fixed-json",
     "tokio/io-util",
     "tokio/net",
 ]

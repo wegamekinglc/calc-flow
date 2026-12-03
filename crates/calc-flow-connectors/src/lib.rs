@@ -41,6 +41,8 @@ pub mod csv;
     feature = "mysql"
 ))]
 mod evidence;
+#[cfg(feature = "fixed-json")]
+mod fixed_json;
 pub mod json_lines;
 #[cfg(all(feature = "websocket", target_os = "linux"))]
 mod ndjson_stdout;
