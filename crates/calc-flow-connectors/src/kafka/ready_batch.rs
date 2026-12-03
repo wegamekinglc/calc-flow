@@ -159,19 +159,9 @@ impl ReadyBatching {
         let mut next_offset = self.next_offset;
         let mut sequence = self.sequence;
         loop {
-            let (record, next_sequence) = match candidate.and_then(|record| {
-                if record.ingress_bytes > self.max_ingress_bytes {
-                    return Err(record_error(
-                        &config.topic,
-                        self.partition,
-                        record.offset,
-                        "decoded table exceeds the project ingress byte limit",
-                    ));
-                }
-                let next_sequence =
-                    record.validate_position(next_offset, sequence, config, self.partition)?;
-                Ok((record, next_sequence))
-            }) {
+            let (record, next_sequence) = match candidate
+                .and_then(|record| self.validate_candidate(record, next_offset, sequence, config))
+            {
                 Ok(valid) => valid,
                 Err(error) => {
                     self.failure = Some(error.clone());
@@ -214,6 +204,26 @@ impl ReadyBatching {
                 Err(error.into())
             }
         }
+    }
+
+    fn validate_candidate(
+        &self,
+        record: DecodedRecord,
+        next_offset: Option<i64>,
+        sequence: u64,
+        config: &KafkaSourceConfig,
+    ) -> std::result::Result<(DecodedRecord, u64), ConnectorError> {
+        if record.ingress_bytes > self.max_ingress_bytes {
+            return Err(record_error(
+                &config.topic,
+                self.partition,
+                record.offset,
+                "decoded table exceeds the project ingress byte limit",
+            ));
+        }
+        let next_sequence =
+            record.validate_position(next_offset, sequence, config, self.partition)?;
+        Ok((record, next_sequence))
     }
 }
 
@@ -273,22 +283,7 @@ impl DecodedRecord {
             .checked_add(1)
             .filter(|_| offset >= 0)
             .ok_or_else(|| invalid("record offset cannot be advanced"))?;
-        let table = batch
-            .table_payload()
-            .map_err(|_| invalid("record must decode to a table"))?;
-        if table.schema() != schema {
-            return Err(invalid(
-                "decoded table does not match the exact source schema",
-            ));
-        }
-        let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-        let bytes = table
-            .batches()
-            .iter()
-            .try_fold(0_u64, |total, record| {
-                total.checked_add(u64::try_from(record.get_array_memory_size()).ok()?)
-            })
-            .ok_or_else(|| invalid("decoded table byte size overflowed"))?;
+        let (rows, bytes) = decoded_table_size(&batch, schema).map_err(invalid)?;
         if rows > config.max_batch_rows || bytes > config.max_batch_bytes {
             return Err(invalid("decoded table exceeds the Kafka batch bounds"));
         }
@@ -320,6 +315,27 @@ impl DecodedRecord {
             .checked_add(1)
             .ok_or_else(|| invalid("Kafka cursor sequence exhausted u64"))
     }
+}
+
+fn decoded_table_size(
+    batch: &Batch,
+    schema: &SchemaRef,
+) -> std::result::Result<(u64, u64), &'static str> {
+    let table = batch
+        .table_payload()
+        .map_err(|_| "record must decode to a table")?;
+    if table.schema() != schema {
+        return Err("decoded table does not match the exact source schema");
+    }
+    let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
+    let bytes = table
+        .batches()
+        .iter()
+        .try_fold(0_u64, |total, record| {
+            total.checked_add(u64::try_from(record.get_array_memory_size()).ok()?)
+        })
+        .ok_or("decoded table byte size overflowed")?;
+    Ok((rows, bytes))
 }
 
 fn record_error(topic: &str, partition: i32, offset: i64, detail: &str) -> ConnectorError {
