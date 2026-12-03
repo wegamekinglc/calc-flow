@@ -201,10 +201,20 @@ def output_record(line: bytes, *, allow_cli_output: bool) -> dict | None:
     raise ValueError(f"unexpected NDJSON row: {row!r}")
 
 
+def peak_rss_kib(pid: int) -> int:
+    status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    return next(
+        int(line.split()[1])
+        for line in status.splitlines()
+        if line.startswith("VmHWM:")
+    )
+
+
 async def run_once(args, arm, case, scenario: Fixture, root):
     sent_all, close_source = asyncio.Event(), asyncio.Event()
     observer = OutputObserver(scenario.expected)
     sent: list[float] = []
+    rss = {}
 
     async def publish(socket):
         try:
@@ -239,6 +249,8 @@ async def run_once(args, arm, case, scenario: Fixture, root):
                         f"/{len(scenario.expected)} rows"
                     )
                 await asyncio.wait_for(sent_all.wait(), 5)
+                if args.production:
+                    rss["peak_rss_kib"] = peak_rss_kib(process.pid)
                 if arm == "arroyo":
                     process.send_signal(signal.SIGINT)
                 else:
@@ -260,7 +272,13 @@ async def run_once(args, arm, case, scenario: Fixture, root):
                 observer.warmed.set()
                 close_source.set()
 
-    formal = [(stamp, i) for stamp, i in observer.arrivals if i >= 0]
+    return {**run_metrics(case, sent, observer.arrivals), **rss}
+
+
+def run_metrics(
+    case: Case, sent: list[float], arrivals: list[tuple[float, int]]
+) -> dict:
+    formal = [(stamp, i) for stamp, i in arrivals if i >= 0]
     latencies = sorted(
         (stamp - sent[i // case.frame_rows]) * 1000 for stamp, i in formal
     )
@@ -329,6 +347,10 @@ def summarize(samples: list[dict], case: Case) -> dict:
 def production_summary(samples: list[dict], case: Case, arms: tuple[str, ...]) -> dict:
     by_arm = grouped_samples(samples, case, arms)
     summary = summary_medians(by_arm, case)
+    for arm, values in by_arm.items():
+        summary[arm]["peak_rss_kib"] = statistics.median(
+            s["peak_rss_kib"] for s in values
+        )
     summary["paired_vs_python"] = {
         arm: paired_vs_python(by_arm["python-both"], by_arm[arm], case)
         for arm in arms[1:]
