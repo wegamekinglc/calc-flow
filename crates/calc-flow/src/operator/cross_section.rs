@@ -897,7 +897,7 @@ impl CrossSectionOperator {
             return Ok(false);
         }
         self.validate_stream_data(ingress, batch, context)?;
-        let Some(incoming) = columnar::canonical_record(
+        let Some(incoming) = columnar::stream_record(
             batch.table_payload()?.batches(),
             &self.compiled,
             context.input_watermark(),
@@ -4620,11 +4620,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unordered_mean_batch_uses_general_grouping() {
+    async fn streaming_mean_reorders_ties_across_arrow_batches() {
+        let mut operator = mean_operator();
+        let job = mean_job();
+        let context = StreamOperatorContext::new(&job, "features", None);
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        let canonical = mean_input_record();
+        let shuffled = datafusion::arrow::compute::take_record_batch(
+            &canonical,
+            &UInt64Array::from(vec![1, 0, 3, 2]),
+        )
+        .unwrap();
+        let batch = Batch::table(
+            vec![shuffled.slice(0, 1), shuffled.slice(1, 3)],
+            BatchMetadata::default(),
+        )
+        .unwrap();
+
+        operator
+            .process_data("input", batch, &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(operator.state.pending_columnar.as_ref(), Some(&canonical));
+        assert!(operator.state.groups.is_empty());
+        assert!(output.drain("output").is_empty());
+
+        operator
+            .on_watermark(EventTime::from_micros(1), &context, &mut output)
+            .await
+            .unwrap();
+        assert_mean_output(&mut output, &[2.0, 2.0]);
+        let snapshot = StreamOperator::checkpoint(&mut operator, Epoch::new(1).unwrap()).unwrap();
+        let mut restored = mean_operator();
+        StreamOperator::restore(&mut restored, &snapshot).unwrap();
+        restored.on_end(&context, &mut output).await.unwrap();
+        assert_mean_output(&mut output, &[5.0, 5.0]);
+    }
+
+    #[tokio::test]
+    async fn streaming_mean_reorders_the_shared_group_only_after_validating_duplicates() {
+        let mut operator = mean_operator();
+        let job = mean_job();
+        let context = StreamOperatorContext::new(&job, "features", None);
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        let record = mean_input_record();
+        let prefix = datafusion::arrow::compute::take_record_batch(
+            &record,
+            &UInt64Array::from(vec![0, 1, 3]),
+        )
+        .unwrap();
+        operator
+            .process_data("input", mean_batch(prefix), &context, &mut output)
+            .await
+            .unwrap();
+        let watermark = EventTime::from_micros(1);
+        operator
+            .on_watermark(watermark, &context, &mut output)
+            .await
+            .unwrap();
+        assert_mean_output(&mut output, &[2.0, 2.0]);
+
+        let next = RecordBatch::try_new(
+            record.schema(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![2, 2, 3]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec!["B", "A", "A"])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(UInt64Array::from(vec![4, 3, 5])),
+                Arc::new(Float64Array::from(vec![6.0, 4.0, 7.0])),
+            ],
+        )
+        .unwrap();
+        let after_one = StreamOperatorContext::new(&job, "features", Some(watermark));
+        let error = operator
+            .process_data("input", mean_batch(next.clone()), &after_one, &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate row identity"),
+            "{error}"
+        );
+        assert_eq!(operator.state.pending_columnar, Some(record.slice(3, 1)));
+        assert!(operator.state.groups.is_empty());
+
+        operator
+            .process_data(
+                "input",
+                mean_batch(next.slice(1, 2)),
+                &after_one,
+                &mut output,
+            )
+            .await
+            .unwrap();
+        let pending = operator.state.pending_columnar.as_ref().unwrap();
+        assert_eq!(
+            pending.column(3).as_ref(),
+            &UInt64Array::from(vec![3, 4, 5])
+        );
+        operator
+            .on_watermark(EventTime::from_micros(2), &after_one, &mut output)
+            .await
+            .unwrap();
+        assert_mean_output(&mut output, &[5.0, 5.0]);
+        operator.on_end(&after_one, &mut output).await.unwrap();
+        assert_mean_output(&mut output, &[7.0]);
+    }
+
+    #[tokio::test]
+    async fn timestamp_regression_uses_general_grouping() {
         let input = mean_input_record();
         let shuffled = datafusion::arrow::compute::take_record_batch(
             &input,
-            &UInt64Array::from(vec![1, 0, 2, 3]),
+            &UInt64Array::from(vec![2, 0, 1, 3]),
         )
         .unwrap();
         let mut operator = mean_operator();

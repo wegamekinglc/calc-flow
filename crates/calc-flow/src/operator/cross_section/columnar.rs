@@ -79,6 +79,10 @@ impl<'a> Keys<'a> {
         )
     }
 
+    fn tie_at(&self, index: usize) -> (Option<&'a str>, u64) {
+        (self.entity(index), self.sequences.value(index))
+    }
+
     fn entity(&self, index: usize) -> Option<&'a str> {
         self.entities
             .is_valid(index)
@@ -104,6 +108,13 @@ impl<'a> Keys<'a> {
                     Ordering::Greater => false,
                 }
             })
+    }
+
+    fn is_time_ordered_after(&self, previous_time: i64) -> bool {
+        self.times.null_count() == 0
+            && self.sequences.null_count() == 0
+            && previous_time <= self.times.value(0)
+            && self.times.values().is_sorted()
     }
 }
 
@@ -146,6 +157,72 @@ pub(super) fn canonical_record(
     }
 }
 
+pub(super) fn stream_record(
+    records: &[RecordBatch],
+    compiled: &CompiledCrossSectionSpec,
+    watermark: Option<EventTime>,
+) -> Option<RecordBatch> {
+    canonical_record(records, compiled, watermark)
+        .or_else(|| reorder_time_ordered_records(records, compiled, watermark))
+}
+
+fn reorder_time_ordered_records(
+    records: &[RecordBatch],
+    compiled: &CompiledCrossSectionSpec,
+    watermark: Option<EventTime>,
+) -> Option<RecordBatch> {
+    let mut nonempty = records.iter().filter(|record| record.num_rows() != 0);
+    let first = nonempty.next()?;
+    let first_time = times(first, compiled).value(0);
+    if watermark.is_some_and(|watermark| first_time <= watermark.as_micros()) {
+        return None;
+    }
+    let multiple = nonempty.clone().next().is_some();
+    let mut last_time = first_time;
+    for record in std::iter::once(first).chain(nonempty) {
+        let keys = Keys::read(record, compiled);
+        if !keys.is_time_ordered_after(last_time) {
+            return None;
+        }
+        last_time = keys.times.value(record.num_rows() - 1);
+    }
+
+    if multiple {
+        let joined = concat_batches(first.schema_ref(), records).ok()?;
+        reorder_ties(&joined, compiled)
+    } else {
+        reorder_ties(first, compiled)
+    }
+}
+
+fn reorder_ties(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> Option<RecordBatch> {
+    let keys = Keys::read(record, compiled);
+    let indexed_tie = |&index: &u64| {
+        keys.tie_at(usize::try_from(index).expect("permutation contains original row indices"))
+    };
+    let mut permutation = None;
+    for group in groups(keys.times.values()) {
+        if (group.start + 1..group.end).all(|row| keys.tie_at(row - 1) < keys.tie_at(row)) {
+            continue;
+        }
+        let indices =
+            permutation.get_or_insert_with(|| (0..record.num_rows() as u64).collect::<Vec<_>>());
+        let indices = &mut indices[group];
+        indices.sort_unstable_by_key(indexed_tie);
+        if indices
+            .windows(2)
+            .any(|pair| indexed_tie(&pair[0]) == indexed_tie(&pair[1]))
+        {
+            // The original envelope must go through row validation so error precedence is intact.
+            return None;
+        }
+    }
+    permutation.map_or_else(
+        || Some(record.clone()),
+        |indices| take_record_batch(record, &UInt64Array::from(indices)).ok(),
+    )
+}
+
 pub(super) fn join_advancing(
     pending: &RecordBatch,
     incoming: &RecordBatch,
@@ -158,12 +235,28 @@ pub(super) fn join_advancing(
     // concatenation of a large open group would copy its rows quadratically.
     if pending.num_rows() > incoming.num_rows()
         || previous.times.value(0) != last.0
-        || last >= next.at(0)
         || last.0 >= next.times.value(incoming.num_rows() - 1)
     {
         return None;
     }
-    concat_batches(incoming.schema_ref(), [pending, incoming]).ok()
+    let first = next.at(0);
+    if last < first {
+        return concat_batches(incoming.schema_ref(), [pending, incoming]).ok();
+    }
+    if last.0 != first.0 {
+        return None;
+    }
+
+    // Only the shared timestamp can be out of order across the boundary.
+    let prefix_len = next.times.values().partition_point(|&time| time == last.0);
+    let prefix = concat_batches(
+        incoming.schema_ref(),
+        [pending, &incoming.slice(0, prefix_len)],
+    )
+    .ok()?;
+    let prefix = reorder_ties(&prefix, compiled)?;
+    let rest = incoming.slice(prefix_len, incoming.num_rows() - prefix_len);
+    concat_batches(incoming.schema_ref(), [&prefix, &rest]).ok()
 }
 
 pub(super) fn closed_rows(
