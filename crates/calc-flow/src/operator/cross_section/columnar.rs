@@ -109,6 +109,13 @@ impl<'a> Keys<'a> {
                 }
             })
     }
+
+    fn is_time_ordered_after(&self, previous_time: i64) -> bool {
+        self.times.null_count() == 0
+            && self.sequences.null_count() == 0
+            && previous_time <= self.times.value(0)
+            && self.times.values().is_sorted()
+    }
 }
 
 fn times<'a>(
@@ -174,15 +181,10 @@ fn reorder_time_ordered_records(
     let mut last_time = first_time;
     for record in std::iter::once(first).chain(nonempty) {
         let keys = Keys::read(record, compiled);
-        let values = keys.times.values();
-        if keys.times.null_count() != 0
-            || keys.sequences.null_count() != 0
-            || last_time > values[0]
-            || !values.is_sorted()
-        {
+        if !keys.is_time_ordered_after(last_time) {
             return None;
         }
-        last_time = values[values.len() - 1];
+        last_time = keys.times.value(record.num_rows() - 1);
     }
 
     if multiple {
@@ -195,6 +197,9 @@ fn reorder_time_ordered_records(
 
 fn reorder_ties(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> Option<RecordBatch> {
     let keys = Keys::read(record, compiled);
+    let indexed_tie = |&index: &u64| {
+        keys.tie_at(usize::try_from(index).expect("permutation contains original row indices"))
+    };
     let mut permutation = None;
     for group in groups(keys.times.values()) {
         if (group.start + 1..group.end).all(|row| keys.tie_at(row - 1) < keys.tie_at(row)) {
@@ -203,10 +208,10 @@ fn reorder_ties(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> Op
         let indices =
             permutation.get_or_insert_with(|| (0..record.num_rows() as u64).collect::<Vec<_>>());
         let indices = &mut indices[group];
-        indices.sort_unstable_by_key(|&index| keys.tie_at(index as usize));
+        indices.sort_unstable_by_key(indexed_tie);
         if indices
             .windows(2)
-            .any(|pair| keys.tie_at(pair[0] as usize) == keys.tie_at(pair[1] as usize))
+            .any(|pair| indexed_tie(&pair[0]) == indexed_tie(&pair[1]))
         {
             // The original envelope must go through row validation so error precedence is intact.
             return None;
