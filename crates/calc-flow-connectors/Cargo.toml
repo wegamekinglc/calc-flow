@@ -33,6 +33,9 @@ websocket = [
     "dep:tokio-tungstenite",
     "dep:tracing",
     "dep:webpki-roots",
+    "serde_json/raw_value",
+    "tokio/io-util",
+    "tokio/net",
 ]
 postgresql = [
     "dep:chrono",
@@ -190,4 +193,8 @@ required-features = ["file", "clickhouse"]
 
 [[example]]
 name = "websocket_orders"
+required-features = ["websocket"]
+
+[[example]]
+name = "native_ndjson_poc"
 required-features = ["websocket"]

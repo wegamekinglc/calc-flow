@@ -1,0 +1,62 @@
+{
+  "format_version": 3,
+  "id": "native-orders",
+  "name": "native-orders",
+  "runtime": {
+    "mode": "stream",
+    "options": {"checkpoint_interval_ms": 3600000}
+  },
+  "graph": {
+    "name": "native-orders",
+    "nodes": [{
+      "id": "totals",
+      "operator": {
+        "kind": "expression",
+        "select": ["id", "CAST(quantity AS DOUBLE) * price AS total"],
+        "filter": "quantity > 0"
+      },
+      "input_ports": [{
+        "name": "input",
+        "kind": "table",
+        "schema": [
+          {"name": "id", "data_type": "int64"},
+          {"name": "quantity", "data_type": "int64"},
+          {"name": "price", "data_type": "float64"}
+        ]
+      }]
+    }]
+  },
+  "sources": [{
+    "binding": "input",
+    "connector": {
+      "provider": "calc-flow-connectors",
+      "name": "websocket-fixed",
+      "version": "1.0.0"
+    },
+    "format": {"name": "json", "version": "1"},
+    "secrets": {"url": {"resolver": "environment", "key": "CALC_FLOW_WS_URL"}},
+    "schema": [
+      {"name": "id", "data_type": "int64"},
+      {"name": "quantity", "data_type": "int64"},
+      {"name": "price", "data_type": "float64"}
+    ],
+    "watermark": {"policy": "disabled"},
+    "options": {
+      "max_frame_bytes": 1048576,
+      "max_batch_rows": 8192,
+      "max_batch_bytes": 8388608
+    }
+  }],
+  "sinks": [{
+    "binding": "output",
+    "connector": {
+      "provider": "calc-flow-connectors",
+      "name": "ndjson-stdout",
+      "version": "1.0.0"
+    },
+    "format": {"name": "json", "version": "1"},
+    "delivery": "best_effort",
+    "options": {"max_encoded_bytes": 67108864}
+  }],
+  "state": {"root": "target/native-websocket-state", "retention": 2}
+}

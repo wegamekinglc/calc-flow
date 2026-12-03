@@ -1358,6 +1358,13 @@ type ProjectRuntimeBindings = (
 );
 
 impl StreamExecutionPlan {
+    pub(crate) fn has_only_row_local_expressions(&self) -> bool {
+        self.nodes.iter().all(|node| {
+            matches!(&node.operator, CompiledStreamOperator::Expression(operator)
+                if operator.stream_required_columns().is_some())
+        })
+    }
+
     pub(crate) fn with_project_fingerprint(mut self, canonical_project: &str) -> Self {
         let value = json!({
             "graph_fingerprint": self.fingerprint,
@@ -1468,6 +1475,28 @@ impl StreamExecutionPlan {
             (None, None) => None,
             _ => unreachable!("project connector bindings are attached atomically"),
         }
+    }
+
+    /// Rebinds project endpoints for controlled connector comparisons.
+    ///
+    /// # Errors
+    /// Returns an error when the plan has no project-owned endpoints.
+    #[cfg(feature = "benchmark-internals")]
+    #[doc(hidden)]
+    pub fn benchmark_project_overrides(
+        &mut self,
+        mut sources: BTreeMap<String, SourceBinding>,
+        mut sinks: BTreeMap<String, Vec<SinkBinding>>,
+    ) -> Result<ProjectRuntimeBindings> {
+        let (mut project_sources, mut project_sinks) =
+            self.take_project_bindings()
+                .ok_or_else(|| CalcFlowError::InvalidArgument {
+                    field: "bindings".into(),
+                    message: "connector benchmark requires a project-owned plan".into(),
+                })?;
+        project_sources.append(&mut sources);
+        project_sinks.append(&mut sinks);
+        Ok((project_sources, project_sinks))
     }
 
     /// Returns whether this plan owns project-v3 connector bindings.

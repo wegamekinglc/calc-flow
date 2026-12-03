@@ -7,6 +7,9 @@ backpressure. This connector is source-only.
 
 Identity: `calc-flow-connectors/websocket/2.0.0`.
 
+For projects with a declared Arrow schema and bounded on-demand reads, use
+the [fixed-schema WebSocket and NDJSON pipe connectors](native-websocket-ndjson.md).
+
 ## Python example
 
 Run [21_websocket_source.py](../../examples/21_websocket_source.py).

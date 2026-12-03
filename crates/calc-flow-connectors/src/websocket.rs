@@ -38,6 +38,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use crate::json_lines::JsonLinesCodec;
 use crate::options::positive_option;
 
+#[path = "websocket_fixed.rs"]
+mod fixed;
+pub use fixed::register_fixed_websocket_connector;
+
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
 
@@ -293,7 +297,7 @@ impl StreamSource for WebSocketSource {
                 "the `WebSocket` source was not opened through its trusted factory",
             )
         })?;
-        let stream = connect_websocket(url, self.config.insecure).await?;
+        let stream = connect_websocket(url, self.config.insecure, None).await?;
         let queue = Arc::new(FrameQueue::new(&self.config)?);
         self.reader = Some(tokio::spawn(read_frames(stream, Arc::clone(&queue))));
         self.queue = Some(queue);
@@ -334,15 +338,20 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 #[path = "websocket_tls_tests.rs"]
 mod tls_tests;
 
-async fn connect_websocket(url: &str, insecure: bool) -> Result<Socket> {
+async fn connect_websocket(
+    url: &str,
+    insecure: bool,
+    config: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>,
+) -> Result<Socket> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
     let tls = websocket_tls_config(roots, insecure);
+    let disable_nagle = config.is_some();
     tokio_tungstenite::connect_async_tls_with_config(
         url,
-        None,
-        false,
+        config,
+        disable_nagle,
         Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls))),
     )
     .await
