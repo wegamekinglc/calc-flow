@@ -1,5 +1,8 @@
 # Arroyo 与 calc-flow 的小批流式延迟
 
+生产实现提供显式启用的固定 schema WebSocket 源和 Linux NDJSON stdout sink。
+[生产对照](#生产连接器对照)量化了单独替换两端与通过项目启动的收益。
+
 Arroyo 和 calc-flow 都使用 Rust、Arrow 和 DataFusion。小批差距首先出现在
 **数据进入和离开计算图的路径**。calc-flow 的 Python 流接口每批进入 Python 源回调，
 输出再经过 Python sink 回调。WebSocket 对照还包含 JSON 解码、Arrow 转 Python 行对象、
@@ -145,3 +148,39 @@ PYTHONPATH=target/dal-591/python taskset -c 0-1 python \
 
 将 CPU 编号替换为本机可用的核，或去掉 `taskset` 和 `--worker-cpus`。
 加 `--smoke` 可跑每场景一轮，复现时使用不同的输出文件名留存样本。
+
+## 生产连接器对照
+
+同一版本的 calc-flow 用相同输入、图和 sink 可见时钟做四组对照。四组均关闭检查点与
+linger。第五组用现有 Python 公共 API 启动原生项目，检查点开启且周期为 1 小时。
+每个场景五轮，表中是各指标的轮次中位数。采集前进程已经过同形状的预热帧。
+
+| 执行路径                 | 稀疏 P95 ms | 稀疏 P99 ms | 突发 P95 ms | 突发行/秒 | 突发峰值 RSS MiB |
+| ------------------------ | ----------: | ----------: | ----------: | ---------: | ---------------: |
+| Python 源和 sink          |       1.181 |       1.795 |      41.648 |    373,345 |            202.5 |
+| 仅原生源                 |       0.768 |       0.873 |      29.610 |    506,904 |            199.9 |
+| 仅原生 sink              |       1.012 |       1.313 |      32.740 |    474,515 |            163.1 |
+| 原生源和 sink            |       0.754 |       0.883 |       7.603 |    786,791 |            154.2 |
+| Python 公共项目入口      |       0.696 |       0.804 |      13.788 |    804,776 |            153.3 |
+
+同配置下，原生源和 sink 的稀疏 P95 成对比值为 **1.71×**，突发吞吐为 **2.12×**，
+达到 30% P95 与 50% 吞吐改进门槛。稀疏时仅替换源的 P95 成对比值为 1.60×，
+仅替换 sink 为 1.23×。突发吞吐分别为 1.35× 和 1.47×。阶段可能重叠，单点收益
+无法相加推导组合收益。公共项目入口结果包含现有项目运行模式的成本。
+
+50 次正式运行逐值验收 **207,250** 条输出，含启动与退出的采集耗时 46.72 秒。
+这里的 RSS 是输出可见后读取的 Linux `VmHWM`，含启动阶段，测量覆盖单机短时
+固定整数列的无状态过滤投影。窗口 watermark、行/字节限额、慢管道与取消通过
+独立的集成或单元测试验证。真实业务负载的长期内存、断线缺口和灰度数据由部署时验证。
+[逐轮记录](production-results.json) · [部署与回滚](../../../docs/connectors/native-websocket-ndjson.md)
+
+从仓库根目录在包含 PyArrow 和 websockets 的 Python 3.13 环境复现。基准功能只用于
+实验，它提供对项目端点的受控替换。可发布的连接器 wheel 只需要 `connector-websocket`。
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=off
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+maturin develop --release --locked --features connector-websocket,benchmark-internals
+taskset -c 0-1 python benchmarks/arroyo-alignment/dal-591/measure.py \
+  --production --worker-cpus 4-7 --output target/dal-591/production-results.json
+```
