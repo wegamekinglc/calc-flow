@@ -1,11 +1,12 @@
 //! The `HTTP` polling connector (feature `http`).
 //!
 //! Polls one `HTTP` endpoint with response size, timeout, and retry
-//! limits. Conditional requests carry `ETag`/Last-Modified as an optional
-//! replay cursor; a 304 response is a poll boundary, not data. TLS
-//! verification is on by default — `insecure` must be set explicitly
-//! and emits a warning. Authorization headers and credentialed URLs
-//! never enter errors, logs, or cursor payloads.
+//! limits. A decoded response is returned immediately and the next request
+//! waits until the poll interval has elapsed. A 304 waits the poll interval
+//! before returning Idle. Conditional requests use validators from the
+//! last decoded response. TLS verification is on by default. Explicit
+//! `insecure` mode emits a warning. Authorization headers and credentialed
+//! URLs never enter errors, logs, or cursor payloads.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use calc_flow::{
     TransactionSupport, WatermarkSupport,
 };
 use serde_json::Value;
+use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::json_lines::JsonLinesCodec;
 use crate::options::{positive_option, u64_option};
@@ -74,7 +76,7 @@ pub fn resolve_auth_header(secrets: &dyn SecretResolver, slot: &str) -> Result<O
 /// Data-only configuration for one `HTTP` polling source.
 #[derive(Clone, Debug)]
 pub struct HttpSourceConfig {
-    /// Poll interval between requests.
+    /// Delay from a decoded response to the next request, or from a 304 to Idle.
     pub poll_interval: Duration,
     /// Per-request timeout.
     pub timeout: Duration,
@@ -148,6 +150,8 @@ pub struct HttpSource {
     etag: Option<String>,
     last_modified: Option<String>,
     sequence: u64,
+    next_request_at: Option<Instant>,
+    idle_pending: bool,
     endpoint_url: Option<String>,
     authorization: Option<String>,
 }
@@ -181,6 +185,8 @@ impl HttpSource {
             etag: None,
             last_modified: None,
             sequence: 0,
+            next_request_at: None,
+            idle_pending: false,
             endpoint_url: None,
             authorization: None,
         })
@@ -227,7 +233,7 @@ impl HttpSource {
         request
     }
 
-    /// Produces the next event; a 304 surfaces as Idle.
+    /// Returns data once decoded, or Idle one poll interval after a 304.
     ///
     /// # Errors
     ///
@@ -237,20 +243,65 @@ impl HttpSource {
         &mut self,
         secrets: &dyn SecretResolver,
     ) -> Result<Option<SourceEvent>> {
+        if self.wait_for_poll().await {
+            return Ok(Some(SourceEvent::Idle));
+        }
         let url = resolve_http_url(secrets, "url")?;
         let auth = resolve_auth_header(secrets, "authorization")?;
         let response = self.fetch(&url, auth.as_deref()).await?;
+        self.read_event(response).await.map(Some)
+    }
+
+    async fn read_event(&mut self, mut response: reqwest::Response) -> Result<SourceEvent> {
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-            tokio::time::sleep(self.config.poll_interval).await;
-            return Ok(Some(SourceEvent::Idle));
+            self.schedule_next_poll();
+            self.idle_pending = true;
+            self.wait_for_poll().await;
+            return Ok(SourceEvent::Idle);
         }
-        let body = self.read_body(response).await?;
+        let body = self.read_body(&mut response).await?;
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| fail("poll", "HTTP cursor sequence exhausted u64"))?;
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let last_modified = response
+            .headers()
+            .get("last-modified")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let cursor = Self::response_cursor(sequence, etag.as_deref(), last_modified.as_deref())?;
         let batch = self.decode_body(&body)?;
-        let cursor = self.cursor_from_state()?;
-        // The poll interval paces both hit and miss paths so the source
-        // never hot-loops a fast endpoint.
-        tokio::time::sleep(self.config.poll_interval).await;
-        Ok(Some(SourceEvent::Data { batch, cursor }))
+
+        // Commit the response and pace the next request without another await.
+        self.etag = etag;
+        self.last_modified = last_modified;
+        self.schedule_next_poll();
+        Ok(SourceEvent::Data { batch, cursor })
+    }
+
+    fn schedule_next_poll(&mut self) {
+        let interval = self.config.poll_interval;
+        self.next_request_at = Some(
+            Instant::now()
+                .checked_add(interval)
+                // Keep Tokio's fallback for durations outside the Instant range.
+                .unwrap_or_else(|| sleep(interval).deadline()),
+        );
+    }
+
+    async fn wait_for_poll(&mut self) -> bool {
+        if let Some(deadline) = self.next_request_at
+            && deadline > Instant::now()
+        {
+            sleep_until(deadline).await;
+        }
+        self.next_request_at = None;
+        std::mem::take(&mut self.idle_pending)
     }
 
     async fn fetch(&self, url: &str, auth: Option<&str>) -> Result<reqwest::Response> {
@@ -290,21 +341,11 @@ impl HttpSource {
             attempt = attempt
                 .checked_add(1)
                 .ok_or_else(|| fail("poll", "HTTP retry counter exhausted"))?;
-            tokio::time::sleep(self.config.retry_backoff).await;
+            sleep(self.config.retry_backoff).await;
         }
     }
 
-    async fn read_body(&mut self, mut response: reqwest::Response) -> Result<bytes::Bytes> {
-        self.etag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        self.last_modified = response
-            .headers()
-            .get("last-modified")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+    async fn read_body(&self, response: &mut reqwest::Response) -> Result<bytes::Bytes> {
         let content_length = response.content_length().unwrap_or(0);
         if content_length > self.config.max_response_bytes {
             return Err(fail(
@@ -347,7 +388,12 @@ impl HttpSource {
             self.config.max_batch_rows,
             self.config.max_response_bytes,
         )?;
-        let batch = codec.decode(body, &bounds, &[])?;
+        let batch = codec.decode(body, &bounds, &[]).map_err(|_| {
+            fail(
+                "decode",
+                "HTTP response is invalid NDJSON or exceeds batch limits",
+            )
+        })?;
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -357,19 +403,20 @@ impl HttpSource {
         Ok(batch.with_metadata(metadata))
     }
 
-    fn cursor_from_state(&self) -> Result<Cursor> {
+    fn response_cursor(
+        sequence: u64,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<Cursor> {
         let mut payload = BTreeMap::new();
-        if let Some(etag) = &self.etag {
-            payload.insert("etag".to_string(), Value::String(etag.clone()));
+        if let Some(etag) = etag {
+            payload.insert("etag".to_string(), Value::from(etag));
         }
-        if let Some(last_modified) = &self.last_modified {
-            payload.insert(
-                "last_modified".to_string(),
-                Value::String(last_modified.clone()),
-            );
+        if let Some(last_modified) = last_modified {
+            payload.insert("last_modified".to_string(), Value::from(last_modified));
         }
-        payload.insert("sequence".to_string(), Value::from(self.sequence));
-        Cursor::unbound(self.sequence.to_be_bytes().to_vec(), payload)
+        payload.insert("sequence".to_string(), Value::from(sequence));
+        Cursor::unbound(sequence.to_be_bytes().to_vec(), payload)
     }
 }
 
@@ -398,6 +445,9 @@ impl StreamSource for HttpSource {
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
+        if self.wait_for_poll().await {
+            return Ok(Some(SourceEvent::Idle));
+        }
         let url = self.endpoint_url.as_deref().ok_or_else(|| {
             fail(
                 "read",
@@ -405,15 +455,7 @@ impl StreamSource for HttpSource {
             )
         })?;
         let response = self.fetch(url, self.authorization.as_deref()).await?;
-        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-            tokio::time::sleep(self.config.poll_interval).await;
-            return Ok(Some(SourceEvent::Idle));
-        }
-        let body = self.read_body(response).await?;
-        let batch = self.decode_body(&body)?;
-        let cursor = self.cursor_from_state()?;
-        tokio::time::sleep(self.config.poll_interval).await;
-        Ok(Some(SourceEvent::Data { batch, cursor }))
+        self.read_event(response).await.map(Some)
     }
 
     async fn close(&mut self) -> Result<()> {
