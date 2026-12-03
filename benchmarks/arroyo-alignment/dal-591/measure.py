@@ -18,6 +18,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from string import Template
 
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
@@ -25,6 +26,12 @@ from websockets.exceptions import ConnectionClosed
 
 ARMS = ("python", "native", "arroyo")
 MAX_BYTES = 64 * 1024
+ARROYO_QUERY = Template("""CREATE TABLE events (
+  id BIGINT NOT NULL, k BIGINT NOT NULL, x BIGINT NOT NULL
+) WITH (connector = 'websocket', endpoint = 'ws://127.0.0.1:$port',
+        format = 'json', framing = 'newline');
+SELECT id, x * 2 + 1 AS y FROM events WHERE k < 8;
+""")
 
 
 @dataclass(frozen=True)
@@ -97,7 +104,8 @@ async def python_worker(endpoint: str) -> None:
             await asyncio.to_thread(write_python_output, table)
 
 
-def worker_command(args, arm: str, case: Case, endpoint: str, root: Path):
+def worker_command(args, arm: str, case: Case, port: int, root: Path):
+    endpoint = f"ws://127.0.0.1:{port}"
     environment = {
         **os.environ,
         "DAL_591_WS_URL": endpoint,
@@ -137,12 +145,7 @@ def worker_command(args, arm: str, case: Case, endpoint: str, root: Path):
     else:
         query = root / "query.sql"
         query.write_text(
-            f"""CREATE TABLE events (
-  id BIGINT NOT NULL, k BIGINT NOT NULL, x BIGINT NOT NULL
-) WITH (connector = 'websocket', endpoint = '{endpoint}',
-        format = 'json', framing = 'newline');
-SELECT id, x * 2 + 1 AS y FROM events WHERE k < 8;
-""",
+            ARROYO_QUERY.substitute(port=int(port)),
             encoding="utf-8",
         )
         command = [
@@ -231,8 +234,8 @@ async def run_once(args, arm, case, scenario: Fixture, root):
             return
 
     async with serve(publish, "127.0.0.1", 0, compression=None) as server:
-        endpoint = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-        command, environment = worker_command(args, arm, case, endpoint, root)
+        port = server.sockets[0].getsockname()[1]
+        command, environment = worker_command(args, arm, case, port, root)
         with (root / "stderr.log").open("w+b") as stderr:
             process = await asyncio.create_subprocess_exec(  # nosec B603  # nosemgrep
                 *command, env=environment, stdout=asyncio.subprocess.PIPE, stderr=stderr
@@ -378,6 +381,25 @@ def arm_orders(args, arms: tuple[str, ...]):
     return itertools.permutations(arms)
 
 
+async def collect_samples(args, arms: tuple[str, ...]) -> list[dict]:
+    samples = []
+    with tempfile.TemporaryDirectory(
+        dir=args.output.parent, prefix="dal-591-workers-"
+    ) as work:
+        for case in CASES:
+            scenario = fixture(case)
+            for round_id, order in enumerate(arm_orders(args, arms), 1):
+                for arm in order:
+                    root = Path(work) / f"{case.name}-{round_id}-{arm}"
+                    root.mkdir()
+                    metrics = await run_once(args, arm, case, scenario, root)
+                    samples.append(
+                        {"case": case.name, "round": round_id, "arm": arm, **metrics}
+                    )
+                    print(case.name, round_id, arm, flush=True)
+    return samples
+
+
 async def measure(args) -> dict:
     import pyarrow as pa
     import websockets
@@ -401,22 +423,8 @@ async def measure(args) -> dict:
         identity.update(
             native_worker_sha256=sha256(args.native), arroyo_sha256=sha256(args.arroyo)
         )
-    samples = []
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(
-        dir=args.output.parent, prefix="dal-591-workers-"
-    ) as work:
-        for case in CASES:
-            scenario = fixture(case)
-            for round_id, order in enumerate(arm_orders(args, arms), 1):
-                for arm in order:
-                    root = Path(work) / f"{case.name}-{round_id}-{arm}"
-                    root.mkdir()
-                    metrics = await run_once(args, arm, case, scenario, root)
-                    samples.append(
-                        {"case": case.name, "round": round_id, "arm": arm, **metrics}
-                    )
-                    print(case.name, round_id, arm, flush=True)
+    samples = await collect_samples(args, arms)
     return {
         "identity": identity,
         "acquisition_seconds": time.perf_counter() - started,

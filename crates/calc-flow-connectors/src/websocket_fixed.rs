@@ -220,7 +220,34 @@ struct FixedWebSocket {
     sequence: u64,
 }
 
+enum ReadOutcome {
+    Batch(RecordBatch),
+    Deadline,
+    End(Result<()>),
+}
+
 impl FixedWebSocket {
+    async fn read(&mut self) -> ReadOutcome {
+        let Some(socket) = self.socket.as_mut() else {
+            return ReadOutcome::End(Ok(()));
+        };
+        let read = read_record(socket, &self.schema, &self.settings);
+        let result = match self.pending.deadline {
+            Some(deadline) => {
+                let Ok(result) = timeout_at(deadline, read).await else {
+                    return ReadOutcome::Deadline;
+                };
+                result
+            }
+            None => read.await,
+        };
+        match result {
+            Ok(Some(batch)) => ReadOutcome::Batch(batch),
+            Ok(None) => ReadOutcome::End(Ok(())),
+            Err(error) => ReadOutcome::End(Err(error)),
+        }
+    }
+
     fn emit(&mut self, batches: Vec<RecordBatch>) -> Result<Option<SourceEvent>> {
         if batches.is_empty() {
             return Ok(None);
@@ -287,28 +314,17 @@ impl StreamSource for FixedWebSocket {
                 let batches = self.pending.take();
                 return self.emit(batches);
             }
-            let Some(socket) = self.socket.as_mut() else {
-                return Ok(None);
-            };
-            let read = read_record(socket, &self.schema, &self.settings);
-            let result = match self.pending.deadline {
-                Some(deadline) => {
-                    let Ok(result) = timeout_at(deadline, read).await else {
-                        let batches = self.pending.take();
-                        return self.emit(batches);
-                    };
-                    result
-                }
-                None => read.await,
-            };
-            match result {
-                Ok(Some(batch)) => {
+            match self.read().await {
+                ReadOutcome::Batch(batch) => {
                     if let Some(batches) = self.pending.push(batch, &self.settings) {
                         return self.emit(batches);
                     }
                 }
-                Ok(None) => return self.finish_read(Ok(())),
-                Err(error) => return self.finish_read(Err(error)),
+                ReadOutcome::Deadline => {
+                    let batches = self.pending.take();
+                    return self.emit(batches);
+                }
+                ReadOutcome::End(terminal) => return self.finish_read(terminal),
             }
         }
     }
@@ -364,8 +380,12 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType, Field, Schema};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::{Connector, accept_async, connect_async_tls_with_config};
 
+    use super::super::websocket_tls_config;
     use super::*;
+    use crate::tls_test_support::{bounded, listener, roots};
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -422,5 +442,52 @@ mod tests {
         assert!(pending.deadline.unwrap() >= first);
         assert_eq!(pending.take().len(), 1);
         assert!(pending.deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn timed_batch_flushes_while_the_connection_is_still_open() {
+        let (listener, acceptor) = listener().await;
+        let port = listener.local_addr().unwrap().port();
+        let (close, hold) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(acceptor.accept(tcp).await.unwrap())
+                .await
+                .unwrap();
+            for row in [r#"{"id":1}"#, r#"{"id":2}"#] {
+                socket.send(Message::Text(row.into())).await.unwrap();
+            }
+            hold.await.unwrap();
+            socket.close(None).await.unwrap();
+        });
+        let endpoint = format!("wss://localhost:{port}");
+        let connector = Connector::Rustls(Arc::new(websocket_tls_config(roots(), false)));
+        let (socket, _) = bounded(connect_async_tls_with_config(
+            &endpoint,
+            None,
+            true,
+            Some(connector),
+        ))
+        .await
+        .unwrap();
+        let mut settings = Settings::from_options(&JsonMap::new()).unwrap();
+        settings.linger = Duration::from_millis(50);
+        let mut source = FixedWebSocket {
+            settings,
+            schema: schema(),
+            endpoint,
+            socket: Some(socket),
+            pending: Pending::default(),
+            terminal: None,
+            sequence: 0,
+        };
+        let Some(SourceEvent::Data { batch, .. }) = bounded(source.next()).await.unwrap() else {
+            panic!("expected data before EOF");
+        };
+        assert_eq!(batch.num_rows(), 2);
+        close.send(()).unwrap();
+        assert!(bounded(source.next()).await.unwrap().is_none());
+        source.close().await.unwrap();
+        bounded(server).await.unwrap();
     }
 }

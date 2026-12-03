@@ -38,6 +38,34 @@ struct WebSocketInput {
     sequence: u64,
 }
 
+async fn read_batch(socket: &mut Socket, schema: &SchemaRef) -> Result<Option<Batch>> {
+    while let Some(message) = socket.next().await {
+        let payload = match message.map_err(|_| input_error("frame receive failed"))? {
+            Message::Binary(payload) => payload,
+            Message::Text(payload) => payload.into(),
+            Message::Close(_) => return Ok(None),
+            _ => continue,
+        };
+        return decode_batch(&payload, schema).map(Some);
+    }
+    Ok(None)
+}
+
+fn decode_batch(payload: &[u8], schema: &SchemaRef) -> Result<Batch> {
+    let mut reader = ReaderBuilder::new(schema.clone())
+        .with_batch_size(MAX_ROWS + 1)
+        .build(std::io::Cursor::new(payload))
+        .map_err(|_| input_error("cannot start NDJSON decode"))?;
+    let record = reader
+        .next()
+        .ok_or_else(|| input_error("expected a nonempty NDJSON frame"))?
+        .map_err(|_| input_error("invalid NDJSON for the fixed schema"))?;
+    if record.num_rows() > MAX_ROWS {
+        return Err(input_error("NDJSON frame exceeds the row limit"));
+    }
+    Batch::table(vec![record], BatchMetadata::default())
+}
+
 #[async_trait]
 impl StreamSource for WebSocketInput {
     fn capabilities(&self) -> SourceCapabilities {
@@ -70,33 +98,15 @@ impl StreamSource for WebSocketInput {
             .socket
             .as_mut()
             .ok_or_else(|| input_error("the source is closed"))?;
-        while let Some(message) = socket.next().await {
-            let payload = match message.map_err(|_| input_error("frame receive failed"))? {
-                Message::Binary(payload) => payload,
-                Message::Text(payload) => payload.into(),
-                Message::Close(_) => return Ok(None),
-                _ => continue,
-            };
-            let mut reader = ReaderBuilder::new(self.schema.clone())
-                .with_batch_size(MAX_ROWS + 1)
-                .build(std::io::Cursor::new(payload))
-                .map_err(|_| input_error("cannot start NDJSON decode"))?;
-            let record = reader
-                .next()
-                .ok_or_else(|| input_error("expected a nonempty NDJSON frame"))?
-                .map_err(|_| input_error("invalid NDJSON for the fixed schema"))?;
-            if record.num_rows() > MAX_ROWS {
-                return Err(input_error("NDJSON frame exceeds the row limit"));
-            }
-            let batch = Batch::table(vec![record], BatchMetadata::default())?;
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .ok_or_else(|| input_error("frame sequence exhausted"))?;
-            let cursor = Cursor::unbound(self.sequence.to_be_bytes().to_vec(), JsonMap::new())?;
-            return Ok(Some(SourceEvent::Data { batch, cursor }));
-        }
-        Ok(None)
+        let Some(batch) = read_batch(socket, &self.schema).await? else {
+            return Ok(None);
+        };
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| input_error("frame sequence exhausted"))?;
+        let cursor = Cursor::unbound(self.sequence.to_be_bytes().to_vec(), JsonMap::new())?;
+        Ok(Some(SourceEvent::Data { batch, cursor }))
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -135,12 +145,8 @@ impl StreamSink for NdjsonOutput {
     }
 }
 
-fn runner(endpoint: String) -> Result<StreamingRunner> {
-    let fields: Vec<_> = ["id", "k", "x"]
-        .into_iter()
-        .map(|name| Field::new(name, DataType::Int64, true))
-        .collect();
-    let input = Port::new("input", BatchKind::Table, true, Some(fields.clone()))?;
+fn projection(fields: &[Field]) -> Result<ExpressionOperator> {
+    let input = Port::new("input", BatchKind::Table, true, Some(fields.to_vec()))?;
     let output = Port::new(
         "output",
         BatchKind::Table,
@@ -150,14 +156,22 @@ fn runner(endpoint: String) -> Result<StreamingRunner> {
             Field::new("y", DataType::Int64, true),
         ]),
     )?;
-    let operator = ExpressionOperator::new(
+    ExpressionOperator::new(
         "projection",
         "",
         vec!["id".to_owned(), "x * 2 + 1 AS y".to_owned()],
         Some("k < 8".to_owned()),
         vec![],
     )?
-    .with_ports(input, output)?;
+    .with_ports(input, output)
+}
+
+fn runner(endpoint: String) -> Result<StreamingRunner> {
+    let fields: Vec<_> = ["id", "k", "x"]
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Int64, true))
+        .collect();
+    let operator = projection(&fields)?;
     let plan = PipelineBuilder::new("native-ndjson-poc")?
         .add_node("projection", Box::new(operator))?
         .compile_stream(
