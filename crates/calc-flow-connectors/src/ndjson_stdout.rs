@@ -205,7 +205,12 @@ mod tests {
     async fn a_full_pipe_waits_and_can_be_cancelled() {
         let (mut writer, mut reader) = tokio::net::unix::pipe::pipe().unwrap();
         let block = [b'0'; 4096];
-        while writer.try_write(&block).is_ok() {}
+        write_pipe(&mut writer, &block).await.unwrap();
+        while let Ok(result) =
+            tokio::time::timeout(Duration::from_millis(20), write_pipe(&mut writer, &block)).await
+        {
+            result.unwrap();
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(20), write_pipe(&mut writer, b"7"))
                 .await
