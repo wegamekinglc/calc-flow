@@ -610,6 +610,10 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertEqual(workflow.count("name: Download core distributions"), 1)
 
     def test_ci_runs_repository_contracts_and_python_examples(self) -> None:
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        dev = pyproject.split("dev = [\n", 1)[1].split("]\n", 1)[0]
+        self.assertIn('"pytest-benchmark>=5.2"', dev)
+
         workflow = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
         lint = workflow.split("  lint-and-test:\n", 1)[1].split("  package:\n", 1)[0]
         marker = "      - name: Test repository contracts and examples\n"
