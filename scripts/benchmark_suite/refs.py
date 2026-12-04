@@ -84,7 +84,9 @@ def _implicit_baseline(event: str, head: str) -> tuple[str, str, str, str]:
     # visible until it is fixed or a release is cut deliberately. The Rust
     # shard compiles the candidate bench file against the baseline source, so
     # it keeps the first parent: a release checkout predates bench-file APIs
-    # the candidate harness imports.
+    # the candidate harness imports. The cross-section order shard shares
+    # that wheel so it can pair against the optimized implementation before
+    # the next release.
     if event == "schedule" or (
         event == "workflow_dispatch"
         and os.environ.get("BENCHMARK_SCHEDULED_BASELINE") == "true"

@@ -84,14 +84,19 @@ class WarmCase:
             self.loop.close()
 
 
-def prepare_case(case: dict, root: Path):
-    from benchmarks.engine_comparison import EngineCase
-
-    match case["family"]:
+def _create_case(case: dict, root: Path):
+    family = case["family"]
+    match family:
         case "warm":
             factory = WarmCase
         case "engines":
+            from benchmarks.engine_comparison import EngineCase
+
             factory = EngineCase
+        case "cross-section-order":
+            from benchmarks.engine_cross_section import CrossSectionOrderCase
+
+            factory = CrossSectionOrderCase
         case "report-operators":
             from benchmarks.report_operator_measure import ReportOperatorCase
 
@@ -104,21 +109,31 @@ def prepare_case(case: dict, root: Path):
             from benchmarks.join_asof_acceptance import AcceptanceEngineCase
 
             factory = AcceptanceEngineCase
+        case _:
+            factory = _diagnostic_factory(family)
+    return factory(case, root)
+
+
+def _diagnostic_factory(family: str):
+    match family:
         case "engine-diagnostic":
             from benchmarks.performance_diagnostics import EngineDiagnosticCase
 
-            factory = EngineDiagnosticCase
+            return EngineDiagnosticCase
         case "sql-diagnostic":
             from benchmarks.performance_diagnostics import SqlDiagnosticCase
 
-            factory = SqlDiagnosticCase
+            return SqlDiagnosticCase
         case "native-diagnostic":
             from benchmarks.performance_diagnostics import NativeDiagnosticCase
 
-            factory = NativeDiagnosticCase
+            return NativeDiagnosticCase
         case _:
             raise ValueError("unsupported benchmark family")
-    active = factory(case, root)
+
+
+def prepare_case(case: dict, root: Path):
+    active = _create_case(case, root)
     try:
         warmup = active.sample()
     except BaseException as error:

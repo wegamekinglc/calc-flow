@@ -198,6 +198,7 @@ def summarize(args: argparse.Namespace) -> int:
                 "errors": result.errors,
                 "evidence_errors": result.evidence_errors,
                 "regressions": result.regressions,
+                "resource_errors": result.resource_errors,
             },
             indent=2,
             allow_nan=False,

@@ -35,15 +35,24 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             encoding="utf-8"
         )
         recovery = workflow.split("  suite-recovery:\n", 1)[1]
+        self.assertIn(
+            "name: benchmark-release-${{ inputs.shard == 'cross-section-order' "
+            "&& 'rust-baseline' || 'baseline' }}-${{ inputs.release_run_id }}-"
+            "${{ inputs.release_run_attempt }}",
+            recovery,
+        )
+        self.assertIn(
+            "name: benchmark-release-candidate-"
+            "${{ inputs.release_run_id }}-${{ inputs.release_run_attempt }}",
+            recovery,
+        )
         for side in ("baseline", "candidate"):
-            self.assertIn(
-                f"name: benchmark-release-{side}-"
-                "${{ inputs.release_run_id }}-${{ inputs.release_run_attempt }}",
-                recovery,
-            )
             self.assertIn(f"--{side} target/releases/{side}/release.json", recovery)
         self.assertIn("ref: ${{ inputs.candidate_sha }}", recovery)
         self.assertIn("ref: ${{ inputs.baseline_sha }}", recovery)
+        self.assertIn(
+            'if manifest["git_sha"] != expected or actual != expected:', recovery
+        )
         self.assertIn("--baseline-source target/base", recovery)
         self.assertIn('--shard "$BENCHMARK_SHARD"', recovery)
         self.assertIn("--require-hashes benchmarks/requirements.lock", recovery)
@@ -421,32 +430,6 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "github.event.pull_request.base.sha || github.event.before }}",
             refs,
         )
-        build = suite.split("  build:\n", 1)[1].split("  suite:\n", 1)[0]
-        self.assertIn("side: [baseline, candidate, rust-baseline]", build)
-        self.assertIn(
-            "ref: ${{ matrix.side == 'baseline' && needs.prepare.outputs.base "
-            "|| matrix.side == 'rust-baseline' && needs.prepare.outputs.rust_base "
-            "|| needs.prepare.outputs.head }}",
-            build,
-        )
-        measured = suite.split("  suite:\n", 1)[1].split("  summary:\n", 1)[0]
-        # The Rust shard compiles the candidate bench file against the baseline
-        # source, so it stays on the first parent even when engines compare
-        # against a release; every other family keeps the release baseline.
-        self.assertIn(
-            "ref: ${{ matrix.family == 'rust' && needs.prepare.outputs.rust_base "
-            "|| needs.prepare.outputs.base }}",
-            measured,
-        )
-        self.assertIn("if: matrix.family != 'rust'", measured)
-        self.assertIn(
-            "name: benchmark-release-baseline-${{ github.run_id }}-", measured
-        )
-        self.assertIn("if: matrix.family == 'rust'", measured)
-        self.assertIn(
-            "name: benchmark-release-rust-baseline-${{ github.run_id }}-", measured
-        )
-        self.assertIn("path: target/releases/baseline", measured)
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn(
             "BASELINE_KIND: ${{ needs.prepare.outputs.baseline_kind }}", summary
@@ -462,6 +445,41 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             summary,
         )
         self.assertIn('--expected-rust-base "$EXPECTED_RUST_BASE"', summary)
+
+    def test_scheduled_shards_measure_against_the_selected_baseline(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        build = suite.split("  build:\n", 1)[1].split("  suite:\n", 1)[0]
+        self.assertIn("side: [baseline, candidate, rust-baseline]", build)
+        self.assertIn(
+            "ref: ${{ matrix.side == 'baseline' && needs.prepare.outputs.base "
+            "|| matrix.side == 'rust-baseline' && needs.prepare.outputs.rust_base "
+            "|| needs.prepare.outputs.head }}",
+            build,
+        )
+        measured = suite.split("  suite:\n", 1)[1].split("  summary:\n", 1)[0]
+        # Only Rust and cross-section order use the first-parent baseline.
+        first_parent = (
+            "matrix.family == 'rust' || matrix.family == 'cross-section-order'"
+        )
+        release = "matrix.family != 'rust' && matrix.family != 'cross-section-order'"
+        self.assertIn(
+            f"ref: ${{{{ ({first_parent}) && needs.prepare.outputs.rust_base "
+            "|| needs.prepare.outputs.base }}",
+            measured,
+        )
+        self.assertIn(
+            f"if: {release}\n        with:\n"
+            "          name: benchmark-release-baseline-${{ github.run_id }}-",
+            measured,
+        )
+        self.assertIn(
+            f"if: {first_parent}\n        with:\n"
+            "          name: benchmark-release-rust-baseline-${{ github.run_id }}-",
+            measured,
+        )
+        self.assertIn("path: target/releases/baseline", measured)
 
     def test_measurements_use_release_wheels_and_exact_base_head(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

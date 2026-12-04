@@ -13,6 +13,7 @@ from benchmarks.report_operator_cases import (
 )
 from scripts.benchmark_suite.catalog import (
     CONTRACT,
+    CROSS_SECTION_FAMILY,
     POLARS_ENGINE,
     STREAM_EVIDENCE_FIELDS,
     THREADS,
@@ -22,6 +23,7 @@ from scripts.benchmark_suite.catalog import (
     shard_cases,
     worker_thread_count,
 )
+from scripts.benchmark_suite.cross_section import validate_cross_section_sample
 from scripts.benchmark_suite.diagnostics import observe, persist
 from scripts.benchmark_suite.process import ROOT, Worker, install
 from scripts.benchmark_suite.provenance import harness_sha256
@@ -143,6 +145,7 @@ async def _prepare(workers: dict, releases: dict, case: dict, contexts: dict) ->
         validate_sample(response["warmup"])
         validate_stream_sample(case, response["warmup"])
         validate_report_operator_sample(case, response["warmup"])
+        validate_cross_section_sample(case, response["warmup"])
     if "baseline" in identities and identities["baseline"] != identities["candidate"]:
         raise ValueError("base/head machine, dependency or thread fingerprints differ")
     return identities["candidate"]
@@ -164,6 +167,7 @@ async def _samples(workers: dict, case: dict, contexts: dict, root: Path) -> dic
             validate_sample(sample)
             validate_stream_sample(case, sample)
             validate_report_operator_sample(case, sample)
+            validate_cross_section_sample(case, sample)
             collected[side].append(sample)
             persist(
                 root / "partial.json",
@@ -337,7 +341,9 @@ async def measure_shard(
     workers_by_side = {
         side: (
             site,
-            ROOT if shard["family"] in ("engines", SHARD_FAMILY) else sources[side],
+            ROOT
+            if shard["family"] in ("engines", SHARD_FAMILY, CROSS_SECTION_FAMILY)
+            else sources[side],
         )
         for side, site in sites.items()
     }
