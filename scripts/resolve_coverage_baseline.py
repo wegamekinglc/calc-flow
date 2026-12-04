@@ -336,11 +336,11 @@ def _coverage_artifacts(repository: str, run: dict, jobs: dict) -> dict:
     return result
 
 
-def _equivalent_candidate(repository: str, base_sha: str, tree: str) -> dict:
+def _equivalent_candidate(repository: str, base_sha: str, tree: str) -> dict | None:
     pull = _merged_pull(repository, base_sha)
     head = pull["head"]["sha"]
     if _tree(repository, head) != tree:
-        raise ValueError("merged PR head full tree differs from the base")
+        return None
     statuses = _latest_statuses(repository, head)
     if _flag_statuses(statuses).keys() != FLAGS:
         raise ValueError("candidate measurement must contain both flags")
@@ -439,6 +439,12 @@ def resolve(repository: str, base_sha: str) -> dict:
         return {**result, "origin": "default_complete_flags", "base_report": report}
     tree = _tree(repository, base_sha)
     candidate = _equivalent_candidate(repository, base_sha, tree)
+    if candidate is None:
+        return {
+            **result,
+            "origin": "default_incompatible_merge_tree",
+            "source_tree": tree,
+        }
     return {
         **result,
         "origin": "equivalent_merged_pr",

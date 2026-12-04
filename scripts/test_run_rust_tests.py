@@ -655,6 +655,22 @@ class WindowsCheckpointSoakIsolationTests(unittest.TestCase):
     def test_windows_parallel_suite_defers_all_checkpoint_soak_cases(self) -> None:
         self.assertIn(f"--lib-skip {WINDOWS_SOAK_FILTER}", self._rust_tests_job())
 
+    def test_windows_separates_compilation_from_test_execution(self) -> None:
+        job = self._rust_tests_job()
+        compile_step = job.split("      - name: Compile Rust tests\n", 1)[1].split(
+            "      - name: Run Rust tests\n", 1
+        )[0]
+        run_step = job.split("      - name: Run Rust tests\n", 1)[1].split(
+            "      - name:", 1
+        )[0]
+
+        self.assertIn("timeout-minutes: 120", job)
+        self.assertIn("timeout-minutes: 45", compile_step)
+        self.assertIn("run: python scripts/run_rust_tests.py --no-run", compile_step)
+        self.assertIn("timeout-minutes: 30", run_step)
+        self.assertIn("--python-stress-runs 1", run_step)
+        self.assertNotIn("--no-run", run_step)
+
     def test_windows_runs_every_deferred_checkpoint_regression_serially(self) -> None:
         job = self._rust_tests_job()
         parallel, serial = job.split(

@@ -46,6 +46,10 @@ fn http_config_parses_and_defaults_tls_on() {
 fn http_url_and_auth_only_from_secrets() {
     struct OneUrl;
     impl calc_flow::SecretResolver for OneUrl {
+        fn has_reference(&self, reference: &calc_flow::SecretReference) -> Option<bool> {
+            Some(matches!(reference.key.as_str(), "HTTP_URL" | "HTTP_AUTH"))
+        }
+
         fn resolve(
             &self,
             reference: &calc_flow::SecretReference,
@@ -83,6 +87,36 @@ fn http_url_and_auth_only_from_secrets() {
 
     let none = resolve_auth_header(&OneUrl, "ABSENT").expect("absent auth is optional");
     assert!(none.is_none());
+}
+
+#[test]
+fn http_unresolved_auth_reference_never_downgrades_to_anonymous() {
+    struct UnresolvedAuth(Option<bool>);
+
+    impl calc_flow::SecretResolver for UnresolvedAuth {
+        fn has_reference(&self, _reference: &calc_flow::SecretReference) -> Option<bool> {
+            self.0
+        }
+
+        fn resolve(
+            &self,
+            reference: &calc_flow::SecretReference,
+        ) -> calc_flow::Result<calc_flow::SecretHandle> {
+            Err(calc_flow::CalcFlowError::NotFound {
+                resource: "secret".into(),
+                key: reference.key.clone(),
+            })
+        }
+    }
+
+    for presence in [Some(true), None] {
+        let error = resolve_auth_header(&UnresolvedAuth(presence), "authorization")
+            .expect_err("a declared or ambiguous auth reference must fail closed");
+        assert!(
+            error.to_string().contains("could not be resolved"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -361,6 +395,10 @@ async fn websocket_drop_oldest_is_bounded_and_observable() {
 struct Endpoint(String);
 
 impl calc_flow::SecretResolver for Endpoint {
+    fn has_reference(&self, reference: &calc_flow::SecretReference) -> Option<bool> {
+        Some(reference.key == "url")
+    }
+
     fn resolve(
         &self,
         reference: &calc_flow::SecretReference,

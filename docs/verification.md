@@ -79,9 +79,11 @@ match the run, head, and repository and have been created during its successful
 job. This accepts successful jobs carried forward by a rerun, whose original
 execution timestamps remain in GitHub's latest-attempt job records. Both
 uploads use that verified comparison SHA; earlier failed attempts remain in the
-run history. CI retains the run, attempt, jobs, and artifact provenance. An
-unverifiable partial base blocks CI. Complete bases and absent reports keep the
-default comparison, and coverage thresholds remain unchanged.
+run history. CI retains the run, attempt, jobs, and artifact provenance. A merge
+commit whose PR head has a different full tree uses the default comparison
+instead of relabeling that PR's measurement or blocking CI. Other unverifiable
+partial bases block CI. Complete bases and absent reports keep the default
+comparison, and coverage thresholds remain unchanged.
 
 After checks, confirm generated contracts and whitespace:
 

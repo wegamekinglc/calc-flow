@@ -401,13 +401,22 @@ class EquivalentMeasurementTests(unittest.TestCase):
         self.assertEqual(candidate["report"]["build"]["commit_sha"], MEASUREMENT)
         self.assertEqual((github, reports), before)
 
-    def test_head_or_synthetic_measurement_tree_difference_is_rejected(self) -> None:
-        for sha in (HEAD, MEASUREMENT):
-            with self.subTest(sha=sha):
-                github, reports = _fixture()
-                github[f"{PREFIX}/git/commits/{sha}"][0]["tree"]["sha"] = "e" * 40
-                with self.assertRaisesRegex(ValueError, "tree"):
-                    _resolve_fixture(github, reports)
+    def test_different_pr_tree_uses_the_default_baseline(self) -> None:
+        github, reports = _fixture()
+        github[f"{PREFIX}/git/commits/{HEAD}"][0]["tree"]["sha"] = "e" * 40
+
+        result = _resolve_fixture(github, reports)
+
+        self.assertEqual(result["origin"], "default_incompatible_merge_tree")
+        self.assertEqual(result["compare_sha"], "")
+        self.assertEqual(result["source_tree"], TREE)
+        self.assertNotIn("candidate", result)
+
+    def test_synthetic_measurement_tree_difference_is_rejected(self) -> None:
+        github, reports = _fixture()
+        github[f"{PREFIX}/git/commits/{MEASUREMENT}"][0]["tree"]["sha"] = "e" * 40
+        with self.assertRaisesRegex(ValueError, "tree"):
+            _resolve_fixture(github, reports)
 
     def test_partial_base_existing_failure_cannot_find_an_alias(self) -> None:
         github, reports = _fixture()

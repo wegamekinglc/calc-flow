@@ -609,6 +609,24 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertIn("name: python-distributions", package)
         self.assertEqual(workflow.count("name: Download core distributions"), 1)
 
+    def test_ci_runs_repository_contracts_and_python_examples(self) -> None:
+        workflow = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
+        lint = workflow.split("  lint-and-test:\n", 1)[1].split("  package:\n", 1)[0]
+        marker = "      - name: Test repository contracts and examples\n"
+        examples = lint.split(marker, 1)[1].split("      - name:", 1)[0]
+
+        for path in (
+            "tests/test_benchmark_support.py",
+            "tests/test_v1_contract_fixtures.py",
+        ):
+            self.assertIn(path, examples)
+        self.assertIn("pytest -q", examples)
+        self.assertIn("JAX_PLATFORMS=cpu", examples)
+        self.assertIn("scripts/run_examples.py --surface python", examples)
+        self.assertLess(
+            lint.index("uv pip install"), lint.index("scripts/run_examples.py")
+        )
+
     def test_ci_executes_script_unit_tests(self) -> None:
         windows_test = (
             "scripts.test_run_rust_tests.RustTestHarnessTests."

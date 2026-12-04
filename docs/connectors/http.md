@@ -86,7 +86,9 @@ secret. The Python example uses this source binding:
 ```
 
 Add a named secret reference in the `authorization` slot when the endpoint
-needs an Authorization header. Bounded polling options also include
+needs an Authorization header. If a declared reference cannot be resolved, or
+the resolver cannot establish whether it was declared, opening fails instead of
+sending an anonymous request. Bounded polling options also include
 `retry_backoff_ms`. TLS verification is enabled unless `insecure` is
 explicitly true.
 
