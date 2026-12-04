@@ -9,7 +9,12 @@ from benchmarks import report_operator_cases as report_operators
 
 ROW_SCALES = tuple(10**power for power in range(1, 8))
 LEGACY_SCALES = ("overhead", "small", "standard", "nightly")
-CATALOG_FAMILIES = frozenset(("engines", "warm", report_operators.SHARD_FAMILY))
+CROSS_SECTION_FAMILY = "cross-section-order"
+CROSS_SECTION_ROWS = 1_280_000
+FIRST_PARENT_FAMILIES = frozenset(("rust", CROSS_SECTION_FAMILY))
+CATALOG_FAMILIES = frozenset(
+    ("engines", "warm", report_operators.SHARD_FAMILY, CROSS_SECTION_FAMILY)
+)
 SQL_CASES = (
     "projection",
     "filter",
@@ -218,6 +223,8 @@ def comparison_kind(case: dict, baseline_ids: frozenset[str] | None) -> str:
     source is unavailable and every paired case keeps the interleaved gate.
     """
 
+    if case.get("family") == CROSS_SECTION_FAMILY:
+        return "interleaved"
     if not case["backend"].startswith("calc-flow"):
         return "external"
     if baseline_ids is None:
@@ -359,6 +366,11 @@ def shards() -> list[dict]:
             "family": report_operators.SHARD_FAMILY,
             "rows": report_operators.SCHEDULED_ROWS,
         },
+        {
+            "id": CROSS_SECTION_FAMILY,
+            "family": CROSS_SECTION_FAMILY,
+            "rows": CROSS_SECTION_ROWS,
+        },
         *({"id": family, "family": family} for family in ("rust", "lifecycle")),
     ]
 
@@ -371,6 +383,19 @@ def get_shard(identifier: str) -> dict:
 
 
 def shard_cases(shard: dict) -> list[dict]:
+    if shard["family"] == CROSS_SECTION_FAMILY:
+        return [
+            {
+                "id": f"{CROSS_SECTION_FAMILY}/{CROSS_SECTION_ROWS}/{ordering}",
+                "family": CROSS_SECTION_FAMILY,
+                "backend": "calc-flow-stream",
+                "scenario": "cs_mean",
+                "ordering": ordering,
+                "rows": CROSS_SECTION_ROWS,
+                "scope": "prepared-arrow-to-drained-arrow-v1",
+            }
+            for ordering in ("canonical", "disordered")
+        ]
     if shard["family"] == report_operators.SHARD_FAMILY:
         return report_operator_cases()
     if shard["family"] == "engines":
@@ -762,7 +787,7 @@ def baseline_case_ids(
 ) -> frozenset[str] | None:
     """Resolve the baseline catalog's case ids for one shard family."""
 
-    if baseline_source is None:
+    if baseline_source is None or shard["family"] == CROSS_SECTION_FAMILY:
         return None
     if shard["family"] == report_operators.SHARD_FAMILY:
         return _baseline_report_operator_ids(baseline_source)

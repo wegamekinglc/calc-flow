@@ -7,6 +7,7 @@ import re
 from scripts.benchmark_suite.catalog import (
     CATALOG_FAMILIES,
     CONTRACT,
+    FIRST_PARENT_FAMILIES,
     POLARS_ENGINE,
     comparison_kind,
     get_shard,
@@ -14,6 +15,7 @@ from scripts.benchmark_suite.catalog import (
     shard_cases,
     worker_thread_count,
 )
+from scripts.benchmark_suite.cross_section import validate_cross_section_sample
 from scripts.benchmark_suite.dependency_migrations import validate_dependency_migrations
 from scripts.benchmark_suite.measure import (
     validate_report_operator_sample,
@@ -80,6 +82,7 @@ def _validate_round(case: dict, evidence: dict, releases: dict) -> None:
         for sample in samples:
             validate_stream_sample(case, sample)
             validate_report_operator_sample(case, sample)
+            validate_cross_section_sample(case, sample)
     if case["family"] == "warm":
         _validate_cursors(case, evidence)
 
@@ -161,10 +164,11 @@ def validate_fragment(
     shard = validate_shape(report)
     if report["contract"] != CONTRACT or shard != report["shard"]:
         raise ValueError("report contract or shard differs from the current catalog")
-    # The Rust shard keeps the first-parent baseline while every other family
-    # anchors at the resolved release baseline.
+    # Rust and cross-section order share the resolved first-parent baseline.
     expected = (
-        rust_base if rust_base is not None and shard["family"] == "rust" else base
+        rust_base
+        if rust_base is not None and shard["family"] in FIRST_PARENT_FAMILIES
+        else base
     )
     validate_releases(report["releases"], expected, head)
     if report["harness_sha256"] != harness_sha256():

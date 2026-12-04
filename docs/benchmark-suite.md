@@ -32,6 +32,7 @@ On this page:
 - [Native Array interfaces](#native-array-interfaces)
 - [Inputs, correctness and timing boundaries](#inputs-correctness-and-timing-boundaries)
 - [Streaming operator examples](#streaming-operator-examples)
+- [Single-batch cross-section order](#single-batch-cross-section-order)
 - [Report operator comparisons](#report-operator-comparisons)
 - [ASOF settlement measurements](#asof-settlement-measurements)
 - [Join materialization measurements](#join-materialization-measurements)
@@ -74,7 +75,7 @@ scheduled inventory or its verdict calculation.
 ## Complete inventory
 
 The catalog is executable: `python -m scripts.benchmark_suite catalog` emits
-the same 21 shards consumed by the scheduled and manual suite. The Python
+the same 22 shards consumed by the scheduled and manual suite. The Python
 matrix includes overhead, small, standard and nightly scales.
 The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
@@ -100,6 +101,7 @@ no run has restored them for 24 hours since. Preview a cleanup with
 | Python           | Overhead 1k, small 10k, standard 100k, nightly 1M   | All collected non-lifecycle pytest benchmarks             |
 | Engines          | 10, 100, 1k, 10k, 100k, 1M, 10M rows                | 115 through 10k, 131 at 100k and 1M, 106 at 10M           |
 | Report operators | 64k rows, 64 entities, 100 ticks per stream chunk   | 60 Batch, 60 Streaming, 58 Finance-Python                 |
+| Cross-section    | 1,280,000 rows, 64 entities, one data event         | Exact-time mean with canonical and disordered ties        |
 | Warm streaming   | 10, 100, 1k, 10k, 100k, 1M, 10M history, append 64  | SMA(20), SMA(5) minus SMA(20)                             |
 | Warm append      | History 1M, append 1, 4, 16, 64, 640, 6,400, 64,000 | Both indicators, with append 64 shared with depth tests   |
 | Rust             | Every `[[bench]]` target in the core crate          | Core, allocation, state/window, Join/ASOF, SQL/DataFusion |
@@ -112,7 +114,8 @@ cross-section mean. The Rust `stream_union` target measures native Union
 forwarding.
 
 There are 828 engine cases including configured stream variants, 178 report
-operator cases and 26 warm cases, in addition to dynamically discovered cases.
+operator cases, two cross-section order cases and 26 warm cases, in addition
+to dynamically discovered cases.
 Warm cases use one entity to support one-row appends.
 Compare measurements only when entity count, history depth, append size,
 and timing boundaries match.
@@ -419,6 +422,35 @@ convenience defaults, without checkpoints. Inputs cap at 20,000
 rows. Existing compiled-plan and direct `Program.stream` case identities and
 timing boundaries remain unchanged.
 
+## Single-batch cross-section order
+
+The scheduled `cross-section-order` shard runs two exact-time mean cases,
+`canonical` and `disordered`. Both use a single 1,280,000-row Arrow record
+batch with 64 symbols at each of 20,000 increasing timestamps. The canonical
+input is ordered by `(event_time, symbol, sequence)`. The disordered input
+exchanges `S000` and `S001` within each timestamp while keeping timestamps,
+sequence values and prices in place. Each sample delivers one source data
+event through an owned `Program.stream` job with checkpointing disabled.
+
+The execution timer starts with the Arrow input prepared. It includes
+planning, job startup, output materialization and job closure. Each sample
+runs in a fresh Linux worker. After preparing the input, the worker resets
+`VmHWM` and records the starting RSS. The peak RSS covers execution through
+the completed Arrow output. The worker checks the output schema and all
+rows in canonical order. An independent mean oracle checks every value with
+an absolute tolerance of `1e-10`. The SHA-256 of the actual output arrays
+must match across both wheels and both rounds.
+Fixture setup and oracle validation occur outside the timing and peak window.
+Execution RSS growth is peak RSS minus starting RSS.
+
+Both sealed wheels use the candidate's harness. Time and peak RSS each use
+the [two-round paired regression rule](#revision-comparisons-and-regression-gate)
+with ten alternating pairs per round and a +5% threshold. Every candidate
+sample must also keep execution RSS growth at or below 256 MiB. The shard
+reuses the `rust-baseline` wheel built from the head's first parent, or from an
+explicit baseline SHA when supplied. To recover this shard with
+`suite-recovery`, supply the source run's baseline SHA for this shard.
+
 ## Report operator comparisons
 
 The scheduled `report-operators-64000` shard covers all 60 individual operator
@@ -681,21 +713,19 @@ select `scheduled_baseline` or run
 `gh workflow run benchmark-suite.yml --ref main -f scheduled_baseline=true`.
 There is no silent fallback to a different successful run or debug wheel.
 
-The Rust family is the exception: it builds and validates against the first
-parent — the explicit SHA when one is supplied — even on scheduled runs,
-because its sealed harness compiles the candidate bench file against the
-baseline source, and the current bench file exercises `benchmark-internals`
-APIs that older release sources do not provide. The wheel-build matrix
-therefore includes a third `rust-baseline` side with its own cache key and
-artifacts; the Rust family downloads that wheel as its baseline while every
-other family downloads the resolved baseline wheel.
+The Rust and cross-section order shards use the first parent on scheduled
+runs and honor an explicit baseline SHA. The Rust harness compiles the
+candidate bench file against the baseline source with current
+`benchmark-internals` APIs. Its `rust-baseline` build has a separate cache key
+and sealed artifacts, which the cross-section order shard reuses. The other
+shards use the resolved default baseline wheel.
 
 The complete report header records the resolved provenance as
 `Baseline: release <tag> (<sha>)`, `Baseline: first parent (<sha>)`, or
-`Baseline: explicit (<sha>)`, plus a `Rust shard baseline: <description>`
-line only when the Rust baseline differs. Invalid or missing provenance
-renders `Baseline: unresolved` (or `Rust shard baseline: unresolved`) and
-fails the gate closed.
+`Baseline: explicit (<sha>)`. When the first-parent baseline differs,
+the header adds `Rust and cross-section order baseline: <description>`.
+Invalid or missing provenance displays `unresolved` in the corresponding
+line and fails the gate.
 
 For every Calc Flow engine/warm case:
 
@@ -1151,10 +1181,12 @@ FINANCE_PYTHON_PYTHON=target/finance-python-venv/bin/python \
 ```
 
 The example pairs against the head's first parent, which matches manual
-dispatch defaults and the Rust shard. Scheduled runs and dispatches with
-`scheduled_baseline=true` pair their engine/warm shards
-against the newest reachable `calc-flow-python-v*` release tag, so check that
-tag out as `target/base` to reproduce them.
+dispatch defaults and the baseline for the Rust and cross-section order
+shards. To run the cross-section order comparison locally, use
+`--shard cross-section-order` and omit the Finance-Python environment
+setting. Scheduled runs and dispatches with `scheduled_baseline=true` pair
+their engine/warm shards against the newest reachable `calc-flow-python-v*`
+release tag, so check that tag out as `target/base` to reproduce them.
 
 Run every emitted catalog shard to reproduce the complete benchmark gate. A single
 shard's own `summary.md` is useful locally; the complete summarizer deliberately

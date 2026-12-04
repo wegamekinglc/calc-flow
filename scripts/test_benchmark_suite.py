@@ -15,7 +15,12 @@ from scripts.benchmark_suite.catalog import (
     shards,
 )
 from scripts.benchmark_suite.legacy import _fingerprint_problem, combine_blocks
-from scripts.benchmark_suite.report import comparison, render_report, validate_shards
+from scripts.benchmark_suite.report import (
+    build_report,
+    comparison,
+    render_report,
+    validate_shards,
+)
 
 
 def measured_case(**changes):
@@ -33,6 +38,46 @@ def measured_case(**changes):
         "correctness": True,
         **changes,
     }
+
+
+def cross_section_case(base_peak: int = 200, candidate_peak: int = 200) -> dict:
+    def samples(peak: int) -> list[dict]:
+        return [
+            {
+                "seconds": 1.0,
+                "source_batches": 1,
+                "rss_before_bytes": 128 << 20,
+                "rss_peak_bytes": peak << 20,
+                "correctness": {
+                    "passed": True,
+                    "rows": 1_280_000,
+                    "output_sha256": (
+                        "508bdf938fad6ddef2d6829fef88ef549209c5b475fb97f8d142056ae2663570"
+                    ),
+                },
+            }
+            for _ in range(10)
+        ]
+
+    return measured_case(
+        id="cross-section-order/1280000/disordered",
+        family="cross-section-order",
+        backend="calc-flow-stream",
+        scenario="cs_mean",
+        scope="prepared-arrow-to-drained-arrow-v1",
+        rows=1_280_000,
+        ordering="disordered",
+        candidate=[[1.0] * 10 for _ in range(2)],
+        evidence=[
+            {
+                "samples": {
+                    "baseline": samples(base_peak),
+                    "candidate": samples(candidate_peak),
+                }
+            }
+            for _ in range(2)
+        ],
+    )
 
 
 class BenchmarkSuiteTests(unittest.TestCase):
@@ -422,7 +467,63 @@ class BenchmarkSuiteTests(unittest.TestCase):
             <= {s["family"] for s in matrix}
         )
         self.assertEqual(len(matrix), len({s["id"] for s in matrix}))
-        self.assertEqual(len(matrix), 21)
+        self.assertEqual(len(matrix), 22)
+
+    def test_cross_section_order_shard_keeps_two_fixed_paired_cases(self):
+        shard = catalog.get_shard("cross-section-order")
+        cases = catalog.shard_cases(shard)
+        self.assertEqual(len(cases), 2)
+        self.assertEqual(
+            {case["ordering"] for case in cases}, {"canonical", "disordered"}
+        )
+        self.assertEqual({case["rows"] for case in cases}, {1_280_000})
+        self.assertEqual(
+            {case["scope"] for case in cases}, {"prepared-arrow-to-drained-arrow-v1"}
+        )
+        self.assertTrue(
+            all(
+                catalog.comparison_kind(case, frozenset()) == "interleaved"
+                for case in cases
+            )
+        )
+
+    def test_cross_section_peak_rss_regression_blocks_even_with_flat_time(self):
+        case = cross_section_case(candidate_peak=220)
+        result = comparison(case)
+        self.assertEqual(result["verdict"], "no-confirmed-regression")
+        self.assertEqual(result["rss"]["verdict"], "regression")
+        report = build_report([case], [])
+        self.assertEqual(report.regressions, [f"{case['id']} (peak RSS)"])
+        self.assertIn("Cross-section peak RSS", report.markdown)
+        self.assertFalse(report.evidence_errors)
+
+    def test_cross_section_growth_cap_blocks_even_with_flat_paired_rss(self):
+        case = cross_section_case(base_peak=400, candidate_peak=400)
+        self.assertEqual(comparison(case)["rss"]["verdict"], "no-confirmed-regression")
+        report = build_report([case], [])
+        self.assertFalse(report.regressions)
+        self.assertFalse(report.evidence_errors)
+        self.assertRegex(report.errors[0], "execution RSS growth.*256 MiB")
+
+    def test_cross_section_rejects_invalid_sample_evidence(self):
+        for key, invalid in (("rss_peak_bytes", True), ("source_batches", 2)):
+            with self.subTest(key=key):
+                case = cross_section_case()
+                case["evidence"][1]["samples"]["candidate"][0][key] = invalid
+                self.assertTrue(build_report([case], []).evidence_errors)
+
+    def test_cross_section_compares_live_output_digests_across_wheels(self):
+        case = cross_section_case()
+        for round_ in case["evidence"]:
+            for samples in round_["samples"].values():
+                for sample in samples:
+                    sample["correctness"]["output_sha256"] = "b" * 64
+        self.assertFalse(build_report([case], []).errors)
+        sample = case["evidence"][1]["samples"]["candidate"][0]
+        sample["correctness"]["output_sha256"] = "c" * 64
+        self.assertRegex(
+            build_report([case], []).evidence_errors[0], "output digests differ"
+        )
 
     def test_report_operators_extend_one_bounded_third_party_shard(self):
         shard = catalog.get_shard("report-operators-64000")
@@ -841,7 +942,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 "",
                 f"Baseline: {baseline}",
                 "",
-                f"Rust shard baseline: {rust}",
+                f"Rust and cross-section order baseline: {rust}",
                 "",
             ],
         )
@@ -849,7 +950,9 @@ class BenchmarkSuiteTests(unittest.TestCase):
         without_rust = render_report(
             [measured_case()], [], baseline=baseline
         ).splitlines()
-        self.assertNotIn("Rust shard baseline:", "\n".join(without_rust))
+        self.assertNotIn(
+            "Rust and cross-section order baseline:", "\n".join(without_rust)
+        )
 
     def test_hosted_warm_samples_do_not_confirm_minimum_only_slowdowns(self):
         # Unmodified seconds from run 33980036723, head 7d79fed, identical native

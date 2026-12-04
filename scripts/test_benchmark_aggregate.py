@@ -33,8 +33,8 @@ BASE, HEAD, RUST = "a" * 40, "b" * 40, "c" * 40
 TAG = "calc-flow-python-v2026.10.13"
 
 
-def fragment():
-    shard = get_shard("engines-10")
+def fragment(identifier="engines-10"):
+    shard = get_shard(identifier)
     return {
         "contract": CONTRACT,
         "harness_sha256": harness_sha256(),
@@ -199,16 +199,18 @@ class BenchmarkAggregateTests(unittest.TestCase):
         status, lines, errors = self.summarize_without_artifacts("release", TAG, RUST)
         self.assertEqual(status, 1)
         self.assertEqual(lines[2], f"Baseline: release {TAG} (`{BASE}`)")
-        self.assertEqual(lines[4], f"Rust shard baseline: first parent (`{RUST}`)")
+        self.assertEqual(
+            lines[4], f"Rust and cross-section order baseline: first parent (`{RUST}`)"
+        )
         self.assertFalse(any(error.startswith("rust baseline") for error in errors))
 
     def test_matching_rust_baseline_adds_no_note(self):
         _, lines, _ = self.summarize_without_artifacts("release", TAG, BASE)
-        self.assertNotIn("Rust shard baseline", "\n".join(lines))
+        self.assertNotIn("Rust and cross-section order baseline", "\n".join(lines))
 
     def test_invalid_rust_baseline_provenance_fails_closed(self):
         _, lines, errors = self.summarize_without_artifacts("release", TAG, "HEAD^")
-        self.assertEqual(lines[4], "Rust shard baseline: unresolved")
+        self.assertEqual(lines[4], "Rust and cross-section order baseline: unresolved")
         self.assertTrue(
             any(error.startswith("rust baseline provenance:") for error in errors)
         )
@@ -232,6 +234,13 @@ class BenchmarkAggregateTests(unittest.TestCase):
         report["releases"]["baseline"]["git_sha"] = RUST
         with self.assertRaisesRegex(ValueError, "not a clean release build"):
             validate_fragment(report, BASE, HEAD, RUST)
+
+    def test_cross_section_fragments_share_the_first_parent_baseline(self):
+        report = fragment("cross-section-order")
+        with self.assertRaisesRegex(ValueError, "not a clean release build"):
+            validate_fragment(report, BASE, HEAD, RUST)
+        report["releases"]["baseline"]["git_sha"] = RUST
+        validate_fragment(report, BASE, HEAD, RUST)
 
     def test_collect_applies_the_rust_baseline_to_rust_shards_only(self):
         with tempfile.TemporaryDirectory() as directory:

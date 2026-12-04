@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from benchmarks import report_operator_cases as report_operators
 from scripts.benchmark_suite.catalog import (
     CAPABILITIES,
+    CROSS_SECTION_FAMILY,
     INTERVAL_MAX_ROWS,
     INTERVAL_SCOPE,
     REPORT_CASES,
@@ -17,6 +18,11 @@ from scripts.benchmark_suite.catalog import (
     STREAM_JOIN_MAX_ROWS,
     STREAM_SCOPE,
     STREAM_WINDOW_MAX_ROWS,
+)
+from scripts.benchmark_suite.cross_section import (
+    MAX_RSS_GROWTH_BYTES,
+    validate_cross_section_sample,
+    validate_matching_cross_section_outputs,
 )
 from scripts.benchmark_suite.statistics import paired_round
 from scripts.toolkit import linear_percentile
@@ -84,6 +90,13 @@ def _head_statistics(case: dict, head: list[float]) -> dict:
 def comparison(case: dict, *, minimum_samples: int | None = None) -> dict:
     if case.get("correctness") is not True:
         raise ValueError(f"{case['id']}: correctness was not established")
+    result = _time_statistics(case, minimum_samples)
+    if case.get("family") == CROSS_SECTION_FAMILY:
+        result["rss"] = _cross_section_rss(case)
+    return result
+
+
+def _time_statistics(case: dict, minimum_samples: int | None) -> dict:
     kind = case["comparison"]
     if minimum_samples is not None:
         minimum = minimum_samples
@@ -99,6 +112,43 @@ def comparison(case: dict, *, minimum_samples: int | None = None) -> dict:
     if kind not in ("interleaved", "suite-blocks"):
         raise ValueError("unexpected historical comparison kind")
     return _historical_statistics(case, result, minimum)
+
+
+def _rss_samples(case: dict, side: str) -> list[list[dict]]:
+    rounds = [report["samples"][side] for report in case["evidence"]]
+    if list(map(len, rounds)) != list(map(len, case[side])):
+        raise ValueError("RSS evidence does not match the paired timing rounds")
+    for samples in rounds:
+        for sample in samples:
+            validate_cross_section_sample(case, sample)
+    return rounds
+
+
+def _rss_peaks(rounds: list[list[dict]]) -> list[list[int]]:
+    return [[sample["rss_peak_bytes"] for sample in samples] for samples in rounds]
+
+
+def _cross_section_rss(case: dict) -> dict:
+    if case["comparison"] != "interleaved":
+        raise ValueError("cross-section order requires interleaved measurements")
+    base, head = (_rss_samples(case, side) for side in ("baseline", "candidate"))
+    validate_matching_cross_section_outputs(base, head)
+    base_peaks, head_peaks = _rss_peaks(base), _rss_peaks(head)
+    intervals = [
+        paired_round(left, right)
+        for left, right in zip(base_peaks, head_peaks, strict=True)
+    ]
+    return {
+        "base_peak_p50_bytes": statistics.median(sum(base_peaks, [])),
+        "head_peak_p50_bytes": statistics.median(sum(head_peaks, [])),
+        "max_head_growth_bytes": max(
+            sample["rss_peak_bytes"] - sample["rss_before_bytes"]
+            for samples in head
+            for sample in samples
+        ),
+        "round_intervals": intervals,
+        "verdict": _paired_verdict(intervals),
+    }
 
 
 def _historical_statistics(case: dict, result: dict, minimum: int) -> dict:
@@ -220,12 +270,14 @@ class BenchmarkReport:
     markdown: str
     evidence_errors: list[str]
     regressions: list[str]
+    resource_errors: list[str]
 
     @property
     def errors(self) -> list[str]:
         """Keep the complete list of blocking reasons for summary.json consumers."""
         return [
             *self.evidence_errors,
+            *self.resource_errors,
             *(f"{name}: repeated regression exceeds +5%" for name in self.regressions),
         ]
 
@@ -247,25 +299,96 @@ def build_report(
 ) -> BenchmarkReport:
     rows = []
     metrics = []
-    regressions = []
+    statistics_by_case = {}
     failures = list(errors)
     for case in sorted(cases, key=lambda item: item["id"]):
         target = metrics if case.get("kind") == "metric" else rows
-        formatted, problem, regressed = _format_case(case)
+        formatted, problem, statistics = _format_case(case)
         target.append(formatted)
-        if regressed:
-            regressions.append(case["id"])
+        if statistics is not None:
+            statistics_by_case[case["id"]] = statistics
         if problem is not None:
             failures.append(problem)
     failures = list(dict.fromkeys(failures))
+    regressions, rss = _performance_findings(statistics_by_case)
+    resource_errors = _rss_budget_errors(rss)
     parts = [
         *_result_tables(cases, rows, metrics, baseline, rust_baseline),
         *_variant_sections(cases),
         *_report_operator_section(cases),
+        *_cross_section_rss_section(rss),
         *_finding_section("Confirmed performance regressions", regressions),
+        *_finding_section("Resource budget exceeded", resource_errors),
         *_finding_section("Incomplete or invalid evidence", failures),
     ]
-    return BenchmarkReport("\n".join(parts) + "\n", failures, regressions)
+    return BenchmarkReport(
+        "\n".join(parts) + "\n", failures, regressions, resource_errors
+    )
+
+
+def _performance_findings(statistics_by_case: dict) -> tuple[list[str], dict]:
+    rss = {
+        name: result["rss"]
+        for name, result in statistics_by_case.items()
+        if "rss" in result
+    }
+    regressions = [
+        name
+        for name, result in statistics_by_case.items()
+        if result["verdict"] == "regression"
+    ]
+    regressions.extend(
+        f"{name} (peak RSS)"
+        for name, result in rss.items()
+        if result["verdict"] == "regression"
+    )
+    return regressions, rss
+
+
+def _rss_budget_errors(rss: dict) -> list[str]:
+    return [
+        f"{name}: execution RSS growth "
+        f"{result['max_head_growth_bytes'] / 2**20:.2f} MiB "
+        f"exceeds {MAX_RSS_GROWTH_BYTES // 2**20} MiB"
+        for name, result in rss.items()
+        if result["max_head_growth_bytes"] > MAX_RSS_GROWTH_BYTES
+    ]
+
+
+def _cross_section_rss_section(rss: dict) -> list[str]:
+    if not rss:
+        return []
+    rows = [
+        [
+            name,
+            f"{result['base_peak_p50_bytes'] / 2**20:.2f}",
+            f"{result['head_peak_p50_bytes'] / 2**20:.2f}",
+            f"{result['max_head_growth_bytes'] / 2**20:.2f}",
+            _paired_cell(result["round_intervals"]),
+            result["verdict"],
+        ]
+        for name, result in rss.items()
+    ]
+    return [
+        "",
+        "## Cross-section peak RSS",
+        "",
+        "Peak RSS is measured from prepared Arrow input through full Arrow output. "
+        "Paired peaks use the same +5% rule as latency. Each candidate sample "
+        f"has a {MAX_RSS_GROWTH_BYTES // 2**20} MiB execution RSS growth limit.",
+        "",
+        table(
+            [
+                "Case",
+                "Base P50 MiB",
+                "Head P50 MiB",
+                "Max head growth MiB",
+                "Paired median [CI]",
+                "Result",
+            ],
+            rows,
+        ),
+    ]
 
 
 def _finding_section(title: str, items: list[str]) -> list[str]:
@@ -298,7 +421,9 @@ def _result_tables(
     if baseline:
         annotations.extend([f"Baseline: {baseline}", ""])
     if rust_baseline:
-        annotations.extend([f"Rust shard baseline: {rust_baseline}", ""])
+        annotations.extend(
+            [f"Rust and cross-section order baseline: {rust_baseline}", ""]
+        )
     parts = [
         "# Complete benchmark results",
         "",
@@ -437,21 +562,21 @@ def _variant_sections(cases: list[dict]) -> list[str]:
     return parts
 
 
-def _format_case(case: dict) -> tuple[list[object], str | None, bool]:
+def _format_case(case: dict) -> tuple[list[object], str | None, dict | None]:
     metric = case.get("kind") == "metric"
     if case["status"] == "ok":
         try:
             if metric:
-                return _metric_row(case), None, False
+                return _metric_row(case), None, None
             result = comparison(case)
-            return _result_row(case, result), None, result["verdict"] == "regression"
+            return _result_row(case, result), None, result
         except (KeyError, TypeError, ValueError) as error:
             problem = str(error)
     else:
         problem = case.get("error", "failed")
     invalid = {**case, "status": "error"}
     row = _metric_row(invalid) if metric else _result_row(invalid, None)
-    return row, f"{case['id']}: {problem}", False
+    return row, f"{case['id']}: {problem}", None
 
 
 def _metric_row(case: dict) -> list[object]:
