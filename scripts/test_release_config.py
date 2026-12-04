@@ -503,7 +503,7 @@ class ReleaseConfigTests(unittest.TestCase):
             "  rust-supply-chain:\n", 1
         )[0]
         header = coverage.split("    steps:\n", 1)[0]
-        self.assertIn('CARGO_BUILD_JOBS: "3"', header)
+        self.assertIn('CARGO_BUILD_JOBS: "2"', header)
         self.assertIn('CARGO_PROFILE_DEV_DEBUG: "0"', header)
         self.assertIn('CARGO_PROFILE_TEST_DEBUG: "0"', header)
         reclaim_name = "      - name: Reclaim disk space for instrumented coverage\n"
@@ -522,7 +522,7 @@ class ReleaseConfigTests(unittest.TestCase):
         swap_step = coverage.split(swap_name, 1)[1].split("      - name:", 1)[0]
         self.assertIn("sudo swapon", swap_step)
         compile_step = coverage.split(compile_name, 1)[1].split("      - name:", 1)[0]
-        self.assertIn("timeout-minutes: 45", compile_step)
+        self.assertIn("timeout-minutes: 60", compile_step)
         self.assertIn("scripts/run_rust_coverage.py --no-run", compile_step)
         self.assertIn("free -m", compile_step)
         self.assertIn("--sort=-rss", compile_step)
@@ -608,6 +608,28 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertNotIn("needs: lint-and-test", package)
         self.assertIn("name: python-distributions", package)
         self.assertEqual(workflow.count("name: Download core distributions"), 1)
+
+    def test_ci_runs_repository_contracts_and_python_examples(self) -> None:
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        dev = pyproject.split("dev = [\n", 1)[1].split("]\n", 1)[0]
+        self.assertIn('"pytest-benchmark>=5.2"', dev)
+
+        workflow = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
+        lint = workflow.split("  lint-and-test:\n", 1)[1].split("  package:\n", 1)[0]
+        marker = "      - name: Test repository contracts and examples\n"
+        examples = lint.split(marker, 1)[1].split("      - name:", 1)[0]
+
+        for path in (
+            "tests/test_benchmark_support.py",
+            "tests/test_v1_contract_fixtures.py",
+        ):
+            self.assertIn(path, examples)
+        self.assertIn("pytest -q", examples)
+        self.assertIn("JAX_PLATFORMS=cpu", examples)
+        self.assertIn("scripts/run_examples.py --surface python", examples)
+        self.assertLess(
+            lint.index("uv pip install"), lint.index("scripts/run_examples.py")
+        )
 
     def test_ci_executes_script_unit_tests(self) -> None:
         windows_test = (

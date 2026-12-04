@@ -97,12 +97,21 @@ pub fn resolve_http_url(secrets: &dyn SecretResolver, slot: &str) -> Result<Stri
 pub fn resolve_auth_header(secrets: &dyn SecretResolver, slot: &str) -> Result<Option<String>> {
     let reference = SecretReference::new(SecretResolverKind::Registered, slot)
         .map_err(|error| fail("open", &error.to_string()))?;
-    match secrets.resolve(&reference) {
-        Ok(handle) => String::from_utf8(handle.expose().to_vec())
-            .map(Some)
-            .map_err(|_| fail("open", "the auth header secret is not valid UTF-8")),
-        Err(_) => Ok(None),
-    }
+    let handle = match secrets.has_reference(&reference) {
+        Some(false) => return Ok(None),
+        Some(true) => secrets
+            .resolve(&reference)
+            .map_err(|_| fail("open", "the auth header secret could not be resolved"))?,
+        None => {
+            return Err(fail(
+                "open",
+                "the auth header secret could not be resolved because its presence is unknown",
+            ));
+        }
+    };
+    String::from_utf8(handle.expose().to_vec())
+        .map(Some)
+        .map_err(|_| fail("open", "the auth header secret is not valid UTF-8"))
 }
 
 /// Data-only configuration for one `HTTP` polling source.
@@ -768,6 +777,10 @@ mod tests {
     struct Endpoint(String);
 
     impl SecretResolver for Endpoint {
+        fn has_reference(&self, reference: &SecretReference) -> Option<bool> {
+            Some(matches!(reference.key.as_str(), "url" | "authorization"))
+        }
+
         fn resolve(&self, reference: &SecretReference) -> Result<SecretHandle> {
             match reference.key.as_str() {
                 "url" => Ok(SecretHandle::from_bytes(self.0.as_bytes())),

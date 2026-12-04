@@ -49,6 +49,7 @@ dev = [
     "psutil>=6.1",
     "py-cpuinfo>=9",
     "pytest>=8",
+    "pytest-benchmark>=5.2",
     "pytest-cov>=7.1",
     "pytest-xdist>=3.6",
     "ruff==0.16.0",

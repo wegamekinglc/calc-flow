@@ -74,6 +74,8 @@ class InstallLogTests(unittest.TestCase):
                         "BASH_ENV": str(HOOK),
                         "RUST_TOOLCHAIN_EVIDENCE": str(output),
                         "FAKE_EXIT": str(code),
+                        # Match nested CI shells when a local harness starts at zero.
+                        "SHLVL": "1",
                     }
                     result = subprocess.run(  # nosec B603  # fixed local fixtures, no external commands
                         [
