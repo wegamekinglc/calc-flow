@@ -704,9 +704,9 @@ jobs:
           --health-retries 5
     env:
       # Four connector services share this 16 GiB runner with instrumented
-      # linking. Without DWARF, one job peaked near 6.5 GiB; three jobs keep
-      # codegen and link parallelism while added swap absorbs rare spikes.
-      CARGO_BUILD_JOBS: "3"
+      # linking. Without DWARF, one job peaked near 6.5 GiB; two jobs limit
+      # concurrent memory pressure while added swap absorbs rare spikes.
+      CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CALC_FLOW_CONNECTOR_CONTAINERS: "1"
@@ -804,7 +804,7 @@ jobs:
           swapon --show
           free -m
       - name: Compile instrumented Rust targets
-        timeout-minutes: 45
+        timeout-minutes: 60
         run: |
           monitor_resources() {
             while true; do

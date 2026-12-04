@@ -503,7 +503,7 @@ class ReleaseConfigTests(unittest.TestCase):
             "  rust-supply-chain:\n", 1
         )[0]
         header = coverage.split("    steps:\n", 1)[0]
-        self.assertIn('CARGO_BUILD_JOBS: "3"', header)
+        self.assertIn('CARGO_BUILD_JOBS: "2"', header)
         self.assertIn('CARGO_PROFILE_DEV_DEBUG: "0"', header)
         self.assertIn('CARGO_PROFILE_TEST_DEBUG: "0"', header)
         reclaim_name = "      - name: Reclaim disk space for instrumented coverage\n"
@@ -522,7 +522,7 @@ class ReleaseConfigTests(unittest.TestCase):
         swap_step = coverage.split(swap_name, 1)[1].split("      - name:", 1)[0]
         self.assertIn("sudo swapon", swap_step)
         compile_step = coverage.split(compile_name, 1)[1].split("      - name:", 1)[0]
-        self.assertIn("timeout-minutes: 45", compile_step)
+        self.assertIn("timeout-minutes: 60", compile_step)
         self.assertIn("scripts/run_rust_coverage.py --no-run", compile_step)
         self.assertIn("free -m", compile_step)
         self.assertIn("--sort=-rss", compile_step)
