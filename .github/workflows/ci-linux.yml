@@ -512,6 +512,7 @@ jobs:
             python/tests/test_compute.py \
             python/tests/test_native_array_interop.py \
             python/tests/test_native_array_arrow_views.py \
+            python/tests/test_native_array_int32.py \
             python/tests/test_arrow_interop.py
       - name: Verify the minimum PyArrow release
         if: matrix.python-version == '3.9' || matrix.python-version == '3.11'
@@ -524,6 +525,7 @@ jobs:
             python/tests/test_import.py \
             python/tests/test_native_array_interop.py \
             python/tests/test_native_array_arrow_views.py \
+            python/tests/test_native_array_int32.py \
             python/tests/test_arrow_interop.py \
             python/tests/test_batch.py::test_table_stream_failure_precedes_metadata_validation_and_releases_reader
   rust-core:

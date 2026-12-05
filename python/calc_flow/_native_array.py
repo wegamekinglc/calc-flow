@@ -561,7 +561,7 @@ def equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare equal floating or Boolean operands."""
+    """Test equality for floats or operands that are both Boolean or both Int32."""
     return _binary(left, right, "equal", execution)
 
 
@@ -571,7 +571,7 @@ def not_equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare unequal floating or Boolean operands."""
+    """Test inequality for floats or operands that are both Boolean or both Int32."""
     return _binary(left, right, "not_equal", execution)
 
 
@@ -581,7 +581,7 @@ def less(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with less-than."""
+    """Apply less-than to floats or a pair of Int32 operands."""
     return _binary(left, right, "less", execution)
 
 
@@ -591,7 +591,7 @@ def less_equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with less-than-or-equal."""
+    """Apply less-than-or-equal to floats or a pair of Int32 operands."""
     return _binary(left, right, "less_equal", execution)
 
 
@@ -601,7 +601,7 @@ def greater(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with greater-than."""
+    """Apply greater-than to floats or a pair of Int32 operands."""
     return _binary(left, right, "greater", execution)
 
 
@@ -611,7 +611,7 @@ def greater_equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with greater-than-or-equal."""
+    """Apply greater-than-or-equal to floats or a pair of Int32 operands."""
     return _binary(left, right, "greater_equal", execution)
 
 
@@ -652,7 +652,10 @@ def where_(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Select a branch by Boolean condition; null conditions produce nulls."""
+    """Select a branch by Boolean condition and preserve Int32 by type.
+
+    A null condition produces null. An Int32 branch requires an Int32 peer.
+    """
     limits = _execution(execution)
     return _native._native_array_where(
         condition, if_true, if_false, limits.max_elements, limits.max_allocation_bytes
