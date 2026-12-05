@@ -1,0 +1,86 @@
+{
+  "source": "69af4f6b0b8f44106e52198b5a609edb5a796c2c",
+  "ta_lib": "0.8.4",
+  "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "extension_sha256": "9da849fd000467e4312ae28bec1c6315a258bc74dccb10914e6e1bc12c0861e3",
+  "build": "cargo build --locked --offline --release -p calc-flow-python --features legacy-python",
+  "build_environment": {
+    "CARGO_PROFILE_RELEASE_LTO": "false",
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+    "PYO3_BUILD_EXTENSION_MODULE": "1"
+  },
+  "python_test_modules": [
+    "python/tests/test_native_array_ta.py",
+    "python/tests/test_native_array_ta_adaptive.py"
+  ],
+  "public_python_checks": {
+    "3.13.9": {
+      "numpy": "2.5.1",
+      "pyarrow": "24.0.0",
+      "result": "18 passed in 0.97s"
+    },
+    "3.9.25": {
+      "numpy": "1.26.4",
+      "pyarrow": "12.0.1",
+      "result": "18 passed in 1.07s"
+    }
+  },
+  "independent_catalog_rows": 1024,
+  "public_call_modes_compared_to_compact_catalog": [
+    "direct",
+    "prepared"
+  ],
+  "golden": {
+    "MAVP": {
+      "warmup_nulls_per_column": 29,
+      "columns": [
+        {
+          "values_verified": 995,
+          "sha256": "5a4852f9c1df5b5458939282ae51d93105e9ba2ba1e6f880f924be40b7f58070"
+        }
+      ]
+    },
+    "STOCHRSI": {
+      "warmup_nulls_per_column": 20,
+      "columns": [
+        {
+          "values_verified": 1004,
+          "sha256": "e4810b190781f8f47ad012e53e0856b2817151469aba94fcd4aaac4f833bdd0c"
+        },
+        {
+          "values_verified": 1004,
+          "sha256": "edaf8ee5a3fa8a92f2a205e7d1971d182090fc65fa1e89d902fdd3ffe4f3aca8"
+        }
+      ]
+    }
+  },
+  "memory_test": "Upstream calls use preallocated inputs and outputs. allocation_counter counts the thread's heap requests and peak live payloads within each call.",
+  "kernel_allocations_1024_defaults": {
+    "MAVP": {
+      "effective_period_min": 2,
+      "effective_period_max": 29,
+      "count_total": 4,
+      "count_peak": 4,
+      "bytes_total": 16036,
+      "bytes_peak": 16036,
+      "output_charge_64bit": 8328,
+      "total_admission_64bit": 24364
+    },
+    "STOCHRSI": {
+      "count_total": 2,
+      "count_peak": 2,
+      "bytes_total": 16128,
+      "bytes_peak": 16128,
+      "output_charge_64bit": 16528,
+      "total_admission_64bit": 32656
+    }
+  },
+  "allocation_tests": [
+    "mavp_sma_scratch_matches_the_observed_effective_period_span",
+    "stochrsi_sma_scratch_includes_simultaneous_rsi_and_stochf_vectors",
+    "adaptive_byte_rejection_precedes_row_sized_allocations"
+  ],
+  "baseline_new_public_tests": "10 failed (MAVP and STOCHRSI entry points absent)",
+  "lint": "cargo clippy --locked --offline --release -p calc-flow -p calc-flow-python --lib --features legacy-python -- -D warnings"
+}
