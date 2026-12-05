@@ -149,11 +149,11 @@ def collect(args):
     siblings = Path(
         f"/sys/devices/system/cpu/cpu{args.cpu}/topology/thread_siblings_list"
     )
-    peers = [
-        int(core)
-        for core in siblings.read_text().strip().split(",")
-        if int(core) != args.cpu
-    ]
+    peers = set()
+    for entry in siblings.read_text().strip().split(","):
+        bounds = [int(core) for core in entry.split("-")]
+        peers.update(range(bounds[0], bounds[-1] + 1))
+    peers.discard(args.cpu)
     before = {core: cpu_ticks(core) for core in peers}
     arms = ("baseline", "candidate")
     workers = {}
