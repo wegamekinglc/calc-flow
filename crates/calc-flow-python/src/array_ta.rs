@@ -27,10 +27,9 @@ struct PyPreparedBop(Bop);
 
 #[pymethods]
 impl PyPreparedBop {
-    #[getter]
-    fn lookback(&self) -> usize {
-        0
-    }
+    #[classattr]
+    #[pyo3(name = "lookback")]
+    const LOOKBACK: usize = 0;
 
     #[pyo3(signature = (open, high, low, close, /))]
     fn __call__(
