@@ -9,8 +9,8 @@ expression catalog has its own [reference](symbolic-api.md).
 The `calc-flow-python` and explicitly installed `calc-flow-python-v3`
 distributions expose the same Python expressions and Arrow execution over the
 internal Rust runtime through PyO3. CPython 3.9 or newer is required. This page
-describes version `2026.12.1` in the current checkout, also available as the
-[portable release](https://pypi.org/project/calc-flow-python/2026.12.1/).
+describes version `2026.12.5` in the current checkout, also available as the
+[portable release](https://pypi.org/project/calc-flow-python/2026.12.5/).
 For a newer checkout,
 use a source build when the published package has a different version.
 

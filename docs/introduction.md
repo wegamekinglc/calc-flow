@@ -196,7 +196,7 @@ Managed recovery rejects legacy v3 manifests. To continue an old job on the
 current runtime, start a new lineage and replay the input.
 Public Rust `CheckpointManifest` v3 remains the direct state-transaction contract.
 These protocol versions are separate from this checkout's package version
-`2026.12.1`.
+`2026.12.5`.
 
 SQL checkpoints record the DataFusion engine version. DataFusion 56 rejects
 SQL checkpoints created with DataFusion 55 or earlier. Resume those checkpoints
