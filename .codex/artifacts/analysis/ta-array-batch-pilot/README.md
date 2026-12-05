@@ -68,6 +68,15 @@ at 12,824 bytes. The upstream call, with outputs already provided, made zero
 heap allocations in the probe. This evidence identifies the independent
 Supertrend source and wheel digest. [Supertrend references and allocation probes](supertrend/README.md)
 
+## Combined release validation
+
+The integrated abi3 package passed 38 focused tests on each of CPython 3.13
+and 3.9. On the 1,024-row fixture, six direct and six prepared calls produced
+10 result columns per mode. Each mode matched 10,074 compact values bitwise
+and preserved 166 warmup nulls. The Supertrend ABI differential at three
+parameter sets also reproduced its independently recorded JSON byte for byte.
+[Combined release verification and extension digest](combined-golden.json)
+
 ## Reproduction
 
 Build a release Python package from the checkout and set `PYTHONPATH` to the
