@@ -1,8 +1,9 @@
-use std::{any::Any, fmt, sync::Arc};
+use std::{any::Any, borrow::Cow, fmt, sync::Arc};
 
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BooleanArray, Float32Array, Float64Array},
+    array::{Array, ArrayData, ArrayRef, BooleanArray, Float32Array, Float64Array, make_array},
     buffer::{BooleanBuffer, NullBuffer, ScalarBuffer},
+    datatypes::DataType,
 };
 
 use super::{
@@ -18,6 +19,9 @@ use crate::{ExternalPayload, Result};
 #[derive(Clone)]
 pub struct NativeArray {
     values: ArrayRef,
+    // PrimitiveArray advances its value pointer, leaving a nonzero validity
+    // offset. Preserve the incoming paired buffers for Arrow C Data export.
+    export_data: Option<Arc<ArrayData>>,
     dtype: ArrayDType,
     shape: Box<[usize]>,
     visible_bytes: usize,
@@ -46,6 +50,7 @@ impl NativeArray {
             )?;
             return Ok(Self {
                 values,
+                export_data: None,
                 dtype: ArrayDType::Boolean,
                 shape: shape.into_boxed_slice(),
                 visible_bytes,
@@ -58,10 +63,66 @@ impl NativeArray {
         Ok(Self {
             dtype: view.dtype(),
             values,
+            export_data: None,
             shape: shape.into_boxed_slice(),
             visible_bytes,
             retained_bytes,
         })
+    }
+
+    /// Takes packed Arrow data with support for exporting nullable float slices.
+    ///
+    /// Prefer this constructor when importing raw Arrow data with a shared
+    /// nonzero array offset. Constructing a typed floating array advances the
+    /// values pointer; retaining the source layout keeps its validity buffer
+    /// shareable upon export.
+    ///
+    /// ```
+    /// use calc_flow::{Result, array::NativeArray};
+    /// use datafusion::arrow::array::{Array, Float64Array};
+    ///
+    /// # fn main() -> Result<()> {
+    /// let data = Float64Array::from(vec![Some(1.0), None, Some(3.0)]).to_data();
+    /// let slice = NativeArray::from_arrow_data(data.slice(1, 2), vec![2])?;
+    /// assert_eq!(slice.to_arrow_data().offset(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::from_arrow`] for an unsupported
+    /// type, invalid shape or validity, or byte-count overflow.
+    pub fn from_arrow_data(data: ArrayData, shape: Vec<usize>) -> Result<Self> {
+        if !matches!(
+            data.data_type(),
+            DataType::Boolean | DataType::Float32 | DataType::Float64
+        ) {
+            return Err(invalid(
+                "input.dtype",
+                format!(
+                    "expected float32, float64 or bool; received {}",
+                    data.data_type()
+                ),
+            ));
+        }
+        if data.offset() != 0
+            && data
+                .nulls()
+                .is_some_and(|validity| validity.offset() == data.offset())
+            && matches!(data.data_type(), DataType::Float32 | DataType::Float64)
+        {
+            let mut array = Self::from_arrow(make_array(data.clone()), shape)?;
+            array.export_data = Some(Arc::new(data));
+            return Ok(array);
+        }
+        Self::from_arrow(make_array(data), shape)
+    }
+
+    pub(super) fn with_shape(&self, shape: Vec<usize>) -> Result<Self> {
+        let mut view = Self::from_arrow(Arc::clone(&self.values), shape)?;
+        view.export_data.clone_from(&self.export_data);
+        Ok(view)
     }
 
     /// Takes ownership of packed Boolean values and optional validity.
@@ -162,6 +223,16 @@ impl NativeArray {
     /// Returns the shared read-only Arrow array without copying.
     pub const fn as_arrow(&self) -> &ArrayRef {
         &self.values
+    }
+
+    /// Returns packed Arrow data for export, preserving an imported slice's
+    /// paired value and validity buffers when they carry a common offset.
+    pub fn to_arrow_data(&self) -> Cow<'_, ArrayData> {
+        if let Some(data) = &self.export_data {
+            Cow::Borrowed(data)
+        } else {
+            Cow::Owned(self.values.to_data())
+        }
     }
 
     /// Borrows values without copying and preserves the stored scalar shape.

@@ -1,4 +1,9 @@
-use super::{ArrayDType, NullBuffer, validate_parts, validate_vec, visible_bytes};
+use datafusion::arrow::{
+    array::ArrayData,
+    datatypes::{DataType, TimeUnit},
+};
+
+use super::{ArrayDType, NativeArray, NullBuffer, validate_parts, validate_vec, visible_bytes};
 use crate::{CalcFlowError, Result};
 
 fn assert_bytes_overflow(result: Result<impl Sized>) {
@@ -40,5 +45,14 @@ fn test_retained_byte_accounting_checks_capacity_products_and_sums() {
         &[1],
         Some(&validity),
         usize::MAX,
+    ));
+}
+
+#[test]
+fn unsupported_arrow_data_type_is_rejected_before_conversion() {
+    let data = ArrayData::new_empty(&DataType::Time32(TimeUnit::Nanosecond));
+    assert!(matches!(
+        NativeArray::from_arrow_data(data, vec![0]),
+        Err(CalcFlowError::InvalidArgument { field, .. }) if field == "input.dtype"
     ));
 }

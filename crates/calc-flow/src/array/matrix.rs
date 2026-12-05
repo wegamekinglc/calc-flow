@@ -1,7 +1,4 @@
-use std::{
-    ops::{Add, Mul},
-    sync::Arc,
-};
+use std::ops::{Add, Mul};
 
 use datafusion::arrow::{
     array::{BooleanArray, Float32Array, Float64Array},
@@ -238,10 +235,7 @@ pub(super) fn reshape_checked(
         .checked_mul(size_of::<usize>())
         .ok_or_else(|| invalid("outputs.output.bytes", "shape byte count overflowed usize"))?;
     execution.validate_allocation(input.element_count(), bytes, 0)?;
-    control::finish(
-        NativeArray::from_arrow(Arc::clone(input.as_arrow()), shape.to_vec()),
-        check,
-    )
+    control::finish(input.with_shape(shape.to_vec()), check)
 }
 
 /// Swaps matrix axes into packed row-major order, preserving raw bits and nulls.

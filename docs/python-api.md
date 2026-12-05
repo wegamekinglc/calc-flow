@@ -1582,10 +1582,8 @@ The full version is [`examples/05_async_execution.py`](../examples/05_async_exec
 
 `calc_flow.array` exposes owned CPU arrays and synchronous Rust calculations.
 The native owner accepts float32/float64 and Boolean scalars, vectors and
-packed row-major matrices. Arrow imports
-share read-only buffers and preserve offsets and null masks. NumPy imports
-copy the caller's values before computation; NumPy is optional and imported
-only for NumPy conversion.
+packed row-major matrices. Arrow imports retain the producer's buffer owners.
+NumPy is optional and imported only for NumPy conversion.
 
 ```python
 import pyarrow as pa
@@ -1621,6 +1619,31 @@ and unpacks Boolean values. Valid NaN values remain valid NaNs. NumPy views
 the resulting immutable bytes without an additional copy. Neither the returned
 array nor its base arrays can regain write access. Conversions never mutate
 the caller's array.
+
+Use `array.asarray(values, copy=False)` to require shared storage. It returns
+an existing `NativeArray` by identity and borrows supported aligned PyArrow
+arrays. The Arrow producer must keep borrowed values and validity stable for
+the lifetime of every consumer. In particular, writing through a NumPy alias
+to a borrowed PyArrow buffer violates this contract. Floating slices imported
+from Arrow keep the values and validity buffers and their original shared
+offset when exported after an aliasing reshape, transpose, or native Batch
+roundtrip.
+
+NumPy borrowing requires a native-endian float32 or float64 array of rank zero
+through two with natural alignment and C-contiguous storage. The underlying
+owner must be verifiably immutable, such as immutable bytes or a compatible
+native array. Compatible read-only memoryviews and buffer-backed
+`__array_interface__` exporters are also accepted. A read-only view of a
+writable owner or a descriptor carrying only an external pointer raises
+`BufferError`. Use `from_numpy(values)` or `asarray(values, copy=True)`
+with an ordinary ndarray to take a snapshot of mutable input.
+
+`NativeArray.to_numpy(copy=False)` shares dense floating values and retains
+their native owner. It requires NumPy and accepts arrays without actual nulls.
+Use `to_arrow()` to share packed Boolean values or retain null masks, or use the
+copying NumPy conversion above. `numpy.asarray(owner)` uses the same view when
+the requested dtype and layout match; NumPy 2 also accepts
+`numpy.asarray(owner, copy=False)` to require sharing. [Array guide](array-guide.md#share-array-buffers)
 
 `sum`, `mean`, `min`, `max`, `var`, and `std` return scalar native arrays
 by default. Nulls propagate unless `skip_nulls=True`. Empty or all-null inputs

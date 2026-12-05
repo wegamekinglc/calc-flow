@@ -26,6 +26,9 @@ from calc_flow._native_array import (
     add as add,
 )
 from calc_flow._native_array import (
+    asarray as asarray,
+)
+from calc_flow._native_array import (
     atr as atr,
 )
 from calc_flow._native_array import (

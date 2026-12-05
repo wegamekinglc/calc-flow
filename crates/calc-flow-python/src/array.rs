@@ -10,10 +10,21 @@ use datafusion::arrow::{
 };
 use numpy::{PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::{
-    exceptions::{PyTypeError, PyValueError},
+    exceptions::{PyBufferError, PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple},
+    types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple},
+};
+
+const NUMPY_F32: &str = if cfg!(target_endian = "little") {
+    "<f4"
+} else {
+    ">f4"
+};
+const NUMPY_F64: &str = if cfg!(target_endian = "little") {
+    "<f8"
+} else {
+    ">f8"
 };
 
 /// Immutable CPU array owner with read-only Arrow backing buffers.
@@ -70,29 +81,78 @@ impl PyNativeArray {
 
     /// Export Arrow values and preserved validity without importing `NumPy`.
     fn to_arrow(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        arrow_compat::export_array(py, self.inner.as_arrow().as_ref())
+        arrow_compat::export_array_data(py, &self.inner.to_arrow_data())
     }
 
-    /// Copy into immutable `NumPy` storage; nulls require an explicit `fill_value`.
-    #[pyo3(signature = (*, fill_value=None))]
+    /// Version 3 `NumPy` view. The read-only result retains this owner as its base.
+    #[getter]
+    fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (address, dtype) = self.numpy_view_layout()?;
+        let interface = PyDict::new(py);
+        interface.set_item("version", 3)?;
+        interface.set_item("shape", self.shape(py)?)?;
+        interface.set_item("typestr", dtype)?;
+        interface.set_item("data", (address, true))?;
+        Ok(interface)
+    }
+
+    /// Export a read-only `NumPy` array, copying by default.
+    ///
+    /// Borrow only dense floating-point storage with `copy=false`. Filling
+    /// missing values requires a copy.
+    #[pyo3(signature = (*, fill_value=None, copy=true))]
     fn to_numpy(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        fill_value: Option<&Bound<'_, PyAny>>,
+        copy: bool,
+    ) -> PyResult<Py<PyAny>> {
+        if !copy {
+            if fill_value.is_some() {
+                return Err(PyValueError::new_err(
+                    "copy=False does not accept fill_value",
+                ));
+            }
+            return py
+                .import(intern!(py, "numpy"))?
+                .getattr(intern!(py, "asarray"))?
+                .call1((slf,))
+                .map(Bound::unbind);
+        }
+        slf.numpy_copy(py, fill_value)
+    }
+}
+
+impl PyNativeArray {
+    fn numpy_view_layout(&self) -> PyResult<(usize, &'static str)> {
+        let arrow = self.inner.as_arrow();
+        if arrow.null_count() != 0 {
+            return Err(PyBufferError::new_err(
+                "nullable arrays require Arrow or to_numpy(fill_value=...)",
+            ));
+        }
+        match self.inner.dtype() {
+            ArrayDType::Float32 => Ok((
+                arrow.as_primitive::<Float32Type>().values().as_ptr().addr(),
+                NUMPY_F32,
+            )),
+            ArrayDType::Float64 => Ok((
+                arrow.as_primitive::<Float64Type>().values().as_ptr().addr(),
+                NUMPY_F64,
+            )),
+            _ => Err(PyBufferError::new_err(
+                "packed Boolean values require a copy",
+            )),
+        }
+    }
+
+    fn numpy_copy(
         &self,
         py: Python<'_>,
         fill_value: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let arrow = self.inner.as_arrow();
-        if let Some(fill) = fill_value {
-            validate_numpy_fill(py, fill, self.inner.dtype())?;
-        }
-        let fill = match (arrow.null_count(), fill_value) {
-            (0, _) => None,
-            (_, Some(fill)) => Some(fill),
-            (_, None) => {
-                return Err(PyValueError::new_err(
-                    "null values require an explicit numeric fill_value",
-                ));
-            }
-        };
+        let fill = numpy_fill(py, fill_value, self.inner.dtype(), arrow.null_count())?;
 
         let (bytes, dtype) = match self.inner.dtype() {
             ArrayDType::Float32 => {
@@ -184,6 +244,24 @@ fn copy_numpy<T: numpy::Element + Copy>(
     let shape = array.shape().to_vec();
     let copied = array.readonly().as_array().iter().copied().collect();
     Ok((copied, shape))
+}
+
+fn numpy_fill<'py, 'a>(
+    py: Python<'py>,
+    fill_value: Option<&'a Bound<'py, PyAny>>,
+    dtype: ArrayDType,
+    null_count: usize,
+) -> PyResult<Option<&'a Bound<'py, PyAny>>> {
+    if let Some(fill) = fill_value {
+        validate_numpy_fill(py, fill, dtype)?;
+    }
+    match (null_count, fill_value) {
+        (0, _) => Ok(None),
+        (_, Some(fill)) => Ok(Some(fill)),
+        (_, None) => Err(PyValueError::new_err(
+            "null values require an explicit numeric fill_value",
+        )),
+    }
 }
 
 fn validate_numpy_fill(py: Python<'_>, fill: &Bound<'_, PyAny>, dtype: ArrayDType) -> PyResult<()> {
@@ -359,8 +437,8 @@ fn _native_array_from_arrow(
     values: &Bound<'_, PyAny>,
     shape: Vec<usize>,
 ) -> PyResult<PyNativeArray> {
-    let array = arrow_compat::import_array(values)?;
-    NativeArray::from_arrow(array, shape)
+    let array = arrow_compat::import_array_data(values)?;
+    NativeArray::from_arrow_data(array, shape)
         .map(PyNativeArray::from_inner)
         .map_err(crate::error::to_py_err)
 }
