@@ -1645,8 +1645,9 @@ observations occupy positions in the window and do not count toward
 `min_periods`. A window emits null until it has at least `min_periods` samples
 and more than `ddof` samples. Infinity counts as a sample and produces a valid
 NaN after warm-up. `min_periods` must be between one and the window size and
-`ddof` must be 0 or 1. Extremely small symmetric deviations can round to zero
-when their squared offsets underflow in the sliding accumulator.
+`ddof` must be 0 or 1. For differing finite samples, a scaled calculation
+handles windows whose squared offsets are too small or too large for the
+sliding accumulator.
 
 `rsi(values, period=n)` and `atr(high, low, close, period=n)` use Wilder
 transitions and return nullable float64 vectors aligned to the inputs. Period

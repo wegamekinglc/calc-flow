@@ -445,7 +445,7 @@ impl NumericAccumulator {
         let squares = self.dispersion.squares.read();
         !squares.is_finite()
             || !(offsets * offsets).is_finite()
-            || (squares.abs() < f64::MIN_POSITIVE && offsets != 0.0)
+            || squares.abs() < f64::MIN_POSITIVE
     }
 
     /// Applies one Rows-frame transition, pairing finite leave/enter operands

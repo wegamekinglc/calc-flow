@@ -55,6 +55,38 @@ def test_rolling_std_scales_a_window_with_extreme_finite_values() -> None:
     assert result[1:] == pytest.approx([1e154 / math.sqrt(2), 5e153])
 
 
+def test_rolling_std_scales_symmetric_tiny_offsets() -> None:
+    tiny = 1e-200
+    values = cfa.from_arrow(pa.array([0.0, -tiny, tiny]))
+    result = cfa.rolling_std(values, window=3).to_arrow().to_pylist()
+
+    assert result[0] is None
+    assert result[1:] == pytest.approx([tiny / math.sqrt(2), tiny], abs=0.0)
+
+
+@pytest.mark.parametrize("cut", [3, 4, 5])
+def test_rolling_std_restore_keeps_tiny_changes_until_they_leave(
+    cut: int, tmp_path: Path
+) -> None:
+    tiny = 1e-200
+    runtime = cf.Runtime()
+    cfa.register_native(runtime)
+    source = cf.array_input("prices", dtype="float64", shape=(None,))
+    signal = source.rolling_std(window=4)
+    values = pa.array([0.0, -tiny, None, tiny, tiny, tiny, tiny])
+    expected_tail = [tiny, math.sqrt(4 / 3) * tiny, 0.0, 0.0]
+    location = cf.RunOptions(checkpoint_directory=tmp_path)
+
+    with signal.session(runtime=runtime, options=location) as session:
+        session.push(cfa.from_arrow(values.slice(0, cut)))
+        session.checkpoint()
+
+    with signal.session(runtime=runtime, options=location, restore=True) as session:
+        result = session.push(cfa.from_arrow(values.slice(cut))).to_arrow().to_pylist()
+
+    assert result == pytest.approx(expected_tail[cut - 3 :], abs=0.0)
+
+
 def test_rolling_std_collects_and_restores_bit_identically(tmp_path: Path) -> None:
     inputs = [1e12 + float((index * 17) % 41) for index in range(155)]
     inputs[20:23] = [math.nan, math.nan, math.nan]

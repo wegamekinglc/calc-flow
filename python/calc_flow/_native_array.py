@@ -154,7 +154,7 @@ def _ddof(value: int) -> int:
     return value
 
 
-def var(
+def var(  # noqa: PLR0913
     array: NativeArray,
     *,
     axis: int | None = None,
@@ -169,7 +169,7 @@ def var(
     )
 
 
-def std(
+def std(  # noqa: PLR0913
     array: NativeArray,
     *,
     axis: int | None = None,

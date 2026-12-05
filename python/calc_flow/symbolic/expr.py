@@ -389,7 +389,7 @@ class ArrayExpr(Expr[object]):
         """
         from calc_flow.array_session import _open_array_session
 
-        return _open_array_session(self, runtime, options, array_options, **streaming)
+        return _open_array_session(self, runtime, options, array_options, streaming)
 
     def reshape(self, shape: Sequence[int], /) -> ArrayExpr:
         """Declare a packed scalar/vector/matrix reshape with concrete extents."""
@@ -417,7 +417,7 @@ class ArrayExpr(Expr[object]):
         skip_nulls: bool = False,
     ) -> ArrayExpr:
         """Declare an exact native sum over all positions or one axis."""
-        return _array_reduce(self, "sum", axis, keepdims, skip_nulls)
+        return _array_reduce(self, "sum", (axis, keepdims, skip_nulls))
 
     def mean(
         self,
@@ -427,7 +427,7 @@ class ArrayExpr(Expr[object]):
         skip_nulls: bool = False,
     ) -> ArrayExpr:
         """Declare an exact native mean over all positions or one axis."""
-        return _array_reduce(self, "mean", axis, keepdims, skip_nulls)
+        return _array_reduce(self, "mean", (axis, keepdims, skip_nulls))
 
     def min(
         self,
@@ -437,7 +437,7 @@ class ArrayExpr(Expr[object]):
         skip_nulls: bool = False,
     ) -> ArrayExpr:
         """Declare a native minimum over all positions or one axis."""
-        return _array_reduce(self, "min", axis, keepdims, skip_nulls)
+        return _array_reduce(self, "min", (axis, keepdims, skip_nulls))
 
     def max(
         self,
@@ -447,7 +447,7 @@ class ArrayExpr(Expr[object]):
         skip_nulls: bool = False,
     ) -> ArrayExpr:
         """Declare a native maximum over all positions or one axis."""
-        return _array_reduce(self, "max", axis, keepdims, skip_nulls)
+        return _array_reduce(self, "max", (axis, keepdims, skip_nulls))
 
     def var(
         self,
@@ -458,7 +458,7 @@ class ArrayExpr(Expr[object]):
         ddof: Literal[0, 1] = 1,
     ) -> ArrayExpr:
         """Declare a Float64 variance over all positions or one axis."""
-        return _array_reduce(self, "var", axis, keepdims, skip_nulls, ddof=ddof)
+        return _array_reduce(self, "var", (axis, keepdims, skip_nulls), ddof=ddof)
 
     def std(
         self,
@@ -469,7 +469,7 @@ class ArrayExpr(Expr[object]):
         ddof: Literal[0, 1] = 1,
     ) -> ArrayExpr:
         """Declare a Float64 standard deviation over all positions or one axis."""
-        return _array_reduce(self, "std", axis, keepdims, skip_nulls, ddof=ddof)
+        return _array_reduce(self, "std", (axis, keepdims, skip_nulls), ddof=ddof)
 
     def __eq__(self, other: ArrayOperand, /) -> ArrayExpr:
         return _array_binary(self, other, "eq", "==")
@@ -559,12 +559,11 @@ def _array_sequence(
 def _array_reduce(
     value: ArrayExpr,
     function: str,
-    axis: int | None,
-    keepdims: bool,
-    skip_nulls: bool,
+    options: tuple[int | None, bool, bool],
     *,
     ddof: int | None = None,
 ) -> ArrayExpr:
+    axis, keepdims, skip_nulls = options
     if axis is not None:
         require_non_negative_int(axis, f"ArrayExpr.{function}.axis")
     for name, flag in (("keepdims", keepdims), ("skip_nulls", skip_nulls)):

@@ -50,6 +50,47 @@ pub struct RollingStdState {
     pub(super) limits: ArrayStateOptions,
     pub(super) kernel: MeanKernel,
     pub(super) bytes: usize,
+    finite_runs: FiniteRuns,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FiniteRuns {
+    last_bits: u64,
+    last_position: u64,
+    previous_run_end: u64,
+}
+
+impl FiniteRuns {
+    fn observe(&mut self, sample: Option<f64>, position: u64) {
+        let Some(value) = sample.filter(|value| value.is_finite()) else {
+            return;
+        };
+        let bits = if value == 0.0 { 0 } else { value.to_bits() };
+        if bits != self.last_bits {
+            self.previous_run_end = self.last_position;
+            self.last_bits = bits;
+        }
+        self.last_position = position;
+    }
+
+    fn varies(self, positions: u64, window: u64) -> bool {
+        // One retained member of the previous run proves that two finite
+        // values differ. Skipping missing values still counts their positions.
+        self.previous_run_end > positions.saturating_sub(window)
+    }
+
+    fn rebuild(kernel: &MeanKernel, check: &mut dyn FnMut() -> Result<()>) -> Result<Self> {
+        let positions = kernel.positions();
+        let count = u64::try_from(kernel.history_len())
+            .map_err(|_| invalid("state.history", "history length exceeds u64"))?;
+        let history = (positions - count..positions).zip(kernel.history());
+        let mut runs = Self::default();
+        for (index, (position, sample)) in history.enumerate() {
+            control::checkpoint(index, check)?;
+            runs.observe(sample, position + 1);
+        }
+        Ok(runs)
+    }
 }
 
 impl std::fmt::Debug for RollingStdState {
@@ -76,6 +117,24 @@ impl RollingStdState {
             limits,
             kernel: empty_kernel(),
             bytes,
+            finite_runs: FiniteRuns::default(),
+        })
+    }
+
+    pub(super) fn restore(
+        options: RollingStdOptions,
+        limits: ArrayStateOptions,
+        kernel: MeanKernel,
+        bytes: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        let finite_runs = FiniteRuns::rebuild(&kernel, check)?;
+        Ok(Self {
+            options,
+            limits,
+            kernel,
+            bytes,
+            finite_runs,
         })
     }
 
@@ -102,50 +161,69 @@ impl RollingStdState {
     ) -> Result<Prepared<Self>> {
         check()?;
         validate_input(input)?;
-        self.kernel.validate_positions(input.len())?;
-        let capacity = self
-            .kernel
-            .next_capacity(input.len(), self.options.window());
-        let mut budget = Budget {
+        let len = input.len();
+        self.kernel.validate_positions(len)?;
+        let capacity = self.kernel.next_capacity(len, self.options.window());
+        let mut budget = self.output_budget(len, capacity, captures, execution)?;
+        let candidate = if input.is_empty() {
+            None
+        } else {
+            Some(self.copy_candidate(capacity, &mut budget, check)?)
+        };
+        finish(input, &budget, candidate, check)
+    }
+
+    fn output_budget<'a>(
+        &self,
+        len: usize,
+        capacity: usize,
+        captures: usize,
+        execution: &'a ArrayExecutionOptions,
+    ) -> Result<Budget<'a>> {
+        let budget = Budget {
             peak_field: "state.peak_bytes",
             old: self.bytes,
-            candidate: if input.is_empty() {
-                0
-            } else {
-                state_charge(capacity)?
-            },
+            candidate: if len == 0 { 0 } else { state_charge(capacity)? },
             captures,
-            scratch: if input.is_empty() {
+            scratch: if len == 0 {
                 0
             } else {
                 dispersion::SCRATCH_BYTES
             },
-            len: input.len(),
+            len,
             execution,
         };
+        self.admit_candidate(&budget)?;
+        Ok(budget)
+    }
+
+    fn copy_candidate(
+        &self,
+        capacity: usize,
+        budget: &mut Budget<'_>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        let mut kernel = MeanKernel::try_candidate(capacity)?;
+        budget.candidate = state_charge(kernel.capacity())?;
+        self.admit_candidate(budget)?;
+        kernel.copy_from(&self.kernel, check)?;
+        Ok(Self {
+            kernel,
+            bytes: budget.candidate,
+            ..*self
+        })
+    }
+
+    fn admit_candidate(&self, budget: &Budget<'_>) -> Result<()> {
         self.limits.validate(budget.candidate)?;
-        budget.admit(Output::required_bytes(input.len())?)?;
-        let candidate = if input.is_empty() {
-            None
-        } else {
-            let mut kernel = MeanKernel::try_candidate(capacity)?;
-            budget.candidate = state_charge(kernel.capacity())?;
-            self.limits.validate(budget.candidate)?;
-            budget.admit(Output::required_bytes(input.len())?)?;
-            kernel.copy_from(&self.kernel, check)?;
-            Some(Self {
-                kernel,
-                bytes: budget.candidate,
-                ..*self
-            })
-        };
-        finish(input, &budget, candidate, check)
+        budget.admit(Output::required_bytes(budget.len)?)
     }
 
     /// Discards history and resets the sequence to its initial state.
     pub fn reset(&mut self) {
         self.kernel = empty_kernel();
         self.bytes = size_of::<Self>();
+        self.finite_runs = FiniteRuns::default();
     }
 
     /// Returns the logical retained charge including unused history slots.
@@ -178,22 +256,7 @@ fn finish(
 ) -> Result<Prepared<RollingStdState>> {
     let mut output = Output::allocate(budget, check)?;
     if let Some(next) = &mut candidate {
-        let options = next.options;
-        let window = usize::try_from(options.window()).unwrap_or(usize::MAX);
-        let minimum = options.min_periods().max(u64::from(options.ddof()) + 1);
-        let mut work = 0;
-        for index in 0..input.len() {
-            control::checkpoint(index, check)?;
-            next.kernel
-                .advance(sample(input, index), window, true, check)?;
-            output.push(readout(
-                &next.kernel,
-                minimum,
-                options.ddof(),
-                &mut work,
-                check,
-            )?);
-        }
+        fill_output(next, input, &mut output, check)?;
     }
     control::finish(
         Ok(Prepared {
@@ -204,17 +267,45 @@ fn finish(
     )
 }
 
+fn fill_output(
+    state: &mut RollingStdState,
+    input: ArrayView<'_>,
+    output: &mut Output,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let options = state.options;
+    let window = usize::try_from(options.window()).unwrap_or(usize::MAX);
+    let minimum = options.min_periods().max(u64::from(options.ddof()) + 1);
+    let mut work = 0;
+    for index in 0..input.len() {
+        control::checkpoint(index, check)?;
+        let sample = sample(input, index);
+        state.kernel.advance(sample, window, true, check)?;
+        state.finite_runs.observe(sample, state.kernel.positions());
+        output.push(readout(state, minimum, &mut work, check)?);
+    }
+    Ok(())
+}
+
 fn readout(
-    kernel: &MeanKernel,
+    state: &RollingStdState,
     minimum: u64,
-    ddof: u8,
     work: &mut usize,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<f64>> {
+    let kernel = &state.kernel;
     let summary = kernel.summary();
     if summary.valid_count < minimum {
         return Ok(None);
     }
+    if summary.finite_count == summary.valid_count
+        && !state
+            .finite_runs
+            .varies(kernel.positions(), state.options.window())
+    {
+        return Ok(Some(0.0));
+    }
+    let ddof = state.options.ddof();
     if summary.dispersion_requires_scaling() {
         return dispersion::collect(
             kernel.history(),

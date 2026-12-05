@@ -222,9 +222,9 @@ divisor. Infinity counts as a sample and produces a valid NaN after warm-up.
 The valid sample count must be at least `min_periods` and greater than `ddof`.
 
 The rolling function uses shifted compensated moments with bounded window
-history. `RollingStdState` uses the same transitions across pushes. Extremely
-small symmetric deviations can round to zero when their squared offsets
-underflow in the sliding accumulator.
+history. `RollingStdState` uses the same transitions across pushes. For varying
+finite samples, the readout rescales retained samples when squared offsets
+are too small or too large for the sliding accumulator.
 
 ## Owned native sequence state
 

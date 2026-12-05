@@ -4,12 +4,17 @@ use super::{
 use crate::{
     Result,
     accumulate::{NumericAccumulator, NumericAccumulatorLayout7},
-    array::{rolling_mean::MeanKernel, sequence::stddev::state_charge},
+    array::{
+        rolling_mean::MeanKernel,
+        sequence::stddev::{FiniteRuns, state_charge},
+    },
 };
 
 const HEADER: usize = 169;
-const SCRATCH: usize =
-    size_of::<NumericAccumulator>() + size_of::<NumericAccumulatorLayout7>() + 32;
+const SCRATCH: usize = size_of::<NumericAccumulator>()
+    + size_of::<NumericAccumulatorLayout7>()
+    + size_of::<FiniteRuns>()
+    + 32;
 pub(super) const ENCODE_SCRATCH: usize = size_of::<NumericAccumulatorLayout7>() + size_of::<u64>();
 
 pub(super) fn document(options: RollingStdOptions) -> serde_json::Value {
@@ -69,12 +74,7 @@ pub(super) fn read(
     limits: &RestoreLimits<'_>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<SequenceState> {
-    let (retained, scratch) = requirements(options, reader.bytes.len())?;
-    limits.candidate(retained, scratch)?;
-    let parts = read_parts(&mut reader)?;
-    let len = mean::history_len(&mut reader, HEADER, positions, options.window())?;
-    validate_parts(&parts, options.window(), positions)?;
-    let summary = NumericAccumulator::from_layout7(parts);
+    let (summary, len) = read_history_header(&mut reader, positions, options, limits)?;
     mean::inspect(reader, len, &summary, check)?;
     let values = mean::history(
         &mut reader,
@@ -82,33 +82,59 @@ pub(super) fn read(
         |capacity| limits.candidate(charge(capacity)?, SCRATCH),
         check,
     )?;
-    Ok(SequenceState::Std(RollingStdState {
+    let bytes = charge(values.capacity())?;
+    RollingStdState::restore(
         options,
-        limits: limits.state,
-        bytes: charge(values.capacity())?,
-        kernel: MeanKernel::from_parts(values, summary, positions),
-    }))
+        limits.state,
+        MeanKernel::from_parts(values, summary, positions),
+        bytes,
+        check,
+    )
+    .map(SequenceState::Std)
+}
+
+fn read_history_header(
+    reader: &mut Reader<'_>,
+    positions: u64,
+    options: RollingStdOptions,
+    limits: &RestoreLimits<'_>,
+) -> Result<(NumericAccumulator, usize)> {
+    let (retained, scratch) = requirements(options, reader.bytes.len())?;
+    limits.candidate(retained, scratch)?;
+    let parts = read_parts(reader)?;
+    let window = options.window();
+    let len = mean::history_len(reader, HEADER, positions, window)?;
+    validate_parts(&parts, window, positions)?;
+    Ok((NumericAccumulator::from_layout7(parts), len))
 }
 
 fn read_parts(reader: &mut Reader<'_>) -> Result<NumericAccumulatorLayout7> {
+    let [valid_count, finite_count, pos_inf, neg_inf] = read_four_words(reader)?;
+    let shift = read_shift(reader)?;
+    let [offsets_value, offsets_error, squares_value, squares_error] =
+        read_four_words(reader)?.map(f64::from_bits);
     Ok(NumericAccumulatorLayout7 {
-        valid_count: reader.u64()?,
-        finite_count: reader.u64()?,
+        valid_count,
+        finite_count,
         nan_count: 0,
-        pos_inf: reader.u64()?,
-        neg_inf: reader.u64()?,
+        pos_inf,
+        neg_inf,
         sum_value: 0.0,
         sum_error: 0.0,
         sum_enabled: false,
-        shift: read_shift(reader)?,
-        offsets_value: f64::from_bits(reader.u64()?),
-        offsets_error: f64::from_bits(reader.u64()?),
-        squares_value: f64::from_bits(reader.u64()?),
-        squares_error: f64::from_bits(reader.u64()?),
+        shift,
+        offsets_value,
+        offsets_error,
+        squares_value,
+        squares_error,
         dispersion_enabled: true,
         since_rebuild: u32::from_le_bytes(reader.take()?),
         n_prev: reader.u64()?,
     })
+}
+
+fn read_four_words(reader: &mut Reader<'_>) -> Result<[u64; 4]> {
+    Ok([reader.u64()?, reader.u64()?, reader.u64()?, reader.u64()?])
 }
 
 fn read_shift(reader: &mut Reader<'_>) -> Result<Option<f64>> {

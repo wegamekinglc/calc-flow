@@ -293,7 +293,8 @@ statements, multiple statements, and table backend selectors.
   finished, or failed sessions. See `docs/python-api.md`.
 - `python/calc_flow/array_session.py` implements `ArrayStreamSession` behind
   `ArrayExpr.session`. One ordered, dynamic native floating vector feeds a
-  rolling mean, EWMA, or rolling standard deviation. The same declaration
+  rolling mean, exponentially weighted moving average (EWMA), or rolling
+  standard deviation. The same declaration
   supports finite `collect_array` and synchronous pushes, each returning a
   `NativeArray`. Sessions use the PyO3 binding and can checkpoint and resume
   through managed v4 storage.

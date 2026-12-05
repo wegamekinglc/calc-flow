@@ -19,7 +19,7 @@ from calc_flow.symbolic.native_arrays import array_sequence_kernel, node_id, val
 from calc_flow.symbolic.program import _node_name
 
 if TYPE_CHECKING:
-    from calc_flow.options import RunOptions
+    from calc_flow.options import RunOptions, _ArraySessionKeywords
     from calc_flow.runtime import StreamRuntimeConfig
     from calc_flow.symbolic.nodes import Node
 
@@ -92,24 +92,13 @@ def _sequence_input(node: Node) -> Node:
     return source
 
 
-def _open_array_session(
-    expression: ArrayExpr,
-    runtime: Runtime,
-    options: RunOptions | None,
-    array_options: ArrayExecutionOptions | None,
+def _array_session_controls(
+    selected: RunOptions,
     *,
     config: StreamRuntimeConfig | None = None,
     checkpoints: ManagedCheckpointRuntime | None = None,
     restore: bool = _RESTORE_UNSET,
-) -> ArrayStreamSession:
-    _require_blocking("session")
-    if not isinstance(runtime, Runtime):
-        raise TypeError("session requires an explicit calc_flow Runtime")
-    node = expression._node
-    source = _sequence_input(node)
-    selected = _run_options(
-        options, "session", "stream", "checkpoint_directory", "restore"
-    )
+) -> tuple[dict[str, int | bool], ManagedCheckpointRuntime | None, bool]:
     if restore is not _RESTORE_UNSET and type(restore) is not bool:
         raise TypeError("session.restore: expected a bool")
     if checkpoints is not None and not isinstance(
@@ -124,6 +113,25 @@ def _open_array_session(
         if not native_config["checkpointing"]:
             raise ValueError("options.checkpoint_directory requires checkpointing")
         checkpoints = ManagedCheckpointRuntime(selected.checkpoint_directory)
+    return native_config, checkpoints, restore
+
+
+def _open_array_session(
+    expression: ArrayExpr,
+    runtime: Runtime,
+    options: RunOptions | None,
+    array_options: ArrayExecutionOptions | None,
+    streaming: _ArraySessionKeywords,
+) -> ArrayStreamSession:
+    _require_blocking("session")
+    if not isinstance(runtime, Runtime):
+        raise TypeError("session requires an explicit calc_flow Runtime")
+    node = expression._node
+    source = _sequence_input(node)
+    selected = _run_options(
+        options, "session", "stream", "checkpoint_directory", "restore"
+    )
+    native_config, checkpoints, restore = _array_session_controls(selected, **streaming)
     if array_options is not None and not isinstance(
         array_options, ArrayExecutionOptions
     ):
