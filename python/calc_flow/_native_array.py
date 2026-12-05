@@ -95,6 +95,12 @@ def _numpy_view(values: object) -> np.ndarray:
         return np.asarray(values)
     if isinstance(values, np.ma.MaskedArray):
         raise BufferError("masked input requires an Arrow validity bitmap")
+    return _numpy_exporter_view(values)
+
+
+def _numpy_exporter_view(values: object) -> np.ndarray:
+    import numpy as np
+
     protocol = getattr(values, "__array_interface__", None)
     if protocol is None:
         raise TypeError("expected a native array, Arrow array or NumPy buffer")

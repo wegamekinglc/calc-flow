@@ -16,6 +16,17 @@ use pyo3::{
     types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple},
 };
 
+const NUMPY_F32: &str = if cfg!(target_endian = "little") {
+    "<f4"
+} else {
+    ">f4"
+};
+const NUMPY_F64: &str = if cfg!(target_endian = "little") {
+    "<f8"
+} else {
+    ">f8"
+};
+
 /// Immutable CPU array owner with read-only Arrow backing buffers.
 #[pyclass(name = "NativeArray", frozen, module = "calc_flow._native")]
 pub(crate) struct PyNativeArray {
@@ -85,19 +96,11 @@ impl PyNativeArray {
         let (address, dtype) = match self.inner.dtype() {
             ArrayDType::Float32 => (
                 arrow.as_primitive::<Float32Type>().values().as_ptr().addr(),
-                if cfg!(target_endian = "little") {
-                    "<f4"
-                } else {
-                    ">f4"
-                },
+                NUMPY_F32,
             ),
             ArrayDType::Float64 => (
                 arrow.as_primitive::<Float64Type>().values().as_ptr().addr(),
-                if cfg!(target_endian = "little") {
-                    "<f8"
-                } else {
-                    ">f8"
-                },
+                NUMPY_F64,
             ),
             _ => {
                 return Err(PyBufferError::new_err(
@@ -147,18 +150,7 @@ impl PyNativeArray {
         fill_value: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let arrow = self.inner.as_arrow();
-        if let Some(fill) = fill_value {
-            validate_numpy_fill(py, fill, self.inner.dtype())?;
-        }
-        let fill = match (arrow.null_count(), fill_value) {
-            (0, _) => None,
-            (_, Some(fill)) => Some(fill),
-            (_, None) => {
-                return Err(PyValueError::new_err(
-                    "null values require an explicit numeric fill_value",
-                ));
-            }
-        };
+        let fill = numpy_fill(py, fill_value, self.inner.dtype(), arrow.null_count())?;
 
         let (bytes, dtype) = match self.inner.dtype() {
             ArrayDType::Float32 => {
@@ -250,6 +242,24 @@ fn copy_numpy<T: numpy::Element + Copy>(
     let shape = array.shape().to_vec();
     let copied = array.readonly().as_array().iter().copied().collect();
     Ok((copied, shape))
+}
+
+fn numpy_fill<'py, 'a>(
+    py: Python<'py>,
+    fill_value: Option<&'a Bound<'py, PyAny>>,
+    dtype: ArrayDType,
+    null_count: usize,
+) -> PyResult<Option<&'a Bound<'py, PyAny>>> {
+    if let Some(fill) = fill_value {
+        validate_numpy_fill(py, fill, dtype)?;
+    }
+    match (null_count, fill_value) {
+        (0, _) => Ok(None),
+        (_, Some(fill)) => Ok(Some(fill)),
+        (_, None) => Err(PyValueError::new_err(
+            "null values require an explicit numeric fill_value",
+        )),
+    }
 }
 
 fn validate_numpy_fill(py: Python<'_>, fill: &Bound<'_, PyAny>, dtype: ArrayDType) -> PyResult<()> {
