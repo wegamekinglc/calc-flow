@@ -23,6 +23,30 @@ CASES = {
 PILOT = ("BOP", "SMA", "BBANDS")
 
 
+def check_columns(root, name, prefix, dtypes, output):
+    columns = (output,) if isinstance(output, array.NativeArray) else output
+    if len(columns) != len(dtypes):
+        raise AssertionError(f"{name} returned an unexpected column count")
+    checks = []
+    for index, native in enumerate(columns):
+        oracle = (root / "rust" / f"{name}.{index}.bin").read_bytes()
+        arrow = native.to_arrow()
+        if native.dtype != dtypes[index]:
+            raise AssertionError(f"{name} column {index} has unexpected dtype")
+        if arrow.slice(0, prefix).null_count != prefix:
+            raise AssertionError(f"{name} column {index} warmup validity mismatch")
+        actual = arrow.slice(prefix).to_numpy(zero_copy_only=True).tobytes()
+        if oracle != actual:
+            raise AssertionError(f"{name} column {index} differs from TA-Lib")
+        checks.append(
+            {
+                "values_verified": len(actual) // (arrow.type.bit_width // 8),
+                "sha256": hashlib.sha256(actual).hexdigest(),
+            }
+        )
+    return checks
+
+
 def run(root: Path, names: tuple[str, ...] | list[str]) -> dict[str, dict[str, object]]:
     evidence = {}
     for name in names:
@@ -37,31 +61,9 @@ def run(root: Path, names: tuple[str, ...] | list[str]) -> dict[str, dict[str, o
         if prepared.lookback != prefix:
             raise AssertionError(f"{name} lookback differs from the TA-Lib catalog")
         outputs = call(*inputs), prepared(*inputs)
-        observed = []
-        for output in outputs:
-            columns = (output,) if isinstance(output, array.NativeArray) else output
-            if len(columns) != len(dtypes):
-                raise AssertionError(f"{name} returned an unexpected column count")
-            column_checks = []
-            for index, native in enumerate(columns):
-                oracle = (root / "rust" / f"{name}.{index}.bin").read_bytes()
-                arrow = native.to_arrow()
-                if native.dtype != dtypes[index]:
-                    raise AssertionError(f"{name} column {index} has unexpected dtype")
-                if arrow.slice(0, prefix).null_count != prefix:
-                    raise AssertionError(
-                        f"{name} column {index} warmup validity mismatch"
-                    )
-                actual = arrow.slice(prefix).to_numpy(zero_copy_only=True).tobytes()
-                if oracle != actual:
-                    raise AssertionError(f"{name} column {index} differs from TA-Lib")
-                column_checks.append(
-                    {
-                        "values_verified": len(actual) // (arrow.type.bit_width // 8),
-                        "sha256": hashlib.sha256(actual).hexdigest(),
-                    }
-                )
-            observed.append(column_checks)
+        observed = [
+            check_columns(root, name, prefix, dtypes, output) for output in outputs
+        ]
         if observed[0] != observed[1]:
             raise AssertionError(f"{name} direct and prepared outputs disagree")
         evidence[name] = {"warmup_nulls_per_column": prefix, "columns": observed[0]}

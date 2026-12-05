@@ -207,7 +207,8 @@ class _CdlEngulfing:
 
 
 class _Supertrend:
-    def __call__(
+    # Preserve named TA parameters on the public callable.
+    def __call__(  # noqa: PLR0913
         self,
         high: object,
         low: object,
