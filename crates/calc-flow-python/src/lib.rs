@@ -2,6 +2,7 @@
 
 mod array;
 mod array_indicators;
+mod array_ta;
 mod arrow_compat;
 mod arrow_source;
 mod batch;
@@ -39,6 +40,7 @@ fn register_types(module: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register(module)?;
     array::register(module)?;
     array_indicators::register(module)?;
+    array_ta::register(module)?;
     batch::register(module)?;
     module.add_class::<arrow_source::PyArrowSource>()?;
     module.add_function(wrap_pyfunction!(arrow_source::_ordered_event_time, module)?)?;
