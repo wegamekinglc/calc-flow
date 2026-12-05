@@ -84,7 +84,7 @@ impl PyNativeArray {
         arrow_compat::export_array_data(py, &self.inner.to_arrow_data())
     }
 
-    /// Version 3 NumPy view. The read-only result retains this owner as its base.
+    /// Version 3 `NumPy` view. The read-only result retains this owner as its base.
     #[getter]
     fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (address, dtype) = self.numpy_view_layout()?;
@@ -96,7 +96,7 @@ impl PyNativeArray {
         Ok(interface)
     }
 
-    /// Export a read-only NumPy array, copying by default.
+    /// Export a read-only `NumPy` array, copying by default.
     ///
     /// Borrow only dense floating-point storage with `copy=false`. Filling
     /// missing values requires a copy.
