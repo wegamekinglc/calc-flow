@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-05: Prepare the aligned `calc-flow` and portable
+  `calc-flow-python` 2026.12.5 releases. This release includes DataFusion 56
+  batch SQL ASOF joins, improvements to streaming cross-section ordering and
+  watermark scheduling, and tools for inspecting, verifying, and exporting
+  managed checkpoints.
+
 - 2026-12-05: Upgrade the SQL engine to DataFusion 56.0.0 with Arrow 60.2
   and Rust 1.95. Batch SQL accepts native `ASOF JOIN` with `MATCH_CONDITION`.
   Calc Flow's stateful ASOF operator continues to handle watermarks, tolerance,
