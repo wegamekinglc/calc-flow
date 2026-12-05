@@ -12,6 +12,16 @@ pub struct StochRsiOutputs {
     pub fast_d: NativeArray,
 }
 
+impl StochRsiOutputs {
+    fn from_values(k: Vec<f64>, d: Vec<f64>, len: usize, prefix: usize) -> Result<Self> {
+        let mask = validity(len, prefix);
+        Ok(Self {
+            fast_k: NativeArray::from_f64(k, vec![len], mask.clone())?,
+            fast_d: NativeArray::from_f64(d, vec![len], mask)?,
+        })
+    }
+}
+
 /// Prepared TA-Lib stochastic RSI with SMA smoothing of its fast D line.
 ///
 /// ```
@@ -99,11 +109,7 @@ impl StochRsi {
                 .map_err(kernel_error)?;
             validate_range(range, prefix, len)?;
         }
-        let mask = validity(len, prefix);
-        Ok(StochRsiOutputs {
-            fast_k: NativeArray::from_f64(k, vec![len], mask.clone())?,
-            fast_d: NativeArray::from_f64(d, vec![len], mask)?,
-        })
+        StochRsiOutputs::from_values(k, d, len, prefix)
     }
 
     fn scratch_and_work(&self, len: usize) -> Result<usize> {

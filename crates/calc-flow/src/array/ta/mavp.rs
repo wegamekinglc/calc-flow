@@ -68,12 +68,7 @@ impl Mavp {
         preflight(len, prefix, 1, &self.execution)?;
         validate_values(&[values, periods])?;
 
-        let effective = &periods.values()[prefix..];
-        if !effective.is_empty() {
-            let (min, max) = self.used_bounds(effective);
-            let scratch = scratch_and_work(effective.len(), min, max)?;
-            preflight_with_scratch(len, prefix, 1, &self.execution, scratch)?;
-        }
+        self.admit_workspace(periods.values(), prefix)?;
         let mut output = vec![0.0; len];
         if prefix < len {
             let range = CORE
@@ -91,6 +86,16 @@ impl Mavp {
             validate_range(range, prefix, len)?;
         }
         NativeArray::from_f64(output, vec![len], validity(len, prefix))
+    }
+
+    fn admit_workspace(&self, periods: &[f64], prefix: usize) -> Result<()> {
+        let effective = &periods[prefix..];
+        if effective.is_empty() {
+            return Ok(());
+        }
+        let (min, max) = self.used_bounds(effective);
+        let scratch = scratch_and_work(effective.len(), min, max)?;
+        preflight_with_scratch(periods.len(), prefix, 1, &self.execution, scratch)
     }
 
     #[expect(
