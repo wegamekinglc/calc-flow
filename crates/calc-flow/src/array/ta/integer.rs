@@ -130,26 +130,11 @@ impl CdlEngulfing {
     ) -> Result<NativeArray> {
         let len = open.element_count();
         let prefix = self.lookback.min(len);
-        let inputs = candle_inputs(open, high, low, close, len)?;
+        let inputs = Input::ohlc(open, high, low, close, len)?;
         preflight_values(len, prefix, 1, size_of::<i32>(), &self.execution)?;
         validate_values(&inputs)?;
         engulfing_scores(inputs.map(Input::values), prefix)
     }
-}
-
-fn candle_inputs<'a>(
-    open: &'a NativeArray,
-    high: &'a NativeArray,
-    low: &'a NativeArray,
-    close: &'a NativeArray,
-    len: usize,
-) -> Result<[Input<'a>; 4]> {
-    Ok([
-        Input::new("open", open, len)?,
-        Input::new("high", high, len)?,
-        Input::new("low", low, len)?,
-        Input::new("close", close, len)?,
-    ])
 }
 
 fn engulfing_scores(input: [&[f64]; 4], prefix: usize) -> Result<NativeArray> {

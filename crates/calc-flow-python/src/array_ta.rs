@@ -127,12 +127,12 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPreparedBop>()?;
     module.add_class::<PyPreparedSma>()?;
     module.add_class::<PyPreparedBbands>()?;
-    register_preparation_functions(module)
+    register_preparation_functions(module)?;
+    integer::register(module)
 }
 
 fn register_preparation_functions(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_prepare_ta_bop, module)?)?;
     module.add_function(wrap_pyfunction!(_prepare_ta_sma, module)?)?;
-    module.add_function(wrap_pyfunction!(_prepare_ta_bbands, module)?)?;
-    integer::register(module)
+    module.add_function(wrap_pyfunction!(_prepare_ta_bbands, module)?)
 }
