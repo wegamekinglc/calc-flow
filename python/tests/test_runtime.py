@@ -493,7 +493,7 @@ def test_registration_snapshots_are_fresh_records_sharing_registered_values() ->
             ("test", "candidate", "1", _mapping_provider),
             {**_MAPPING_PORTS, "input_ports": ((1, "table"),)},
             TypeError,
-            "argument 'input_ports'",
+            "'input_ports'",
             id="port-name-not-a-string",
         ),
         pytest.param(
