@@ -13,15 +13,19 @@ import pyarrow as pa
 from calc_flow import array
 
 CASES = {
-    "BOP": (0, ("Open", "High", "Low", "Close")),
-    "SMA": (29, ("inReal",)),
-    "BBANDS": (19, ("inReal",)),
+    "BOP": (0, "float64", ("Open", "High", "Low", "Close")),
+    "SMA": (29, "float64", ("inReal",)),
+    "BBANDS": (19, "float64", ("inReal",)),
+    "MINMAXINDEX": (29, "int32", ("inReal",)),
+    "CDLENGULFING": (2, "int32", ("Open", "High", "Low", "Close")),
 }
+PILOT = ("BOP", "SMA", "BBANDS")
 
 
-def run(root: Path) -> dict[str, dict[str, object]]:
+def run(root: Path, names: tuple[str, ...] | list[str]) -> dict[str, dict[str, object]]:
     evidence = {}
-    for name, (prefix, roles) in CASES.items():
+    for name in names:
+        prefix, dtype, roles = CASES[name]
         call = getattr(array.ta, name.lower())
         inputs = []
         for role in roles:
@@ -37,6 +41,8 @@ def run(root: Path) -> dict[str, dict[str, object]]:
             for index, native in enumerate(columns):
                 oracle = (root / "rust" / f"{name}.{index}.bin").read_bytes()
                 arrow = native.to_arrow()
+                if native.dtype != dtype:
+                    raise AssertionError(f"{name} column {index} has unexpected dtype")
                 if arrow.slice(0, prefix).null_count != prefix:
                     raise AssertionError(
                         f"{name} column {index} warmup validity mismatch"
@@ -46,7 +52,7 @@ def run(root: Path) -> dict[str, dict[str, object]]:
                     raise AssertionError(f"{name} column {index} differs from TA-Lib")
                 column_checks.append(
                     {
-                        "values_verified": len(actual) // 8,
+                        "values_verified": len(actual) // (arrow.type.bit_width // 8),
                         "sha256": hashlib.sha256(actual).hexdigest(),
                     }
                 )
@@ -60,5 +66,6 @@ def run(root: Path) -> dict[str, dict[str, object]]:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("catalog_dir", type=Path)
+    parser.add_argument("--names", nargs="+", choices=tuple(CASES), default=PILOT)
     args = parser.parse_args()
-    print(json.dumps(run(args.catalog_dir), indent=2))
+    print(json.dumps(run(args.catalog_dir, args.names), indent=2))

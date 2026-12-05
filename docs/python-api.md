@@ -1747,9 +1747,10 @@ arrays. There are no Python indicator state handles.
 
 ### TA-Lib batch indicators
 
-`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, and Bollinger Bands
-with an SMA middle band. Inputs are rank-one float64 arrays. BOP takes four
-equal-length columns in open, high, low, close order. The direct functions can
+`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, Bollinger Bands with an SMA
+middle band, MINMAXINDEX, and CDLENGULFING. Inputs are rank-one float64 arrays.
+BOP and CDLENGULFING take four equal-length columns in open, high, low, close
+order. The direct functions can
 borrow inputs supported by `array.asarray(..., copy=False)`. A prepared call
 accepts `NativeArray` owners and reuses its validated parameters and limits
 across independent batches.
@@ -1783,6 +1784,15 @@ call. If the series has at least one valid output, this bound charges
 `(period - 1) + 3 * period * output_count`. TA-Lib runs the entire admitted
 series in one call so its recurrence continues across every row. Python signals
 are checked before the Rust call and again before returning a result or error.
+
+MINMAXINDEX defaults to 30 rows and accepts periods from 2 through 100,000.
+It returns `min_idx` and `max_idx` as Int32 owners with a shared warmup mask.
+Indices are zero-based within the entire input array, including a sliced array
+passed as the input. Equal extrema use the latest index. The possible rescans
+are limited to 100 million value visits per call, with a charge of
+`2 * (period - 1) * output_count`. CDLENGULFING returns a single Int32 owner.
+Its first two items are null. Bullish scores are `100` or `80` and bearish
+scores are `-100` or `-80`. Zero is a valid neutral score.
 
 ### Native elementwise operations
 

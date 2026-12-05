@@ -6,6 +6,8 @@ use pyo3::{prelude::*, types::PyType};
 
 use crate::array::PyNativeArray;
 
+mod integer;
+
 fn execution_limits(execution: (usize, usize)) -> ArrayExecutionOptions {
     ArrayExecutionOptions::default()
         .with_max_elements(execution.0)
@@ -127,5 +129,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPreparedBbands>()?;
     module.add_function(wrap_pyfunction!(_prepare_ta_bop, module)?)?;
     module.add_function(wrap_pyfunction!(_prepare_ta_sma, module)?)?;
-    module.add_function(wrap_pyfunction!(_prepare_ta_bbands, module)?)
+    module.add_function(wrap_pyfunction!(_prepare_ta_bbands, module)?)?;
+    integer::register(module)
 }

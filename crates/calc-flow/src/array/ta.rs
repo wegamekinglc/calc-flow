@@ -22,6 +22,9 @@ use ta_lib::{Core, MAType, OutRange, RetCode};
 use super::{ArrayDType, ArrayExecutionOptions, FloatValues, NativeArray, invalid};
 use crate::{CalcFlowError, Result};
 
+mod integer;
+pub use integer::{CdlEngulfing, MinMaxIndex, MinMaxIndexOutputs};
+
 static CORE: LazyLock<Core> = LazyLock::new(Core::new);
 const MAX_BBANDS_WINDOW_VISITS: usize = 100_000_000;
 
@@ -318,6 +321,16 @@ fn preflight(
     columns: usize,
     execution: &ArrayExecutionOptions,
 ) -> Result<()> {
+    preflight_values(len, prefix, columns, size_of::<f64>(), execution)
+}
+
+fn preflight_values(
+    len: usize,
+    prefix: usize,
+    columns: usize,
+    width: usize,
+    execution: &ArrayExecutionOptions,
+) -> Result<()> {
     if len > Core::INDEX_MAX + 1 {
         return Err(invalid("inputs.length", "exceeds TA-Lib's index range"));
     }
@@ -329,7 +342,7 @@ fn preflight(
     })?;
     let bitmap_bytes = if prefix == 0 { 0 } else { len.div_ceil(8) };
     let output_bytes = count
-        .checked_mul(size_of::<f64>())
+        .checked_mul(width)
         .and_then(|values| values.checked_add(columns * size_of::<usize>()))
         .and_then(|values| values.checked_add(bitmap_bytes))
         .ok_or_else(|| invalid("outputs.output.bytes", "TA-Lib result size overflow"))?;
