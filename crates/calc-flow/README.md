@@ -43,7 +43,7 @@ calc-flow = "=2026.12.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Import compatible Arrow 59 types from `calc_flow::arrow`. DataFusion 55
+Import compatible Arrow 60 types from `calc_flow::arrow`. DataFusion 56
 executes SQL and general expressions. Native table operators work directly
 on Arrow. The optional `benchmark-*` features expose
 diagnostic internals; ordinary applications need no crate features. Transport
