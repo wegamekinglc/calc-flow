@@ -41,3 +41,9 @@ settings.
 
 An isolated CPython 3.9 install with NumPy 1.26.4 and PyArrow 12.0.1 also
 passed the same 13 cases. [Installed-wheel test result](pytest39-installed.log)
+
+To rerun the C differential, pass the `target/ta-lib-array-research` directory
+from the TA-Lib catalog study as the sole argument to `check-c.py`. Use the
+matching installed package. The batch allocation script accepts the release
+directory, the measured `calc_flow` rlib, the `allocation_counter` rlib, and the
+catalog input directory, in that order.
