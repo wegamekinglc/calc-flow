@@ -87,27 +87,7 @@ impl PyNativeArray {
     /// Version 3 NumPy view. The read-only result retains this owner as its base.
     #[getter]
     fn __array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let arrow = self.inner.as_arrow();
-        if arrow.null_count() != 0 {
-            return Err(PyBufferError::new_err(
-                "nullable arrays require Arrow or to_numpy(fill_value=...)",
-            ));
-        }
-        let (address, dtype) = match self.inner.dtype() {
-            ArrayDType::Float32 => (
-                arrow.as_primitive::<Float32Type>().values().as_ptr().addr(),
-                NUMPY_F32,
-            ),
-            ArrayDType::Float64 => (
-                arrow.as_primitive::<Float64Type>().values().as_ptr().addr(),
-                NUMPY_F64,
-            ),
-            _ => {
-                return Err(PyBufferError::new_err(
-                    "packed Boolean values require a copy",
-                ));
-            }
-        };
+        let (address, dtype) = self.numpy_view_layout()?;
         let interface = PyDict::new(py);
         interface.set_item("version", 3)?;
         interface.set_item("shape", self.shape(py)?)?;
@@ -144,6 +124,28 @@ impl PyNativeArray {
 }
 
 impl PyNativeArray {
+    fn numpy_view_layout(&self) -> PyResult<(usize, &'static str)> {
+        let arrow = self.inner.as_arrow();
+        if arrow.null_count() != 0 {
+            return Err(PyBufferError::new_err(
+                "nullable arrays require Arrow or to_numpy(fill_value=...)",
+            ));
+        }
+        match self.inner.dtype() {
+            ArrayDType::Float32 => Ok((
+                arrow.as_primitive::<Float32Type>().values().as_ptr().addr(),
+                NUMPY_F32,
+            )),
+            ArrayDType::Float64 => Ok((
+                arrow.as_primitive::<Float64Type>().values().as_ptr().addr(),
+                NUMPY_F64,
+            )),
+            _ => Err(PyBufferError::new_err(
+                "packed Boolean values require a copy",
+            )),
+        }
+    }
+
     fn numpy_copy(
         &self,
         py: Python<'_>,
