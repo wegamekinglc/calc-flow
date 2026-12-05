@@ -94,6 +94,18 @@ impl NativeArray {
     /// Returns the same errors as [`Self::from_arrow`] for an unsupported
     /// type, invalid shape or validity, or byte-count overflow.
     pub fn from_arrow_data(data: ArrayData, shape: Vec<usize>) -> Result<Self> {
+        if !matches!(
+            data.data_type(),
+            DataType::Boolean | DataType::Float32 | DataType::Float64
+        ) {
+            return Err(invalid(
+                "input.dtype",
+                format!(
+                    "expected float32, float64 or bool; received {}",
+                    data.data_type()
+                ),
+            ));
+        }
         if data.offset() != 0
             && data
                 .nulls()
