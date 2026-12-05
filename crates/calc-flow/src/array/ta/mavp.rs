@@ -63,8 +63,7 @@ impl Mavp {
     pub fn run(&self, values: &NativeArray, periods: &NativeArray) -> Result<NativeArray> {
         let len = values.element_count();
         let prefix = self.lookback.min(len);
-        let values = Input::new("real", values, len)?;
-        let periods = Input::new("periods", periods, len)?;
+        let [values, periods] = input_columns(values, periods, len)?;
         preflight(len, prefix, 1, &self.execution)?;
         validate_values(&[values, periods])?;
 
@@ -114,6 +113,17 @@ impl Mavp {
             .fold((max, min), |(lo, hi), &v| (lo.min(v), hi.max(v)));
         (lo.clamp(min, max) as usize, hi.clamp(min, max) as usize)
     }
+}
+
+fn input_columns<'a>(
+    values: &'a NativeArray,
+    periods: &'a NativeArray,
+    len: usize,
+) -> Result<[Input<'a>; 2]> {
+    Ok([
+        Input::new("real", values, len)?,
+        Input::new("periods", periods, len)?,
+    ])
 }
 
 fn scratch_and_work(rows: usize, min: usize, max: usize) -> Result<usize> {
