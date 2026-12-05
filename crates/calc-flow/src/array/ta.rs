@@ -22,6 +22,9 @@ use ta_lib::{Core, MAType, OutRange, RetCode};
 use super::{ArrayDType, ArrayExecutionOptions, FloatValues, NativeArray, invalid};
 use crate::{CalcFlowError, Result};
 
+mod supertrend;
+pub use supertrend::{Supertrend, SupertrendOutputs};
+
 static CORE: LazyLock<Core> = LazyLock::new(Core::new);
 const MAX_BBANDS_WINDOW_VISITS: usize = 100_000_000;
 
@@ -338,6 +341,16 @@ fn preflight(
     columns: usize,
     execution: &ArrayExecutionOptions,
 ) -> Result<()> {
+    preflight_layout(len, prefix, columns, columns * size_of::<f64>(), execution)
+}
+
+fn preflight_layout(
+    len: usize,
+    prefix: usize,
+    columns: usize,
+    output_row_bytes: usize,
+    execution: &ArrayExecutionOptions,
+) -> Result<()> {
     if len > Core::INDEX_MAX + 1 {
         return Err(invalid("inputs.length", "exceeds TA-Lib's index range"));
     }
@@ -348,12 +361,12 @@ fn preflight(
         )
     })?;
     let bitmap_bytes = if prefix == 0 { 0 } else { len.div_ceil(8) };
-    let output_bytes = count
-        .checked_mul(size_of::<f64>())
+    let output_bytes = len
+        .checked_mul(output_row_bytes)
         .and_then(|values| values.checked_add(columns * size_of::<usize>()))
         .and_then(|values| values.checked_add(bitmap_bytes))
         .ok_or_else(|| invalid("outputs.output.bytes", "TA-Lib result size overflow"))?;
-    // TA-Lib 0.8.4 BOP, SMA and the BBANDS SMA branch use no scratch heap.
+    // Only kernels audited to use no scratch heap can use this preflight.
     execution.validate_allocation(count, output_bytes, 0)
 }
 

@@ -1747,8 +1747,8 @@ arrays. There are no Python indicator state handles.
 
 ### TA-Lib batch indicators
 
-`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, and Bollinger Bands
-with an SMA middle band. Inputs are rank-one float64 arrays. BOP takes four
+`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, Bollinger Bands with an
+SMA middle band, and SuperTrend. Inputs are rank-one float64 arrays. BOP takes four
 equal-length columns in open, high, low, close order. The direct functions can
 borrow inputs supported by `array.asarray(..., copy=False)`. A prepared call
 accepts `NativeArray` owners and reuses its validated parameters and limits
@@ -1783,6 +1783,18 @@ call. If the series has at least one valid output, this bound charges
 `(period - 1) + 3 * period * output_count`. TA-Lib runs the entire admitted
 series in one call so its recurrence continues across every row. Python signals
 are checked before the Rust call and again before returning a result or error.
+
+`ta.supertrend(high, low, close, time_period=10, multiplier=3.0)` returns
+`supertrend`, a Float64 trailing band, and `trend`, an Int32 direction
+that is +1 while tracking the lower band and −1 while tracking the upper
+band. The outputs share a warmup bitmap. Periods range from 2 to 100,000
+and multipliers from 0 through 3e37. The default TA-Lib settings start
+in an upward trend at the first valid result. Use `ta.supertrend.prepare(...)`
+to reuse the configuration with new native HLC columns. The values occupy
+12 bytes per input position. The allocation limit also charges both shape
+descriptors and one validity bitmap. The upstream kernel carries the ATR
+and bands as scalar state. The linear batch call admits at most 10 million
+input rows.
 
 ### Native elementwise operations
 
