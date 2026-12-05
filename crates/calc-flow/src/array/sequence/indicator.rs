@@ -1,7 +1,7 @@
 use super::{Budget, Output};
 use crate::{
     CalcFlowError, Result,
-    array::{ArrayDType, ArrayExecutionOptions, ArrayView, invalid},
+    array::{ArrayExecutionOptions, ArrayView, invalid},
 };
 
 mod atr;
@@ -17,10 +17,10 @@ pub(super) fn validate(input: ArrayView<'_>, name: &str) -> Result<()> {
             "expected a rank-one floating vector",
         ));
     }
-    if input.dtype() == ArrayDType::Boolean {
+    if !input.dtype().is_float() {
         return Err(invalid(
             &format!("{name}.dtype"),
-            "expected float32 or float64, received bool",
+            "expected float32 or float64",
         ));
     }
     Ok(())
