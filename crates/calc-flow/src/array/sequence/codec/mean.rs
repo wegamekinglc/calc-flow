@@ -3,42 +3,58 @@ use super::{
 };
 use crate::{
     Result,
+    accumulate::NumericAccumulatorLayout7,
     array::{control, rolling_mean::MeanKernel, rolling_mean_math::FloatSummary},
 };
 
 const HEADER_BYTES: usize = 140;
 const SLOT_BYTES: usize = 9;
+pub(super) const ENCODE_CADENCE_SCRATCH: usize =
+    size_of::<NumericAccumulatorLayout7>() + size_of::<u64>();
 
-pub(super) fn encoded_bytes(len: usize) -> Result<usize> {
+const fn header(cadence: bool) -> usize {
+    if cadence {
+        HEADER_BYTES + 12
+    } else {
+        HEADER_BYTES
+    }
+}
+
+pub(super) fn encoded_bytes(len: usize, cadence: bool) -> Result<usize> {
+    encoded_window_bytes(header(cadence), len)
+}
+
+pub(super) fn encoded_window_bytes(header: usize, len: usize) -> Result<usize> {
     len.checked_mul(SLOT_BYTES)
-        .and_then(|bytes| bytes.checked_add(HEADER_BYTES))
+        .and_then(|bytes| bytes.checked_add(header))
         .ok_or_else(|| mismatch("bytes", "encoded history length overflowed usize"))
 }
 
 pub(super) fn encoded_requirements(
     options: RollingMeanOptions,
     length: usize,
+    cadence: bool,
 ) -> Result<(usize, usize)> {
-    let len = encoded_history_len(length)?;
+    let len = encoded_history_len(header(cadence), length)?;
     validate_window_len(len, options.window())?;
     let charge = super::super::history_charge(len)
         .map_err(|_| mismatch("history_length", "state charge overflowed usize"))?;
-    Ok((charge, scratch_bytes()))
+    Ok((charge, scratch_bytes(cadence)))
 }
 
-fn encoded_history_len(length: usize) -> Result<usize> {
+pub(super) fn encoded_history_len(header: usize, length: usize) -> Result<usize> {
     let bytes = length
-        .checked_sub(HEADER_BYTES)
-        .ok_or_else(|| mismatch("encoded_bytes", "mean state is shorter than its header"))?;
+        .checked_sub(header)
+        .ok_or_else(|| mismatch("encoded_bytes", "window state is shorter than its header"))?;
     if !bytes.is_multiple_of(SLOT_BYTES) {
         return Err(mismatch(
             "encoded_bytes",
-            "mean history has a partial encoded slot",
+            "window history has a partial encoded slot",
         ));
     }
     Ok(bytes / SLOT_BYTES)
 }
-fn validate_window_len(len: usize, window: u64) -> Result<()> {
+pub(super) fn validate_window_len(len: usize, window: u64) -> Result<()> {
     let len = u64::try_from(len).map_err(|_| mismatch("history_length", "exceeds u64"))?;
     if len > window {
         return Err(mismatch(
@@ -55,10 +71,23 @@ pub(super) fn write(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     write_summary(state.kernel.summary(), bytes);
-    let len = u64::try_from(state.kernel.history_len())
+    if state.checkpoint_cadence {
+        let parts = state.kernel.summary().layout7();
+        bytes.extend_from_slice(&parts.since_rebuild.to_le_bytes());
+        word(bytes, parts.n_prev);
+    }
+    write_history(&state.kernel, bytes, check)
+}
+
+pub(super) fn write_history(
+    kernel: &MeanKernel,
+    bytes: &mut Vec<u8>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let len = u64::try_from(kernel.history_len())
         .map_err(|_| mismatch("history_length", "exceeds u64"))?;
     word(bytes, len);
-    for (index, value) in state.kernel.history().enumerate() {
+    for (index, value) in kernel.history().enumerate() {
         control::checkpoint(index, check)?;
         bytes.push(u8::from(value.is_some()));
         word(bytes, value.map_or(0, f64::to_bits));
@@ -99,7 +128,12 @@ fn read_counts(reader: &mut Reader<'_>) -> Result<(u64, u64, u64)> {
     Ok((reader.u64()?, reader.u64()?, reader.u64()?))
 }
 
-fn history_len(reader: &mut Reader<'_>, positions: u64, window: u64) -> Result<usize> {
+pub(super) fn history_len(
+    reader: &mut Reader<'_>,
+    header: usize,
+    positions: u64,
+    window: u64,
+) -> Result<usize> {
     let len = reader.u64()?;
     if len != positions.min(window) {
         return Err(mismatch(
@@ -109,7 +143,7 @@ fn history_len(reader: &mut Reader<'_>, positions: u64, window: u64) -> Result<u
     }
     let len =
         usize::try_from(len).map_err(|_| mismatch("history_length", "exceeds local usize"))?;
-    if encoded_bytes(len)? != reader.bytes.len() {
+    if encoded_window_bytes(header, len)? != reader.bytes.len() {
         return Err(mismatch(
             "bytes",
             "history length does not match exact segment size",
@@ -198,7 +232,7 @@ fn present(bits: u64) -> Result<Option<f64>> {
     Ok(Some(value))
 }
 
-fn inspect(
+pub(super) fn inspect(
     mut reader: Reader<'_>,
     len: usize,
     summary: &FloatSummary,
@@ -212,8 +246,15 @@ fn inspect(
     counts.validate(summary)
 }
 
-const fn scratch_bytes() -> usize {
-    size_of::<FloatSummary>() + size_of::<Counts>() + size_of::<u64>()
+const fn scratch_bytes(cadence: bool) -> usize {
+    size_of::<FloatSummary>()
+        + size_of::<Counts>()
+        + size_of::<u64>()
+        + if cadence {
+            size_of::<NumericAccumulatorLayout7>()
+        } else {
+            0
+        }
 }
 
 pub(super) fn read(
@@ -221,28 +262,25 @@ pub(super) fn read(
     positions: u64,
     mut reader: Reader<'_>,
     limits: &RestoreLimits<'_>,
+    cadence: bool,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<SequenceState> {
-    limits.candidate(64, scratch_bytes())?;
-    let summary = read_summary(&mut reader)?;
-    let len = history_len(&mut reader, positions, options.window())?;
-    let charge = super::super::history_charge(len)
-        .map_err(|_| mismatch("history_length", "state charge overflowed usize"))?;
-    limits.candidate(charge, scratch_bytes())?;
+    let (charge, scratch) = encoded_requirements(options, reader.bytes.len(), cadence)?;
+    limits.candidate(charge, scratch)?;
+    let mut summary = read_summary(&mut reader)?;
+    if cadence {
+        let mut parts = summary.layout7();
+        read_cadence(&mut reader, &mut parts, options.window(), positions)?;
+        summary = FloatSummary::from_layout7(parts);
+    }
+    let len = history_len(&mut reader, header(cadence), positions, options.window())?;
     inspect(reader, len, &summary, check)?;
-    restored(options, positions, reader, summary, limits, check)
-}
-
-fn restored(
-    options: RollingMeanOptions,
-    positions: u64,
-    mut reader: Reader<'_>,
-    summary: FloatSummary,
-    limits: &RestoreLimits<'_>,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<SequenceState> {
-    let len = (reader.bytes.len() - reader.position) / 9;
-    let values = history(&mut reader, len, limits, check)?;
+    let admit = |capacity| {
+        let actual = super::super::history_charge(capacity)
+            .map_err(|_| mismatch("history_length", "state charge overflowed usize"))?;
+        limits.candidate(actual, scratch)
+    };
+    let values = history(&mut reader, len, admit, check)?;
     let bytes = super::super::history_charge(values.capacity())
         .map_err(|_| mismatch("history_length", "state charge overflowed usize"))?;
     Ok(SequenceState::Mean(RollingMeanState {
@@ -250,22 +288,48 @@ fn restored(
         limits: limits.state,
         bytes,
         kernel: MeanKernel::from_parts(values, summary, positions),
+        checkpoint_cadence: cadence,
     }))
 }
 
-fn history(
+fn read_cadence(
+    reader: &mut Reader<'_>,
+    parts: &mut NumericAccumulatorLayout7,
+    window: u64,
+    positions: u64,
+) -> Result<()> {
+    parts.since_rebuild = u32::from_le_bytes(reader.take()?);
+    parts.n_prev = reader.u64()?;
+    validate_cadence(parts, window, positions, "mean.cadence")
+}
+
+pub(super) fn validate_cadence(
+    parts: &NumericAccumulatorLayout7,
+    window: u64,
+    positions: u64,
+    field: &str,
+) -> Result<()> {
+    let cadence = u64::from(parts.since_rebuild);
+    if cadence > positions
+        || cadence >= window.max(64)
+        || (parts.n_prev != 64 && !(1..=window.min(positions)).contains(&parts.n_prev))
+    {
+        return Err(mismatch(field, "inconsistent rebuild counters"));
+    }
+    Ok(())
+}
+
+pub(super) fn history(
     reader: &mut Reader<'_>,
     len: usize,
-    limits: &RestoreLimits<'_>,
+    admit: impl FnOnce(usize) -> Result<()>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<Option<f64>>> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(len)
         .map_err(|error| mismatch("history", &error.to_string()))?;
-    let actual = super::super::history_charge(values.capacity())
-        .map_err(|_| mismatch("history_length", "state charge overflowed usize"))?;
-    limits.candidate(actual, scratch_bytes())?;
+    admit(values.capacity())?;
     for index in 0..len {
         control::checkpoint(index, check)?;
         values.push(sample(reader)?);

@@ -1,6 +1,6 @@
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 
-use super::{Reduction, ReductionOptions, better_extremum, exact::ExactSum};
+use super::{Reduction, ReductionOptions, better_extremum, dispersion, exact::ExactSum};
 use crate::{
     Result,
     array::{
@@ -27,6 +27,18 @@ pub(in crate::array) fn reduce_checked(
         Reduction::Min | Reduction::Max => {
             extremes(input, plan, options, operation, execution, check)
         }
+        Reduction::Variance { .. } | Reduction::Stddev { .. } => {
+            let read = |lane, work: &mut usize, check: Check<'_>| {
+                dispersion::collect(
+                    plan.values(input, lane),
+                    options.skip_nulls(),
+                    operation,
+                    work,
+                    check,
+                )
+            };
+            execute_lanes::<f64>(input, plan, options, operation, execution, check, read)
+        }
     }
 }
 
@@ -49,30 +61,43 @@ pub(super) fn descriptor_requirements(
     validate_dtype(dtype)?;
     let plan = Lanes::from_shape(shape, options)?;
     let output = output_dtype(dtype, operation);
-    let scratch = descriptor_scratch(plan, operation);
+    let minimum = minimum_samples(operation)?;
+    let scratch = descriptor_scratch(plan, operation, minimum);
     let bytes = elementwise::required_shape_bytes(
         output,
         plan.count,
         plan.rank,
-        nullable || plan.len == 0,
+        nullable || plan.len < minimum,
     )?;
     Ok((plan.count, bytes, scratch))
 }
 
 fn output_dtype(input: ArrayDType, operation: Reduction) -> ArrayDType {
     match operation {
-        Reduction::Sum | Reduction::Mean => ArrayDType::Float64,
+        Reduction::Sum
+        | Reduction::Mean
+        | Reduction::Variance { .. }
+        | Reduction::Stddev { .. } => ArrayDType::Float64,
         Reduction::Min | Reduction::Max => input,
     }
 }
 
-fn descriptor_scratch(plan: Lanes, operation: Reduction) -> usize {
-    if plan.count == 0 || plan.len == 0 {
+fn minimum_samples(operation: Reduction) -> Result<usize> {
+    match operation.ddof() {
+        None | Some(0) => Ok(1),
+        Some(1) => Ok(2),
+        Some(_) => Err(invalid("options.ddof", "expected 0 or 1")),
+    }
+}
+
+fn descriptor_scratch(plan: Lanes, operation: Reduction, minimum: usize) -> usize {
+    if plan.count == 0 || plan.len < minimum {
         return 0;
     }
     match operation {
         Reduction::Sum | Reduction::Mean => Exact::SCRATCH,
         Reduction::Min | Reduction::Max => Extremum::SCRATCH,
+        Reduction::Variance { .. } | Reduction::Stddev { .. } => dispersion::SCRATCH_BYTES,
     }
 }
 
@@ -117,11 +142,20 @@ impl Lanes {
     fn covers_input(self, input: ArrayView<'_>) -> bool {
         self.count == 1 && self.len == input.len()
     }
-    fn all_invalid(self, input: ArrayView<'_>, skip_nulls: bool) -> bool {
-        if self.len == 0 || input.null_count() == input.len() {
-            return true;
-        }
-        self.covers_input(input) && !skip_nulls && input.has_nulls()
+    fn all_invalid(self, input: ArrayView<'_>, skip_nulls: bool, minimum: usize) -> bool {
+        let valid = input.len() - input.null_count();
+        self.len < minimum
+            || valid < minimum
+            || (self.covers_input(input) && !skip_nulls && input.has_nulls())
+    }
+
+    fn values(
+        self,
+        input: ArrayView<'_>,
+        lane: usize,
+    ) -> impl Iterator<Item = Option<f64>> + Clone {
+        let base = lane * self.base_stride;
+        (0..self.len).map(move |position| input.number64(base + position * self.stride))
     }
 }
 
@@ -284,12 +318,33 @@ fn execute<S: State, O: Output>(
     execution: &ArrayExecutionOptions,
     check: Check<'_>,
 ) -> Result<NativeArray> {
-    let invalid = plan.all_invalid(input, options.skip_nulls());
+    let mode = lane_mode(operation);
+    let read = |lane, work: &mut usize, check: Check<'_>| {
+        collect::<S>(
+            plan.values(input, lane),
+            options.skip_nulls(),
+            mode,
+            work,
+            check,
+        )
+    };
+    execute_lanes::<O>(input, plan, options, operation, execution, check, read)
+}
+
+fn execute_lanes<O: Output>(
+    input: ArrayView<'_>,
+    plan: Lanes,
+    options: ReductionOptions,
+    operation: Reduction,
+    execution: &ArrayExecutionOptions,
+    check: Check<'_>,
+    mut read: impl FnMut(usize, &mut usize, Check<'_>) -> Result<Option<f64>>,
+) -> Result<NativeArray> {
+    let invalid = plan.all_invalid(input, options.skip_nulls(), minimum_samples(operation)?);
     let nullable = nullable_output(input, plan, invalid);
     let (count, bytes, predicted_scratch) =
         super::reduction_requirements(input.dtype(), input.shape(), nullable, operation, options)?;
     let scratch = scratch_bytes(plan, invalid, predicted_scratch);
-    let mode = lane_mode(operation);
     execution.validate_allocation(count, bytes, scratch)?;
     let mut output = Vec::with_capacity(count);
     let mut validity = Validity::new(count, nullable);
@@ -299,7 +354,7 @@ fn execute<S: State, O: Output>(
         let value = if invalid {
             None
         } else {
-            collect::<S>(input, plan, lane, options, mode, &mut work, check)?
+            read(lane, &mut work, check)?
         };
         output.push(value.map_or_else(O::default, O::number));
         validity.record(lane, value.is_some());
@@ -323,26 +378,23 @@ fn scratch_bytes(plan: Lanes, invalid: bool, predicted: usize) -> usize {
 }
 
 fn collect<S: State>(
-    input: ArrayView<'_>,
-    plan: Lanes,
-    lane: usize,
-    options: ReductionOptions,
+    values: impl Iterator<Item = Option<f64>>,
+    skip_nulls: bool,
     mode: bool,
     work: &mut usize,
     check: Check<'_>,
 ) -> Result<Option<f64>> {
     let mut state = S::new(mode);
     let mut has_null = false;
-    let base = lane * plan.base_stride;
-    for position in 0..plan.len {
+    for value in values {
         control::step(work, check)?;
-        if let Some(value) = input.number64(base + position * plan.stride) {
+        if let Some(value) = value {
             state.push(value)?;
         } else {
             has_null = true;
         }
     }
-    if has_null && !options.skip_nulls() {
+    if has_null && !skip_nulls {
         Ok(None)
     } else {
         Ok(state.result())

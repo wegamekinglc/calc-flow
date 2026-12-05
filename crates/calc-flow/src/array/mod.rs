@@ -69,6 +69,7 @@ pub use sequence::{
     ArrayStateOptions, AtrState, EwmaState, MacdOutputs, MacdState, RollingMeanState, RsiState,
     atr, macd_components, rsi,
 };
+pub use sequence::{RollingStdOptions, RollingStdState, rolling_std};
 pub use storage::NativeArray;
 
 /// Supported native element types.

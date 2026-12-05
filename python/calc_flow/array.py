@@ -100,12 +100,14 @@ from calc_flow._native_array import reshape as reshape
 from calc_flow._native_array import (
     rolling_mean as rolling_mean,
 )
+from calc_flow._native_array import rolling_std as rolling_std
 from calc_flow._native_array import (
     rsi as rsi,
 )
 from calc_flow._native_array import (
     sqrt as sqrt,
 )
+from calc_flow._native_array import std as std
 from calc_flow._native_array import (
     subtract as subtract,
 )
@@ -113,6 +115,7 @@ from calc_flow._native_array import (
     sum as sum,
 )
 from calc_flow._native_array import transpose as transpose
+from calc_flow._native_array import var as var
 from calc_flow._native_array import (
     where_ as where_,
 )

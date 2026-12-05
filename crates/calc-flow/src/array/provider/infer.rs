@@ -244,9 +244,20 @@ fn nonpointwise(node: &Node, operand: Operand<'_>) -> Result<Descriptor> {
             input,
             axis,
             keepdims,
+            ddof,
             ..
-        } => reduction(*function, operand(input)?, *axis, *keepdims),
+        } => reduction(*function, operand(input)?, *axis, *keepdims, *ddof),
         Node::RollingMean { .. } => rolling_operand(node, operand),
+        Node::RollingStd {
+            input,
+            window,
+            min_periods,
+            ddof,
+            ..
+        } => {
+            let _ = crate::array::RollingStdOptions::new(*window, *min_periods, ddof.unwrap_or(1))?;
+            rolling(operand(input)?)
+        }
         Node::Ewma { .. } => ewma_operand(node, operand),
         _ => layout(node, operand),
     }
@@ -406,7 +417,13 @@ fn numeric_binary_dtype(function: Binary, left: DType, right: DType) -> Result<D
 fn selection(condition: Descriptor, yes: Descriptor, no: Descriptor) -> Result<Descriptor> {
     require_bool(condition.dtype)?;
     let dtype = promote(yes.dtype, no.dtype)?;
-    let output_shape = shape(shape(condition.shape, yes.shape)?, no.shape)?;
+    // When there is a matrix, combine its trailing axes with each operand.
+    // A standalone pair of vectors follows the legacy equal-length rule.
+    let output_shape = if no.shape.rank() == 2 {
+        shape(shape(no.shape, condition.shape)?, yes.shape)?
+    } else {
+        shape(shape(condition.shape, yes.shape)?, no.shape)?
+    };
     Ok(computed(dtype, output_shape, &[condition, yes, no]))
 }
 fn computed(dtype: DType, shape: Shape, inputs: &[Descriptor]) -> Descriptor {
@@ -423,15 +440,25 @@ fn reduction(
     input: Descriptor,
     axis: Option<usize>,
     keepdims: bool,
+    ddof: Option<u8>,
 ) -> Result<Descriptor> {
     require_numeric(input.dtype)?;
-    let dtype = if matches!(function, Reduce::Sum | Reduce::Mean) {
-        DType::Float64
-    } else {
+    let dtype = if matches!(function, Reduce::Min | Reduce::Max) {
         input.dtype
+    } else {
+        DType::Float64
     };
     let shape = input.shape.reduced(axis, keepdims)?;
-    let nullable = input.nullable || input.shape.lane_width(axis)?.is_none_or(|width| width == 0);
+    let ddof = if function.uses_ddof() {
+        usize::from(ddof.unwrap_or(1))
+    } else {
+        0
+    };
+    let nullable = input.nullable
+        || input
+            .shape
+            .lane_width(axis)?
+            .is_none_or(|width| width <= ddof);
     Ok(Descriptor {
         dtype,
         shape,

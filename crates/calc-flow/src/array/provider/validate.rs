@@ -110,6 +110,7 @@ pub(super) fn validate(program: &Program) -> Result<()> {
     )?;
     names(program.nodes.iter().map(Node::id), "options.nodes", 128)?;
     shapes(program)?;
+    reductions(program)?;
     matmuls(program)
 }
 fn shapes(program: &Program) -> Result<()> {
@@ -132,6 +133,27 @@ fn shapes(program: &Program) -> Result<()> {
 
     Ok(())
 }
+fn reductions(program: &Program) -> Result<()> {
+    for node in &program.nodes {
+        if let Node::Reduce { function, ddof, .. } = node {
+            if function.uses_ddof() {
+                if program.ir_version == 1 {
+                    return Err(invalid(
+                        "options.nodes.function",
+                        "var and std require array IR2",
+                    ));
+                }
+                if ddof.is_some_and(|value| value > 1) {
+                    return Err(invalid("options.ddof", "expected 0 or 1"));
+                }
+            } else if ddof.is_some() {
+                return Err(invalid("options.ddof", "only var and std accept ddof"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn matmuls(program: &Program) -> Result<()> {
     if program
         .nodes

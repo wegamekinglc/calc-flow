@@ -2,6 +2,7 @@ use super::{ArrayDType, ArrayExecutionOptions, ArrayView, FloatView, NativeArray
 use crate::Result;
 
 mod axis;
+pub(super) mod dispersion;
 mod exact;
 
 pub(super) use axis::reduce_checked;
@@ -72,12 +73,33 @@ pub enum Reduction {
     Min,
     /// Maximum, retaining input dtype and signed-zero rules.
     Max,
+    /// Float64 variance.
+    Variance {
+        /// Divide the squared deviations by the valid count minus zero or one.
+        ddof: u8,
+    },
+    /// Float64 standard deviation.
+    Stddev {
+        /// Divide the squared deviations by the valid count minus zero or one.
+        ddof: u8,
+    },
+}
+
+impl Reduction {
+    pub(super) const fn ddof(self) -> Option<u8> {
+        match self {
+            Self::Variance { ddof } | Self::Stddev { ddof } => Some(ddof),
+            _ => None,
+        }
+    }
 }
 
 /// Reduces all positions or one axis of a scalar, vector or packed matrix.
 ///
 /// Each lane preserves the exact sum/mean, canonical NaN, null and signed-zero
 /// contracts of the original whole-vector functions. Empty lanes are null.
+/// Variance and standard deviation return null for lanes with at most `ddof`
+/// valid values. An accepted NaN or infinity yields NaN for dispersion.
 ///
 /// ```
 /// use calc_flow::{Result, array::{self, ArrayExecutionOptions, NativeArray, Reduction, ReductionOptions}};
@@ -86,6 +108,9 @@ pub enum Reduction {
 /// let means = array::reduce(input.view(), Reduction::Mean,
 ///     ReductionOptions::default().with_axis(Some(1)), &ArrayExecutionOptions::default())?;
 /// assert_eq!(means.shape(), &[2]);
+/// let deviations = array::reduce(input.view(), Reduction::Stddev { ddof: 1 },
+///     ReductionOptions::default().with_axis(Some(0)), &ArrayExecutionOptions::default())?;
+/// assert_eq!(deviations.dtype(), array::ArrayDType::Float64);
 /// # Ok(())
 /// # }
 /// ```
@@ -93,7 +118,8 @@ pub enum Reduction {
 /// # Errors
 ///
 /// Returns `InvalidArgument` for Boolean inputs, an axis outside the rank,
-/// overflow or exceeded result/scratch limits.
+/// a variance or standard deviation `ddof` outside zero or one, overflow,
+/// or exceeded result/scratch limits.
 pub fn reduce(
     input: ArrayView<'_>,
     operation: Reduction,

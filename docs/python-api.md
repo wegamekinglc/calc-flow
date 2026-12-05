@@ -34,6 +34,7 @@ On this page:
 - [Execution options and provider context](#execution-options-and-provider-context)
 - [Async execution](#async-execution)
 - [Native arrays](#native-arrays)
+  - [Native array sessions](#native-array-sessions)
 - [NumPy and JAX](#numpy-and-jax)
 - [Symbolic declarations and static analysis](#symbolic-declarations-and-static-analysis)
 - [Projects and persistence](#projects-and-persistence)
@@ -625,13 +626,11 @@ Native admission rejects other
 node kinds, including SQL, snapshot SQL, cross-section, window, join, ASOF,
 DISTINCT, ordering, and external-provider nodes, and outputs that request
 ExactlyOnce delivery, with `ConfigError`; use `stream` or `StreamingRunner`
-for those graphs. An explicitly compiled `native:array_sequence@1` plan can
-instead use the native `_StreamSession` binding with a NativeArray, a native
-array `Batch`, or an exact `numpy.ndarray`. It returns NativeArray outputs;
-other external providers remain rejected. This low-level path does not add an
-`ArrayExpr.session` convenience API. Native admission and call errors name the
-physical binding and node IDs of the compiled plan, which can differ from
-logical declaration names. Python-side checks name logical inputs.
+for those graphs. For ordered floating vectors, use the public
+[`ArrayExpr.session`](#native-array-sessions) entry point. Native admission and
+call errors name the physical binding and node IDs of the compiled plan, which
+can differ from logical declaration names. Python-side checks name logical
+inputs.
 
 `watermarks` accepts one policy or a mapping by logical dynamic input name, as
 for `stream`. Each policy maps to caller-driven progress:
@@ -1145,12 +1144,13 @@ proof from caller-supplied metadata.
 bridge and `native:array_sequence@1` stateful stream factory. These are four
 lifecycle entries under three identities. Their frozen capabilities and complete
 options JSON Schemas come from Rust. The array/table factories use option-defined
-ports; the sequence factory has explicit fixed ports. The array factory supports native Boolean/float32/float64
-scalars, vectors and packed matrices. Only true scalars broadcast; `[1]` remains
-a vector, and non-scalar operands require matching shapes. Numeric promotion
-preserves float32 unless an operand is float64. IR version 1 retains its original
-scalar/vector contract; IR version 2 adds rank-two storage, matmul, reshape,
-transpose and axis reductions.
+ports. The sequence factory has explicit fixed ports. The array factory
+supports native Boolean/float32/float64 scalars, vectors and packed matrices.
+Scalars broadcast and pairs of vectors require equal lengths. Matrix operands
+enable [trailing-axis broadcasting](#native-arrays). Numeric promotion
+preserves float32 unless an operand is float64. IR version 1 admits scalars and
+vectors. IR version 2 also supports matrices, matmul, reshape, transpose and
+axis reductions.
 
 The array factory reports `modes=("batch",)`, `stateful=False`,
 `microbatch_invariant=False`, `requires_watermark=False`,
@@ -1163,15 +1163,14 @@ The table bridge reports
 `checkpoint_support="stateless"`, `supports_static_inputs=True`,
 `partition_contract="row_axis_independent"`, `state_layouts=()` and
 `finality="per_row_final"`. It admits one table input with row-preserving native
-work and an optional
-latched static matrix RHS. Its stream mode does not add high-level ArrayExpr
-streaming. All three native factories report `deterministic=True` and
+work and an optional latched static matrix RHS. All three native factories
+report `deterministic=True` and
 `replay_safe=True` for identical inputs on the same implementation and numeric
 contract; these claims do not promise cross-platform bitwise equality or delivery
 guarantees. The sequence factory instead reports `modes=("stream",)`,
 `stateful=True`, `microbatch_invariant=True`, `requires_watermark=False`,
 `checkpoint_support="checkpointed_stateful"`, `state_version=1`,
-`state_layouts=(1, 2, 3)` for the IR1/IR2/IR3 implementation, `supports_static_inputs=False`,
+`state_layouts=(1, 2, 3, 4)`, `supports_static_inputs=False`,
 `partition_contract="single_ordered_sequence"` and `finality="per_row_final"`.
 It uses explicit required array `input`/`output` ports and its own closed options
 schema. Its checkpoint and managed restart contract belongs to that native
@@ -1179,10 +1178,11 @@ factory, not to a Python stateless-provider marker.
 Its earlier IR1-only profile remains valid frozen evidence with layouts `(1,)`
 and `native_sequence_vector@1`. The IR1/IR2 profile requires both supported
 layouts, the vector rule and `native_sequence_indicators@2`, and the complete
-closed schema alternatives. The IR3 profile adds layout 3,
-`native_sequence_indicators@3` and a third schema branch for MACD while preserving
-the two earlier branches. Incomplete or crossed profile evidence fails
-validation. Registration always records its actual Rust producer's descriptor.
+closed schema alternatives. The IR3 profile includes layout 3,
+`native_sequence_indicators@3` and a schema branch for MACD. The IR4 profile
+includes layout 4 and a schema branch that also accepts `rolling_std`.
+Incomplete or crossed profile evidence fails validation. Registration always
+records its actual Rust producer's descriptor.
 
 Use the array/table factories through native ArrayExpr declarations, advanced
 `PipelineBuilder.external` or project surfaces. The sequence factory uses
@@ -1622,10 +1622,13 @@ the resulting immutable bytes without an additional copy. Neither the returned
 array nor its base arrays can regain write access. Conversions never mutate
 the caller's array.
 
-`sum`, `mean`, `min` and `max` return scalar native arrays by default. Nulls propagate
-unless `skip_nulls=True`; empty or all-null inputs produce null scalars.
-Sum and mean return float64; min and max retain the input dtype. Valid NaNs
-follow the native numerical rules and are distinct from nulls.
+`sum`, `mean`, `min`, `max`, `var`, and `std` return scalar native arrays
+by default. Nulls propagate unless `skip_nulls=True`. Empty or all-null inputs
+produce null scalars. Sum, mean, variance and standard deviation return float64.
+Min and max retain the input dtype. For `var` and `std`, `ddof` accepts the
+integers 0 and 1 and defaults to 1. A lane with at most `ddof` accepted samples
+returns null. With enough samples, a valid NaN or infinity produces a valid NaN.
+
 `ewma(values, span=..., min_periods=1)` returns an aligned float64 vector,
 seeds from the first valid value, and shares the table EWMA transition.
 Null and NaN observations are skipped; their readout carries prior state once
@@ -1635,6 +1638,15 @@ the valid-observation warmup is met. `min_periods` may exceed `span`.
 NaNs occupy positions without counting as valid samples. `min_periods` must be
 between one and the window size. It returns an aligned float64 vector and shares
 the table rolling mean's compensated sliding sum, divided only at readout.
+
+`rolling_std(values, window=..., min_periods=1, ddof=1)` returns an aligned
+float64 vector using shifted, compensated sliding moments. Null and NaN
+observations occupy positions in the window and do not count toward
+`min_periods`. A window emits null until it has at least `min_periods` samples
+and more than `ddof` samples. Infinity counts as a sample and produces a valid
+NaN after warm-up. `min_periods` must be between one and the window size and
+`ddof` must be 0 or 1. Extremely small symmetric deviations can round to zero
+when their squared offsets underflow in the sliding accumulator.
 
 `rsi(values, period=n)` and `atr(high, low, close, period=n)` use Wilder
 transitions and return nullable float64 vectors aligned to the inputs. Period
@@ -1712,9 +1724,14 @@ The native eager elementwise functions accept explicit `NativeArray` operands:
 - Conditional selection: `where_(condition, if_true, if_false)` uses a Boolean
   condition; a null condition yields null.
 
-Use a rank-0 native array for broadcasting, for example
-`cfa.add(values, cfa.from_arrow(pa.array([2.0]), shape=()))`. A one-element
-vector remains a vector and cannot broadcast to another vector length.
+Use a rank-0 native array for scalar broadcasting, for example
+`cfa.add(values, cfa.from_arrow(pa.array([2.0]), shape=()))`. With only vector
+operands, lengths must agree. When an operation has a matrix operand, align
+axes from the right. Equal extents match and an extent of one broadcasts to
+the other extent, including zero. For example, `(N, K)` accepts `(K,)`,
+`(1, K)`, or `(N, 1)`. In `where_`, the condition and both branches jointly
+determine the output shape. Broadcasting does not allocate expanded copies of
+the inputs.
 Mixed float32/float64 arithmetic promotes to float64; Boolean operands do not
 implicitly convert to floating values. `pow` requires a finite, non-null
 scalar exponent with magnitude at most 64. IEEE NaN/Inf arithmetic and
@@ -1735,14 +1752,13 @@ into packed row-major order. Scalars/vectors and empty/size-one matrix axes
 remain aliases; other transposes copy values and masks. Budgets charge new
 buffers and descriptors, while aliases do not charge existing input buffers.
 
-`sum`, `mean`, `min` and `max` also accept `axis=None` and `keepdims=False`.
-No axis means all positions; otherwise choose a nonnegative axis below rank.
+`sum`, `mean`, `min`, `max`, `var`, and `std` also accept `axis=None`
+and `keepdims=False`. No axis means all positions. Otherwise choose a
+nonnegative axis below rank.
 Keepdims retains reduced dimensions at extent one; scalar full reductions stay
 scalar. Each lane uses the original null/NaN/signed-zero and exact sum/mean
-contracts. Empty/all-null accepted lanes return null, including sum. Matrices
-must be explicitly reshaped to vectors before EWMA or rolling sequence work.
-Elementwise operands broadcast only scalars or identical shapes: `(n,)` and
-`(n,1)` remain distinct.
+contracts. Empty and all-null accepted lanes return null. EWMA and the rolling
+sequence functions require rank-one input.
 
 Run [`examples/native_matrices.py`](../examples/native_matrices.py) for an Arrow-only
 matrix product, axis mean and shape-transform example.
@@ -1761,9 +1777,10 @@ moving-mean, conditional-selection and reduction example.
 ### Native sequence provider
 
 The advanced stream identity `native:array_sequence@1` consumes one real native
-float32 or float64 ingress and emits one aligned float64 vector Batch per input,
-including empty chunks. Its descriptor pins the input dtype. EWMA, rolling mean
-and RSI take vectors; ATR takes packed row-major `[n, 3]` high, low, close rows.
+float32 or float64 ingress and emits one aligned float64 array Batch per input,
+including empty chunks. Its descriptor pins the input dtype. EWMA, rolling mean,
+rolling standard deviation and RSI take vectors. ATR takes packed row-major
+`[n, 3]` high, low, close rows.
 Packed ATR has one dtype, no implicit zip or broadcasting, and accepts `[0, 3]`.
 Scalars, Boolean values, other shapes, static inputs and second dynamic ingresses
 are rejected. Ordered positions advance state in arrival order. Batch metadata sequence numbers
@@ -1780,8 +1797,9 @@ the indicator contract above. `execution` holds output/allocation limits and `st
 holds `max_state_bytes`; both are optional and reject unknown keys. These options
 use the sequence factory's schema, independently of array_expr IR1/IR2.
 Compile it through `PipelineBuilder.external` with an explicitly registered
-Runtime and run it through explicit native source/sink bindings. EWMA and
-rolling mean use checkpoint layout 1 in every IR; RSI and ATR use layout 2.
+Runtime and run it through explicit native source/sink bindings. EWMA uses
+checkpoint layout 1. Rolling mean uses layout 1 in IR1–IR3. RSI and ATR use
+layout 2.
 Layout-1 rolling-mean state stores the compensated sum, correction and finite
 sample count and accepts only its compensated numeric marker; checkpoints
 carrying earlier mean markers are rejected rather than migrated. IR3 additionally
@@ -1789,14 +1807,16 @@ accepts `{"function":"macd_components"}` with the five optional MACD parameters
 and their 12/26/9/1/1 defaults. Input is one float32/float64 vector; its single
 float64 output has shape `[n, 3]` in line/signal/histogram order. The element
 limit counts all `3*n` positions. MACD uses layout 3 and retains its full 56-byte
-numerical group even when a downstream consumer selects one component. Semantic state
-version 1 identifies their codec and recovery contracts independently of
-layout, capability schema 5, project format 3, and managed manifest version 4.
+numerical group even when a downstream consumer selects one component. IR4
+accepts `{"function":"rolling_std","window":20}` with optional
+`min_periods` and `ddof`. IR4 rolling mean and rolling standard deviation both
+use layout 4 with separate kernel markers. Their checkpoints preserve the
+window history and numerical repair cadence. Semantic state version 1 is
+independent of layout, capability schema 5, project format 3, and managed
+manifest version 4.
 
-The Python API adds no owned state class, `ArrayExpr.stream`, implicit input zip,
-or mixed array/table stream result convenience method. Independent sequence
-nodes own independent state; one sequence cannot be split into parallel
-partitions. Existing NumPy/JAX lifecycle and numerical contracts remain unchanged.
+Independent sequence nodes own independent state. Each sequence runs in a
+single ordered partition.
 
 ### Native ArrayExpr declarations and collection
 
@@ -1808,9 +1828,12 @@ values. `Program.with_input` accepts an ArrayExpr only when it is an
 `array_input` declaration.
 
 Native ArrayExpr supports arithmetic, comparisons and Boolean operators, plus
-`reshape(shape)`, `transpose()` and `sum/mean/min/max(axis=None, keepdims=False,
-skip_nulls=False)`. Rust infers dtype and shape from descriptors; analysis never
-allocates sample arrays or imports NumPy/JAX. Python integer scalar operands must
+`reshape(shape)`, `transpose()`, and `sum/mean/min/max/var/std(axis=None,
+keepdims=False, skip_nulls=False)`. `var` and `std` also take `ddof=1`.
+Rank-one floating expressions support `rolling_mean`, `ewma`, and
+`rolling_std` with the eager functions' kernel parameters. Rust infers dtype
+and shape from descriptors. Analysis never allocates sample arrays or imports
+NumPy/JAX. Python integer scalar operands must
 have magnitude at most `2**53` before encoding; finite Python float literals
 retain the full float64 range. Boolean literals remain Boolean.
 
@@ -1837,17 +1860,19 @@ copied and payloads remain read-only. Every call compiles a fresh plan from a
 cached declaration template; payloads are never cached. `array_options` limits
 each lowered native IR execution, rather than total memory for an arbitrary
 graph, and its normalized limits participate in the template cache key.
-The blocking method rejects a running event loop. Async array collection,
-mixed table/array Program outputs and `ArrayExpr.stream` are not available.
-Advanced stateful vector streams use the separate
-[native sequence provider](#native-sequence-provider). `compute`, TableExpr collection and Program collection return tables.
+The blocking method rejects a running event loop. Use a
+[native array session](#native-array-sessions) for ordered pushes or the
+[native sequence provider](#native-sequence-provider) for explicit streaming
+graphs. `compute`, TableExpr collection and Program collection return tables.
 
 `linalg.from_columns(table, columns=..., backend="native")` establishes a
 semantic row origin. Use the same TableExpr node in `from_columns` and
 `attach_columns`; reuse a filtered or projected table for both operations.
-`linalg.matmul` accepts arbitrary static parameter names;
-row-preserving arithmetic and rank-two `mean(axis=1)` can precede
-`table.attach_columns`. A native vector attaches as one column. A bridge segment
+`linalg.matmul` accepts arbitrary static parameter names. Row-preserving
+arithmetic and rank-two `axis=1` reductions can precede
+`table.attach_columns`. Keep `keepdims=True` to broadcast the reduction back
+over the original columns while preserving row correspondence. A native
+vector attaches as one column. A bridge segment
 admits at most one matmul with a direct static RHS. A direct attachment of a
 two-matmul chain is unsupported. To use successive table matmuls, explicitly
 attach the first result, call `from_columns` on that new TableExpr, multiply and
@@ -1867,6 +1892,34 @@ old shape cannot make them attachable. An independent `array_input` has no table
 origin. NativeArray values in TableExpr/Program stream input mappings bind
 static array parameters; they do not enable dynamic array stream inputs.
 NumPy/JAX declarations retain their existing admission contracts.
+
+### Native array sessions
+
+`ArrayExpr.session(*, runtime, options=None, array_options=None, config=None,
+checkpoints=None, restore=...)` opens a synchronous `calc_flow.ArrayStreamSession`.
+Declare one `rolling_mean`, `ewma`, or `rolling_std` directly on a native
+`array_input` with dtype `"float32"` or `"float64"` and shape `(None,)`.
+Register the native providers on the supplied `Runtime`. The same declaration
+can collect the historical series with `collect_array`.
+
+- `push(values)` accepts the declared floating vector as a `NativeArray` or
+  native array `Batch`. Each push returns an aligned float64 `NativeArray`,
+  including for an empty chunk. State advances in arrival order.
+- `finish()` ends the session and returns an empty float64 vector. `close()`
+  releases state without flushing and can be called repeatedly. Use
+  `with expression.session(...) as session` to close it on context exit.
+- `checkpoint()` writes managed state synchronously and returns its epoch.
+  Supply `RunOptions(checkpoint_directory=path)` or a
+  `ManagedCheckpointRuntime` through `checkpoints`. With the same
+  declaration, limits and storage, pass `restore=True` to resume from the highest
+  complete session epoch. The caller supplies the subsequent chunks.
+
+Without managed storage the state lives in memory. `config` or `options.stream`
+selects the runtime configuration. `array_options` controls output elements
+and allocation limits. Construction, restoration and checkpointing reject a
+running event loop. Push and finish execute on the caller's thread, including
+inside a running event loop. See the
+[array session example](array-guide.md#run-one-array-calculation-over-history-and-live-samples).
 
 ## NumPy and JAX
 

@@ -364,6 +364,22 @@ fn stateful<'a>(
     match node {
         Node::Reduce { input, .. } => reduce(node, get(input)?, options, check),
         Node::RollingMean { input, .. } => rolling_mean(node, get(input)?, options, check),
+        Node::RollingStd {
+            input,
+            window,
+            min_periods,
+            ddof,
+            ..
+        } => {
+            let parameters =
+                array::RollingStdOptions::new(*window, *min_periods, ddof.unwrap_or(1))?;
+            array::sequence::stddev::rolling_std_checked(
+                get(input)?.view(),
+                parameters,
+                options,
+                check,
+            )
+        }
         Node::Ewma { input, .. } => ewma(node, get(input)?, options, check),
         _ => layout(node, get, options, check),
     }
@@ -494,12 +510,13 @@ fn reduce(
         skip_nulls,
         axis,
         keepdims,
+        ddof,
         ..
     } = node
     else {
         unreachable!("reduction node was selected")
     };
-    let operation = function.native();
+    let operation = function.native(*ddof);
     let options = array::ReductionOptions::default()
         .with_skip_nulls(*skip_nulls)
         .with_axis(*axis)

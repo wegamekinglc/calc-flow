@@ -15,6 +15,7 @@ from calc_flow import _native as _native
 from calc_flow import symbolic
 from calc_flow._macd import MacdOutputs as MacdOutputs
 from calc_flow.array import register_jax, register_numpy
+from calc_flow.array_session import ArrayStreamSession
 from calc_flow.asof_join_spec import AsofJoinSide, AsofJoinSpec, AsofStateLimits
 from calc_flow.capabilities import (
     CapabilityRule,
@@ -228,6 +229,7 @@ __all__ = [
     "StreamOutput",
     "StreamResults",
     "StreamSession",
+    "ArrayStreamSession",
     "Expr",
     "ColumnExpr",
     "TableExpr",

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use super::super::{ArrayDType, ArrayExecutionOptions, invalid};
 use crate::Result;
@@ -92,17 +92,32 @@ pub(super) enum Reduce {
     Mean,
     Min,
     Max,
+    Var,
+    Std,
 }
 
 impl Reduce {
-    pub(super) const fn native(self) -> crate::array::Reduction {
+    pub(super) const fn uses_ddof(self) -> bool {
+        matches!(self, Self::Var | Self::Std)
+    }
+
+    pub(super) fn native(self, ddof: Option<u8>) -> crate::array::Reduction {
+        let ddof = ddof.unwrap_or(1);
         match self {
             Self::Sum => crate::array::Reduction::Sum,
             Self::Mean => crate::array::Reduction::Mean,
             Self::Min => crate::array::Reduction::Min,
             Self::Max => crate::array::Reduction::Max,
+            Self::Var => crate::array::Reduction::Variance { ddof },
+            Self::Std => crate::array::Reduction::Stddev { ddof },
         }
     }
+}
+
+fn parse_ddof<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u8>, D::Error> {
+    u8::deserialize(deserializer).map(Some)
 }
 
 pub(super) const fn one() -> u64 {
@@ -148,6 +163,8 @@ pub(super) enum Node {
         axis: Option<usize>,
         #[serde(default)]
         keepdims: bool,
+        #[serde(default, deserialize_with = "parse_ddof")]
+        ddof: Option<u8>,
     },
     RollingMean {
         id: String,
@@ -155,6 +172,15 @@ pub(super) enum Node {
         window: u64,
         #[serde(default = "one")]
         min_periods: u64,
+    },
+    RollingStd {
+        id: String,
+        input: String,
+        window: u64,
+        #[serde(default = "one")]
+        min_periods: u64,
+        #[serde(default, deserialize_with = "parse_ddof")]
+        ddof: Option<u8>,
     },
     Ewma {
         id: String,
@@ -189,6 +215,7 @@ impl Node {
             | Self::Where { id, .. }
             | Self::Reduce { id, .. }
             | Self::RollingMean { id, .. }
+            | Self::RollingStd { id, .. }
             | Self::Ewma { id, .. }
             | Self::Matmul { id, .. }
             | Self::Reshape { id, .. }
@@ -201,6 +228,7 @@ impl Node {
             Self::Unary { input, .. }
             | Self::Reduce { input, .. }
             | Self::RollingMean { input, .. }
+            | Self::RollingStd { input, .. }
             | Self::Ewma { input, .. }
             | Self::Reshape { input, .. }
             | Self::Transpose { input, .. } => vec![input],

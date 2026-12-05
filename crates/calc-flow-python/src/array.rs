@@ -1,7 +1,7 @@
 use crate::arrow_compat;
 use calc_flow::array::{
     ArrayDType, ArrayExecutionOptions, ArrayView, EwmaOptions, NativeArray, Reduction,
-    ReductionOptions, RollingMeanOptions,
+    ReductionOptions, RollingMeanOptions, RollingStdOptions,
 };
 use datafusion::arrow::{
     array::{Array, BooleanArray, PrimitiveArray, cast::AsArray},
@@ -365,7 +365,7 @@ fn _native_array_from_arrow(
         .map_err(crate::error::to_py_err)
 }
 
-#[pyfunction]
+#[pyfunction(signature = (array, operation, options, max_elements, max_allocation_bytes, ddof=None))]
 fn _native_array_reduce(
     py: Python<'_>,
     array: &PyNativeArray,
@@ -373,8 +373,16 @@ fn _native_array_reduce(
     options: (bool, Option<usize>, bool),
     max_elements: usize,
     max_allocation_bytes: usize,
+    ddof: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyNativeArray> {
     let function = match operation {
+        "var" => Reduction::Variance {
+            ddof: reduction_ddof(ddof)?,
+        },
+        "std" => Reduction::Stddev {
+            ddof: reduction_ddof(ddof)?,
+        },
+        _ if ddof.is_some() => return Err(invalid("options.ddof", "only var and std accept ddof")),
         "sum" => Reduction::Sum,
         "mean" => Reduction::Mean,
         "min" => Reduction::Min,
@@ -398,6 +406,20 @@ fn _native_array_reduce(
     })
     .map(PyNativeArray::from_inner)
     .map_err(crate::error::to_py_err)
+}
+
+fn reduction_ddof(value: Option<&Bound<'_, PyAny>>) -> PyResult<u8> {
+    let Some(value) = value else {
+        return Ok(1);
+    };
+    if !value.is_exact_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err("options.ddof must be an integer"));
+    }
+    value
+        .extract::<u8>()
+        .ok()
+        .filter(|ddof| *ddof <= 1)
+        .ok_or_else(|| invalid("options.ddof", "expected 0 or 1"))
 }
 
 #[pyfunction]
@@ -436,6 +458,25 @@ fn _native_array_rolling_mean(
     let input = &array.inner;
     let execution = execution_limits(max_elements, max_allocation_bytes);
     py.detach(move || calc_flow::array::rolling_mean(input.float_view()?, options, &execution))
+        .map(PyNativeArray::from_inner)
+        .map_err(crate::error::to_py_err)
+}
+
+#[pyfunction]
+fn _native_array_rolling_std(
+    py: Python<'_>,
+    array: &PyNativeArray,
+    window: u64,
+    min_periods: u64,
+    ddof: u8,
+    max_elements: usize,
+    max_allocation_bytes: usize,
+) -> PyResult<PyNativeArray> {
+    let options =
+        RollingStdOptions::new(window, min_periods, ddof).map_err(crate::error::to_py_err)?;
+    let input = &array.inner;
+    let execution = execution_limits(max_elements, max_allocation_bytes);
+    py.detach(move || calc_flow::array::rolling_std(input.view(), options, &execution))
         .map(PyNativeArray::from_inner)
         .map_err(crate::error::to_py_err)
 }
@@ -613,6 +654,7 @@ fn register_calculations(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_native_array_reduce, module)?)?;
     module.add_function(wrap_pyfunction!(_native_array_ewma, module)?)?;
     module.add_function(wrap_pyfunction!(_native_array_rolling_mean, module)?)?;
+    module.add_function(wrap_pyfunction!(_native_array_rolling_std, module)?)?;
     register_elementwise(module)
 }
 

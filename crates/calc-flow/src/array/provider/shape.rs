@@ -1,4 +1,4 @@
-use super::super::invalid;
+use super::super::{elementwise::broadcast_extent, invalid};
 use crate::Result;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,11 +71,14 @@ impl Shape {
         match (self, other) {
             (Self::Scalar, other) | (other, Self::Scalar) => Ok(other),
             (Self::Vector(left), Self::Vector(right)) => dimension(left, right).map(Self::Vector),
-            (Self::Matrix(a, b), Self::Matrix(c, d)) => matrix(a, b, c, d),
-            _ => Err(invalid(
-                "options.nodes.shape",
-                "non-scalar operand ranks must agree",
+            (Self::Matrix(a, b), Self::Matrix(c, d)) => Ok(Self::Matrix(
+                broadcast_dimension(a, c)?,
+                broadcast_dimension(b, d)?,
             )),
+            (Self::Matrix(rows, columns), Self::Vector(other))
+            | (Self::Vector(other), Self::Matrix(rows, columns)) => {
+                Ok(Self::Matrix(rows, broadcast_dimension(columns, other)?))
+            }
         }
     }
     pub(super) const fn transpose(self) -> Self {
@@ -158,6 +161,15 @@ fn dimension(left: Option<usize>, right: Option<usize>) -> Result<Option<usize>>
     }
     Ok(left.or(right))
 }
-fn matrix(a: Option<usize>, b: Option<usize>, c: Option<usize>, d: Option<usize>) -> Result<Shape> {
-    Ok(Shape::Matrix(dimension(a, c)?, dimension(b, d)?))
+fn broadcast_dimension(left: Option<usize>, right: Option<usize>) -> Result<Option<usize>> {
+    match (left, right) {
+        (Some(left), Some(right)) => broadcast_extent(left, right).map(Some).ok_or_else(|| {
+            invalid(
+                "options.nodes.shape",
+                "operand extents must agree or be one",
+            )
+        }),
+        (Some(1), _) | (_, Some(1)) => Ok(None),
+        _ => Ok(left.or(right)),
+    }
 }

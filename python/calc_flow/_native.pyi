@@ -92,6 +92,7 @@ def _native_array_reduce(
     options: tuple[bool, int | None, bool],
     max_elements: int,
     max_allocation_bytes: int,
+    ddof: int | None = None,
 ) -> NativeArray: ...
 def _native_array_ewma(
     array: NativeArray,
@@ -124,6 +125,14 @@ def _native_array_rolling_mean(
     array: NativeArray,
     window: int,
     min_periods: int,
+    max_elements: int,
+    max_allocation_bytes: int,
+) -> NativeArray: ...
+def _native_array_rolling_std(
+    array: NativeArray,
+    window: int,
+    min_periods: int,
+    ddof: int,
     max_elements: int,
     max_allocation_bytes: int,
 ) -> NativeArray: ...

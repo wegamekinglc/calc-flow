@@ -47,6 +47,13 @@ fn kernel(version: u64) -> Value {
     if version >= 3 {
         values.push(macd_kernel());
     }
+    if version >= 4 {
+        values.push(object(
+            json!({"function":{"const":"rolling_std"},"window":positive(),"min_periods":minimum(),
+                "ddof":{"type":"integer","enum":[0,1],"default":1}}),
+            &["function", "window"],
+        ));
+    }
     json!({"oneOf": values})
 }
 fn positive_default(default: u64) -> Value {
@@ -78,11 +85,12 @@ fn versioned(version: &Value, kernels: u64) -> Value {
     )
 }
 fn options() -> Value {
-    let mut schema = versioned(&json!({"enum":[1,2,3]}), 3);
+    let mut schema = versioned(&json!({"enum":[1,2,3,4]}), 4);
     schema["oneOf"] = json!([
         versioned(&json!({"const":1}), 1),
         versioned(&json!({"const":2}), 2),
-        versioned(&json!({"const":3}), 3)
+        versioned(&json!({"const":3}), 3),
+        versioned(&json!({"const":4}), 4)
     ]);
     schema
 }
@@ -96,7 +104,7 @@ pub(super) fn descriptor() -> JsonMap {
         "options_json_schema":crate::json::canonical_json(&options()).expect("schema contains only JSON data"),
         "modes":["stream"], "stateful":true, "microbatch_invariant":true,
         "requires_watermark":false, "finality":"per_row_final",
-        "checkpoint_support":"checkpointed_stateful", "state_version":1, "state_layouts":[1,2,3],
+        "checkpoint_support":"checkpointed_stateful", "state_version":1, "state_layouts":[1,2,3,4],
         "deterministic":true, "replay_safe":true, "supports_static_inputs":false,
         "partition_contract":"single_ordered_sequence",
         "array_rules":{"supported_dtypes":["float32","float64"],

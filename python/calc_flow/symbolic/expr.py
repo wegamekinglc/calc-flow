@@ -15,7 +15,12 @@ import pyarrow as pa
 from typing_extensions import Concatenate, ParamSpec, Unpack
 
 from calc_flow._compat import TypeAliasType, dataclass
-from calc_flow.options import RunOptions, _SessionKeywords, _StreamKeywords
+from calc_flow.options import (
+    RunOptions,
+    _ArraySessionKeywords,
+    _SessionKeywords,
+    _StreamKeywords,
+)
 from calc_flow.symbolic.domains import (
     array_operator_error,
     bool_error,
@@ -49,6 +54,7 @@ from calc_flow.symbolic.types import (
     check_table_field_type,
     require_non_empty_str,
     require_non_negative_int,
+    require_positive_int,
 )
 
 if TYPE_CHECKING:
@@ -56,6 +62,7 @@ if TYPE_CHECKING:
 
     from calc_flow._native import Batch, ExecutionOptions, NativeArray
     from calc_flow._native_array import ArrayExecutionOptions
+    from calc_flow.array_session import ArrayStreamSession
     from calc_flow.asof_join_spec import AsofStateLimits
     from calc_flow.compute import TableData
     from calc_flow.pipeline import Runtime
@@ -348,6 +355,42 @@ class ArrayExpr(Expr[object]):
 
         return _collect_array(self, inputs, runtime, options, array_options)
 
+    def rolling_mean(self, *, window: int, min_periods: int = 1) -> ArrayExpr:
+        """Declare a rolling mean over a rank-one native floating array."""
+        return _array_sequence(
+            self, "rolling_mean", window=window, min_periods=min_periods
+        )
+
+    def ewma(self, *, span: int, min_periods: int = 1) -> ArrayExpr:
+        """Declare an exponentially weighted mean over a native floating vector."""
+        return _array_sequence(self, "ewma", span=span, min_periods=min_periods)
+
+    def rolling_std(
+        self, *, window: int, min_periods: int = 1, ddof: Literal[0, 1] = 1
+    ) -> ArrayExpr:
+        """Declare standard deviation over a native floating vector's row window."""
+        return _array_sequence(
+            self, "rolling_std", window=window, min_periods=min_periods, ddof=ddof
+        )
+
+    def session(
+        self,
+        *,
+        runtime: Runtime,
+        options: RunOptions | None = None,
+        array_options: ArrayExecutionOptions | None = None,
+        **streaming: Unpack[_ArraySessionKeywords],
+    ) -> ArrayStreamSession:
+        """Open a caller-thread session over one ordered native array input.
+
+        Use a sequence operation directly over a floating array_input with
+        shape=(None,). Supply managed storage through options.checkpoint_directory
+        or checkpoints and request restore explicitly to continue saved state.
+        """
+        from calc_flow.array_session import _open_array_session
+
+        return _open_array_session(self, runtime, options, array_options, **streaming)
+
     def reshape(self, shape: Sequence[int], /) -> ArrayExpr:
         """Declare a packed scalar/vector/matrix reshape with concrete extents."""
         if isinstance(shape, (str, bytes)) or not isinstance(shape, Sequence):
@@ -405,6 +448,28 @@ class ArrayExpr(Expr[object]):
     ) -> ArrayExpr:
         """Declare a native maximum over all positions or one axis."""
         return _array_reduce(self, "max", axis, keepdims, skip_nulls)
+
+    def var(
+        self,
+        *,
+        axis: int | None = None,
+        keepdims: bool = False,
+        skip_nulls: bool = False,
+        ddof: Literal[0, 1] = 1,
+    ) -> ArrayExpr:
+        """Declare a Float64 variance over all positions or one axis."""
+        return _array_reduce(self, "var", axis, keepdims, skip_nulls, ddof=ddof)
+
+    def std(
+        self,
+        *,
+        axis: int | None = None,
+        keepdims: bool = False,
+        skip_nulls: bool = False,
+        ddof: Literal[0, 1] = 1,
+    ) -> ArrayExpr:
+        """Declare a Float64 standard deviation over all positions or one axis."""
+        return _array_reduce(self, "std", axis, keepdims, skip_nulls, ddof=ddof)
 
     def __eq__(self, other: ArrayOperand, /) -> ArrayExpr:
         return _array_binary(self, other, "eq", "==")
@@ -467,18 +532,49 @@ class ArrayExpr(Expr[object]):
         return ArrayExpr(build("not", (self._node,), {}))
 
 
+def _array_ddof(value: object, path: str) -> CInt:
+    count = require_non_negative_int(value, f"{path}.ddof")
+    if count > 1:
+        raise ValueError(f"{path}.ddof: expected 0 or 1")
+    return CInt(count)
+
+
+def _array_sequence(
+    value: ArrayExpr, function: str, *, ddof: int | None = None, **counts: int
+) -> ArrayExpr:
+    path = f"ArrayExpr.{function}"
+    attrs = {
+        name: CInt(require_positive_int(count, f"{path}.{name}"))
+        for name, count in counts.items()
+    }
+    if "window" in attrs and attrs["min_periods"].value > attrs["window"].value:
+        raise ValueError(f"{path}.min_periods: expected 1..=window")
+    if function == "rolling_std":
+        attrs["ddof"] = _array_ddof(ddof, path)
+    return ArrayExpr(
+        build("array_sequence", (value._node,), {"function": CStr(function), **attrs})
+    )
+
+
 def _array_reduce(
     value: ArrayExpr,
     function: str,
     axis: int | None,
     keepdims: bool,
     skip_nulls: bool,
+    *,
+    ddof: int | None = None,
 ) -> ArrayExpr:
     if axis is not None:
         require_non_negative_int(axis, f"ArrayExpr.{function}.axis")
     for name, flag in (("keepdims", keepdims), ("skip_nulls", skip_nulls)):
         if type(flag) is not bool:
             raise TypeError(f"ArrayExpr.{function}.{name}: expected a bool")
+    degrees = (
+        {"ddof": _array_ddof(ddof, f"ArrayExpr.{function}")}
+        if function in ("var", "std")
+        else {}
+    )
     return ArrayExpr(
         build(
             "array_reduce",
@@ -488,6 +584,7 @@ def _array_reduce(
                 "axis": CNull() if axis is None else CInt(axis),
                 "keepdims": CBool(keepdims),
                 "skip_nulls": CBool(skip_nulls),
+                **degrees,
             },
         )
     )

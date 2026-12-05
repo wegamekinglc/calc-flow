@@ -291,6 +291,12 @@ statements, multiple statements, and table backend selectors.
   caller-thread contract. The PyO3 `_StreamSession` binding releases the global
   interpreter lock (GIL) per call and raises `RuntimeError` for busy, closed,
   finished, or failed sessions. See `docs/python-api.md`.
+- `python/calc_flow/array_session.py` implements `ArrayStreamSession` behind
+  `ArrayExpr.session`. One ordered, dynamic native floating vector feeds a
+  rolling mean, EWMA, or rolling standard deviation. The same declaration
+  supports finite `collect_array` and synchronous pushes, each returning a
+  `NativeArray`. Sessions use the PyO3 binding and can checkpoint and resume
+  through managed v4 storage.
 - `Program(name, mode="batch")` or `Program(name, mode="stream")` fixes the
   lifecycle at construction; legacy `engine="sql"|"streaming"` is an exclusive
   alias. Exactly one selector is required. Immutable `with_input` and `output`

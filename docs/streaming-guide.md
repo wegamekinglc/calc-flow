@@ -72,6 +72,13 @@ Start with the [synchronous session example](../examples/37_stream_session.py).
 See [stream sessions](python-api.md#stream-sessions) and
 [session watermarks](#session-watermarks).
 
+For one ordered floating vector, use
+[`ArrayExpr.session()`](python-api.md#native-array-sessions) and push
+`NativeArray` chunks directly. The same rolling or EWMA declaration can run
+against complete history with `collect_array`. Both table sessions and
+array sessions use explicit v4 checkpoint capture and caller-supplied
+continuation.
+
 Batch and stream plans are intentionally different types. A batch plan cannot
 be passed to `StreamingRunner`, and a stream plan cannot be executed with
 `execute()`.
@@ -2097,16 +2104,20 @@ recovery validates the full group and identity before connectors open.
 ## Native array sequence recovery
 
 The Rust `NativeArraySequenceFactory` provides a single ordered Array ingress
-with one rolling-mean, EWMA, RSI, ATR or complete MACD kernel. Rolling mean
-and EWMA retain IR1/layout1. RSI vectors and packed ATR inputs use IR2/layout2;
-packed ATR has shape `[rows, 3]` in high/low/close order. Both indicators return
-nullable float64 vectors with complete-period warm-up and missing-segment resets.
-IR3 MACD input is a native float vector and its output is packed `[rows, 3]` in
-line, signal, histogram order, with layout-3 recovery. The factory uses the
-runner's normal bounded edges, barriers and EOF checkpoints. Equal dynamic
-batches remain valid;
-static declarations, implicit entity grouping and multi-input sequence joins
-are unsupported. See the [Rust sequence contract](rust-api.md#checkpointed-native-array-sequences)
+with one kernel. EWMA uses layout 1. Rolling mean uses layout 1 in IR1–IR3.
+RSI vectors and packed ATR inputs use layout 2. Packed ATR has shape
+`[rows, 3]` in high/low/close order. These two indicators return nullable
+float64 vectors with complete-period warm-up and missing-segment resets.
+IR3 adds MACD with layout-3 recovery. It consumes a native floating vector and
+outputs packed `[rows, 3]` in line, signal, histogram order. IR4 rolling mean
+and rolling standard deviation use layout 4 to preserve the window history
+and the numerical repair cadence.
+
+In a runner the factory uses normal bounded edges, barriers and EOF
+checkpoints. Equal dynamic batches remain valid. For direct Python pushes
+and explicit session checkpoints, use
+[`ArrayExpr.session()`](python-api.md#native-array-sessions). See the
+[Rust sequence contract](rust-api.md#checkpointed-native-array-sequences)
 and [executable example](../crates/calc-flow/examples/native_sequence_stream.rs).
 
 Managed local recovery checks native encoded lengths and numerical-state

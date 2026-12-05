@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from calc_flow import _native
 from calc_flow._compat import dataclass
@@ -78,6 +78,8 @@ def _reduce(
     operation: str,
     options: tuple[bool, int | None, bool],
     execution: ArrayExecutionOptions | None,
+    *,
+    ddof: int | None = None,
 ) -> NativeArray:
     skip_nulls, axis, keepdims = options
     if type(keepdims) is not bool:
@@ -93,6 +95,7 @@ def _reduce(
         (skip_nulls, axis, keepdims),
         limits.max_elements,
         limits.max_allocation_bytes,
+        ddof=ddof,
     )
 
 
@@ -144,6 +147,43 @@ def max(
     return _reduce(array, "max", (skip_nulls, axis, keepdims), execution)
 
 
+def _ddof(value: int) -> int:
+    _integer(value, "options.ddof")
+    if value > 1:
+        raise _native.ConfigError("options.ddof: expected 0 or 1")
+    return value
+
+
+def var(
+    array: NativeArray,
+    *,
+    axis: int | None = None,
+    keepdims: bool = False,
+    skip_nulls: bool = False,
+    ddof: Literal[0, 1] = 1,
+    execution: ArrayExecutionOptions | None = None,
+) -> NativeArray:
+    """Return float64 variance, with null for lanes with at most ddof samples."""
+    return _reduce(
+        array, "var", (skip_nulls, axis, keepdims), execution, ddof=_ddof(ddof)
+    )
+
+
+def std(
+    array: NativeArray,
+    *,
+    axis: int | None = None,
+    keepdims: bool = False,
+    skip_nulls: bool = False,
+    ddof: Literal[0, 1] = 1,
+    execution: ArrayExecutionOptions | None = None,
+) -> NativeArray:
+    """Return float64 standard deviation along the selected axis."""
+    return _reduce(
+        array, "std", (skip_nulls, axis, keepdims), execution, ddof=_ddof(ddof)
+    )
+
+
 def ewma(
     array: NativeArray,
     *,
@@ -175,6 +215,26 @@ def rolling_mean(
         array,
         _integer(window, "options.window"),
         _integer(min_periods, "options.min_periods"),
+        limits.max_elements,
+        limits.max_allocation_bytes,
+    )
+
+
+def rolling_std(
+    array: NativeArray,
+    *,
+    window: int,
+    min_periods: int = 1,
+    ddof: Literal[0, 1] = 1,
+    execution: ArrayExecutionOptions | None = None,
+) -> NativeArray:
+    """Return aligned float64 row-window standard deviations."""
+    limits = _execution(execution)
+    return _native._native_array_rolling_std(
+        array,
+        _integer(window, "options.window"),
+        _integer(min_periods, "options.min_periods"),
+        _ddof(ddof),
         limits.max_elements,
         limits.max_allocation_bytes,
     )
