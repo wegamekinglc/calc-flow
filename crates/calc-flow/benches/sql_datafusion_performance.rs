@@ -1742,31 +1742,50 @@ fn verify_asof_oracle(input: &Batch, output: &Batch, entities: usize) -> BenchRe
     if output.num_rows() != input.num_rows() {
         return Err("ASOF benchmark did not retain every left row".into());
     }
+    let prices = asof_input_prices(input)?;
+    let mut seen = vec![false; prices.len()];
+    // Each symbol trades once per second. Shifting the right ticks forward
+    // 1.5 seconds selects the original price two ticks back, when it exists.
+    let lookback = 2 * entities;
+    for record in output.table_payload()?.batches() {
+        verify_asof_prices(
+            sequence_column(record)?,
+            float_column(record, "value")?,
+            &prices,
+            &mut seen,
+            lookback,
+        )?;
+    }
+    Ok(())
+}
+
+fn asof_input_prices(input: &Batch) -> BenchResult<Vec<f64>> {
     let mut prices = Vec::with_capacity(input.num_rows());
     for record in input.table_payload()?.batches() {
         prices.extend_from_slice(float_column(record, "price")?.values());
     }
-    // Each symbol trades once per second. Shifting the right ticks forward
-    // 1.5 seconds selects the original price two ticks back, when it exists.
-    let lookback = 2 * entities;
-    let mut seen = vec![false; prices.len()];
-    for record in output.table_payload()?.batches() {
-        let values = float_column(record, "value")?;
-        for (sequence, value) in sequence_column(record)?.iter().zip(values.iter()) {
-            let sequence =
-                usize::try_from(sequence.ok_or("ASOF benchmark returned a null sequence")?)?;
-            let visited = seen
-                .get_mut(sequence)
-                .ok_or("ASOF benchmark changed a left row's sequence")?;
-            let expected = sequence
-                .checked_sub(lookback)
-                .map(|index| prices[index].to_bits());
-            if std::mem::replace(visited, true) || value.map(f64::to_bits) != expected {
-                return Err(format!(
-                    "ASOF benchmark disagrees with the oracle at sequence {sequence}"
-                )
-                .into());
-            }
+    Ok(prices)
+}
+
+fn verify_asof_prices(
+    sequences: &UInt64Array,
+    values: &Float64Array,
+    prices: &[f64],
+    seen: &mut [bool],
+    lookback: usize,
+) -> BenchResult<()> {
+    for (sequence, value) in sequences.iter().zip(values.iter()) {
+        let sequence = usize::try_from(sequence.ok_or("ASOF benchmark returned a null sequence")?)?;
+        let visited = seen
+            .get_mut(sequence)
+            .ok_or("ASOF benchmark changed a left row's sequence")?;
+        let expected = sequence
+            .checked_sub(lookback)
+            .map(|index| prices[index].to_bits());
+        if std::mem::replace(visited, true) || value.map(f64::to_bits) != expected {
+            return Err(
+                format!("ASOF benchmark disagrees with the oracle at sequence {sequence}").into(),
+            );
         }
     }
     Ok(())

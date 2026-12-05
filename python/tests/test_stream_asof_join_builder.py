@@ -36,10 +36,6 @@ def test_asof_spec_defensively_copies_identity_and_encodes_exact_nested_wire() -
     changed = original.asof_join(
         "matched", left_schema=fields, right_schema=fields, spec=_spec()
     )
-    legacy = original.stream_asof_join(
-        "matched", left_schema=fields, right_schema=fields, spec=_spec()
-    )
-    assert changed.project == legacy.project
     fields.clear()
     assert original.project["graph"]["nodes"] == []
     node = changed.project["graph"]["nodes"][0]
@@ -152,14 +148,14 @@ def test_asof_tolerance_preserves_safe_integer_maximum_without_float_rounding() 
 @pytest.mark.parametrize("name", ["", 1, None])
 def test_asof_builder_rejects_invalid_node_name(name) -> None:
     with pytest.raises((TypeError, ValueError), match="name"):
-        cf.PipelineBuilder("bad").stream_asof_join(
+        cf.PipelineBuilder("bad").asof_join(
             name, left_schema=[], right_schema=[], spec=_spec()
         )
 
 
 def test_asof_builder_rejects_untyped_spec_and_prefix_field_collision() -> None:
     with pytest.raises(TypeError, match="AsofJoinSpec"):
-        cf.PipelineBuilder("bad").stream_asof_join(
+        cf.PipelineBuilder("bad").asof_join(
             "node", left_schema=[], right_schema=[], spec={}
         )
     spec = _spec()
@@ -170,7 +166,7 @@ def test_asof_builder_rejects_untyped_spec_and_prefix_field_collision() -> None:
         spec.limits,
     )
     with pytest.raises(ValueError, match="collision"):
-        cf.PipelineBuilder("bad").stream_asof_join(
+        cf.PipelineBuilder("bad").asof_join(
             "node",
             left_schema=[cf.ArrowFieldSpec("y__z", "string", False)],
             right_schema=[cf.ArrowFieldSpec("z", "string", False)],

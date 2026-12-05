@@ -7,6 +7,10 @@ Status: public surface selected for the blocking specification/API review;
 implementation and final review remain required. The dependent implementation
 PR targets that feature branch unless its changes have already reached `main`.
 
+The public method names in the examples and signatures below follow the
+[current ASOF guide](../../../docs/asof-join-guide.md). The other details
+record the original design at the date above.
+
 ## Audiences
 
 - Python application users: attach the latest valid historical information to
@@ -181,7 +185,7 @@ class _AsofJoinOptions(TypedDict, total=False):
 
 
 # cf.table namespace; existing calc_flow.symbolic.table shares this object.
-def stream_asof_join(
+def asof_join(
     left: TableExpr,
     right: TableExpr,
     /,
@@ -192,7 +196,7 @@ def stream_asof_join(
 ) -> TableExpr: ...
 
 # TableExpr method delegates to exactly the same declaration function.
-def stream_asof_join(
+def asof_join(
     self,
     right: TableExpr,
     /,
@@ -240,7 +244,7 @@ Resolve metadata from the analyzed operand at the ASOF boundary:
 ### Advanced Python builder
 
 ```python
-def stream_asof_join(
+def asof_join(
     self,
     name: str,
     *,
@@ -771,7 +775,7 @@ trades = cf.table_input("trades", schema=schema, entity_by=["symbol"],
                        event_time="time", sequence_by=["sequence"])
 quotes = cf.table_input("quotes", schema=schema, entity_by=["symbol"],
                        event_time="time", sequence_by=["sequence"])
-matched = trades.stream_asof_join(
+matched = trades.asof_join(
     quotes,
     tolerance=timedelta(seconds=4),
     limits=cf.AsofStateLimits(100_000, 64 * 1024 * 1024),

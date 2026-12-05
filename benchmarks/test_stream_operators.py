@@ -103,7 +103,7 @@ def _joined_output(scenario: str, source, reference, input_rows: int):
             limits=JoinStateLimits(2 * input_rows, 64 << 20, 2 * input_rows),
         )
     else:
-        joined = table.stream_asof_join(
+        joined = table.asof_join(
             source,
             reference,
             tolerance=timedelta(),

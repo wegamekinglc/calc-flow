@@ -43,7 +43,7 @@ def values(times, sequences=None):
     )
 
 
-def query(function="CF_ASOF_JOIN"):
+def query(function="ASOF_JOIN"):
     return (
         f"SELECT * FROM {function}('a', 'b', '"
         '{"spec": {'
@@ -60,15 +60,15 @@ def query(function="CF_ASOF_JOIN"):
 
 def joined(a, b, sql=False):
     if sql:
-        return cf.sql(query(sql if isinstance(sql, str) else "CF_ASOF_JOIN"), a=a, b=b)
-    return a.stream_asof_join(
+        return cf.sql(query(), a=a, b=b)
+    return a.asof_join(
         b,
         tolerance=timedelta(microseconds=2),
         limits=cf.AsofStateLimits(100, 1048576),
     )
 
 
-@pytest.mark.parametrize("sql", [False, True, "ASOF_JOIN"])
+@pytest.mark.parametrize("sql", [False, True])
 def test_finite_asof_four_cells(sql):
     relation = joined(source("a"), source("b"), sql)
     result = relation.collect(
@@ -84,12 +84,11 @@ def test_asof_join_can_be_an_ordinary_table_name():
     assert relation.collect({"asof_join": values([10])}).to_pydict() == {"k": [1]}
 
 
-def test_asof_join_and_legacy_sql_alias_describe_same_operator():
+def test_removed_sql_asof_function_is_not_recognized():
     from calc_flow import _native
 
-    canonical = json.loads(_native._asof_join_query(query("ASOF_JOIN"), ["a", "b"]))
-    legacy = json.loads(_native._asof_join_query(query(), ["a", "b"]))
-    assert canonical == legacy
+    old_query = query("CF_ASOF_JOIN")
+    assert json.loads(_native._asof_join_query(old_query, ["a", "b"])) is None
 
 
 def test_batch_sql_executes_datafusion_asof_join():
@@ -239,7 +238,7 @@ def test_asof_mixed_sharing_nested_export(sql):
     p.for_mode("stream").compile_stream()
 
 
-@pytest.mark.parametrize("sql", [False, True, "asof_join"])
+@pytest.mark.parametrize("sql", [False, True])
 def test_asof_real_stream_terminal_matches_independent_oracle(sql):
     import asyncio
 
@@ -300,7 +299,7 @@ def test_sql_asof_raw_numeric_paths(field, bad):
     config = json.dumps(dict(spec=spec))
     report = json.loads(
         _native._asof_join_query(
-            f"SELECT * FROM CF_ASOF_JOIN('a', 'b', '{config}')", ["a", "b"]
+            f"SELECT * FROM ASOF_JOIN('a', 'b', '{config}')", ["a", "b"]
         )
     )
     assert report["error"]["path"] == f"sql.asof_join.spec.{field}"
@@ -317,9 +316,8 @@ def test_sql_asof_raw_numeric_paths(field, bad):
         "WITH pairs AS ({}) SELECT * FROM pairs",
     ],
 )
-@pytest.mark.parametrize("function", ["ASOF_JOIN", "CF_ASOF_JOIN"])
-def test_sql_asof_unsupported_shape_does_not_fallback(template, function):
-    query_text = template.format(query(function))
+def test_sql_asof_unsupported_shape_does_not_fallback(template):
+    query_text = template.format(query("asof_join"))
     p = cf.Program(
         "shape",
         mode="batch",
@@ -461,7 +459,7 @@ def test_asof_sql_missing_alias_has_alias_path():
     assert report["error"]["path"] == "sql.asof_join.tables.b"
 
 
-def test_legacy_asof_declaration_and_native_topology_identity():
+def test_asof_declaration_preserves_native_topology_identity():
     import hashlib
 
     a, b = source("a"), source("b")
@@ -543,7 +541,7 @@ def test_finite_inner_and_asof_compose_in_both_directions():
 
     asof_first = joined(a, b)
     inner_first = inner(a, b, "k", "ts", True)
-    asof_after = inner_first.stream_asof_join(
+    asof_after = inner_first.asof_join(
         c, tolerance=timedelta(microseconds=2), limits=cf.AsofStateLimits(100, 1048576)
     )
     p = cf.Program(
@@ -561,7 +559,7 @@ def test_finite_inner_and_asof_compose_in_both_directions():
         "asof_inner": [3],
         "inner_asof": [3],
     }
-    bad = asof_first.stream_asof_join(
+    bad = asof_first.asof_join(
         c,
         keys=(["right__k"], ["k"]),
         tolerance=timedelta(microseconds=2),

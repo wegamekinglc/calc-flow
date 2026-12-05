@@ -1191,8 +1191,6 @@ class PipelineBuilder:
 
         return self._from_json(_updated_project(self._project_json, add))
 
-    stream_asof_join = asof_join
-
     def stream_join(
         self,
         name: str,

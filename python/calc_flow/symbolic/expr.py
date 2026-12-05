@@ -737,8 +737,6 @@ class TableExpr(Expr[object]):
 
         return declare_asof(self, right, tolerance, limits, _AsofOptions(**options))
 
-    stream_asof_join = asof_join
-
     def stream(
         self,
         inputs: StreamInput | Mapping[str, StreamInput | TableData | NativeArray],

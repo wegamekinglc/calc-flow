@@ -1545,8 +1545,6 @@ class TableNamespace:
 
         return declare_asof(left, right, tolerance, limits, _AsofOptions(**options))
 
-    stream_asof_join = asof_join
-
     def stream_join(
         self,
         left: TableExpr,

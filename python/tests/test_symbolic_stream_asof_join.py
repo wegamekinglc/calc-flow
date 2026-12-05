@@ -28,7 +28,7 @@ def _input(
 
 
 def _join(left=None, right=None, **options):
-    return cf.table.stream_asof_join(
+    return cf.table.asof_join(
         _input("trades") if left is None else left,
         _input("quotes") if right is None else right,
         tolerance=timedelta(microseconds=10),
@@ -83,20 +83,7 @@ def test_asof_namespace_and_fluent_forms_share_one_immutable_primitive() -> None
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(100, 1_000_000),
     )
-    canonical = cf.table.asof_join(
-        left,
-        right,
-        tolerance=timedelta(microseconds=10),
-        limits=cf.AsofStateLimits(100, 1_000_000),
-    )
-    legacy = left.stream_asof_join(
-        right,
-        tolerance=timedelta(microseconds=10),
-        limits=cf.AsofStateLimits(100, 1_000_000),
-    )
     assert declared.identical(fluent)
-    assert declared.identical(canonical)
-    assert declared.identical(legacy)
     assert "stream_asof_join@1" in declared.explain()
     assert "tolerance_micros=10" in declared.explain()
     keys = (["sequence"], ["sequence"])
@@ -104,6 +91,12 @@ def test_asof_namespace_and_fluent_forms_share_one_immutable_primitive() -> None
     keys[0].clear()
     assert overridden.identical(_join(left, right, keys=(["sequence"], ["sequence"])))
     assert not declared.identical(overridden)
+
+
+@pytest.mark.parametrize("owner", [cf.TableExpr, cf.table, cf.PipelineBuilder])
+def test_asof_join_uses_only_the_canonical_public_name(owner) -> None:
+    assert callable(owner.asof_join)
+    assert not hasattr(owner, "stream_asof_join")
 
 
 def test_asof_analysis_preserves_left_identity_and_makes_all_right_fields_nullable(
@@ -568,7 +561,7 @@ def test_asof_cross_section_compiles_after_finality_boundary(runtime) -> None:
 def test_asof_unknown_options_are_rejected_by_both_entry_points() -> None:
     for call in (
         lambda: _join(direction="forward"),
-        lambda: _input("trades").stream_asof_join(
+        lambda: _input("trades").asof_join(
             _input("quotes"),
             tolerance=timedelta(),
             limits=cf.AsofStateLimits(1, 1),

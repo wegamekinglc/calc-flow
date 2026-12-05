@@ -2,6 +2,8 @@
 
 状态：DAL-518 / S2d 局部 API 合同冻结，2026-11-12，可交 implementer；无待用户决策项。**新增公开表达、finite 生命周期和诊断尚待实现。本文只有静态源码核对与文档自检，不是产品验收通过记录。**
 
+本文的示例和签名使用[当前 ASOF 指南](../../../docs/asof-join-guide.md)的公开名称，其余内容记录当时的设计和基线。
+
 精确基线：`909463f0298084fc7629596215aa7d7c6b78ed07`，分支 `agent/dal-orchestrator/937ec660b6b0`，开始时工作树干净，HEAD 与 origin/main 一致。前序 PR #601 合并事实由 DAL-498 / DAL-518 交接确认，本轮未重复检查其 CI。依据为本子任务及触发线程 `01a1cf4c-30a7-70bc-ae1d-7de1dc8d4567`、父任务四单元/生命周期讨论和经 Multica CLI 下载核对的计划 v2 附件 `01a1bc0b-3060-7c9d-ad57-b23a24daca58`（R01–R08、S2d、C08/O02、A04–A06/A08–A09、C13、L01–L03）。
 
 ## Audiences and decision boundary
@@ -65,21 +67,21 @@ class _AsofJoinOptions(TypedDict, total=False):
     prefixes: tuple[str, str]
 
 # cf.table namespace
-def stream_asof_join(
+def asof_join(
     left: TableExpr, right: TableExpr, /, *,
     tolerance: timedelta, limits: AsofStateLimits,
     **options: Unpack[_AsofJoinOptions],
 ) -> TableExpr: ...
 
 # TableExpr method
-def stream_asof_join(
+def asof_join(
     self, right: TableExpr, /, *,
     tolerance: timedelta, limits: AsofStateLimits,
     **options: Unpack[_AsofJoinOptions],
 ) -> TableExpr: ...
 ```
 
-keys=None 取两侧 entity_by；optional defaults 仍是 keys=None、late_policy="error"、prefixes=("left","right")。未知 option 继续 TypeError，caller sequences 防御性复制。namespace 和 fluent 是同一声明路径，不增加 batch_asof_join 或 Python asof_join 别名。高级 `PipelineBuilder.stream_asof_join(name, *, left_schema, right_schema, spec)` 保持签名并获 batch 准入。
+keys=None 取两侧 entity_by；optional defaults 仍是 keys=None、late_policy="error"、prefixes=("left","right")。未知 option 继续 TypeError，caller sequences 防御性复制。namespace 和 fluent 共用同一声明路径。高级 `PipelineBuilder.asof_join(name, *, left_schema, right_schema, spec)` 同时支持 batch 和 stream 准入。
 
 四单元分别为 Rust DataFrame 的 asof_join、Rust `calc_flow::sql::sql(query, BTreeMap<String, TableExpr>)`、Python 上述 DataFrame 入口、Python `cf.sql(query, /, **tables)`。两语言 SQL 均返回可继续组合的 TableExpr，真正 lower 到同一个 `kind=stream_asof_join`。TableExpr.sql、Program、mode/engine、for_mode、schema/analyze、compile/execute、collect/collect_async、stream、to_project 签名不变。增加 `BatchOperator for StreamAsofJoinOperator`，使用既有 required exact-schema left/right 和 output ports；没有新 runner、公开 flush/finalize/reset 义务或控制注入 API。
 
@@ -88,7 +90,7 @@ keys=None 取两侧 entity_by；optional defaults 仍是 keys=None、late_policy
 新增 calc-flow 窄方言，遵循 finite inner 的三个必填参数及 AST 验证方式：
 
 ```sql
-SELECT * FROM CF_ASOF_JOIN('a', 'b', '{"spec":{"left":{"keys":["k"],"event_time":"ts","sequence_by":["seq"],"prefix":"left"},"right":{"keys":["k"],"event_time":"ts","sequence_by":["seq"],"prefix":"right"},"tolerance_micros":2,"limits":{"max_state_rows":100,"max_state_bytes":1048576},"late_policy":"error"}}')
+SELECT * FROM ASOF_JOIN('a', 'b', '{"spec":{"left":{"keys":["k"],"event_time":"ts","sequence_by":["seq"],"prefix":"left"},"right":{"keys":["k"],"event_time":"ts","sequence_by":["seq"],"prefix":"right"},"tolerance_micros":2,"limits":{"max_state_rows":100,"max_state_bytes":1048576},"late_policy":"error"}}')
 ```
 
 依次为 left alias string、right alias string、configuration JSON string。配置对象**只允许必填 spec**；其内容恰为原 project-v3 StreamAsofJoinSpec，复用 raw 验证和 nested field paths：left/right 的 keys、event_time、sequence_by、prefix，tolerance_micros、limits 两项、late_policy 均必填，所有层拒绝未知字段。raw 没有构造器默认；不接受 output_ordering、direction 或独立 output identity。对象 key 顺序无语义，数组顺序有语义。
@@ -97,7 +99,7 @@ tolerance_micros 是 [0,9007199254740991] 的整数；两个 limits 各为 [1,90
 
 支持域为一个顶层 SELECT *、一个无附加 alias 的 FROM 调用、恰好两个显式绑定且名称不同的 tables aliases，分别引用一次，无额外未用绑定；函数名不带 schema、大小写不敏感，三个参数只接普通 SQL string literal。aliases 沿已有唯一/归一化规则，解码后精确查找；两个不同 aliases 可以绑定同一 TableExpr，保留左右角色重数。
 
-不接 CTE、子查询、JOIN ON/USING、WHERE、投影改名、aggregate、DISTINCT、OVER、set operation、ORDER BY、LIMIT/OFFSET/FETCH 或 FROM modifiers。前后过滤/投影另建 row-local relation，三源嵌套用两次 sql 调用组合。不宣称 DataFusion 内建 CF_ASOF_JOIN 或普通 ASOF JOIN 自动成为受证明的原节点；旧普通 SQL 的 batch 能力和 stream gate 保留。识别到该函数却形状/config 越界时必须拒绝，不 fallback 到每批 SqlOperator。
+不接 CTE、子查询、JOIN ON/USING、WHERE、投影改名、aggregate、DISTINCT、OVER、set operation、ORDER BY、LIMIT/OFFSET/FETCH 或 FROM modifiers。前后过滤/投影另建 row-local relation，三源嵌套用两次 sql 调用组合。不宣称 DataFusion 内建 Calc Flow 的 `ASOF_JOIN(...)` 或普通 ASOF JOIN 自动成为受证明的原节点；旧普通 SQL 的 batch 能力和 stream gate 保留。识别到该函数却形状/config 越界时必须拒绝，不 fallback 到每批 SqlOperator。
 
 Rust AST/schema 规划是权威解析/类型来源；以现有 inner seam 为例提供 data-only 描述供 PyO3、Python Runtime adapter 与 _native.pyi 使用。Python 不写第二套 SQL parser、matching、typed tie 或 dtype 推断。私有 helper 不是 SQL 公共入口。原生低层 SqlOperator / 已保存 kind=sql 项目不自动重解释新方言；高层导出真实 ASOF 节点，不保留 SQL 文本的运行依赖。
 
@@ -141,7 +143,7 @@ stream 保留同 job 跨批状态与原 schema → late policy → on-time dupli
 
 嵌套必须逐列保留真实 proof：ASOF 的左派生 event/entity/sequence 三项经 source/row-local 传递到下一层。不能拿 nullable 的 right__ts/right__seq 当输出 temporal identity，也不能把缺失列补回来。inner 作上游时仍必须完整 v2 / JoinOutputOrdering，ASOF 左侧由 prefixed effective left keys/time/sequence 自动提供合法 proof，下一层指定的时间须匹配此事实。把内层 nullable 右字段选作下一层 key/sequence 按原 non-null 约束拒绝；不能 blanket 拒绝所有 ASOF nested，或 blanket 放开任意字段。
 
-为 A04 扩用现有 **join 局部** `sql_passthrough_columns` 证明：确定性单直接 alias 的 row-local SELECT/WHERE 可原样传递/纯 rename 全部必需 entity/event_time/sequence；native 证明后映射 metadata 并保留 join ancestry。丢列、cast、时间算术、sequence 换值、aggregate/sort/distinct/limit/子查询/volatile/UDF/provider 等无证明形状不获 temporal identity。仅获准 join 的祖先路径可用；普通 SQL 仍新 lineage/无 ordering。CF_ASOF_JOIN 关系本身是 ASOF 边界，可以作为下一次 sql 的 alias，无需嵌套 SQL 文本或 collect 中间表。
+为 A04 扩用现有 **join 局部** `sql_passthrough_columns` 证明：确定性单直接 alias 的 row-local SELECT/WHERE 可原样传递/纯 rename 全部必需 entity/event_time/sequence；native 证明后映射 metadata 并保留 join ancestry。丢列、cast、时间算术、sequence 换值、aggregate/sort/distinct/limit/子查询/volatile/UDF/provider 等无证明形状不获 temporal identity。仅获准 join 的祖先路径可用；普通 SQL 仍新 lineage/无 ordering。`ASOF_JOIN(...)` 关系本身是 ASOF 边界，可以作为下一次 sql 的 alias，无需嵌套 SQL 文本或 collect 中间表。
 
 每个 canonical ASOF 声明在一次 stream job 一个 mutable owner，同次 finite execute 计算一次，共享不可变 output 给所有消费边；不同 spec/左右顺序不合并，两个 aliases 绑定同一源仍保留 left/right 两条 ingress。不能按输出名字重复创建 owner，或按 source digest 合并 ingress。相同声明复用身份，DF 与 SQL 不同语法/语言不要求相同 hash 或跨语法 CSE。SQL/ASOF 新图接通 memo 时必须保留无关分支。
 
@@ -192,7 +194,7 @@ def source(name):
                           event_time="ts", sequence_by=["seq"])
 
 a, b = source("a"), source("b")
-df = a.stream_asof_join(b, tolerance=timedelta(microseconds=2),
+df = a.asof_join(b, tolerance=timedelta(microseconds=2),
                        limits=cf.AsofStateLimits(100, 1048576))
 spec = {"left": {"keys": ["k"], "event_time": "ts",
                  "sequence_by": ["seq"], "prefix": "left"},
@@ -202,7 +204,7 @@ spec = {"left": {"keys": ["k"], "event_time": "ts",
         "limits": {"max_state_rows": 100, "max_state_bytes": 1048576},
         "late_policy": "error"}
 literal = json.dumps({"spec": spec}).replace("'", "''")
-sq = cf.sql(f"SELECT * FROM CF_ASOF_JOIN('a', 'b', '{literal}')", a=a, b=b)
+sq = cf.sql(f"SELECT * FROM ASOF_JOIN('a', 'b', '{literal}')", a=a, b=b)
 post = df.sql("SELECT * FROM input WHERE left__k = 1")
 batch = cf.Program("asof", mode="batch", outputs={"df": df, "sql": sq, "post": post})
 stream = batch.for_mode("stream")

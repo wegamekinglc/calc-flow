@@ -8,12 +8,10 @@ unmatched left row is preserved with null right-side fields.
 
 Both Python `asof_join(...)` and SQL `ASOF_JOIN(...)` declare a bounded backward
 match for batch and stream execution. Call `.collect(...)` with two complete
-inputs or `.stream(...)` to finalize results using event-time progress. The
-earlier Python `stream_asof_join(...)` and SQL `CF_ASOF_JOIN(...)` names remain
-available as aliases. SQL text contributes to the Python project fingerprint,
-so a checkpointed job can keep its original spelling when it resumes. Forward
-and nearest matching, unbounded history, dynamic database lookup, general
-outer joins, updates, and retractions are outside this operator's scope.
+inputs or `.stream(...)` to finalize results using event-time progress. SQL
+text contributes to the Python project fingerprint. Forward and nearest
+matching, unbounded history, dynamic database lookup, general outer joins,
+updates, and retractions are outside this operator's scope.
 
 ## Declare and run
 

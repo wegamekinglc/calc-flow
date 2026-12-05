@@ -22,30 +22,25 @@ pub struct AsofJoinQuery {
 struct Config {
     spec: StreamAsofJoinSpec,
 }
-fn named(name: &ObjectName, has_call_syntax: bool) -> bool {
-    name.0.last().and_then(|p| p.as_ident()).is_some_and(|n| {
-        // Keep the original reserved name while allowing a table named asof_join.
-        n.value.eq_ignore_ascii_case("CF_ASOF_JOIN")
-            || (has_call_syntax && n.value.eq_ignore_ascii_case("ASOF_JOIN"))
-    })
+fn named(name: &ObjectName) -> bool {
+    name.0
+        .last()
+        .and_then(|p| p.as_ident())
+        .is_some_and(|n| n.value.eq_ignore_ascii_case("ASOF_JOIN"))
 }
 struct Find;
 impl Visitor for Find {
     type Break = ();
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        let is_asof = match factor {
-            TableFactor::Table { name, args, .. } => named(name, args.is_some()),
-            TableFactor::Function { name, .. } => named(name, true),
-            _ => false,
-        };
-        if is_asof {
+        if matches!(factor, TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } if named(name))
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     }
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if matches!(expr, Expr::Function(f) if named(&f.name, true)) {
+        if matches!(expr, Expr::Function(f) if named(&f.name)) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -103,7 +98,7 @@ fn join_arguments(select: &Select) -> Result<&[FunctionArg]> {
     let allowed = [
         from.joins.is_empty(),
         name.0.len() == 1,
-        named(name, true),
+        named(name),
         with_hints.is_empty(),
         partitions.is_empty(),
         index_hints.is_empty(),

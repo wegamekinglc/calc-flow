@@ -84,7 +84,7 @@ def _capability(analyzer: _Analyzer, path: str) -> None:
     analyzer.issue(
         path,
         "capability_mismatch",
-        "stream_asof_join requires native stream_asof_join@1 with the exact "
+        "asof_join requires native stream_asof_join@1 with the exact "
         "finality, ports, state layout and replay contract",
     )
 

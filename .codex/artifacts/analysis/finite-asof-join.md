@@ -37,7 +37,7 @@ typed empty, with node source, sequence zero and empty attributes.
 Rust `TableExpr::asof_join` and the two SQL frontends join Python's existing
 namespace/fluent ASOF declarations at the same native node. SQL recognition and
 schema authority remain Rust; the private PyO3/stub description is data-only.
-`CF_ASOF_JOIN` reuses project field validation, including nested numeric/type,
+Calc Flow's ASOF SQL function reuses project field validation, including nested numeric/type,
 unknown/missing-field and alias paths. Python adds no SQL parser or matching
 implementation. Native Rust frontend schema failures retain public spec paths
 and original ASOF reason codes.
@@ -546,7 +546,7 @@ function; the final helper is comfortably below the threshold. The raw local
 before/after inventory is retained in `codacy-complexity-{red,green}.json`.
 
 The example's two warnings are reproduced by Bandit 1.9.4 as B608 and B101.
-It now spells the complete fixed CF_ASOF_JOIN JSON/SQL literal directly. Native
+It now spells the complete fixed ASOF configuration and SQL literal directly. Native
 SQL descriptions from the original and new example are exactly equal, proving
 the same aliases, quoting and full wire configuration. Its independent
 `[10, None]` check now raises an explicit RuntimeError and remains active under

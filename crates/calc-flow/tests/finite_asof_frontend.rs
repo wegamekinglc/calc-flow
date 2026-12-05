@@ -49,7 +49,7 @@ fn declaration() -> Result<Program> {
     let df = a.asof_join(&b, spec.clone())?;
     let config = serde_json::json!({"spec": spec});
     let sql = calc_flow::sql::sql(
-        &format!("SELECT * FROM CF_ASOF_JOIN('a', 'b', '{config}')"),
+        &format!("SELECT * FROM ASOF_JOIN('a', 'b', '{config}')"),
         BTreeMap::from([("a".into(), a), ("b".into(), b)]),
     )?;
     Program::new(

@@ -222,11 +222,11 @@ dashes span the full column width, including cell spaces.
 
 Apache DataFusion 56 is the SQL and general expression engine. Native table
 operators also execute on Arrow. Each SQL node accepts one read-only `SELECT`,
-optionally with common table expressions. DataFusion `ASOF JOIN` with
-`MATCH_CONDITION` is available in batch SQL. Stateful ASOF uses the dedicated
-native operator through `ASOF_JOIN(...)` or the expression API. The project
-contract rejects data definition, data modification, utility statements,
-multiple statements, and table backend selectors.
+optionally with common table expressions. As-of joins (ASOF) are available in
+batch SQL through DataFusion `ASOF JOIN` with `MATCH_CONDITION`. Calc Flow
+provides a stateful as-of join through `ASOF_JOIN(...)` or the expression API.
+The project contract rejects data definition, data modification, utility
+statements, multiple statements, and table backend selectors.
 
 ### Python application API and binding
 
