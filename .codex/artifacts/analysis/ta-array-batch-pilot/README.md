@@ -51,6 +51,16 @@ to input validation, result construction and registration. The same buffer
 layouts and numerical kernels are used.
 [Raw paired timings and extension digest](results.json) · [Golden verification](golden.json)
 
+## Integer indices and pattern scores
+
+MINMAXINDEX and CDLENGULFING add three native Int32 columns. The same 1,024-row
+C/Rust reference verified 3,012 compact values in each public call mode. The
+independent tests check latest ties in a sliced input, signed candle scores,
+null prefixes, and zero-copy Int32 interchange to Arrow, Batch and NumPy.
+The combined 35-test suite passed on CPython 3.13.9 with NumPy 2.5.1 and
+PyArrow 24.0.0, and on CPython 3.9.25 with NumPy 1.26.4 and PyArrow 12.0.1.
+The benchmark above covers BOP and SMA. [Integer verification](integer-golden.json)
+
 ## Reproduction
 
 Build a release Python package from the checkout and set `PYTHONPATH` to the
@@ -62,6 +72,8 @@ root with a Python environment containing PyArrow and NumPy.
 artifact=.codex/artifacts/analysis/ta-array-batch-pilot
 python -m pytest python/tests/test_native_array_ta.py -q
 python "$artifact/verify_golden.py" /path/to/ta-lib-array-research/catalog
+python "$artifact/verify_golden.py" /path/to/ta-lib-array-research/catalog \
+  --names MINMAXINDEX CDLENGULFING
 timeout 240s env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python "$artifact/measure.py" > target/ta-batch-pilot-timings.json
 ```
