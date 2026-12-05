@@ -1739,8 +1739,8 @@ arrays. There are no Python indicator state handles.
 
 ### TA-Lib batch indicators
 
-`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, and Bollinger Bands
-with an SMA middle band. Inputs are rank-one float64 arrays. BOP takes four
+`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, Bollinger Bands, MAVP,
+and STOCHRSI. The moving-average branches use SMA. Inputs are rank-one float64 arrays. BOP takes four
 equal-length columns in open, high, low, close order. The direct functions can
 borrow inputs supported by `array.asarray(..., copy=False)`. A prepared call
 accepts `NativeArray` owners and reuses its validated parameters and limits
@@ -1775,6 +1775,44 @@ call. If the series has at least one valid output, this bound charges
 `(period - 1) + 3 * period * output_count`. TA-Lib runs the entire admitted
 series in one call so its recurrence continues across every row. Python signals
 are checked before the Rust call and again before returning a result or error.
+
+#### MAVP and STOCHRSI
+
+`ta.mavp(values, periods, min_period=2, max_period=30, ma_type=0)` accepts two
+equal-length Float64 columns. At each output row, TA-Lib clamps that row's
+period to the inclusive bounds, truncates the result to an integer, and returns
+the corresponding SMA of prices. Both bounds are integers in 1 through 10,000,
+with `min_period <= max_period`. The warmup is `max_period - 1` for any
+period column, including a constant one.
+
+`ta.stochrsi(values, time_period=14, fast_k_period=5, fast_d_period=3,
+fast_d_ma_type=0)` computes RSI, its stochastic position `fast_k`, and an SMA
+of that position `fast_d`. Both result owners share the warmup bitmap. The
+RSI period accepts 2 through 100,000, fast K accepts 1 through 100,000, and
+fast D accepts 1 through 10,000. The warmup is
+`time_period + fast_k_period + fast_d_period - 2`. For both functions, 0
+selects the supported SMA mode, and `.prepare(...)` fixes options and limits.
+
+Both functions charge kernel scratch against `execution.max_allocation_bytes`
+before allocating their result buffers. A call with no output past warmup
+charges zero scratch. For MAVP with `m` calculated rows, let `a` and `b`
+be the smallest and largest effective periods at those rows. A single period
+uses `4m` bytes. Mixed periods use `16m + 4(b - a + 2)` bytes. The worst-case
+moving-average price visits are bounded by
+`min(m, b - a + 1) * (b - 1 + 2m)`. For STOCHRSI over `n` input rows,
+let `t = n - time_period` and `u = t - fast_k_period + 1`. Its two live
+Float64 work vectors occupy `8(t + u)` bytes. Its worst-case min/max window
+rescans visit at most `2 * fast_k_period * u` positions. A bound above
+100 million visits rejects the call. Linear input validation, grouping, and
+output construction are separate from those repeated-window bounds.
+
+For example, with 1,024 rows and 64-bit shape entries, MAVP at default settings
+with effective periods spanning 2 through 29 uses 8,328 output bytes and 16,036
+scratch bytes. An allocation budget of 24,364 bytes admits the call. Default
+STOCHRSI needs 16,528 output bytes and 16,128 scratch bytes, for a total of
+32,656 bytes. The pinned-kernel allocation tests measure four simultaneous
+scratch allocations for this MAVP case and two for STOCHRSI. These byte counts
+exclude borrowed inputs and fixed object and allocator overhead.
 
 ### Native elementwise operations
 

@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-06: Add the TA-Lib MAVP and STOCHRSI SMA branches to
+  `calc_flow.array.ta`, with prepared calls, zero-copy native inputs, aligned
+  warmup nulls, and checked kernel scratch and work budgets.
+  See [MAVP and STOCHRSI](docs/python-api.md#mavp-and-stochrsi).
+
 - 2026-12-06: Add opt-in bidirectional zero-copy NumPy interoperability for
   compatible native float arrays. Preserve Arrow validity buffers and offsets
   across nullable float slice exports, reshapes, and native Batch conversions.
