@@ -1608,14 +1608,15 @@ positions. Arrow export is flat; NumPy export restores the stored shape. Byte es
 retained bytes count backing-buffer capacities, rather than process RSS.
 `from_arrow(array, shape=())` declares a scalar and requires one element;
 the default shape is `(len(array),)`. `from_numpy(ndarray)` accepts exact native-endian
-bool/float32/float64 ndarrays with zero, one or two dimensions, including
+bool/float32/float64/int32 ndarrays with zero, one or two dimensions, including
 empty vectors and zero-sized matrix axes.
 
 `to_arrow()` preserves validity. `to_numpy()` rejects arrays containing nulls
 unless a numeric `fill_value` is supplied, for example
 `values.to_numpy(fill_value=float("nan"))`. Boolean arrays also accept Boolean
 fill values. Rust reads the Arrow validity bitmap, fills only null positions,
-and unpacks Boolean values. Valid NaN values remain valid NaNs. NumPy views
+and unpacks Boolean values. Int32 arrays require integer fill values in the
+signed 32-bit range. Valid NaN values remain valid NaNs. NumPy views
 the resulting immutable bytes without an additional copy. Neither the returned
 array nor its base arrays can regain write access. Conversions never mutate
 the caller's array.
@@ -1624,12 +1625,12 @@ Use `array.asarray(values, copy=False)` to require shared storage. It returns
 an existing `NativeArray` by identity and borrows supported aligned PyArrow
 arrays. The Arrow producer must keep borrowed values and validity stable for
 the lifetime of every consumer. In particular, writing through a NumPy alias
-to a borrowed PyArrow buffer violates this contract. Floating slices imported
+to a borrowed PyArrow buffer violates this contract. Nullable primitive slices imported
 from Arrow keep the values and validity buffers and their original shared
 offset when exported after an aliasing reshape, transpose, or native Batch
 roundtrip.
 
-NumPy borrowing requires a native-endian float32 or float64 array of rank zero
+NumPy borrowing requires a native-endian float32, float64 or int32 array of rank zero
 through two with natural alignment and C-contiguous storage. The underlying
 owner must be verifiably immutable, such as immutable bytes or a compatible
 native array. Compatible read-only memoryviews and buffer-backed
@@ -1638,12 +1639,19 @@ writable owner or a descriptor carrying only an external pointer raises
 `BufferError`. Use `from_numpy(values)` or `asarray(values, copy=True)`
 with an ordinary ndarray to take a snapshot of mutable input.
 
-`NativeArray.to_numpy(copy=False)` shares dense floating values and retains
+`NativeArray.to_numpy(copy=False)` shares dense floating-point or Int32 values and retains
 their native owner. It requires NumPy and accepts arrays without actual nulls.
 Use `to_arrow()` to share packed Boolean values or retain null masks, or use the
 copying NumPy conversion above. `numpy.asarray(owner)` uses the same view when
 the requested dtype and layout match; NumPy 2 also accepts
 `numpy.asarray(owner, copy=False)` to require sharing. [Array guide](array-guide.md#share-array-buffers)
+
+Int32 arrays preserve signed integer values through comparisons, `where_`,
+`reshape`, and `transpose`. Comparing or selecting Int32 values requires
+matching Int32 operands. Construct a scalar branch explicitly with
+`from_numpy(np.array(0, dtype="int32"))`. Arithmetic, matrix products and
+reductions require floating-point operands. Array expressions and sessions
+continue to use the dtypes declared in their respective capability rules.
 
 `sum`, `mean`, `min`, `max`, `var`, and `std` return scalar native arrays
 by default. Nulls propagate unless `skip_nulls=True`. Empty or all-null inputs
@@ -1739,9 +1747,10 @@ arrays. There are no Python indicator state handles.
 
 ### TA-Lib batch indicators
 
-`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, and Bollinger Bands
-with an SMA middle band. Inputs are rank-one float64 arrays. BOP takes four
-equal-length columns in open, high, low, close order. The direct functions can
+`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, Bollinger Bands with an SMA
+middle band, MINMAXINDEX, CDLENGULFING, and Supertrend. Inputs are rank-one
+float64 arrays. BOP and CDLENGULFING take four equal-length columns in open,
+high, low, close order. The direct functions can
 borrow inputs supported by `array.asarray(..., copy=False)`. A prepared call
 accepts `NativeArray` owners and reuses its validated parameters and limits
 across independent batches.
@@ -1775,6 +1784,27 @@ call. If the series has at least one valid output, this bound charges
 `(period - 1) + 3 * period * output_count`. TA-Lib runs the entire admitted
 series in one call so its recurrence continues across every row. Python signals
 are checked before the Rust call and again before returning a result or error.
+
+MINMAXINDEX defaults to 30 rows and accepts periods from 2 through 100,000.
+It returns `min_idx` and `max_idx` as Int32 owners with a shared warmup mask.
+Indices are zero-based within the entire input array, including a sliced array
+passed as the input. Equal extrema use the latest index. The possible rescans
+are limited to 100 million value visits per call, with a charge of
+`2 * (period - 1) * output_count`. CDLENGULFING returns a single Int32 owner.
+Its first two items are null. Bullish scores are `100` or `80` and bearish
+scores are `-100` or `-80`. Zero is a valid neutral score.
+
+`ta.supertrend(high, low, close, time_period=10, multiplier=3.0)` returns
+`supertrend`, a Float64 trailing band, and `trend`, an Int32 direction
+that is +1 while tracking the lower band and −1 while tracking the upper
+band. The outputs share a warmup bitmap. Periods range from 2 to 100,000
+and multipliers from 0 through 3e37. The default TA-Lib settings start
+in an upward trend at the first valid result. Use `ta.supertrend.prepare(...)`
+to reuse the configuration with new native HLC columns. The values occupy
+12 bytes per input position. The allocation limit also charges both shape
+descriptors and one validity bitmap. The upstream kernel carries the ATR
+and bands as scalar state. The linear batch call admits at most 10 million
+input rows.
 
 ### Native elementwise operations
 

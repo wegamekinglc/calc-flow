@@ -2,21 +2,25 @@ use std::fmt;
 
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 
-use super::super::{ArrayDType, FloatValues, FloatView, boolean_visible_bytes, validate_validity};
+use super::super::{
+    ArrayDType, FloatValues, FloatView, boolean_visible_bytes, validate_validity, visible_bytes,
+};
 use crate::Result;
 
 #[derive(Clone, Copy)]
 enum Values<'a> {
     Float(FloatView<'a>),
+    Int32(&'a [i32], Option<&'a NullBuffer>),
     Boolean(&'a BooleanBuffer, Option<&'a NullBuffer>),
     ScalarFloat32(Option<f32>),
     ScalarFloat64(Option<f64>),
+    ScalarInt32(Option<i32>),
     ScalarBoolean(Option<bool>),
 }
 
 /// A borrowed packed rank-0/1/2 array or inline nullable scalar.
 ///
-/// Floating and Boolean vector buffers stay read-only. Scalars have shape
+/// Vector buffers stay read-only. Scalars have shape
 /// `[]`; a one-element vector keeps shape `[1]` and is not broadcast as a scalar.
 #[derive(Clone, Copy)]
 #[must_use]
@@ -60,6 +64,33 @@ impl<'a> ArrayView<'a> {
         })
     }
 
+    /// Borrows signed 32-bit values and optional validity as a vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CalcFlowError::InvalidArgument`] for a validity length
+    /// mismatch or visible byte-count overflow.
+    pub fn from_i32(values: &'a [i32], validity: Option<&'a NullBuffer>) -> Result<Self> {
+        validate_validity(values.len(), validity)?;
+        visible_bytes(values.len(), ArrayDType::Int32, validity, 0)?;
+        Ok(Self {
+            values: Values::Int32(values, validity),
+            shape: [values.len(), 0],
+            rank: 1,
+            len: values.len(),
+        })
+    }
+
+    /// Creates an inline nullable Int32 scalar without allocating.
+    pub const fn scalar_i32(value: Option<i32>) -> Self {
+        Self {
+            values: Values::ScalarInt32(value),
+            shape: [0, 0],
+            rank: 0,
+            len: 1,
+        }
+    }
+
     /// Creates an inline nullable float32 scalar without allocating.
     pub const fn scalar_f32(value: Option<f32>) -> Self {
         Self {
@@ -94,6 +125,7 @@ impl<'a> ArrayView<'a> {
     pub const fn dtype(&self) -> ArrayDType {
         match self.values {
             Values::Float(values) => values.dtype(),
+            Values::Int32(..) | Values::ScalarInt32(_) => ArrayDType::Int32,
             Values::Boolean(..) | Values::ScalarBoolean(_) => ArrayDType::Boolean,
             Values::ScalarFloat32(_) => ArrayDType::Float32,
             Values::ScalarFloat64(_) => ArrayDType::Float64,
@@ -162,7 +194,10 @@ impl<'a> ArrayView<'a> {
     pub(in crate::array) fn null_count(&self) -> usize {
         match self.values {
             Values::Float(values) => values.validity().map_or(0, NullBuffer::null_count),
-            Values::Boolean(_, validity) => validity.map_or(0, NullBuffer::null_count),
+            Values::Boolean(_, validity) | Values::Int32(_, validity) => {
+                validity.map_or(0, NullBuffer::null_count)
+            }
+            Values::ScalarInt32(value) => usize::from(value.is_none()),
             Values::ScalarFloat32(value) => usize::from(value.is_none()),
             Values::ScalarFloat64(value) => usize::from(value.is_none()),
             Values::ScalarBoolean(value) => usize::from(value.is_none()),
@@ -201,6 +236,21 @@ impl<'a> ArrayView<'a> {
             Values::ScalarFloat32(value) => value.map(f64::from),
             Values::ScalarFloat64(value) => value,
             _ => unreachable!("numeric execution requires floating values"),
+        }
+    }
+
+    pub(in crate::array) fn int32(&self, index: usize) -> Option<i32> {
+        let index = if self.is_scalar() { 0 } else { index };
+        match self.values {
+            Values::Int32(values, validity) => {
+                if validity.is_some_and(|mask| mask.is_null(index)) {
+                    None
+                } else {
+                    Some(values[index])
+                }
+            }
+            Values::ScalarInt32(value) => value,
+            _ => unreachable!("Int32 execution requires Int32 values"),
         }
     }
 

@@ -29,6 +29,12 @@ pub(super) fn attach(
     budget: usize,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Batch> {
+    if value.dtype() == ArrayDType::Int32 {
+        return Err(invalid(
+            "outputs.dtype",
+            "table arrays do not support int32",
+        ));
+    }
     let layout = Layout::new(value, input.num_rows(), names.len())?;
     let columns = columns(value, layout, check)?;
     validate_bytes(&columns, layout, budget)?;
@@ -82,6 +88,7 @@ fn copy_column(
         ArrayDType::Float32 => floating::<Float32Type>(value, column, layout, work, check),
         ArrayDType::Float64 => floating::<Float64Type>(value, column, layout, work, check),
         ArrayDType::Boolean => boolean(value, column, layout, work, check),
+        ArrayDType::Int32 => unreachable!("table attachment rejected int32"),
     }
 }
 fn floating<T: FloatCell>(
