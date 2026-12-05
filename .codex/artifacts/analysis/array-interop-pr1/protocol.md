@@ -15,8 +15,7 @@ logical CPU and fix the BLAS thread counts at one. Build time is separate.
 
 The snapshot control checks existing callers that leave the copy defaults
 unchanged. The other three workloads exercise the new borrowing paths or the
-Arrow bitmap fix. Precreate and
-validate one fixture per worker. NumPy uses aligned, immutable bytes-backed
+Arrow bitmap fix. Precreate and validate one fixture per worker. NumPy uses aligned, immutable bytes-backed
 F64, and the Arrow case uses a non-byte-aligned slice offset of 11 with
 alternating null and valid slots. The Arrow case includes import, reshape
 and export but excludes fixture creation. Compare payload equality
