@@ -45,8 +45,7 @@ fn construct(input: &Schema, values: Metadata<'_>) -> Arc<Schema> {
 #[test]
 fn test_fresh_schema_quote_covers_outer_owned_metadata_and_field_vector_peak() {
     let shared = Arc::new(
-        Field::new("child", DataType::Float64, true)
-            .with_metadata(HashMap::from([("large".into(), "x".repeat(8_192))])),
+        Field::new("child", DataType::Float64, true).with_metadata([("large", "x".repeat(8_192))]),
     );
     let nested = DataType::Dictionary(
         Box::new(DataType::Int16),

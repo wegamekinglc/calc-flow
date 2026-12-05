@@ -1,19 +1,16 @@
 [workspace]
 members = ["crates/calc-flow", "crates/calc-flow-connectors", "crates/calc-flow-python"]
-exclude = ["vendor/pgwire-replication", "vendor/arrow-ipc", "vendor/parquet"]
+exclude = ["vendor/pgwire-replication"]
 resolver = "3"
 
 [patch.crates-io]
 # Registry 0.4.0 protocol implementation; roots v1 backport (see vendor note).
 pgwire-replication = { path = "vendor/pgwire-replication" }
-# Preserve Arrow 59.2 APIs and formats while selecting the safe zstd chain.
-arrow-ipc = { path = "vendor/arrow-ipc" }
-parquet = { path = "vendor/parquet" }
 
 [workspace.package]
 version = "2026.12.1"
 edition = "2024"
-rust-version = "1.94.0"
+rust-version = "1.95.0"
 license = "Apache-2.0"
 repository = "https://github.com/wegamekinglc/calc-flow"
 
@@ -23,8 +20,8 @@ async-trait = "0.1.89"
 chrono = { version = "0.4.44", features = ["serde"] }
 command-group = "5.0.1"
 criterion = { version = "0.8.0", features = ["async_tokio"] }
-datafusion = { version = "=55.0.0", default-features = false, features = ["datetime_expressions", "regex_expressions", "sql", "unicode_expressions"] }
-datafusion-functions-nested = { version = "=55.0.0", default-features = false, features = ["sql"] }
+datafusion = { version = "=56.0.0", default-features = false, features = ["datetime_expressions", "regex_expressions", "sql", "unicode_expressions"] }
+datafusion-functions-nested = { version = "=56.0.0", default-features = false, features = ["sql"] }
 futures = "0.3.31"
 futures-util = "0.3.31"
 fs2 = "0.4.3"

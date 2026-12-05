@@ -767,10 +767,7 @@ mod tests {
         ArrowPayload, DataType, Field, JsonMap, ObjectPayload, OperatorStateSnapshot,
         PartitionIndex, RecordBatch, Schema, StateSegment, decode_lineage,
     };
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::Arc,
-    };
+    use std::{collections::BTreeMap, sync::Arc};
 
     fn metadata_index() -> PartitionIndex {
         let mut index = PartitionIndex::from_bytes(
@@ -820,12 +817,13 @@ mod tests {
         let payload = ObjectPayload::Arrow(ArrowPayload {
             fields,
             columns: empty.columns().to_vec(),
-            metadata: HashMap::from([
-                ("page_kind".into(), "metadata".into()),
-                ("column".into(), "metadata".into()),
-                ("dictionary_bytes".into(), "0".into()),
-                ("value_log_lengths".into(), "[1]".into()),
-            ]),
+            metadata: [
+                ("page_kind", "metadata"),
+                ("column", "metadata"),
+                ("dictionary_bytes", "0"),
+                ("value_log_lengths", "[1]"),
+            ]
+            .into(),
         });
         let bytes = crate::state::v4::object::payload_bytes(&payload).unwrap();
         let snapshot = metadata_snapshot(&index, bytes);

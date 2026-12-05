@@ -7,8 +7,9 @@ use datafusion::{
         parser::{DFParser, Statement as DFStatement},
         sqlparser::{
             ast::{
-                Expr, Function, GroupByExpr, ObjectName, Query, Select, SelectFlavor, SelectItem,
-                SetExpr, Statement as SqlStatement, TableFactor, Visit, Visitor, visit_expressions,
+                Expr, Function, GroupByExpr, JoinOperator, ObjectName, Query, Select, SelectFlavor,
+                SelectItem, SetExpr, Statement as SqlStatement, TableFactor, TableWithJoins, Visit,
+                Visitor, visit_expressions,
             },
             dialect::GenericDialect,
         },
@@ -60,7 +61,13 @@ pub(crate) fn sql_projection(expression: &str, table_name: &str) -> Result<Strin
 pub(crate) struct ValidatedQuery {
     text: String,
     statement: DFStatement,
+    native_asof: bool,
 }
+
+pub(crate) const NATIVE_ASOF_STREAM_ERROR: &str = concat!(
+    "DataFusion ASOF JOIN is only supported in batch SQL. ",
+    "Use ASOF_JOIN(...) or the asof_join expression for event-time streams"
+);
 
 impl ValidatedQuery {
     /// The normalized query text.
@@ -78,6 +85,19 @@ impl ValidatedQuery {
             DFStatement::Statement(statement) => Some(statement),
             _ => None,
         }
+    }
+
+    pub(crate) fn has_native_asof(&self) -> bool {
+        self.native_asof
+    }
+
+    pub(crate) fn validate_stream_asof(&self, node_id: &str) -> Result<()> {
+        if self.native_asof {
+            return Err(CalcFlowError::Compile {
+                message: format!("stream node {node_id:?}: {NATIVE_ASOF_STREAM_ERROR}"),
+            });
+        }
+        Ok(())
     }
 
     /// Whether the query contains a grouping or a non-window aggregate.
@@ -312,7 +332,7 @@ pub(crate) fn parse_select_query(query: &str) -> Result<ValidatedQuery> {
     let statement = validated_statement(query)?;
     let text = query.trim().trim_end_matches(';').trim();
     // Planning consumes the normalized text's statement so source spans match it.
-    let statement = if text == query {
+    let (statement, native_asof) = if text == query {
         statement
     } else {
         validated_statement(text)?
@@ -320,6 +340,7 @@ pub(crate) fn parse_select_query(query: &str) -> Result<ValidatedQuery> {
     Ok(ValidatedQuery {
         text: text.to_owned(),
         statement,
+        native_asof,
     })
 }
 
@@ -333,7 +354,7 @@ pub(crate) fn validate_select_query(query: &str) -> Result<String> {
     parse_select_query(query).map(|query| query.text)
 }
 
-fn validated_statement(query: &str) -> Result<DFStatement> {
+fn validated_statement(query: &str) -> Result<(DFStatement, bool)> {
     let mut statements =
         DFParser::parse_sql_with_dialect(query, &GenericDialect {}).map_err(|error| {
             CalcFlowError::InvalidArgument {
@@ -359,7 +380,8 @@ fn validated_statement(query: &str) -> Result<DFStatement> {
             message: "exactly one SELECT or CTE query is required".into(),
         });
     }
-    if let ControlFlow::Break(message) = parsed.visit(&mut ResourceLimitVisitor) {
+    let mut visitor = QueryValidation::default();
+    if let ControlFlow::Break(message) = parsed.visit(&mut visitor) {
         return Err(CalcFlowError::InvalidArgument {
             field: "query".into(),
             message: message.into(),
@@ -367,14 +389,27 @@ fn validated_statement(query: &str) -> Result<DFStatement> {
     }
     statements
         .pop_front()
+        .map(|statement| (statement, visitor.native_asof))
         .ok_or_else(|| CalcFlowError::Internal {
             message: "validated query statement disappeared".into(),
         })
 }
 
-struct ResourceLimitVisitor;
+#[derive(Default)]
+struct QueryValidation {
+    native_asof: bool,
+}
 
-impl Visitor for ResourceLimitVisitor {
+impl QueryValidation {
+    fn inspect_joins(&mut self, from: &TableWithJoins) {
+        self.native_asof |= from
+            .joins
+            .iter()
+            .any(|join| matches!(join.join_operator, JoinOperator::AsOf { .. }));
+    }
+}
+
+impl Visitor for QueryValidation {
     type Break = &'static str;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
@@ -385,6 +420,13 @@ impl Visitor for ResourceLimitVisitor {
         }
     }
 
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        for from in &select.from {
+            self.inspect_joins(from);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
         let name = match factor {
             TableFactor::Table {
@@ -393,6 +435,12 @@ impl Visitor for ResourceLimitVisitor {
                 ..
             }
             | TableFactor::Function { name, .. } => Some(name),
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                self.inspect_joins(table_with_joins);
+                None
+            }
             _ => None,
         };
         if name.is_some_and(is_unbounded_generator) {

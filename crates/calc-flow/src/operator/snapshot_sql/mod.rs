@@ -232,6 +232,10 @@ impl SnapshotSqlOperator {
         self.declaration.query_text()
     }
 
+    pub(crate) fn validated_query(&self) -> &ValidatedQuery {
+        &self.validated
+    }
+
     pub(crate) fn set_stream_resources(
         &mut self,
         config: DataFusionConfig,
@@ -366,6 +370,7 @@ impl StreamOperator for SnapshotSqlOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
+        self.validated.validate_stream_asof(self.name())?;
         context.check_cancelled()?;
         let index = self
             .input_ports()

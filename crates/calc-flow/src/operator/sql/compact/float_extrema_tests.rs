@@ -47,10 +47,9 @@ fn schema(dtype: &DataType) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(
         vec![
             Field::new("key", DataType::Int64, false),
-            Field::new("value", dtype.clone(), true)
-                .with_metadata([("unit".into(), "raw-float-bits".into())].into()),
+            Field::new("value", dtype.clone(), true).with_metadata([("unit", "raw-float-bits")]),
         ],
-        [("origin".into(), "current-float-extrema".into())].into(),
+        [("origin", "current-float-extrema")],
     ))
 }
 

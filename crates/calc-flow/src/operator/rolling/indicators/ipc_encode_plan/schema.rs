@@ -3,8 +3,7 @@ use super::{
     math::{add, elements, growing, size, string, sum, table, vec_elements, vector},
 };
 use crate::Result;
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, UnionFields};
-use std::collections::HashMap;
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Metadata, Schema, UnionFields};
 
 #[derive(Default)]
 pub(super) struct SchemaPlan {
@@ -24,7 +23,8 @@ impl SchemaPlan {
             plan.field(field, check)?;
         }
         plan.push_table(4)?;
-        plan.clone_bytes = clone_schema(schema, check)?;
+        // The writer allocates a Schema Arc and shares its fields and metadata.
+        plan.clone_bytes = sum([size(size_of::<Schema>()), elements::<usize>(2)])?;
         Ok(plan)
     }
     fn push_table(&mut self, slots: u64) -> Result<()> {
@@ -37,7 +37,7 @@ impl SchemaPlan {
         self.workspace = add(self.workspace, growing(size(count)?, 4)?)?;
         Ok(())
     }
-    fn metadata(&mut self, metadata: &HashMap<String, String>, check: Check<'_>) -> Result<()> {
+    fn metadata(&mut self, metadata: &Metadata, check: Check<'_>) -> Result<()> {
         if metadata.is_empty() {
             return Ok(());
         }
@@ -141,16 +141,4 @@ fn validate_type(data_type: &DataType) -> Result<()> {
         return Err(super::math::invalid());
     }
     Ok(())
-}
-fn clone_schema(schema: &Schema, check: Check<'_>) -> Result<u64> {
-    let mut bytes = sum([
-        size(size_of::<Schema>()),
-        elements::<usize>(2),
-        super::hash_bytes(schema.metadata().capacity(), size_of::<(String, String)>()),
-    ])?;
-    for (key, value) in schema.metadata() {
-        check()?;
-        bytes = sum([Ok(bytes), size(key.len()), size(value.len())])?;
-    }
-    Ok(bytes)
 }

@@ -84,7 +84,7 @@ async fn test_managed_join_delta_rows_have_independent_credit() {
         CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(&managed_root).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -207,7 +207,7 @@ async fn test_managed_join_delta_only_rows_have_independent_credit() {
         CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(&managed_root).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },

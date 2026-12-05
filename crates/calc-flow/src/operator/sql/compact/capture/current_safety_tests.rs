@@ -50,7 +50,7 @@ fn changed_schema(batch: &Batch) -> Batch {
         .map(|record| {
             let schema = Arc::new(Schema::new_with_metadata(
                 record.schema().fields().clone(),
-                [("origin".into(), "empty-different".into())].into(),
+                [("origin", "empty-different")],
             ));
             RecordBatch::try_new(schema, record.columns().to_vec()).unwrap()
         })

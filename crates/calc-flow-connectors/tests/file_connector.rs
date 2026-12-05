@@ -1106,9 +1106,7 @@ async fn begin_epoch_replaces_stale_staging() {
     sink.begin_epoch(Epoch::INITIAL).await.expect("re-begins");
     let staging = root.join("out").join(".staging").join("epoch=1");
     assert!(
-        std::fs::read_dir(&staging)
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false),
+        std::fs::read_dir(&staging).is_ok_and(|mut entries| entries.next().is_none()),
         "re-begin clears stale staging parts"
     );
     let evidence = sink.pre_commit(Epoch::INITIAL).await.expect("pre-commits");

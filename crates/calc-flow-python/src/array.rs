@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::arrow_compat;
 use calc_flow::array::{
     ArrayDType, ArrayExecutionOptions, ArrayView, EwmaOptions, NativeArray, Reduction,
@@ -72,7 +70,7 @@ impl PyNativeArray {
 
     /// Export Arrow values and preserved validity without importing `NumPy`.
     fn to_arrow(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        arrow_compat::export_array(py, Arc::clone(self.inner.as_arrow()))
+        arrow_compat::export_array(py, self.inner.as_arrow().as_ref())
     }
 
     /// Copy into immutable `NumPy` storage; nulls require an explicit `fill_value`.

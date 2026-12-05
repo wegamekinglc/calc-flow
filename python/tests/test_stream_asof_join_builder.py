@@ -33,9 +33,13 @@ def test_asof_spec_defensively_copies_identity_and_encodes_exact_nested_wire() -
         cf.ArrowFieldSpec("sequence", "uint64", False),
     ]
     original = cf.PipelineBuilder("trades")
-    changed = original.stream_asof_join(
+    changed = original.asof_join(
         "matched", left_schema=fields, right_schema=fields, spec=_spec()
     )
+    legacy = original.stream_asof_join(
+        "matched", left_schema=fields, right_schema=fields, spec=_spec()
+    )
+    assert changed.project == legacy.project
     fields.clear()
     assert original.project["graph"]["nodes"] == []
     node = changed.project["graph"]["nodes"][0]
@@ -180,7 +184,7 @@ def test_asof_builder_compiles_through_native_stream_project_contract() -> None:
         cf.ArrowFieldSpec("time", "timestamp[us, UTC]", False),
         cf.ArrowFieldSpec("sequence", "uint64", False),
     ]
-    builder = cf.PipelineBuilder("advanced_asof").stream_asof_join(
+    builder = cf.PipelineBuilder("advanced_asof").asof_join(
         "matched", left_schema=fields, right_schema=fields, spec=_spec()
     )
     before = builder.project

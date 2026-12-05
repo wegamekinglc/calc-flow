@@ -569,7 +569,7 @@ fn paired_case(
 
 fn paired_report(rt: &tokio::runtime::Runtime, check: bool) -> Value {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(600);
+    let deadline = started + Duration::from_mins(10);
     let selected = [
         "balanced_8192",
         "fixed128_right8192",
@@ -581,7 +581,7 @@ fn paired_report(rt: &tokio::runtime::Runtime, check: bool) -> Value {
         .filter(|(name, _)| selected.contains(name))
         .map(|(name, config)| paired_case(rt, name, &config, check, deadline))
         .collect::<Vec<_>>();
-    assert!(started.elapsed() < Duration::from_secs(600));
+    assert!(started.elapsed() < Duration::from_mins(10));
     json!({
         "schema":"calc-flow.asof-latest-probe.v1",
         "scope":"operator-watermark-settlement",

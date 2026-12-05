@@ -54,7 +54,7 @@ fn job() -> StreamJobContext {
 }
 
 fn operator() -> WindowAggregateOperator {
-    let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+    let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
         .unwrap()
         .group_by(["group"])
         .unwrap()
@@ -209,7 +209,7 @@ async fn watermark_gaps_do_not_materialize_empty_windows() {
 
 #[tokio::test]
 async fn all_null_aggregate_inputs_emit_count_zero_and_nullable_results() {
-    let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+    let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
         .unwrap()
         .group_by(["group"])
         .unwrap()

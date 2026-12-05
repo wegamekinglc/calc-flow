@@ -4866,7 +4866,7 @@ mod tests {
             .unwrap()
             .batches()[0]
             .schema();
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .aggregate(AggregateFunction::Min, "value", "minimum")
             .unwrap();
@@ -5301,7 +5301,7 @@ mod tests {
             ),
             Field::new("amount", DataType::Float64, false),
         ]));
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .aggregate(AggregateFunction::Sum, "amount", "total")
             .unwrap()
@@ -5482,7 +5482,7 @@ mod tests {
             ),
             Field::new("amount", DataType::Float64, false),
         ]));
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .aggregate(AggregateFunction::Sum, "amount", "total")
             .unwrap();
@@ -5513,7 +5513,7 @@ mod tests {
             ),
             Field::new("amount", DataType::Int64, false),
         ]));
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .aggregate(AggregateFunction::Sum, "amount", "total")
             .unwrap();
@@ -5533,7 +5533,7 @@ mod tests {
             ),
             Field::new("amount", DataType::Int64, false),
         ]);
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .aggregate(AggregateFunction::Sum, "amount", "total")
             .unwrap();
@@ -5821,7 +5821,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .group_by(["account"])
             .unwrap()

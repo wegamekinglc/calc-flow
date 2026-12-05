@@ -207,8 +207,8 @@ produces left/right locators plus right validity; Arrow `take` or `interleave`
 materializes the selected columns, with nulls for unmatched rows. Python owns
 declarations, analysis, and lowering.
 
-Semantic state version `3` uses native layout/accounting version `11` and
-`arrow-columnar-59.2.0` checkpoint encoding. Accounting covers shared keys,
+Semantic state version `3` uses native layout/accounting version `12` and
+`arrow-columnar-60.2.0` checkpoint encoding. Accounting covers shared keys,
 retained run columns, locator capacities, and selection/output workspace. A
 separate workspace budget equal to the configured state-byte limit covers
 admission, selection, materialization, encoding, and restore. It is not a

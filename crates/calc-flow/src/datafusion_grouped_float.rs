@@ -8,8 +8,8 @@ use datafusion::{
     optimizer::{analyzer::Analyzer, optimizer::Optimizer},
     physical_optimizer::optimizer::PhysicalOptimizer,
     physical_plan::{
-        ExecutionPlan, InputOrderMode,
-        aggregates::{AggregateExec, AggregateMode},
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode, GroupClusteringMode},
         filter::FilterExec,
         limit::{GlobalLimitExec, LocalLimitExec},
         projection::ProjectionExec,
@@ -153,8 +153,8 @@ pub(super) fn output_node(plan: &dyn ExecutionPlan, in_input: bool) -> bool {
 
 fn single_aggregate(aggregate: &AggregateExec) -> bool {
     *aggregate.mode() == AggregateMode::Single
-        && (*aggregate.input_order_mode() == InputOrderMode::Linear
-            || (*aggregate.input_order_mode() == InputOrderMode::Sorted
+        && (*aggregate.group_clustering_mode() == GroupClusteringMode::None
+            || (*aggregate.group_clustering_mode() == GroupClusteringMode::Full
                 && aggregate.group_expr().expr().iter().all(|(expr, _)| {
                     expr.downcast_ref::<datafusion::physical_expr::expressions::Literal>()
                         .is_some()
@@ -234,10 +234,7 @@ fn plan_schema_charge(
         .try_fold(0usize, |bytes, field| bytes.checked_add(field.size()))
         .ok_or_else(|| datafusion_error(Some(node), "grouped schema charge overflowed"))?;
     let metadata = schema.metadata().iter().try_fold(
-        schema
-            .metadata()
-            .capacity()
-            .checked_mul(128)
+        crate::state::arrow_metadata_overhead(schema.metadata().len())
             .ok_or_else(|| datafusion_error(Some(node), "grouped metadata charge overflowed"))?,
         |bytes, (key, value)| {
             bytes

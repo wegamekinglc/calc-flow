@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from typing import TYPE_CHECKING
 
-from calc_flow.capabilities import ProviderPort
+from calc_flow.capabilities import _STREAM_ASOF_STATE_LAYOUT, ProviderPort
 from calc_flow.symbolic.types import Field
 
 if TYPE_CHECKING:
@@ -42,9 +42,9 @@ def default_state_layout(capabilities: RuntimeCapabilities) -> int:
             for operator in capabilities.operators
             if operator.kind == "stream_asof_join"
             for layout in operator.state_layouts
-            if layout == 11
+            if layout == _STREAM_ASOF_STATE_LAYOUT
         ),
-        default=11,
+        default=_STREAM_ASOF_STATE_LAYOUT,
     )
 
 
@@ -77,7 +77,7 @@ def _capability(analyzer: _Analyzer, path: str) -> None:
     }
     if (
         len(offered) == 1
-        and 11 in offered[0].state_layouts
+        and _STREAM_ASOF_STATE_LAYOUT in offered[0].state_layouts
         and all(getattr(offered[0], name) == value for name, value in expected.items())
     ):
         return

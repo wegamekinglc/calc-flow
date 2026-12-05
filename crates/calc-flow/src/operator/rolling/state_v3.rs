@@ -480,7 +480,7 @@ impl EncodedColumns {
         ];
         for column in self.columns {
             arrays.push(
-                ScalarValue::iter_to_array(column.into_iter()).map_err(|error| {
+                ScalarValue::iter_to_array(column).map_err(|error| {
                     state_format(format!("rolling state array failed: {error}"))
                 })?,
             );

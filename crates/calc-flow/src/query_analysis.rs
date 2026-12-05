@@ -1136,7 +1136,17 @@ fn classify(
                 SupportStatus::Unknown
             };
             history = sql_history(aggregate, proof);
-            record_volatile_sql(node, query, diagnostics);
+            if sql.native_asof {
+                diagnostic(
+                    diagnostics,
+                    &format!("{}.stream.support", node.path),
+                    "unsupported_mode",
+                    SupportStatus::Unsupported,
+                    crate::expression::NATIVE_ASOF_STREAM_ERROR,
+                );
+            } else {
+                record_volatile_sql(node, query, diagnostics);
+            }
         } else {
             support = SupportStatus::Unsupported;
             for mode in ["batch", "stream"] {

@@ -98,7 +98,7 @@ fn view<T: ByteViewType>(
     check: Check<'_>,
 ) -> Result<()> {
     footprint.buffer(array.views().inner(), node)?;
-    for buffer in array.data_buffers() {
+    for buffer in array.data_buffers().iter() {
         check()?;
         footprint.buffer(buffer, node)?;
     }

@@ -595,7 +595,7 @@ materializes left/right locators through Arrow `take` or `interleave`, and
 commits that prefix only after output acceptance. Right eviction cuts expired
 or dominated payload prefixes and separately retires identity-only history when
 right progress or EOF permits. Its semantic state version is `3`;
-layout/accounting version `11` uses `arrow-columnar-59.2.0` and stores canonical
+layout/accounting version `12` uses `arrow-columnar-60.2.0` and stores canonical
 shared keys, per-run identity/payload columns, and control/index-capacity
 descriptors. Eligible source-history routes instead retain versioned callback
 replay records whose segments use native v4 source-history handles.

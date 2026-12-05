@@ -24,7 +24,7 @@ fn schema() -> SchemaRef {
             Field::new("value", DataType::Int64, true),
             Field::new("unused", DataType::Utf8, false),
         ],
-        [("origin".into(), "current-checkpoint".into())].into(),
+        [("origin", "current-checkpoint")],
     ))
 }
 
@@ -171,9 +171,12 @@ async fn test_current_sql_checkpoints_bind_the_datafusion_release() {
     for query in [NATIVE, RETAINED] {
         let (_, snapshot) = capture(query).await;
         let control: Value = serde_json::from_slice(snapshot.segments["control"].bytes()).unwrap();
-        assert_eq!(control["datafusion_version"], json!("55.0.0"));
+        assert_eq!(
+            control["datafusion_version"],
+            json!(datafusion::DATAFUSION_VERSION)
+        );
         StreamOperator::restore(&mut operator(query), &snapshot).unwrap();
-        for version in ["54.0.0", "55.1.0", "unknown"] {
+        for version in ["55.0.0", "56.1.0", "unknown"] {
             let mut changed = control.clone();
             changed["datafusion_version"] = json!(version);
             let segment = StateSegment::new(serde_json::to_vec(&changed).unwrap());

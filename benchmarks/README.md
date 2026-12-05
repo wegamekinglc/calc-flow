@@ -34,13 +34,19 @@ Calc Flow SQL and native streaming each report 1T and 4T configurations.
 Raw DataFusion uses 4T. All other multi-thread engine, warm and diagnostic workers
 also use 4T; only explicit single-thread references use 1T. Calc Flow SQL and raw
 DataFusion cover all fourteen stream scenarios at scales from 10 to 10 million
-rows. SQL argmax returns the lag of the oldest tied maximum. The ASOF fixture
-uses zero tolerance, so its SQL workload uses an equivalent left equality join.
+rows. SQL argmax returns the lag of the oldest tied maximum. The cross-library
+ASOF fixture uses zero tolerance. Its SQL adapters use a left equality join
+with a sequence tiebreaker, and the Polars adapter sets zero tolerance explicitly.
 See the
 [operator semantics](../docs/benchmark-suite.md#inputs-correctness-and-timing-boundaries)
 for timing, frame and reference-algorithm details.
 
-Polars covers the same fourteen scenarios in both 1T and 4T configurations.
+The Rust `sql_datafusion_performance` target pairs Calc Flow SQL and direct
+DataFusion 56 execution of a native backward `ASOF JOIN`. The right timestamps
+are shifted to exercise earlier matches and unmatched rows. Both physical
+plans must contain `AsOfJoinExec`, and an independent oracle checks the result
+before timing. Polars 2.2 covers all fourteen cross-library scenarios in both
+1T and 4T configurations.
 
 Engine and warm base/head measurements have a same-runner, two-round +5%
 regression gate using paired-median confidence lower bounds; cases the

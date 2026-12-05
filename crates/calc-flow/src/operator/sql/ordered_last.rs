@@ -1,4 +1,4 @@
-//! DF55 ordered grouped `LAST_VALUE`. State is `[value, ordering..., is_set]`.
+//! `DataFusion` ordered grouped `LAST_VALUE`. State is `[value, ordering..., is_set]`.
 //!
 //! Raw rows always use the native `GroupsAccumulator`. Its strict comparison
 //! preserves the first maximal tuple, including ties across updates/recovery.

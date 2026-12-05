@@ -179,10 +179,16 @@ impl<'a, 'c> Cursor<'a, 'c> {
         })
     }
     fn validity(&mut self, info: &mut ArrayInfo) -> Result<()> {
-        let length = add(info.length, 7)? / 8;
-        info.validity = self.next_buffer(Some(length))?;
-        let valid = self.validity_bits(*info)?;
-        if info.length - valid != info.nulls {
+        let (offset, length) = self.buffer_descriptor()?;
+        // Arrow 60 omits the bitmap for all-valid arrays. Earlier writers
+        // materialized it, and restores must accept both representations.
+        let expected = if length == 0 && info.nulls == 0 {
+            0
+        } else {
+            add(info.length, 7)? / 8
+        };
+        info.validity = self.buffer_extent(offset, length, Some(expected))?;
+        if length > 0 && info.length - self.validity_bits(*info)? != info.nulls {
             return Err(invalid("validity null count"));
         }
         Ok(())

@@ -22,7 +22,7 @@ benchmark-checkpoint-off = ["benchmark-internals"]
 
 [dependencies]
 ahash.workspace = true
-arrow-data = "=59.3.2"
+arrow-data = "=60.2.0"
 async-trait.workspace = true
 chrono.workspace = true
 datafusion.workspace = true

@@ -19,7 +19,7 @@ fn test_morsel_paired_resources() {
                 };
                 for split in order {
                     assert!(
-                        budget.elapsed() < Duration::from_secs(600),
+                        budget.elapsed() < Duration::from_mins(10),
                         "fixed collection budget exhausted"
                     );
                     runtime.block_on(sample(

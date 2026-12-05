@@ -9,6 +9,17 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-05: Upgrade the SQL engine to DataFusion 56.0.0 with Arrow 60.2
+  and Rust 1.95. Batch SQL accepts native `ASOF JOIN` with `MATCH_CONDITION`.
+  Calc Flow's stateful ASOF operator continues to handle watermarks, tolerance,
+  sequence ties, and recovery. Use `asof_join` in Python and `ASOF_JOIN(...)`
+  in SQL to declare it for either lifecycle. `stream_asof_join` and
+  `CF_ASOF_JOIN(...)` are compatibility aliases. Add a paired native SQL ASOF
+  benchmark and upgrade the Polars benchmark comparator to 2.2.0. DataFusion 55 SQL state
+  and Arrow 59 native ASOF state require replay into a new lineage when
+  upgrading. See the
+  [ASOF guide](docs/asof-join-guide.md#datafusion-asof-in-batch-sql).
+
 - 2026-12-02: Export a managed checkpoint to a new local root through
   `calc-flow-checkpoint export` or the Rust `export_checkpoint` function.
   Export verifies reachable immutable objects during the copy and publishes the

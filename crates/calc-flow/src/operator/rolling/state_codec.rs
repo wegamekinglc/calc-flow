@@ -18,6 +18,7 @@ use super::{
     ewma_entity_values, format_error, fresh_windows, history_event_time, internal_error,
     is_valid_sample, kernel, new_null_array, operator_error, state_format, state_v3,
 };
+use datafusion::arrow::datatypes::Metadata;
 use kernel::{StreamKernelUpdate, TypedStreamTransition};
 
 include!("state_codec/fresh_schema.rs");
@@ -411,7 +412,7 @@ fn decode_state_segment_legacy(
 }
 
 pub(super) fn validate_segment_schema_metadata(
-    metadata: &HashMap<String, String>,
+    metadata: &Metadata,
     snapshot: &RollingSnapshotMetadata,
     _compiled: &CompiledRollingSpec,
 ) -> Result<()> {

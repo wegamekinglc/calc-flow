@@ -1119,13 +1119,13 @@ mod tests {
     fn prepared_schema_hash_survives_metadata_reordering() {
         let metadata = (0..20)
             .map(|index| (format!("key-{index}"), format!("value-{index}")))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
         let field = Field::new("id", DataType::Int64, false).with_metadata(metadata);
         let schema = Arc::new(
             Schema::new(vec![field]).with_metadata(
                 (0..20)
                     .map(|index| (format!("schema-{index}"), index.to_string()))
-                    .collect(),
+                    .collect::<BTreeMap<_, _>>(),
             ),
         );
         let batch = Batch::table(

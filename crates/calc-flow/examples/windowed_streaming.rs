@@ -158,7 +158,7 @@ fn orders_batch() -> Result<Batch> {
 }
 
 fn window_plan() -> Result<StreamExecutionPlan> {
-    let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))?
+    let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))?
         .group_by(["account"])?
         .aggregate(AggregateFunction::Sum, "amount", "total")?;
     let operator = WindowAggregateOperator::new("minute_totals", input_schema(), spec)?;

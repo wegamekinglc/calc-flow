@@ -2,14 +2,18 @@
 
 [Documentation](README.md) / [Continuous streaming](streaming-guide.md) / ASOF Join
 
-Use ASOF to attach the latest historical quote, status, or other right-side
-value to each left-side event with the same key. Each accepted left row
-produces one final result after both inputs establish event-time completeness.
-An unmatched left row is preserved with null right-side fields.
+Use Calc Flow ASOF to attach the latest historical quote, status, or other
+right-side value with the same key and within a configured tolerance. An
+unmatched left row is preserved with null right-side fields.
 
-ASOF supports finite batch and stateful stream execution with bounded backward
-tolerance. It does not provide forward/nearest matching, unbounded history, dynamic database lookup,
-general outer joins, updates, or retractions.
+Both Python `asof_join(...)` and SQL `ASOF_JOIN(...)` declare a bounded backward
+match for batch and stream execution. Call `.collect(...)` with two complete
+inputs or `.stream(...)` to finalize results using event-time progress. The
+earlier Python `stream_asof_join(...)` and SQL `CF_ASOF_JOIN(...)` names remain
+available as aliases. SQL text contributes to the Python project fingerprint,
+so a checkpointed job can keep its original spelling when it resumes. Forward
+and nearest matching, unbounded history, dynamic database lookup, general
+outer joins, updates, and retractions are outside this operator's scope.
 
 ## Declare and run
 
@@ -46,7 +50,7 @@ Its `main` function begins with the ASOF declaration:
 
 ```python
 async def main() -> None:
-    matched = source("trades").stream_asof_join(
+    matched = source("trades").asof_join(
         source("quotes"),
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(100_000, 64 * 1024 * 1024),
@@ -55,8 +59,8 @@ async def main() -> None:
     )
 ```
 
-`cf.table.stream_asof_join` accepts the left and right declarations as
-positional arguments; `left.stream_asof_join` takes the right declaration.
+`cf.table.asof_join` takes both declarations as positional arguments.
+`left.asof_join` takes the right declaration.
 Both require keyword arguments `tolerance: timedelta` and
 `limits: AsofStateLimits`. They also accept these optional keywords:
 
@@ -86,14 +90,13 @@ bindings and exported projects use the plan's physical binding names; see
 ## Complete finite inputs and SQL
 
 Run [finite_asof_join.py](../examples/finite_asof_join.py) or the independent
-[Rust core example](../crates/calc-flow/examples/finite_asof_join.rs). Python
-keeps the existing `stream_asof_join` name for both lifecycles; Rust uses
-`left.asof_join(&right, spec)` with the existing `StreamAsofJoinSpec`.
+[Rust core example](../crates/calc-flow/examples/finite_asof_join.rs). The Rust
+expression API uses `left.asof_join(&right, spec)` with `StreamAsofJoinSpec`.
 
 Both languages also accept the narrow SQL dialect:
 
 ```sql
-SELECT * FROM CF_ASOF_JOIN('a', 'b', '<configuration JSON>')
+SELECT * FROM ASOF_JOIN('a', 'b', '<configuration JSON>')
 ```
 
 Bind exactly the two distinct aliases. The strict configuration object contains
@@ -103,7 +106,6 @@ and `prefix`; also require `tolerance_micros`, `limits.max_state_rows`,
 JSON-safe integer; both limits are positive exact JSON-safe integers. All
 objects reject unknown fields. Clauses, projections, modifiers, CTEs and nested
 SQL text are outside this dialect. Compose separate row-local relations instead.
-Ordinary SQL retains its existing support domain.
 
 Finite execution validates both envelopes and admits the complete left then
 right history, across all RecordBatches, before finalization. Both sides share
@@ -112,6 +114,32 @@ skip duplicates, identity checks, or budget charges. Empty right inputs produce
 one unmatched row per left identity; empty left inputs preserve the full typed
 output schema. Each execute owns fresh state, including after an error or
 cancellation, and requires no reset. Finite plans do not resume stream checkpoints.
+
+### DataFusion ASOF in batch SQL
+
+Use DataFusion 56's `ASOF JOIN` to match finite tables in batch SQL.
+Both tables are ordinary named SQL inputs.
+
+```sql
+SELECT t.symbol, t.event_time, q.price AS quote_price
+FROM trades AS t ASOF JOIN quotes AS q
+MATCH_CONDITION (t.event_time >= q.event_time)
+ON t.symbol = q.symbol
+ORDER BY t.symbol, t.event_time
+```
+
+The query picks the latest quote at or before each trade in the same symbol.
+Unmatched trades have a null quote. DataFusion also accepts `>`, `<=`, and `<`
+in `MATCH_CONDITION`. Use `ORDER BY` for a requested result order. Duplicate
+right match keys at the same time can select any tied row. Use `ASOF_JOIN(...)`
+or the expression API for explicit tolerance, state limits, and sequence-based
+tie resolution. The DataFusion operator requires both inputs to be bounded and
+collects the complete right input in a single ordered partition. Streaming SQL,
+including `snapshot_sql`, rejects this syntax. The stateful Calc Flow ASOF
+operator uses both input watermarks to finalize matches, reuses per-key probe
+positions within each finalized prefix, and supports checkpoint recovery.
+
+[DataFusion 56 ASOF documentation](https://datafusion.apache.org/user-guide/sql/select.html#asof-join)
 
 Shared declarations have one owner per job or finite execute. Nested ASOF and
 inner↔ASOF paths require unchanged or purely renamed temporal identity. ASOF
@@ -251,7 +279,7 @@ own side's watermark passes the identity time or that side ends. When the last
 live run retires, the operator releases its key dictionary and locator indexes.
 Later inputs establish fresh group IDs and continue the existing run sequence.
 
-Native accounting version `11` charges shared key storage, immutable run
+Native accounting version `12` charges shared key storage, immutable run
 payload and identity columns, payload/identity liveness, locator capacities,
 and index owners. Source-replay records and anchors are also charged when that
 managed path is active. Admission, selection, Arrow materialization, encoding,
@@ -335,8 +363,10 @@ facts; resource occupancy and delivery guarantees come from the running job.
 ## Recovery, status, and delivery
 
 ASOF uses its own `stream_asof_join@1` identity with semantic state version `3`.
-Native snapshots require layout/accounting version `11` and
-`row_encoding="arrow-columnar-59.2.0"`; other native layouts are rejected even
+Native snapshots require layout/accounting version `12` and
+`row_encoding="arrow-columnar-60.2.0"`. Arrow 60 changes the byte charges
+for retained state. Resume layout `11` with the prior runtime and replay input
+into a new lineage when upgrading. Other native layouts are rejected even
 when their semantic version is `3`. Checkpoints contain canonical shared keys,
 per-run identity and optional payload segments, and a control descriptor with
 run inventory, the next run ID, and locator-index capacities. Metadata includes

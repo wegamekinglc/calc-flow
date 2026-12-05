@@ -718,7 +718,7 @@ class TableExpr(Expr[object]):
 
         return changelog_sql(query, input=self)
 
-    def stream_asof_join(
+    def asof_join(
         self,
         right: TableExpr,
         /,
@@ -727,15 +727,17 @@ class TableExpr(Expr[object]):
         limits: AsofStateLimits,
         **options: Unpack[_AsofJoinOptions],
     ) -> TableExpr:
-        """Attach the latest historical right row after both inputs finalize.
+        """Declare a bounded backward ASOF join for batch or stream execution.
 
-        Accepts the same ``keys``, ``late_policy`` and ``prefixes`` options as
-        ``cf.table.stream_asof_join``. ``collect`` consumes complete finite inputs;
-        ``stream`` retains candidates until both input frontiers close.
+        ``collect`` consumes complete finite inputs. ``stream`` finalizes each
+        match when both inputs pass its event time or end. Accepts the same
+        ``keys``, ``late_policy`` and ``prefixes`` as ``cf.table.asof_join``.
         """
         from calc_flow.symbolic.asof import _AsofOptions, declare_asof
 
         return declare_asof(self, right, tolerance, limits, _AsofOptions(**options))
+
+    stream_asof_join = asof_join
 
     def stream(
         self,

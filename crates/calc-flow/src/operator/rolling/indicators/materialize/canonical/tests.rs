@@ -7,10 +7,8 @@ use datafusion::arrow::{
 
 #[test]
 fn test_canonical_nested_preserves_null_fixed_list_children_and_metadata() {
-    let field = Arc::new(
-        Field::new("price", DataType::Float64, true)
-            .with_metadata([("unit".into(), "USD".into())].into()),
-    );
+    let field =
+        Arc::new(Field::new("price", DataType::Float64, true).with_metadata([("unit", "USD")]));
     let source = FixedSizeListArray::new(
         field,
         3,
@@ -263,7 +261,6 @@ fn test_canonical_run_struct_preserves_value_field_metadata_and_sparse_slice() {
         array::{ArrayData, Int16Array, Int32Array, RunArray},
         datatypes::Int16Type,
     };
-    use std::collections::HashMap;
     let child = StructArray::new(
         vec![Arc::new(Field::new("v", DataType::Int32, true))].into(),
         vec![Arc::new(Int32Array::from(vec![4, 5]))],
@@ -275,12 +272,7 @@ fn test_canonical_run_struct_preserves_value_field_metadata_and_sparse_slice() {
     };
     let dtype = DataType::RunEndEncoded(
         Arc::clone(ends),
-        Arc::new(
-            value
-                .as_ref()
-                .clone()
-                .with_metadata(HashMap::from([("unit".into(), "USD".into())])),
-        ),
+        Arc::new(value.as_ref().clone().with_metadata([("unit", "USD")])),
     );
     let run = RunArray::<Int16Type>::from(
         run.to_data()

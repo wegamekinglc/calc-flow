@@ -1,7 +1,7 @@
-//! Admission certificate for DF55's single FIFO grouped ordered accumulator.
+//! Admission certificate for the single FIFO grouped ordered accumulator.
 //!
 //! With the default session, a one-partition `MemTable` without advertised
-//! ordering has one Single/Linear aggregate. DF55's `CombinePartialFinalAggregate`
+//! ordering has one `Single` aggregate with no group clustering. `CombinePartialFinalAggregate`
 //! is independent of row/cardinality statistics for this shape; adaptive partial
 //! skipping only applies to Partial mode. Single hash aggregation never skips raw
 //! rows. The default unbounded pool cannot spill/reorder groups. Reject every
@@ -13,8 +13,8 @@ use datafusion::{
     execution::context::SessionConfig,
     physical_expr::expressions::Column,
     physical_plan::{
-        ExecutionPlan, ExecutionPlanProperties, InputOrderMode,
-        aggregates::{AggregateExec, AggregateMode},
+        ExecutionPlan, ExecutionPlanProperties,
+        aggregates::{AggregateExec, AggregateMode, GroupClusteringMode},
         projection::ProjectionExec,
         sorts::sort::SortExec,
     },
@@ -121,7 +121,7 @@ fn inspect_node(
 
 fn single_aggregate(agg: &AggregateExec) -> bool {
     *agg.mode() == AggregateMode::Single
-        && *agg.input_order_mode() == InputOrderMode::Linear
+        && *agg.group_clustering_mode() == GroupClusteringMode::None
         && agg.limit_options().is_none()
         && agg.group_expr().groups().len() == 1
         && !agg.group_expr().expr().is_empty()

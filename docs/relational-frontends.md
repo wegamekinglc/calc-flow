@@ -434,8 +434,8 @@ semantics and old stream checkpoint identities remain unchanged.
 ## Bounded backward ASOF
 
 Rust DataFrame `a.asof_join(&b, spec)`, Python
-`a.stream_asof_join(b, tolerance=..., limits=...)`, and both SQL frontends with
-`SELECT * FROM CF_ASOF_JOIN('a', 'b', '<JSON>')` lower to the native
+`a.asof_join(b, tolerance=..., limits=...)`, and both SQL frontends with
+`SELECT * FROM ASOF_JOIN('a', 'b', '<JSON>')` lower to the native
 `stream_asof_join` node in batch and stream modes. SQL accepts exactly the two
 bound aliases and a strict object containing the full ASOF `spec`; filters,
 projections and nested joins compose as separate declarations.

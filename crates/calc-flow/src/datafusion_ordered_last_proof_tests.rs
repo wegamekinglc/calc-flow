@@ -15,8 +15,8 @@ use datafusion::{
     logical_expr::{Aggregate, EmitTo, Expr, ExprSchemable, LogicalPlan, TableScan},
     physical_expr::{PhysicalExpr, aggregate::AggregateFunctionExpr, expressions::Column},
     physical_plan::{
-        ExecutionPlan, InputOrderMode,
-        aggregates::{AggregateExec, AggregateMode},
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode, GroupClusteringMode},
         projection::ProjectionExec,
         sorts::sort::SortExec,
     },
@@ -215,7 +215,7 @@ fn physical_node_shape(
 
 fn physical_aggregate_shape(aggregate: &AggregateExec) -> bool {
     *aggregate.mode() == AggregateMode::Single
-        && *aggregate.input_order_mode() == InputOrderMode::Linear
+        && *aggregate.group_clustering_mode() == GroupClusteringMode::None
         && aggregate.limit_options().is_none()
         && physical_group_shape(aggregate)
         && physical_last_value(aggregate.aggr_expr())
@@ -615,7 +615,7 @@ async fn assert_prefixes(sql: &str, records: &[RecordBatch]) -> Model {
 }
 
 #[tokio::test]
-async fn test_ordered_last_every_prefix_and_legal_batch_splits_match_df55() {
+async fn test_ordered_last_every_prefix_and_legal_batch_splits_match_datafusion() {
     let rows = [
         (Some("A"), Some(true), Some(1.0), Some(-10), Some(0)),
         (Some("B"), Some(false), None, Some(5), Some(1)),

@@ -62,10 +62,7 @@ pub(super) fn plan_fusion(plan: &StreamRuntimePlanParts) -> BTreeMap<String, Fus
         let mut members = vec![(head.node_id.clone(), head_ordinal)];
         let mut edges = Vec::new();
         let mut first = head;
-        loop {
-            let Some([edge_id]) = first.output_edges.get("output").map(Vec::as_slice) else {
-                break;
-            };
+        while let Some([edge_id]) = first.output_edges.get("output").map(Vec::as_slice) {
             let Some(edge) = plan.edges.get(edge_id) else {
                 break;
             };
@@ -217,12 +214,9 @@ mod tests {
                 ),
                 Field::new("symbol", DataType::Utf8, false),
                 Field::new("sequence", DataType::UInt64, false),
-                Field::new("price", DataType::Float64, true)
-                    .with_metadata([("units".into(), "USD".into())].into_iter().collect()),
+                Field::new("price", DataType::Float64, true).with_metadata([("units", "USD")]),
             ],
-            [("origin".into(), "fusion-fixture".into())]
-                .into_iter()
-                .collect(),
+            [("origin", "fusion-fixture")],
         ))
     }
 
@@ -419,11 +413,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     let mut changed = Schema::new_with_metadata(fields, schema.metadata().clone());
                     if variant == 3 {
-                        changed = changed.with_metadata(
-                            [("different".into(), "metadata".into())]
-                                .into_iter()
-                                .collect(),
-                        );
+                        changed = changed.with_metadata([("different", "metadata")]);
                     } else {
                         changed = Schema::new_with_metadata(
                             vec![

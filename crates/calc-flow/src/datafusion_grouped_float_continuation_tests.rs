@@ -133,14 +133,8 @@ fn saved(
     state[0].clone()
 }
 
-fn seed(accumulator: &mut dyn GroupsAccumulator, dtype: &DataType, state: &ArrayRef, count: usize) {
-    let reset = (0..state.len())
-        .map(|row| state.is_valid(row).then_some(NAN_A))
-        .collect::<Vec<_>>();
+fn seed(accumulator: &mut dyn GroupsAccumulator, state: &ArrayRef, count: usize) {
     let ranks = (0..state.len()).collect::<Vec<_>>();
-    accumulator
-        .merge_batch(&[array(dtype, &reset)], &ranks, count)
-        .unwrap();
     accumulator
         .merge_batch(std::slice::from_ref(state), &ranks, count)
         .unwrap();
@@ -181,13 +175,13 @@ fn prefixes() -> Vec<Vec<Row>> {
 }
 
 #[tokio::test]
-async fn test_grouped_float_reset_seed_preserves_reachable_state_bits_and_validity() {
+async fn test_grouped_float_seed_preserves_reachable_state_bits_and_validity() {
     for dtype in [DataType::Float32, DataType::Float64] {
         for expression in expressions(&dtype).await {
             for prefix in prefixes() {
                 let state = saved(&expression, &dtype, &prefix, &vec![0; prefix.len()], 1);
                 let mut continued = expression.create_groups_accumulator().unwrap();
-                seed(continued.as_mut(), &dtype, &state, 1);
+                seed(continued.as_mut(), &state, 1);
                 let actual = continued.evaluate(EmitTo::All).unwrap();
                 assert_eq!(
                     bit_rows(&actual),
@@ -209,7 +203,7 @@ fn assert_continuation(
     let state = saved(expression, dtype, prefix, &vec![0; prefix.len()], 1);
     for end in 1..=next.len() {
         let mut actual = expression.create_groups_accumulator().unwrap();
-        seed(actual.as_mut(), dtype, &state, 1);
+        seed(actual.as_mut(), &state, 1);
         for row in &next[..end] {
             update(actual.as_mut(), dtype, &[*row], &[0], 1);
         }
@@ -231,7 +225,7 @@ fn assert_continuation(
 }
 
 #[tokio::test]
-async fn test_grouped_float_reset_seed_continues_each_row_like_original_chronology() {
+async fn test_grouped_float_seed_continues_each_row_like_original_chronology() {
     let next = [
         None,
         Some(NAN_B),
@@ -268,7 +262,7 @@ fn sparse_continuation(expression: &AggregateFunctionExpr, dtype: &DataType) {
     ];
     let state = saved(expression, dtype, &prefix, &prefix_ranks, 8);
     let mut continued = expression.create_groups_accumulator().unwrap();
-    seed(continued.as_mut(), dtype, &state, 8);
+    seed(continued.as_mut(), &state, 8);
     for (rows, ranks) in &chunks {
         update(continued.as_mut(), dtype, rows, ranks, 8);
     }
@@ -291,31 +285,10 @@ fn sparse_continuation(expression: &AggregateFunctionExpr, dtype: &DataType) {
             && bit_rows(&actual)[4].is_none()
             && bit_rows(&actual)[6].is_none()
     );
-    let mut wrongly_reseeded = expression.create_groups_accumulator().unwrap();
-    seed(wrongly_reseeded.as_mut(), dtype, &state, 8);
-    update(
-        wrongly_reseeded.as_mut(),
-        dtype,
-        &chunks[0].0,
-        &chunks[0].1,
-        8,
-    );
-    seed(wrongly_reseeded.as_mut(), dtype, &state, 8);
-    update(
-        wrongly_reseeded.as_mut(),
-        dtype,
-        &chunks[1].0,
-        &chunks[1].1,
-        8,
-    );
-    assert_ne!(
-        bit_rows(&wrongly_reseeded.evaluate(EmitTo::All).unwrap()),
-        bit_rows(&expected)
-    );
 }
 
 #[tokio::test]
-async fn test_grouped_float_reset_seed_sparse_ranks_two_chunks_do_not_reseed() {
+async fn test_grouped_float_seed_continues_across_sparse_ranks_and_chunks() {
     for dtype in [DataType::Float32, DataType::Float64] {
         for expression in expressions(&dtype).await {
             sparse_continuation(&expression, &dtype);

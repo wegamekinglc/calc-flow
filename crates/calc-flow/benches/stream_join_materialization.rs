@@ -165,7 +165,7 @@ fn prepare(
         ["key"],
         "ts",
         "ts",
-        JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+        JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
         JoinStateLimits::new(1_000_000, 1 << 30, 10_000_000).unwrap(),
     )
     .unwrap();
@@ -297,7 +297,7 @@ fn cancelled_input_check() {
         ["key"],
         "ts",
         "ts",
-        JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+        JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
         JoinStateLimits::new(1_000_000, 1 << 30, 10_000_000).unwrap(),
     )
     .unwrap();

@@ -309,7 +309,7 @@ pub async fn start(
     )
     .unwrap()
     .with_runtime_config(StreamRuntimeConfig {
-        checkpoint_interval: Duration::from_secs(3600),
+        checkpoint_interval: Duration::from_hours(1),
         edge_budget: EdgeBudget::new(rows, 1 << 20).unwrap(),
         sql_compact_state_budget: Some(StateBudget::new(100, 1 << 20).unwrap()),
         sql_snapshot_state_budget: Some(StateBudget::new(200, 2 << 20).unwrap()),

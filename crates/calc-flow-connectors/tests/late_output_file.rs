@@ -316,7 +316,7 @@ fn runner(
         pause_at,
         probe,
         StreamRuntimeConfig {
-            checkpoint_interval: Duration::from_secs(3600),
+            checkpoint_interval: Duration::from_hours(1),
             ..StreamRuntimeConfig::default()
         },
     )

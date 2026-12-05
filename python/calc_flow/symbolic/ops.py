@@ -1522,7 +1522,7 @@ class TableNamespace:
             )
         )
 
-    def stream_asof_join(
+    def asof_join(
         self,
         left: TableExpr,
         right: TableExpr,
@@ -1532,17 +1532,20 @@ class TableNamespace:
         limits: AsofStateLimits,
         **options: Unpack[_AsofJoinOptions],
     ) -> TableExpr:
-        """Attach each left event's latest valid historical right row.
+        """Declare a bounded backward ASOF join for batch or stream execution.
 
-        ``keys`` optionally overrides the inputs' entity keys; time and sequence
-        come from their current temporal metadata. ``late_policy`` is ``"error"``
+        ``collect`` consumes complete finite inputs. ``stream`` finalizes each
+        match when both inputs pass its event time or end.
+
+        ``keys`` can override the inputs' entity keys. Time and sequence come
+        from their current temporal metadata. ``late_policy`` is ``"error"``
         by default, or ``"drop"``. ``prefixes`` defaults to ``("left", "right")``.
-        Both input watermarks must strictly pass a left event before it is
-        emitted, including when no candidate exists and right fields are null.
         """
         from calc_flow.symbolic.asof import _AsofOptions, declare_asof
 
         return declare_asof(left, right, tolerance, limits, _AsofOptions(**options))
+
+    stream_asof_join = asof_join
 
     def stream_join(
         self,

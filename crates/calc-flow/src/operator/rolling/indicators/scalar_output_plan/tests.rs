@@ -2260,9 +2260,7 @@ fn test_scalar_union_output_matches_pinned_values_and_field_metadata() {
     let fields = UnionFields::try_new(
         [1, 127],
         [
-            Field::new("price", DataType::Float64, true).with_metadata(
-                std::collections::HashMap::from([("unit".into(), "USD".into())]),
-            ),
+            Field::new("price", DataType::Float64, true).with_metadata([("unit", "USD")]),
             Field::new("label", DataType::Utf8View, true),
         ],
     )

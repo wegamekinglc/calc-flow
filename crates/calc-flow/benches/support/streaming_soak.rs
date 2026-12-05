@@ -3022,7 +3022,7 @@ async fn prepare_private_full_runner_benchmark(
                     {
                         Duration::from_millis(1)
                     } else {
-                        Duration::from_secs(3_600)
+                        Duration::from_hours(1)
                     },
                     checkpoint_timeout: Duration::from_secs(5),
                     retained_epochs: 2,
@@ -3187,7 +3187,7 @@ async fn run_checkpoint_restart_fault_case(
     let manifest_root = directory.path().join("manifests");
     let sink_root = directory.path().join("sinks");
     let config = StreamRuntimeConfig {
-        checkpoint_interval: Duration::from_secs(3_600),
+        checkpoint_interval: Duration::from_hours(1),
         checkpoint_timeout: Duration::from_secs(5),
         retained_epochs: 2,
         ..StreamRuntimeConfig::default()
@@ -3579,7 +3579,7 @@ async fn run_checkpoint_restart_fault_case(
         Duration::ZERO,
         false,
         StreamRuntimeConfig {
-            checkpoint_interval: Duration::from_secs(3_600),
+            checkpoint_interval: Duration::from_hours(1),
             ..config
         },
         None,
@@ -5758,7 +5758,7 @@ async fn public_parent_directory_sync_os_failure_requires_recovery() {
         let sink_writes = Arc::new(AtomicUsize::new(0));
         let output_probe = Arc::new(CheckpointMatrixOutputProbe::default());
         let config = StreamRuntimeConfig {
-            checkpoint_interval: Duration::from_secs(3_600),
+            checkpoint_interval: Duration::from_hours(1),
             checkpoint_timeout: Duration::from_secs(5),
             retained_epochs: 2,
             ..StreamRuntimeConfig::default()

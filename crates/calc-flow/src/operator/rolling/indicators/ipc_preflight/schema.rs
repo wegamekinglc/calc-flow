@@ -2,10 +2,12 @@
 
 use crate::{CalcFlowError, Result};
 use datafusion::arrow::{
-    datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit, UnionFields, UnionMode},
+    datatypes::{
+        DataType, Field, IntervalUnit, Metadata, Schema, TimeUnit, UnionFields, UnionMode,
+    },
     ipc,
 };
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
 pub(super) struct SchemaCounts {
@@ -167,7 +169,7 @@ fn dictionary_identity(
 fn metadata<'a>(
     len: usize,
     actual: impl Iterator<Item = ipc::KeyValue<'a>>,
-    expected: &HashMap<String, String>,
+    expected: &Metadata,
     walk: &mut Walk<'_>,
 ) -> Result<()> {
     require(len == expected.len())?;
@@ -180,7 +182,7 @@ fn metadata<'a>(
 fn metadata_pair<'a>(
     pair: ipc::KeyValue<'a>,
     previous: Option<&str>,
-    expected: &HashMap<String, String>,
+    expected: &Metadata,
     walk: &mut Walk<'_>,
 ) -> Result<&'a str> {
     let (key, value) = pair_strings(pair)?;
@@ -214,7 +216,7 @@ fn metadata_order(
 fn metadata_value(
     key: &str,
     value: &str,
-    expected: &HashMap<String, String>,
+    expected: &Metadata,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     for (expected_key, expected_value) in expected {

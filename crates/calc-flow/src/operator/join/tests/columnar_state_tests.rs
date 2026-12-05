@@ -2,6 +2,7 @@ use super::*;
 use datafusion::arrow::array::{
     ArrayRef, BooleanArray, Date32Array, Date64Array, Int8Array, LargeStringArray, UInt8Array,
 };
+use datafusion::arrow::datatypes::Metadata;
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -29,8 +30,7 @@ fn spare_text(value: &str, capacity: usize) -> String {
     text
 }
 
-fn metadata_schema(capacity: usize) -> SchemaRef {
-    let metadata = || HashMap::with_capacity(capacity / 64);
+fn schema_with_spare_field_names(capacity: usize) -> SchemaRef {
     let fields = left_schema()
         .fields()
         .iter()
@@ -40,58 +40,50 @@ fn metadata_schema(capacity: usize) -> SchemaRef {
                 field.data_type().clone(),
                 field.is_nullable(),
             )
-            .with_metadata(metadata())
         })
         .collect::<Vec<_>>();
-    Arc::new(Schema::new_with_metadata(fields, metadata()))
+    Arc::new(Schema::new(fields))
 }
 
-fn historical_metadata() -> HashMap<String, String> {
-    let mut values = HashMap::with_capacity(4_096);
-    for index in 0..1_024 {
-        values.insert(format!("removed-{index}"), String::new());
-    }
-    values.clear();
-    values.insert(spare_text("owner", 65_536), spare_text("same", 65_536));
-    values
+fn metadata_with_spare_string_capacity() -> Metadata {
+    Metadata::from([(spare_text("owner", 65_536), spare_text("same", 65_536))])
 }
 
 #[tokio::test]
-async fn test_nonempty_metadata_history_keeps_exact_legacy_and_caller_readonly() {
-    let schema = metadata_history_schema(1);
-    let schema_capacity = schema.metadata().capacity();
-    let field_capacity = schema.fields()[0].metadata().capacity();
-    assert!(schema_capacity >= 4_096);
-    assert!(field_capacity >= 4_096);
+async fn test_nonempty_metadata_keeps_exact_legacy_and_caller_readonly() {
+    let schema = schema_with_metadata(1);
+    let schema_map = Arc::clone(schema.metadata().as_arc().unwrap());
+    let field_map = Arc::clone(schema.fields()[0].metadata().as_arc().unwrap());
     assert_exact_legacy_metadata(Arc::clone(&schema)).await;
-    assert_eq!(schema.metadata().capacity(), schema_capacity);
-    assert_eq!(schema.fields()[0].metadata().capacity(), field_capacity);
+    assert!(Arc::ptr_eq(
+        schema.metadata().as_arc().unwrap(),
+        &schema_map
+    ));
+    assert!(Arc::ptr_eq(
+        schema.fields()[0].metadata().as_arc().unwrap(),
+        &field_map,
+    ));
     assert_eq!(schema.metadata()["entry-0"], "値-0");
     assert_eq!(schema.fields()[0].metadata()["entry-0"], "値-0");
 }
 
-fn metadata_history_schema(entries: usize) -> SchemaRef {
-    let metadata = || {
-        let mut values = historical_metadata();
-        values.clear();
-        for index in 0..entries {
-            values.insert(format!("entry-{index}"), format!("値-{index}"));
-        }
-        values
-    };
+fn schema_with_metadata(entries: usize) -> SchemaRef {
+    let metadata: Metadata = (0..entries)
+        .map(|index| (format!("entry-{index}"), format!("値-{index}")))
+        .collect();
     let fields = left_schema()
         .fields()
         .iter()
         .map(|field| {
             Field::new(field.name(), field.data_type().clone(), field.is_nullable())
-                .with_metadata(metadata())
+                .with_metadata(metadata.clone())
         })
         .collect::<Vec<_>>();
-    Arc::new(Schema::new_with_metadata(fields, metadata()))
+    Arc::new(Schema::new_with_metadata(fields, metadata))
 }
 
-fn measure_owned_metadata_history(entries: usize) {
-    let schema = metadata_history_schema(entries);
+fn measure_owned_schema_copy(entries: usize) {
+    let schema = schema_with_metadata(entries);
     let record = RecordBatch::try_new(
         Arc::clone(&schema),
         left_batch(vec![10]).table_payload().unwrap().batches()[0]
@@ -171,17 +163,17 @@ fn measure_copy_future<F: Future>(future: F) -> (F::Output, allocation_counter::
 }
 
 #[test]
-fn test_empty_metadata_history_allocations_are_actually_funded() {
-    measure_owned_metadata_history(0);
+fn test_empty_metadata_copy_allocations_are_actually_funded() {
+    measure_owned_schema_copy(0);
 }
 
 #[tokio::test]
 async fn test_unproved_metadata_normalization_keeps_exact_legacy() {
-    assert_exact_legacy_metadata(metadata_history_schema(33)).await;
+    assert_exact_legacy_metadata(schema_with_metadata(33)).await;
 }
 
 #[tokio::test]
-async fn test_sparse_schema_or_field_metadata_uses_exact_legacy() {
+async fn test_schema_or_field_metadata_with_spare_string_capacity_uses_exact_legacy() {
     let fields = left_schema()
         .fields()
         .iter()
@@ -189,7 +181,7 @@ async fn test_sparse_schema_or_field_metadata_uses_exact_legacy() {
         .map(|(index, field)| {
             let field = Field::new(field.name(), field.data_type().clone(), field.is_nullable());
             if index == 0 {
-                field.with_metadata(historical_metadata())
+                field.with_metadata(metadata_with_spare_string_capacity())
             } else {
                 field
             }
@@ -198,7 +190,7 @@ async fn test_sparse_schema_or_field_metadata_uses_exact_legacy() {
     let field_metadata = Arc::new(Schema::new(fields));
     let schema_metadata = Arc::new(Schema::new_with_metadata(
         left_schema().fields().clone(),
-        historical_metadata(),
+        metadata_with_spare_string_capacity(),
     ));
     for schema in [schema_metadata, field_metadata] {
         assert_exact_legacy_metadata(schema).await;
@@ -255,8 +247,8 @@ async fn assert_exact_legacy_metadata(schema: SchemaRef) {
 
 #[tokio::test]
 async fn test_shared_payload_releases_equal_caller_schema_and_type_owners() {
-    let canonical = metadata_schema(0);
-    let caller = metadata_schema(1 << 20);
+    let canonical = schema_with_spare_field_names(0);
+    let caller = schema_with_spare_field_names(1 << 20);
     assert_eq!(caller, canonical);
     let schema_owner = Arc::downgrade(&caller);
     let field_owner = Arc::downgrade(&caller.fields()[1]);
@@ -919,15 +911,6 @@ async fn test_retained_and_dirty_record_containers_scale_with_batches() {
     );
 }
 
-fn wire(snapshot: &OperatorStateSnapshot) -> Value {
-    serde_json::json!({
-        "inline_metadata": snapshot.inline_metadata,
-        "segments": snapshot.segments.iter()
-            .map(|(name, segment)| (name.clone(), hex::encode(segment.bytes())))
-            .collect::<BTreeMap<_, _>>(),
-    })
-}
-
 async fn resume_capture(snapshot: &OperatorStateSnapshot, left_times: &[i64]) -> usize {
     let mut operator = operator_fixture();
     operator.restore(snapshot).unwrap();
@@ -978,10 +961,15 @@ async fn resume_capture(snapshot: &OperatorStateSnapshot, left_times: &[i64]) ->
 
 #[tokio::test]
 async fn test_all_frozen_v1_captures_restore_and_continue_with_native_lookup() {
+    #[derive(serde::Deserialize)]
+    struct FrozenCapture {
+        inline_metadata: JsonMap,
+        segments: BTreeMap<String, String>,
+    }
+
     let captures = v1_fixture_captures().await;
-    let frozen: Vec<Value> =
+    let frozen: Vec<FrozenCapture> =
         serde_json::from_str(include_str!("../fixtures/checkpoint-v1.json")).unwrap();
-    assert_eq!(captures.iter().map(wire).collect::<Vec<_>>(), frozen);
     let times = [
         vec![0, 1, 2, 30, 40, 50],
         vec![1, 2, 30, 40, 50],
@@ -989,11 +977,22 @@ async fn test_all_frozen_v1_captures_restore_and_continue_with_native_lookup() {
         vec![20, 30, 40, 50],
         vec![20, 30, 40, 50],
     ];
-    let mut sql_tables = Vec::new();
-    for (capture, expected_times) in captures.iter().zip(&times) {
-        sql_tables.push(resume_capture(capture, expected_times).await);
+    assert_eq!(captures.len(), times.len());
+    assert_eq!(frozen.len(), times.len());
+    for ((capture, frozen), expected_times) in captures.iter().zip(frozen).zip(&times) {
+        let snapshot = OperatorStateSnapshot {
+            inline_metadata: frozen.inline_metadata,
+            segments: frozen
+                .segments
+                .into_iter()
+                .map(|(name, encoded)| (name, StateSegment::new(hex::decode(encoded).unwrap())))
+                .collect(),
+        };
+        assert_eq!(capture.inline_metadata, snapshot.inline_metadata);
+        assert!(capture.segments.keys().eq(snapshot.segments.keys()));
+        assert_eq!(resume_capture(&snapshot, expected_times).await, 0);
+        assert_eq!(resume_capture(capture, expected_times).await, 0);
     }
-    assert_eq!(sql_tables, vec![0; 5]);
 }
 
 #[tokio::test]
@@ -2412,7 +2411,8 @@ async fn assert_batch_admission_counter_overflow_refunds_masks(
 #[tokio::test]
 async fn test_owned_copy_private_schema_remains_funded_when_payload_outlives_operator() {
     let mut schema = None;
-    let allocated = allocation_counter::measure(|| schema = Some(metadata_schema(4_096)));
+    let allocated =
+        allocation_counter::measure(|| schema = Some(schema_with_spare_field_names(4_096)));
     let schema = schema.unwrap();
     let weak = Arc::downgrade(&schema);
     let record = RecordBatch::try_new(

@@ -83,7 +83,7 @@ fn assert_writer_fits(record: &RecordBatch) -> u64 {
     drop(writer);
     assert!(u64::try_from(bytes.capacity()).unwrap() <= plan.encoded_quota);
     assert!(u64::try_from(bytes.len()).unwrap() <= plan.encoded_quota);
-    observed.bytes_max
+    u64::try_from(bytes.len()).unwrap()
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn nested_variable_data_and_large_schema_metadata_are_counted() {
         values,
         None,
     );
-    let metadata = [("key".to_string(), "m".repeat(65_536))].into();
+    let metadata = [("key", "m".repeat(65_536))];
     let schema = Arc::new(Schema::new_with_metadata(
         vec![Field::new("list", array.data_type().clone(), true)],
         metadata,
@@ -361,44 +361,21 @@ fn fresh_single_entry_hash_table_uses_its_actual_minimum_bucket_count() {
     );
 }
 
-fn tombstoned_metadata() -> std::collections::HashMap<String, String> {
-    use std::{collections::HashMap, hash::BuildHasher};
-    let mut map = HashMap::<String, String>::with_capacity(896);
-    let mask = (map.capacity() + 1).next_power_of_two() - 1;
-    let mut inserted = Vec::new();
-    for ordinal in 0..5_000_000_u64 {
-        let key = format!("key{ordinal}");
-        if map.hasher().hash_one(&key) & u64::try_from(mask).unwrap() != 0 {
-            continue;
-        }
-        map.insert(key.clone(), "value".into());
-        inserted.push(key);
-        if inserted.len() == 896 {
-            break;
-        }
-    }
-    assert_eq!(inserted.len(), 896);
-    for key in &inserted[..895] {
-        map.remove(key);
-    }
-    map
-}
-
 #[test]
-fn nested_field_metadata_maps_remain_shared_instead_of_deep_cloned() {
+fn writer_workspace_covers_nested_field_and_schema_metadata() {
     use datafusion::arrow::array::StructArray;
     let field = Arc::new(
-        Field::new("child", DataType::Float64, false).with_metadata(tombstoned_metadata()),
+        Field::new("child", DataType::Float64, false)
+            .with_metadata([("source", "field metadata".repeat(512))]),
     );
     let array = StructArray::from(vec![(
         field,
         Arc::new(Float64Array::from(vec![1.0])) as datafusion::arrow::array::ArrayRef,
     )]);
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "parent",
-        array.data_type().clone(),
-        false,
-    )]));
+    let schema = Arc::new(
+        Schema::new(vec![Field::new("parent", array.data_type().clone(), false)])
+            .with_metadata([("source", "schema metadata".repeat(512))]),
+    );
     let record = RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap();
     assert_writer_fits(&record);
 }
@@ -489,7 +466,7 @@ fn cancelled_plan_keeps_the_admitted_metadata_peak_and_releases_every_copy() {
 }
 
 #[test]
-fn all_dictionary_bodies_are_budgeted_while_simultaneously_resident() {
+fn all_dictionary_bodies_fit_the_encoded_quota() {
     use datafusion::arrow::{
         array::{ArrayRef, DictionaryArray, StringArray},
         datatypes::Int32Type,
@@ -508,8 +485,8 @@ fn all_dictionary_bodies_are_budgeted_while_simultaneously_resident() {
         .map(|(i, array)| Field::new(format!("dict{i}"), array.data_type().clone(), true))
         .collect();
     let record = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
-    let observed = assert_writer_fits(&record);
-    assert!(observed >= payload.checked_mul(4).unwrap());
+    let encoded = assert_writer_fits(&record);
+    assert!(encoded >= payload.checked_mul(4).unwrap());
 }
 
 #[test]

@@ -324,11 +324,13 @@ on both sides. Warm cases retain the existing decimal input fixture.
 | Ready native streaming | Input enqueue, sources/tasks/channels, rolling, watermarks, sink and combined Arrow output | Plans, input events, runner startup/readiness, EOF/shutdown |
 | Warm native streaming  | Preconstructed data enqueue, live source/task/channel, rolling/finalization, sink to Arrow | Compilation, runner start, historical preload, validation   |
 
-The shared hash-locked benchmark environment uses DataFusion Python 55.0.0
-and Polars 2.0.0. Rust uses DataFusion 55.0.0 with Arrow 59.2; the paired SQL
-report reads both engine versions from the compiled crates. Recreate the
-benchmark environment from `benchmarks/requirements.lock` after this upgrade;
-old DataFusion 54 SQL reports are rejected by the current verifier.
+The shared hash-locked benchmark environment uses Polars 2.2.0 and the published
+DataFusion Python 55.0.0 package. Rust uses DataFusion 56.0.0 with Arrow 60.2.
+The paired SQL report reads versions from the compiled crates and compares
+Calc Flow SQL with direct DataFusion native `ASOF JOIN` on sparse timestamps.
+The Python engine matrix keeps its zero-tolerance equality reference in
+DataFusion Python 55. Recreate the benchmark environment from
+`benchmarks/requirements.lock` after this upgrade.
 
 Polars lazy collection explicitly requests `engine="streaming"` and records
 `polars_engine` alongside its installed package version and actual thread pool.

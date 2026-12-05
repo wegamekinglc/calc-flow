@@ -2,7 +2,8 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use arrow_pyarrow::ToPyArrow;
+use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_pyarrow::{FromPyArrow, ToPyArrow};
 use datafusion::arrow::{array::StructArray, datatypes::Field, record_batch::RecordBatch};
 use parking_lot::Mutex;
 use pyo3::{
@@ -10,9 +11,8 @@ use pyo3::{
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::{PyAny, PyDict, PyList, PyTuple},
+    types::{PyAny, PyCapsule, PyDict, PyList, PyTuple},
 };
-use pyo3_arrow::{PyRecordBatch, ffi::to_array_pycapsules};
 
 use crate::arrow_compat;
 
@@ -354,7 +354,7 @@ fn is_numpy_array(batch: &Bound<'_, PyAny>) -> bool {
 fn arrow_records(batch: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     let py = batch.py();
     if batch.hasattr(intern!(py, "__arrow_c_array__"))? {
-        return Ok(vec![batch.extract::<PyRecordBatch>()?.into_inner()]);
+        return Ok(vec![RecordBatch::from_pyarrow_bound(batch)?]);
     }
     if batch.hasattr(intern!(py, "__arrow_c_stream__"))? || !arrow_compat::supports_capsules(py)? {
         return table_records(batch);
@@ -411,9 +411,12 @@ fn append_batch_to_python(
         let schema = record.schema_ref();
         let field = Field::new_struct("", schema.fields().clone(), false)
             .with_metadata(schema.metadata().clone());
-        let array = StructArray::from(record.clone());
-        let capsules = to_array_pycapsules(py, Arc::new(field), &array, None)?;
-        records.append(importer.call1(capsules)?)?;
+        let ffi_schema = FFI_ArrowSchema::try_from(&field)
+            .map_err(|error| PyTypeError::new_err(error.to_string()))?;
+        let ffi_array = FFI_ArrowArray::new(&StructArray::from(record.clone()).into());
+        let schema = PyCapsule::new_with_value(py, ffi_schema, c"arrow_schema")?;
+        let array = PyCapsule::new_with_value(py, ffi_array, c"arrow_array")?;
+        records.append(importer.call1((schema, array))?)?;
     }
     Ok(())
 }
@@ -514,6 +517,8 @@ mod tests {
 
     #[test]
     fn table_outputs_keep_dictionary_metadata_and_zero_column_row_counts() {
+        use arrow_pyarrow::FromPyArrow;
+        use datafusion::arrow::record_batch::RecordBatch;
         use pyo3::{
             Python,
             prelude::*,
@@ -553,13 +558,7 @@ value_buffers = [b.address for b in dictionary.dictionary.buffers() if b is not 
                 .unwrap()
                 .try_iter()
                 .unwrap()
-                .map(|value| {
-                    value
-                        .unwrap()
-                        .extract::<pyo3_arrow::PyRecordBatch>()
-                        .unwrap()
-                        .into_inner()
-                })
+                .map(|value| RecordBatch::from_pyarrow_bound(&value.unwrap()).unwrap())
                 .collect();
             let batch = calc_flow::Batch::table(pair, calc_flow::BatchMetadata::default()).unwrap();
             super::append_batch_to_python(py, "out", &batch, &records).unwrap();

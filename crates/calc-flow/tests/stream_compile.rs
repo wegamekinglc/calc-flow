@@ -418,13 +418,13 @@ fn runtime_config_hash_is_deterministic_and_tracks_every_tunable() {
     assert_ne!(baseline, plan.runtime_config_hash(&bytes).unwrap());
 
     let interval = StreamRuntimeConfig {
-        checkpoint_interval: Duration::from_secs(120),
+        checkpoint_interval: Duration::from_mins(2),
         ..Default::default()
     };
     assert_ne!(baseline, plan.runtime_config_hash(&interval).unwrap());
 
     let timeout = StreamRuntimeConfig {
-        checkpoint_timeout: Duration::from_secs(300),
+        checkpoint_timeout: Duration::from_mins(5),
         ..Default::default()
     };
     assert_ne!(baseline, plan.runtime_config_hash(&timeout).unwrap());

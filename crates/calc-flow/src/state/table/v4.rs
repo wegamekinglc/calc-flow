@@ -6,7 +6,7 @@ use std::{
 
 use datafusion::arrow::{
     array::{Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, UInt64Array},
-    datatypes::{DataType, Field},
+    datatypes::{DataType, Field, Metadata},
     ipc::reader::FileReader,
     record_batch::RecordBatch,
 };
@@ -763,12 +763,9 @@ fn page_payload(page: &PageRef) -> ArrowPayload {
     let mut metadata = page_metadata(page);
     let (fields, columns) = match page {
         PageRef::Metadata(page) => {
+            metadata.insert("dictionary_bytes", page.value.dictionary_bytes.to_string());
             metadata.insert(
-                "dictionary_bytes".into(),
-                page.value.dictionary_bytes.to_string(),
-            );
-            metadata.insert(
-                "value_log_lengths".into(),
+                "value_log_lengths",
                 format!("{:?}", page.value.value_log_lengths),
             );
             (
@@ -801,9 +798,9 @@ fn page_payload(page: &PageRef) -> ArrowPayload {
             vec![keyed_array(page.value.kind, &page.value.values)],
         ),
         PageRef::Ring { page, .. } => {
-            metadata.insert("head".into(), page.value.ring.head.to_string());
-            metadata.insert("len".into(), page.value.ring.len.to_string());
-            metadata.insert("capacity".into(), page.value.ring.capacity().to_string());
+            metadata.insert("head", page.value.ring.head.to_string());
+            metadata.insert("len", page.value.ring.len.to_string());
+            metadata.insert("capacity", page.value.ring.capacity().to_string());
             if let Some(numeric) = &page.value.numeric {
                 write_numeric_groups(&mut metadata, numeric);
             }
@@ -817,9 +814,9 @@ fn page_payload(page: &PageRef) -> ArrowPayload {
             )
         }
         PageRef::ValueLog { page, .. } => {
-            metadata.insert("start".into(), page.value.start.to_string());
-            metadata.insert("len".into(), page.value.len.to_string());
-            metadata.insert("logical_bytes".into(), page.value.logical_bytes.to_string());
+            metadata.insert("start", page.value.start.to_string());
+            metadata.insert("len", page.value.len.to_string());
+            metadata.insert("logical_bytes", page.value.logical_bytes.to_string());
             let fields = page
                 .value
                 .chunks
@@ -839,28 +836,29 @@ fn page_payload(page: &PageRef) -> ArrowPayload {
     }
 }
 
-fn page_metadata(page: &PageRef) -> HashMap<String, String> {
+fn page_metadata(page: &PageRef) -> Metadata {
     let (column, kind, _) = page_location(page);
-    let mut metadata =
-        HashMap::from([("page_kind".into(), kind.into()), ("column".into(), column)]);
+    let mut metadata = Metadata::new()
+        .with("page_kind", kind)
+        .with("column", column);
     match page {
         PageRef::Metadata(_) => {}
         PageRef::Keyed { page_index, .. } | PageRef::ValueLog { page_index, .. } => {
-            metadata.insert("page_index".into(), page_index.to_string());
+            metadata.insert("page_index", page_index.to_string());
         }
         PageRef::Ring { row, .. } => {
-            metadata.insert("row".into(), row.to_string());
+            metadata.insert("row", row.to_string());
         }
     }
     metadata
 }
 
-fn write_numeric_groups(metadata: &mut HashMap<String, String>, numeric: &[NumericAccumulator]) {
+fn write_numeric_groups(metadata: &mut Metadata, numeric: &[NumericAccumulator]) {
     if let [value] = numeric {
         metadata.extend(numeric_metadata(&value.layout7()));
         return;
     }
-    metadata.insert("numeric_count".into(), numeric.len().to_string());
+    metadata.insert("numeric_count", numeric.len().to_string());
     for (index, value) in numeric.iter().enumerate() {
         metadata.extend(
             numeric_metadata(&value.layout7())
@@ -870,44 +868,29 @@ fn write_numeric_groups(metadata: &mut HashMap<String, String>, numeric: &[Numer
     }
 }
 
-fn numeric_metadata(parts: &NumericAccumulatorLayout7) -> HashMap<String, String> {
-    HashMap::from([
-        ("valid_count".into(), parts.valid_count.to_string()),
-        ("finite_count".into(), parts.finite_count.to_string()),
-        ("nan_count".into(), parts.nan_count.to_string()),
-        ("pos_inf".into(), parts.pos_inf.to_string()),
-        ("neg_inf".into(), parts.neg_inf.to_string()),
-        ("sum_value".into(), parts.sum_value.to_bits().to_string()),
-        ("sum_error".into(), parts.sum_error.to_bits().to_string()),
-        ("sum_enabled".into(), parts.sum_enabled.to_string()),
+fn numeric_metadata(parts: &NumericAccumulatorLayout7) -> Metadata {
+    Metadata::from([
+        ("valid_count", parts.valid_count.to_string()),
+        ("finite_count", parts.finite_count.to_string()),
+        ("nan_count", parts.nan_count.to_string()),
+        ("pos_inf", parts.pos_inf.to_string()),
+        ("neg_inf", parts.neg_inf.to_string()),
+        ("sum_value", parts.sum_value.to_bits().to_string()),
+        ("sum_error", parts.sum_error.to_bits().to_string()),
+        ("sum_enabled", parts.sum_enabled.to_string()),
         (
-            "shift".into(),
+            "shift",
             parts
                 .shift
                 .map_or_else(String::new, |value| value.to_bits().to_string()),
         ),
-        (
-            "offsets_value".into(),
-            parts.offsets_value.to_bits().to_string(),
-        ),
-        (
-            "offsets_error".into(),
-            parts.offsets_error.to_bits().to_string(),
-        ),
-        (
-            "squares_value".into(),
-            parts.squares_value.to_bits().to_string(),
-        ),
-        (
-            "squares_error".into(),
-            parts.squares_error.to_bits().to_string(),
-        ),
-        (
-            "dispersion_enabled".into(),
-            parts.dispersion_enabled.to_string(),
-        ),
-        ("since_rebuild".into(), parts.since_rebuild.to_string()),
-        ("n_prev".into(), parts.n_prev.to_string()),
+        ("offsets_value", parts.offsets_value.to_bits().to_string()),
+        ("offsets_error", parts.offsets_error.to_bits().to_string()),
+        ("squares_value", parts.squares_value.to_bits().to_string()),
+        ("squares_error", parts.squares_error.to_bits().to_string()),
+        ("dispersion_enabled", parts.dispersion_enabled.to_string()),
+        ("since_rebuild", parts.since_rebuild.to_string()),
+        ("n_prev", parts.n_prev.to_string()),
     ])
 }
 
@@ -1101,7 +1084,7 @@ fn decode_ring_state(
 }
 
 fn decode_ring_metadata(
-    metadata: &HashMap<String, String>,
+    metadata: &Metadata,
     kind: super::RingKind,
     value_count: usize,
 ) -> Result<super::core::Ring> {
@@ -1116,7 +1099,7 @@ fn decode_ring_metadata(
     })
 }
 
-fn decode_ring_shape(metadata: &HashMap<String, String>) -> Result<(usize, usize, usize)> {
+fn decode_ring_shape(metadata: &Metadata) -> Result<(usize, usize, usize)> {
     Ok((
         parse_metadata(metadata, "head")?,
         parse_metadata(metadata, "len")?,
@@ -1229,9 +1212,7 @@ fn decode_value_log(record: &RecordBatch, entry: &PageEntry) -> Result<PageRef> 
     })
 }
 
-fn decode_numeric_groups(
-    metadata: &HashMap<String, String>,
-) -> Result<Option<Vec<NumericAccumulator>>> {
+fn decode_numeric_groups(metadata: &Metadata) -> Result<Option<Vec<NumericAccumulator>>> {
     if !metadata.contains_key("numeric_count") {
         return Ok(decode_numeric_metadata(metadata)?.map(|value| vec![value]));
     }
@@ -1249,11 +1230,8 @@ fn decode_numeric_groups(
         .map(Some)
 }
 
-fn numeric_group_fields(
-    metadata: &HashMap<String, String>,
-    count: usize,
-) -> Result<Vec<HashMap<String, String>>> {
-    let mut groups = vec![HashMap::new(); count];
+fn numeric_group_fields(metadata: &Metadata, count: usize) -> Result<Vec<Metadata>> {
+    let mut groups = vec![Metadata::new(); count];
     for (key, value) in metadata {
         let Some(key) = key.strip_prefix("numeric.") else {
             continue;
@@ -1274,7 +1252,7 @@ fn numeric_group_fields(
     Ok(groups)
 }
 
-fn decode_numeric_group(metadata: &HashMap<String, String>) -> Result<NumericAccumulator> {
+fn decode_numeric_group(metadata: &Metadata) -> Result<NumericAccumulator> {
     if metadata.len() != NUMERIC_GROUP_FIELDS {
         return Err(mismatch("numeric page group fields are incomplete".into()));
     }
@@ -1282,9 +1260,7 @@ fn decode_numeric_group(metadata: &HashMap<String, String>) -> Result<NumericAcc
         .ok_or_else(|| mismatch("numeric page group is missing its accumulator".into()))
 }
 
-fn decode_numeric_metadata(
-    metadata: &HashMap<String, String>,
-) -> Result<Option<NumericAccumulator>> {
+fn decode_numeric_metadata(metadata: &Metadata) -> Result<Option<NumericAccumulator>> {
     if !metadata.contains_key("valid_count") {
         return Ok(None);
     }
@@ -1293,7 +1269,7 @@ fn decode_numeric_metadata(
     Ok(Some(NumericAccumulator::from_layout7(layout)))
 }
 
-fn decode_numeric_shift(metadata: &HashMap<String, String>) -> Result<Option<f64>> {
+fn decode_numeric_shift(metadata: &Metadata) -> Result<Option<f64>> {
     let shift = parse_metadata::<String>(metadata, "shift")?;
     if shift.is_empty() {
         return Ok(None);
@@ -1302,7 +1278,7 @@ fn decode_numeric_shift(metadata: &HashMap<String, String>) -> Result<Option<f64
 }
 
 fn decode_numeric_layout7(
-    metadata: &HashMap<String, String>,
+    metadata: &Metadata,
     shift: Option<f64>,
 ) -> Result<NumericAccumulatorLayout7> {
     let (valid_count, finite_count, nan_count, pos_inf, neg_inf) = decode_numeric_counts(metadata)?;
@@ -1332,7 +1308,7 @@ fn decode_numeric_layout7(
     })
 }
 
-fn decode_numeric_counts(metadata: &HashMap<String, String>) -> Result<(u64, u64, u64, u64, u64)> {
+fn decode_numeric_counts(metadata: &Metadata) -> Result<(u64, u64, u64, u64, u64)> {
     Ok((
         parse_metadata(metadata, "valid_count")?,
         parse_metadata(metadata, "finite_count")?,
@@ -1342,7 +1318,7 @@ fn decode_numeric_counts(metadata: &HashMap<String, String>) -> Result<(u64, u64
     ))
 }
 
-fn decode_numeric_sum(metadata: &HashMap<String, String>) -> Result<(f64, f64, bool)> {
+fn decode_numeric_sum(metadata: &Metadata) -> Result<(f64, f64, bool)> {
     Ok((
         parse_f64_metadata(metadata, "sum_value")?,
         parse_f64_metadata(metadata, "sum_error")?,
@@ -1350,7 +1326,7 @@ fn decode_numeric_sum(metadata: &HashMap<String, String>) -> Result<(f64, f64, b
     ))
 }
 
-fn decode_numeric_progress(metadata: &HashMap<String, String>) -> Result<(bool, u32, u64)> {
+fn decode_numeric_progress(metadata: &Metadata) -> Result<(bool, u32, u64)> {
     Ok((
         parse_metadata(metadata, "dispersion_enabled")?,
         parse_metadata(metadata, "since_rebuild")?,
@@ -1358,18 +1334,14 @@ fn decode_numeric_progress(metadata: &HashMap<String, String>) -> Result<(bool, 
     ))
 }
 
-fn decode_f64_pair(
-    metadata: &HashMap<String, String>,
-    value_key: &str,
-    error_key: &str,
-) -> Result<(f64, f64)> {
+fn decode_f64_pair(metadata: &Metadata, value_key: &str, error_key: &str) -> Result<(f64, f64)> {
     Ok((
         parse_f64_metadata(metadata, value_key)?,
         parse_f64_metadata(metadata, error_key)?,
     ))
 }
 
-fn parse_f64_metadata(metadata: &HashMap<String, String>, key: &str) -> Result<f64> {
+fn parse_f64_metadata(metadata: &Metadata, key: &str) -> Result<f64> {
     Ok(f64::from_bits(parse_metadata(metadata, key)?))
 }
 
@@ -1402,10 +1374,7 @@ fn column<T: 'static>(record: &RecordBatch, index: usize) -> Result<&T> {
         .ok_or_else(|| mismatch("checkpoint-v4 page column type mismatch".into()))
 }
 
-fn parse_metadata<T: std::str::FromStr>(
-    metadata: &HashMap<String, String>,
-    key: &str,
-) -> Result<T> {
+fn parse_metadata<T: std::str::FromStr>(metadata: &Metadata, key: &str) -> Result<T> {
     metadata
         .get(key)
         .ok_or_else(|| mismatch(format!("page metadata {key} is absent")))?

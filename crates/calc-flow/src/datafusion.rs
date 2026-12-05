@@ -1013,9 +1013,7 @@ impl DataFusionRuntime {
             return;
         }
         self.parallelism_decision.get_or_init(|| {
-            let available = std::thread::available_parallelism()
-                .map(std::num::NonZero::get)
-                .unwrap_or(1);
+            let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
             let mut decision = batch_sql_parallelism_decision(&self.config, input_rows, available);
             if row_local_projection
                 && self.config.parallelism_mode == DataFusionParallelismMode::AutoPlan
@@ -1041,9 +1039,8 @@ impl DataFusionRuntime {
     ) -> &SessionContext {
         self.context.get_or_init(|| {
             let decision = self.parallelism_decision.get_or_init(|| {
-                let available_parallelism = std::thread::available_parallelism()
-                    .map(std::num::NonZero::get)
-                    .unwrap_or(1);
+                let available_parallelism =
+                    std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
                 let mut decision = parallelism_decision(
                     &self.config,
                     input_rows,

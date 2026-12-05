@@ -1144,7 +1144,7 @@ class PipelineBuilder:
 
         return self._from_json(_updated_project(self._project_json, add))
 
-    def stream_asof_join(
+    def asof_join(
         self,
         name: str,
         *,
@@ -1190,6 +1190,8 @@ class PipelineBuilder:
             )
 
         return self._from_json(_updated_project(self._project_json, add))
+
+    stream_asof_join = asof_join
 
     def stream_join(
         self,

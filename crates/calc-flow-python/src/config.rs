@@ -1295,18 +1295,14 @@ mod tests {
             CancellationToken, DistinctOperator, DistinctSpec, EdgeCollector, OperatorMetadata,
             StateBudget, StreamJobContext, StreamOperator, StreamOperatorContext,
         };
-        use pyo3::types::PyCapsule;
         Python::initialize();
         Python::attach(|py| {
             let locals = PyDict::new(py);
             py.run(c"import gc\nimport pyarrow as pa\npool=pa.default_memory_pool()\nbefore=pool.bytes_allocated()\nowner=pa.array(range(1048576), type=pa.int64())\nsliced=owner.slice(1,1)\ntable=pa.table({'x':sliced})\nassert table.get_total_buffer_size()==8388608",Some(&locals),Some(&locals)).unwrap();
-            let imported = {
+            let (records, schema) = {
                 let table = locals.get_item("table").unwrap().unwrap();
-                let capsule = table.call_method0("__arrow_c_stream__").unwrap();
-                pyo3_arrow::PyTable::from_arrow_pycapsule(capsule.cast::<PyCapsule>().unwrap())
-                    .unwrap()
+                crate::arrow_compat::import_table(&table).unwrap()
             };
-            let (records, schema) = imported.into_inner();
             let raw =
                 calc_flow::Batch::table(records, calc_flow::BatchMetadata::default()).unwrap();
             let mut op = DistinctOperator::new(
@@ -1476,7 +1472,7 @@ mod tests {
                     input(),
                 )
                 .unwrap()
-                .extract::<pyo3_arrow::PySchema>()
+                .extract::<ArrowSchema>()
                 .unwrap()
                 .into_inner();
             assert_eq!(output.field(0).name(), "flag");

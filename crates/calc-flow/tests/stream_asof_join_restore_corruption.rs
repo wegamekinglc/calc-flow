@@ -112,6 +112,13 @@ async fn assert_original_answer(op: &mut StreamAsofJoinOperator) {
 #[tokio::test]
 async fn test_asof_restore_rejects_state_layout_accounting_and_encoding_versions_atomically() {
     let original = populated_snapshot().await;
+    assert_eq!(original.inline_metadata["state_version"], json!(3));
+    assert_eq!(original.inline_metadata["layout_version"], json!(12));
+    assert_eq!(original.inline_metadata["accounting_version"], json!(12));
+    assert_eq!(
+        original.inline_metadata["row_encoding"],
+        json!("arrow-columnar-60.2.0")
+    );
     let mut target = operator(10);
     seed_live_state(&mut target, &schema()).await;
     for (field, value) in [
@@ -119,9 +126,12 @@ async fn test_asof_restore_rejects_state_layout_accounting_and_encoding_versions
         ("layout_version", json!(3)),
         ("layout_version", json!(4)),
         ("layout_version", json!(7)),
+        ("layout_version", json!(11)),
         ("accounting_version", json!(3)),
         ("accounting_version", json!(4)),
         ("accounting_version", json!(7)),
+        ("accounting_version", json!(11)),
+        ("row_encoding", json!("arrow-columnar-59.2.0")),
         ("row_encoding", json!("arrow-row-unknown")),
     ] {
         let mut damaged = original.clone();

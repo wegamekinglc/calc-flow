@@ -35,14 +35,13 @@ fn schema(dtype: &DataType) -> SchemaRef {
     let fields = (0..8)
         .map(|index| match index {
             0 => Field::new("key", DataType::Int64, true),
-            6 => Field::new("value", dtype.clone(), true)
-                .with_metadata([("unit".into(), "bit-winner".into())].into()),
+            6 => Field::new("value", dtype.clone(), true).with_metadata([("unit", "bit-winner")]),
             _ => Field::new(format!("unused_{index}"), DataType::Utf8, false),
         })
         .collect::<Vec<_>>();
     Arc::new(Schema::new_with_metadata(
         fields,
-        [("origin".into(), "grouped-float".into())].into(),
+        [("origin", "grouped-float")],
     ))
 }
 
@@ -264,7 +263,7 @@ fn native_capture(state: &mut SqlOperator, dtype: &DataType) -> OperatorStateSna
     assert_eq!(payload.get("factory").unwrap(), &json!("primitive_v1"));
     assert_eq!(
         payload.get("model").unwrap(),
-        &json!("df54_single_linear_memtable_v1")
+        &json!("df56_single_memtable_v1")
     );
     let max_record_rows = payload.get("max_record_rows").unwrap().as_u64().unwrap();
     assert!(max_record_rows > 0);

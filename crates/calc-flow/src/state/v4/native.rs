@@ -5,7 +5,7 @@ use super::{
 use crate::state::manifest::OperatorIngressManifestEntry;
 use crate::state::table::v4::{LogicalRange, MAX_INDEX_BYTES, PageEntry, PartitionIndex, V4PageId};
 use crate::{EventTime, JsonMap, OperatorStateSnapshot, StateSegment};
-use datafusion::arrow::{array::Array, record_batch::RecordBatch};
+use datafusion::arrow::{array::Array, datatypes::Metadata, record_batch::RecordBatch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -797,14 +797,13 @@ fn arrow_reservation_bytes(payload: &super::ArrowPayload, mut bytes: u64) -> Res
     map_reservation_bytes(&payload.metadata, bytes)
 }
 
-fn map_reservation_bytes(
-    values: &std::collections::HashMap<String, String>,
-    mut bytes: u64,
-) -> Result<u64> {
+fn map_reservation_bytes(values: &Metadata, mut bytes: u64) -> Result<u64> {
+    let overhead = crate::state::arrow_metadata_overhead(values.len())
+        .ok_or_else(|| mismatch("native capture metadata reservation overflow".into()))?;
+    bytes = add_charge(bytes, overhead)?;
     for (key, value) in values {
-        bytes = add_charge(bytes, size_of::<(String, String)>())?;
-        bytes = add_charge(bytes, key.len())?;
-        bytes = add_charge(bytes, value.len())?;
+        bytes = add_charge(bytes, key.capacity())?;
+        bytes = add_charge(bytes, value.capacity())?;
     }
     Ok(bytes)
 }

@@ -43,9 +43,9 @@ def values(times, sequences=None):
     )
 
 
-def query():
+def query(function="CF_ASOF_JOIN"):
     return (
-        "SELECT * FROM CF_ASOF_JOIN('a', 'b', '"
+        f"SELECT * FROM {function}('a', 'b', '"
         '{"spec": {'
         '"left": {"keys": ["k"], "event_time": "ts", '
         '"sequence_by": ["seq"], "prefix": "left"}, '
@@ -60,7 +60,7 @@ def query():
 
 def joined(a, b, sql=False):
     if sql:
-        return cf.sql(query(), a=a, b=b)
+        return cf.sql(query(sql if isinstance(sql, str) else "CF_ASOF_JOIN"), a=a, b=b)
     return a.stream_asof_join(
         b,
         tolerance=timedelta(microseconds=2),
@@ -68,7 +68,7 @@ def joined(a, b, sql=False):
     )
 
 
-@pytest.mark.parametrize("sql", [False, True])
+@pytest.mark.parametrize("sql", [False, True, "ASOF_JOIN"])
 def test_finite_asof_four_cells(sql):
     relation = joined(source("a"), source("b"), sql)
     result = relation.collect(
@@ -77,6 +77,66 @@ def test_finite_asof_four_cells(sql):
     assert result["right__seq"].to_pylist() == [10, 10]
     assert result["left__seq"].to_pylist() == [0, 1]
     assert all(field.nullable for field in list(result.schema)[3:])
+
+
+def test_asof_join_can_be_an_ordinary_table_name():
+    relation = cf.sql("SELECT k FROM asof_join", asof_join=source("asof_join"))
+    assert relation.collect({"asof_join": values([10])}).to_pydict() == {"k": [1]}
+
+
+def test_asof_join_and_legacy_sql_alias_describe_same_operator():
+    from calc_flow import _native
+
+    canonical = json.loads(_native._asof_join_query(query("ASOF_JOIN"), ["a", "b"]))
+    legacy = json.loads(_native._asof_join_query(query(), ["a", "b"]))
+    assert canonical == legacy
+
+
+def test_batch_sql_executes_datafusion_asof_join():
+    schema = [
+        cf.Field("k", "int64"),
+        cf.Field("ts", "int64"),
+        cf.Field("id", "int64"),
+    ]
+    relation = cf.sql(
+        "SELECT l.id AS left_id, r.id AS right_id "
+        "FROM a l ASOF JOIN b r MATCH_CONDITION (l.ts >= r.ts) "
+        "ON l.k = r.k ORDER BY l.id",
+        a=cf.table_input("a", schema=schema),
+        b=cf.table_input("b", schema=schema),
+    )
+    result = relation.collect(
+        {
+            "a": pa.table(
+                {"k": [1, 2, 1, 1], "ts": [10, 10, 4, 8], "id": [1, 2, 3, 4]}
+            ),
+            "b": pa.table({"k": [1, 2, 1], "ts": [8, 11, 6], "id": [80, 110, 60]}),
+        }
+    )
+    assert result.to_pydict() == {
+        "left_id": [1, 2, 3, 4],
+        "right_id": [80, None, None, 80],
+    }
+
+
+@pytest.mark.parametrize("sql", [cf.sql, cf.snapshot_sql])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "WITH matches AS (SELECT l.k FROM a l "
+        "ASOF JOIN a r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k) "
+        "SELECT k FROM matches",
+        "SELECT l.k FROM (a l ASOF JOIN a r "
+        "MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k)",
+    ],
+)
+def test_stream_sql_rejects_nested_native_asof_with_one_input(sql, query):
+    relation = sql(query, a=source("a"))
+    program = cf.Program("asof", mode="stream", outputs={"rows": relation})
+    with pytest.raises(
+        cf.CompileError, match="ASOF JOIN is only supported in batch SQL"
+    ):
+        program.compile_stream()
 
 
 def test_asof_conditional_final_relation_proof_revision():
@@ -179,7 +239,7 @@ def test_asof_mixed_sharing_nested_export(sql):
     p.for_mode("stream").compile_stream()
 
 
-@pytest.mark.parametrize("sql", [False, True])
+@pytest.mark.parametrize("sql", [False, True, "asof_join"])
 def test_asof_real_stream_terminal_matches_independent_oracle(sql):
     import asyncio
 
@@ -248,13 +308,22 @@ def test_sql_asof_raw_numeric_paths(field, bad):
 
 
 @pytest.mark.parametrize(
-    "suffix", [" WHERE true", " LIMIT 1", " ORDER BY left__seq", " AS pairs"]
+    "template",
+    [
+        "{} WHERE true",
+        "{} LIMIT 1",
+        "{} ORDER BY left__seq",
+        "{} AS pairs",
+        "WITH pairs AS ({}) SELECT * FROM pairs",
+    ],
 )
-def test_sql_asof_unsupported_shape_does_not_fallback(suffix):
+@pytest.mark.parametrize("function", ["ASOF_JOIN", "CF_ASOF_JOIN"])
+def test_sql_asof_unsupported_shape_does_not_fallback(template, function):
+    query_text = template.format(query(function))
     p = cf.Program(
         "shape",
         mode="batch",
-        outputs={"rows": cf.sql(query() + suffix, a=source("a"), b=source("b"))},
+        outputs={"rows": cf.sql(query_text, a=source("a"), b=source("b"))},
     )
     with pytest.raises(cf.CompileError, match="sql.asof_join"):
         p.compile_batch()

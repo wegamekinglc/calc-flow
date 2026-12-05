@@ -152,7 +152,7 @@ async fn hopping_row_drops_only_closed_assignments_against_input_watermark() {
 #[tokio::test]
 async fn lateness_is_classified_by_window_end_not_row_timestamp() {
     const MINUTE: i64 = 60 * 1_000_000;
-    let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60 * 60))
+    let spec = WindowSpec::tumbling("event_time", Duration::from_hours(1))
         .unwrap()
         .aggregate(AggregateFunction::Count, "value", "count_value")
         .unwrap();

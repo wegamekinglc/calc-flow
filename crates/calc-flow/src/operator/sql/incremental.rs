@@ -23,7 +23,7 @@ use datafusion::{
     },
     physical_plan::aggregates::{
         group_values::{GroupValues, new_group_values},
-        order::GroupOrdering,
+        order::GroupClustering,
     },
 };
 use hashbrown::HashMap;
@@ -250,7 +250,7 @@ impl NativeKeys {
             field.data_type().clone(),
             field.is_nullable(),
         )]));
-        let groups = new_group_values(schema, &GroupOrdering::None)
+        let groups = new_group_values(schema, &GroupClustering::None)
             .map_err(|error| df_error(name, error))?;
         Ok(Self {
             groups,
@@ -2458,17 +2458,32 @@ impl IncrementalSql {
     }
 
     fn chunk_arguments(&self, chunk: &RecordBatch, name: &str) -> Result<ChunkArguments> {
-        let filters = if self.keys.is_empty() {
-            self.filters(chunk, name)?
-        } else {
-            Vec::new()
-        };
-        let arguments = self.arguments(chunk, &filters, name)?;
-        let filters = if self.keys.is_empty() {
-            filters
+        let grouped = !self.keys.is_empty();
+        let mut filters = if grouped {
+            Vec::with_capacity(self.aggregate_filters.len())
         } else {
             self.filters(chunk, name)?
         };
+        let mut arguments = Vec::with_capacity(self.aggregates.len());
+        for (index, expression) in self.aggregates.iter().enumerate() {
+            // DataFusion's grouped path applies each filter before evaluating
+            // its arguments, while retaining all keys in the group index.
+            if grouped && let Some(filter) = self.aggregate_filters.get(index) {
+                filters.push(
+                    filter
+                        .as_deref()
+                        .map(|filter| aggregate_filter(filter, chunk, name))
+                        .transpose()?,
+                );
+            }
+            arguments.push(Self::aggregate_arguments(
+                expression,
+                chunk,
+                filters.get(index).and_then(Option::as_ref),
+                &self.input_columns.by_aggregate[index],
+                name,
+            )?);
+        }
         Ok((arguments, filters))
     }
 
@@ -2800,43 +2815,31 @@ impl IncrementalSql {
         Ok(())
     }
 
-    fn arguments(
-        &self,
+    fn aggregate_arguments(
+        expression: &AggregateFunctionExpr,
         chunk: &RecordBatch,
-        filters: &[Option<BooleanArray>],
+        filter: Option<&BooleanArray>,
+        needed: &[usize],
         name: &str,
-    ) -> Result<Vec<Vec<ArrayRef>>> {
-        self.aggregates
+    ) -> Result<Vec<ArrayRef>> {
+        let arguments = expression.expressions();
+        if let Some(filter) = filter
+            && !arguments
+                .iter()
+                .all(|argument| argument.is::<Column>() || argument.is::<Literal>())
+            && filter.true_count() < chunk.num_rows()
+        {
+            return filtered_arguments(expression, chunk, filter, needed, name);
+        }
+        arguments
             .iter()
-            .enumerate()
-            .map(|(index, expr)| {
-                if self.keys.is_empty()
-                    && !expr
-                        .expressions()
-                        .iter()
-                        .all(|argument| argument.is::<Column>() || argument.is::<Literal>())
-                    && let Some(filter) = filters.get(index).and_then(Option::as_ref)
-                {
-                    return filtered_arguments(
-                        expr,
-                        chunk,
-                        filter,
-                        &self.input_columns.by_aggregate[index],
-                        name,
-                    );
-                }
-                let arguments = expr.expressions();
-                arguments
-                    .iter()
-                    .chain(expr.order_bys().iter().map(|sort| &sort.expr))
-                    .map(|arg| {
-                        arg.evaluate(chunk)
-                            .and_then(|value| value.into_array(chunk.num_rows()))
-                    })
-                    .collect::<datafusion::error::Result<Vec<_>>>()
-                    .map_err(|error| df_error(name, error))
+            .chain(expression.order_bys().iter().map(|sort| &sort.expr))
+            .map(|arg| {
+                arg.evaluate(chunk)
+                    .and_then(|value| value.into_array(chunk.num_rows()))
             })
-            .collect::<Result<Vec<_>>>()
+            .collect::<datafusion::error::Result<Vec<_>>>()
+            .map_err(|error| df_error(name, error))
     }
 
     fn candidate_result(
@@ -3562,7 +3565,21 @@ fn filtered_arguments(
     needed: &[usize],
     name: &str,
 ) -> Result<Vec<ArrayRef>> {
-    use datafusion::arrow::array::UInt32Array;
+    use datafusion::arrow::array::{UInt32Array, new_null_array};
+    let expressions = expression.expressions();
+    let arguments = expressions
+        .iter()
+        .chain(expression.order_bys().iter().map(|sort| &sort.expr));
+    if !filter.has_true() {
+        return arguments
+            .map(|argument| {
+                argument
+                    .data_type(chunk.schema_ref().as_ref())
+                    .map(|dtype| new_null_array(&dtype, chunk.num_rows()))
+                    .map_err(|error| df_error(name, error))
+            })
+            .collect();
+    }
     let filtered = filter_columns(chunk, filter, needed, name)?;
     let mut selected = 0_u32;
     let indices = filter
@@ -3575,9 +3592,7 @@ fn filtered_arguments(
             })
         })
         .collect::<UInt32Array>();
-    expression
-        .expressions()
-        .iter()
+    arguments
         .map(|argument| {
             let array = argument
                 .evaluate(&filtered)
@@ -4782,7 +4797,8 @@ mod tests {
         let expression = decimal_avg_expression().await;
         let native = expression.create_groups_accumulator().unwrap();
         let required = 4096 + 512 + native.size();
-        assert!(native.size() > 0);
+        // DataFusion reports heap buffers. The fixed allowance covers the accumulator itself.
+        assert!(size_of_val(native.as_ref()) <= 512);
         for (limit, accepted) in [(required, true), (required - 1, false)] {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
             let result = PartialGroups::new(
@@ -4951,6 +4967,7 @@ mod tests {
                 i32::MAX as u64,
                 (i32::MAX as u64) + 1,
                 u64::from(u32::MAX),
+                u64::from(u32::MAX) + 1,
                 u64::from(u32::MAX) + 2,
             ],
             true,
@@ -4962,17 +4979,6 @@ mod tests {
             true,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn test_sql_decimal_avg_wrapped_zero_count_preserves_native_failure() {
-        assert_boundary_counts(
-            ScalarValue::Decimal32(Some(8), 9, 0),
-            &[0, u64::from(u32::MAX) + 1],
-            true,
-        )
-        .await;
-        assert_boundary_counts(ScalarValue::Decimal64(Some(8), 18, 0), &[0], true).await;
     }
 
     #[tokio::test]
@@ -5274,7 +5280,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let arguments = plan.arguments(&record, &[], "totals").unwrap();
+        let (arguments, _) = plan.chunk_arguments(&record, "totals").unwrap();
         for (expression, arguments) in plan.aggregates.iter().zip(arguments) {
             let mut accumulator = expression.create_accumulator().unwrap();
             accumulator.update_batch(&arguments).unwrap();
@@ -5374,7 +5380,7 @@ mod tests {
     fn test_sql_incremental_native_key_factory_preserves_dense_nullable_ranks() {
         use datafusion::{
             arrow::datatypes::{Field, Schema},
-            physical_plan::aggregates::{group_values::new_group_values, order::GroupOrdering},
+            physical_plan::aggregates::{group_values::new_group_values, order::GroupClustering},
         };
         let cases = vec![
             (
@@ -5441,7 +5447,7 @@ mod tests {
                 data_type.clone(),
                 true,
             )]));
-            let mut keys = new_group_values(schema, &GroupOrdering::None).unwrap();
+            let mut keys = new_group_values(schema, &GroupClustering::None).unwrap();
             let mut indices = Vec::new();
             keys.intern(&[first], &mut indices).unwrap();
             assert_eq!(indices, [0, 1, 1, 2]);
@@ -5477,9 +5483,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let seed = plan.arguments(&record.slice(0, 1), &[], "totals").unwrap();
-        let first = plan.arguments(&record.slice(1, 1), &[], "totals").unwrap();
-        let second = plan.arguments(&record.slice(2, 2), &[], "totals").unwrap();
+        let (seed, _) = plan.chunk_arguments(&record.slice(0, 1), "totals").unwrap();
+        let (first, _) = plan.chunk_arguments(&record.slice(1, 1), "totals").unwrap();
+        let (second, _) = plan.chunk_arguments(&record.slice(2, 2), "totals").unwrap();
         let mut results = [Vec::new(), Vec::new(), Vec::new()];
         for (index, expression) in plan.aggregates.iter().enumerate() {
             assert!(expression.groups_accumulator_supported());

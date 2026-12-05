@@ -2,11 +2,11 @@
     dead_code,
     reason = "P3.4 wires opaque v4 objects into the checkpoint coordinator"
 )]
-use std::{collections::HashMap, mem::size_of, path::Path, sync::Arc};
+use std::{mem::size_of, path::Path, sync::Arc};
 
 use datafusion::arrow::{
     array::ArrayRef,
-    datatypes::{Field, Schema},
+    datatypes::{Field, Metadata, Schema},
     ipc::writer::FileWriter,
     record_batch::RecordBatch,
 };
@@ -98,7 +98,7 @@ impl V4Handle {
 pub(crate) struct ArrowPayload {
     pub(crate) fields: Vec<Field>,
     pub(crate) columns: Vec<ArrayRef>,
-    pub(crate) metadata: HashMap<String, String>,
+    pub(crate) metadata: Metadata,
 }
 
 #[derive(Clone, Debug)]

@@ -33,7 +33,7 @@ fn declaration() -> Result<(Program, Arc<Schema>)> {
     let config = serde_json::json!({"spec": &spec});
     let df = a.asof_join(&b, spec)?;
     let sq = calc_flow::sql::sql(
-        &format!("SELECT * FROM CF_ASOF_JOIN('a', 'b', '{config}')"),
+        &format!("SELECT * FROM ASOF_JOIN('a', 'b', '{config}')"),
         BTreeMap::from([("a".into(), a), ("b".into(), b)]),
     )?;
     let p = Program::new(

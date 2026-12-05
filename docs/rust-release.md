@@ -3,7 +3,7 @@
 Publish only `calc-flow` to crates.io. The Python binding remains unpublished as
 a Rust crate; PyPI releases retain their existing workflow and tag namespace.
 The package keeps the workspace's calendar version, currently `2026.12.1`, and
-MSRV `1.94.0`. Do not independently bump the Rust version: workspace crates,
+MSRV `1.95.0`. Do not independently bump the Rust version: workspace crates,
 Python metadata, and exact binding dependencies must stay aligned.
 
 ## Rehearse
@@ -19,7 +19,7 @@ python scripts/verify_rust_release.py --consumer
 version=$(python scripts/verify_rust_release.py --version-only)
 cargo check --manifest-path "target/package/calc-flow-${version}/Cargo.toml" --target-dir target --locked --all-features
 cargo audit --file "target/package/calc-flow-${version}/Cargo.lock" \
-  --ignore RUSTSEC-2026-0176 --ignore RUSTSEC-2026-0177 --ignore RUSTSEC-2026-0235
+  --ignore RUSTSEC-2026-0235
 ```
 
 Cargo creates `target/package/calc-flow-<version>.crate` and verifies its extracted
@@ -37,23 +37,9 @@ cross-platform, and workspace supply-chain checks.
 
 ## Registry dependencies and availability
 
-Cargo removes workspace patches from published crates; native consumers resolve
-registry Arrow IPC and Parquet rather than the repository's vendored copies. See
-[Cargo's packaging rules](https://doc.rust-lang.org/cargo/commands/cargo-package.html)
-for the removal of workspace overrides. Keep the existing Python source
-distribution patches intact and audit the actual packaged registry lockfile.
-
-On 2026-11-08, the packaged lockfile resolved `zstd 0.13.4`, `zstd-safe 7.4.0`,
-and `zstd-sys 2.1.2`. Audit passed with the refreshed RustSec database at
-`309392b18f6b17022f82c701f300433126901068` (2026-11-06). These releases contain
-the compatible zstd security backports, as recorded by
-[RUSTSEC-2026-0391](https://rustsec.org/advisories/RUSTSEC-2026-0391.html),
-[RUSTSEC-2026-0398](https://rustsec.org/advisories/RUSTSEC-2026-0398.html), and
-[RUSTSEC-2026-0403](https://rustsec.org/advisories/RUSTSEC-2026-0403.html).
-Refresh the advisory database when rehearsing a release; an older offline
-database may lack these patched-version ranges. No new advisory exemptions or
-codec changes are needed. Consumers should keep their resolved dependencies
-updated and audit their own lockfiles as well.
+The crate uses registry Arrow IPC and Parquet 60 with the zstd 0.14 dependency
+chain. Audit the packaged registry lockfile during release rehearsal. Consumers
+should audit their own resolved lockfiles as well.
 
 Check that the exact version is available for publication on
 [crates.io](https://crates.io/crates/calc-flow) immediately before pushing the

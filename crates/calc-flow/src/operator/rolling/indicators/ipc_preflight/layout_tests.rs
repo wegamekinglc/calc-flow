@@ -76,6 +76,24 @@ fn test_all_valid_info_avoids_reading_absent_validity_bytes() {
     let missing = ArrayInfo { nulls: 1, ..valid };
     assert!(missing.valid(&[], 0).is_err());
 }
+
+#[test]
+fn test_empty_validity_buffer_requires_no_nulls() {
+    let bytes = encode(Arc::new(Int32Array::from(vec![1, 2])));
+    let (record, body) = parts(&bytes);
+    assert_eq!(record.buffers().unwrap().get(0).length(), 0);
+    validate(&bytes, &DataType::Int32).unwrap();
+
+    let mut check = || Ok(());
+    let mut cursor = Cursor::new(&bytes, record, body, &mut check).unwrap();
+    let mut missing = ArrayInfo {
+        length: 2,
+        nulls: 1,
+        ..Default::default()
+    };
+    assert!(cursor.validity(&mut missing).is_err());
+}
+
 #[test]
 fn test_masked_byte_view_values_are_skipped_but_valid_values_are_checked() {
     let array = StringViewArray::from(vec![Some("a long external string value"), None]);

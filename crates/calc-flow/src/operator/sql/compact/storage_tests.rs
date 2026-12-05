@@ -24,7 +24,7 @@ pub(super) fn schema(wide: bool) -> SchemaRef {
     }
     Arc::new(Schema::new_with_metadata(
         fields,
-        [("origin".into(), "compact-storage".into())].into(),
+        [("origin", "compact-storage")],
     ))
 }
 

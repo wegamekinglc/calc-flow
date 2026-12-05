@@ -41,7 +41,7 @@ uv run ruff format --check .
 uv run ruff format .
 
 # Supply chain and release helpers
-cargo audit --ignore RUSTSEC-2026-0176 --ignore RUSTSEC-2026-0177 --ignore RUSTSEC-2026-0235
+cargo audit --ignore RUSTSEC-2026-0235
 cargo deny --locked check
 python -m unittest discover -s scripts -p 'test_*.py' -t .
 ```
@@ -220,11 +220,13 @@ dashes span the full column width, including cell spaces.
   public `FileCheckpointStore` are removed. `FileProjectStore` remains the
   bounded atomic project-document store.
 
-Apache DataFusion 55 is the SQL and general expression engine. Native table
+Apache DataFusion 56 is the SQL and general expression engine. Native table
 operators also execute on Arrow. Each SQL node accepts one read-only `SELECT`,
-optionally with common table expressions. The project contract rejects data
-definition, data modification, utility statements, multiple statements, and
-table backend selectors.
+optionally with common table expressions. DataFusion `ASOF JOIN` with
+`MATCH_CONDITION` is available in batch SQL. Stateful ASOF uses the dedicated
+native operator through `ASOF_JOIN(...)` or the expression API. The project
+contract rejects data definition, data modification, utility statements,
+multiple statements, and table backend selectors.
 
 ### Python application API and binding
 

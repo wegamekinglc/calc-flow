@@ -35,7 +35,7 @@ fn spec() -> StreamJoinSpec {
         ["account_id"],
         "authorized_at",
         "paid_at",
-        JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+        JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
         JoinStateLimits::new(100, 1_000_000, 1_000).unwrap(),
     )
     .unwrap()
@@ -81,7 +81,7 @@ fn test_left_semi_spec_keeps_the_complete_left_schema() {
         left_schema()
             .as_ref()
             .clone()
-            .with_metadata([("source".to_string(), "authorizations".to_string())].into()),
+            .with_metadata([("source".to_string(), "authorizations".to_string())]),
     );
     let mut wire = serde_json::to_value(spec()).unwrap();
     wire["join_type"] = "left_semi".into();
@@ -142,7 +142,7 @@ fn metadata_exposes_data_only_configuration_and_debug() {
 
 #[test]
 fn spec_validation_rejects_invalid_declarations() {
-    let bounds = JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap();
+    let bounds = JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap();
     let limits = JoinStateLimits::new(100, 1_000_000, 1_000).unwrap();
 
     let empty_keys = StreamJoinSpec::inner(
@@ -205,8 +205,8 @@ fn spec_validation_rejects_invalid_declarations() {
     assert_eq!(prefixed.left_prefix(), "authorization");
     assert_eq!(prefixed.right_prefix(), "payment");
     assert_eq!(prefixed.join_type(), StreamJoinType::Inner);
-    assert_eq!(prefixed.bounds().before(), Duration::from_secs(300));
-    assert_eq!(prefixed.bounds().after(), Duration::from_secs(60));
+    assert_eq!(prefixed.bounds().before(), Duration::from_mins(5));
+    assert_eq!(prefixed.bounds().after(), Duration::from_mins(1));
     assert_eq!(prefixed.limits().max_state_rows_per_side(), 100);
     assert_eq!(prefixed.limits().max_state_bytes_per_side(), 1_000_000);
     assert_eq!(prefixed.limits().max_matches_per_input_batch(), 1_000);

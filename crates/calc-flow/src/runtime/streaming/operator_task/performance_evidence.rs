@@ -1159,7 +1159,7 @@ impl StreamSink for RunnerSink {
 
 #[tokio::test]
 async fn runner_sink_counts_only_rows_delivered_by_the_cutoff() {
-    let (cutoff, receiver) = watch::channel(Some(Instant::now() + Duration::from_secs(60)));
+    let (cutoff, receiver) = watch::channel(Some(Instant::now() + Duration::from_mins(1)));
     let mut sink = RunnerSink::new(1, receiver);
     let schema = Arc::new(Schema::new(vec![Field::new(
         "value",

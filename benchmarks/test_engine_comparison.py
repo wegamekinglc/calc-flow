@@ -148,6 +148,67 @@ def test_polars_asof_case_matches_the_shared_oracle(tmp_path):
         runner.close()
 
 
+def test_polars_asof_keeps_unmatched_rows_and_latest_exact_ties():
+    import polars as pl
+
+    left = pl.DataFrame(
+        {"sequence": [0, 1, 2], "symbol": ["a", "a", "b"], "event_time": [0, 1, 1]}
+    ).with_columns(pl.col("event_time").cast(pl.Datetime("us")))
+    right = pl.DataFrame(
+        {"symbol": ["a", "a"], "event_time": [0, 0], "value": [2.0, 3.0]}
+    ).with_columns(pl.col("event_time").cast(pl.Datetime("us")))
+    result = (
+        engine_comparison._polars_asof_plan(left.lazy(), right.lazy())
+        .collect(engine="streaming")
+        .sort("sequence")
+    )
+    assert result.to_dict(as_series=False) == {
+        "sequence": [0, 1, 2],
+        "value": [3.0, None, None],
+    }
+
+
+def test_polars_and_native_sql_match_sparse_predecessors():
+    import polars as pl
+
+    import calc_flow as cf
+
+    left = pa.table(
+        {
+            "sequence": [0, 1, 2, 3],
+            "symbol": ["a", "b", "a", "b"],
+            "event_time": [0, 1, 4, 5],
+        }
+    )
+    right = pa.table(
+        {"symbol": ["a", "a", "b"], "event_time": [1, 3, 8], "value": [2.0, 3.0, 8.0]}
+    )
+    sql = cf.sql(
+        "SELECT l.sequence, r.value FROM trades l ASOF JOIN quotes r "
+        "MATCH_CONDITION (l.event_time >= r.event_time) ON l.symbol = r.symbol "
+        "ORDER BY l.sequence",
+        trades=cf.table_input("trades", schema=left.schema),
+        quotes=cf.table_input("quotes", schema=right.schema),
+    )
+    polars = (
+        pl.from_arrow(left)
+        .lazy()
+        .join_asof(
+            pl.from_arrow(right).lazy(),
+            on="event_time",
+            by="symbol",
+            strategy="backward",
+            check_sortedness=False,
+        )
+        .select("sequence", "value")
+        .sort("sequence")
+        .collect(engine="streaming")
+    )
+    expected = {"sequence": [0, 1, 2, 3], "value": [None, None, 3.0, None]}
+    assert polars.to_dict(as_series=False) == expected
+    assert sql.collect({"trades": left, "quotes": right}).to_pydict() == expected
+
+
 def _polars_reference_samples(connection, root, rows, environment):
     os.environ.update(environment)
     import polars as pl

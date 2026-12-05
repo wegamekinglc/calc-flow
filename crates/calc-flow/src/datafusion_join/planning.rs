@@ -6,8 +6,8 @@ use datafusion::{
         parser::Statement as DFStatement,
         sqlparser::ast::{
             BinaryOperator, DateTimeField, Expr, FunctionArguments, GroupByExpr, JoinConstraint,
-            JoinOperator, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Value,
-            WindowType,
+            JoinOperator, OrderBySort, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+            Value, WindowType,
         },
     },
 };
@@ -274,7 +274,7 @@ fn row_number_sequence(window: &datafusion::sql::sqlparser::ast::WindowSpec) -> 
     let [order] = window.order_by.as_slice() else {
         return None;
     };
-    if order.options.asc != Some(false) || order.options.nulls_first == Some(false) {
+    if order.options.sort != Some(OrderBySort::Desc) || order.options.nulls_first == Some(false) {
         return None;
     }
     Some(column(&order.expr)?.name)
@@ -489,18 +489,13 @@ fn asof(query: &Query, tables: &BTreeMap<String, Batch>) -> Option<AsofSpec> {
 fn interval_text_seconds(text: &str) -> Option<i64> {
     let mut parts = text.split_whitespace();
     let amount = parts.next()?.parse::<i64>().ok()?;
-    match parts.next() {
-        Some(unit)
-            if unit.eq_ignore_ascii_case("second") || unit.eq_ignore_ascii_case("seconds") =>
-        {
-            if parts.next().is_some() {
-                return None;
-            }
-        }
-        Some(_) => return None,
-        None => {}
-    }
-    Some(amount)
+    parts
+        .next()
+        .is_none_or(|unit| {
+            (unit.eq_ignore_ascii_case("second") || unit.eq_ignore_ascii_case("seconds"))
+                && parts.next().is_none()
+        })
+        .then_some(amount)
 }
 
 fn plain_interval(interval: &datafusion::sql::sqlparser::ast::Interval) -> bool {

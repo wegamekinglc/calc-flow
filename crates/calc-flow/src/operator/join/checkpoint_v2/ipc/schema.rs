@@ -1,7 +1,5 @@
-use std::collections::HashMap;
-
 use datafusion::arrow::{
-    datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit, UnionMode},
+    datatypes::{DataType, Field, IntervalUnit, Metadata, Schema, TimeUnit, UnionMode},
     ipc,
 };
 use flatbuffers::{ForwardsUOffset, Vector};
@@ -73,7 +71,7 @@ fn dictionary_value<'a>(actual: ipc::Field<'_>, expected: &'a DataType) -> Resul
 
 fn metadata(
     actual: Option<Vector<'_, ForwardsUOffset<ipc::KeyValue<'_>>>>,
-    expected: &HashMap<String, String>,
+    expected: &Metadata,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     if actual.map_or(0, |entries| entries.len()) != expected.len() {

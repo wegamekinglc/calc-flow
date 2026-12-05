@@ -33,7 +33,7 @@ fn aggregate_operator(
     function: AggregateFunction,
     value_type: DataType,
 ) -> calc_flow::Result<WindowAggregateOperator> {
-    let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))?
+    let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))?
         .group_by(["group"])?
         .aggregate(function, "value", "result")?;
     WindowAggregateOperator::new("window", input_schema(value_type), spec)
@@ -146,7 +146,7 @@ fn accepted_aggregate_matrix_builds_the_exact_output_schema() {
         Field::new("text", DataType::LargeUtf8, true),
         Field::new("flag", DataType::Boolean, false),
     ]);
-    let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+    let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
         .unwrap()
         .group_by(["symbol"])
         .unwrap()
@@ -329,7 +329,7 @@ fn configuration_fingerprint_and_both_modes_are_deterministic() {
     let input = input_schema(DataType::Int64);
     let spec = WindowSpec::hopping(
         "event_time",
-        Duration::from_secs(60),
+        Duration::from_mins(1),
         Duration::from_secs(10),
     )
     .unwrap()

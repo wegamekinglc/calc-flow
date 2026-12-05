@@ -1,31 +1,9 @@
 use datafusion::{
-    arrow::datatypes::{DataType, Field, UnionFields, UnionMode},
+    arrow::datatypes::{DataType, Field, Metadata, UnionFields, UnionMode},
     common::ScalarValue,
 };
-use std::{collections::HashMap, hash::BuildHasher};
 
-fn tombstoned_metadata() -> HashMap<String, String> {
-    let mut map = HashMap::<String, String>::with_capacity(896);
-    let mask = (map.capacity() + 1).next_power_of_two() - 1;
-    let mut keys = Vec::new();
-    for ordinal in 0..5_000_000_u64 {
-        let key = format!("key{ordinal}");
-        if map.hasher().hash_one(&key) & u64::try_from(mask).unwrap() != 0 {
-            continue;
-        }
-        map.insert(key.clone(), "value".into());
-        keys.push(key);
-        if keys.len() == 896 {
-            break;
-        }
-    }
-    assert_eq!(keys.len(), 896);
-    for key in &keys[..895] {
-        map.remove(key);
-    }
-    map
-}
-fn union_value(metadata: HashMap<String, String>) -> ScalarValue {
+fn union_value(metadata: impl Into<Metadata>) -> ScalarValue {
     let field = Field::new("payload", DataType::Float64, true).with_metadata(metadata);
     let fields = UnionFields::try_new([0], [field]).unwrap();
     ScalarValue::Union(
@@ -38,24 +16,28 @@ fn convert(value: &ScalarValue) -> datafusion::arrow::array::ArrayRef {
     super::encode_column(&value.data_type(), 1, &mut |_| Some(value), &mut || Ok(())).unwrap()
 }
 #[test]
-fn test_controlled_union_does_not_clone_private_metadata_buckets() {
-    let metadata = tombstoned_metadata();
-    assert_eq!(metadata.len(), 1);
-    let fresh = metadata
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let old = union_value(metadata);
-    let fresh = union_value(fresh);
+fn test_controlled_union_shares_field_metadata() {
+    let metadata = Metadata::from([("key", "value".repeat(4096))]);
+    let value = union_value(metadata.clone());
     let first = allocation_counter::measure(|| {
-        std::hint::black_box(convert(&old));
+        std::hint::black_box(convert(&value));
     });
+    let small = union_value([("key", "value")]);
     let second = allocation_counter::measure(|| {
-        std::hint::black_box(convert(&fresh));
+        std::hint::black_box(convert(&small));
     });
     assert_eq!(first.bytes_max, second.bytes_max);
-    let expected = ScalarValue::iter_to_array([old.clone()]).unwrap();
-    assert_eq!(convert(&old).to_data(), expected.to_data());
+    let expected = ScalarValue::iter_to_array([value.clone()]).unwrap();
+    let actual = convert(&value);
+    let DataType::Union(fields, _) = actual.data_type() else {
+        panic!("expected union output");
+    };
+    let field = fields.iter().next().unwrap().1;
+    assert!(std::sync::Arc::ptr_eq(
+        field.metadata().as_arc().unwrap(),
+        metadata.as_arc().unwrap(),
+    ));
+    assert_eq!(actual.to_data(), expected.to_data());
 }
 
 fn convert_values(dtype: &DataType, values: &[ScalarValue]) -> datafusion::arrow::array::ArrayRef {
@@ -74,18 +56,13 @@ fn null_union() -> ScalarValue {
 fn run_value(value: ScalarValue) -> ScalarValue {
     use std::sync::Arc;
     let ends = Arc::new(Field::new("ends", DataType::Int32, false));
-    let field = Arc::new(
-        Field::new("value", value.data_type(), true)
-            .with_metadata([(String::from("unit"), String::from("USD"))].into()),
-    );
+    let field =
+        Arc::new(Field::new("value", value.data_type(), true).with_metadata([("unit", "USD")]));
     ScalarValue::RunEndEncoded(ends, field, Box::new(value))
 }
 #[test]
 fn test_union_dictionary_run_union_routes_preserve_values_and_metadata() {
-    for leaf in [
-        null_union(),
-        union_value([(String::from("meta"), String::from("kept"))].into()),
-    ] {
+    for leaf in [null_union(), union_value([("meta", "kept")])] {
         let inner = ScalarValue::Dictionary(Box::new(DataType::Int8), Box::new(run_value(leaf)));
         let fields =
             UnionFields::try_new([127], [Field::new("nested", inner.data_type(), true)]).unwrap();
@@ -157,10 +134,8 @@ fn test_dictionary_only_valid_key_positions_must_fit_the_key_type() {
 fn test_fixed_list_null_repair_keeps_the_first_nonnull_shape() {
     use datafusion::arrow::array::{FixedSizeListArray, Float64Array};
     use std::sync::Arc;
-    let field = Arc::new(
-        Field::new("item", DataType::Float64, true)
-            .with_metadata([(String::from("unit"), String::from("USD"))].into()),
-    );
+    let field =
+        Arc::new(Field::new("item", DataType::Float64, true).with_metadata([("unit", "USD")]));
     let null =
         ScalarValue::FixedSizeList(Arc::new(FixedSizeListArray::new_null(field.clone(), 1, 1)));
     let valid = ScalarValue::FixedSizeList(Arc::new(FixedSizeListArray::new(

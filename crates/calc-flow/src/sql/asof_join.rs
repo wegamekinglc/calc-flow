@@ -22,25 +22,30 @@ pub struct AsofJoinQuery {
 struct Config {
     spec: StreamAsofJoinSpec,
 }
-fn named(name: &ObjectName) -> bool {
-    name.0
-        .last()
-        .and_then(|p| p.as_ident())
-        .is_some_and(|n| n.value.eq_ignore_ascii_case("CF_ASOF_JOIN"))
+fn named(name: &ObjectName, has_call_syntax: bool) -> bool {
+    name.0.last().and_then(|p| p.as_ident()).is_some_and(|n| {
+        // Keep the original reserved name while allowing a table named asof_join.
+        n.value.eq_ignore_ascii_case("CF_ASOF_JOIN")
+            || (has_call_syntax && n.value.eq_ignore_ascii_case("ASOF_JOIN"))
+    })
 }
 struct Find;
 impl Visitor for Find {
     type Break = ();
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if matches!(factor, TableFactor::Table { name, .. } | TableFactor::Function { name, .. } if named(name))
-        {
+        let is_asof = match factor {
+            TableFactor::Table { name, args, .. } => named(name, args.is_some()),
+            TableFactor::Function { name, .. } => named(name, true),
+            _ => false,
+        };
+        if is_asof {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     }
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if matches!(expr, Expr::Function(f) if named(&f.name)) {
+        if matches!(expr, Expr::Function(f) if named(&f.name, true)) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -92,13 +97,13 @@ fn join_arguments(select: &Select) -> Result<&[FunctionArg]> {
     } = &from.relation
     else {
         return Err(error(
-            "unaliased CF_ASOF_JOIN(left, right, configuration) required",
+            "unaliased ASOF_JOIN(left, right, configuration) required",
         ));
     };
     let allowed = [
         from.joins.is_empty(),
         name.0.len() == 1,
-        named(name),
+        named(name, true),
         with_hints.is_empty(),
         partitions.is_empty(),
         index_hints.is_empty(),
@@ -135,7 +140,7 @@ fn validate_shape(query: &Query, select: &Select) -> Result<()> {
     clean.from.clone_from(&seed.from);
     if shape.to_string() != "SELECT * FROM input" {
         return Err(error(
-            "only SELECT * FROM CF_ASOF_JOIN is supported; no clauses or modifiers",
+            "only SELECT * FROM ASOF_JOIN is supported; no clauses or modifiers",
         ));
     }
     Ok(())

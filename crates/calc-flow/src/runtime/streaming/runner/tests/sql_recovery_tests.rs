@@ -24,11 +24,10 @@ fn logical_schema() -> SchemaRef {
     Arc::new(Schema::new_with_metadata(
         vec![
             Field::new("key", DataType::Utf8, false),
-            Field::new("value", DataType::Int64, false)
-                .with_metadata([("units".into(), "ticks".into())].into()),
+            Field::new("value", DataType::Int64, false).with_metadata([("units", "ticks")]),
             Field::new("unused", DataType::Utf8, true),
         ],
-        [("schema-source".into(), "managed-recovery".into())].into(),
+        [("schema-source", "managed-recovery")],
     ))
 }
 
@@ -267,7 +266,7 @@ fn checkpoint(root: &Path) -> CheckpointRuntimeSpec {
     CheckpointRuntimeSpec::managed(
         ManagedCheckpointRuntime::new(root).unwrap(),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: DEADLINE,
             ..StreamRuntimeConfig::default()
         },
@@ -882,7 +881,7 @@ async fn damaged_manifest(
                 .collect();
             fields[2] = fields[2]
                 .clone()
-                .with_metadata([("altered-unused".into(), "true".into())].into());
+                .with_metadata([("altered-unused", "true")]);
             let schema = Schema::new_with_metadata(fields, original.metadata().clone());
             let mut bytes = vec![];
             FileWriter::try_new(&mut bytes, &schema)

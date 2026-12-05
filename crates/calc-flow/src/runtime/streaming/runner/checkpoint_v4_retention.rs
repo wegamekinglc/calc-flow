@@ -23,7 +23,7 @@ pub(super) async fn retain_root(root: &Path, retained_epochs: usize) -> Result<u
 fn retain_sync(root: &Path, retained_epochs: usize) -> Result<usize> {
     let manifests = manifest_files(root)?;
     let mut epochs = manifests;
-    epochs.sort_by(|left, right| right.0.cmp(&left.0));
+    epochs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let mut referenced = BTreeSet::new();
     let mut store = V4Store::new(root.join("lineage"));
     let retained = retained_epochs.min(epochs.len());

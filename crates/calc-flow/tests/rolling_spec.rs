@@ -655,18 +655,15 @@ mod operator_contract {
             .fields()
             .iter()
             .map(|field| {
-                field.as_ref().clone().with_metadata(
-                    [("field_key".into(), "field_value".into())]
-                        .into_iter()
-                        .collect(),
-                )
+                field
+                    .as_ref()
+                    .clone()
+                    .with_metadata([("field_key", "field_value")])
             })
             .collect::<Vec<_>>();
         let input = Arc::new(Schema::new_with_metadata(
             fields,
-            [("schema_key".into(), "schema_value".into())]
-                .into_iter()
-                .collect(),
+            [("schema_key", "schema_value")],
         ));
         let mut spec = valid_spec();
         let normal = spec.validate(&input).unwrap();

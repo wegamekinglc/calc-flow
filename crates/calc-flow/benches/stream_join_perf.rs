@@ -38,8 +38,8 @@ const FAN_KEYS: usize = 1_000;
 const ROW_LIMIT: u64 = 4_000_000;
 const BYTE_LIMIT: u64 = 4 * 1_024 * 1_024 * 1_024;
 const MATCH_LIMIT: u64 = 100_000_000;
-const BEFORE: Duration = Duration::from_secs(300);
-const AFTER: Duration = Duration::from_secs(60);
+const BEFORE: Duration = Duration::from_mins(5);
+const AFTER: Duration = Duration::from_mins(1);
 
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![

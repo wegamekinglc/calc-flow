@@ -28,13 +28,12 @@ fn planner_input(sequence: u64) -> Batch {
     let fields = std::iter::once("key".into())
         .chain((1..8).map(|column| format!("v{column}")))
         .map(|name: String| {
-            Field::new(name, DataType::Int64, true)
-                .with_metadata([("origin".into(), "planning-input".into())].into())
+            Field::new(name, DataType::Int64, true).with_metadata([("origin", "planning-input")])
         })
         .collect::<Vec<_>>();
     let schema = Arc::new(Schema::new_with_metadata(
         fields,
-        [("owner".into(), "planning-input".into())].into(),
+        [("owner", "planning-input")],
     ));
     Batch::table(
         vec![RecordBatch::try_new(schema, columns).unwrap()],
