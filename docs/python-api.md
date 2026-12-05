@@ -763,16 +763,19 @@ to physical `normal.output`/`late.output` Sink bindings; inspect
 
 ## Bounded backward ASOF Join
 
-`cf.table.stream_asof_join` and `TableExpr.stream_asof_join` declare a
-stream-only backward match. They require `tolerance=timedelta(...)` and
+`cf.table.asof_join` and `TableExpr.asof_join` declare a
+bounded backward match for both batch and stream execution. Call `.collect()`
+with complete inputs or `.stream()` with continuous inputs. Both methods
+require `tolerance=timedelta(...)` and
 `limits=AsofStateLimits(max_state_rows, max_state_bytes)`, with optional
 `keys`, `late_policy`, and `prefixes`. Time/sequence come from input temporal
 metadata, and omitted keys use each input's entity keys.
 
 The operator chooses at most one historical right row per accepted left row
 and preserves unmatched left rows with nullable right fields. Equal-time ties
-use a typed sequence order. Both input watermarks must strictly pass the left
-time, or the corresponding input must end, before any final result is emitted.
+use a typed sequence order. During streaming, both input watermarks must
+strictly pass the left time, or the corresponding input must end, before the
+operator emits the final result.
 Run [example 35](../examples/35_stream_asof_join.py) and read the
 [ASOF guide](asof-join-guide.md) for exact types, inclusive tolerance, late and
 duplicate rules, composition, bounded resources, status, and delivery.
@@ -780,12 +783,12 @@ duplicate rules, composition, bounded resources, status, and delivery.
 The immutable root exports `AsofJoinSide(keys, event_time, sequence_by, prefix)`
 and `AsofJoinSpec(left, right, tolerance, limits, late_policy="error")` support
 explicit graph declarations. The advanced method is
-`PipelineBuilder.stream_asof_join(name, *, left_schema, right_schema, spec)`;
-its schema arguments are `ArrowFieldSpec` sequences. Both declaration paths
-lower to the same native operator. Batch execution and collection admit both
-complete inputs before finalization and keep each execute independent. The same
-relation also supports stateful streaming and the narrow `CF_ASOF_JOIN` SQL
-dialect; see the [finite ASOF example](../examples/finite_asof_join.py).
+`PipelineBuilder.asof_join(name, *, left_schema, right_schema, spec)`, with
+`ArrowFieldSpec` sequences for the two schemas. The expression methods, the
+builder method, and `ASOF_JOIN(...)` in SQL all use the same native operator.
+Batch execution admits both complete inputs before finalization and keeps each
+execution independent. See the
+[finite ASOF example](../examples/finite_asof_join.py).
 
 ## Choosing an integration API
 
@@ -892,6 +895,12 @@ The SQL aliases `o` and `f` name the declarations inside the query; collection
 binds data by logical input names `orders` and `fees`. The final doubled values
 are `[140, 216, 72]`. Only one read-only DataFusion `SELECT` or CTE is accepted;
 DDL, DML, utility commands, and multiple statements fail validation.
+
+Finite queries can use DataFusion's `ASOF JOIN` with `MATCH_CONDITION`.
+The `asof_join` expression API and `ASOF_JOIN(...)` SQL syntax use Calc
+Flow's bounded backward ASOF operator in either execution mode. See the syntax
+and matching rules in the
+[ASOF guide](asof-join-guide.md#datafusion-asof-in-batch-sql).
 
 Use the immutable builder method to select parallelism and diagnostic controls:
 
@@ -1076,7 +1085,7 @@ The `operators` tuple contains the following built-in capability records.
 | `rolling@1`          | batch, stream | per_row_final           | checkpointed_stateful | 1             | 1, 2, 3, 4, 5, 6, 7 |
 | `snapshot_sql@1`     | stream        | unproven                | checkpointed_stateful | 1             | 1                   |
 | `sql@1`              | batch, stream | unproven                | checkpointed_stateful | 2             | 3, 4, 5, 6          |
-| `stream_asof_join@1` | batch, stream | group_final_append_only | checkpointed_stateful | 3             | 11                  |
+| `stream_asof_join@1` | batch, stream | group_final_append_only | checkpointed_stateful | 3             | 12                  |
 | `stream_join@1`      | batch, stream | unproven                | checkpointed_stateful | 1             | 12                  |
 | `window@1`           | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1, 2                |
 

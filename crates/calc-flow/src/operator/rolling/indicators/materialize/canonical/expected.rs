@@ -1,7 +1,9 @@
 use super::{Check, invalid};
 use crate::Result;
-use datafusion::arrow::datatypes::{DataType as D, FieldRef, Fields, UnionFields, UnionMode};
-use std::{collections::HashMap, sync::Arc};
+use datafusion::arrow::datatypes::{
+    DataType as D, FieldRef, Fields, Metadata, UnionFields, UnionMode,
+};
+use std::sync::Arc;
 
 pub(super) fn validate(actual: &D, expected: &D, node: &str, check: Check<'_>) -> Result<()> {
     check()?;
@@ -83,12 +85,7 @@ fn field(actual: &FieldRef, expected: &FieldRef, node: &str, check: Check<'_>) -
     validate(actual.data_type(), expected.data_type(), node, check)?;
     metadata(actual.metadata(), expected.metadata(), node, check)
 }
-fn metadata(
-    actual: &HashMap<String, String>,
-    expected: &HashMap<String, String>,
-    node: &str,
-    check: Check<'_>,
-) -> Result<()> {
+fn metadata(actual: &Metadata, expected: &Metadata, node: &str, check: Check<'_>) -> Result<()> {
     same(actual.len() == expected.len(), node)?;
     for (key, value) in actual {
         check()?;

@@ -99,15 +99,15 @@ def _report() -> dict[str, object]:
             "machine_fingerprint": "2" * 64,
             "dependency_fingerprint": "3" * 64,
             "workload_fingerprint": "4" * 64,
-            "datafusion_version": "55.0.0",
-            "arrow_version": "59.2.0",
+            "datafusion_version": "56.0.0",
+            "arrow_version": "60.2.0",
             "build_profile": "release",
             "allocator": "system",
             "os": "linux",
             "arch": "x86_64",
             "cpu_model": "test cpu",
             "available_parallelism": 32,
-            "rust_version": "rustc 1.88.0",
+            "rust_version": "rustc 1.95.0",
             "git_dirty": False,
         },
         "cases": [
@@ -196,12 +196,12 @@ class TestSqlDataFusionEvidence(unittest.TestCase):
         verify_report(_report(), minimum_samples=20, require_stable=True)
 
     def test_rejects_evidence_from_a_different_datafusion_release(self) -> None:
-        for release in ("54.0.0", "55.1.0", "unknown"):
+        for release in ("55.0.0", "56.1.0", "unknown"):
             report = _report()
             report["environment"]["datafusion_version"] = release
             with (
                 self.subTest(release=release),
-                self.assertRaisesRegex(ValueError, "datafusion_version must be 55.0.0"),
+                self.assertRaisesRegex(ValueError, "datafusion_version must be 56.0.0"),
             ):
                 verify_report(report, minimum_samples=20)
 

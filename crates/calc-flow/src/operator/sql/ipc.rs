@@ -125,14 +125,9 @@ fn largest_batch_bytes(records: &[RecordBatch]) -> Result<usize> {
 }
 
 pub(crate) fn schema_bytes(schema: &Schema) -> Result<usize> {
-    let slots = incremental::checked_bytes(
-        size_of::<Schema>(),
-        [(
-            schema.metadata().capacity(),
-            2 * size_of::<(String, String)>(),
-        )],
-        "SQL IPC schema",
-    )?;
+    let slots = crate::state::arrow_metadata_overhead(schema.metadata().len())
+        .and_then(|overhead| overhead.checked_add(size_of::<Schema>()))
+        .ok_or_else(|| sql_state_error("SQL IPC schema metadata charge overflowed"))?;
     let metadata = schema
         .metadata()
         .iter()

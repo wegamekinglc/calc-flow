@@ -139,12 +139,11 @@ fn arrow_dtype(dtype: ir::DType) -> DataType {
 mod tests {
     use super::*;
     use crate::{BatchKind, CalcFlowError};
-    use datafusion::arrow::datatypes::Schema;
-    use std::collections::HashMap;
+    use datafusion::arrow::datatypes::{Metadata, Schema};
 
     #[test]
     fn test_attached_schema_rejects_changed_arrow_metadata_at_admission() {
-        let metadata = HashMap::from([("owner".into(), "research".into())]);
+        let metadata = Metadata::from([("owner", "research")]);
         let source = Arc::new(Schema::new_with_metadata(
             vec![Field::new("x", DataType::Float64, false)],
             metadata.clone(),
@@ -153,7 +152,7 @@ mod tests {
             Field::new("x", DataType::Float64, false),
             Field::new("score", DataType::Float64, true),
         ];
-        for actual_metadata in [HashMap::new(), metadata] {
+        for actual_metadata in [Metadata::new(), metadata] {
             let matches = actual_metadata == *source.metadata();
             let target = Port::with_schema_ref(
                 "output",

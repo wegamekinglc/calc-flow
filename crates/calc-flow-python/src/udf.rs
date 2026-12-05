@@ -221,7 +221,7 @@ fn invoke_python_udf(
     Python::attach(|py| {
         let py_arguments = callback_arguments
             .into_iter()
-            .map(|array| arrow_compat::export_array(py, array))
+            .map(|array| arrow_compat::export_array(py, array.as_ref()))
             .collect::<PyResult<Vec<_>>>()?;
         let tuple = PyTuple::new(py, py_arguments)?;
         let output = root.object().call1(py, tuple)?;

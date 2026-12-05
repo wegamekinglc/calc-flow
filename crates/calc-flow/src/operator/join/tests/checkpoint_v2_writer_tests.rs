@@ -194,7 +194,7 @@ async fn assert_bulk_capture_fits_default_runtime_credit() {
         ["account_id"],
         "ts",
         "ts",
-        JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+        JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
         JoinStateLimits::new(4_000_000, 4 << 30, 100_000_000).unwrap(),
     )
     .unwrap();

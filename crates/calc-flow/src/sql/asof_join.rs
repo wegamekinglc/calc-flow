@@ -26,13 +26,13 @@ fn named(name: &ObjectName) -> bool {
     name.0
         .last()
         .and_then(|p| p.as_ident())
-        .is_some_and(|n| n.value.eq_ignore_ascii_case("CF_ASOF_JOIN"))
+        .is_some_and(|n| n.value.eq_ignore_ascii_case("ASOF_JOIN"))
 }
 struct Find;
 impl Visitor for Find {
     type Break = ();
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if matches!(factor, TableFactor::Table { name, .. } | TableFactor::Function { name, .. } if named(name))
+        if matches!(factor, TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } if named(name))
         {
             ControlFlow::Break(())
         } else {
@@ -92,7 +92,7 @@ fn join_arguments(select: &Select) -> Result<&[FunctionArg]> {
     } = &from.relation
     else {
         return Err(error(
-            "unaliased CF_ASOF_JOIN(left, right, configuration) required",
+            "unaliased ASOF_JOIN(left, right, configuration) required",
         ));
     };
     let allowed = [
@@ -135,7 +135,7 @@ fn validate_shape(query: &Query, select: &Select) -> Result<()> {
     clean.from.clone_from(&seed.from);
     if shape.to_string() != "SELECT * FROM input" {
         return Err(error(
-            "only SELECT * FROM CF_ASOF_JOIN is supported; no clauses or modifiers",
+            "only SELECT * FROM ASOF_JOIN is supported; no clauses or modifiers",
         ));
     }
     Ok(())

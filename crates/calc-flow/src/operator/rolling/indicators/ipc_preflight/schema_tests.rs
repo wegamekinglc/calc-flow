@@ -226,8 +226,7 @@ fn metadata_root(pairs: &[(Option<&str>, Option<&str>)]) -> Vec<u8> {
 }
 #[test]
 fn test_metadata_is_canonical_unique_complete_and_counted_without_copying() {
-    let expected = Schema::empty()
-        .with_metadata([("a".into(), "one".into()), ("z".into(), "two".into())].into());
+    let expected = Schema::empty().with_metadata([("a", "one"), ("z", "two")]);
     let good = metadata_root(&[(Some("a"), Some("one")), (Some("z"), Some("two"))]);
     let counts = validate(ipc::root_as_schema(&good).unwrap(), &expected, &mut || {
         Ok(())
@@ -254,8 +253,7 @@ fn test_metadata_is_canonical_unique_complete_and_counted_without_copying() {
 #[test]
 fn test_field_metadata_and_unicode_string_counts_are_exact() {
     let expected = Schema::new(vec![
-        Field::new("字段", DataType::Utf8, false)
-            .with_metadata([("键".into(), "值".into())].into()),
+        Field::new("字段", DataType::Utf8, false).with_metadata([("键", "值")]),
     ]);
     let counts = checked(&expected, &expected).unwrap();
     assert_eq!(counts.field_name_bytes, 6);
@@ -419,7 +417,7 @@ fn test_schema_counts_timezone_union_and_metadata_without_owned_allocations() {
         ),
         dictionary_schema().field(0).clone(),
     ])
-    .with_metadata([("tag".into(), "value".into())].into());
+    .with_metadata([("tag", "value")]);
     let bytes = encoded(&expected);
     let actual = ipc::root_as_schema(&bytes).unwrap();
     let mut counts = SchemaCounts::default();
@@ -457,7 +455,7 @@ fn test_schema_validation_and_dictionary_lookup_propagate_cancellation_without_p
 }
 #[test]
 fn test_long_metadata_comparison_observes_actual_control_between_bounded_chunks() {
-    let expected = Schema::empty().with_metadata([("large".into(), "x".repeat(20_000))].into());
+    let expected = Schema::empty().with_metadata([("large", "x".repeat(20_000))]);
     let bytes = encoded(&expected);
     let mut calls = 0;
     let result = validate(ipc::root_as_schema(&bytes).unwrap(), &expected, &mut || {

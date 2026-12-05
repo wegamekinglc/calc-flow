@@ -67,3 +67,12 @@ pub use source_history::{
 };
 pub use v4::SourceHistorySegmentHandle;
 pub use verify::verify_checkpoint;
+
+/// Bounds the storage for Arrow's shared metadata map excluding string buffers.
+pub(crate) fn arrow_metadata_overhead(entries: usize) -> Option<usize> {
+    if entries == 0 {
+        return Some(0);
+    }
+    // Allow for the Arc, a sparsely occupied B-tree root and unused node slots.
+    entries.checked_mul(256)?.checked_add(1024)
+}

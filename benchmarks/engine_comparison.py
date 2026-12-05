@@ -397,6 +397,17 @@ def _polars_window_plan(frame, value, scenario: str):
     ).select("sequence", (tick - pl.col("_candidate")).cast(pl.Float64).alias("value"))
 
 
+def _polars_asof_plan(frame, reference):
+    return frame.join_asof(
+        reference,
+        on="event_time",
+        by="symbol",
+        strategy="backward",
+        tolerance=timedelta(),
+        check_sortedness=False,
+    ).select("sequence", "value")
+
+
 def _polars_plan(data: Workload, scenario: str):
     import polars as pl
 
@@ -437,13 +448,7 @@ def _polars_plan(data: Workload, scenario: str):
         )
     if scenario == "asof_join":
         reference = frame.select("symbol", "event_time", pl.col("price").alias("value"))
-        return frame.join_asof(
-            reference,
-            on="event_time",
-            by="symbol",
-            strategy="backward",
-            check_sortedness=False,
-        ).select("sequence", "value")
+        return _polars_asof_plan(frame, reference)
     if scenario in ("average", "argmax64", "argmax256", "unique64"):
         return _polars_window_plan(frame, value, scenario)
     if scenario == "cs_mean":

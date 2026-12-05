@@ -8,10 +8,8 @@ use datafusion::arrow::{
 use std::sync::Arc;
 
 fn view() -> ArrayRef {
-    let field = Arc::new(
-        Field::new("item", DataType::Float64, true)
-            .with_metadata([(String::from("unit"), String::from("USD"))].into()),
-    );
+    let field =
+        Arc::new(Field::new("item", DataType::Float64, true).with_metadata([("unit", "USD")]));
     Arc::new(ListViewArray::new(
         field,
         vec![2, 0].into(),

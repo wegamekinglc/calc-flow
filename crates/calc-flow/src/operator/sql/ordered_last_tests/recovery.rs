@@ -105,7 +105,8 @@ fn assert_log(previous: &OperatorStateSnapshot, next: &OperatorStateSnapshot, se
 }
 
 #[tokio::test]
-async fn test_ordered_last_delta_rewrite_and_every_cold_prefix_match_uninterrupted_and_df55() {
+async fn test_ordered_last_delta_rewrite_and_every_cold_prefix_match_uninterrupted_and_datafusion()
+{
     let job = job();
     let ctx = StreamOperatorContext::new(&job, "ordered_last", None);
     let mut live = seeded(&ctx).await;

@@ -795,6 +795,10 @@ This does not bound tables that application code accumulates after reading them.
 
 An append streaming SQL stage supports one alias or the shared
 [exact-schema UNION ALL subset](relational-frontends.md#same-schema-union).
+DataFusion `ASOF JOIN … MATCH_CONDITION` is available in batch SQL. Streaming
+SQL and `snapshot_sql` reject that syntax during planning. SQL `ASOF_JOIN(...)`
+and Python `asof_join(...)` use the [stateful ASOF operator](asof-join-guide.md)
+for matches across batches.
 Union preserves each ingress FIFO and duplicates; compare all output rows at
 all-source EOF without a cross-source ordering promise. Ordinary aggregates
 and `GROUP BY` emit a full cumulative result after each batch by default.
@@ -973,9 +977,9 @@ are outside this ordered compact shape. Without an explicit compact budget,
 they use retained execution where the underlying SQL supports them. This does
 not extend compact support to every ordered aggregate or to session windows.
 
-Admission also certifies the default DataFusion 55 session/options and standard
+Admission also certifies the default DataFusion 56 session/options and standard
 rules, an unbounded DataFusion memory pool, one FIFO input partition with no
-advertised ordering, and exactly one native Single/Linear grouped accumulator.
+advertised ordering, and exactly one native `Single` grouped accumulator with no group clustering.
 Alternate/custom engine pools or execution models fall back to retained
 execution without an explicit compact requirement. The independent compact
 budget can still bound owned state with that default engine pool. An empty
@@ -1692,7 +1696,7 @@ for the maintained wide-payload, fan-out and slow-sink workloads.
 
 ## Bounded backward ASOF Join
 
-`cf.table.stream_asof_join` and `TableExpr.stream_asof_join` attach at most one
+`cf.table.asof_join` and `TableExpr.asof_join` attach at most one
 historical right row to each accepted left row. The inclusive tolerance bounds
 quote age, and typed sequence values resolve equal-time ties. Both inputs must
 strictly pass the left event time before final output; idle does not close an
@@ -1706,8 +1710,8 @@ schema/identity contract, late error/drop policies, whole-operator state and
 workspace budgets, composition, and recovery guarantees.
 
 ASOF uses the `stream_asof_join@1` operator identity and semantic checkpoint
-state version `3`. Native snapshots require layout/accounting version `11` and
-`arrow-columnar-59.2.0` encoding; other native layouts fail closed even when
+state version `3`. Native snapshots require layout/accounting version `12` and
+`arrow-columnar-60.2.0` encoding; other native layouts fail closed even when
 their semantic version is `3`.
 Eligible managed source-history routes can use the separate versioned replay
 representation described in

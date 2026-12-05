@@ -2,7 +2,7 @@ use std::{io::Cursor, sync::Arc};
 
 use datafusion::arrow::{
     array::{ArrayRef, BinaryArray, UInt8Array, UInt64Array},
-    datatypes::{DataType, Field, Schema},
+    datatypes::{DataType, Field, Metadata, Schema},
     ipc::{reader::FileReader, writer::FileWriter},
     record_batch::RecordBatch,
 };
@@ -271,10 +271,9 @@ fn test_dictionary_reconstruction_and_schema_metadata_are_bounded() {
     let mut fields = record.schema().fields().to_vec();
     let metadata = (0..100)
         .map(|i| (format!("key{i}"), "value".repeat(20)))
-        .collect();
+        .collect::<Metadata>();
     fields[4] = Arc::new(fields[4].as_ref().clone().with_metadata(metadata));
-    let schema =
-        Schema::new(fields).with_metadata([(String::from("schema"), "large".repeat(400))].into());
+    let schema = Schema::new(fields).with_metadata([("schema", "large".repeat(400))]);
     assert_reader_bound(
         &RecordBatch::try_new(Arc::new(schema), record.columns().to_vec()).unwrap(),
     );
@@ -516,25 +515,25 @@ fn test_invalid_utf8_reader_error_is_inside_the_admitted_peak() {
 }
 
 #[test]
-fn test_existing_schema_map_capacity_is_not_copied_by_the_reader() {
-    let record = fixture();
-    let schema = record
-        .schema()
-        .as_ref()
-        .clone()
-        .with_metadata([(String::from("key"), String::from("value"))].into());
-    let record = RecordBatch::try_new(Arc::new(schema), record.columns().to_vec()).unwrap();
-    let bytes = encode(&record);
-    let schema = record.schema();
-    let envelope = preflight(&bytes, &schema, 2, &mut || Ok(())).unwrap();
-    let normal = plan(&bytes, &schema, &envelope, &mut || Ok(())).unwrap();
-    let mut spare = std::collections::HashMap::with_capacity(16_384);
-    spare.insert(String::from("key"), String::from("value"));
-    let expected = schema.as_ref().clone().with_metadata(spare);
-    let oversized = plan(&bytes, &expected, &envelope, &mut || Ok(())).unwrap();
-    assert_eq!(normal.reader_bytes, oversized.reader_bytes);
-    assert_eq!(normal.scratch_bytes, oversized.scratch_bytes);
-    assert_reader_bound(&record);
+fn test_single_metadata_pair_covers_the_arrow_reader_allocation() {
+    use datafusion::arrow::ipc::{Schema as IpcSchema, convert};
+
+    let schema = Schema::empty().with_metadata([("key", "value")]);
+    let buffer = convert::IpcSchemaEncoder::new().schema_to_fb(&schema);
+    let ipc_schema = flatbuffers::root::<IpcSchema>(buffer.finished_data()).unwrap();
+    let quote = super::schema::inventory(ipc_schema, &mut || Ok(())).unwrap();
+    let mut decoded = None;
+    let actual = allocation_counter::measure(|| {
+        decoded = Some(convert::try_fb_to_schema(ipc_schema).unwrap());
+    });
+    assert_eq!(decoded, Some(schema));
+    assert!(
+        u64::try_from(actual.bytes_current).unwrap() <= quote.retained,
+        "metadata and schema retained {} bytes, quote was {}",
+        actual.bytes_current,
+        quote.retained
+    );
+    assert!(actual.bytes_max <= quote.retained + quote.work);
 }
 
 #[test]
@@ -542,7 +541,7 @@ fn test_cancellation_reaches_the_additional_metadata_inventory() {
     let record = fixture();
     let metadata = (0..1000)
         .map(|i| (format!("key{i}"), String::from("value")))
-        .collect();
+        .collect::<Metadata>();
     let schema = Arc::new(record.schema().as_ref().clone().with_metadata(metadata));
     let record = RecordBatch::try_new(schema.clone(), record.columns().to_vec()).unwrap();
     let bytes = encode(&record);
@@ -571,7 +570,7 @@ fn test_cancellation_reaches_the_additional_metadata_inventory() {
 fn test_nested_type_error_formatting_has_a_source_derived_workspace() {
     let mut dtype = DataType::Utf8;
     for depth in 0..20 {
-        let metadata = [(String::from("escaped"), "\u{7}".repeat(100))].into();
+        let metadata = [("escaped", "\u{7}".repeat(100))];
         let child = Field::new(format!("level{depth}"), dtype, true).with_metadata(metadata);
         dtype = DataType::Struct(vec![child].into());
     }

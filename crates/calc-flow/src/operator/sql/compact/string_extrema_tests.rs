@@ -20,13 +20,12 @@ fn schema(dtype: &DataType) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(
         vec![
             Field::new("key", DataType::Int64, true),
-            Field::new("value", dtype.clone(), true)
-                .with_metadata([("unit".into(), "text".into())].into()),
+            Field::new("value", dtype.clone(), true).with_metadata([("unit", "text")]),
             Field::new("amount", DataType::Float64, true),
             Field::new("selected", DataType::Boolean, false),
             Field::new("unused", DataType::Utf8, false),
         ],
-        [("origin".into(), "string-extrema".into())].into(),
+        [("origin", "string-extrema")],
     ))
 }
 

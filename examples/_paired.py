@@ -144,7 +144,7 @@ def asof_join() -> tuple[cf.TableExpr, dict[str, pa.Table]]:
         )
         for name in ("a", "b")
     )
-    result = left.stream_asof_join(
+    result = left.asof_join(
         right,
         tolerance=timedelta(microseconds=2),
         limits=cf.AsofStateLimits(100, 1_048_576),

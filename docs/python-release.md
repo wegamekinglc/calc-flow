@@ -82,6 +82,7 @@ On affected PyArrow releases, importing `calc_flow` applies Apache's
 PyArrow releases to read untrusted IPC, Feather, or Parquet files. Calc
 Flow's file connectors and checkpoint readers use Rust. The optional
 Python DataFusion 55 benchmark comparator requires PyArrow 16 or later.
+The Polars 2.2 benchmark comparator requires Python 3.11 or later.
 
 After changing these declarations, regenerate `benchmarks/requirements.lock`
 with the workflow's compile command and review the separately maintained

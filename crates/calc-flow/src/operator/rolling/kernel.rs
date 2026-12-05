@@ -4670,10 +4670,7 @@ impl TypedExtremaState {
             .valid_count
             .checked_add(1)
             .ok_or_else(|| operator_error(node_id, "rolling extrema count overflowed"))?;
-        loop {
-            let Some((_, back)) = self.candidates.back() else {
-                break;
-            };
+        while let Some((_, back)) = self.candidates.back() {
             let ordering = back.total_cmp(value)?;
             let should_remove = if self.descending {
                 ordering != Ordering::Greater

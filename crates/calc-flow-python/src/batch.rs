@@ -657,6 +657,7 @@ fn validate_container(
 mod tests {
     use std::sync::Arc;
 
+    use arrow_pyarrow::{IntoPyArrow, Table};
     use datafusion::arrow::{
         array::{Array, ArrayRef, Int64Array},
         datatypes::{DataType, Field, Schema},
@@ -695,7 +696,7 @@ mod tests {
         });
     }
 
-    fn table() -> (pyo3_arrow::PyTable, ArrayRef) {
+    fn table() -> (Table, ArrayRef) {
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",
@@ -703,10 +704,7 @@ mod tests {
             false,
         )]));
         let batch = RecordBatch::try_new(schema.clone(), vec![values.clone()]).unwrap();
-        (
-            pyo3_arrow::PyTable::try_new(vec![batch], schema).unwrap(),
-            values,
-        )
+        (Table::try_new(vec![batch], schema).unwrap(), values)
     }
 
     #[test]
@@ -785,7 +783,7 @@ mod tests {
             )]));
             let batch = PyBatch::from_pyarrow(
                 py,
-                &pyo3_arrow::PyTable::try_new(Vec::new(), schema.clone())
+                &Table::try_new(Vec::new(), schema.clone())
                     .unwrap()
                     .into_pyarrow(py)
                     .unwrap(),

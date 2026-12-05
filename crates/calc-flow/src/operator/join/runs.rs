@@ -1703,12 +1703,12 @@ impl Prepared {
         let budget = output.budget;
         // Final Arrow measurement includes validity buffers for nullable product columns.
         if let Some(row_bytes) = fixed_output_row_bytes(schema, output.product.is_some()) {
-            let per_chunk = if row_bytes == 0 {
-                budget.max_rows
-            } else {
-                (budget.max_bytes / row_bytes).min(budget.max_rows)
-            }
-            .min(OUTPUT_CHUNK_ROWS);
+            let per_chunk = budget
+                .max_bytes
+                .checked_div(row_bytes)
+                .unwrap_or(budget.max_rows)
+                .min(budget.max_rows)
+                .min(OUTPUT_CHUNK_ROWS);
             if per_chunk == 0 {
                 return Err(
                     OutputChunkErrors::STREAM_JOIN.over_budget_row(row_bytes, budget.max_bytes)

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use datafusion::arrow::{
     array::{
@@ -8,7 +6,7 @@ use datafusion::arrow::{
         PrimitiveArray, RunArray, StringViewArray, StructArray, UnionArray,
     },
     buffer::{Buffer, MutableBuffer},
-    datatypes::{DataType, Field, FieldRef, Int64Type, Schema, UnionFields},
+    datatypes::{DataType, Field, FieldRef, Int64Type, Metadata, Schema, UnionFields},
     record_batch::RecordBatch,
 };
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -107,9 +105,16 @@ fn unary_field(data_type: &DataType) -> Option<&Field> {
     }
 }
 
-fn map_bytes(metadata: &HashMap<String, String>) -> Result<usize> {
-    let table = hash_table_peak::<(String, String)>(metadata.len())?;
-    metadata.iter().try_fold(table, |bytes, (key, value)| {
+fn map_bytes(metadata: &Metadata) -> Result<usize> {
+    let count = metadata.len();
+    let tree = crate::state::arrow_metadata_overhead(count).ok_or_else(overflow)?;
+    // The IPC decoder builds a temporary hash map and sorts its entries.
+    let conversion = sum(&[
+        tree,
+        hash_table_peak::<(String, String)>(count)?,
+        product(vector_peak::<(String, String)>(count)?, 2)?,
+    ])?;
+    metadata.iter().try_fold(conversion, |bytes, (key, value)| {
         sum(&[bytes, key.len(), value.len()])
     })
 }

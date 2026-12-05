@@ -37,7 +37,10 @@ pub(in crate::operator::join::checkpoint_v2) fn decode(
     } = admission;
     let plan = super::inspect(bytes, &expected, rows, verifier, check)?;
     reserve_decode(&plan, &expected, admission)?;
-    let decoded_schema = Arc::new(ipc::convert::fb_to_schema(plan.schema));
+    let decoded_schema = Arc::new(
+        ipc::convert::try_fb_to_schema(plan.schema)
+            .map_err(|_| invalid("V2 IPC schema decoding failed"))?,
+    );
     let mut reader = Reader {
         cursor: framing::Cursor::new(bytes),
         plan: &plan,

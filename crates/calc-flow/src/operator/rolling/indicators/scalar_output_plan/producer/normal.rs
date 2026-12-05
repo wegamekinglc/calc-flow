@@ -15,7 +15,9 @@ mod structures;
 pub(super) fn needed(dtype: &DataType, check: Check<'_>) -> Result<bool> {
     check()?;
     match dtype {
-        DataType::ListView(_) | DataType::LargeListView(_) => Ok(true),
+        DataType::ListView(_) | DataType::LargeListView(_) | DataType::FixedSizeList(..) => {
+            Ok(true)
+        }
         DataType::Struct(fields) => fields.iter().try_fold(false, |yes, field| {
             Ok(yes || needed(field.data_type(), check)?)
         }),
@@ -47,6 +49,7 @@ fn nested(dtype: &DataType, arrays: &[&dyn Array], check: Check<'_>) -> Result<A
         DataType::LargeListView(field) => lists::view::<i64>(arrays, field, check),
         DataType::List(field) => lists::list::<i32>(arrays, field, check),
         DataType::LargeList(field) => lists::list::<i64>(arrays, field, check),
+        DataType::FixedSizeList(..) => super::fixed_concat::concat(arrays, dtype, check),
         _ => composite(dtype, arrays, check),
     }
 }

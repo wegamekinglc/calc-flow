@@ -29,6 +29,7 @@ PartitionContract = TypeAliasType(
 
 CAPABILITY_SCHEMA_VERSION = 5
 
+_STREAM_ASOF_STATE_LAYOUT = 12
 _EXECUTION_MODES = frozenset(("batch", "stream"))
 _OUTPUT_FINALITIES = frozenset(("per_row_final", "group_final_append_only", "unproven"))
 _CHECKPOINT_SUPPORTS = frozenset(("stateless", "checkpointed_stateful", "unproven"))
@@ -1164,7 +1165,7 @@ def runtime_capabilities(
                 requires_watermark=True,
                 checkpoint_support="checkpointed_stateful",
                 state_version=3,
-                state_layouts=(11,),
+                state_layouts=(_STREAM_ASOF_STATE_LAYOUT,),
                 deterministic=True,
                 replay_safe=True,
             ),

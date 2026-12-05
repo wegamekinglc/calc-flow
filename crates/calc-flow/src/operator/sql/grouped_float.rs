@@ -70,8 +70,8 @@ pub(super) fn group_layout(keys: &[super::GroupKey]) -> Option<(Factory, usize)>
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::operator::sql) enum Model {
-    #[serde(rename = "df54_single_linear_memtable_v1")]
-    Df54SingleLinearMemtableV1,
+    #[serde(rename = "df56_single_memtable_v1")]
+    Df56SingleMemtableV1,
 }
 
 pub(super) fn required_config<'de, D: serde::Deserializer<'de>>(
@@ -121,7 +121,7 @@ impl Proof {
                 max_record_rows: u64::try_from(rows).map_err(|error| df_error(name, error))?,
                 config,
                 factory,
-                model: Model::Df54SingleLinearMemtableV1,
+                model: Model::Df56SingleMemtableV1,
             },
             reservation,
         })
@@ -151,21 +151,6 @@ pub(super) fn selected(expression: &AggregateFunctionExpr) -> bool {
             DataType::Float32 | DataType::Float64
         ))
         || super::grouped_sum::selected(expression)
-}
-
-pub(super) fn reset(value: &ScalarValue, name: &str) -> Result<ScalarValue> {
-    match value {
-        ScalarValue::Float32(value) => Ok(ScalarValue::Float32(
-            value.map(|_| f32::from_bits(0x7fc0_0001)),
-        )),
-        ScalarValue::Float64(value) => Ok(ScalarValue::Float64(
-            value.map(|_| f64::from_bits(0x7ff8_0000_0000_0001)),
-        )),
-        _ => Err(df_error(
-            name,
-            "sequential extrema state must be floating point",
-        )),
-    }
 }
 
 pub(super) fn capacity(groups: usize, name: &str) -> Result<usize> {

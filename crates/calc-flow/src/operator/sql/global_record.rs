@@ -117,16 +117,18 @@ fn saved_values<'a>(
 
 fn saved_count(kind: &Kind, values: &[ScalarValue], name: &str) -> Result<u64> {
     match (kind, values) {
-        (_, []) => Ok(0),
+        (_, []) | (Kind::Average, [ScalarValue::UInt64(None), ScalarValue::Float64(None)]) => Ok(0),
         (Kind::Scalar(dtype), [value]) if value.data_type() == *dtype => Ok(0),
         (Kind::Count, [ScalarValue::Int64(Some(count))]) => {
             u64::try_from(*count).map_err(|error| df_error(name, error))
         }
-        (Kind::Average, [ScalarValue::UInt64(Some(count)), ScalarValue::Float64(sum)])
-            if (*count == 0) == sum.is_none() =>
-        {
-            Ok(*count)
-        }
+        (
+            Kind::Average,
+            [
+                ScalarValue::UInt64(Some(count)),
+                ScalarValue::Float64(Some(_)),
+            ],
+        ) if *count > 0 => Ok(*count),
         _ => Err(df_error(name, "global record scalar state is invalid")),
     }
 }

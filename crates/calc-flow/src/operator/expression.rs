@@ -222,6 +222,10 @@ impl ExpressionOperator {
         self.query.text()
     }
 
+    pub(crate) fn validated_query(&self) -> &ValidatedQuery {
+        &self.query
+    }
+
     pub(crate) fn is_simple_projection(&self) -> bool {
         self.query.is_simple_projection()
     }
@@ -659,6 +663,7 @@ impl StreamOperator for ExpressionOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
+        self.query.validate_stream_asof(&self.name)?;
         if ingress != "input" {
             return Err(CalcFlowError::Operator {
                 node_id: self.name.clone(),

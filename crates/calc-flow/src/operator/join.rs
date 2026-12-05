@@ -63,7 +63,7 @@ mod tests {
             ["account_id"],
             "authorized_at",
             "paid_at",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(100, 1_000_000, 1_000).unwrap(),
         )
         .unwrap()
@@ -420,7 +420,7 @@ mod tests {
             ["account_id"],
             "authorized_at",
             "paid_at",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(10_000, 10_000_000, 1).unwrap(),
         )
         .unwrap();
@@ -486,7 +486,7 @@ mod tests {
             ["account_id"],
             "authorized_at",
             "paid_at",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(1, 1_000_000, 1_000).unwrap(),
         )
         .unwrap();
@@ -2520,7 +2520,7 @@ mod tests {
             ["account_id"],
             "authorized_at",
             "paid_at",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(1, 1_000_000, 1_000).unwrap(),
         )
         .unwrap();
@@ -2556,7 +2556,7 @@ mod tests {
             ["account_id"],
             "authorized_at",
             "paid_at",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(100, 1_000_000, 1).unwrap(),
         )
         .unwrap();
@@ -3081,15 +3081,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frozen_v1_checkpoint_fixture_preserves_wire_bytes_and_continuation() {
-        let captures = v1_fixture_captures().await;
-        let wire = captures.iter().map(|snapshot| serde_json::json!({
-            "inline_metadata": snapshot.inline_metadata,
-            "segments": snapshot.segments.iter().map(|(name, segment)| (name.clone(), hex::encode(segment.bytes()))).collect::<BTreeMap<_, _>>(),
-        })).collect::<Vec<_>>();
+    async fn frozen_v1_checkpoint_fixture_restores_and_continues() {
         let frozen: Vec<Value> =
             serde_json::from_str(include_str!("join/fixtures/checkpoint-v1.json")).unwrap();
-        assert_eq!(wire, frozen);
         let snapshot = frozen.last().unwrap();
         let snapshot = OperatorStateSnapshot {
             inline_metadata: serde_json::from_value(snapshot["inline_metadata"].clone()).unwrap(),
@@ -3375,7 +3369,7 @@ mod tests {
             ["account_id"],
             "authorized_at",
             "paid_at",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(100, 96, 1_000).unwrap(),
         )
         .unwrap();

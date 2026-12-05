@@ -4,7 +4,7 @@ use datafusion::arrow::{
         Array, AsArray, BinaryViewArray, FixedSizeListArray, GenericListArray,
         GenericListViewArray, MapArray, RunArray, StringViewArray, StructArray, UnionArray,
     },
-    datatypes::{DataType, Field, Int16Type, Int32Type, Int64Type, RunEndIndexType},
+    datatypes::{DataType, Field, Int16Type, Int32Type, Int64Type, Metadata, RunEndIndexType},
     ipc::{Buffer as IpcBuffer, FieldNode, writer::EncodedData},
     record_batch::RecordBatch,
 };
@@ -276,7 +276,7 @@ fn merge_schema(left: Schema, right: Schema) -> Result<Schema> {
     })
 }
 
-fn map_schema(metadata: &std::collections::HashMap<String, String>) -> Result<Schema> {
+fn map_schema(metadata: &Metadata) -> Result<Schema> {
     let text = metadata.iter().try_fold(0, |total, (key, value)| {
         sum(&[total, key.len(), value.len()])
     })?;

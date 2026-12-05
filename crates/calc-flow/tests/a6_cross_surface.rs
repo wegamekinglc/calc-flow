@@ -35,7 +35,7 @@ const WORKER_MANAGED_ROOT: &str = "CALC_FLOW_A6_CROSS_SURFACE_MANAGED_ROOT";
 const WORKER_SINK_ROOT: &str = "CALC_FLOW_A6_CROSS_SURFACE_SINK_ROOT";
 const WORKER_REPORT: &str = "CALC_FLOW_A6_CROSS_SURFACE_REPORT";
 const WORKER_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
-const WORKER_PROCESS_TIMEOUT: Duration = Duration::from_secs(120);
+const WORKER_PROCESS_TIMEOUT: Duration = Duration::from_mins(2);
 const WORKER_PROCESS_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_LOG_EXCERPT_BYTES: usize = 8 * 1_024;
 
@@ -576,7 +576,7 @@ fn wait_for_worker_blocking(
 #[test]
 #[ignore = "spawned by worker_timeout_terminates_and_reaps_process"]
 fn cross_surface_timeout_probe_worker() {
-    thread::sleep(Duration::from_secs(60));
+    thread::sleep(Duration::from_mins(1));
 }
 
 fn current_test_executable() -> PathBuf {

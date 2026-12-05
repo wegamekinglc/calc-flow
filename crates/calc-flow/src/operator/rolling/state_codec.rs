@@ -7,17 +7,18 @@ use super::{
     Arc, Array, ArrayRef, BTreeMap, Batch, BufferedRow, CalcFlowError, CompiledFrame,
     CompiledRollingSpec, CompiledWindowGroup, Cursor, DataType, DecodedRollingState, Deserialize,
     Deserializer, DictionaryTracker, Digest, EntityRollingState, EwmaAccumulator,
-    ExtremaAccumulator, ExtremaKey, Field, FileReader, FileWriter, Float64Array, HashMap,
-    IpcSchemaEncoder, KeyValue, ROLLING_COLUMNAR_STATE_LAYOUT_VERSION,
-    ROLLING_CUMULATIVE_STATE_LAYOUT_VERSION, ROLLING_EWMA_STATE_LAYOUT_VERSION,
-    ROLLING_INDICATOR_STATE_LAYOUT_VERSION, ROLLING_MACD_STATE_LAYOUT_VERSION, RecordBatch, Result,
-    RollingHistories, RollingKernelPlan, RollingKernelState, RollingMetricsRecorder,
-    RollingSnapshotMetadata, RollingStage, RollingWork, RollingWorkBatch, RowIdentity, ScalarValue,
-    Schema, SchemaRef, SegmentDescriptor, Sha256, StateBudget, StateInventory, StateRowOrderKey,
-    TableBatch, UInt8Array, UInt64Array, Value, WindowState, checkpoint_mismatch, concat_batches,
-    ewma_entity_values, format_error, fresh_windows, history_event_time, internal_error,
-    is_valid_sample, kernel, new_null_array, operator_error, state_format, state_v3,
+    ExtremaAccumulator, ExtremaKey, Field, FileReader, FileWriter, Float64Array, IpcSchemaEncoder,
+    KeyValue, ROLLING_COLUMNAR_STATE_LAYOUT_VERSION, ROLLING_CUMULATIVE_STATE_LAYOUT_VERSION,
+    ROLLING_EWMA_STATE_LAYOUT_VERSION, ROLLING_INDICATOR_STATE_LAYOUT_VERSION,
+    ROLLING_MACD_STATE_LAYOUT_VERSION, RecordBatch, Result, RollingHistories, RollingKernelPlan,
+    RollingKernelState, RollingMetricsRecorder, RollingSnapshotMetadata, RollingStage, RollingWork,
+    RollingWorkBatch, RowIdentity, ScalarValue, Schema, SchemaRef, SegmentDescriptor, Sha256,
+    StateBudget, StateInventory, StateRowOrderKey, TableBatch, UInt8Array, UInt64Array, Value,
+    WindowState, checkpoint_mismatch, concat_batches, ewma_entity_values, format_error,
+    fresh_windows, history_event_time, internal_error, is_valid_sample, kernel, new_null_array,
+    operator_error, state_format, state_v3,
 };
+use datafusion::arrow::datatypes::Metadata;
 use kernel::{StreamKernelUpdate, TypedStreamTransition};
 
 include!("state_codec/fresh_schema.rs");
@@ -95,7 +96,7 @@ pub(super) fn state_schema(
     pipeline_fingerprint: &str,
     operator_id: &str,
 ) -> Schema {
-    let mut metadata = HashMap::from([
+    let mut metadata: BTreeMap<String, String> = BTreeMap::from([
         (
             "calc_flow.state_layout_version".into(),
             compiled.state_layout_version.to_string(),
@@ -411,7 +412,7 @@ fn decode_state_segment_legacy(
 }
 
 pub(super) fn validate_segment_schema_metadata(
-    metadata: &HashMap<String, String>,
+    metadata: &Metadata,
     snapshot: &RollingSnapshotMetadata,
     _compiled: &CompiledRollingSpec,
 ) -> Result<()> {

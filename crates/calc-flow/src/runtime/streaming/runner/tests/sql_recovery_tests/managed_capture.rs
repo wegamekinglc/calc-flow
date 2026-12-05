@@ -123,7 +123,7 @@ fn capture_checkpoint(root: &Path) -> CheckpointRuntimeSpec {
     CheckpointRuntimeSpec::managed(
         ManagedCheckpointRuntime::new(root).unwrap(),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: DEADLINE + DEADLINE + DEADLINE,
             ..StreamRuntimeConfig::default()
         },

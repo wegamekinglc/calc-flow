@@ -1,11 +1,12 @@
 use std::{
     alloc::Layout,
+    collections::BTreeMap,
     sync::{Arc, atomic::AtomicUsize},
 };
 
 use datafusion::arrow::datatypes::{Field, Schema};
 
-use super::scalar_materialization_plan::datatype_clone_requirement;
+use super::{math_requirements::bytes, scalar_materialization_plan::datatype_clone_requirement};
 use crate::{CalcFlowError, Result};
 
 type Check<'a> = &'a mut dyn FnMut() -> Result<()>;
@@ -103,13 +104,11 @@ fn metadata_bytes(metadata: Metadata<'_>) -> Result<u64> {
         })
 }
 fn metadata_table() -> Result<u64> {
-    // std HashMap::from(5) reserves eight buckets; two further inserts fit.
-    let table = Layout::array::<(String, String)>(8).map_err(|_| invalid())?;
-    let padded = table
-        .size()
-        .checked_add(table.align().max(16))
-        .ok_or_else(invalid)?;
-    size(padded.checked_add(8 + 16).ok_or_else(invalid)?)
+    // Arrow owns the map through an Arc. All seven entries fit in one node.
+    add(
+        arc::<BTreeMap<String, String>>()?,
+        bytes::tree_nodes::<String, String>(1)?,
+    )
 }
 fn field_vector_peak(width: usize) -> Result<u64> {
     // state_fields extends its initial three slots, extends three, then pushes two.

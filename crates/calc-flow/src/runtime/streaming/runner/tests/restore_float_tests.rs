@@ -213,7 +213,7 @@ fn checkpoint(
     CheckpointRuntimeSpec::managed(
         ManagedCheckpointRuntime::new(root).unwrap(),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },

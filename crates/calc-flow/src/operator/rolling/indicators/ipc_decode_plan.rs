@@ -60,7 +60,7 @@ fn verify<'a>(
 fn initial(envelope: &IpcEnvelopePlan<'_>, check: Check<'_>) -> Result<DecodePlan> {
     let footer = envelope.footer();
     let schema = schema::inventory(footer.schema().expect("verified schema"), check)?;
-    let metadata = schema::metadata(footer.custom_metadata(), check)?;
+    let metadata = schema::footer_metadata(footer.custom_metadata(), check)?;
     let mut cost = base(envelope, schema, metadata)?;
     cost.scratch_bytes = sum([
         Ok(cost.scratch_bytes),

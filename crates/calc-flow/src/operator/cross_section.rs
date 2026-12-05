@@ -18,7 +18,7 @@ use std::{
 use async_trait::async_trait;
 use datafusion::arrow::{
     array::{ArrayRef, StringArray, UInt8Array, new_null_array},
-    datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
+    datatypes::{DataType, Field, Metadata, Schema, SchemaRef, TimeUnit},
     ipc::{
         convert::IpcSchemaEncoder,
         reader::FileReader,
@@ -1710,7 +1710,7 @@ fn state_arrays(kinds: Vec<u8>, columns: Vec<Vec<ScalarValue>>) -> Result<Vec<Ar
     let mut arrays: Vec<ArrayRef> = vec![Arc::new(UInt8Array::from(kinds))];
     for column in columns {
         arrays.push(
-            ScalarValue::iter_to_array(column.into_iter()).map_err(|error| {
+            ScalarValue::iter_to_array(column).map_err(|error| {
                 state_format(format!("cross-section state array failed: {error}"))
             })?,
         );
@@ -1822,7 +1822,7 @@ fn decode_state_segment(
 }
 
 fn validate_segment_schema_metadata(
-    metadata: &HashMap<String, String>,
+    metadata: &Metadata,
     compiled: &CompiledCrossSectionSpec,
 ) -> Result<()> {
     let expected = [
@@ -5323,10 +5323,7 @@ mod tests {
         assert!(validate_segment_schema_metadata(schema.metadata(), &compiled).is_ok());
 
         let mut metadata = schema.metadata().clone();
-        metadata.insert(
-            "calc_flow.operator_configuration_hash".into(),
-            "b".repeat(64),
-        );
+        metadata.insert("calc_flow.operator_configuration_hash", "b".repeat(64));
         assert!(validate_segment_schema_metadata(&metadata, &compiled).is_err());
 
         let mut metadata = schema.metadata().clone();

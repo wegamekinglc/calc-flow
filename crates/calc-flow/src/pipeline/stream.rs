@@ -137,8 +137,8 @@ impl Default for StreamRuntimeConfig {
     fn default() -> Self {
         Self {
             checkpointing: true,
-            checkpoint_interval: Duration::from_secs(60),
-            checkpoint_timeout: Duration::from_secs(600),
+            checkpoint_interval: Duration::from_mins(1),
+            checkpoint_timeout: Duration::from_mins(10),
             edge_budget: EdgeBudget::default(),
             sql_state_budget: None,
             retained_epochs: 2,
@@ -1006,12 +1006,12 @@ impl PipelineBuilder {
             }
         }
         for (node_id, node) in &self.nodes {
-            validate_stream_node(node_id, &node.operator)?;
             validate_stream_query(
                 node_id,
                 &node.operator,
                 crate::expression::default_function_registry(),
             )?;
+            validate_stream_node(node_id, &node.operator)?;
         }
         let graph = compile_graph(&self, "stream", udfs)?;
         validate_snapshot_nodes(&self, requirements, &graph.external_outputs)?;
@@ -1198,8 +1198,8 @@ fn validate_stream_node(node_id: &str, operator: &NodeOperator) -> Result<()> {
     }
 }
 
-/// Rejects read-only stream queries that call volatile or wall-clock
-/// built-in functions.
+/// Rejects native batch ASOF joins and queries that call volatile or wall-clock
+/// built-in functions in stream graphs.
 ///
 /// The expression and SQL operators report deterministic, replay-safe
 /// lifecycles; that claim only holds when every function a stream query can
@@ -1211,12 +1211,13 @@ pub(crate) fn validate_stream_query(
     registry: &impl datafusion::execution::FunctionRegistry,
 ) -> Result<()> {
     let query = match operator {
-        NodeOperator::Expression(operator) => operator.query_text(),
-        NodeOperator::Sql(operator) => operator.query_text(),
-        NodeOperator::SnapshotSql(operator) => operator.query_text(),
+        NodeOperator::Expression(operator) => operator.validated_query(),
+        NodeOperator::Sql(operator) => operator.validated_query(),
+        NodeOperator::SnapshotSql(operator) => operator.validated_query(),
         _ => return Ok(()),
     };
-    crate::expression::validate_no_volatile_functions(node_id, query, registry)
+    query.validate_stream_asof(node_id)?;
+    crate::expression::validate_no_volatile_functions(node_id, query.text(), registry)
 }
 
 fn validate_deterministic_udfs(

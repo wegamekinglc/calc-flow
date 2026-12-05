@@ -74,7 +74,7 @@ async def wait_for_watermarks(job: cf.StreamingJob, micros: int) -> None:
 
 
 async def main() -> None:
-    matched = source("trades").stream_asof_join(
+    matched = source("trades").asof_join(
         source("quotes"),
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(100_000, 64 * 1024 * 1024),

@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) const TARGET_DURATION: Duration = Duration::from_secs(1_200);
+pub(super) const TARGET_DURATION: Duration = Duration::from_mins(20);
 
 pub(super) const SOAK_WINDOW_MICROS: i64 = 1;
 
@@ -55,17 +55,17 @@ pub(super) const CHECKPOINT_SOAK_REPORT_LIMIT: u64 = 1 << 20;
 
 pub(super) const CHECKPOINT_SOAK_CADENCE_TOLERANCE: Duration = Duration::from_secs(3);
 
-pub(super) const MAX_CHECKPOINT_SOAK_RESTART_GAP: Duration = Duration::from_secs(60);
+pub(super) const MAX_CHECKPOINT_SOAK_RESTART_GAP: Duration = Duration::from_mins(1);
 
-pub(super) const MAX_CHECKPOINT_SOAK_CHILD_PREFLIGHT: Duration = Duration::from_secs(60);
+pub(super) const MAX_CHECKPOINT_SOAK_CHILD_PREFLIGHT: Duration = Duration::from_mins(1);
 
 pub(super) const CHECKPOINT_SOAK_CANCEL_ALIGNMENT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) const CHECKPOINT_SOAK_PROCESS_OVERHEAD_BUDGET: Duration = Duration::from_secs(10);
 
-pub(super) const CHECKPOINT_SOAK_SMOKE_GENERATION_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const CHECKPOINT_SOAK_SMOKE_GENERATION_TIMEOUT: Duration = Duration::from_mins(5);
 
-pub(super) const CHECKPOINT_SOAK_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const CHECKPOINT_SOAK_SETTLE_TIMEOUT: Duration = Duration::from_mins(1);
 
 pub(super) const CHECKPOINT_SOAK_CHECKPOINT_TIMEOUT_MILLIS: u64 = 10_000;
 

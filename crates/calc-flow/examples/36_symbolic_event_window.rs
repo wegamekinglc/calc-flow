@@ -136,7 +136,7 @@ fn check_schema_and_rows(minute: &[Batch]) -> ExampleResult {
 fn window_operator(
     schema: calc_flow::arrow::datatypes::SchemaRef,
 ) -> calc_flow::Result<WindowAggregateOperator> {
-    let spec = WindowSpec::tumbling("ts", Duration::from_secs(60))?
+    let spec = WindowSpec::tumbling("ts", Duration::from_mins(1))?
         .group_by(["symbol"])?
         .aggregate(AggregateFunction::Count, "trade_id", "trade_count")?
         .aggregate(AggregateFunction::Sum, "quantity", "volume")?

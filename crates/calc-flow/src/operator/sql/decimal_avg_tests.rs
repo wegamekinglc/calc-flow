@@ -307,10 +307,43 @@ async fn avg_overflow(value: &ScalarValue, native: bool, grouped: bool) {
 
 #[tokio::test]
 async fn test_sql_incremental_decimal_avg_precision_errors_preserve_checkpoint() {
-    for value in maximum_decimals() {
+    // Decimal256 is already the widest intermediate. Scaling this value by
+    // four decimal places before division still raises a DataFusion AVG error.
+    let value = ScalarValue::Decimal256(Some("9".repeat(76).parse().unwrap()), 76, 0);
+    for native in [false, true] {
+        avg_overflow(&value, native, false).await;
+        avg_overflow(&value, native, true).await;
+    }
+}
+
+#[tokio::test]
+async fn test_sql_incremental_decimal_avg_widened_maximums_restore_and_continue() {
+    // DataFusion 56 widens both the intermediate sum and the AVG result as
+    // needed. Values that fit narrower input types now produce an average.
+    for value in maximum_decimals()
+        .into_iter()
+        .filter(|value| !matches!(value, ScalarValue::Decimal256(..)))
+    {
         for native in [false, true] {
-            avg_overflow(&value, native, false).await;
-            avg_overflow(&value, native, true).await;
+            let initial = decimal_batch(&value, &[0, 1], &[Some(0), None], native);
+            let maximum = repeated_decimal(&value, native, 1);
+            let next = decimal_batch(&value, &[0, 1], &[Some(-1), None], native);
+            let prefix = [initial, maximum, next.clone()];
+            for query in ["SELECT AVG(value) AS mean FROM events", AVG_QUERY] {
+                let mut operator = assert_prefix_oracle(query, &prefix[..2], true).await;
+                let snapshot = operator.checkpoint(Epoch::INITIAL).unwrap();
+                let mut restored = operator.clone();
+                StreamOperator::restore(&mut restored, &snapshot).unwrap();
+                let job = StreamJobContext::new(
+                    1,
+                    "widened_avg",
+                    JsonMap::new(),
+                    None,
+                    CancellationToken::new(),
+                );
+                let context = StreamOperatorContext::new(&job, "totals", None);
+                avg_output(query, &mut restored, &next, &prefix, &context).await;
+            }
         }
     }
 }

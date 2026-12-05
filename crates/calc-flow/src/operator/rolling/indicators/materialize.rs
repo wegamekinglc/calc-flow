@@ -95,13 +95,12 @@ mod tests {
         },
         common::ScalarValue,
     };
-    use std::{collections::HashMap, sync::Arc};
+    use std::sync::Arc;
 
     #[test]
     fn test_null_offset_nested_scalar_keeps_shared_backing_and_child_metadata() {
         let field = Arc::new(
-            Field::new("closing value", DataType::Float64, true)
-                .with_metadata(HashMap::from([("unit".into(), "USD".into())])),
+            Field::new("closing value", DataType::Float64, true).with_metadata([("unit", "USD")]),
         );
         let source = FixedSizeListArray::new(
             field,

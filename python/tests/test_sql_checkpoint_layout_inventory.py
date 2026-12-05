@@ -114,7 +114,7 @@ def _capture(
         segments[handle["object_id"]] = payload
     control = json.loads(segments["control"])
     assert control["state_layout"] == entry["inline_metadata"]["state_layout"]
-    assert control["datafusion_version"] == "55.0.0"
+    assert control["datafusion_version"] == "56.0.0"
     return control, actual
 
 

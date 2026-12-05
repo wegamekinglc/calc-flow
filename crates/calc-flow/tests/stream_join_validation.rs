@@ -392,11 +392,7 @@ fn typed_spec() -> StreamJoinSpec {
         ["account_id"],
         "authorized_at",
         "paid_at",
-        JoinTimeBounds::new(
-            Duration::from_micros(300_000_000),
-            Duration::from_micros(30_000_000),
-        )
-        .unwrap(),
+        JoinTimeBounds::new(Duration::from_mins(5), Duration::from_secs(30)).unwrap(),
         JoinStateLimits::new(100_000, 134_217_728, 1_000_000).unwrap(),
     )
     .unwrap()
@@ -656,7 +652,7 @@ async fn drive_join(
             ["key"],
             "ts",
             "ts",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(100_000, 134_217_728, 1_000_000).unwrap(),
         )
         .unwrap(),

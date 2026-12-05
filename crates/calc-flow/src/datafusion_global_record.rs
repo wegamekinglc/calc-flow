@@ -3,8 +3,8 @@ use datafusion::{
     arrow::datatypes::DataType,
     datasource::memory::DataSourceExec,
     physical_plan::{
-        ExecutionPlan, ExecutionPlanProperties, InputOrderMode,
-        aggregates::{AggregateExec, AggregateMode},
+        ExecutionPlan, ExecutionPlanProperties,
+        aggregates::{AggregateExec, AggregateMode, GroupClusteringMode},
         filter::FilterExec,
     },
 };
@@ -83,7 +83,7 @@ fn inspect_node(
 
 fn scalar_aggregate(aggregate: &AggregateExec) -> bool {
     *aggregate.mode() == AggregateMode::Single
-        && *aggregate.input_order_mode() == InputOrderMode::Linear
+        && *aggregate.group_clustering_mode() == GroupClusteringMode::None
         && scalar_shape(aggregate)
 }
 

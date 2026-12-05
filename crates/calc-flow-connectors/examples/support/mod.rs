@@ -187,7 +187,7 @@ pub async fn execute(
     continuous: bool,
     expected: DeliveryGuarantee,
 ) -> ExampleResult<JobStatus> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
     let runner = project_runner(root, source, sink, registry)?;
     let (job, cleanup) = start_before(runner, deadline).await?;
     let result = wait_before(&job, deadline, continuous).await;

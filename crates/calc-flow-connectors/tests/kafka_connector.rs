@@ -47,9 +47,7 @@ fn sink_options() -> BTreeMap<String, Value> {
 }
 
 fn containers_enabled() -> bool {
-    std::env::var("CALC_FLOW_CONNECTOR_CONTAINERS")
-        .map(|value| value == "1")
-        .unwrap_or(false)
+    std::env::var("CALC_FLOW_CONNECTOR_CONTAINERS").is_ok_and(|value| value == "1")
 }
 
 fn bootstrap() -> String {
@@ -932,7 +930,7 @@ async fn start_checkpointed_kafka_project(
     )
     .unwrap()
     .with_runtime_config(StreamRuntimeConfig {
-        checkpoint_interval: Duration::from_secs(3600),
+        checkpoint_interval: Duration::from_hours(1),
         ..StreamRuntimeConfig::default()
     })
     .unwrap()

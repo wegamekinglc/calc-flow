@@ -25,12 +25,9 @@ fn input_schema() -> SchemaRef {
             ),
             Field::new("symbol", DataType::Utf8, false),
             Field::new("sequence", DataType::UInt64, false),
-            Field::new("price", DataType::Float64, true)
-                .with_metadata([("units".into(), "USD".into())].into_iter().collect()),
+            Field::new("price", DataType::Float64, true).with_metadata([("units", "USD")]),
         ],
-        [("origin".into(), "a13-dual-ingress".into())]
-            .into_iter()
-            .collect(),
+        [("origin", "a13-dual-ingress")],
     ))
 }
 

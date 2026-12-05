@@ -8,7 +8,7 @@ interpreter.
 
 ## Install
 
-Use Rust 1.94.0 or newer. This checkout's shared version is `2026.12.1`.
+Use Rust 1.95.0 or newer. This checkout's shared version is `2026.12.1`.
 
 ### Use the current source checkout
 
@@ -28,17 +28,9 @@ is the repository checkout beside the application directory.
 [dependencies]
 calc-flow = { path = "../calc-flow/crates/calc-flow" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-
-[patch.crates-io]
-arrow-ipc = { path = "../calc-flow/vendor/arrow-ipc" }
-parquet = { path = "../calc-flow/vendor/parquet" }
 ```
 
-The dependency crate's workspace patches do not propagate to an external
-application. These two Arrow overrides match the repository's public consumer
-fixture in `crates/calc-flow/tests/relational-consumer/Cargo.toml` and retain
-the checkout's selected dependency implementations. Use the calculation below
-as the application's `src/main.rs`.
+Use the calculation below as the application's `src/main.rs`.
 
 ### Use a published registry version
 

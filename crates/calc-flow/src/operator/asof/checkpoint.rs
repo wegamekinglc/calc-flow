@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use validation::{validate_counters, validate_progress};
 
+const LAYOUT_VERSION: u32 = 12;
+const ACCOUNTING_VERSION: u32 = 12;
+const ROW_ENCODING: &str = "arrow-columnar-60.2.0";
+
 pub(super) struct DecodedSnapshot {
     state: ColumnarState,
     metrics: StreamAsofJoinStatus,
@@ -61,9 +65,9 @@ impl StreamAsofJoinOperator {
         let metadata = Metadata {
             kind: "stream_asof_join",
             state_version: 3,
-            layout_version: 11,
-            accounting_version: 11,
-            row_encoding: "arrow-columnar-59.2.0",
+            layout_version: LAYOUT_VERSION,
+            accounting_version: ACCOUNTING_VERSION,
+            row_encoding: ROW_ENCODING,
             fingerprint: &self.fingerprint,
             epoch: epoch.as_u64(),
             terminal: self.terminal,
@@ -168,8 +172,9 @@ impl StreamAsofJoinOperator {
     fn validate_metadata(&self, metadata: &Metadata<'_>) -> Result<()> {
         if metadata.kind != "stream_asof_join"
             || metadata.state_version != 3
-            || (metadata.layout_version, metadata.accounting_version) != (11, 11)
-            || metadata.row_encoding != "arrow-columnar-59.2.0"
+            || metadata.layout_version != LAYOUT_VERSION
+            || metadata.accounting_version != ACCOUNTING_VERSION
+            || metadata.row_encoding != ROW_ENCODING
             || metadata.fingerprint != self.fingerprint
         {
             return Err(mismatch(

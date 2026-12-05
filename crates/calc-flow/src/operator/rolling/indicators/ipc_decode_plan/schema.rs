@@ -93,18 +93,41 @@ fn type_storage(field: ipc::Field<'_>) -> Result<u64> {
     )
 }
 type Pairs<'a> = flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<ipc::KeyValue<'a>>>;
-pub(super) fn metadata(pairs: Option<Pairs<'_>>, check: Check<'_>) -> Result<SchemaCost> {
+fn metadata(pairs: Option<Pairs<'_>>, check: Check<'_>) -> Result<SchemaCost> {
     let len = pairs.map_or(0, |pairs| pairs.len());
-    let table = hash::<(String, String)>(size(len)?)?;
-    let mut cost = SchemaCost {
-        retained: table,
-        work: mul(table, 2)?,
+    let overhead = crate::state::arrow_metadata_overhead(len)
+        .ok_or_else(|| super::invalid("metadata allocation overflow"))?;
+    // Arrow reads through a temporary HashMap and sorts the entries before
+    // constructing the shared B-tree that the schema retains.
+    let len = size(len)?;
+    let work = add(
+        mul(hash::<(String, String)>(len)?, 2)?,
+        grow::<(String, String)>(len)?,
+    )?;
+    metadata_cost(pairs, size(overhead)?, work, check)
+}
+pub(super) fn footer_metadata(pairs: Option<Pairs<'_>>, check: Check<'_>) -> Result<SchemaCost> {
+    let len = size(pairs.map_or(0, |pairs| pairs.len()))?;
+    let table = hash::<(String, String)>(len)?;
+    metadata_cost(pairs, table, mul(table, 2)?, check)
+}
+fn metadata_cost(
+    pairs: Option<Pairs<'_>>,
+    retained: u64,
+    work: u64,
+    check: Check<'_>,
+) -> Result<SchemaCost> {
+    let retained = pairs
+        .into_iter()
+        .flatten()
+        .try_fold(retained, |bytes, pair| {
+            sum([Ok(bytes), pair_strings(pair, check)])
+        })?;
+    Ok(SchemaCost {
+        retained,
+        work,
         flattened: 0,
-    };
-    for pair in pairs.into_iter().flatten() {
-        cost.retained = sum([Ok(cost.retained), pair_strings(pair, check)])?;
-    }
-    Ok(cost)
+    })
 }
 fn pair_strings(pair: ipc::KeyValue<'_>, check: Check<'_>) -> Result<u64> {
     check()?;

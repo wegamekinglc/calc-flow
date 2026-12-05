@@ -70,9 +70,7 @@ impl calc_flow::SecretResolver for PassUrl {
 }
 
 fn containers_enabled() -> bool {
-    std::env::var("CALC_FLOW_CONNECTOR_CONTAINERS")
-        .map(|value| value == "1")
-        .unwrap_or(false)
+    std::env::var("CALC_FLOW_CONNECTOR_CONTAINERS").is_ok_and(|value| value == "1")
 }
 
 fn connection_url() -> String {

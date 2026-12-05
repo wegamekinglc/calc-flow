@@ -215,17 +215,17 @@ pub(super) fn identity_schema(large_sequence: bool) -> SchemaRef {
 
 fn ipc_schema_charge(schema: &SchemaRef) -> usize {
     let fields = schema.fields().iter().fold(256usize, |total, field| {
-        total.saturating_add(field.size()).saturating_add(192)
+        let metadata = crate::state::arrow_metadata_overhead(field.metadata().len());
+        total
+            .saturating_add(field.size())
+            .saturating_add(192)
+            .saturating_add(metadata.unwrap_or(usize::MAX))
     });
-    schema
-        .metadata()
-        .iter()
-        .fold(fields, |total, (key, value)| {
-            total
-                .saturating_add(key.len())
-                .saturating_add(value.len())
-                .saturating_add(64)
-        })
+    let metadata = crate::state::arrow_metadata_overhead(schema.metadata().len());
+    schema.metadata().iter().fold(
+        fields.saturating_add(metadata.unwrap_or(usize::MAX)),
+        |total, (key, value)| total.saturating_add(key.len()).saturating_add(value.len()),
+    )
 }
 
 pub(super) fn logical_array_charge(array: &ArrayRef) -> usize {

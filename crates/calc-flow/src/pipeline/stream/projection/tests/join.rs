@@ -203,7 +203,7 @@ fn fused_join_preserves_the_declared_consumer_schema() {
             Field::new("sequence", DataType::UInt64, false),
             Field::new("value", DataType::Float64, false),
         ],
-        [("unit".into(), "USD".into())].into(),
+        [("unit", "USD")],
     ));
     let NodeOperator::Expression(expression) = &mut graph.nodes.get_mut("result").unwrap().operator
     else {

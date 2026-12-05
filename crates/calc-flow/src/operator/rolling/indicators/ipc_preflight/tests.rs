@@ -217,7 +217,7 @@ fn test_preflight_rejects_forged_rows_nodes_and_buffer_extents_before_arrays() {
         (row_offset, i64::MAX, "rows"),
         (node_offset, i64::MAX, "node rows"),
         (buffer_offset + 8, i64::MAX, "buffer length"),
-        (buffer_offset + 16, 0, "buffer length, overlap or alignment"),
+        (buffer_offset + 16, 1, "buffer length, overlap or alignment"),
     ] {
         let mut corrupted = bytes.clone();
         corrupted[offset..offset + 8].copy_from_slice(&value.to_le_bytes());

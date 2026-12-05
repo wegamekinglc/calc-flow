@@ -225,7 +225,7 @@ def _asof_stream_output(table: pa.Table | None, quotes, batch_rows: int):
         event_time="event_time",
         sequence_by=("sequence",),
     )
-    joined = tables.stream_asof_join(
+    joined = tables.asof_join(
         quotes,
         reference,
         tolerance=timedelta(),

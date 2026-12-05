@@ -25,7 +25,7 @@ fn spec() -> StreamJoinSpec {
         ["account_id"],
         "ts",
         "ts",
-        JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+        JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
         JoinStateLimits::new(100_000, 134_217_728, 1_000_000).unwrap(),
     )
     .unwrap()
@@ -563,7 +563,7 @@ fn limited_operator(rows: u64) -> StreamJoinOperator {
             ["account_id"],
             "ts",
             "ts",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
             JoinStateLimits::new(rows, 134_217_728, 1_000_000).unwrap(),
         )
         .unwrap(),

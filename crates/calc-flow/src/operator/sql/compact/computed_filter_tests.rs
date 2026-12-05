@@ -82,13 +82,36 @@ async fn test_computed_filter_error_order_matches_dataframe_execution() {
     let dtype = DataType::Float64;
     let job = job();
     let context = StreamOperatorContext::new(&job, "float_extrema", None);
-    for query in [
-        "SELECT SUM(CAST(100 / (key - 2) AS DOUBLE)) FILTER (WHERE key <> 2) AS total FROM events",
-        "SELECT SUM(CAST(100 / (key - 2) AS DECIMAL(20, 0))) FILTER (WHERE key <> 2) AS total FROM events",
-        "SELECT key, SUM(CAST(100 / (key - 2) AS DOUBLE)) FILTER (WHERE key <> 2) AS total FROM events GROUP BY key",
-        "SELECT key, SUM(value) FILTER (WHERE 100 / (key - 2) > 0) AS total FROM events WHERE key <> 2 GROUP BY key",
-        "SELECT SUM(value) FILTER (WHERE 100 / (key - 2) > 0) AS total FROM events",
-        "SELECT SUM(value) FILTER (WHERE CASE WHEN key = 2 THEN FALSE ELSE 100 / (key - 2) > 0 END) AS total FROM events",
+    for (query, compact) in [
+        (
+            "SELECT SUM(CAST(100 / (key - 2) AS DOUBLE)) FILTER (WHERE key <> 2) AS total FROM events",
+            true,
+        ),
+        (
+            "SELECT SUM(CAST(100 / (key - 2) AS DECIMAL(20, 0))) FILTER (WHERE key <> 2) AS total FROM events",
+            true,
+        ),
+        (
+            "SELECT key, SUM(CAST(100 / (key - 2) AS DOUBLE)) FILTER (WHERE key <> 2) AS total FROM events GROUP BY key",
+            true,
+        ),
+        (
+            "SELECT key, SUM(CAST(100 / (key - 2) AS DOUBLE)) FILTER (WHERE key > 2) AS total FROM events GROUP BY key",
+            true,
+        ),
+        (
+            "SELECT key, SUM(value) FILTER (WHERE 100 / (key - 2) > 0) AS total FROM events WHERE key <> 2 GROUP BY key",
+            true,
+        ),
+        (
+            "SELECT SUM(value) FILTER (WHERE 100 / (key - 2) > 0) AS total FROM events",
+            true,
+        ),
+        // Fallible CASE filters use DataFusion to preserve short-circuit behavior.
+        (
+            "SELECT SUM(value) FILTER (WHERE CASE WHEN key = 2 THEN FALSE ELSE 100 / (key - 2) > 0 END) AS total FROM events",
+            false,
+        ),
     ] {
         let incoming = post_input(&dtype, &[vec![Some(ONE); 2]], 0);
         let expected = DataFusionRuntime::new(DataFusionConfig::default())
@@ -115,7 +138,7 @@ async fn test_computed_filter_error_order_matches_dataframe_execution() {
                 expected.table_payload().unwrap().schema()
             );
             assert_eq!(actual.metadata(), expected.metadata());
-            assert!(state.incremental.is_some(), "{query}");
+            assert_eq!(state.incremental.is_some(), compact, "{query}");
         } else {
             assert!(collector.drain("output").is_empty());
         }

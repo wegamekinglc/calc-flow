@@ -3,8 +3,8 @@
 use datafusion::sql::{
     parser::Statement as DFStatement,
     sqlparser::ast::{
-        Expr, GroupByExpr, Ident, LimitClause, OrderByExpr, OrderByKind, Query, Select, SelectItem,
-        SetExpr, Statement, Value,
+        Expr, GroupByExpr, Ident, LimitClause, OrderByExpr, OrderByKind, OrderBySort, Query,
+        Select, SelectItem, SetExpr, Statement, Value,
     },
 };
 
@@ -42,6 +42,7 @@ impl Proof {
 
 pub(super) struct SqlFacts {
     pub aggregate: bool,
+    pub native_asof: bool,
     pub proof: Proof,
     pub ordering: QueryOrderingFacts,
 }
@@ -55,6 +56,7 @@ pub(super) fn inspect(
     let aggregate = validated.has_stream_aggregate();
     let mut result = SqlFacts {
         aggregate,
+        native_asof: validated.has_native_asof(),
         proof: Proof::Unknown,
         ordering: QueryOrderingFacts::default(),
     };
@@ -260,7 +262,11 @@ fn order_key(key: &OrderByExpr, fields: &[crate::ArrowFieldSpec]) -> Option<Quer
     if key.with_fill.is_some() || !fields.iter().any(|field| field.name == name.value) {
         return None;
     }
-    let ascending = key.options.asc.unwrap_or(true);
+    let ascending = match key.options.sort {
+        None | Some(OrderBySort::Asc) => true,
+        Some(OrderBySort::Desc) => false,
+        Some(OrderBySort::Using(_)) => return None,
+    };
     Some(QuerySortKey {
         field: name.value.clone(),
         direction: if ascending {

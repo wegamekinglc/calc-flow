@@ -362,7 +362,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        rows.sort_unstable_by_key(|row| row.0);
         rows
     }
 

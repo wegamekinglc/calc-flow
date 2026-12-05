@@ -27,7 +27,7 @@ use crate::{
 
 const MAX_SINK_PRECOMMIT_BYTES: usize = 64 * 1024;
 const SINK_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const SINK_RECOVERY_TIMEOUT: Duration = Duration::from_secs(600);
+const SINK_RECOVERY_TIMEOUT: Duration = Duration::from_mins(10);
 
 #[derive(Clone, Copy)]
 enum LifecycleWaitError {

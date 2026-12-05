@@ -169,13 +169,14 @@ See [stream sessions](python-api.md#stream-sessions).
 
 ### Bounded backward ASOF Join
 
-`cf.table.stream_asof_join` and `TableExpr.stream_asof_join` declare a native
-backward bounded match in batch or stream mode with required `tolerance` and `limits`, plus optional `keys`,
-`late_policy`, and `prefixes`. Exact non-null event time and sequence are
-inherited from each operand. The result preserves every accepted left row and
-makes right fields nullable; final output waits for strict progress on both
-inputs. See the [Python entry points](python-api.md#bounded-backward-asof-join)
-and [ASOF contract](asof-join-guide.md).
+`cf.table.asof_join` and `TableExpr.asof_join` declare a bounded backward match
+in batch or stream mode with required `tolerance` and `limits` and optional
+`keys`, `late_policy`, and `prefixes`. Exact non-null event time and sequence
+are inherited from each operand. The result preserves every accepted left row
+and makes right fields nullable. In stream mode, final output waits for strict
+progress on both inputs. See the
+[Python entry points](python-api.md#bounded-backward-asof-join) and
+[ASOF contract](asof-join-guide.md).
 
 ### Batch
 
@@ -199,7 +200,7 @@ and [ASOF contract](asof-join-guide.md).
 - `stream_join(name, *, left_schema, right_schema, left_keys, right_keys,
   left_event_time, right_event_time, bounds, limits, left_prefix="left",
   right_prefix="right")`;
-- `stream_asof_join(name, *, left_schema, right_schema, spec)` with immutable
+- `asof_join(name, *, left_schema, right_schema, spec)` with immutable
   `AsofJoinSpec`, `AsofJoinSide`, and `AsofStateLimits`;
 - `connect(source_node, target_node, *, source_port="output",
   target_port="input")`;

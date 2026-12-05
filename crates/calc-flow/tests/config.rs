@@ -1077,8 +1077,8 @@ fn stream_join_node(id: &str, key_type: &str) -> NodeSpec {
                 "authorized_at",
                 "paid_at",
                 calc_flow::JoinTimeBounds::new(
-                    std::time::Duration::from_secs(300),
-                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_mins(5),
+                    std::time::Duration::from_mins(1),
                 )
                 .unwrap(),
                 calc_flow::JoinStateLimits::new(100, 1_000_000, 1_000).unwrap(),

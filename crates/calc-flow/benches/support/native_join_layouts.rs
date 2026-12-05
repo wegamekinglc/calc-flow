@@ -42,7 +42,7 @@ fn join_operator() -> StreamJoinOperator {
         ["account_id"],
         "ts",
         "ts",
-        JoinTimeBounds::new(Duration::from_secs(300), Duration::from_secs(60)).unwrap(),
+        JoinTimeBounds::new(Duration::from_mins(5), Duration::from_mins(1)).unwrap(),
         JoinStateLimits::new(1_000, 1 << 24, 10_000).unwrap(),
     )
     .unwrap();

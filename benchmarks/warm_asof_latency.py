@@ -84,7 +84,7 @@ def _query() -> cf.TableExpr:
         )
         for name in ("left", "right")
     )
-    return left.stream_asof_join(
+    return left.asof_join(
         right,
         tolerance=timedelta(microseconds=2),
         limits=cf.AsofStateLimits(32, 8 << 20),

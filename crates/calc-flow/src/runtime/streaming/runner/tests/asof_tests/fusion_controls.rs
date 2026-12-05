@@ -474,7 +474,7 @@ async fn a13_whole_job_owner_drop_awaits_source_close_and_transactional_sink_rea
             spec,
             ManagedCheckpointRuntime::new(directory.path()).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: Duration::from_secs(3_600),
+                checkpoint_interval: Duration::from_hours(1),
                 checkpoint_timeout: Duration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },

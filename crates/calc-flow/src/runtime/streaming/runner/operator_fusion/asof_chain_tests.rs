@@ -33,12 +33,9 @@ fn input_schema() -> SchemaRef {
             ),
             Field::new("symbol", DataType::Utf8, false),
             Field::new("sequence", DataType::UInt64, false),
-            Field::new("price", DataType::Float64, true)
-                .with_metadata([("units".into(), "USD".into())].into_iter().collect()),
+            Field::new("price", DataType::Float64, true).with_metadata([("units", "USD")]),
         ],
-        [("origin".into(), "a13-dual-ingress".into())]
-            .into_iter()
-            .collect(),
+        [("origin", "a13-dual-ingress")],
     ))
 }
 
@@ -517,13 +514,11 @@ fn assert_data_and_logical_traffic(observed: &TrafficObservation, two_selects: b
     let fields = if two_selects {
         vec![
             Field::new("row_id", DataType::UInt64, false),
-            Field::new("final_price", DataType::Float64, true)
-                .with_metadata([("units".into(), "USD".into())].into_iter().collect()),
+            Field::new("final_price", DataType::Float64, true).with_metadata([("units", "USD")]),
         ]
     } else {
         vec![
-            Field::new("quote", DataType::Float64, true)
-                .with_metadata([("units".into(), "USD".into())].into_iter().collect()),
+            Field::new("quote", DataType::Float64, true).with_metadata([("units", "USD")]),
             Field::new("id", DataType::UInt64, false),
         ]
     };

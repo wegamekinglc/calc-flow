@@ -281,12 +281,18 @@ pub(super) fn sort_key(
     key: &datafusion::sql::sqlparser::ast::OrderByExpr,
     alias: &str,
 ) -> Result<crate::SortKey> {
+    use datafusion::sql::sqlparser::ast::OrderBySort;
+
     use crate::{NullPlacement, SortDirection, SortKey};
     if key.with_fill.is_some() {
         return Err(error("WITH FILL unsupported"));
     }
     let column = key_column(&key.expr, alias)?;
-    let asc = key.options.asc.unwrap_or(true);
+    let asc = match key.options.sort {
+        None | Some(OrderBySort::Asc) => true,
+        Some(OrderBySort::Desc) => false,
+        Some(OrderBySort::Using(_)) => return Err(error("ORDER BY USING unsupported")),
+    };
     SortKey::new(
         &column,
         if asc {

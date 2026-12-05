@@ -152,7 +152,7 @@ async fn runner(root: &Path, url: &Url, source: ReplaySource) -> StreamingRunner
     )
     .unwrap()
     .with_runtime_config(StreamRuntimeConfig {
-        checkpoint_interval: Duration::from_secs(3600),
+        checkpoint_interval: Duration::from_hours(1),
         ..StreamRuntimeConfig::default()
     })
     .unwrap()

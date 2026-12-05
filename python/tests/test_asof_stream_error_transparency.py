@@ -84,7 +84,7 @@ def _source(name: str, schema: pa.Schema) -> cf.TableExpr:
 
 
 def _joined(limits: cf.AsofStateLimits) -> cf.TableExpr:
-    return _source("facts", SCHEMA).stream_asof_join(
+    return _source("facts", SCHEMA).asof_join(
         _source("dims", DIM_SCHEMA),
         tolerance=TOLERANCE,
         limits=limits,

@@ -48,7 +48,7 @@ def _rows(
 
 
 def _joined(tolerance: int = 10, *, late_policy: str = "error") -> cf.TableExpr:
-    return _source("trades").stream_asof_join(
+    return _source("trades").asof_join(
         _source("quotes"),
         tolerance=timedelta(microseconds=tolerance),
         limits=cf.AsofStateLimits(1_000, 8_000_000),
@@ -316,7 +316,7 @@ def test_asof_runtime_identity_and_late_errors_are_structured(values, reason) ->
 
 
 def test_asof_chain_and_sql_execute_natively_with_three_logical_inputs() -> None:
-    chained = _joined().stream_asof_join(
+    chained = _joined().asof_join(
         _source("reference"),
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(1_000, 8_000_000),
@@ -365,7 +365,7 @@ def test_inner_to_asof_executes_complete_composite_identity_in_arrival_disorder(
     None
 ):
     inner = _inner(_source("trades"), _source("quotes"), ordered=True)
-    asof = inner.stream_asof_join(
+    asof = inner.asof_join(
         _source("reference"),
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(1_000, 8_000_000),
@@ -466,7 +466,7 @@ def test_asof_source_rejects_null_identity_before_operator_admission() -> None:
 
 
 def test_asof_state_limit_error_is_explicit_and_emits_no_wrong_match() -> None:
-    result = _source("trades").stream_asof_join(
+    result = _source("trades").asof_join(
         _source("quotes"),
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(1, 8_000_000),
@@ -607,7 +607,7 @@ def test_asof_accepts_row_local_inputs_and_explicit_derived_key_override() -> No
     trades, quotes = _source("trades"), _source("quotes")
     left = trades.with_columns(alias=trades["symbol"], adjusted=trades["price"] * 2.0)
     right = quotes.filter(quotes["price"] > 95.0)
-    result = left.stream_asof_join(
+    result = left.asof_join(
         right,
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(1_000, 8_000_000),

@@ -7568,7 +7568,7 @@ async fn checkpointed_runner_cleans_pre_manifest_state_before_retry() {
         backend.clone(),
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             ..StreamRuntimeConfig::default()
         },
     )
@@ -7867,7 +7867,7 @@ async fn checkpointed_runner_periodically_publishes_before_sink_commit() {
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -7877,7 +7877,7 @@ async fn checkpointed_runner_periodically_publishes_before_sink_commit() {
     let job = runner.start_checkpointed(spec, checkpoint).await.unwrap();
     wait_for_counter(&source_polls, 1).await;
 
-    tokio::time::advance(StdDuration::from_secs(3_600)).await;
+    tokio::time::advance(StdDuration::from_hours(1)).await;
     tokio::time::resume();
     tokio::time::timeout(StdDuration::from_secs(5), async {
         loop {
@@ -8013,7 +8013,7 @@ async fn manual_checkpoint_returns_only_after_durable_manifest_and_sink_commit()
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -8086,7 +8086,7 @@ async fn post_manifest_manual_commit_failure_requires_recovery_and_continues_epo
         CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(directory.path()).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -8233,7 +8233,7 @@ async fn cancel_fails_inflight_and_queued_manual_requests_without_leaks() {
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -8309,7 +8309,7 @@ async fn dropped_manual_future_keeps_accepted_request_in_fifo() {
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -8386,7 +8386,7 @@ async fn cancel_after_manifest_durability_finishes_commit_before_manual_success(
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -8455,7 +8455,7 @@ async fn shutdown_drains_inflight_and_queued_manual_requests_before_completion()
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -8598,7 +8598,7 @@ async fn manual_checkpoint_faults_before_durability_fail_without_manifest_or_lea
             backend,
             directory.path().join("manifests"),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -8672,7 +8672,7 @@ async fn installed_manifest_with_unknown_durability_requires_recovery() {
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -8767,7 +8767,7 @@ async fn installed_unknown_publication_wins_over_concurrent_cancellation() {
         backend,
         directory.path().join("manifests"),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -8904,7 +8904,7 @@ async fn checkpointed_runner_supports_disjoint_exactly_once_and_ordinary_outputs
         backend,
         &manifest_root,
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             ..StreamRuntimeConfig::default()
         },
     )
@@ -8965,7 +8965,7 @@ async fn mixed_delivery_restart_preserves_exactly_once_and_exposes_ordinary_repl
             backend.clone(),
             &manifest_root,
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 ..StreamRuntimeConfig::default()
             },
         )
@@ -9271,7 +9271,7 @@ async fn checkpointed_runner_commits_a_terminal_epoch_without_a_post_end_barrier
     let checkpoint = CheckpointRuntimeSpec::managed(
         ManagedCheckpointRuntime::new(directory.path()).unwrap(),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -9349,7 +9349,7 @@ async fn checkpointed_runner_commits_a_terminal_epoch_without_a_post_end_barrier
     let restored_checkpoint = CheckpointRuntimeSpec::managed(
         ManagedCheckpointRuntime::new(directory.path()).unwrap(),
         StreamRuntimeConfig {
-            checkpoint_interval: StdDuration::from_secs(3_600),
+            checkpoint_interval: StdDuration::from_hours(1),
             checkpoint_timeout: StdDuration::from_secs(10),
             ..StreamRuntimeConfig::default()
         },
@@ -9408,7 +9408,7 @@ async fn retention_failure_after_terminal_commit_recovers_the_durable_epoch() {
             backend.clone(),
             directory.path().join("manifests"),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -10525,7 +10525,7 @@ async fn ac5_checkpoint_restore_preserves_the_join_window_result() {
         CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(directory.path()).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -10570,7 +10570,7 @@ async fn test_managed_join_restores_v1_window_and_continues() {
         CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(&managed_root).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -10616,7 +10616,7 @@ async fn test_managed_join_metadata_is_prepaid_and_parsed_once_on_native_worker(
         CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(&managed_root).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -10663,7 +10663,7 @@ async fn test_managed_join_schema_comparison_is_prepaid_and_constructed_on_nativ
         CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(&managed_root).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -11314,7 +11314,7 @@ async fn ac14_run_one_fault_point(point: super::CheckpointFaultPoint) {
         let spec = CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(directory.path()).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -11410,7 +11410,7 @@ async fn ac14_partial_alignment_mid_flight_checkpoint_recovers_exactly_once() {
             backend.clone(),
             &manifest_root,
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -11511,7 +11511,7 @@ async fn ac14_partial_sink_commit_between_two_transactional_sinks_recovers() {
         let spec = CheckpointRuntimeSpec::managed(
             ManagedCheckpointRuntime::new(directory.path()).unwrap(),
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },
@@ -11670,7 +11670,7 @@ async fn ac14_ordinary_sink_stays_at_least_once_across_restart() {
             backend.clone(),
             &manifest_root,
             StreamRuntimeConfig {
-                checkpoint_interval: StdDuration::from_secs(3_600),
+                checkpoint_interval: StdDuration::from_hours(1),
                 checkpoint_timeout: StdDuration::from_secs(10),
                 ..StreamRuntimeConfig::default()
             },

@@ -55,6 +55,7 @@ const SMALL_ROWS_THRESHOLD: usize = 10_001;
 const BOOTSTRAP_RESAMPLES: usize = 20_000;
 const RTOL: f64 = 1e-10;
 const ATOL: f64 = 1e-10;
+const ASOF_WORKLOAD: &str = "asof_join";
 
 type BenchResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -441,7 +442,7 @@ fn reset_peak_rss_window() {
     let _ = fs::write("/proc/self/clear_refs", b"5");
 }
 
-fn workloads() -> [Workload; 6] {
+fn workloads() -> [Workload; 7] {
     let average = |window: usize| {
         format!(
             "avg(price) OVER (PARTITION BY symbol ORDER BY event_time, sequence ROWS BETWEEN {} PRECEDING AND CURRENT ROW)",
@@ -510,6 +511,17 @@ fn workloads() -> [Workload; 6] {
             dimension: true,
             sql: "SELECT event_time, sequence, symbol, price * factor AS value \
                   FROM input JOIN dimension USING (symbol)"
+                .to_owned(),
+        },
+        Workload {
+            name: ASOF_WORKLOAD,
+            window: 0,
+            output_column: "value",
+            identity: RowIdentity::Row,
+            dimension: true,
+            sql: "SELECT l.event_time, l.sequence, l.symbol, r.price AS value \
+                  FROM input AS l ASOF JOIN dimension AS r \
+                  MATCH_CONDITION (l.event_time >= r.event_time) ON l.symbol = r.symbol"
                 .to_owned(),
         },
     ]
@@ -598,6 +610,38 @@ fn benchmark_dimension_batch(entities: usize) -> BenchResult<Batch> {
         vec![dimension_record_batch(entities)?],
         BatchMetadata::default(),
     )?)
+}
+
+fn benchmark_side_input(
+    workload: &Workload,
+    input: &Batch,
+    entities: usize,
+) -> BenchResult<Option<Batch>> {
+    if !workload.dimension {
+        return Ok(None);
+    }
+    if workload.name != ASOF_WORKLOAD {
+        return benchmark_dimension_batch(entities).map(Some);
+    }
+    let records = input
+        .table_payload()?
+        .batches()
+        .iter()
+        .map(|record| {
+            let times = record
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .ok_or("event_time column is not Timestamp(Microsecond)")?;
+            let shifted = TimestampMicrosecondArray::from_iter_values(
+                times.values().iter().map(|time| time + 1_500_000),
+            );
+            let mut columns = record.columns().to_vec();
+            columns[0] = Arc::new(shifted);
+            Ok(RecordBatch::try_new(record.schema(), columns)?)
+        })
+        .collect::<BenchResult<Vec<_>>>()?;
+    Ok(Some(Batch::table(records, BatchMetadata::default())?))
 }
 
 fn config(args: &Args) -> DataFusionConfig {
@@ -915,9 +959,7 @@ async fn raw_datafusion_sample(
     let metrics_traversal = milliseconds(metrics_start.elapsed());
     let elapsed_ms = milliseconds(total_start.elapsed());
     let peak_rss_bytes = rss.finish();
-    let available_parallelism = thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1);
+    let available_parallelism = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     // The engine's parallelism decision reads every registered input at once:
     // with a dimension side it reports combined rows and no single-input
     // entity fact, and the raw mirror reports the identical decision fields.
@@ -1078,9 +1120,9 @@ async fn warmup_outputs(
     let mut calc_warm_output = None;
     let mut raw_warm_output = None;
     for _ in 0..args.warmups {
-        let (_calc_warm, calc_output) = calc_flow_sample(plan, batch, dimension, true).await?;
+        let (calc_warm, calc_output) = calc_flow_sample(plan, batch, dimension, true).await?;
         calc_warm_output = calc_output;
-        let (_raw_warm, raw_output) = raw_datafusion_sample(
+        let (raw_warm, raw_output) = raw_datafusion_sample(
             batch,
             dimension,
             workload,
@@ -1090,6 +1132,15 @@ async fn warmup_outputs(
             true,
         )
         .await?;
+        if workload.name == ASOF_WORKLOAD
+            && [&calc_warm, &raw_warm]
+                .into_iter()
+                .any(|sample| !sample.plan_text.contains("AsOfJoinExec"))
+        {
+            return Err(
+                "ASOF benchmark requires the native DataFusion operator on both sides".into(),
+            );
+        }
         raw_warm_output = raw_output;
     }
     Ok((calc_warm_output, raw_warm_output))
@@ -1176,6 +1227,9 @@ async fn benchmark_case(
         .as_ref()
         .ok_or("missing raw DataFusion warm-up")?;
     let correctness = compare_outputs(calc_warm, raw_warm, workload)?;
+    if workload.name == ASOF_WORKLOAD {
+        verify_asof_oracle(batch, calc_warm, args.entities)?;
+    }
     let output_rows = calc_warm.num_rows();
     // The warm-up outputs have proved equivalence; dropping them before the
     // sampling loop keeps the run's retained memory flat instead of growing
@@ -1684,6 +1738,59 @@ enum RowKey {
     Group(String),
 }
 
+fn verify_asof_oracle(input: &Batch, output: &Batch, entities: usize) -> BenchResult<()> {
+    if output.num_rows() != input.num_rows() {
+        return Err("ASOF benchmark did not retain every left row".into());
+    }
+    let prices = asof_input_prices(input)?;
+    let mut seen = vec![false; prices.len()];
+    // Each symbol trades once per second. Shifting the right ticks forward
+    // 1.5 seconds selects the original price two ticks back, when it exists.
+    let lookback = 2 * entities;
+    for record in output.table_payload()?.batches() {
+        verify_asof_prices(
+            sequence_column(record)?,
+            float_column(record, "value")?,
+            &prices,
+            &mut seen,
+            lookback,
+        )?;
+    }
+    Ok(())
+}
+
+fn asof_input_prices(input: &Batch) -> BenchResult<Vec<f64>> {
+    let mut prices = Vec::with_capacity(input.num_rows());
+    for record in input.table_payload()?.batches() {
+        prices.extend_from_slice(float_column(record, "price")?.values());
+    }
+    Ok(prices)
+}
+
+fn verify_asof_prices(
+    sequences: &UInt64Array,
+    values: &Float64Array,
+    prices: &[f64],
+    seen: &mut [bool],
+    lookback: usize,
+) -> BenchResult<()> {
+    for (sequence, value) in sequences.iter().zip(values.iter()) {
+        let sequence = usize::try_from(sequence.ok_or("ASOF benchmark returned a null sequence")?)?;
+        let visited = seen
+            .get_mut(sequence)
+            .ok_or("ASOF benchmark changed a left row's sequence")?;
+        let expected = sequence
+            .checked_sub(lookback)
+            .map(|index| prices[index].to_bits());
+        if std::mem::replace(visited, true) || value.map(f64::to_bits) != expected {
+            return Err(
+                format!("ASOF benchmark disagrees with the oracle at sequence {sequence}").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn canonical_rows(batch: &RecordBatch, identity: RowIdentity) -> BenchResult<Vec<(RowKey, usize)>> {
     let symbols = batch
         .column_by_name("symbol")
@@ -1714,12 +1821,7 @@ fn row_identity_keys(
         .as_any()
         .downcast_ref::<TimestampMicrosecondArray>()
         .ok_or("event_time column is not Timestamp(Microsecond)")?;
-    let sequences = batch
-        .column_by_name("sequence")
-        .ok_or("sequence column is missing")?
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or("sequence column is not UInt64")?;
+    let sequences = sequence_column(batch)?;
     Ok((0..batch.num_rows())
         .map(|index| {
             (
@@ -1732,6 +1834,15 @@ fn row_identity_keys(
             )
         })
         .collect::<Vec<_>>())
+}
+
+fn sequence_column(batch: &RecordBatch) -> BenchResult<&UInt64Array> {
+    batch
+        .column_by_name("sequence")
+        .ok_or("sequence column is missing")?
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| "sequence column is not UInt64".into())
 }
 
 fn float_column<'a>(batch: &'a RecordBatch, name: &str) -> BenchResult<&'a Float64Array> {
@@ -1824,9 +1935,7 @@ fn environment(args: &Args, cases: &[CaseEvidence]) -> BenchResult<Environment> 
     let os = std::env::consts::OS.to_owned();
     let arch = std::env::consts::ARCH.to_owned();
     let cpu_model = cpu_model();
-    let available_parallelism = thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1);
+    let available_parallelism = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let rust_version = command_output("rustc", &["--version"])?;
     let git_dirty = !command_output(
         "git",
@@ -2044,7 +2153,7 @@ async fn run_sample_retention_tests() -> BenchResult<()> {
 #[cfg(test)]
 fn operator_output_rows_are_expected(name: &str, output_rows: usize, args: &Args) -> bool {
     match name {
-        "projection" | "join" => output_rows == args.rows,
+        "projection" | "join" | ASOF_WORKLOAD => output_rows == args.rows,
         "group_by" => output_rows == args.entities,
         "filter" => output_rows > 0 && output_rows < args.rows,
         _ => false,
@@ -2055,10 +2164,9 @@ async fn operator_workload_case_is_valid(
     args: &Args,
     workload: &Workload,
     batch: &Batch,
-    dimension: &Batch,
 ) -> BenchResult<()> {
-    let case_dimension = workload.dimension.then_some(dimension);
-    let case = benchmark_case(args, workload, batch, case_dimension).await?;
+    let dimension = benchmark_side_input(workload, batch, args.entities)?;
+    let case = benchmark_case(args, workload, batch, dimension.as_ref()).await?;
     if !correctness_is_complete(&case.correctness) {
         return Err(format!("operator workload {:?} lost correctness", workload.name).into());
     }
@@ -2081,7 +2189,7 @@ async fn operator_workload_case_is_valid(
 
 fn require_operator_workloads() -> BenchResult<()> {
     let names = workloads().map(|workload| workload.name);
-    let missing = ["projection", "filter", "group_by", "join"]
+    let missing = ["projection", "filter", "group_by", "join", ASOF_WORKLOAD]
         .into_iter()
         .filter(|expected| !names.contains(expected))
         .collect::<Vec<_>>();
@@ -2099,9 +2207,8 @@ async fn run_operator_workload_tests() -> BenchResult<()> {
     let args = retention_case_args(workspace_root()?);
     let records = input_batches(args.rows, args.entities, args.batch_size)?;
     let batch = benchmark_batch(records, args.entities)?;
-    let dimension = benchmark_dimension_batch(args.entities)?;
     for workload in workloads().iter().filter(|workload| workload.window == 0) {
-        operator_workload_case_is_valid(&args, workload, &batch, &dimension).await?;
+        operator_workload_case_is_valid(&args, workload, &batch).await?;
     }
     Ok(())
 }
@@ -2195,11 +2302,10 @@ async fn run_bench_self_tests() -> BenchResult<()> {
 async fn run_all_workloads(args: &Args) -> BenchResult<Vec<CaseEvidence>> {
     let records = input_batches(args.rows, args.entities, args.batch_size)?;
     let batch = benchmark_batch(records, args.entities)?;
-    let dimension = benchmark_dimension_batch(args.entities)?;
     let mut cases = Vec::new();
     for workload in workloads() {
-        let case_dimension = workload.dimension.then_some(&dimension);
-        cases.push(benchmark_case(args, &workload, &batch, case_dimension).await?);
+        let dimension = benchmark_side_input(&workload, &batch, args.entities)?;
+        cases.push(benchmark_case(args, &workload, &batch, dimension.as_ref()).await?);
     }
     Ok(cases)
 }

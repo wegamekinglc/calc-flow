@@ -541,6 +541,10 @@ impl SqlOperator {
         &self.query
     }
 
+    pub(crate) fn validated_query(&self) -> &ValidatedQuery {
+        &self.validated
+    }
+
     pub(crate) fn is_simple_projection(&self) -> bool {
         self.validated.is_simple_projection()
     }
@@ -1559,6 +1563,7 @@ impl StreamOperator for SqlOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
+        self.validated.validate_stream_asof(&self.name)?;
         if let Some(operator) = &mut self.replacement {
             return operator.process_data(ingress, batch, context, output).await;
         }

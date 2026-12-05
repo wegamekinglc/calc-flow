@@ -1,13 +1,13 @@
 use super::Quantum;
 use crate::{Result, StreamOperatorContext};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use std::{collections::HashMap, sync::Arc};
+use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaRef};
+use std::sync::Arc;
 
 const ARC_HEADER: usize = 2 * size_of::<usize>();
 const STRING_FRAGMENT: usize = 2_046;
 
-fn map_inventory(metadata: &HashMap<String, String>) -> Option<usize> {
-    // Nonempty caller maps have no proven bound on sparse-bucket iteration.
+fn map_inventory(metadata: &Metadata) -> Option<usize> {
+    // The bounded copy path only constructs schemas without metadata.
     metadata.is_empty().then_some(0)
 }
 

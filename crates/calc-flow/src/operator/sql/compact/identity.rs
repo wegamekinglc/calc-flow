@@ -287,8 +287,8 @@ fn native_output_base_json(
 
 fn ordered_last_json(ordered: &OrderedLastDescriptor) -> Result<Value> {
     Ok(json!({
-        "version":1, "model":"df55_single_linear_fifo_groups_v1",
-        "datafusion":"55.0.0", "arrow_ordering":"59.2.0",
+        "version":1, "model":"df56_single_fifo_groups_v1",
+        "datafusion":datafusion::DATAFUSION_VERSION, "arrow_ordering":datafusion::arrow::ARROW_VERSION,
         "tie":"first_maximal_tuple", "group_slots":"first_seen",
         "ignore_nulls":ordered.ignore_nulls,
         "order":order_json(&ordered.keys, 0, None)?,

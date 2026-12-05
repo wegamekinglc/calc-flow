@@ -28,7 +28,7 @@ def _input(
 
 
 def _join(left=None, right=None, **options):
-    return cf.table.stream_asof_join(
+    return cf.table.asof_join(
         _input("trades") if left is None else left,
         _input("quotes") if right is None else right,
         tolerance=timedelta(microseconds=10),
@@ -56,7 +56,7 @@ def runtime(monkeypatch):
         requires_watermark=True,
         checkpoint_support="checkpointed_stateful",
         state_version=3,
-        state_layouts=(11,),
+        state_layouts=(12,),
         deterministic=True,
         replay_safe=True,
     )
@@ -78,7 +78,7 @@ def runtime(monkeypatch):
 def test_asof_namespace_and_fluent_forms_share_one_immutable_primitive() -> None:
     left, right = _input("trades"), _input("quotes")
     declared = _join(left, right)
-    fluent = left.stream_asof_join(
+    fluent = left.asof_join(
         right,
         tolerance=timedelta(microseconds=10),
         limits=cf.AsofStateLimits(100, 1_000_000),
@@ -91,6 +91,12 @@ def test_asof_namespace_and_fluent_forms_share_one_immutable_primitive() -> None
     keys[0].clear()
     assert overridden.identical(_join(left, right, keys=(["sequence"], ["sequence"])))
     assert not declared.identical(overridden)
+
+
+@pytest.mark.parametrize("owner", [cf.TableExpr, cf.table, cf.PipelineBuilder])
+def test_asof_join_uses_only_the_canonical_public_name(owner) -> None:
+    assert callable(owner.asof_join)
+    assert not hasattr(owner, "stream_asof_join")
 
 
 def test_asof_analysis_preserves_left_identity_and_makes_all_right_fields_nullable(
@@ -468,7 +474,7 @@ def test_asof_explain_states_matching_finality_resources_and_unique_ownership(
         "output_time=left.time",
         "frontier_lag_micros=1",
         "state_version=3",
-        "state_layout=11",
+        "state_layout=12",
         "max_state_rows=100",
         "max_state_bytes=1000000",
         "workspace_bytes=1000000",
@@ -555,7 +561,7 @@ def test_asof_cross_section_compiles_after_finality_boundary(runtime) -> None:
 def test_asof_unknown_options_are_rejected_by_both_entry_points() -> None:
     for call in (
         lambda: _join(direction="forward"),
-        lambda: _input("trades").stream_asof_join(
+        lambda: _input("trades").asof_join(
             _input("quotes"),
             tolerance=timedelta(),
             limits=cf.AsofStateLimits(1, 1),
@@ -804,7 +810,7 @@ def test_asof_builtin_capability_is_an_independent_complete_contract() -> None:
         "requires_watermark": True,
         "checkpoint_support": "checkpointed_stateful",
         "state_version": 3,
-        "state_layouts": (11,),
+        "state_layouts": (12,),
         "deterministic": True,
         "replay_safe": True,
     }
@@ -883,7 +889,7 @@ def test_stateful_consumers_require_all_left_asof_ordering_metadata(
         program.compile_stream(runtime)
 
 
-@pytest.mark.parametrize("layouts,selected", [((11,), 11)])
+@pytest.mark.parametrize("layouts,selected", [((12,), 12)])
 def test_asof_default_layout_membership_and_explanation(
     runtime, monkeypatch, layouts, selected
 ):
@@ -905,7 +911,9 @@ def test_asof_default_layout_membership_and_explanation(
     )
 
 
-@pytest.mark.parametrize("layouts", [(), (1, 2), (3, 4), (5,), (6,), (5, 6), (7,)])
+@pytest.mark.parametrize(
+    "layouts", [(), (1, 2), (3, 4), (5,), (6,), (5, 6), (7,), (11,)]
+)
 def test_asof_default_capability_rejects_missing_recovery_layout(
     runtime, monkeypatch, layouts
 ):

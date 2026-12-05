@@ -41,14 +41,15 @@ fn schema(dtype: &DataType) -> SchemaRef {
     let fields = (0..8)
         .map(|index| match index {
             3 => Field::new("key", DataType::Int64, true),
-            6 => Field::new("value", dtype.clone(), true)
-                .with_metadata([("unit".into(), "count-validity".into())].into()),
+            6 => {
+                Field::new("value", dtype.clone(), true).with_metadata([("unit", "count-validity")])
+            }
             _ => Field::new(format!("unused_{index}"), DataType::Utf8, false),
         })
         .collect::<Vec<_>>();
     Arc::new(Schema::new_with_metadata(
         fields,
-        [("origin".into(), "current-float-count".into())].into(),
+        [("origin", "current-float-count")],
     ))
 }
 

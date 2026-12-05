@@ -106,7 +106,7 @@ def _operand_facts(value: TableExpr, side: str) -> TableFacts:
         if not declared:
             raise ValueError(
                 f"{side}.{name}: ordering_required: {side} input requires declared "
-                f"{name} metadata for stream_asof_join"
+                f"{name} metadata for asof_join"
             )
     return facts
 

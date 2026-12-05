@@ -177,7 +177,7 @@ mod tests {
             ["symbol"],
             "event_time",
             "event_time",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::ZERO).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::ZERO).unwrap(),
             JoinStateLimits::new(100, 1_000_000, 100).unwrap(),
         )
         .unwrap()
@@ -990,7 +990,7 @@ mod tests {
             ["symbol"],
             "event_time",
             "event_time",
-            JoinTimeBounds::new(Duration::from_secs(300), Duration::ZERO).unwrap(),
+            JoinTimeBounds::new(Duration::from_mins(5), Duration::ZERO).unwrap(),
             JoinStateLimits::new(capacity, 1 << 30, capacity).unwrap(),
         )
         .unwrap()

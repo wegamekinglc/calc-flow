@@ -6,13 +6,10 @@ use datafusion::arrow::{
     ipc::{reader::FileReader, writer::FileWriter},
     record_batch::RecordBatch,
 };
-use std::{collections::HashMap, io::Cursor};
+use std::io::Cursor;
 
 fn field(dtype: DataType) -> Arc<Field> {
-    Arc::new(
-        Field::new("item", dtype, true)
-            .with_metadata(HashMap::from([("unit".into(), "USD".into())])),
-    )
+    Arc::new(Field::new("item", dtype, true).with_metadata([("unit", "USD")]))
 }
 fn source() -> StructArray {
     let plain = ListArray::new(
@@ -163,7 +160,7 @@ fn test_expected_metadata_mismatch_is_rejected_without_exposing_metadata() {
         fields[0]
             .as_ref()
             .clone()
-            .with_metadata(HashMap::from([("private".into(), "do-not-expose".into())])),
+            .with_metadata([("private", "do-not-expose")]),
     );
     let expected = DataType::Struct(fields.into());
     let error = nested_scalar_as(input.as_ref(), 0, &expected, "expected-schema", &mut || {

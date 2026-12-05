@@ -310,12 +310,11 @@ impl JoinOutput<'_> {
         let Some(row_bytes) = self.constant_row_bytes() else {
             return Ok(None);
         };
-        let per_chunk = if row_bytes == 0 {
-            budget.max_rows
-        } else {
-            budget.max_bytes / row_bytes
-        }
-        .min(budget.max_rows);
+        let per_chunk = budget
+            .max_bytes
+            .checked_div(row_bytes)
+            .unwrap_or(budget.max_rows)
+            .min(budget.max_rows);
         if per_chunk == 0 {
             // The per-pair scan rejects this same single row first.
             return Err(oversized_row(row_bytes, budget));

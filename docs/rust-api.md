@@ -1400,7 +1400,7 @@ name, exact left/right `SchemaRef` values, and that spec. Add it through
 The operator exposes `spec()` and payload-free `status()` and implements
 `StreamOperator` with `checkpoint`, `restore`, and `reset`. Its independent
 semantic state version is `3`. Native snapshots require layout and accounting
-version `11` and `arrow-columnar-59.2.0` row encoding. Restore rejects
+version `12` and `arrow-columnar-60.2.0` row encoding. Restore rejects
 incompatible native snapshots even when their semantic state version is `3`.
 `StreamingJob::stream_asof_join_status()`
 returns status by node ID. The [ASOF guide](asof-join-guide.md) defines exact

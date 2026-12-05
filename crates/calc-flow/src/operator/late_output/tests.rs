@@ -12,7 +12,7 @@ use datafusion::arrow::{
 fn input(records: &[&[Option<&str>]]) -> Batch {
     let input_schema = Arc::new(Schema::new_with_metadata(
         vec![Field::new("value", DataType::Utf8, true)],
-        [("owner".into(), "upstream".into())].into(),
+        [("owner", "upstream")],
     ));
     Batch::table(
         records

@@ -8,6 +8,8 @@ use datafusion::{
 mod dictionary;
 #[path = "producer/fallback.rs"]
 mod fallback;
+#[path = "producer/fixed_concat.rs"]
+mod fixed_concat;
 #[path = "producer/normal.rs"]
 mod normal;
 #[path = "producer/run.rs"]
@@ -95,7 +97,8 @@ fn fixed(values: Vec<ScalarValue>, check: Check<'_>) -> Result<ArrayRef> {
         arrays.push(single(&value, check)?);
     }
     repair_fixed(&mut arrays, check)?;
-    concatenate(&arrays, check)
+    let refs = arrays.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    normal::concat(&refs, check)
 }
 fn repair_fixed(arrays: &mut [ArrayRef], check: Check<'_>) -> Result<()> {
     let first = first_nonnull(arrays, check)?;

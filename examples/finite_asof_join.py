@@ -23,11 +23,11 @@ def main():
         )
         for name in ("a", "b")
     ]
-    df = a.stream_asof_join(
+    df = a.asof_join(
         b, tolerance=timedelta(microseconds=2), limits=cf.AsofStateLimits(100, 1048576)
     )
     sql = cf.sql(
-        """SELECT * FROM CF_ASOF_JOIN('a', 'b', '{
+        """SELECT * FROM ASOF_JOIN('a', 'b', '{
             "spec": {
                 "left": {"keys": ["k"], "event_time": "ts",
                          "sequence_by": ["seq"], "prefix": "left"},

@@ -7,8 +7,8 @@ use datafusion::{
     },
     datasource::memory::{DataSourceExec, MemorySourceConfig},
     physical_plan::{
-        ExecutionPlan, InputOrderMode,
-        aggregates::{AggregateExec, AggregateMode},
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode, GroupClusteringMode},
         empty::EmptyExec,
         projection::ProjectionExec,
         statistics::{StatisticsArgs, StatisticsContext},
@@ -72,7 +72,7 @@ struct Shape {
 
 fn non_single_linear(aggregate: &AggregateExec) -> bool {
     *aggregate.mode() != AggregateMode::Single
-        || *aggregate.input_order_mode() != InputOrderMode::Linear
+        || *aggregate.group_clustering_mode() != GroupClusteringMode::None
         || aggregate.input().output_partitioning().partition_count() != 1
         || aggregate.limit_options().is_some()
         || aggregate.group_expr().groups().len() != 1
@@ -86,7 +86,7 @@ fn inspect(plan: &dyn ExecutionPlan, shape: &mut Shape) -> Value {
         shape.aggregates += 1;
         shape.non_single_linear += usize::from(non_single_linear(aggregate));
         node["aggregate"] = json!({"mode": format!("{:?}", aggregate.mode()),
-            "order": format!("{:?}", aggregate.input_order_mode()),
+            "order": format!("{:?}", aggregate.group_clustering_mode()),
             "input_partitions": aggregate.input().output_partitioning().partition_count(),
             "limit": format!("{:?}", aggregate.limit_options()), "grouping_exprs": aggregate.group_expr().expr().len()});
     } else if let Some(scan) = plan

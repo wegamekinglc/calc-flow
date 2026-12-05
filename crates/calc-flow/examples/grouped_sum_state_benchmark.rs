@@ -794,14 +794,14 @@ async fn write_paired_changelog_report(
 
 async fn paired_changelog(stock: &str, sparse: &str, output: &str, check: bool) -> ExampleResult {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(600);
+    let deadline = started + Duration::from_mins(10);
     let stock = load_input(stock).await?;
     let sparse = load_input(sparse).await?;
     let mut cases = Vec::new();
     for (id, input) in [("stock-stream-1cpu", stock), ("sparse-stream-1cpu", sparse)] {
         cases.push(paired_changelog_case(id, &input, check, deadline).await?);
     }
-    if started.elapsed() >= Duration::from_secs(600) {
+    if started.elapsed() >= Duration::from_mins(10) {
         return Err("measurement deadline exhausted".into());
     }
     write_paired_changelog_report(output, started, check, cases).await

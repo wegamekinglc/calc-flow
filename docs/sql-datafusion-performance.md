@@ -2,7 +2,7 @@
 
 [Documentation](README.md) / 5.3 SQL performance
 
-Calc Flow executes table expressions and SQL with Apache DataFusion 55. The
+Calc Flow executes table expressions and SQL with Apache DataFusion 56. The
 default configuration uses one fixed partition. Applications can opt into
 conservative auto parallelism and independently control SQL rolling rewrites
 and diagnostic collection.
@@ -112,7 +112,7 @@ parallelism to that effective count, so registering an input table as one
 `MemTable` partition does not keep projection or filter execution single-core.
 The effective partition decision described above (fixed mode or the opted-in
 `auto` policy) is therefore the SQL parallelism control; splitting the input
-into extra table partitions does not add parallelism on DataFusion 55.
+into extra table partitions does not add parallelism for this workload.
 
 ## Telemetry
 
@@ -167,11 +167,14 @@ python scripts/verify_sql_datafusion_performance.py \
 A relative `--output` is anchored at the workspace root, so the report lands at
 the same path no matter which directory the harness runs from.
 
-Besides the two rolling workloads, every profile also measures four operator
+Besides the two rolling workloads, every profile also measures five operator
 scenarios: `projection`, `filter` (a float predicate; the Calc Flow-only
 UInt64 modulo specialization would diverge the normalized plan hash),
-`group_by` (one output row per symbol), and `join` against a per-symbol
-`dimension` side input. These cases record `window: 0` and their true output
+`group_by` (one output row per symbol), `join` against a per-symbol
+`dimension` side input, and `asof_join` against a sparse per-symbol time series.
+The ASOF case checks for `AsOfJoinExec` in both engines and verifies predecessor
+matches and unmatched rows with an independent oracle before timing. These
+cases record `window: 0` and their true output
 cardinality in `output_rows`, because `filter` and `group_by` change the
 output row count; partition rows, skew, and their evidence checks follow
 `output_rows`. P1 budgets continue to bind only the two rolling workloads.

@@ -7,8 +7,8 @@ use datafusion::{
     },
     datasource::memory::{DataSourceExec, MemorySourceConfig},
     physical_plan::{
-        ExecutionPlan, InputOrderMode,
-        aggregates::{AggregateExec, AggregateMode},
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode, GroupClusteringMode},
         filter::FilterExec,
         projection::ProjectionExec,
     },
@@ -43,7 +43,10 @@ fn inspect(plan: &dyn ExecutionPlan, original: &Batch, census: &mut [usize; 2]) 
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
         census[0] += 1;
         assert_eq!(*aggregate.mode(), AggregateMode::Single);
-        assert_eq!(*aggregate.input_order_mode(), InputOrderMode::Linear);
+        assert_eq!(
+            *aggregate.group_clustering_mode(),
+            GroupClusteringMode::None
+        );
         assert!(aggregate.group_expr().expr().is_empty());
         assert!(aggregate.group_expr().groups().is_empty());
         assert!(!aggregate.aggr_expr().is_empty());

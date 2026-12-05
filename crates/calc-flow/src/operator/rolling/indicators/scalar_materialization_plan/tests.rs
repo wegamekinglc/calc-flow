@@ -537,10 +537,9 @@ fn test_null_array_logical_cost_uses_actual_retained_capacities_without_private_
 #[test]
 fn test_datatype_clone_requirement_counts_boxes_and_shares_field_metadata() {
     use datafusion::arrow::datatypes::Field;
-    use std::collections::HashMap;
     let child = Arc::new(
         Field::new("nested", DataType::Utf8, true)
-            .with_metadata(HashMap::from([("payload".into(), "metadata".repeat(512))])),
+            .with_metadata([("payload", "metadata".repeat(512))]),
     );
     let dtype = DataType::Dictionary(
         Box::new(DataType::Int8),

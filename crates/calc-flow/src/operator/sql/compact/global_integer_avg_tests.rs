@@ -36,11 +36,11 @@ fn integer_input(column: &ArrayRef, ranges: &[(usize, usize)], sequence: u64) ->
     let schema = Arc::new(Schema::new_with_metadata(
         vec![
             Field::new("value", column.data_type().clone(), true)
-                .with_metadata([("unit".into(), "integer".into())].into()),
+                .with_metadata([("unit", "integer")]),
             Field::new("other", DataType::UInt64, true),
             Field::new("price", DataType::Float32, true),
         ],
-        [("origin".into(), "integer-avg".into())].into(),
+        [("origin", "integer-avg")],
     ));
     let records = ranges
         .iter()

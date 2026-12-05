@@ -1,8 +1,6 @@
 //! Exact Arrow equality encoding, independent of IPC type normalization.
 
-use std::collections::HashMap;
-
-use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Metadata, SchemaRef};
 use sha2::{Digest, Sha256};
 
 pub(in crate::operator::join) fn digest(schema: &SchemaRef) -> String {
@@ -25,11 +23,9 @@ fn count(hash: &mut Sha256, length: usize) {
     hash.update((length as u64).to_le_bytes());
 }
 
-fn metadata(hash: &mut Sha256, metadata: &HashMap<String, String>) {
-    let mut entries = metadata.iter().collect::<Vec<_>>();
-    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    count(hash, entries.len());
-    for (key, value) in entries {
+fn metadata(hash: &mut Sha256, metadata: &Metadata) {
+    count(hash, metadata.len());
+    for (key, value) in metadata {
         text(hash, key);
         text(hash, value);
     }

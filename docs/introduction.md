@@ -149,8 +149,9 @@ advanced graph, UDF, provider, and lifecycle controls. Rust crate APIs are docum
 
 ## Supported boundaries
 
-DataFusion 55 executes table expressions and SQL. SQL nodes accept one
-read-only `SELECT` or CTE. Batch SQL supports multiple aliases; streaming SQL
+DataFusion 56 executes table expressions and SQL. SQL nodes accept one
+read-only `SELECT` or CTE. Batch SQL supports multiple aliases and the native
+[`ASOF JOIN`](asof-join-guide.md#datafusion-asof-in-batch-sql). Streaming SQL
 accepts one alias for append SQL, or the exact-schema
 [UNION ALL subset](relational-frontends.md#same-schema-union). Ordinary aggregates and `GROUP BY` emit a
 full cumulative snapshot after each native batch by default. Eligible queries, including the supported
@@ -197,15 +198,13 @@ Public Rust `CheckpointManifest` v3 remains the direct state-transaction contrac
 These protocol versions are separate from this checkout's package version
 `2026.12.1`.
 
-The DataFusion 55 / Arrow 59 upgrade changes engine-specific checkpoint
-identity. SQL checkpoints created with DataFusion 54 and ASOF checkpoints
-marked with Arrow 58 cannot be restored directly by this version. Native ASOF
-snapshots also require the current layout/accounting version `11` and
-`arrow-columnar-59.2.0` encoding; semantic
-state version `3` alone does not establish compatibility. Resume incompatible
-checkpoints with the prior version and replay input into a new job when upgrading. An
-unchanged project/checkpoint format version does not imply engine or state
-layout compatibility; incompatible identities fail closed.
+SQL checkpoints record the DataFusion engine version. DataFusion 56 rejects
+SQL checkpoints created with DataFusion 55 or earlier. Resume those checkpoints
+with the prior runtime and replay input into a new lineage when upgrading.
+Native ASOF checkpoints use their own layout/accounting version `12` and
+`arrow-columnar-60.2.0` encoding. Resume a layout `11` checkpoint with the
+previous runtime and replay input into a new lineage when upgrading.
+See [ASOF recovery](asof-join-guide.md#recovery-status-and-delivery).
 
 Streaming delivery is checked per output against source, operator, and sink
 capabilities. Ordinary sinks can receive duplicates after recovery; exactly-once

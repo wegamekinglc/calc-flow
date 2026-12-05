@@ -10,7 +10,7 @@ pub(super) fn concat(arrays: &[&dyn Array], check: Check<'_>) -> Result<ArrayRef
     downcast_run_array!(first => typed(first, arrays, check), _ => Err(super::invalid("normal run type")))
 }
 fn typed<R: RunEndIndexType>(
-    _: &RunArray<R>,
+    first: &RunArray<R>,
     arrays: &[&dyn Array],
     check: Check<'_>,
 ) -> Result<ArrayRef> {
@@ -23,6 +23,9 @@ fn typed<R: RunEndIndexType>(
         .copied()
         .filter(|run| !run.run_ends().is_empty())
         .collect::<Vec<_>>();
+    if active.is_empty() {
+        return super::super::null_array(first.data_type(), 0, check);
+    }
     joined::<R>(&active, check)
 }
 fn joined<R: RunEndIndexType>(active: &[&RunArray<R>], check: Check<'_>) -> Result<ArrayRef> {

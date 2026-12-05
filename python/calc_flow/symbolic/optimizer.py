@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from calc_flow._compat import dataclass
+from calc_flow.capabilities import _STREAM_ASOF_STATE_LAYOUT
 from calc_flow.symbolic._generated_rolling_kernels import (
     ROLLING_KERNEL_CAPABILITIES,
 )
@@ -742,7 +743,10 @@ def _late_policy_line(node: dict[str, object]) -> str:
 
 
 def explain_optimization(
-    document: dict[str, object], /, *, asof_state_layout: int = 4
+    document: dict[str, object],
+    /,
+    *,
+    asof_state_layout: int = _STREAM_ASOF_STATE_LAYOUT,
 ) -> tuple[str, ...]:
     """Render deterministic physical sharing and bounded cost facts."""
 

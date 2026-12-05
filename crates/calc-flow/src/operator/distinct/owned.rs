@@ -9,8 +9,8 @@ use datafusion::{
         buffer::{BooleanBuffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer},
         datatypes::{
             DataType, Date32Type, Date64Type, Field, Int8Type, Int16Type, Int32Type, Int64Type,
-            Schema, SchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-            UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+            Metadata, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
+            TimestampMillisecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
         },
         record_batch::RecordBatch,
     },
@@ -612,7 +612,7 @@ pub(in crate::operator) fn schema_quote(schema: &Schema) -> Result<usize> {
             add(n, field_quote(f, 0)?)
         })
 }
-fn map_quote(map: &std::collections::HashMap<String, String>) -> Result<usize> {
+fn map_quote(map: &Metadata) -> Result<usize> {
     map.iter().try_fold(0, |n, (k, v)| {
         add(n, add(512, mul(add(k.len(), v.len())?, 4)?)?)
     })
@@ -682,7 +682,7 @@ pub(in crate::operator) fn fresh_schema(schema: &Schema) -> SchemaRef {
             .metadata()
             .iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect(),
+            .collect::<Metadata>(),
     ))
 }
 fn fresh_field(field: &Field) -> Field {
@@ -696,7 +696,7 @@ fn fresh_field(field: &Field) -> Field {
             .metadata()
             .iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect(),
+            .collect::<Metadata>(),
     )
 }
 fn fresh_list(dtype: &DataType) -> Option<DataType> {

@@ -569,7 +569,7 @@ for an ordered nested join.
 
 ## Symbolic bounded backward ASOF Join
 
-`table.stream_asof_join` and the equivalent `TableExpr.stream_asof_join` method
+`table.asof_join` and the equivalent `TableExpr.asof_join` method
 create the independent `stream_asof_join@1` primitive. Required `tolerance` and
 `AsofStateLimits` settings combine with optional `keys`, `late_policy`, and
 `prefixes`; time/sequence metadata is resolved from the operands. The
@@ -578,7 +578,7 @@ create the independent `stream_asof_join@1` primitive. Required `tolerance` and
 Each unique declaration digest owns one native ASOF state across outputs.
 Analysis verifies that the native capability supports batch and stream and
 advertises `group_final_append_only` finality, a stream watermark requirement,
-`checkpointed_stateful` support, `state_version=3`, and layout `11`.
+`checkpointed_stateful` support, `state_version=3`, and layout `12`.
 Missing or inconsistent evidence fails closed. All ordered side settings,
 tolerance, late policy, prefixes, and limits participate in identity. Output
 ordering derives from the left side, and every right field is nullable.

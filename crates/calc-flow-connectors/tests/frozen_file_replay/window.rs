@@ -115,7 +115,7 @@ async fn recovery_case(rows: u64, cuts: u64, idle_right: bool, projection: Proje
     )
     .with_runtime_config(StreamRuntimeConfig {
         // The fixture drives each cut and must work with only the latest manifest.
-        checkpoint_interval: Duration::from_secs(3_600),
+        checkpoint_interval: Duration::from_hours(1),
         retained_epochs: 1,
         ..StreamRuntimeConfig::default()
     })
