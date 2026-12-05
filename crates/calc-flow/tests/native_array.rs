@@ -8,6 +8,8 @@ mod elementwise;
 mod ewma;
 #[path = "native_array/indicators.rs"]
 mod indicators;
+#[path = "native_array/integer.rs"]
+mod integer;
 #[path = "native_array/macd.rs"]
 mod macd;
 #[path = "native_array/matrix.rs"]

@@ -1,6 +1,6 @@
 use super::codec::{KernelOptions, RestoreLimits, SequenceSpec, SequenceState, decode, encode};
 use super::*;
-use crate::array::{EwmaOptions, FloatValues, FloatView};
+use crate::array::{ArrayDType, EwmaOptions, FloatValues, FloatView};
 
 fn view(values: &[f64]) -> ArrayView<'_> {
     ArrayView::from_float(FloatView::from_f64(values))

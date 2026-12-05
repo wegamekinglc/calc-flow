@@ -125,6 +125,10 @@ impl<'a> BroadcastView<'a> {
         self.input.number64(self.position.at(index))
     }
 
+    fn int32(&self, index: usize) -> Option<i32> {
+        self.input.int32(self.position.at(index))
+    }
+
     fn boolean(&self, index: usize) -> Option<bool> {
         self.input.boolean(self.position.at(index))
     }
@@ -133,7 +137,9 @@ impl<'a> BroadcastView<'a> {
 fn numeric_dtype(input: ArrayView<'_>, field: &str) -> Result<ArrayDType> {
     match input.dtype() {
         ArrayDType::Float32 | ArrayDType::Float64 => Ok(input.dtype()),
-        ArrayDType::Boolean => Err(invalid(field, "expected a floating-point operand")),
+        ArrayDType::Boolean | ArrayDType::Int32 => {
+            Err(invalid(field, "expected a floating-point operand"))
+        }
     }
 }
 
@@ -180,6 +186,7 @@ pub(super) fn required_shape_bytes(
     let values = match dtype {
         ArrayDType::Float32 => len.checked_mul(size_of::<f32>()),
         ArrayDType::Float64 => len.checked_mul(size_of::<f64>()),
+        ArrayDType::Int32 => len.checked_mul(size_of::<i32>()),
         ArrayDType::Boolean => Some(len.div_ceil(8)),
     };
     values
@@ -223,7 +230,7 @@ impl Validity {
     }
 }
 
-trait FloatOutput: Copy + Default {
+trait PrimitiveOutput: Copy + Default {
     const DTYPE: ArrayDType;
 
     fn wrap(
@@ -233,7 +240,7 @@ trait FloatOutput: Copy + Default {
     ) -> Result<NativeArray>;
 }
 
-impl FloatOutput for f32 {
+impl PrimitiveOutput for f32 {
     const DTYPE: ArrayDType = ArrayDType::Float32;
 
     fn wrap(
@@ -245,7 +252,7 @@ impl FloatOutput for f32 {
     }
 }
 
-impl FloatOutput for f64 {
+impl PrimitiveOutput for f64 {
     const DTYPE: ArrayDType = ArrayDType::Float64;
 
     fn wrap(
@@ -257,7 +264,19 @@ impl FloatOutput for f64 {
     }
 }
 
-fn float_output<T: FloatOutput>(
+impl PrimitiveOutput for i32 {
+    const DTYPE: ArrayDType = ArrayDType::Int32;
+
+    fn wrap(
+        values: Vec<Self>,
+        shape: Vec<usize>,
+        validity: Option<NullBuffer>,
+    ) -> Result<NativeArray> {
+        NativeArray::from_i32(values, shape, validity)
+    }
+}
+
+fn primitive_output<T: PrimitiveOutput>(
     shape: Shape,
     nullable: bool,
     execution: &ArrayExecutionOptions,
@@ -291,13 +310,17 @@ fn numeric_unary(
     let dtype = numeric_dtype(input, "inputs.input.dtype")?;
     let shape = resolve_shape(&[(input, "inputs.input.shape")])?;
     match dtype {
-        ArrayDType::Float32 => float_output(shape, input.has_nulls(), execution, check, |index| {
-            input.number32(index).map(&mut operation32)
-        }),
-        ArrayDType::Float64 => float_output(shape, input.has_nulls(), execution, check, |index| {
-            input.number64(index).map(&mut operation64)
-        }),
-        ArrayDType::Boolean => unreachable!("numeric dtype was validated"),
+        ArrayDType::Float32 => {
+            primitive_output(shape, input.has_nulls(), execution, check, |index| {
+                input.number32(index).map(&mut operation32)
+            })
+        }
+        ArrayDType::Float64 => {
+            primitive_output(shape, input.has_nulls(), execution, check, |index| {
+                input.number64(index).map(&mut operation64)
+            })
+        }
+        ArrayDType::Boolean | ArrayDType::Int32 => unreachable!("floating dtype was validated"),
     }
 }
 
@@ -315,17 +338,17 @@ fn numeric_binary(
     let left = BroadcastView::new(left, shape);
     let right = BroadcastView::new(right, shape);
     match dtype {
-        ArrayDType::Float32 => float_output(shape, nullable, execution, check, |index| {
+        ArrayDType::Float32 => primitive_output(shape, nullable, execution, check, |index| {
             left.number32(index)
                 .zip(right.number32(index))
                 .map(|(left, right)| operation32(left, right))
         }),
-        ArrayDType::Float64 => float_output(shape, nullable, execution, check, |index| {
+        ArrayDType::Float64 => primitive_output(shape, nullable, execution, check, |index| {
             left.number64(index)
                 .zip(right.number64(index))
                 .map(|(left, right)| operation64(left, right))
         }),
-        ArrayDType::Boolean => unreachable!("numeric dtype was validated"),
+        ArrayDType::Boolean | ArrayDType::Int32 => unreachable!("floating dtype was validated"),
     }
 }
 
@@ -472,16 +495,29 @@ fn compare(
     right: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
-    mut operation: impl FnMut(f64, f64) -> bool,
+    mut float_operation: impl FnMut(f64, f64) -> bool,
+    mut int_operation: impl FnMut(i32, i32) -> bool,
 ) -> Result<NativeArray> {
-    numeric_promotion(left, right)?;
+    let integer = left.dtype() == ArrayDType::Int32 && right.dtype() == ArrayDType::Int32;
+    if !integer {
+        numeric_promotion(left, right)?;
+    }
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
     let nullable = left.has_nulls() || right.has_nulls();
     let left = BroadcastView::new(left, shape);
     let right = BroadcastView::new(right, shape);
-    boolean_output(shape, nullable, execution, check, |index| {
-        Some(operation(left.number64(index)?, right.number64(index)?))
-    })
+    if integer {
+        boolean_output(shape, nullable, execution, check, |index| {
+            Some(int_operation(left.int32(index)?, right.int32(index)?))
+        })
+    } else {
+        boolean_output(shape, nullable, execution, check, |index| {
+            Some(float_operation(
+                left.number64(index)?,
+                right.number64(index)?,
+            ))
+        })
+    }
 }
 
 fn boolean_binary(
@@ -504,14 +540,14 @@ fn boolean_binary(
 
 macro_rules! ordered {
     ($name:ident, $checked:ident, $operator:tt) => {
-        #[doc = concat!("Compares floating operands using IEEE `", stringify!($operator), "`, propagating nulls.")]
-        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating operands, operand shapes, or output limits."]
+        #[doc = concat!("Compares floating or Int32 operands using `", stringify!($operator), "`, propagating nulls.")]
+        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating or Int32 operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
         }
         #[allow(clippy::float_cmp, reason = "The public contract requires exact IEEE equality.")]
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
-            compare(left, right, execution, check, |left, right| left $operator right)
+            compare(left, right, execution, check, |left, right| left $operator right, |left, right| left $operator right)
         }
     };
 }
@@ -523,8 +559,8 @@ ordered!(greater_equal, greater_equal_checked, >=);
 
 macro_rules! equality {
     ($name:ident, $checked:ident, $operator:tt) => {
-        #[doc = concat!("Compares floating or Boolean operands using `", stringify!($operator), "`, propagating nulls.")]
-        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for mixed Boolean/floating operands, operand shapes, or output limits."]
+        #[doc = concat!("Compares floating, Int32 or Boolean operands using `", stringify!($operator), "`, propagating nulls.")]
+        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible operand types or shapes, or output limits."]
         #[allow(clippy::float_cmp, reason = "The public contract requires exact IEEE equality.")]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
@@ -534,7 +570,7 @@ macro_rules! equality {
             if left.dtype() == ArrayDType::Boolean {
                 boolean_binary(left, right, execution, check, |left, right| Some(left? $operator right?))
             } else {
-                compare(left, right, execution, check, |left, right| left $operator right)
+                compare(left, right, execution, check, |left, right| left $operator right, |left, right| left $operator right)
             }
         }
     };
@@ -615,6 +651,11 @@ logical!(
 fn branch_dtype(if_true: ArrayView<'_>, if_false: ArrayView<'_>) -> Result<ArrayDType> {
     match (if_true.dtype(), if_false.dtype()) {
         (ArrayDType::Boolean, ArrayDType::Boolean) => Ok(ArrayDType::Boolean),
+        (ArrayDType::Int32, ArrayDType::Int32) => Ok(ArrayDType::Int32),
+        (ArrayDType::Int32, _) | (_, ArrayDType::Int32) => Err(invalid(
+            "if_false.dtype",
+            "an Int32 branch requires another Int32 branch",
+        )),
         (ArrayDType::Float32, ArrayDType::Float32) => Ok(ArrayDType::Float32),
         (ArrayDType::Boolean, _) | (_, ArrayDType::Boolean) => Err(invalid(
             "if_false.dtype",
@@ -703,7 +744,7 @@ pub(super) fn where_checked(
     let if_true = BroadcastView::new(if_true, shape);
     let if_false = BroadcastView::new(if_false, shape);
     match dtype {
-        ArrayDType::Float32 => float_output(shape, nullable, execution, check, |index| {
+        ArrayDType::Float32 => primitive_output(shape, nullable, execution, check, |index| {
             select(
                 condition.boolean(index),
                 if_true,
@@ -712,13 +753,22 @@ pub(super) fn where_checked(
                 BroadcastView::number32,
             )
         }),
-        ArrayDType::Float64 => float_output(shape, nullable, execution, check, |index| {
+        ArrayDType::Float64 => primitive_output(shape, nullable, execution, check, |index| {
             select(
                 condition.boolean(index),
                 if_true,
                 if_false,
                 index,
                 BroadcastView::number64,
+            )
+        }),
+        ArrayDType::Int32 => primitive_output(shape, nullable, execution, check, |index| {
+            select(
+                condition.boolean(index),
+                if_true,
+                if_false,
+                index,
+                BroadcastView::int32,
             )
         }),
         ArrayDType::Boolean => boolean_output(shape, nullable, execution, check, |index| {

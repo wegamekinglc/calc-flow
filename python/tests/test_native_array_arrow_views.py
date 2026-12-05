@@ -6,7 +6,7 @@ import pytest
 from calc_flow import Batch, array
 
 
-@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64(), pa.bool_()])
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64(), pa.int32(), pa.bool_()])
 def test_nullable_arrow_views_share_original_buffers(dtype: pa.DataType) -> None:
     tail = [False, None, True, False] if dtype == pa.bool_() else [1, None, 3, 4]
     source = pa.array([None] * 11 + tail, type=dtype).slice(11)
@@ -47,7 +47,7 @@ def test_nullable_arrow_materializing_transpose_reorders_values_and_mask() -> No
     assert values.address != source.buffers()[1].address
 
 
-@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64(), pa.int32()])
 def test_all_valid_arrow_slice_shares_payload(dtype: pa.DataType) -> None:
     values = pa.array(range(15), type=dtype).buffers()[1]
     bitmap = pa.py_buffer(b"\xff\xff")
