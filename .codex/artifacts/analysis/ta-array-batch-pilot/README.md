@@ -46,6 +46,9 @@ Their outputs match bitwise on the registered price sequence and can differ
 for other inputs. Both public modes produced 5,034 bitwise-equal compact
 values in the 1,024-row C/Rust golden dataset. The release extension ran all
 26 focused array-interop and TA tests under CPython 3.13 and 3.9.
+The source recorded in the timing JSON precedes the subsequent lint edits
+to input validation, result construction and registration. The same buffer
+layouts and numerical kernels are used.
 [Raw paired timings and extension digest](results.json) · [Golden verification](golden.json)
 
 ## Reproduction
