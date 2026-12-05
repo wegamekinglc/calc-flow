@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-06: Add opt-in bidirectional zero-copy NumPy interoperability for
+  compatible native float arrays. Preserve Arrow validity buffers and offsets
+  across nullable float slice exports, reshapes, and native Batch conversions.
+  See [array buffer sharing](docs/array-guide.md#share-array-buffers).
+
 - 2026-12-06: Add caller-driven `ArrayExpr.session` with native vector results
   and managed v4 checkpoints. The same rolling mean, EWMA, and rolling standard
   deviation declarations support finite collection. Add native trailing-axis

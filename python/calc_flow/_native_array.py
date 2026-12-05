@@ -34,8 +34,41 @@ class ArrayExecutionOptions:
         _integer(self.max_allocation_bytes, "max_allocation_bytes")
 
 
-def from_numpy(values: np.ndarray) -> NativeArray:
-    """Copy a rank-0/1/2 bool/float32/float64 ndarray into immutable storage."""
+def asarray(values: object, *, copy: bool = False) -> NativeArray:
+    """Borrow immutable array buffers or explicitly snapshot a NumPy ndarray.
+
+    Zero-copy NumPy inputs are aligned native-endian float32/float64 with
+    rank up to two in C order and an immutable owner. Arrow inputs follow
+    the producer's read-only buffer contract.
+    """
+    if type(copy) is not bool:
+        raise TypeError("copy must be a bool")
+    if copy:
+        return _snapshot_numpy(values)
+    if isinstance(values, NativeArray):
+        return values
+
+    import pyarrow as pa
+
+    if isinstance(values, pa.Array):
+        if values.type in (pa.float32(), pa.float64()) and len(values):
+            data = values.buffers()[1]
+            if data.address % (values.type.bit_width // 8):
+                raise BufferError("zero-copy Arrow import requires aligned values")
+        return from_arrow(values)
+    return _borrow_numpy(values)
+
+
+def from_numpy(values: np.ndarray, *, copy: bool = True) -> NativeArray:
+    """Snapshot a NumPy ndarray or borrow a compatible, immutable float view."""
+    if type(copy) is not bool:
+        raise TypeError("copy must be a bool")
+    if copy:
+        return _snapshot_numpy(values)
+    return _borrow_numpy(values)
+
+
+def _snapshot_numpy(values: object) -> NativeArray:
     import numpy as np
 
     if type(values) is not np.ndarray:
@@ -49,6 +82,89 @@ def from_numpy(values: np.ndarray) -> NativeArray:
     return _native._native_array_from_bytes(
         values.tobytes(order="C"), str(values.dtype), list(values.shape)
     )
+
+
+def _numpy_view(values: object) -> np.ndarray:
+    import numpy as np
+
+    if type(values) is np.ndarray:
+        return values
+    if type(values) is memoryview:
+        if not values.c_contiguous:
+            raise BufferError("zero-copy import requires a C-contiguous buffer")
+        return np.asarray(values)
+    if isinstance(values, np.ma.MaskedArray):
+        raise BufferError("masked input requires an Arrow validity bitmap")
+    protocol = getattr(values, "__array_interface__", None)
+    if protocol is None:
+        raise TypeError("expected a native array, Arrow array or NumPy buffer")
+    if protocol.get("mask") is not None:
+        raise BufferError("masked input requires an Arrow validity bitmap")
+    if protocol.get("strides") is not None:
+        raise BufferError("zero-copy import requires a C-contiguous buffer")
+    buffer = protocol.get("data")
+    if type(buffer) not in (bytes, memoryview):
+        raise BufferError("array interface must export an immutable buffer")
+    # Use the buffer-protocol constructor so NumPy validates the extent. Do not
+    # hand it an untrusted array interface containing a raw address.
+    dtype = np.dtype(protocol["typestr"])
+    if dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise BufferError(
+            "zero-copy NumPy import requires native-endian float32 or float64"
+        )
+    return np.ndarray(
+        protocol["shape"], dtype=dtype, buffer=buffer, offset=protocol.get("offset", 0)
+    )
+
+
+def _borrow_numpy(values: object) -> NativeArray:
+    import numpy as np
+    import pyarrow as pa
+
+    view = _numpy_view(values)
+    if view.dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise BufferError(
+            "zero-copy NumPy import requires native-endian float32 or float64"
+        )
+    if view.ndim > 2 or not view.flags.c_contiguous or not view.flags.aligned:
+        raise BufferError(
+            "zero-copy NumPy import requires aligned C-contiguous rank 0–2"
+        )
+    start, end = _immutable_numpy_extent(view)
+    buffer = pa.py_buffer(view)
+    if view.size and not (
+        start <= buffer.address and buffer.address + buffer.size <= end
+    ):
+        raise BufferError("NumPy view is outside its immutable owner's buffer")
+    arrow = pa.Array.from_buffers(
+        pa.from_numpy_dtype(view.dtype), view.size, [None, buffer]
+    )
+    return _native._native_array_from_arrow(arrow, list(view.shape))
+
+
+def _immutable_numpy_extent(view: np.ndarray) -> tuple[int, int]:
+    import numpy as np
+    import pyarrow as pa
+
+    root = view
+    while type(root) in (np.ndarray, memoryview):
+        if type(root) is np.ndarray:
+            if root.flags.writeable:
+                raise BufferError(
+                    "writable NumPy storage requires an explicit snapshot"
+                )
+            root = root.base
+        else:
+            if not root.readonly:
+                raise BufferError("writable buffer requires an explicit snapshot")
+            root = root.obj
+    if type(root) is bytes:
+        buffer = pa.py_buffer(root)
+        return buffer.address, buffer.address + buffer.size
+    if isinstance(root, NativeArray):
+        start, _ = root.__array_interface__["data"]
+        return start, start + root.element_count * np.dtype(root.dtype).itemsize
+    raise BufferError("zero-copy NumPy import requires a verifiable immutable owner")
 
 
 def from_arrow(

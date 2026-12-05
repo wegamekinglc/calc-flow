@@ -293,7 +293,9 @@ jobs:
             python/tests/test_execution_options.py \
             python/tests/test_batch.py \
             python/tests/test_config.py \
-            python/tests/test_udf.py
+            python/tests/test_udf.py \
+            python/tests/test_native_array_interop.py \
+            python/tests/test_native_array_arrow_views.py
       - name: Test Python 3.9 JAX array extra
         if: matrix.python_version == '3.9'
         run: |
@@ -381,6 +383,7 @@ jobs:
     needs: [verify-v3-artifacts]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.13"
@@ -395,6 +398,12 @@ jobs:
           python -m venv /tmp/calc-flow-v3-smoke
           /tmp/calc-flow-v3-smoke/bin/pip install dist-v3/*-cp313-abi3-*.whl
           /tmp/calc-flow-v3-smoke/bin/python -c "import calc_flow; assert calc_flow.__version__"
+      - name: Verify array interop on the installed v3 wheel
+        run: |
+          /tmp/calc-flow-v3-smoke/bin/pip install pytest numpy
+          /tmp/calc-flow-v3-smoke/bin/python -m pytest -q \
+            python/tests/test_native_array_interop.py \
+            python/tests/test_native_array_arrow_views.py
 
   publish-python-core:
     name: Publish calc-flow-python to PyPI

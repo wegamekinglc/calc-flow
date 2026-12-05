@@ -141,11 +141,19 @@ fn is_pyarrow_instance<'py>(
 }
 
 pub(crate) fn import_array(value: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
-    ArrayData::from_pyarrow_bound(value).map(make_array)
+    import_array_data(value).map(make_array)
+}
+
+pub(crate) fn import_array_data(value: &Bound<'_, PyAny>) -> PyResult<ArrayData> {
+    ArrayData::from_pyarrow_bound(value)
 }
 
 pub(crate) fn export_array(py: Python<'_>, array: &dyn Array) -> PyResult<Py<PyAny>> {
-    array.to_data().to_pyarrow(py).map(Bound::unbind)
+    export_array_data(py, &array.to_data())
+}
+
+pub(crate) fn export_array_data(py: Python<'_>, data: &ArrayData) -> PyResult<Py<PyAny>> {
+    data.to_pyarrow(py).map(Bound::unbind)
 }
 
 pub(crate) fn import_data_type(value: &Bound<'_, PyAny>) -> PyResult<DataType> {

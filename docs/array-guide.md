@@ -13,6 +13,35 @@ collection or compilation. Example 06
 and the NumPy parts of examples 07 and 11 require NumPy; example 07 skips its
 JAX part when JAX is unavailable.
 
+## Share array buffers
+
+Borrow immutable contiguous NumPy floating storage once, then pass the native
+owner to multiple array functions. The borrowed view retains its source until
+the last consumer releases it. This example creates an immutable source from
+bytes before borrowing.
+
+```python
+import struct
+
+import numpy as np
+
+from calc_flow import array as cfa
+
+source = np.frombuffer(struct.pack("=3d", 2.0, 4.0, 8.0), dtype=np.float64)
+values = cfa.asarray(source, copy=False)
+shared = values.to_numpy(copy=False)
+if not np.shares_memory(source, shared) or shared.flags.writeable:
+    raise RuntimeError("expected a shared read-only view")
+
+average = cfa.rolling_mean(values, window=2)
+if average.to_arrow().to_pylist() != [2.0, 3.0, 6.0]:
+    raise RuntimeError("unexpected rolling mean")
+```
+
+Use `from_numpy` for a snapshot of a mutable ndarray. Use Arrow directly when
+the source has nulls or bit-packed Boolean values. See the
+[copy and lifetime contracts](python-api.md#native-arrays).
+
 ## Run one array calculation over history and live samples
 
 Declare one native floating vector with `shape=(None,)`. Use the same
