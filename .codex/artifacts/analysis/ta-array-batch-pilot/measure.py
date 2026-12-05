@@ -62,19 +62,16 @@ def measure(name, baseline, candidate, repeats: int) -> dict:
     return {"name": name, "repeats": repeats, "rounds": rounds}
 
 
-def verify(left, right, atol: float = 0) -> None:
+def verify(left, right) -> None:
     left_arrow, right_arrow = left.to_arrow(), right.to_arrow()
     if left.shape != right.shape:
         raise RuntimeError("Result shapes differ")
     np.testing.assert_array_equal(
         left_arrow.is_null().to_pylist(), right_arrow.is_null().to_pylist()
     )
-    np.testing.assert_allclose(
-        left.to_numpy(fill_value=np.nan),
-        right.to_numpy(fill_value=np.nan),
-        atol=atol,
-        rtol=0,
-        equal_nan=True,
+    np.testing.assert_array_equal(
+        left.to_numpy(fill_value=np.nan).view(np.uint64),
+        right.to_numpy(fill_value=np.nan).view(np.uint64),
     )
 
 

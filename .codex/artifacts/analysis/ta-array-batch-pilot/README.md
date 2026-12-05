@@ -24,6 +24,30 @@ compact buffers from the catalog differential in the TA-Lib evaluation.
 For each function it checks both public call modes, and compares warmup
 validity and output bytes.
 
+## Measured results
+
+One Linux WSL2 machine, i9-13900HX, CPU 6. Both arms ran in the same installed
+release layout. Each range below comes from one of the two predeclared timing
+rounds. The comparison includes output construction and destruction.
+
+| Case       | Baseline median, µs | Prepared median, µs | Paired change           |
+|------------|---------------------|---------------------|-------------------------|
+| BOP 8,192  | 250.21 / 246.14     | 14.52 / 14.75       | −94.30% / −94.21%        |
+| SMA 8,192  | 118.55 / 125.26     | 12.35 / 12.95       | −89.46% / −89.65%        |
+
+For BOP, the two intervals are [−94.63%, −93.91%] and [−94.38%, −93.87%].
+The arithmetic and select baseline materializes five arrays with a combined
+263,208 retained bytes, including shape entries. The prepared kernel holds
+the 65,544-byte result allocation. This accounts for those array buffers.
+It excludes fixed headers, allocator overhead, and process-wide memory.
+
+The SMA case compares the existing compensated rolling mean with TA-Lib SMA.
+Their outputs match bitwise on the registered price sequence and can differ
+for other inputs. Both public modes produced 5,034 bitwise-equal compact
+values in the 1,024-row C/Rust golden dataset. The release extension ran all
+26 focused array-interop and TA tests under CPython 3.13 and 3.9.
+[Raw paired timings and extension digest](results.json) · [Golden verification](golden.json)
+
 ## Reproduction
 
 Build a release Python package from the checkout and set `PYTHONPATH` to the

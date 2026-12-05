@@ -60,7 +60,7 @@ impl Bop {
         preflight(len, 0, 1, &self.execution)?;
         validate_values(&inputs)?;
 
-        let [open, high, low, close] = inputs.map(|column| column.values());
+        let [open, high, low, close] = inputs.map(Input::values);
         let mut values = vec![0.0; len];
         if len != 0 {
             let range = CORE

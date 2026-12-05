@@ -1,0 +1,37 @@
+{
+  "BOP": {
+    "warmup_nulls_per_column": 0,
+    "columns": [
+      {
+        "values_verified": 1024,
+        "sha256": "19c5cf911a766e712f29317d623479f5763813121ff3119e22cbfb8e32c84f87"
+      }
+    ]
+  },
+  "SMA": {
+    "warmup_nulls_per_column": 29,
+    "columns": [
+      {
+        "values_verified": 995,
+        "sha256": "f270473dc8944b3d2442137b4e9ebab46b0570bc89b8e7fb8e31455361e8c793"
+      }
+    ]
+  },
+  "BBANDS": {
+    "warmup_nulls_per_column": 19,
+    "columns": [
+      {
+        "values_verified": 1005,
+        "sha256": "e4fc6d75f8da8141c7f149b31535788916ade84c998193a032ab39e2035f631b"
+      },
+      {
+        "values_verified": 1005,
+        "sha256": "eca21380c745b6e1117ddceb613f2d489d87726c22ef002652e2f93219b3c1ad"
+      },
+      {
+        "values_verified": 1005,
+        "sha256": "bec402db0f1b87276d45a7d5f66aa3c4ab400813808418f99a6cc3d67ddb2cea"
+      }
+    ]
+  }
+}
