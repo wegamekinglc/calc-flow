@@ -15,6 +15,16 @@ pub struct SupertrendOutputs {
     pub trend: NativeArray,
 }
 
+impl SupertrendOutputs {
+    fn from_values(line: Vec<f64>, trend: Vec<i32>, len: usize, prefix: usize) -> Result<Self> {
+        let mask = validity(len, prefix);
+        Ok(Self {
+            supertrend: NativeArray::from_f64(line, vec![len], mask.clone())?,
+            trend: NativeArray::from_i32(trend, vec![len], mask)?,
+        })
+    }
+}
+
 /// Prepared TA-Lib Supertrend over high, low and close columns.
 #[derive(Clone, Copy, Debug)]
 pub struct Supertrend {
@@ -73,11 +83,7 @@ impl Supertrend {
     ) -> Result<SupertrendOutputs> {
         let len = high.element_count();
         let prefix = self.lookback.min(len);
-        let inputs = [
-            Input::new("high", high, len)?,
-            Input::new("low", low, len)?,
-            Input::new("close", close, len)?,
-        ];
+        let inputs = input_columns(high, low, close, len)?;
         preflight_layout(len, prefix, 2, OUTPUT_ROW_BYTES, &self.execution)?;
         validate_work(len)?;
         validate_values(&inputs)?;
@@ -101,12 +107,21 @@ impl Supertrend {
                 .map_err(kernel_error)?;
             validate_range(range, prefix, len)?;
         }
-        let mask = validity(len, prefix);
-        Ok(SupertrendOutputs {
-            supertrend: NativeArray::from_f64(line, vec![len], mask.clone())?,
-            trend: NativeArray::from_i32(trend, vec![len], mask)?,
-        })
+        SupertrendOutputs::from_values(line, trend, len, prefix)
     }
+}
+
+fn input_columns<'a>(
+    high: &'a NativeArray,
+    low: &'a NativeArray,
+    close: &'a NativeArray,
+    len: usize,
+) -> Result<[Input<'a>; 3]> {
+    Ok([
+        Input::new("high", high, len)?,
+        Input::new("low", low, len)?,
+        Input::new("close", close, len)?,
+    ])
 }
 
 fn validate_work(len: usize) -> Result<()> {
