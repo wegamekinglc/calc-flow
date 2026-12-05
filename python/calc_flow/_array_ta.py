@@ -110,7 +110,8 @@ class _Sma:
 
 
 class _Bbands:
-    def __call__(
+    # Preserve named TA parameters on the public callable.
+    def __call__(  # noqa: PLR0913
         self,
         values: object,
         /,
