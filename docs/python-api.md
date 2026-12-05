@@ -1748,9 +1748,9 @@ arrays. There are no Python indicator state handles.
 ### TA-Lib batch indicators
 
 `calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, Bollinger Bands with an SMA
-middle band, MINMAXINDEX, and CDLENGULFING. Inputs are rank-one float64 arrays.
-BOP and CDLENGULFING take four equal-length columns in open, high, low, close
-order. The direct functions can
+middle band, MINMAXINDEX, CDLENGULFING, and Supertrend. Inputs are rank-one
+float64 arrays. BOP and CDLENGULFING take four equal-length columns in open,
+high, low, close order. The direct functions can
 borrow inputs supported by `array.asarray(..., copy=False)`. A prepared call
 accepts `NativeArray` owners and reuses its validated parameters and limits
 across independent batches.
@@ -1793,6 +1793,18 @@ are limited to 100 million value visits per call, with a charge of
 `2 * (period - 1) * output_count`. CDLENGULFING returns a single Int32 owner.
 Its first two items are null. Bullish scores are `100` or `80` and bearish
 scores are `-100` or `-80`. Zero is a valid neutral score.
+
+`ta.supertrend(high, low, close, time_period=10, multiplier=3.0)` returns
+`supertrend`, a Float64 trailing band, and `trend`, an Int32 direction
+that is +1 while tracking the lower band and −1 while tracking the upper
+band. The outputs share a warmup bitmap. Periods range from 2 to 100,000
+and multipliers from 0 through 3e37. The default TA-Lib settings start
+in an upward trend at the first valid result. Use `ta.supertrend.prepare(...)`
+to reuse the configuration with new native HLC columns. The values occupy
+12 bytes per input position. The allocation limit also charges both shape
+descriptors and one validity bitmap. The upstream kernel carries the ATR
+and bands as scalar state. The linear batch call admits at most 10 million
+input rows.
 
 ### Native elementwise operations
 

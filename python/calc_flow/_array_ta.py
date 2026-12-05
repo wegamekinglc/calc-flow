@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         _PreparedCdlEngulfing,
         _PreparedMinMaxIndex,
         _PreparedSma,
+        _PreparedSupertrend,
     )
 
 
@@ -36,6 +37,13 @@ class MinMaxIndexOutputs(NamedTuple):
 
     min_idx: NativeArray
     max_idx: NativeArray
+
+
+class SupertrendOutputs(NamedTuple):
+    """Same-length Float64 band and signed Int32 direction."""
+
+    supertrend: NativeArray
+    trend: NativeArray
 
 
 def _limits(execution: ArrayExecutionOptions | None) -> tuple[int, int]:
@@ -197,8 +205,46 @@ class _CdlEngulfing:
         return _native._prepare_ta_cdlengulfing(_limits(execution))
 
 
+class _Supertrend:
+    def __call__(
+        self,
+        high: object,
+        low: object,
+        close: object,
+        /,
+        *,
+        time_period: int = 10,
+        multiplier: float = 3.0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> SupertrendOutputs:
+        """Compute the trailing band and a signed direction for each HLC bar."""
+        return self.prepare(
+            time_period=time_period, multiplier=multiplier, execution=execution
+        )(
+            asarray(high, copy=False),
+            asarray(low, copy=False),
+            asarray(close, copy=False),
+        )
+
+    def prepare(
+        self,
+        *,
+        time_period: int = 10,
+        multiplier: float = 3.0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> _PreparedSupertrend:
+        """Return a reusable native HLC call with validated parameters."""
+        return _native._prepare_ta_supertrend(
+            _integer(time_period, "options.time_period"),
+            _real(multiplier, "options.multiplier"),
+            _limits(execution),
+            SupertrendOutputs,
+        )
+
+
 bop = _Bop()
 sma = _Sma()
 bbands = _Bbands()
 minmaxindex = _MinMaxIndex()
 cdlengulfing = _CdlEngulfing()
+supertrend = _Supertrend()

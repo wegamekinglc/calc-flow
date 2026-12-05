@@ -1,5 +1,5 @@
 use super::{
-    CORE, Input, kernel_error, preflight_values, validate_period, validate_range, validate_values,
+    CORE, Input, kernel_error, preflight_layout, validate_period, validate_range, validate_values,
     validity,
 };
 use crate::{
@@ -60,7 +60,7 @@ impl MinMaxIndex {
         let len = input.element_count();
         let prefix = self.lookback.min(len);
         let input = Input::new("real", input, len)?;
-        preflight_values(len, prefix, 2, size_of::<i32>(), &self.execution)?;
+        preflight_layout(len, prefix, 2, 2 * size_of::<i32>(), &self.execution)?;
         preflight_index_work(len, prefix)?;
         validate_values(&[input])?;
         self.evaluate(input.values(), prefix)
@@ -131,7 +131,7 @@ impl CdlEngulfing {
         let len = open.element_count();
         let prefix = self.lookback.min(len);
         let inputs = Input::ohlc(open, high, low, close, len)?;
-        preflight_values(len, prefix, 1, size_of::<i32>(), &self.execution)?;
+        preflight_layout(len, prefix, 1, size_of::<i32>(), &self.execution)?;
         validate_values(&inputs)?;
         engulfing_scores(inputs.map(Input::values), prefix)
     }

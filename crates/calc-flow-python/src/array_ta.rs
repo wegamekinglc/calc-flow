@@ -7,6 +7,7 @@ use pyo3::{prelude::*, types::PyType};
 use crate::array::PyNativeArray;
 
 mod integer;
+mod supertrend;
 
 fn execution_limits(execution: (usize, usize)) -> ArrayExecutionOptions {
     ArrayExecutionOptions::default()
@@ -128,7 +129,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPreparedSma>()?;
     module.add_class::<PyPreparedBbands>()?;
     register_preparation_functions(module)?;
-    integer::register(module)
+    integer::register(module)?;
+    supertrend::register(module)
 }
 
 fn register_preparation_functions(module: &Bound<'_, PyModule>) -> PyResult<()> {
