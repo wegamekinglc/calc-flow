@@ -37,7 +37,8 @@ regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
-serde_json.workspace = true
+# Checkpoint metadata preserves object insertion order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 smallvec = "1.15.2"
 tempfile.workspace = true

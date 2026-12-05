@@ -15,7 +15,7 @@ pub(super) fn validate(arrays: &[ArrayRef], check: Check<'_>) -> Result<()> {
     }
     validate_data(&data, check)
 }
-fn validate_data(data: &[ArrayData], check: Check<'_>) -> Result<()> {
+pub(super) fn validate_data(data: &[ArrayData], check: Check<'_>) -> Result<()> {
     walk(data.len(), &|index| &data[index], check)?;
     super::views::validate(data, check)
 }

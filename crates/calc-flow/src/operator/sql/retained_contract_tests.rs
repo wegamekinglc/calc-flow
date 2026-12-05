@@ -555,20 +555,22 @@ async fn test_sql_retained_shared_backing_with_large_schema_metadata_remains_val
 #[tokio::test]
 async fn test_sql_retained_schema_workspace_rejects_before_arrow_allocation() {
     let metadata =
-        std::collections::HashMap::from([("schema-payload".into(), "x".repeat(1 << 20))]);
+        datafusion::arrow::datatypes::Metadata::new().with("schema-payload", "x".repeat(1 << 20));
     assert_schema_workspace_funded(metadata, "schema-allocation-boundary").await;
 }
 
 #[tokio::test]
-async fn test_sql_retained_schema_workspace_accounts_reserved_metadata_capacity() {
-    let metadata = std::collections::HashMap::with_capacity(1 << 15);
-    assert!(metadata.is_empty());
-    assert!(metadata.clone().capacity() >= 1 << 15);
-    assert_schema_workspace_funded(metadata, "schema-capacity-boundary").await;
+async fn test_sql_retained_schema_workspace_accounts_metadata_map_storage() {
+    // Short keys and empty values keep the string charge small while the Arrow
+    // metadata entries still require B-tree node storage.
+    let metadata = (0..128)
+        .map(|entry| (format!("{entry:03}"), String::new()))
+        .collect::<BTreeMap<_, _>>();
+    assert_schema_workspace_funded(metadata.into(), "schema-map-boundary").await;
 }
 
 async fn assert_schema_workspace_funded(
-    metadata: std::collections::HashMap<String, String>,
+    metadata: datafusion::arrow::datatypes::Metadata,
     source: &str,
 ) {
     let (operator, job, mut output) = setup(RAW_SUM);

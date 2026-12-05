@@ -5,9 +5,8 @@
 //! shared implementation for materialized records: the sequence range is
 //! validated before any batch is built, a record that fits one message skips
 //! the per-row scan, per-row charges come from the allocation-free
-//! [`RowCosts`] measurement for flat columns, and dictionary or list columns
-//! charge their unsliced child data once per chunk range instead of once per
-//! row (Arrow `ArrayData::slice` never slices non-struct children).
+//! [`RowCosts`] measurement for flat columns. Retained child arrays and
+//! variadic byte-view buffers are charged once per chunk range.
 //!
 //! Range charges never under-report [`Batch::estimated_bytes`] for the
 //! emitted chunk, so the per-chunk recheck in `build_output_batches` is an
@@ -175,7 +174,7 @@ fn chunked_record_batches(
 /// `nulls` tracks every null-bearing column so a chunk range can top the
 /// per-null-cell row charges up to the sliced validity bitmap the envelope
 /// estimator bills. `chunk` is the fixed per-chunk charge for child subtrees
-/// (dictionaries, list values) that Arrow slicing keeps at full length.
+/// (dictionaries, list values) and variadic buffers that Arrow slicing retains.
 struct ChargePlan<'a> {
     rows: RowCosts,
     nulls: Vec<&'a NullBuffer>,
@@ -395,16 +394,34 @@ fn accumulate_nested_column<'a>(
         "batch",
     )?;
     charges.validity.extend(column.nulls());
-    accumulate_children(column, chunk, check)
+    accumulate_retained_buffers(column, chunk, check)
 }
-fn accumulate_children(
+fn accumulate_retained_buffers(
     column: &dyn Array,
     chunk: &mut usize,
     check: &mut (impl FnMut() -> Result<()> + ?Sized),
 ) -> Result<()> {
-    for (index, child) in column.to_data().child_data().iter().enumerate() {
+    let data = column.to_data();
+    accumulate_view_buffers(&data, chunk, check)?;
+    for (index, child) in data.child_data().iter().enumerate() {
         tick(index, check)?;
         *chunk = checked_accumulate(*chunk, child_slice_memory(child)?, "batch")?;
+    }
+    Ok(())
+}
+
+fn accumulate_view_buffers(
+    data: &ArrayData,
+    chunk: &mut usize,
+    check: &mut (impl FnMut() -> Result<()> + ?Sized),
+) -> Result<()> {
+    if matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+        // Arrow's slice estimate includes the full capacity of each variadic
+        // buffer. Slicing shares them, including buffers without visible references.
+        for (index, buffer) in data.buffers().iter().skip(1).enumerate() {
+            tick(index, check)?;
+            *chunk = checked_accumulate(*chunk, buffer.capacity(), "batch")?;
+        }
     }
     Ok(())
 }

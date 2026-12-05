@@ -1,4 +1,4 @@
-use super::super::{single, workspace};
+use super::super::{math, single, workspace};
 use super::{At, Check, Cost, Piece, Result, invalid, node};
 use datafusion::arrow::{
     array::{Array, RunArray, downcast_run_array},
@@ -19,10 +19,23 @@ pub(super) fn plan(
     };
     let width = end_width(ends.data_type(), rows)?;
     let active = active(count, at, check)?;
+    if active.is_empty() {
+        return empty_cost(dtype, count, check);
+    }
     let mut slices = |index| physical(at(active[index])?);
     let values = node(values.data_type(), active.len(), &mut slices, check)?;
     let own = storage::plan(width, active.len(), &mut slices, check)?;
     values.combine(own)
+}
+fn empty_cost(dtype: &DataType, count: usize, check: Check<'_>) -> Result<Cost> {
+    let empty = super::super::super::scalar_materialization_plan::null_array_cost(dtype, 0, check)?;
+    Ok(Cost {
+        owned: empty.logical_owned,
+        temporary: math::add(
+            empty.construction_peak,
+            math::scale(math::vector::<&dyn Array>(count), 2)?,
+        )?,
+    })
 }
 fn end_width(dtype: &DataType, rows: u64) -> Result<u64> {
     let width = match dtype {
@@ -41,9 +54,6 @@ fn active(count: usize, at: &mut At<'_>, check: Check<'_>) -> Result<Vec<usize>>
         if at(index)?.len != 0 {
             active.push(index);
         }
-    }
-    if active.is_empty() {
-        return Err(invalid("empty normal run concat"));
     }
     Ok(active)
 }

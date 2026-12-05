@@ -223,7 +223,7 @@ async fn test_columnar_checkpoint_restores_partial_prefix_and_continues() {
             .inline_metadata
             .get("layout_version")
             .and_then(serde_json::Value::as_u64),
-        Some(11)
+        Some(12)
     );
     let snapshot_capacity = snapshot
         .segments

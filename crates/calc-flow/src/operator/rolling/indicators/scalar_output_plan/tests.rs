@@ -1251,19 +1251,18 @@ fn test_normal_run_two_value_slices_use_normal_byte_concat() {
 }
 
 #[test]
-fn test_normal_run_all_filtered_empty_keeps_the_pinned_controlled_error() {
+fn test_normal_run_all_filtered_empty_has_a_funded_typed_child() {
+    use datafusion::arrow::array::{Array, ListArray};
     let values = [Some(list_run_scalar(true)), Some(list_run_scalar(true))];
     let dtype = values[0].as_ref().unwrap().data_type();
-    let schema = Schema::new(vec![Field::new("nested_run", dtype.clone(), true)]);
-    let result = plan(&schema, 2, &mut |_, row| values[row].as_ref(), &mut || {
-        Ok(())
-    });
-    assert!(
-        matches!(result, Err(crate::CalcFlowError::Format {message}) if message.contains("empty normal run concat"))
-    );
-    assert!(
-        super::encode_column(&dtype, 2, &mut |row| values[row].as_ref(), &mut || Ok(())).is_err()
-    );
+    assert_column_fits(&dtype, &values);
+    let output =
+        super::encode_column(&dtype, 2, &mut |row| values[row].as_ref(), &mut || Ok(())).unwrap();
+    assert_eq!(output.data_type(), &dtype);
+    let output = output.as_any().downcast_ref::<ListArray>().unwrap();
+    assert_eq!(output.value_offsets(), &[0, 0, 0]);
+    assert_eq!(output.null_count(), 0);
+    assert!(output.values().is_empty());
 }
 
 fn overflowing_large_list() -> ScalarValue {

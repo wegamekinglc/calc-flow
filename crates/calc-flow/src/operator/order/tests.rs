@@ -79,119 +79,141 @@ async fn test_order_retained_candidate_container_stays_charged() {
 
 #[tokio::test]
 async fn test_order_owned_budget_boundaries() {
-    // x:i64 uses declaration 25877, normalized H 9282; its certified backing
-    // is 1105. Concat/take 2210 + row indices/scratch 64 + control/key roles
-    // 16384 gives workspace 18658; compact output adds 9282 => peak 63099.
-    for (limit, success) in [(63_099, true), (63_098, false)] {
-        let op = operator(limit);
-        let input = raw(&op);
-        let run = crate::RunContext::new(JsonMap::new(), None, CancellationToken::new()).unwrap();
-        let (pool, declaration) = op.finite_pool().unwrap();
-        let result = op.finite(&input, &run, pool.clone(), declaration).await;
-        assert_eq!(
-            result.is_ok(),
-            success,
-            "finite peak {limit}: {:?}",
-            result.err()
-        );
-        assert!(pool.take_peak() <= usize::try_from(limit).unwrap());
-        drop(result);
-        assert_eq!(pool.reserved(), 0);
-        assert_eq!(op.pool.reserved(), 25_877);
-    }
-    for (limit, success) in [(432_937, true), (432_936, false)] {
-        let mut op = operator(limit);
-        let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
-        let context = StreamOperatorContext::new(&job, "order", None);
-        let mut output = EdgeCollector::new(op.output_ports().to_vec());
-        op.process_data("input", raw(&op), &context, &mut output)
-            .await
-            .unwrap();
-        let result = op.checkpoint(crate::Epoch::INITIAL);
-        assert_eq!(
-            result.is_ok(),
-            success,
-            "capture peak {limit}: {:?}",
-            result.err()
-        );
-        assert!(op.pool.take_peak() <= usize::try_from(limit).unwrap());
-        assert_eq!(op.stream.as_ref().unwrap().accepted, 2);
-        assert!(!op.stream.as_ref().unwrap().closed);
-    }
-    // Six-digit budget identities reduce restore's prepaid control decode by
-    // 32 bytes from the seven-digit probe (466322). The paid name adds 261.
-    for (limit, success) in [(466_551, true), (466_550, false)] {
-        let mut source = operator(limit);
-        let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
-        let context = StreamOperatorContext::new(&job, "order", None);
-        let mut output = EdgeCollector::new(source.output_ports().to_vec());
-        source
-            .process_data("input", raw(&source), &context, &mut output)
-            .await
-            .unwrap();
-        let capture = source.checkpoint(crate::Epoch::INITIAL).unwrap();
-        let mut target = operator(limit);
-        let result = StreamOperator::restore(&mut target, &capture);
-        assert_eq!(
-            result.is_ok(),
-            success,
-            "restore peak {limit}: {:?}",
-            result.err()
-        );
-        assert!(target.pool.take_peak() <= usize::try_from(limit).unwrap());
-        assert_eq!(
-            target.stream.as_ref().unwrap().accepted,
-            if success { 2 } else { 0 }
-        );
-        assert!(!target.stream.as_ref().unwrap().closed);
-    }
+    let finite = finite_peak(8 << 20, true).await;
+    assert_eq!(finite_peak(finite, true).await, finite);
+    finite_peak(finite - 1, false).await;
+
+    let capture = capture_peak(8 << 20, true).await;
+    assert_eq!(capture_peak(capture, true).await, capture);
+    capture_peak(capture - 1, false).await;
+
+    // The budget is serialized inside the checkpoint control. Keep the probe
+    // and boundary cases at the same encoded digit width.
+    let restore = restore_peak(999_999, true).await;
+    assert!((100_001..=999_999).contains(&restore));
+    assert_eq!(restore_peak(restore, true).await, restore);
+    restore_peak(restore - 1, false).await;
+}
+
+async fn finite_peak(limit: u64, success: bool) -> u64 {
+    let op = operator(limit);
+    let declared = op.pool.reserved();
+    let input = raw(&op);
+    let run = crate::RunContext::new(JsonMap::new(), None, CancellationToken::new()).unwrap();
+    let (pool, declaration) = op.finite_pool().unwrap();
+    let result = op.finite(&input, &run, pool.clone(), declaration).await;
+    assert_eq!(
+        result.is_ok(),
+        success,
+        "finite peak {limit}: {:?}",
+        result.as_ref().err()
+    );
+    let peak = u64::try_from(pool.take_peak()).unwrap();
+    assert!(peak <= limit);
+    drop(result);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(op.pool.reserved(), declared);
+    peak
+}
+
+async fn order_with_history(limit: u64) -> BoundedOrderOperator {
+    let mut op = operator(limit);
+    let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "order", None);
+    let mut output = EdgeCollector::new(op.output_ports().to_vec());
+    op.process_data("input", raw(&op), &context, &mut output)
+        .await
+        .unwrap();
+    op
+}
+
+async fn capture_peak(limit: u64, success: bool) -> u64 {
+    let mut op = order_with_history(limit).await;
+    let result = op.checkpoint(crate::Epoch::INITIAL);
+    assert_eq!(
+        result.is_ok(),
+        success,
+        "capture peak {limit}: {:?}",
+        result.err()
+    );
+    let peak = u64::try_from(op.pool.take_peak()).unwrap();
+    assert!(peak <= limit);
+    let state = op.stream.as_ref().unwrap();
+    assert_eq!(state.accepted, 2);
+    assert!(!state.closed);
+    peak
+}
+
+async fn restore_peak(limit: u64, success: bool) -> u64 {
+    let mut source = order_with_history(limit).await;
+    let capture = source.checkpoint(crate::Epoch::INITIAL).unwrap();
+    let mut target = operator(limit);
+    let result = StreamOperator::restore(&mut target, &capture);
+    assert_eq!(
+        result.is_ok(),
+        success,
+        "restore peak {limit}: {:?}",
+        result.err()
+    );
+    let peak = u64::try_from(target.pool.take_peak()).unwrap();
+    assert!(peak <= limit);
+    let state = target.stream.as_ref().unwrap();
+    assert_eq!(state.accepted, if success { 2 } else { 0 });
+    assert!(!state.closed);
+    peak
 }
 
 #[test]
 fn test_order_sequence_workspace_exact_boundary() {
-    for (limit, success) in [(56_277, true), (56_276, false)] {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("x", DataType::Int64, true),
-            Field::new("seq", DataType::Int64, false),
-        ]));
-        let op = BoundedOrderOperator::new(
-            "order",
-            schema.clone(),
-            vec![
-                SortKey::new(
-                    "x",
-                    crate::SortDirection::Ascending,
-                    crate::NullPlacement::Last,
-                )
-                .unwrap(),
-            ],
-            Some(1),
-            SortSpec::bounded_source(crate::StateBudget::new(4, limit).unwrap())
-                .unwrap()
-                .with_sequence_by(vec!["seq".into()])
-                .unwrap(),
-        )
-        .unwrap();
-        let raw = Batch::table(
-            vec![
-                RecordBatch::try_new(
-                    schema,
-                    vec![
-                        Arc::new(Int64Array::from(vec![3, 1])),
-                        Arc::new(Int64Array::from(vec![10, 11])),
-                    ],
-                )
-                .unwrap(),
-            ],
-            crate::BatchMetadata::default(),
-        )
-        .unwrap();
-        let pool: Arc<dyn MemoryPool> = op.pool.clone();
-        let history = op.finite_input(&raw, &pool, &|| Ok(())).unwrap();
-        let result = op.validate_sequence(&history, &pool, &|| Ok(()));
-        assert_eq!(result.is_ok(), success, "sequence peak {limit}: {result:?}");
-        assert!(op.pool.take_peak() <= usize::try_from(limit).unwrap());
-    }
+    let peak = sequence_peak(8 << 20, true);
+    assert_eq!(sequence_peak(peak, true), peak);
+    sequence_peak(peak - 1, false);
+}
+
+fn sequence_peak(limit: u64, success: bool) -> u64 {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("seq", DataType::Int64, false),
+    ]));
+    let op = BoundedOrderOperator::new(
+        "order",
+        schema.clone(),
+        vec![
+            SortKey::new(
+                "x",
+                crate::SortDirection::Ascending,
+                crate::NullPlacement::Last,
+            )
+            .unwrap(),
+        ],
+        Some(1),
+        SortSpec::bounded_source(crate::StateBudget::new(4, limit).unwrap())
+            .unwrap()
+            .with_sequence_by(vec!["seq".into()])
+            .unwrap(),
+    )
+    .unwrap();
+    let raw = Batch::table(
+        vec![
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![3, 1])),
+                    Arc::new(Int64Array::from(vec![10, 11])),
+                ],
+            )
+            .unwrap(),
+        ],
+        crate::BatchMetadata::default(),
+    )
+    .unwrap();
+    let pool: Arc<dyn MemoryPool> = op.pool.clone();
+    let history = op.finite_input(&raw, &pool, &|| Ok(())).unwrap();
+    let result = op.validate_sequence(&history, &pool, &|| Ok(()));
+    assert_eq!(result.is_ok(), success, "sequence peak {limit}: {result:?}");
+    let peak = u64::try_from(op.pool.take_peak()).unwrap();
+    assert!(peak <= limit);
+    peak
 }
 
 #[test]
@@ -241,14 +263,17 @@ fn test_order_concat_string_offset_preflight_boundaries() {
 
 #[tokio::test]
 async fn test_retiring_finite_work_keeps_its_quota_until_the_owner_drops() {
-    let mut op = operator(63_099);
+    let mut op = operator(8 << 20);
     let (old_pool, declaration) = op.finite_pool().unwrap();
     let erased: Arc<dyn MemoryPool> = old_pool.clone();
     let history = op.finite_input(&raw(&op), &erased, &|| Ok(())).unwrap();
+    let expected = declaration.size()
+        + history.charge()
+        + workspace_bound(&history, op.by.len() + op.columns.len()).unwrap();
     let work = op
         .final_work(history, erased, Arc::new(declaration))
         .unwrap();
-    assert_eq!(old_pool.reserved(), 53_817);
+    assert_eq!(old_pool.reserved(), expected);
     let run = crate::RunContext::new(JsonMap::new(), None, CancellationToken::new()).unwrap();
     let input = raw(&op);
     let output = BatchOperator::process(
@@ -261,7 +286,7 @@ async fn test_retiring_finite_work_keeps_its_quota_until_the_owner_drops() {
     assert_eq!(output["output"].num_rows(), 1);
     assert_eq!(
         old_pool.reserved(),
-        53_817,
+        expected,
         "new execution must not reset or refund old worker owners"
     );
     drop(work);

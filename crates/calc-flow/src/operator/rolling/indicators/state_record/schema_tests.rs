@@ -1,7 +1,7 @@
 use super::*;
 use crate::CalcFlowError;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 fn values() -> Metadata<'static> {
     Metadata {
@@ -34,8 +34,9 @@ fn construct(input: &Schema, values: Metadata<'_>) -> Arc<Schema> {
     fields.push(Field::new("_indicator_state", DataType::Binary, true));
     let pairs = values.pairs();
     let initial: [(&str, &str); 5] = pairs[..5].try_into().unwrap();
-    let mut metadata =
-        HashMap::from(initial.map(|(key, value): (&str, &str)| (key.to_owned(), value.to_owned())));
+    let mut metadata = BTreeMap::from(
+        initial.map(|(key, value): (&str, &str)| (key.to_owned(), value.to_owned())),
+    );
     for (key, value) in &pairs[5..] {
         metadata.insert((*key).to_owned(), (*value).to_owned());
     }
@@ -72,7 +73,11 @@ fn test_fresh_schema_quote_covers_outer_owned_metadata_and_field_vector_peak() {
             "width={width}, quote={}, observed={observed:?}",
             quote.construction_peak
         );
-        assert!(quote.retained >= u64::try_from(observed.bytes_current).unwrap());
+        assert!(
+            quote.retained >= u64::try_from(observed.bytes_current).unwrap(),
+            "width={width}, quote={}, observed={observed:?}",
+            quote.retained
+        );
         let output = output.unwrap();
         assert_eq!(output.fields().len(), width + 8);
         assert_eq!(output.metadata().len(), 7);

@@ -118,9 +118,21 @@ fn chunk_requirements_keep_conservative_byte_view_descriptor_charges() {
     use datafusion::arrow::{array::StringViewArray, buffer::Buffer};
     let inline = StringViewArray::from(vec!["hi"; 3]);
     let buffers: Vec<Buffer> = (0..64).map(|_| Buffer::from(vec![0_u8; 16])).collect();
+    let row_bytes = size_of::<u128>() + buffers.iter().map(Buffer::capacity).sum::<usize>();
     let array = StringViewArray::try_new(inline.views().clone(), buffers, None).unwrap();
     let record = RecordBatch::try_from_iter([("view", Arc::new(array) as ArrayRef)]).unwrap();
-    let (output, _) = compare(&record, EdgeBudget::new(1, 1024).unwrap());
+    let result = crate::operator::output_chunk::chunk_output_record(
+        &record,
+        "features",
+        0,
+        EdgeBudget::new(1, row_bytes - 1).unwrap(),
+        crate::operator::output_chunk::OutputChunkErrors::ROLLING,
+    );
+    assert!(matches!(
+        result,
+        Err(crate::CalcFlowError::InvalidArgument { field, .. }) if field == "message.bytes"
+    ));
+    let (output, _) = compare(&record, EdgeBudget::new(1, row_bytes).unwrap());
     // The existing logical per-Array descriptor profile stays conservative
     // even though slicing shares the descriptor ArcSlice and data payload.
     assert!(output >= 3 * 64 * u64::try_from(size_of::<Buffer>()).unwrap());
