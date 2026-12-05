@@ -33,6 +33,7 @@ mod rolling_mean;
 pub(crate) mod rolling_mean_math;
 mod sequence;
 mod storage;
+pub mod ta;
 
 fn shape_elements(shape: &[usize]) -> Result<usize> {
     if shape.len() > 2 {

@@ -8,6 +8,7 @@ from typing import Literal, Protocol, TypedDict, final
 import pyarrow as pa
 from typing_extensions import Never, TypeAlias
 
+from calc_flow._array_ta import BbandsOutputs
 from calc_flow.symbolic.query_analysis import QueryAnalysis
 
 def _union_all_queries(query: str, aliases: list[str]) -> str: ...
@@ -86,6 +87,40 @@ class NativeArray:
         self, *, fill_value: float | int | bool | None = None, copy: bool = True
     ) -> object: ...
 
+@final
+class _PreparedBop:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(
+        self,
+        open: NativeArray,
+        high: NativeArray,
+        low: NativeArray,
+        close: NativeArray,
+        /,
+    ) -> NativeArray: ...
+
+@final
+class _PreparedSma:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(self, values: NativeArray, /) -> NativeArray: ...
+
+@final
+class _PreparedBbands:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(self, values: NativeArray, /) -> BbandsOutputs: ...
+
+def _prepare_ta_bop(execution: tuple[int, int]) -> _PreparedBop: ...
+def _prepare_ta_sma(time_period: int, execution: tuple[int, int]) -> _PreparedSma: ...
+def _prepare_ta_bbands(
+    time_period: int,
+    nb_dev_up: float,
+    nb_dev_dn: float,
+    execution: tuple[int, int],
+    result_type: type[BbandsOutputs],
+) -> _PreparedBbands: ...
 def _native_array_from_bytes(
     values: bytes, dtype: str, shape: list[int]
 ) -> NativeArray: ...

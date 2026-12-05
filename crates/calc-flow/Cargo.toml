@@ -41,6 +41,7 @@ serde-saphyr.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 smallvec = "1.15.2"
+ta-lib = "=0.8.4"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

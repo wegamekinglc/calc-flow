@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import Never
 
-from calc_flow import _native
+from calc_flow import _array_ta, _native
 from calc_flow._compat import dataclass
 from calc_flow._macd import MacdOutputs as MacdOutputs
 from calc_flow._native_array import (
@@ -131,6 +131,8 @@ from calc_flow.capabilities import (
 
 if TYPE_CHECKING:
     from calc_flow.pipeline import Runtime
+
+ta = _array_ta
 
 _MAX_AST_NODES = 128
 _MAX_AST_DEPTH = 24

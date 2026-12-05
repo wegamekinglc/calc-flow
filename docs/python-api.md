@@ -1745,6 +1745,47 @@ together even when the caller consumes only one field. `execution.max_elements`
 counts all three output lengths, and the allocation limit includes all three
 arrays. There are no Python indicator state handles.
 
+### TA-Lib batch indicators
+
+`calc_flow.array.ta` provides TA-Lib 0.8.4 BOP, SMA, and Bollinger Bands
+with an SMA middle band. Inputs are rank-one float64 arrays. BOP takes four
+equal-length columns in open, high, low, close order. The direct functions can
+borrow inputs supported by `array.asarray(..., copy=False)`. A prepared call
+accepts `NativeArray` owners and reuses its validated parameters and limits
+across independent batches.
+
+```python
+from calc_flow import array as cfa
+import pyarrow as pa
+
+close = cfa.from_arrow(pa.array([1.0, 2.0, 3.0, 4.0]))
+bands = cfa.ta.bbands.prepare(time_period=2, nb_dev_up=1.0, nb_dev_dn=3.0)
+result = bands(close)
+if result.real_middle_band.to_arrow().to_pylist() != [None, 1.5, 2.5, 3.5]:
+    raise ValueError("unexpected Bollinger Bands warmup or middle band")
+```
+
+Results have the input length, with nulls for the prefix before the first
+calculated value. Empty input produces empty results. The inputs must be finite
+and have no nulls. TA-Lib can produce non-finite numeric results for some finite
+inputs under its arithmetic rules. The band result contains
+`real_upper_band`, `real_middle_band`, and `real_lower_band`, which share one
+validity bitmap when warmup needs one.
+
+SMA defaults to a 30-row period and accepts periods from 1 through 100,000.
+BBANDS defaults to 20 rows and a multiplier of 2 on each side. It accepts
+periods from 2 through 10,000 and multipliers from −3e37 through 3e37.
+`ma_type=0` selects the SMA branch. Other MA modes require corresponding
+allocation bounds before the API can expose them. The output budget counts
+all result positions, packed validity, and shape descriptors. BBANDS separately
+caps its worst-case seed and variance rebuilds at 100 million value visits per
+call. If the series has at least one valid output, this bound charges
+`(period - 1) + 3 * period * output_count`. TA-Lib runs the entire admitted
+series in one call so its recurrence continues across every row. Python signals
+are checked before the Rust call and again before returning a result or error.
+
+### Native elementwise operations
+
 The native eager elementwise functions accept explicit `NativeArray` operands:
 
 - Floating arithmetic: `neg`, `abs`, `sqrt`, `log`, `exp`, `add`, `subtract`,
