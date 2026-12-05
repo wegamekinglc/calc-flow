@@ -13,11 +13,12 @@ import pyarrow as pa
 from calc_flow import array
 
 CASES = {
-    "BOP": (0, "float64", ("Open", "High", "Low", "Close")),
-    "SMA": (29, "float64", ("inReal",)),
-    "BBANDS": (19, "float64", ("inReal",)),
-    "MINMAXINDEX": (29, "int32", ("inReal",)),
-    "CDLENGULFING": (2, "int32", ("Open", "High", "Low", "Close")),
+    "BOP": (0, ("float64",), ("Open", "High", "Low", "Close")),
+    "SMA": (29, ("float64",), ("inReal",)),
+    "BBANDS": (19, ("float64",) * 3, ("inReal",)),
+    "MINMAXINDEX": (29, ("int32", "int32"), ("inReal",)),
+    "CDLENGULFING": (2, ("int32",), ("Open", "High", "Low", "Close")),
+    "SUPERTREND": (10, ("float64", "int32"), ("High", "Low", "Close")),
 }
 PILOT = ("BOP", "SMA", "BBANDS")
 
@@ -25,7 +26,7 @@ PILOT = ("BOP", "SMA", "BBANDS")
 def run(root: Path, names: tuple[str, ...] | list[str]) -> dict[str, dict[str, object]]:
     evidence = {}
     for name in names:
-        prefix, dtype, roles = CASES[name]
+        prefix, dtypes, roles = CASES[name]
         call = getattr(array.ta, name.lower())
         inputs = []
         for role in roles:
@@ -33,15 +34,19 @@ def run(root: Path, names: tuple[str, ...] | list[str]) -> dict[str, dict[str, o
             prices = np.frombuffer(payload, dtype="<f8")
             inputs.append(array.from_arrow(pa.array(prices)))
         prepared = call.prepare()
+        if prepared.lookback != prefix:
+            raise AssertionError(f"{name} lookback differs from the TA-Lib catalog")
         outputs = call(*inputs), prepared(*inputs)
         observed = []
         for output in outputs:
             columns = (output,) if isinstance(output, array.NativeArray) else output
+            if len(columns) != len(dtypes):
+                raise AssertionError(f"{name} returned an unexpected column count")
             column_checks = []
             for index, native in enumerate(columns):
                 oracle = (root / "rust" / f"{name}.{index}.bin").read_bytes()
                 arrow = native.to_arrow()
-                if native.dtype != dtype:
+                if native.dtype != dtypes[index]:
                     raise AssertionError(f"{name} column {index} has unexpected dtype")
                 if arrow.slice(0, prefix).null_count != prefix:
                     raise AssertionError(
