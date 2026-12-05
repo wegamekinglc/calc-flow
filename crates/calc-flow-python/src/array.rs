@@ -227,21 +227,31 @@ fn typed_numpy_snapshot(
     values: &Bound<'_, PyAny>,
     dtype: &Bound<'_, numpy::PyArrayDescr>,
 ) -> PyResult<NativeArray> {
+    use numpy::npyffi::NPY_TYPES;
+
+    const BOOL: i32 = NPY_TYPES::NPY_BOOL as i32;
+    const FLOAT: i32 = NPY_TYPES::NPY_FLOAT as i32;
+    const DOUBLE: i32 = NPY_TYPES::NPY_DOUBLE as i32;
     match dtype.num() {
-        value if value == numpy::npyffi::NPY_TYPES::NPY_BOOL as i32 => {
-            boolean_numpy_snapshot(values)
-        }
-        value if value == numpy::npyffi::NPY_TYPES::NPY_FLOAT as i32 => f32_numpy_snapshot(values),
-        value if value == numpy::npyffi::NPY_TYPES::NPY_DOUBLE as i32 => f64_numpy_snapshot(values),
-        _ if dtype.is_equiv_to(&numpy::dtype::<i32>(values.py())) => {
-            let (values, shape) = copy_numpy::<i32>(values)?;
-            NativeArray::from_i32(values, shape, None).map_err(crate::error::to_py_err)
-        }
-        _ => Err(invalid(
+        BOOL => boolean_numpy_snapshot(values),
+        FLOAT => f32_numpy_snapshot(values),
+        DOUBLE => f64_numpy_snapshot(values),
+        _ => int32_numpy_snapshot(values, dtype),
+    }
+}
+
+fn int32_numpy_snapshot(
+    values: &Bound<'_, PyAny>,
+    dtype: &Bound<'_, numpy::PyArrayDescr>,
+) -> PyResult<NativeArray> {
+    if !dtype.is_equiv_to(&numpy::dtype::<i32>(values.py())) {
+        return Err(invalid(
             "input.dtype",
             "expected native-endian bool, float32, float64 or int32",
-        )),
+        ));
     }
+    let (values, shape) = copy_numpy::<i32>(values)?;
+    NativeArray::from_i32(values, shape, None).map_err(crate::error::to_py_err)
 }
 
 fn boolean_numpy_snapshot(values: &Bound<'_, PyAny>) -> PyResult<NativeArray> {
