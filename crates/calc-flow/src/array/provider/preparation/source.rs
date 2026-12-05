@@ -127,7 +127,11 @@ fn frozen_bytes(
     add(add(values, shape)?, add(flags, 6 + name(dtype).len())?)
 }
 fn frozen_value_bytes(dtype: ArrayDType, valid: usize) -> Result<usize> {
-    let width = if dtype == ArrayDType::Boolean { 1 } else { 8 };
+    let width = match dtype {
+        ArrayDType::Boolean => 1,
+        ArrayDType::Float32 | ArrayDType::Float64 => 8,
+        ArrayDType::Int32 => return Err(invalid("dtype", "static arrays do not support int32")),
+    };
     valid
         .checked_mul(width)
         .ok_or_else(|| invalid("bytes", "frozen carrier byte count overflowed"))
@@ -137,6 +141,7 @@ pub(super) const fn name(dtype: ArrayDType) -> &'static str {
         ArrayDType::Boolean => "bool",
         ArrayDType::Float32 => "float32",
         ArrayDType::Float64 => "float64",
+        ArrayDType::Int32 => "int32",
     }
 }
 fn add(left: usize, right: usize) -> Result<usize> {

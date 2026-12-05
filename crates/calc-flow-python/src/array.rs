@@ -6,7 +6,7 @@ use calc_flow::array::{
 use datafusion::arrow::{
     array::{Array, BooleanArray, PrimitiveArray, cast::AsArray},
     buffer::BooleanBuffer,
-    datatypes::{ArrowPrimitiveType, Float32Type, Float64Type},
+    datatypes::{ArrowPrimitiveType, Float32Type, Float64Type, Int32Type},
 };
 use numpy::{PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::{
@@ -25,6 +25,12 @@ const NUMPY_F64: &str = if cfg!(target_endian = "little") {
     "<f8"
 } else {
     ">f8"
+};
+
+const NUMPY_I32: &str = if cfg!(target_endian = "little") {
+    "<i4"
+} else {
+    ">i4"
 };
 
 /// Immutable CPU array owner with read-only Arrow backing buffers.
@@ -46,6 +52,7 @@ impl PyNativeArray {
         match self.inner.dtype() {
             ArrayDType::Float32 => Ok("float32"),
             ArrayDType::Float64 => Ok("float64"),
+            ArrayDType::Int32 => Ok("int32"),
             ArrayDType::Boolean => Ok("bool"),
             _ => Err(invalid("input.dtype", "unsupported native array dtype")),
         }
@@ -98,7 +105,7 @@ impl PyNativeArray {
 
     /// Export a read-only `NumPy` array, copying by default.
     ///
-    /// Borrow only dense floating-point storage with `copy=false`. Filling
+    /// Borrow only dense floating-point or Int32 storage with `copy=false`. Filling
     /// missing values requires a copy.
     #[pyo3(signature = (*, fill_value=None, copy=true))]
     fn to_numpy(
@@ -140,6 +147,10 @@ impl PyNativeArray {
                 arrow.as_primitive::<Float64Type>().values().as_ptr().addr(),
                 NUMPY_F64,
             )),
+            ArrayDType::Int32 => Ok((
+                arrow.as_primitive::<Int32Type>().values().as_ptr().addr(),
+                NUMPY_I32,
+            )),
             _ => Err(PyBufferError::new_err(
                 "packed Boolean values require a copy",
             )),
@@ -157,7 +168,7 @@ impl PyNativeArray {
         let (bytes, dtype) = match self.inner.dtype() {
             ArrayDType::Float32 => {
                 let dtype = intern!(py, "float32");
-                let bytes = float_numpy_bytes(
+                let bytes = primitive_numpy_bytes(
                     py,
                     arrow.as_primitive::<Float32Type>(),
                     fill,
@@ -168,12 +179,23 @@ impl PyNativeArray {
             }
             ArrayDType::Float64 => {
                 let dtype = intern!(py, "float64");
-                let bytes = float_numpy_bytes(
+                let bytes = primitive_numpy_bytes(
                     py,
                     arrow.as_primitive::<Float64Type>(),
                     fill,
                     dtype,
                     |scalar| scalar.extract::<f64>().map(f64::to_ne_bytes),
+                )?;
+                (bytes, dtype)
+            }
+            ArrayDType::Int32 => {
+                let dtype = intern!(py, "int32");
+                let bytes = primitive_numpy_bytes(
+                    py,
+                    arrow.as_primitive::<Int32Type>(),
+                    fill,
+                    dtype,
+                    |scalar| scalar.extract::<i32>().map(i32::to_ne_bytes),
                 )?;
                 (bytes, dtype)
             }
@@ -195,24 +217,41 @@ pub(crate) fn numpy_snapshot(values: &Bound<'_, PyAny>) -> PyResult<NativeArray>
     if dtype.is_native_byteorder() == Some(false) {
         return Err(invalid(
             "input.dtype",
-            "expected native-endian bool, float32 or float64",
+            "expected native-endian bool, float32, float64 or int32",
         ));
     }
-    typed_numpy_snapshot(values, dtype.num())
+    typed_numpy_snapshot(values, &dtype)
 }
 
-fn typed_numpy_snapshot(values: &Bound<'_, PyAny>, dtype: i32) -> PyResult<NativeArray> {
-    match dtype {
-        value if value == numpy::npyffi::NPY_TYPES::NPY_BOOL as i32 => {
-            boolean_numpy_snapshot(values)
-        }
-        value if value == numpy::npyffi::NPY_TYPES::NPY_FLOAT as i32 => f32_numpy_snapshot(values),
-        value if value == numpy::npyffi::NPY_TYPES::NPY_DOUBLE as i32 => f64_numpy_snapshot(values),
-        _ => Err(invalid(
-            "input.dtype",
-            "expected native-endian bool, float32 or float64",
-        )),
+fn typed_numpy_snapshot(
+    values: &Bound<'_, PyAny>,
+    dtype: &Bound<'_, numpy::PyArrayDescr>,
+) -> PyResult<NativeArray> {
+    use numpy::npyffi::NPY_TYPES;
+
+    const BOOL: i32 = NPY_TYPES::NPY_BOOL as i32;
+    const FLOAT: i32 = NPY_TYPES::NPY_FLOAT as i32;
+    const DOUBLE: i32 = NPY_TYPES::NPY_DOUBLE as i32;
+    match dtype.num() {
+        BOOL => boolean_numpy_snapshot(values),
+        FLOAT => f32_numpy_snapshot(values),
+        DOUBLE => f64_numpy_snapshot(values),
+        _ => int32_numpy_snapshot(values, dtype),
     }
+}
+
+fn int32_numpy_snapshot(
+    values: &Bound<'_, PyAny>,
+    dtype: &Bound<'_, numpy::PyArrayDescr>,
+) -> PyResult<NativeArray> {
+    if !dtype.is_equiv_to(&numpy::dtype::<i32>(values.py())) {
+        return Err(invalid(
+            "input.dtype",
+            "expected native-endian bool, float32, float64 or int32",
+        ));
+    }
+    let (values, shape) = copy_numpy::<i32>(values)?;
+    NativeArray::from_i32(values, shape, None).map_err(crate::error::to_py_err)
 }
 
 fn boolean_numpy_snapshot(values: &Bound<'_, PyAny>) -> PyResult<NativeArray> {
@@ -265,6 +304,9 @@ fn numpy_fill<'py, 'a>(
 }
 
 fn validate_numpy_fill(py: Python<'_>, fill: &Bound<'_, PyAny>, dtype: ArrayDType) -> PyResult<()> {
+    if dtype == ArrayDType::Int32 {
+        return validate_int32_fill(py, fill);
+    }
     if (dtype != ArrayDType::Boolean && fill.is_instance(&py.get_type::<PyBool>())?)
         || !(fill.is_instance(&py.get_type::<PyInt>())?
             || fill.is_instance(&py.get_type::<PyFloat>())?)
@@ -274,7 +316,14 @@ fn validate_numpy_fill(py: Python<'_>, fill: &Bound<'_, PyAny>, dtype: ArrayDTyp
     Ok(())
 }
 
-fn float_numpy_bytes<'py, T: ArrowPrimitiveType, const WIDTH: usize>(
+fn validate_int32_fill(py: Python<'_>, fill: &Bound<'_, PyAny>) -> PyResult<()> {
+    if !fill.is_instance(&py.get_type::<PyInt>())? || fill.is_instance(&py.get_type::<PyBool>())? {
+        return Err(PyTypeError::new_err("int32 fill_value must be an integer"));
+    }
+    fill.extract::<i32>().map(|_| ())
+}
+
+fn primitive_numpy_bytes<'py, T: ArrowPrimitiveType, const WIDTH: usize>(
     py: Python<'py>,
     array: &PrimitiveArray<T>,
     fill: Option<&Bound<'py, PyAny>>,
@@ -390,6 +439,14 @@ fn _native_array_from_bytes(
             shape,
             None,
         ),
+        "int32" => NativeArray::from_i32(
+            values
+                .chunks_exact(4)
+                .map(|chunk| i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect(),
+            shape,
+            None,
+        ),
         _ => NativeArray::from_f64(
             values
                 .chunks_exact(8)
@@ -411,9 +468,12 @@ fn _native_array_from_bytes(
 fn value_width(dtype: &str) -> PyResult<usize> {
     match dtype {
         "bool" => Ok(1),
-        "float32" => Ok(4),
+        "float32" | "int32" => Ok(4),
         "float64" => Ok(8),
-        _ => Err(invalid("input.dtype", "expected bool, float32 or float64")),
+        _ => Err(invalid(
+            "input.dtype",
+            "expected bool, float32, float64 or int32",
+        )),
     }
 }
 
