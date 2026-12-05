@@ -80,8 +80,16 @@ pub enum ArrayDType {
     Float32,
     /// IEEE 754 double-precision values.
     Float64,
+    /// Signed 32-bit integers.
+    Int32,
     /// Packed Boolean values.
     Boolean,
+}
+
+impl ArrayDType {
+    const fn is_float(self) -> bool {
+        matches!(self, Self::Float32 | Self::Float64)
+    }
 }
 
 /// A borrowed, read-only sequence of typed floating-point values.
@@ -181,6 +189,7 @@ const fn byte_width(dtype: ArrayDType) -> usize {
     match dtype {
         ArrayDType::Float32 => size_of::<f32>(),
         ArrayDType::Float64 => size_of::<f64>(),
+        ArrayDType::Int32 => size_of::<i32>(),
         // Packed storage uses boolean_visible_bytes instead.
         ArrayDType::Boolean => size_of::<bool>(),
     }

@@ -61,7 +61,7 @@ impl SequenceSpec {
         let dtype_name = match dtype {
             ArrayDType::Float32 => "float32",
             ArrayDType::Float64 => "float64",
-            ArrayDType::Boolean => {
+            ArrayDType::Boolean | ArrayDType::Int32 => {
                 return Err(super::super::invalid(
                     "options.input_dtype",
                     "requires float32 or float64",

@@ -1,8 +1,9 @@
 use std::ops::{Add, Mul};
 
 use datafusion::arrow::{
-    array::{BooleanArray, Float32Array, Float64Array},
+    array::{BooleanArray, PrimitiveArray, cast::AsArray},
     buffer::{BooleanBuffer, Buffer, NullBuffer},
+    datatypes::{ArrowPrimitiveType, Float32Type, Float64Type, Int32Type},
 };
 
 use super::{
@@ -53,7 +54,9 @@ pub(super) fn matmul_checked(
     let result = match plan.dtype {
         ArrayDType::Float32 => product::<f32>(left, right, plan, check),
         ArrayDType::Float64 => product::<f64>(left, right, plan, check),
-        ArrayDType::Boolean => unreachable!("matmul admission accepts only floating operands"),
+        ArrayDType::Boolean | ArrayDType::Int32 => {
+            unreachable!("matmul admission accepts only floating operands")
+        }
     };
     control::finish(result, check)
 }
@@ -103,7 +106,7 @@ fn product_dtype(left: ArrayDType, right: ArrayDType) -> ArrayDType {
 }
 
 fn matrix_operand(input: ArrayView<'_>, field: &str) -> Result<[usize; 2]> {
-    if input.dtype() == ArrayDType::Boolean {
+    if !input.dtype().is_float() {
         return Err(invalid(
             &format!("{field}.dtype"),
             "expected floating-point values",
@@ -123,7 +126,6 @@ fn matrix_operand(input: ArrayView<'_>, field: &str) -> Result<[usize; 2]> {
 
 trait Numeric: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
     fn number(view: ArrayView<'_>, index: usize) -> Self;
-    fn raw(input: &NativeArray) -> &[Self];
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -134,14 +136,6 @@ trait Numeric: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
 impl Numeric for f32 {
     fn number(view: ArrayView<'_>, index: usize) -> Self {
         view.number32(index).expect("matmul nulls were rejected")
-    }
-    fn raw(input: &NativeArray) -> &[Self] {
-        input
-            .as_arrow()
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .expect("dtype selected float32")
-            .values()
     }
     fn wrap(
         values: Vec<Self>,
@@ -155,14 +149,6 @@ impl Numeric for f32 {
 impl Numeric for f64 {
     fn number(view: ArrayView<'_>, index: usize) -> Self {
         view.number64(index).expect("matmul nulls were rejected")
-    }
-    fn raw(input: &NativeArray) -> &[Self] {
-        input
-            .as_arrow()
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("dtype selected float64")
-            .values()
     }
     fn wrap(
         values: Vec<Self>,
@@ -282,8 +268,9 @@ fn transpose_copy(
     )?;
     execution.validate_allocation(input.element_count(), bytes, 0)?;
     let result = match input.dtype() {
-        ArrayDType::Float32 => transpose_numeric::<f32>(input, check),
-        ArrayDType::Float64 => transpose_numeric::<f64>(input, check),
+        ArrayDType::Float32 => transpose_primitive::<Float32Type>(input, check),
+        ArrayDType::Float64 => transpose_primitive::<Float64Type>(input, check),
+        ArrayDType::Int32 => transpose_primitive::<Int32Type>(input, check),
         ArrayDType::Boolean => transpose_boolean(input, check),
     };
     control::finish(result, check)
@@ -333,20 +320,22 @@ fn transpose_source(input: &NativeArray, output: usize) -> usize {
     (output % rows) * columns + output / rows
 }
 
-fn transpose_numeric<T: Numeric>(input: &NativeArray, check: Check<'_>) -> Result<NativeArray> {
+fn transpose_primitive<T: ArrowPrimitiveType>(
+    input: &NativeArray,
+    check: Check<'_>,
+) -> Result<NativeArray> {
     let mut values = Vec::with_capacity(input.element_count());
     let mut validity = ValidityCopy::new(input);
-    let source = T::raw(input);
+    let source = input.as_arrow().as_primitive::<T>().values();
     for index in 0..input.element_count() {
         control::checkpoint(index, check)?;
         let from = transpose_source(input, index);
         values.push(source[from]);
         validity.record(index, from);
     }
-    T::wrap(
-        values,
+    NativeArray::from_arrow(
+        Arc::new(PrimitiveArray::<T>::new(values.into(), validity.finish())),
         vec![input.shape()[1], input.shape()[0]],
-        validity.finish(),
     )
 }
 

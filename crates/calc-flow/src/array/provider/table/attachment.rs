@@ -82,6 +82,10 @@ fn copy_column(
         ArrayDType::Float32 => floating::<Float32Type>(value, column, layout, work, check),
         ArrayDType::Float64 => floating::<Float64Type>(value, column, layout, work, check),
         ArrayDType::Boolean => boolean(value, column, layout, work, check),
+        ArrayDType::Int32 => Err(invalid(
+            "outputs.dtype",
+            "table arrays do not support int32",
+        )),
     }
 }
 fn floating<T: FloatCell>(

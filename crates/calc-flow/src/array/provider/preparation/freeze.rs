@@ -43,6 +43,12 @@ pub(super) fn freeze(array: &NativeArray, check: &mut dyn FnMut() -> Result<()>)
         ArrayDType::Boolean => {
             OwnedValues::Boolean(collect(view, valid, &mut nulls, check, ArrayView::boolean)?)
         }
+        ArrayDType::Int32 => {
+            return Err(source::invalid(
+                "dtype",
+                "static arrays do not support int32",
+            ));
+        }
         ArrayDType::Float32 | ArrayDType::Float64 => OwnedValues::Float(collect(
             view,
             valid,

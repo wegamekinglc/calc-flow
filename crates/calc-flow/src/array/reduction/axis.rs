@@ -43,7 +43,7 @@ pub(in crate::array) fn reduce_checked(
 }
 
 fn validate_dtype(dtype: ArrayDType) -> Result<()> {
-    if dtype == ArrayDType::Boolean {
+    if !dtype.is_float() {
         Err(invalid("input.dtype", "reductions require floating values"))
     } else {
         Ok(())
@@ -306,7 +306,9 @@ fn extremes(
         ArrayDType::Float64 => {
             execute::<Extremum, f64>(input, plan, options, operation, execution, check)
         }
-        ArrayDType::Boolean => unreachable!("Boolean reductions were rejected"),
+        ArrayDType::Boolean | ArrayDType::Int32 => {
+            unreachable!("nonfloating reductions were rejected")
+        }
     }
 }
 
