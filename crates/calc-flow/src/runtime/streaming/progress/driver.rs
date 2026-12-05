@@ -212,6 +212,73 @@ mod checkpoint_cut_tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn source_submit_finishes_when_watermark_becomes_due_during_dispatch() {
+        let prepared = Arc::new(
+            prepare_stream_job(
+                "compiled",
+                &[generated_source("timed")],
+                StreamProgressRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let (mut sender, mut receiver) = edge_channel(
+            "timed",
+            EdgeBudget {
+                max_rows: 1,
+                max_bytes: 1 << 20,
+            },
+        )
+        .unwrap();
+        sender.send(crate::StreamMessage::idle()).await.unwrap();
+        let cancellation = CancellationToken::new();
+        let coordinator = LiveProgressCoordinator::new(
+            &prepared,
+            BTreeMap::from([("timed".into(), vec![sender])]),
+            cancellation.clone(),
+        )
+        .unwrap();
+
+        let mut submit = Box::pin(coordinator.submit(
+            binding("timed"),
+            RawIngressEvent::Data(timestamp_batch(0, 10)),
+            exact(1),
+        ));
+        assert!(futures::poll!(submit.as_mut()).is_pending());
+        assert_eq!(receiver.metrics().blocked_sends, 1);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert_eq!(
+            receiver.recv().await.unwrap().unwrap().kind(),
+            StreamMessageKind::Idle
+        );
+        assert!(matches!(
+            futures::poll!(submit.as_mut()),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        assert_eq!(
+            receiver.recv().await.unwrap().unwrap().kind(),
+            StreamMessageKind::Data
+        );
+
+        let progress = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move { coordinator.run(cancellation).await }
+        });
+        assert_eq!(
+            receiver.recv().await.unwrap().unwrap().as_watermark(),
+            Some(crate::EventTime::from_micros(9))
+        );
+        coordinator
+            .submit(binding("timed"), RawIngressEvent::EndOfInput, exact(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            receiver.recv().await.unwrap().unwrap().kind(),
+            StreamMessageKind::EndOfInput
+        );
+        progress.await.unwrap().unwrap();
+    }
+
     async fn assert_bounded_restored_progress(
         prepared: &Arc<super::PreparedStreamJob>,
         durable: &BTreeMap<String, crate::SourceManifestEntry>,
@@ -3302,7 +3369,9 @@ impl LiveProgressCoordinator {
         self.publish_status().await;
         self.0.wake.notify_one();
         let _drive = self.0.drive_serial.lock().await;
-        self.drive_ready(&self.0.cancellation).await?;
+        // One snapshot includes this receipt unless an earlier turn settled it.
+        // Timers that become due during dispatch can run in a later turn.
+        self.drive_once(&self.0.cancellation).await?;
         let settlement = receipt.wait_settled().await;
         self.0
             .status
@@ -3402,7 +3471,7 @@ impl LiveProgressCoordinator {
         cancellation: &crate::CancellationToken,
     ) -> Result<tokio::sync::MutexGuard<'_, StreamProgressDriver<RuntimeLogicalClock>>> {
         loop {
-            self.drive_ready(cancellation).await?;
+            self.drive_once(cancellation).await?;
             let driver = self.0.driver.lock().await;
             if !driver.has_ready() {
                 return Ok(driver);
@@ -3410,17 +3479,17 @@ impl LiveProgressCoordinator {
         }
     }
 
-    async fn drive_ready(&self, cancellation: &crate::CancellationToken) -> Result<()> {
-        loop {
-            let ready = self.0.driver.lock().await.has_ready();
-            if !ready {
+    async fn drive_once(&self, cancellation: &crate::CancellationToken) -> Result<()> {
+        let drain = {
+            let mut driver = self.0.driver.lock().await;
+            if !driver.has_ready() {
                 return Ok(());
             }
-            let drain = self.0.driver.lock().await.drain_ready();
-            self.publish_status().await;
-            let drain = drain?;
-            self.dispatch(drain.emissions, cancellation).await?;
-        }
+            let drain = driver.drain_ready();
+            self.0.status.publish(driver.status());
+            drain?
+        };
+        self.dispatch(drain.emissions, cancellation).await
     }
 
     async fn run(&self, cancellation: crate::CancellationToken) -> Result<()> {
@@ -3443,7 +3512,7 @@ impl LiveProgressCoordinator {
             }
             if ready {
                 let _drive = self.0.drive_serial.lock().await;
-                self.drive_ready(&cancellation).await?;
+                self.drive_once(&cancellation).await?;
                 continue;
             }
             let timer_wait = async {

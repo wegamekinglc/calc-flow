@@ -83,7 +83,16 @@ async def command(
             process = None
             try:
                 process = await asyncio.shield(creation)
-                code = await asyncio.wait_for(process.wait(), timeout=timeout)
+                deadline = asyncio.timeout(timeout)
+                try:
+                    async with deadline:
+                        code = await process.wait()
+                except TimeoutError as error:
+                    if not deadline.expired():
+                        raise
+                    raise TimeoutError(
+                        f"command exceeded {timeout:g}s; see {log}"
+                    ) from error
             except BaseException as error:
                 try:
                     await _stop_command(creation, process)
