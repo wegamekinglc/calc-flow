@@ -43,10 +43,10 @@ pub(in crate::array) fn reduce_checked(
 }
 
 fn validate_dtype(dtype: ArrayDType) -> Result<()> {
-    if !dtype.is_float() {
-        Err(invalid("input.dtype", "reductions require floating values"))
-    } else {
+    if dtype.is_float() {
         Ok(())
+    } else {
+        Err(invalid("input.dtype", "reductions require floating values"))
     }
 }
 

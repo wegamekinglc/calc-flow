@@ -1,4 +1,7 @@
-use std::ops::{Add, Mul};
+use std::{
+    ops::{Add, Mul},
+    sync::Arc,
+};
 
 use datafusion::arrow::{
     array::{BooleanArray, PrimitiveArray, cast::AsArray},
