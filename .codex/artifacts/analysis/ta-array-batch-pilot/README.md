@@ -61,6 +61,13 @@ The combined 35-test suite passed on CPython 3.13.9 with NumPy 2.5.1 and
 PyArrow 24.0.0, and on CPython 3.9.25 with NumPy 1.26.4 and PyArrow 12.0.1.
 The benchmark above covers BOP and SMA. [Integer verification](integer-golden.json)
 
+The independently built Supertrend wheel matched the C reference across
+6,078 compact outputs and three parameter sets. At 1,024 rows, the output
+budget is 12,432 bytes and the requested additional application heap peaked
+at 12,824 bytes. The upstream call, with outputs already provided, made zero
+heap allocations in the probe. This evidence identifies the independent
+Supertrend source and wheel digest. [Supertrend references and allocation probes](supertrend/README.md)
+
 ## Reproduction
 
 Build a release Python package from the checkout and set `PYTHONPATH` to the
@@ -73,7 +80,7 @@ artifact=.codex/artifacts/analysis/ta-array-batch-pilot
 python -m pytest python/tests/test_native_array_ta.py -q
 python "$artifact/verify_golden.py" /path/to/ta-lib-array-research/catalog
 python "$artifact/verify_golden.py" /path/to/ta-lib-array-research/catalog \
-  --names MINMAXINDEX CDLENGULFING
+  --names MINMAXINDEX CDLENGULFING SUPERTREND
 timeout 240s env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python "$artifact/measure.py" > target/ta-batch-pilot-timings.json
 ```

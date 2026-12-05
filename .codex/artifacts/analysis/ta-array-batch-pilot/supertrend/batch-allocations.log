@@ -1,0 +1,2 @@
+rows=1024, result_storage_budget_bytes=12432, allocation_count=10, cumulative_heap_requests=12824, peak_heap_bytes=12824
+e98b31286a1dfeba245edca3d176e23e858dafbe52aa847a5cd30d81ea8214af  target/supertrend-build/release/deps/libcalc_flow-c16ddbfc5f816c43.rlib
