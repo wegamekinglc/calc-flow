@@ -124,3 +124,44 @@ fn prepared_indicators_reject_invalid_parameters_and_report_bad_row() {
     );
     assert!(preflight(Core::INDEX_MAX + 2, 0, 1, &limits).is_err());
 }
+
+#[test]
+fn adaptive_byte_rejection_precedes_row_sized_allocations() {
+    let rows = 1024;
+    let prices = input(vec![1.0; rows]);
+    let periods = input(
+        (0..rows)
+            .map(|i| f64::from(2 + u16::try_from(i % 28).unwrap()))
+            .collect(),
+    );
+    let column = rows * size_of::<f64>() + size_of::<usize>();
+    let bitmap = rows.div_ceil(8);
+    let limits = ArrayExecutionOptions::default();
+    let mavp = Mavp::new(
+        2,
+        30,
+        limits.with_max_allocation_bytes(column + bitmap + 16_036 - 1),
+    )
+    .unwrap();
+    let stochastic = StochRsi::new(
+        14,
+        5,
+        3,
+        limits.with_max_allocation_bytes(2 * column + bitmap + 16_128 - 1),
+    )
+    .unwrap();
+    let stats = allocation_counter::measure(|| {
+        for error in [
+            mavp.run(&prices, &periods).unwrap_err(),
+            stochastic.run(&prices).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, CalcFlowError::InvalidArgument { field, .. } if field == "scratch.bytes")
+            );
+        }
+    });
+    assert!(
+        stats.bytes_total < 1024,
+        "expected only error payloads, observed {stats:?}"
+    );
+}
