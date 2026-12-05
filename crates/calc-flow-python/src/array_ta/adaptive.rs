@@ -65,15 +65,15 @@ fn _prepare_ta_mavp(
 #[pyfunction]
 fn _prepare_ta_stochrsi(
     time_period: i32,
-    fast_k_period: i32,
-    fast_d_period: i32,
+    k_window: i32,
+    smoothing_period: i32,
     execution: (usize, usize),
     result_type: Py<PyType>,
 ) -> PyResult<PyPreparedStochRsi> {
     let plan = StochRsi::new(
         time_period,
-        fast_k_period,
-        fast_d_period,
+        k_window,
+        smoothing_period,
         execution_limits(execution),
     )
     .map_err(crate::error::to_py_err)?;

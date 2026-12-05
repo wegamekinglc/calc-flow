@@ -129,8 +129,8 @@ def _prepare_ta_mavp(
 ) -> _PreparedMavp: ...
 def _prepare_ta_stochrsi(
     time_period: int,
-    fast_k_period: int,
-    fast_d_period: int,
+    k_window: int,
+    smoothing_period: int,
     execution: tuple[int, int],
     result_type: type[StochRsiOutputs],
 ) -> _PreparedStochRsi: ...
