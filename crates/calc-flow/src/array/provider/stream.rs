@@ -206,6 +206,7 @@ fn dtype(dtype: crate::array::ArrayDType) -> &'static str {
         crate::array::ArrayDType::Float32 => "float32",
         crate::array::ArrayDType::Float64 => "float64",
         crate::array::ArrayDType::Boolean => "bool",
+        crate::array::ArrayDType::Int32 => "int32",
     }
 }
 fn prepare(

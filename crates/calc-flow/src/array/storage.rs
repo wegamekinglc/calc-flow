@@ -1,7 +1,10 @@
 use std::{any::Any, borrow::Cow, fmt, sync::Arc};
 
 use datafusion::arrow::{
-    array::{Array, ArrayData, ArrayRef, BooleanArray, Float32Array, Float64Array, make_array},
+    array::{
+        Array, ArrayData, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array,
+        make_array,
+    },
     buffer::{BooleanBuffer, NullBuffer, ScalarBuffer},
     datatypes::DataType,
 };
@@ -12,7 +15,7 @@ use super::{
 };
 use crate::{ExternalPayload, Result};
 
-/// Immutable native floating-point or Boolean packed rank-0/1/2 storage.
+/// Immutable packed rank-0/1/2 storage for floats, signed Int32 and Boolean.
 ///
 /// Values and validity use Arrow's shared read-only buffers. Clones retain
 /// the same storage; accessors never expose mutable caller-owned data.
@@ -29,7 +32,7 @@ pub struct NativeArray {
 }
 
 impl NativeArray {
-    /// Takes ownership of a float32/float64/Boolean Arrow array without copying.
+    /// Takes ownership of a Float32, Float64, Int32 or Boolean Arrow array without copying.
     ///
     /// Preserves values, validity, and their slice offsets. Shape `[]` denotes
     /// one scalar; `[n]` denotes a vector, and `[rows, columns]` a packed matrix.
@@ -57,11 +60,22 @@ impl NativeArray {
                 retained_bytes,
             });
         }
-        let (view, capacity) = arrow_view(&values)?;
+        let (dtype, len, validity, capacity) =
+            if let Some(array) = values.as_any().downcast_ref::<Int32Array>() {
+                (
+                    ArrayDType::Int32,
+                    array.len(),
+                    array.nulls(),
+                    array.values().inner().capacity(),
+                )
+            } else {
+                let (view, capacity) = arrow_view(&values)?;
+                (view.dtype(), view.len(), view.validity(), capacity)
+            };
         let (visible_bytes, retained_bytes) =
-            validate_parts(view.len(), view.dtype(), &shape, view.validity(), capacity)?;
+            validate_parts(len, dtype, &shape, validity, capacity)?;
         Ok(Self {
-            dtype: view.dtype(),
+            dtype,
             values,
             export_data: None,
             shape: shape.into_boxed_slice(),
@@ -70,10 +84,10 @@ impl NativeArray {
         })
     }
 
-    /// Takes packed Arrow data with support for exporting nullable float slices.
+    /// Takes packed Arrow data with support for exporting nullable primitive slices.
     ///
     /// Prefer this constructor when importing raw Arrow data with a shared
-    /// nonzero array offset. Constructing a typed floating array advances the
+    /// nonzero array offset. Constructing a typed primitive array advances the
     /// values pointer; retaining the source layout keeps its validity buffer
     /// shareable upon export.
     ///
@@ -96,12 +110,12 @@ impl NativeArray {
     pub fn from_arrow_data(data: ArrayData, shape: Vec<usize>) -> Result<Self> {
         if !matches!(
             data.data_type(),
-            DataType::Boolean | DataType::Float32 | DataType::Float64
+            DataType::Boolean | DataType::Float32 | DataType::Float64 | DataType::Int32
         ) {
             return Err(invalid(
                 "input.dtype",
                 format!(
-                    "expected float32, float64 or bool; received {}",
+                    "expected a bool, float32, float64 or int32 array; received {}",
                     data.data_type()
                 ),
             ));
@@ -110,7 +124,10 @@ impl NativeArray {
             && data
                 .nulls()
                 .is_some_and(|validity| validity.offset() == data.offset())
-            && matches!(data.data_type(), DataType::Float32 | DataType::Float64)
+            && matches!(
+                data.data_type(),
+                DataType::Float32 | DataType::Float64 | DataType::Int32
+            )
         {
             let mut array = Self::from_arrow(make_array(data.clone()), shape)?;
             array.export_data = Some(Arc::new(data));
@@ -195,6 +212,38 @@ impl NativeArray {
         Self::from_arrow(Arc::new(array), shape)
     }
 
+    /// Takes ownership of signed 32-bit values and optional validity.
+    ///
+    /// ```
+    /// use calc_flow::{Result, array::{ArrayDType, NativeArray}};
+    /// # fn main() -> Result<()> {
+    /// let indices = NativeArray::from_i32(vec![5, 9], vec![2], None)?;
+    /// assert_eq!(indices.dtype(), ArrayDType::Int32);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CalcFlowError::InvalidArgument`] for invalid shape,
+    /// validity length or byte-count overflow.
+    pub fn from_i32(
+        values: Vec<i32>,
+        shape: Vec<usize>,
+        validity: Option<NullBuffer>,
+    ) -> Result<Self> {
+        validate_vec(
+            values.len(),
+            values.capacity(),
+            ArrayDType::Int32,
+            &shape,
+            validity.as_ref(),
+        )?;
+        let array = Int32Array::try_new(ScalarBuffer::from(values), validity)
+            .map_err(|error| invalid("input.validity", error.to_string()))?;
+        Self::from_arrow(Arc::new(array), shape)
+    }
+
     /// Returns the exact element type.
     pub const fn dtype(&self) -> ArrayDType {
         self.dtype
@@ -244,6 +293,9 @@ impl NativeArray {
         let view = if let Some(array) = self.values.as_any().downcast_ref::<BooleanArray>() {
             ArrayView::from_boolean(array.values(), array.nulls())
                 .expect("native Boolean storage was validated at construction")
+        } else if let Some(array) = self.values.as_any().downcast_ref::<Int32Array>() {
+            ArrayView::from_i32(array.values(), array.nulls())
+                .expect("native Int32 storage was validated at construction")
         } else {
             ArrayView::from_float(
                 arrow_view(&self.values)
@@ -260,7 +312,7 @@ impl NativeArray {
     /// # Errors
     ///
     /// Returns [`crate::CalcFlowError::InvalidArgument`] if the storage is not
-    /// floating-point, including Boolean storage, or has matrix shape.
+    /// floating-point or has matrix shape.
     pub fn float_view(&self) -> Result<FloatView<'_>> {
         if self.shape.len() == 2 {
             return Err(invalid(

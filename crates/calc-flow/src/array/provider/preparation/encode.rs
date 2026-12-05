@@ -72,15 +72,19 @@ fn prefixes(aliases: &[&str], check: &mut dyn FnMut() -> Result<()>) -> Result<V
 }
 fn descriptor(writer: &mut Writer<'_>, value: &Latched<'_>) -> Result<()> {
     writer.text(value.backend.as_bytes())?;
-    writer.write(&[tag(value.dtype)])?;
+    writer.write(&[tag(value.dtype)?])?;
     shape(writer, value.shape)?;
     writer.usize(source::elements(value.shape)?)
 }
-fn tag(dtype: ArrayDType) -> u8 {
+fn tag(dtype: ArrayDType) -> Result<u8> {
     match dtype {
-        ArrayDType::Boolean => 0x40,
-        ArrayDType::Float32 => 0x49,
-        ArrayDType::Float64 => 0x4a,
+        ArrayDType::Boolean => Ok(0x40),
+        ArrayDType::Float32 => Ok(0x49),
+        ArrayDType::Float64 => Ok(0x4a),
+        ArrayDType::Int32 => Err(source::invalid(
+            "dtype",
+            "static arrays do not support int32",
+        )),
     }
 }
 fn shape(writer: &mut Writer<'_>, shape: &[u64]) -> Result<()> {
@@ -135,7 +139,7 @@ fn float_cell(writer: &mut Writer<'_>, dtype: ArrayDType, value: f64) -> Result<
     match dtype {
         ArrayDType::Float32 => writer.write(&native_cell::float32(value)),
         ArrayDType::Float64 => writer.write(&native_cell::float64(value)),
-        ArrayDType::Boolean => Err(source::invalid(
+        ArrayDType::Boolean | ArrayDType::Int32 => Err(source::invalid(
             "dtype",
             "carrier family differs from dtype",
         )),

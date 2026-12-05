@@ -1,6 +1,6 @@
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 
-use super::{ArrayDType, ArrayExecutionOptions, ArrayView, NativeArray, control, invalid};
+use super::{ArrayExecutionOptions, ArrayView, NativeArray, control, invalid};
 use crate::Result;
 
 pub(in crate::array) mod capture;
@@ -76,11 +76,8 @@ fn validate_input(input: ArrayView<'_>) -> Result<()> {
             ),
         ));
     }
-    if input.dtype() == ArrayDType::Boolean {
-        return Err(invalid(
-            "input.dtype",
-            "requires float32 or float64; received bool",
-        ));
+    if !input.dtype().is_float() {
+        return Err(invalid("input.dtype", "requires float32 or float64"));
     }
     Ok(())
 }

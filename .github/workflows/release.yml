@@ -295,7 +295,8 @@ jobs:
             python/tests/test_config.py \
             python/tests/test_udf.py \
             python/tests/test_native_array_interop.py \
-            python/tests/test_native_array_arrow_views.py
+            python/tests/test_native_array_arrow_views.py \
+            python/tests/test_native_array_int32.py
       - name: Test Python 3.9 JAX array extra
         if: matrix.python_version == '3.9'
         run: |
@@ -403,7 +404,8 @@ jobs:
           /tmp/calc-flow-v3-smoke/bin/pip install pytest numpy
           /tmp/calc-flow-v3-smoke/bin/python -m pytest -q \
             python/tests/test_native_array_interop.py \
-            python/tests/test_native_array_arrow_views.py
+            python/tests/test_native_array_arrow_views.py \
+            python/tests/test_native_array_int32.py
 
   publish-python-core:
     name: Publish calc-flow-python to PyPI

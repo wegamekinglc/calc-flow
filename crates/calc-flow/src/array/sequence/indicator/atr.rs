@@ -1,5 +1,4 @@
 use super::{allocate, charges, indexed, positions, validate};
-use crate::array::ArrayDType;
 use crate::{
     Result,
     array::{
@@ -262,11 +261,8 @@ fn validate_packed(input: ArrayView<'_>) -> Result<()> {
             "ATR sequence input requires [n, 3] in high, low, close order",
         ));
     }
-    if input.dtype() == ArrayDType::Boolean {
-        return Err(invalid(
-            "input.dtype",
-            "expected float32 or float64, received bool",
-        ));
+    if !input.dtype().is_float() {
+        return Err(invalid("input.dtype", "expected float32 or float64"));
     }
     Ok(())
 }

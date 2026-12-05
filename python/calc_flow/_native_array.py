@@ -37,7 +37,7 @@ class ArrayExecutionOptions:
 def asarray(values: object, *, copy: bool = False) -> NativeArray:
     """Borrow immutable array buffers or explicitly snapshot a NumPy ndarray.
 
-    Zero-copy NumPy inputs are aligned native-endian float32/float64 with
+    Zero-copy NumPy inputs are aligned native-endian float32/float64/int32 with
     rank up to two in C order and an immutable owner. Arrow inputs follow
     the producer's read-only buffer contract.
     """
@@ -51,7 +51,7 @@ def asarray(values: object, *, copy: bool = False) -> NativeArray:
     import pyarrow as pa
 
     if isinstance(values, pa.Array):
-        if values.type in (pa.float32(), pa.float64()) and len(values):
+        if values.type in (pa.float32(), pa.float64(), pa.int32()) and len(values):
             data = values.buffers()[1]
             if data.address % (values.type.bit_width // 8):
                 raise BufferError("zero-copy Arrow import requires aligned values")
@@ -60,7 +60,7 @@ def asarray(values: object, *, copy: bool = False) -> NativeArray:
 
 
 def from_numpy(values: np.ndarray, *, copy: bool = True) -> NativeArray:
-    """Snapshot a NumPy ndarray or borrow a compatible, immutable float view."""
+    """Snapshot a NumPy ndarray or borrow a compatible, immutable numeric view."""
     if type(copy) is not bool:
         raise TypeError("copy must be a bool")
     if copy:
@@ -73,9 +73,14 @@ def _snapshot_numpy(values: object) -> NativeArray:
 
     if type(values) is not np.ndarray:
         raise TypeError("values must be an exact NumPy ndarray")
-    if values.dtype not in (np.dtype("bool"), np.dtype("float32"), np.dtype("float64")):
+    if values.dtype not in (
+        np.dtype("bool"),
+        np.dtype("float32"),
+        np.dtype("float64"),
+        np.dtype("int32"),
+    ):
         raise _native.ConfigError(
-            "input.dtype: expected native-endian bool, float32 or float64"
+            "input.dtype: expected native-endian bool, float32, float64 or int32"
         )
     if values.ndim > 2:
         raise _native.ConfigError("input.shape: expected rank at most two")
@@ -114,9 +119,9 @@ def _numpy_exporter_view(values: object) -> np.ndarray:
     # Use the buffer-protocol constructor so NumPy validates the extent. Do not
     # hand it an untrusted array interface containing a raw address.
     dtype = np.dtype(protocol["typestr"])
-    if dtype not in (np.dtype("float32"), np.dtype("float64")):
+    if dtype not in (np.dtype("float32"), np.dtype("float64"), np.dtype("int32")):
         raise BufferError(
-            "zero-copy NumPy import requires native-endian float32 or float64"
+            "zero-copy NumPy import requires native-endian float32, float64 or int32"
         )
     return np.ndarray(
         protocol["shape"], dtype=dtype, buffer=buffer, offset=protocol.get("offset", 0)
@@ -128,9 +133,9 @@ def _borrow_numpy(values: object) -> NativeArray:
     import pyarrow as pa
 
     view = _numpy_view(values)
-    if view.dtype not in (np.dtype("float32"), np.dtype("float64")):
+    if view.dtype not in (np.dtype("float32"), np.dtype("float64"), np.dtype("int32")):
         raise BufferError(
-            "zero-copy NumPy import requires native-endian float32 or float64"
+            "zero-copy NumPy import requires native-endian float32, float64 or int32"
         )
     if view.ndim > 2 or not view.flags.c_contiguous or not view.flags.aligned:
         raise BufferError(
@@ -176,7 +181,7 @@ def _immutable_numpy_extent(view: np.ndarray) -> tuple[int, int]:
 def from_arrow(
     values: pa.Array, *, shape: tuple[int, ...] | None = None
 ) -> NativeArray:
-    """Share a read-only Arrow float or Boolean array, preserving masks and offsets."""
+    """Share a read-only Arrow float, Int32 or Boolean array with masks and offsets."""
     import pyarrow as pa
 
     if not isinstance(values, pa.Array):
@@ -556,7 +561,7 @@ def equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare equal floating or Boolean operands."""
+    """Test equality for floats or operands that are both Boolean or both Int32."""
     return _binary(left, right, "equal", execution)
 
 
@@ -566,7 +571,7 @@ def not_equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare unequal floating or Boolean operands."""
+    """Test inequality for floats or operands that are both Boolean or both Int32."""
     return _binary(left, right, "not_equal", execution)
 
 
@@ -576,7 +581,7 @@ def less(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with less-than."""
+    """Apply less-than to floats or a pair of Int32 operands."""
     return _binary(left, right, "less", execution)
 
 
@@ -586,7 +591,7 @@ def less_equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with less-than-or-equal."""
+    """Apply less-than-or-equal to floats or a pair of Int32 operands."""
     return _binary(left, right, "less_equal", execution)
 
 
@@ -596,7 +601,7 @@ def greater(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with greater-than."""
+    """Apply greater-than to floats or a pair of Int32 operands."""
     return _binary(left, right, "greater", execution)
 
 
@@ -606,7 +611,7 @@ def greater_equal(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Compare floating operands with greater-than-or-equal."""
+    """Apply greater-than-or-equal to floats or a pair of Int32 operands."""
     return _binary(left, right, "greater_equal", execution)
 
 
@@ -647,7 +652,10 @@ def where_(
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Select a branch by Boolean condition; null conditions produce nulls."""
+    """Select a branch by Boolean condition and preserve Int32 by type.
+
+    A null condition produces null. An Int32 branch requires an Int32 peer.
+    """
     limits = _execution(execution)
     return _native._native_array_where(
         condition, if_true, if_false, limits.max_elements, limits.max_allocation_bytes
