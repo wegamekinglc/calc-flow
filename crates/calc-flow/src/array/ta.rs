@@ -51,12 +51,7 @@ impl Bop {
         close: &NativeArray,
     ) -> Result<NativeArray> {
         let len = open.element_count();
-        let inputs = [
-            Input::new("open", open, len)?,
-            Input::new("high", high, len)?,
-            Input::new("low", low, len)?,
-            Input::new("close", close, len)?,
-        ];
+        let inputs = Input::ohlc(open, high, low, close, len)?;
         preflight(len, 0, 1, &self.execution)?;
         validate_values(&inputs)?;
 
@@ -144,6 +139,21 @@ pub struct BbandsOutputs {
     pub real_lower_band: NativeArray,
 }
 
+impl BbandsOutputs {
+    fn from_values(
+        [upper, middle, lower]: [Vec<f64>; 3],
+        len: usize,
+        prefix: usize,
+    ) -> Result<Self> {
+        let mask = validity(len, prefix);
+        Ok(Self {
+            real_upper_band: NativeArray::from_f64(upper, vec![len], mask.clone())?,
+            real_middle_band: NativeArray::from_f64(middle, vec![len], mask.clone())?,
+            real_lower_band: NativeArray::from_f64(lower, vec![len], mask)?,
+        })
+    }
+}
+
 /// Prepared TA-Lib Bollinger Bands with an SMA middle band.
 #[derive(Clone, Copy, Debug)]
 pub struct Bbands {
@@ -224,12 +234,7 @@ impl Bbands {
                 .map_err(kernel_error)?;
             validate_range(range, prefix, len)?;
         }
-        let mask = validity(len, prefix);
-        Ok(BbandsOutputs {
-            real_upper_band: NativeArray::from_f64(upper, vec![len], mask.clone())?,
-            real_middle_band: NativeArray::from_f64(middle, vec![len], mask.clone())?,
-            real_lower_band: NativeArray::from_f64(lower, vec![len], mask)?,
-        })
+        BbandsOutputs::from_values([upper, middle, lower], len, prefix)
     }
 }
 
@@ -240,6 +245,21 @@ struct Input<'a> {
 }
 
 impl<'a> Input<'a> {
+    fn ohlc(
+        open: &'a NativeArray,
+        high: &'a NativeArray,
+        low: &'a NativeArray,
+        close: &'a NativeArray,
+        len: usize,
+    ) -> Result<[Self; 4]> {
+        Ok([
+            Self::new("open", open, len)?,
+            Self::new("high", high, len)?,
+            Self::new("low", low, len)?,
+            Self::new("close", close, len)?,
+        ])
+    }
+
     fn new(role: &'static str, array: &'a NativeArray, len: usize) -> Result<Self> {
         if array.shape() != [len] {
             return Err(invalid(
