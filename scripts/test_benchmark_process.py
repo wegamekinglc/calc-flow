@@ -372,16 +372,22 @@ class BenchmarkProcessTests(unittest.IsolatedAsyncioTestCase):
     async def test_command_timeout_is_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with self.assertRaises(TimeoutError):
+            log = root / "run.log"
+            with self.assertRaisesRegex(
+                TimeoutError, r"exceeded 0\.05s; see .*run\.log"
+            ):
                 await asyncio.wait_for(
                     command(
                         [sys.executable, "-c", "import time; time.sleep(60)"],
                         cwd=root,
-                        log=root / "run.log",
+                        log=log,
                         timeout=0.05,
                     ),
                     timeout=5,
                 )
+            record = json.loads(log.with_suffix(".command.json").read_text())
+            self.assertIn("exceeded 0.05s", record["error"])
+            self.assertNotIn("ownership_unsettled", record)
 
     def test_worker_environment_has_explicit_thread_and_cache_boundaries(self):
         environment = child_environment(Path(__file__).resolve().parent / "test-site")
