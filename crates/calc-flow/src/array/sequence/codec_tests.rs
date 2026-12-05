@@ -76,6 +76,41 @@ fn test_sequence_mean_codec_rejects_removed_profile_markers() {
     }
 }
 
+#[test]
+fn test_sequence_std_codec_preserves_cadence_and_checks_malformed_state() {
+    let spec = SequenceSpec::new(
+        ArrayDType::Float64,
+        KernelOptions::Std(RollingStdOptions::new(5, 2, 1).unwrap()),
+    )
+    .unwrap();
+    let execution = ArrayExecutionOptions::default();
+    let mut state = SequenceState::new(&spec, ArrayStateOptions::default()).unwrap();
+    let data: Vec<_> = (0..131).map(|index| 1e12 + f64::from(index % 19)).collect();
+    step(&mut state, view(&data[..63])).unwrap();
+    let old = state.state_bytes();
+    let bytes = encode(&spec, &state, &execution, 0, &mut || Ok(())).unwrap();
+    assert_eq!(bytes.len(), 169 + 5 * 9);
+    assert_eq!(&bytes[8..20], &[4, 0, 0, 0, 1, 0, 0, 0, 6, 2, 1, 0]);
+
+    let mut restored = restore(&spec, &bytes, &execution, old).unwrap();
+    assert_eq!(
+        bits(&step(&mut restored, view(&data[63..])).unwrap()),
+        bits(&step(&mut state, view(&data[63..])).unwrap())
+    );
+    for (offset, value, field) in [
+        (108, 2, "dispersion.shift"),
+        (149, 64, "dispersion.cadence"),
+        (169, 2, "history.tag"),
+    ] {
+        let mut corrupt = bytes.clone();
+        corrupt[offset] = value;
+        let Err(error) = restore(&spec, &corrupt, &execution, old) else {
+            panic!("accepted corrupt std field {field}");
+        };
+        assert!(error.to_string().contains(field));
+    }
+}
+
 fn bits(output: &NativeArray) -> Vec<Option<u64>> {
     let view = output.float_view().unwrap();
     let FloatValues::Float64(values) = view.values() else {

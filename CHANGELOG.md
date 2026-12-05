@@ -9,6 +9,13 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-06: Add caller-driven `ArrayExpr.session` with native vector results
+  and managed v4 checkpoints. The same rolling mean, EWMA, and rolling standard
+  deviation declarations support finite collection. Add native trailing-axis
+  broadcasting for matrix operands and axis-aware `var` and `std`. Sequence IR4
+  uses layout 4 for rolling mean and standard deviation, preserving numerical
+  repair cadence across recovery. See [arrays and matrices](docs/array-guide.md).
+
 - 2026-12-05: Prepare the aligned `calc-flow` and portable
   `calc-flow-python` 2026.12.5 releases. This release includes DataFusion 56
   batch SQL ASOF joins, improvements to streaming cross-section ordering and

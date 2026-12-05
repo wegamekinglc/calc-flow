@@ -645,14 +645,14 @@ def _require_native_regular_capability(capability: ProviderCapability) -> None:
 
 
 def _require_native_sequence_capability(capability: ProviderCapability) -> None:
-    if capability.state_layouts not in {(1,), (1, 2), (1, 2, 3)}:
+    if capability.state_layouts not in {(1,), (1, 2), (1, 2, 3), (1, 2, 3, 4)}:
         raise ValueError(
             "native array_sequence capability has unsupported state_layouts"
         )
     shape_rules = (CapabilityRule("native_sequence_vector", "1"),) + tuple(
         CapabilityRule("native_sequence_indicators", str(layout))
         for layout in capability.state_layouts
-        if layout >= 2
+        if layout in (2, 3)
     )
     expected = {
         "input_ports": (ProviderPort("input", "array", True),),
@@ -761,6 +761,7 @@ def _sequence_schema_kernel_branch(value: object, function: str) -> None:
         return
     count, optional = {
         "rolling_mean": ("window", ("min_periods",)),
+        "rolling_std": ("window", ("min_periods", "ddof")),
         "ewma": ("span", ("min_periods",)),
         "rsi": ("period", ()),
         "atr": ("period", ()),
@@ -772,6 +773,16 @@ def _sequence_schema_kernel_branch(value: object, function: str) -> None:
         raise _sequence_schema_error("function")
     _sequence_schema_count(properties[count], 1)
     _sequence_schema_kernel_defaults(properties)
+    if function == "rolling_std":
+        ddof = _descriptor_object(
+            properties["ddof"], frozenset({"type", "enum", "default"})
+        )
+        if (
+            ddof != {"type": "integer", "enum": [0, 1], "default": 1}
+            or type(ddof["default"]) is not int
+            or any(type(item) is not int for item in ddof["enum"])
+        ):
+            raise _sequence_schema_error("ddof")
 
 
 def _sequence_schema_macd(value: object) -> None:
@@ -814,6 +825,8 @@ def _sequence_schema_branch(
         functions += ("rsi", "atr")
     if versions[-1] >= 3:
         functions += ("macd_components",)
+    if versions[-1] >= 4:
+        functions += ("rolling_std",)
     _sequence_schema_kernels(properties["kernel"], functions)
 
 

@@ -4,7 +4,7 @@ use crate::{
     JsonMap, Result,
     array::{
         ArrayDType, ArrayExecutionOptions, ArrayStateOptions, AtrOptions, EwmaOptions, MacdOptions,
-        RollingMeanOptions, RsiOptions, invalid,
+        RollingMeanOptions, RollingStdOptions, RsiOptions, invalid,
         sequence::codec::{KernelOptions, SequenceSpec},
     },
 };
@@ -31,10 +31,10 @@ fn validate_document(options: &JsonMap) -> Result<u64> {
         "options",
     )?;
     match options.get("ir_version").and_then(Value::as_u64) {
-        Some(version @ 1..=3) => Ok(version),
+        Some(version @ 1..=4) => Ok(version),
         _ => Err(invalid(
             "options.ir_version",
-            "requires integer version 1, 2 or 3",
+            "requires integer version 1, 2, 3 or 4",
         )),
     }
 }
@@ -81,20 +81,46 @@ fn minimum(values: &Map<String, Value>) -> Result<u64> {
 }
 fn kernel(values: &Map<String, Value>, version: u64) -> Result<KernelOptions> {
     match values.get("function").and_then(Value::as_str) {
-        Some("rolling_mean") => mean(values),
+        Some("rolling_mean") => mean(values, version),
         Some("ewma") => ewma(values),
         Some("rsi" | "atr") => indicator(values, version),
         Some("macd_components") => macd(values, version),
+        Some("rolling_std") => stddev(values, version),
         _ => Err(invalid(
             "options.kernel.function",
             "requires a supported sequence kernel for the declared IR version",
         )),
     }
 }
-fn mean(values: &Map<String, Value>) -> Result<KernelOptions> {
+
+fn stddev(values: &Map<String, Value>, version: u64) -> Result<KernelOptions> {
+    if version < 4 {
+        return Err(invalid(
+            "options.kernel.function",
+            "rolling standard deviation requires sequence IR version 4",
+        ));
+    }
+    fields(
+        values.keys().map(String::as_str),
+        &["function", "window", "min_periods", "ddof"],
+        "options.kernel",
+    )?;
+    let ddof = match values.get("ddof").map(Value::as_u64) {
+        None | Some(Some(1)) => 1,
+        Some(Some(0)) => 0,
+        _ => return Err(invalid("options.kernel.ddof", "expected integer 0 or 1")),
+    };
+    let window = count(values.get("window"), "options.kernel.window")?;
+    RollingStdOptions::new(window, minimum(values)?, ddof).map(KernelOptions::Std)
+}
+fn mean(values: &Map<String, Value>, version: u64) -> Result<KernelOptions> {
     let (window, minimum) = mean_counts(values)?;
     let options = RollingMeanOptions::new(window)?.with_min_periods(minimum)?;
-    Ok(KernelOptions::Mean(options))
+    if version == 4 {
+        Ok(KernelOptions::ExactMean(options))
+    } else {
+        Ok(KernelOptions::Mean(options))
+    }
 }
 fn mean_counts(values: &Map<String, Value>) -> Result<(u64, u64)> {
     fields(

@@ -61,6 +61,19 @@ fn cost(plan: &Plan, index: usize, descriptors: &[Descriptor]) -> Result<Cost> {
     match node {
         Node::Reduce { .. } => reduce_cost(plan, node, output, descriptors),
         Node::RollingMean { .. } => rolling_cost(node, output.shape.len()?),
+        Node::RollingStd {
+            window,
+            min_periods,
+            ddof,
+            ..
+        } => {
+            let options =
+                crate::array::RollingStdOptions::new(*window, *min_periods, ddof.unwrap_or(1))?;
+            from_parts(crate::array::sequence::stddev::required_bytes(
+                output.shape.len()?,
+                options,
+            )?)
+        }
         Node::Ewma { .. } => ewma_cost(output),
         _ => layout_cost(plan, node, output, descriptors),
     }
@@ -150,6 +163,7 @@ fn reduce_cost(
         skip_nulls,
         axis,
         keepdims,
+        ddof,
         ..
     } = node
     else {
@@ -167,7 +181,7 @@ fn reduce_cost(
         input.dtype.native(),
         &input.shape.concrete()?,
         input.nullable,
-        function.native(),
+        function.native(*ddof),
         options,
     )?;
     from_parts((bytes, scratch))

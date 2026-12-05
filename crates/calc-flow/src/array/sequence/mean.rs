@@ -28,6 +28,7 @@ pub struct RollingMeanState {
     pub(super) limits: ArrayStateOptions,
     pub(super) kernel: MeanKernel,
     pub(super) bytes: usize,
+    pub(super) checkpoint_cadence: bool,
 }
 
 impl RollingMeanState {
@@ -36,12 +37,21 @@ impl RollingMeanState {
     /// # Errors
     /// Returns an error when the fixed 64-byte charge exceeds the retained limit.
     pub fn new(options: RollingMeanOptions, state: ArrayStateOptions) -> Result<Self> {
+        Self::with_checkpoint_cadence(options, state, false)
+    }
+
+    pub(super) fn with_checkpoint_cadence(
+        options: RollingMeanOptions,
+        state: ArrayStateOptions,
+        checkpoint_cadence: bool,
+    ) -> Result<Self> {
         state.validate(64)?;
         Ok(Self {
             options,
             limits: state,
             kernel: MeanKernel::new(0),
             bytes: 64,
+            checkpoint_cadence,
         })
     }
 
@@ -97,6 +107,7 @@ impl RollingMeanState {
             limits: self.limits,
             kernel,
             bytes: budget.candidate,
+            checkpoint_cadence: self.checkpoint_cadence,
         };
         control::finish(
             Ok(Prepared {

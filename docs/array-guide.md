@@ -13,6 +13,49 @@ collection or compilation. Example 06
 and the NumPy parts of examples 07 and 11 require NumPy; example 07 skips its
 JAX part when JAX is unavailable.
 
+## Run one array calculation over history and live samples
+
+Declare one native floating vector with `shape=(None,)`. Use the same
+`rolling_mean`, `ewma`, or `rolling_std` expression to collect a historical
+result or process new chunks in a caller-thread session.
+
+```python
+import calc_flow as cf
+import calc_flow.array as cfa
+import pyarrow as pa
+
+runtime = cf.Runtime()
+cfa.register_native(runtime)
+x = cf.array_input("prices", dtype="float64", shape=(None,))
+signal = x.rolling_mean(window=2)
+values = cfa.from_arrow(pa.array([1.0, 3.0]))
+
+batch = signal.collect_array({"prices": values}, runtime=runtime)
+with signal.session(runtime=runtime) as session:
+    streamed = session.push(values)
+
+if not streamed.to_arrow().equals(batch.to_arrow()):
+    raise RuntimeError("Stream session and batch collection produced different results")
+```
+
+To resume after a restart, pass `RunOptions(checkpoint_directory=path)` to both
+sessions. Call `checkpoint()` before closing the first session and use
+`restore=True` when opening the second. Push only samples after the saved
+position. See [array sessions](python-api.md#native-array-sessions).
+
+## Center and scale a native matrix
+
+For a matrix expression `x` with shape `(N, K)`, subtract
+`x.mean(axis=0, keepdims=True)` to center each column across the finite input.
+Divide the result by `x.std(axis=0, keepdims=True)` to standardize columns
+with nonzero standard deviation. Both reductions produce shape `(1, K)`,
+which broadcasts across the rows.
+
+For table data, use `linalg.from_columns(..., backend="native")` and
+`axis=1, keepdims=True` to center each row independently. The result retains its
+row origin for `table.attach_columns` in batch and stream plans. Column
+statistics computed over an entire input are finite batch operations.
+
 ## Reuse static weights in batch and stream modes
 
 Run [11_symbolic_static_matrix.py](../examples/11_symbolic_static_matrix.py):
@@ -49,11 +92,11 @@ Native `ArrayExpr.collect_array(inputs, /, *, runtime, options=None,
 array_options=None)` returns one `NativeArray` from supported array or table
 roots using an explicitly registered runtime. It is a blocking batch method;
 see [native declaration collection](python-api.md#native-arrayexpr-declarations-and-collection).
-Standalone array outputs are not supported by Program table collection or
-convenience streams. To return an array `Batch` directly, use the explicit
-provider and graph methods below; `compute` and `collect` return tables.
-The table-attached expression workflow above produces Arrow results and
-requires the exact supported matrix shape.
+`compute`, Program collection, and Program convenience streams return
+tables. Use `collect_array` for standalone batch results, `ArrayExpr.session`
+for ordered vector pushes, or explicit provider graphs for array `Batch`
+outputs. The table-attached workflow returns Arrow results and requires the
+declared matrix shape and row origin.
 
 ## Center an array
 

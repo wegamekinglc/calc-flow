@@ -153,7 +153,7 @@ impl MeanKernel {
         self.history.len
     }
 
-    pub(super) fn history(&self) -> impl Iterator<Item = Option<f64>> + '_ {
+    pub(super) fn history(&self) -> impl Iterator<Item = Option<f64>> + Clone + '_ {
         self.history.iter()
     }
 
@@ -252,13 +252,29 @@ impl MeanKernel {
         window: usize,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<f64>> {
+        self.advance(sample, window, false, check)?;
+        Ok((self.summary.valid_count >= options.min_periods).then(|| self.summary.mean()))
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        sample: Option<f64>,
+        window: usize,
+        recenter_dispersion: bool,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
         self.positions = self
             .positions
             .checked_add(1)
             .ok_or_else(|| invalid("input.rows", "sequence position exceeds u64"))?;
         advance(&mut self.summary, &mut self.history, sample, window)?;
-        repair(&mut self.summary, &self.history, window, check)?;
-        Ok((self.summary.valid_count >= options.min_periods).then(|| self.summary.mean()))
+        repair(
+            &mut self.summary,
+            &self.history,
+            window,
+            recenter_dispersion,
+            check,
+        )
     }
 }
 
@@ -330,6 +346,7 @@ fn repair(
     summary: &mut FloatSummary,
     history: &RowsHistory,
     window: usize,
+    recenter_dispersion: bool,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     let control = std::cell::RefCell::new(Ok(check));
@@ -345,8 +362,11 @@ fn repair(
         value
     });
     summary
-        .finish_rows(window, controlled)
+        .finish_rows(window, controlled.clone())
         .map_err(arithmetic_error)?;
+    if recenter_dispersion {
+        summary.recenter_dispersion(controlled);
+    }
     let check = control.into_inner()?;
     check()
 }
@@ -436,7 +456,7 @@ mod tests {
             summary.insert(1.0).unwrap();
         }
         let mut checks = 0;
-        repair(&mut summary, &history, 8193, &mut || {
+        repair(&mut summary, &history, 8193, false, &mut || {
             checks += 1;
             Ok(())
         })
@@ -454,7 +474,7 @@ mod tests {
         let mut summary = FloatSummary::mean_only();
         summary.restore_mean_parts(0, 0, 0, 0, 0, (f64::INFINITY, 0.0));
         let mut checks = 0;
-        let result = repair(&mut summary, &history, 8192, &mut || {
+        let result = repair(&mut summary, &history, 8192, false, &mut || {
             checks += 1;
             if checks == 3 {
                 Err(crate::CalcFlowError::Cancelled {

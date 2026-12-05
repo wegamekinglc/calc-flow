@@ -65,6 +65,10 @@ impl ExactSum {
         Ok(())
     }
 
+    pub(super) const fn count(&self) -> usize {
+        self.count
+    }
+
     pub(crate) fn sum(&self) -> Option<f64> {
         if self.count == 0 {
             return None;

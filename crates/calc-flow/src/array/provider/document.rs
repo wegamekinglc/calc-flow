@@ -179,6 +179,7 @@ impl From<NodeV1> for Node {
                 skip_nulls,
                 axis: None,
                 keepdims: false,
+                ddof: None,
             },
             other => stateful(other),
         }

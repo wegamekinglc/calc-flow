@@ -245,13 +245,26 @@ fn test_versioned_schema_keeps_ir1_fields_closed_and_advertises_ir2_layouts() {
         } else {
             assert_eq!(reduce["properties"]["axis"]["default"], Value::Null);
             assert_eq!(reduce["properties"]["keepdims"]["default"], false);
-            assert_eq!(nodes.len(), 13);
+            assert_eq!(nodes.len(), 15);
             for op in ["matmul", "reshape", "transpose"] {
                 assert!(
                     nodes
                         .iter()
                         .any(|node| node["properties"]["op"]["const"] == op)
                 );
+            }
+            let dispersion = nodes
+                .iter()
+                .find(|node| node["properties"]["function"]["enum"] == json!(["var", "std"]))
+                .unwrap();
+            let rolling_std = nodes
+                .iter()
+                .find(|node| node["properties"]["op"]["const"] == "rolling_std")
+                .unwrap();
+            for node in [dispersion, rolling_std] {
+                assert_eq!(node["properties"]["ddof"]["enum"], json!([0, 1]));
+                assert_eq!(node["properties"]["ddof"]["default"], 1);
+                assert_eq!(node["additionalProperties"], false);
             }
         }
     }
@@ -347,7 +360,7 @@ async fn test_ir2_named_output_aliases_count_flat_elements_without_recharging_in
 }
 
 #[test]
-fn test_ir2_matmul_limit_and_exact_rank_broadcast_are_validated_without_rows() {
+fn test_ir2_matmul_limit_and_trailing_axis_broadcast_are_validated_without_rows() {
     let base = json!({"ir_version":2,
         "inputs":[{"name":"x","dtype":"float32","shape":[null,2]}, {"name":"w","dtype":"float64","shape":[2,2]}],
         "nodes":[{"id":"x","op":"input","name":"x"},{"id":"w","op":"input","name":"w"},
@@ -362,11 +375,14 @@ fn test_ir2_matmul_limit_and_exact_rank_broadcast_are_validated_without_rows() {
         .push(json!({"id":"q","op":"matmul","left":"p","right":"w"}));
     two["outputs"][0]["node"] = json!("q");
     assert!(NativeArrayFactory::infer_program(&mapping(two)).is_err());
-    let mut mismatch = base;
-    mismatch["inputs"][1]["shape"] = json!([2]);
-    mismatch["nodes"][2]["op"] = json!("binary");
-    mismatch["nodes"][2]["function"] = json!("add");
-    assert!(NativeArrayFactory::infer_program(&mapping(mismatch)).is_err());
+    let mut broadcast = base;
+    broadcast["inputs"][1]["shape"] = json!([2]);
+    broadcast["nodes"][2]["op"] = json!("binary");
+    broadcast["nodes"][2]["function"] = json!("add");
+    let inferred = NativeArrayFactory::infer_program(&mapping(broadcast.clone())).unwrap();
+    assert_eq!(inferred["outputs"][0]["shape"], json!([null, 2]));
+    broadcast["inputs"][1]["shape"] = json!([3]);
+    assert!(NativeArrayFactory::infer_program(&mapping(broadcast)).is_err());
 }
 
 #[tokio::test]

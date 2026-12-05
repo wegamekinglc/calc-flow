@@ -52,15 +52,28 @@ fn node(
         }
         Node::Literal { .. } => Origin::Scalar,
         Node::Unary { input, .. } => origin(input),
-        Node::Binary { left, right, .. } => merge(origin(left), origin(right)),
+        Node::Binary { left, right, .. } => pointwise([left, right], origin, shape),
         Node::Where {
             condition,
             if_true,
             if_false,
             ..
-        } => merge(origin(condition), merge(origin(if_true), origin(if_false))),
+        } => pointwise([condition, if_true, if_false], origin, shape),
         _ => structural(node, origin, shape),
     }
+}
+fn pointwise<const N: usize>(
+    inputs: [&str; N],
+    origin: &impl Fn(&str) -> Origin,
+    shape: &impl Fn(&str) -> Shape,
+) -> Origin {
+    let ranks = inputs.map(|input| shape(input).rank());
+    if ranks.contains(&1) && ranks.contains(&2) {
+        // Matrix broadcasting indexes vectors by column, whereas their table
+        // lineage (if any) was earned by indexing them by row.
+        return Origin::Lost;
+    }
+    inputs.into_iter().map(origin).fold(Origin::Scalar, merge)
 }
 fn structural(
     node: &Node,

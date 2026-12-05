@@ -134,6 +134,13 @@ def _operation(node: Node) -> dict[str, object]:
         return {"op": "matmul", "left": arguments[0], "right": arguments[1]}
     if operation == "array_reduce":
         return _reduction_operation(node, arguments[0])
+    if operation == "array_sequence":
+        kernel = array_sequence_kernel(node)
+        return {
+            "op": kernel.pop("function"),
+            "input": arguments[0],
+            **kernel,
+        }
     if operation == "array_reshape":
         return {
             "op": "reshape",
@@ -145,14 +152,15 @@ def _operation(node: Node) -> dict[str, object]:
     raise TypeError(f"unsupported native array primitive {operation!r}")
 
 
+def array_sequence_kernel(node: Node) -> dict[str, JSONValue]:
+    return {name: value(attribute) for name, attribute in node.attrs.entries}
+
+
 def _reduction_operation(node: Node, input_id: str) -> dict[str, object]:
     return {
         "op": "reduce",
         "input": input_id,
-        **{
-            name: value(node.attr(name))
-            for name in ("function", "axis", "keepdims", "skip_nulls")
-        },
+        **{name: value(attribute) for name, attribute in node.attrs.entries},
     }
 
 
@@ -242,6 +250,9 @@ def _compatible_origin(
     present = tuple(operand for operand in operands if operand is not None)
     if not present:
         return None
+    ranks = {len(operand.shape) for operand in present}
+    if ranks >= {1, 2}:
+        return None
     origin = present[0].lineage
     return origin if all(operand.lineage == origin for operand in present) else None
 
@@ -289,7 +300,13 @@ def _reshape_origin(
     )
 
 
+def _sequence_origin(_node: Node, _operands: tuple[ArrayFacts | None, ...]) -> None:
+    # Stateful array operations cannot run independently per table batch.
+    return None
+
+
 _ORIGINS = {
+    "array_sequence": _sequence_origin,
     "matmul": _matmul_origin,
     "array_reduce": _reduction_origin,
     "array_transpose": _transpose_origin,

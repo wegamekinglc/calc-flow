@@ -16,31 +16,118 @@ struct Shape {
 
 impl Shape {
     fn owned(self) -> Vec<usize> {
-        self.dimensions[..self.rank].to_vec()
+        self.dimensions[2 - self.rank..].to_vec()
+    }
+}
+
+pub(super) const fn broadcast_extent(left: usize, right: usize) -> Option<usize> {
+    if left == right || right == 1 {
+        Some(left)
+    } else if left == 1 {
+        Some(right)
+    } else {
+        None
+    }
+}
+
+fn padded_shape(input: ArrayView<'_>) -> [usize; 2] {
+    match input.shape() {
+        [] => [1, 1],
+        [columns] => [1, *columns],
+        [rows, columns] => [*rows, *columns],
+        _ => unreachable!("array views have rank at most two"),
     }
 }
 
 fn resolve_shape(inputs: &[(ArrayView<'_>, &str)]) -> Result<Shape> {
-    let mut selected: Option<ArrayView<'_>> = None;
-    for (input, field) in inputs {
-        if input.is_scalar() {
-            continue;
-        }
-        if let Some(previous) = selected
-            && input.shape() != previous.shape()
-        {
-            return Err(invalid(field, "expected identical shapes or a scalar"));
-        }
-        selected = Some(*input);
+    let rank = inputs
+        .iter()
+        .map(|(input, _)| input.shape().len())
+        .max()
+        .expect("elementwise operations have an input");
+    let mut dimensions: Option<[usize; 2]> = None;
+    for &(input, field) in inputs.iter().filter(|(input, _)| !input.is_scalar()) {
+        let current = padded_shape(input);
+        dimensions = Some(match dimensions {
+            None => current,
+            Some([rows, columns]) if rank == 2 => {
+                let extent = |left, right| {
+                    broadcast_extent(left, right)
+                        .ok_or_else(|| invalid(field, "operand extents must agree or be one"))
+                };
+                [extent(rows, current[0])?, extent(columns, current[1])?]
+            }
+            Some(previous) if previous == current => current,
+            Some(_) => return Err(invalid(field, "expected identical shapes or a scalar")),
+        });
     }
-    let mut dimensions = [0; 2];
-    let shape = selected.as_ref().map_or(&[][..], ArrayView::shape);
-    dimensions[..shape.len()].copy_from_slice(shape);
+    let dimensions = dimensions.unwrap_or([1, 1]);
+    let len = dimensions[0]
+        .checked_mul(dimensions[1])
+        .ok_or_else(|| invalid("outputs.output.elements", "element count overflowed usize"))?;
     Ok(Shape {
-        len: selected.map_or(1, |input| input.len()),
+        len,
         dimensions,
-        rank: shape.len(),
+        rank,
     })
+}
+
+#[derive(Clone, Copy)]
+enum Position {
+    Identity,
+    Constant,
+    Row(usize),
+    Column(usize),
+}
+
+impl Position {
+    fn at(self, index: usize) -> usize {
+        match self {
+            Self::Identity => index,
+            Self::Constant => 0,
+            Self::Row(width) => index / width,
+            Self::Column(width) => index % width,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BroadcastView<'a> {
+    input: ArrayView<'a>,
+    position: Position,
+}
+
+impl<'a> BroadcastView<'a> {
+    fn new(input: ArrayView<'a>, output: Shape) -> Self {
+        if input.len() == 1 {
+            return Self {
+                input,
+                position: Position::Constant,
+            };
+        }
+        let [input_rows, input_columns] = padded_shape(input);
+        let [rows, columns] = output.dimensions;
+        // Indexing only runs for nonempty outputs, so columns is nonzero then.
+        let position = match (input_rows == rows, input_columns == columns) {
+            (true, true) => Position::Identity,
+            (false, true) => Position::Column(columns),
+            (true, false) => Position::Row(columns),
+            (false, false) => unreachable!("both input extents would have to be one"),
+        };
+        Self { input, position }
+    }
+
+    fn number32(&self, index: usize) -> Option<f32> {
+        self.input.number32(self.position.at(index))
+    }
+
+    fn number64(&self, index: usize) -> Option<f64> {
+        self.input.number64(self.position.at(index))
+    }
+
+    fn boolean(&self, index: usize) -> Option<bool> {
+        self.input.boolean(self.position.at(index))
+    }
 }
 
 fn numeric_dtype(input: ArrayView<'_>, field: &str) -> Result<ArrayDType> {
@@ -225,6 +312,8 @@ fn numeric_binary(
     let dtype = numeric_promotion(left, right)?;
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
     let nullable = left.has_nulls() || right.has_nulls();
+    let left = BroadcastView::new(left, shape);
+    let right = BroadcastView::new(right, shape);
     match dtype {
         ArrayDType::Float32 => float_output(shape, nullable, execution, check, |index| {
             left.number32(index)
@@ -292,7 +381,7 @@ unary!(
 macro_rules! binary {
     ($name:ident, $checked:ident, $doc:literal, $operator:tt) => {
         #[doc = $doc]
-        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating operands, vector lengths, or output limits."]
+        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
         }
@@ -302,9 +391,9 @@ macro_rules! binary {
     };
 }
 
-binary!(add, add_checked, "Adds floating operands with explicit scalar broadcasting.", +);
-binary!(subtract, subtract_checked, "Subtracts floating operands with explicit scalar broadcasting.", -);
-binary!(multiply, multiply_checked, "Multiplies floating operands with explicit scalar broadcasting.", *);
+binary!(add, add_checked, "Adds floating operands with scalar or matrix-axis broadcasting.", +);
+binary!(subtract, subtract_checked, "Subtracts floating operands with scalar or matrix-axis broadcasting.", -);
+binary!(multiply, multiply_checked, "Multiplies floating operands with scalar or matrix-axis broadcasting.", *);
 binary!(divide, divide_checked, "Divides floating operands; division by zero remains an IEEE value.", /);
 
 /// Raises floating values to a bounded, valid scalar exponent.
@@ -387,13 +476,12 @@ fn compare(
 ) -> Result<NativeArray> {
     numeric_promotion(left, right)?;
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
-    boolean_output(
-        shape,
-        left.has_nulls() || right.has_nulls(),
-        execution,
-        check,
-        |index| Some(operation(left.number64(index)?, right.number64(index)?)),
-    )
+    let nullable = left.has_nulls() || right.has_nulls();
+    let left = BroadcastView::new(left, shape);
+    let right = BroadcastView::new(right, shape);
+    boolean_output(shape, nullable, execution, check, |index| {
+        Some(operation(left.number64(index)?, right.number64(index)?))
+    })
 }
 
 fn boolean_binary(
@@ -406,19 +494,18 @@ fn boolean_binary(
     boolean_dtype(left, "inputs.left.dtype")?;
     boolean_dtype(right, "inputs.right.dtype")?;
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
-    boolean_output(
-        shape,
-        left.has_nulls() || right.has_nulls(),
-        execution,
-        check,
-        |index| operation(left.boolean(index), right.boolean(index)),
-    )
+    let nullable = left.has_nulls() || right.has_nulls();
+    let left = BroadcastView::new(left, shape);
+    let right = BroadcastView::new(right, shape);
+    boolean_output(shape, nullable, execution, check, |index| {
+        operation(left.boolean(index), right.boolean(index))
+    })
 }
 
 macro_rules! ordered {
     ($name:ident, $checked:ident, $operator:tt) => {
         #[doc = concat!("Compares floating operands using IEEE `", stringify!($operator), "`, propagating nulls.")]
-        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating operands, vector lengths, or output limits."]
+        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
         }
@@ -437,7 +524,7 @@ ordered!(greater_equal, greater_equal_checked, >=);
 macro_rules! equality {
     ($name:ident, $checked:ident, $operator:tt) => {
         #[doc = concat!("Compares floating or Boolean operands using `", stringify!($operator), "`, propagating nulls.")]
-        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for mixed Boolean/floating operands, vector lengths, or output limits."]
+        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for mixed Boolean/floating operands, operand shapes, or output limits."]
         #[allow(clippy::float_cmp, reason = "The public contract requires exact IEEE equality.")]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
@@ -496,7 +583,7 @@ fn kleene_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
 macro_rules! logical {
     ($name:ident, $checked:ident, $doc:literal, $operation:expr) => {
         #[doc = $doc]
-        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for non-Boolean operands, vector lengths, or output limits."]
+        #[doc = "\n# Errors\n\nReturns `InvalidArgument` for non-Boolean operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
         }
@@ -542,10 +629,10 @@ fn branch_dtype(if_true: ArrayView<'_>, if_false: ArrayView<'_>) -> Result<Array
 
 fn select<'a, T>(
     condition: Option<bool>,
-    if_true: ArrayView<'a>,
-    if_false: ArrayView<'a>,
+    if_true: BroadcastView<'a>,
+    if_false: BroadcastView<'a>,
     index: usize,
-    value: impl FnOnce(&ArrayView<'a>, usize) -> Option<T>,
+    value: impl FnOnce(&BroadcastView<'a>, usize) -> Option<T>,
 ) -> Option<T> {
     match condition {
         Some(true) => value(&if_true, index),
@@ -594,7 +681,7 @@ fn selection_layout(
 /// # Errors
 ///
 /// Returns [`crate::CalcFlowError::InvalidArgument`] for a non-Boolean condition,
-/// incompatible branch dtypes, vector lengths, or exceeded output limits.
+/// incompatible branch dtypes, operand shapes, or exceeded output limits.
 pub fn where_(
     condition: ArrayView<'_>,
     if_true: ArrayView<'_>,
@@ -612,6 +699,9 @@ pub(super) fn where_checked(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
     let (dtype, shape, nullable) = selection_layout(condition, if_true, if_false)?;
+    let condition = BroadcastView::new(condition, shape);
+    let if_true = BroadcastView::new(if_true, shape);
+    let if_false = BroadcastView::new(if_false, shape);
     match dtype {
         ArrayDType::Float32 => float_output(shape, nullable, execution, check, |index| {
             select(
@@ -619,7 +709,7 @@ pub(super) fn where_checked(
                 if_true,
                 if_false,
                 index,
-                ArrayView::number32,
+                BroadcastView::number32,
             )
         }),
         ArrayDType::Float64 => float_output(shape, nullable, execution, check, |index| {
@@ -628,7 +718,7 @@ pub(super) fn where_checked(
                 if_true,
                 if_false,
                 index,
-                ArrayView::number64,
+                BroadcastView::number64,
             )
         }),
         ArrayDType::Boolean => boolean_output(shape, nullable, execution, check, |index| {
@@ -637,7 +727,7 @@ pub(super) fn where_checked(
                 if_true,
                 if_false,
                 index,
-                ArrayView::boolean,
+                BroadcastView::boolean,
             )
         }),
     }

@@ -119,8 +119,8 @@ fn pointwise() -> Vec<Value> {
     ]
 }
 fn aggregates(version: u8) -> Vec<Value> {
-    vec![
-        reduction(version),
+    let mut reductions = vec![
+        reduction(version, false),
         node(
             "rolling_mean",
             vec![
@@ -139,11 +139,30 @@ fn aggregates(version: u8) -> Vec<Value> {
             ],
             &["input", "span"],
         ),
-    ]
+    ];
+    if version == 2 {
+        reductions.push(reduction(version, true));
+        reductions.push(node(
+            "rolling_std",
+            vec![
+                ("input", identifier()),
+                ("window", positive()),
+                ("min_periods", optional_count()),
+                ("ddof", json!({"type":"integer","enum":[0,1],"default":1})),
+            ],
+            &["input", "window"],
+        ));
+    }
+    reductions
 }
-fn reduction(version: u8) -> Value {
+fn reduction(version: u8, dispersion: bool) -> Value {
+    let functions = if dispersion {
+        json!(["var", "std"])
+    } else {
+        json!(["sum", "mean", "min", "max"])
+    };
     let mut fields = vec![
-        ("function", json!({"enum":["sum","mean","min","max"]})),
+        ("function", json!({"enum":functions})),
         ("input", identifier()),
         ("skip_nulls", json!({"type":"boolean","default":false})),
     ];
@@ -153,6 +172,9 @@ fn reduction(version: u8) -> Value {
             json!({"anyOf":[{"type":"null"},{"enum":[0,1]}],"default":null}),
         ));
         fields.push(("keepdims", json!({"type":"boolean","default":false})));
+    }
+    if dispersion {
+        fields.push(("ddof", json!({"enum":[0,1],"default":1})));
     }
     node("reduce", fields, &["function", "input"])
 }
@@ -236,7 +258,7 @@ fn schema() -> Value {
     schema["x-calc-flow-max-compact-json-bytes"] = json!(65536);
     schema["x-calc-flow-max-node-depth"] = json!(24);
     schema["description"] = json!(
-        "native:array_expr@1 batch-only IR1 rank-0/1 and IR2 packed rank-0/1/2 programs. IR2 permits at most one matmul; concrete shapes use checked element counts and scalar-or-identical-shape broadcasting. Node references must be acyclic and reachable. Output assertions must equal abstract inference. Pow requires a finite numeric literal exponent of magnitude <=64 before float32 conversion. Runtime concrete extents and shared owned allocation are revalidated."
+        "native:array_expr@1 batch-only IR1 rank-0/1 and IR2 packed rank-0/1/2 programs. IR2 permits at most one matmul; concrete shapes use checked element counts. Scalars broadcast; vector-only operations require equal lengths; with a matrix operand, trailing extents must agree or be one. Node references must be acyclic and reachable. Output assertions must equal abstract inference. Pow requires a finite numeric literal exponent of magnitude <=64 before float32 conversion. Runtime concrete extents and shared owned allocation are revalidated."
     );
     schema
 }
@@ -311,7 +333,7 @@ fn table_schema() -> Value {
     schema["description"] = json!(concat!(
         "native:table_array@1 IR2 requires exactly one exact-schema table input with homogeneous selected bool/float32/float64 columns, ",
         "at most one static matrix used only as a direct matmul RHS, and one row-proven array or attached-table output. ",
-        "Attachment requires the original table lineage and known positive width; full/axis0 reduction and rank2 transpose erase row lineage. ",
+        "Attachment requires the original table lineage and known positive width; full/axis0 reduction, rank2 transpose and vector-matrix broadcasting erase row lineage. ",
         "Stream additionally rejects rolling/EWMA, axis0 reductions, concrete reshape, and rank2 transpose. ",
         "Output ports and schemas must exactly match. Null static RHS values are rejected before source open. ",
         "Static aliases retain per-name digest-v1; native preparation and numerical work share checked per-consumer allocation limits."

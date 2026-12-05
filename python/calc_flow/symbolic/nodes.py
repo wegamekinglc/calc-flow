@@ -336,7 +336,10 @@ _PRIMITIVES: dict[str, PrimitiveSpec] = {
     "array_reshape": PrimitiveSpec(frozenset({"shape"}), CMap(())),
     "array_transpose": PrimitiveSpec(frozenset(), CMap(())),
     "array_reduce": PrimitiveSpec(
-        frozenset({"function", "axis", "keepdims", "skip_nulls"}), CMap(())
+        frozenset({"function", "axis", "keepdims", "skip_nulls", "ddof"}), CMap(())
+    ),
+    "array_sequence": PrimitiveSpec(
+        frozenset({"function", "window", "span", "min_periods", "ddof"}), CMap(())
     ),
     "array_input": PrimitiveSpec(
         frozenset({"name", "backend", "dtype", "shape"}), CMap(())

@@ -202,7 +202,7 @@ async fn test_macd_ir3_default_and_explicit_parameters_share_checkpoint_identity
 #[test]
 fn test_macd_descriptor_keeps_old_branches_and_adds_only_layout_three_rule() {
     let descriptor = NativeArraySequenceFactory::capability_descriptor();
-    assert_eq!(descriptor["state_layouts"], json!([1, 2, 3]));
+    assert_eq!(descriptor["state_layouts"], json!([1, 2, 3, 4]));
     assert_eq!(descriptor["state_version"], 1);
     assert_eq!(
         descriptor["array_rules"]["shape_rules"],

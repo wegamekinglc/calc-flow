@@ -148,6 +148,14 @@ impl Default for DispersionFamily {
 }
 
 impl DispersionFamily {
+    /// Starts with zero shift for already-centered observations.
+    pub(crate) fn centered() -> Self {
+        Self {
+            shift: Some(0.0),
+            ..Self::default()
+        }
+    }
+
     fn disabled() -> Self {
         Self {
             enabled: false,
@@ -214,6 +222,17 @@ impl DispersionFamily {
         let squares = self.squares.read();
         let centered = squares - (offsets * offsets) / count as f64;
         if centered < 0.0 { 0.0 } else { centered }
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "dispersion reads Float64")]
+    fn loses_dispersion(&self, count: u64) -> bool {
+        let squares = self.squares.read();
+        if count == 0 || !squares.is_finite() || squares == 0.0 {
+            return false;
+        }
+        let offsets = self.offsets.read();
+        let centered = squares - (offsets / count as f64) * offsets;
+        centered <= squares.abs() * (64.0 * f64::EPSILON)
     }
 
     #[inline]
@@ -397,6 +416,36 @@ impl NumericAccumulator {
             dispersion: DispersionFamily::disabled(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn dispersion_only() -> Self {
+        Self {
+            sum: SumFamily {
+                enabled: false,
+                ..SumFamily::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn recenter_dispersion(
+        &mut self,
+        history: impl Iterator<Item = Option<f64>> + Clone,
+    ) {
+        if self.dispersion.loses_dispersion(self.finite_count) {
+            self.dispersion.rebuild(finite_samples(history));
+        }
+    }
+
+    pub(crate) fn dispersion_requires_scaling(&self) -> bool {
+        if self.finite_count != self.valid_count {
+            return false;
+        }
+        let offsets = self.dispersion.offsets.read();
+        let squares = self.dispersion.squares.read();
+        !squares.is_finite()
+            || !(offsets * offsets).is_finite()
+            || squares.abs() < f64::MIN_POSITIVE
     }
 
     /// Applies one Rows-frame transition, pairing finite leave/enter operands

@@ -171,18 +171,19 @@ def test_real_native_bundle_descriptors_preserve_lifecycle_contracts() -> None:
     array, sequence, table = descriptors
     assert sequence["modes"] == ["stream"]
     assert sequence["checkpoint_support"] == "checkpointed_stateful"
-    assert sequence["state_layouts"] == [1, 2, 3]
+    assert sequence["state_layouts"] == [1, 2, 3, 4]
     assert sequence["array_rules"]["shape_rules"] == [
         {"name": "native_sequence_vector", "version": "1"},
         {"name": "native_sequence_indicators", "version": "2"},
         {"name": "native_sequence_indicators", "version": "3"},
     ]
     schema = json.loads(sequence["options_json_schema"])
-    assert schema["properties"]["ir_version"] == {"enum": [1, 2, 3]}
+    assert schema["properties"]["ir_version"] == {"enum": [1, 2, 3, 4]}
     assert [branch["properties"]["ir_version"] for branch in schema["oneOf"]] == [
         {"const": 1},
         {"const": 2},
         {"const": 3},
+        {"const": 4},
     ]
     assert [
         [
@@ -194,6 +195,7 @@ def test_real_native_bundle_descriptors_preserve_lifecycle_contracts() -> None:
         ["rolling_mean", "ewma"],
         ["rolling_mean", "ewma", "rsi", "atr"],
         ["rolling_mean", "ewma", "rsi", "atr", "macd_components"],
+        ["rolling_mean", "ewma", "rsi", "atr", "macd_components", "rolling_std"],
     ]
     assert sequence["partition_contract"] == "single_ordered_sequence"
     assert sequence["supports_static_inputs"] is False
@@ -211,7 +213,7 @@ def test_real_native_bundle_descriptors_preserve_lifecycle_contracts() -> None:
     cfa.register_native(runtime)
     snapshot, records = runtime.capability_registration_snapshot()
     assert snapshot.scope.revision == len(records) == 3
-    assert snapshot.providers[1].state_layouts == (1, 2, 3)
+    assert snapshot.providers[1].state_layouts == (1, 2, 3, 4)
     assert snapshot.providers[1].array_rules.shape_rules == (
         CapabilityRule("native_sequence_indicators", "2"),
         CapabilityRule("native_sequence_indicators", "3"),

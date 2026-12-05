@@ -16,6 +16,7 @@ On this page:
 - [Native array reductions](#native-array-reductions)
 - [Native exponential averages](#native-exponential-averages)
 - [Native rolling mean](#native-rolling-mean)
+- [Native rolling standard deviation](#native-rolling-standard-deviation)
 - [Owned native sequence state](#owned-native-sequence-state)
 - [Checkpointed native array sequences](#checkpointed-native-array-sequences)
 - [Native elementwise arrays](#native-elementwise-arrays)
@@ -126,6 +127,15 @@ propagate as canonical NaNs. Sum/mean return NaN for mixed-sign infinities and
 preserve a single infinity sign. Min/max preserve a lone zero sign; when both
 zero signs occur, min returns negative zero and max returns positive zero.
 
+Use `array::reduce(input.view(), Reduction::Variance { ddof }, options,
+&execution)` or `Reduction::Stddev { ddof }` for floating-point variance and
+standard deviation. Both return Float64 and accept `ddof` of 0 or 1. Each
+lane must have more than `ddof` accepted samples or the result is null.
+Valid NaN and infinity produce a valid NaN when the count is sufficient.
+The finite calculation uses the mean from an exact sum and scaled,
+compensated centered moments. These variants also work with the axis and
+keepdims options.
+
 `ArrayExecutionOptions` defaults to 10,000,000 output elements and 256 MiB of
 combined output-buffer and kernel-scratch accounting. The limits can be
 changed with `with_max_elements` and `with_max_allocation_bytes`; zero is
@@ -202,11 +212,25 @@ scratch/history. History has fixed storage for at most
 `u64::MAX` windows remain usable with small inputs. Inputs are read-only, and
 oversized results or scratch are rejected before allocating their buffers.
 
+## Native rolling standard deviation
+
+`array::rolling_std(input.view(), RollingStdOptions::new(window, min_periods,
+ddof)?, &execution)` accepts a rank-one Float32 or Float64 array and returns
+one Float64 value or null per position. The window counts positions including
+nulls and valid NaNs. These samples do not count toward `min_periods` or the
+divisor. Infinity counts as a sample and produces a valid NaN after warm-up.
+The valid sample count must be at least `min_periods` and greater than `ddof`.
+
+The rolling function uses shifted compensated moments with bounded window
+history. `RollingStdState` uses the same transitions across pushes. For varying
+finite samples, the readout rescales retained samples when squared offsets
+are too small or too large for the sliding accumulator.
+
 ## Owned native sequence state
 
-`RollingMeanState` and `EwmaState` preserve an ordered sequence across synchronous
-`process` calls. Construct them with the existing kernel options and
-`ArrayStateOptions`, then pass rank-one `ArrayView` chunks and per-call
+`RollingMeanState`, `EwmaState` and `RollingStdState` preserve an ordered
+sequence across synchronous `process` calls. Construct them with the kernel
+options and `ArrayStateOptions`, then pass rank-one `ArrayView` chunks and per-call
 `ArrayExecutionOptions`. Float32 and Float64 chunks may alternate; both use the
 same Float64 recurrence. Scalars, matrices and Boolean vectors are rejected,
 including empty inputs with those descriptors.
@@ -226,7 +250,7 @@ fn across_chunks() -> Result<calc_flow::array::NativeArray> {
 ```
 
 Each result owns a Float64 vector with one output position per input position.
-The existing eager mean and EWMA numerical contracts apply, including missing
+The eager functions' numerical contracts apply, including missing
 positions, warm-up, infinities, operation order and compensated rebuilds.
 Rolling-mean rebuild cadence counts all sequence positions across chunks. An
 empty vector does not advance or rebuild state. Input buffers remain read-only;
@@ -234,8 +258,10 @@ output buffers outlive the input borrow, reset and state drop.
 
 The default retained-state limit is 256 MiB. `state_bytes()` charges 64 bytes
 plus 16 per allocated mean history slot, including spare capacity, or 24 bytes
-for EWMA. Construction allocates no window-sized history, even for `u64::MAX`.
-`reset()` releases mean history, resets counters and retains options and limits.
+for EWMA. Rolling standard deviation charges its state plus allocated history
+capacity. Construction allocates no window-sized history, even for
+`u64::MAX`. `reset()` releases history, resets counters and retains options and
+limits.
 These logical charges exclude allocator and object overhead and do not measure
 RSS. Debug reports descriptors and charges without sample values.
 
@@ -260,9 +286,10 @@ operators. Its closed data-only options lock `input_dtype` to `float32` or
 accepts `{"function":"rsi","period":...}` on rank-one prices and
 `{"function":"atr","period":...}` on packed row-major `[n,3]` inputs with
 high, low and close in that order. ATR reads those rows directly without three
-intermediate vectors; `[0,3]` is valid. Every kernel returns an aligned float64
-vector. IR2 retains those kernels' checkpoint layouts and current numeric
-contracts.
+intermediate vectors. `[0,3]` is valid. IR3 adds packed MACD output.
+IR4 adds rank-one `rolling_std` with `window` and optional `min_periods`
+and `ddof`, which default to 1. Kernels return float64 arrays aligned to
+the input rows.
 
 Declare exactly one required Array port `input` and one required Array port
 `output`, without Arrow schemas. Scalars, Boolean arrays, foreign payloads,
@@ -281,23 +308,24 @@ recurrence unchanged. Workers own pending candidates through cancellation and
 abandoned waiters; a later operation must settle that work before reuse. Reset
 cannot release credit still held by a running candidate.
 
-The owned-state charges for EWMA, rolling mean and RSI/ATR also apply here.
+The owned-state charges for EWMA, rolling mean, rolling standard deviation,
+and RSI/ATR also apply here.
 Output-element limits count ATR rows, rather than its three input operands.
 The allocation limit includes
 old state, candidate, output, numerical scratch and retained encoded captures.
 Distinct immutable capture allocations are charged once until their final
-owner drops. EWMA retains its layout-1 encoding. Rolling mean also uses layout
-1, storing the compensated sum, correction and finite sample count under its
-compensated numeric marker; checkpoints carrying earlier mean markers are
-rejected rather than migrated. RSI/ATR use
+owner drops. EWMA uses layout 1. Rolling mean uses layout 1 in IR1–IR3,
+storing the compensated sum, correction and finite sample count under its
+compensated numeric marker. IR4 rolling mean and rolling standard deviation
+use layout 4 with separate kernel markers. This layout preserves the retained
+history, compensated moments and repair cadence for continuation. RSI/ATR use
 layout 2 with fixed 116/108-byte state segments, raw floating bits, complete
 previous/seed/mean/counter state and an identity fingerprint including the shape
 rule and normalized parameters. Even empty or missing-reset sequences retain
 one state segment. Restoration validates reserved bytes, exact lengths,
 parameters, dtype, flags, finite/nonnegative means, inactive positive-zero bits
-and count invariants without reconstructing history. Capability schema 5 keeps
-the same identity and adds layouts `[1,2]`, with separate versioned shape rules
-`native_sequence_vector@1` and `native_sequence_indicators@2`.
+and count invariants without reconstructing history. Capability schema 5
+advertises layouts `[1,2,3,4]` with the vector and indicator shape rules.
 
 Use `ManagedCheckpointRuntime` with stable graph/binding identities and an
 exactly replayable source for durable restart. The current public managed
@@ -311,8 +339,9 @@ Legacy external providers keep their existing recovery contract.
 
 The executable [native sequence example](../crates/calc-flow/examples/native_sequence_stream.rs)
 processes chunks through a managed EWMA operator, then starts a fresh job from
-its terminal checkpoint without reopening the source. This Rust factory does
-not add a Python expression-stream declaration API.
+its terminal checkpoint without reopening the source. Python callers can
+also use [`ArrayExpr.session`](python-api.md#native-array-sessions) for direct
+pushes and session checkpoints.
 
 ## Native elementwise arrays
 
@@ -326,11 +355,13 @@ buffer capacities participate in native payload accounting.
 
 Every operation takes borrowed `ArrayView` operands and
 `&ArrayExecutionOptions`, returning `Result<NativeArray>` with fresh owned
-storage. All-scalar inputs produce shape `[]`. Otherwise every operand must
-have exactly the same shape, and scalars broadcast to that shape, including zero
-extents. Vectors and matrices with the same flat count remain distinct.
-A vector of length one remains a vector and cannot broadcast to another
-vector length. These synchronous APIs support rank zero, one and two.
+storage. All-scalar inputs produce shape `[]`. Scalar operands broadcast
+and vector-only operands must have equal lengths. If any operand is rank two,
+align axes from the right and treat a missing leading axis as one. Extents
+must match or one extent must be one, in which case it broadcasts to the
+other extent. This includes broadcasting from one to zero. Matrix operations
+can combine shapes `[N,K]` and `[K]`, `[1,K]`, or `[N,1]` without allocating
+expanded input copies.
 
 | Functions                                                 | Accepted operands and results                                      |
 |-----------------------------------------------------------|--------------------------------------------------------------------|
@@ -366,8 +397,7 @@ operand dtype/shape paths, `right.value` for an invalid scalar exponent, or
 `outputs.output.elements`/`outputs.output.bytes` for exceeded limits. Messages
 do not include element payloads.
 
-These APIs do not alter Python expression lowering, Table execution,
-NumPy/JAX providers, or graph registration.
+Native expression providers apply the same broadcast rules.
 
 ## Packed matrices and axes
 
@@ -387,11 +417,11 @@ inferred dimensions. Its budget charges descriptor bytes and final elements.
 empty/size-one axes alias storage. Other matrices copy packed values and validity,
 including sliced Boolean buffers and raw floating bits.
 
-`reduce(view, Reduction::{Sum,Mean,Min,Max}, options, &execution)` accepts
+`reduce(view, reduction, options, &execution)` accepts
 `ReductionOptions::with_axis(None)` or `with_axis(Some(axis))`, plus
 `with_keepdims(bool)`.
-Axis must be less than rank. Each lane uses the existing exact sum/mean and
-min/max null, NaN and signed-zero rules. Empty/all-null accepted lanes are null:
+Axis must be less than rank. Each lane uses its
+[reduction contract](#native-array-reductions). Empty and all-null accepted lanes are null.
 `[0,3]` reduced on axis 0 gives three nulls, and `[2,0]` on axis 1 gives two.
 Keepdims retains reduced dimensions at extent one; scalar full reductions remain
 scalar. The original FloatView functions remain available and interpret their
@@ -553,17 +583,19 @@ conversion.
 
 IR2 (`ir_version=2`) adds packed rank-two descriptors, `matmul` with `left`
 and `right`, `reshape` with a concrete `shape`, and `transpose`. It admits at
-most one matmul and reuses the same deterministic eager matrix kernel. All
-non-scalar operand shapes must agree exactly; corresponding known dimensions
-resolve unknown ones, with actual equality checked before allocation. A reshape
+most one matmul and reuses the same deterministic eager matrix kernel.
+Pointwise nodes apply the native trailing-axis rules when any operand is a
+matrix. Concrete extents are checked again before execution. A reshape
 with an unknown input extent defers its element-count equality check until
 execution. Inferred products use checked arithmetic even when combining two
 independently valid declarations. Known zero dimensions remain ordinary values.
 
-IR2 `reduce` adds optional `axis` (null, 0 or 1) and `keepdims` (false by default).
-It uses the eager axis/null/dtype rules. Rolling/EWMA continue to require vectors.
-IR1 rejects these new fields even when explicitly null or false, and rejects
-rank-two declarations and layout nodes.
+IR2 `reduce` adds optional `axis` (null, 0 or 1) and `keepdims` (false by
+default). It accepts `function="var"` and `"std"` with optional `ddof` of 0
+or 1, defaulting to 1. These functions use the eager axis, null and dtype
+rules. IR2 also accepts `rolling_std` with `input`, `window` and optional
+`min_periods` and `ddof`. The rolling operations and EWMA require vectors.
+IR1 retains its closed operation and field set.
 
 `NativeArrayFactory::infer_program(&JsonMap)` accepts descriptor-only IR1/IR2
 queries: each requested output contains only `name` and `node`. It returns an
@@ -653,9 +685,12 @@ match exactly. Array output instead declares `kind`, `name`, `node`, `dtype`
 and `shape`, without `attach_to` or `names`; it retains rows and Batch metadata.
 
 Admission proves the original table row lineage. Elementwise work, static-RHS
-matmul, rank-two axis-1 reductions and a rank-one transpose preserve it. Full or
-axis-0 reductions, rank-two transpose, rolling/EWMA and mismatched origins cannot
-be attached merely because lengths match. Batch reshape requires unchanged row
+matmul, rank-two axis-1 reductions and a rank-one transpose can preserve it.
+An axis-1 reduction with `keepdims=true` can broadcast across the columns of
+its source matrix. A vector used as the trailing axis of a matrix broadcast
+loses its table row origin. Full or axis-0 reductions, rank-two transpose,
+rolling operations, EWMA and mismatched origins cannot be attached merely
+because lengths match. Batch reshape requires unchanged row
 mapping; stream rejects every concrete reshape because it can fix a microbatch
 length. A matrix is permitted only as the direct RHS of the single matmul.
 Every stream RHS must have an actual compiled static binding; direct Rust

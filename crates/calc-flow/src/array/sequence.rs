@@ -9,6 +9,7 @@ mod ewma;
 mod indicator;
 mod macd;
 mod mean;
+pub(in crate::array) mod stddev;
 
 #[cfg(test)]
 mod codec_tests;
@@ -23,6 +24,7 @@ pub use ewma::EwmaState;
 pub use indicator::{AtrState, RsiState, atr, rsi};
 pub use macd::{MacdOutputs, MacdState, macd_components};
 pub use mean::RollingMeanState;
+pub use stddev::{RollingStdOptions, RollingStdState, rolling_std};
 
 /// Retained-storage limits for owned native sequence states.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

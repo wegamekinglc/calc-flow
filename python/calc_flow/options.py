@@ -86,6 +86,12 @@ class _StreamKeywords(TypedDict, total=False):
     watermarks: WatermarkPolicy | Mapping[str, WatermarkPolicy] | None
 
 
+class _ArraySessionKeywords(TypedDict, total=False):
+    config: StreamRuntimeConfig | None
+    checkpoints: ManagedCheckpointRuntime | None
+    restore: bool
+
+
 class _SessionKeywords(_StreamKeywords, total=False):
     checkpoints: ManagedCheckpointRuntime | None
     restore: bool
