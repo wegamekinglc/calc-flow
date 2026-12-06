@@ -296,6 +296,8 @@ async def run_binary(
                 str(binary),
                 "--profile",
                 "matched-adaptive",
+                "--partitions",
+                "4",
                 "--samples",
                 "20",
                 "--warmups",
