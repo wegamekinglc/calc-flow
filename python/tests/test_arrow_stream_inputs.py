@@ -430,6 +430,10 @@ def test_materialized_input_is_bounded_when_consumer_stops_and_cancelled() -> No
             await asyncio.sleep(0.05)
             status = results.job.status()
             assert sum(item["data_batches"] for item in status["sources"].values()) < 20
+            # The caller has consumed one result and the queue can hold one more.
+            assert (
+                sum(item["delivered_batches"] for item in status["sinks"].values()) <= 2
+            )
         assert results.job.status()["state"] == "cancelled"
         assert results.job.status()["task_count"] == 0
         await results.aclose()

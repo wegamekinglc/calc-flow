@@ -8,7 +8,10 @@ use calc_flow::{
 use datafusion::arrow::{
     array::AsArray,
     compute::cast,
-    datatypes::{DataType, Int64Type, SchemaRef},
+    datatypes::{
+        DataType, Int64Type, SchemaRef, TimeUnit, TimestampMicrosecondType,
+        TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+    },
     record_batch::RecordBatch,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -78,6 +81,22 @@ fn invalid(field: &str, message: &str) -> CalcFlowError {
     }
 }
 
+fn check_nondecreasing(
+    values: &[i64],
+    previous: Option<i64>,
+) -> std::result::Result<Option<i64>, &'static str> {
+    if previous
+        .zip(values.first().copied())
+        .is_some_and(|(last, first)| last > first)
+        || !values.is_sorted()
+    {
+        return Err(
+            "expected nondecreasing event time; select an explicit watermark policy for out-of-order input",
+        );
+    }
+    Ok(values.last().copied().or(previous))
+}
+
 fn last_ordered_time(
     batch: &Batch,
     column: &str,
@@ -93,18 +112,29 @@ fn last_ordered_time(
         return Err("expected non-null event time");
     }
     for column in columns {
-        let integers = cast(column, &DataType::Int64).map_err(|_| "expected timestamp column")?;
-        let values = integers.as_primitive::<Int64Type>().values();
-        if previous
-            .zip(values.first().copied())
-            .is_some_and(|(last, first)| last > first)
-            || !values.is_sorted()
-        {
-            return Err(
-                "expected nondecreasing event time; select an explicit watermark policy for out-of-order input",
-            );
-        }
-        previous = values.last().copied().or(previous);
+        previous = match column.data_type() {
+            DataType::Timestamp(TimeUnit::Microsecond, _) => check_nondecreasing(
+                column.as_primitive::<TimestampMicrosecondType>().values(),
+                previous,
+            )?,
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => check_nondecreasing(
+                column.as_primitive::<TimestampNanosecondType>().values(),
+                previous,
+            )?,
+            DataType::Timestamp(TimeUnit::Millisecond, _) => check_nondecreasing(
+                column.as_primitive::<TimestampMillisecondType>().values(),
+                previous,
+            )?,
+            DataType::Timestamp(TimeUnit::Second, _) => check_nondecreasing(
+                column.as_primitive::<TimestampSecondType>().values(),
+                previous,
+            )?,
+            _ => {
+                let integers =
+                    cast(column, &DataType::Int64).map_err(|_| "expected timestamp column")?;
+                check_nondecreasing(integers.as_primitive::<Int64Type>().values(), previous)?
+            }
+        };
     }
     Ok(previous)
 }
@@ -263,5 +293,95 @@ mod tests {
         source.close().await.unwrap();
         assert_eq!(Arc::strong_count(&values), 1);
         assert!(source.next().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn last_ordered_time_covers_all_timestamp_units_slices_and_rejections() {
+        use datafusion::arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+            TimestampSecondArray,
+        };
+
+        let make_batch = |dtype: DataType, array: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![Field::new("ts", dtype, true)]));
+            let record = RecordBatch::try_new(schema, vec![array]).unwrap();
+            Batch::table(vec![record], BatchMetadata::default()).unwrap()
+        };
+
+        let units: Vec<(DataType, ArrayRef)> = vec![
+            (
+                DataType::Timestamp(TimeUnit::Second, Some("UTC".into())),
+                Arc::new(TimestampSecondArray::from(vec![1, 2, 2, 5]).with_timezone("UTC")),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                Arc::new(TimestampMillisecondArray::from(vec![1, 2, 2, 5])),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                Arc::new(TimestampMicrosecondArray::from(vec![1, 2, 2, 5]).with_timezone("UTC")),
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                Arc::new(TimestampNanosecondArray::from(vec![1, 2, 2, 5])),
+            ),
+            (
+                DataType::Int64,
+                Arc::new(Int64Array::from(vec![1, 2, 2, 5])),
+            ),
+        ];
+
+        for (dtype, array) in units {
+            let full = make_batch(dtype.clone(), array.clone());
+            assert_eq!(last_ordered_time(&full, "ts", None), Ok(Some(5)));
+            assert_eq!(last_ordered_time(&full, "ts", Some(1)), Ok(Some(5)));
+            assert!(last_ordered_time(&full, "ts", Some(2)).is_err());
+
+            // Sliced RecordBatch respects offset and length.
+            let sliced_record = full.table_payload().unwrap().batches()[0].slice(1, 2);
+            let sliced = Batch::table(vec![sliced_record], BatchMetadata::default()).unwrap();
+            assert_eq!(last_ordered_time(&sliced, "ts", Some(2)), Ok(Some(2)));
+
+            // Empty RecordBatch preserves previous timestamp.
+            let empty_record = full.table_payload().unwrap().batches()[0].slice(0, 0);
+            let empty = Batch::table(vec![empty_record], BatchMetadata::default()).unwrap();
+            assert_eq!(last_ordered_time(&empty, "ts", Some(42)), Ok(Some(42)));
+        }
+
+        let decreasing = make_batch(
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            Arc::new(TimestampMicrosecondArray::from(vec![3, 2]).with_timezone("UTC")),
+        );
+        assert!(last_ordered_time(&decreasing, "ts", None).is_err());
+
+        let with_null = make_batch(
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(1), None]).with_timezone("UTC")),
+        );
+        assert_eq!(
+            last_ordered_time(&with_null, "ts", None),
+            Err("expected non-null event time")
+        );
+
+        let struct_fields = datafusion::arrow::datatypes::Fields::from(vec![Field::new(
+            "inner",
+            DataType::Int64,
+            false,
+        )]);
+        let struct_batch = make_batch(
+            DataType::Struct(struct_fields.clone()),
+            Arc::new(
+                datafusion::arrow::array::StructArray::try_new(
+                    struct_fields,
+                    vec![Arc::new(Int64Array::from(vec![1])) as ArrayRef],
+                    None,
+                )
+                .unwrap(),
+            ),
+        );
+        assert_eq!(
+            last_ordered_time(&struct_batch, "ts", None),
+            Err("expected timestamp column")
+        );
     }
 }

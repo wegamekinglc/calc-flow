@@ -64,6 +64,7 @@ StreamingFailureReasonCode = TypeAliasType(
 )
 T = TypeVar("T")
 UTC = timezone.utc
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 async def _raise_after_cancellation_cleanup(
@@ -403,8 +404,8 @@ def _duration_micros(value: timedelta, name: str) -> int:
 
 
 def _datetime_micros(value: datetime) -> int:
-    normalized = value.astimezone(UTC)
-    delta = normalized - datetime(1970, 1, 1, tzinfo=UTC)
+    normalized = value if value.tzinfo is UTC else value.astimezone(UTC)
+    delta = normalized - _UTC_EPOCH
     return delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
 
 

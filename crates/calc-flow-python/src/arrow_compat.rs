@@ -1,18 +1,20 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use arrow_array::ffi_stream::RecordBatchStreamReader;
+use arrow_array::{ffi::FFI_ArrowArray, ffi_stream::RecordBatchStreamReader};
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow, Table, ToPyArrow};
 use datafusion::arrow::{
-    array::{Array, ArrayData, ArrayRef, make_array},
-    datatypes::{DataType, Schema, SchemaRef},
+    array::{Array, ArrayData, ArrayRef, StructArray, make_array},
+    datatypes::{DataType, Field, Fields, Schema, SchemaRef, UnionFields},
     record_batch::{RecordBatch, RecordBatchReader},
 };
+use parking_lot::Mutex;
 use pyo3::{
+    PyTraverseError, PyVisit,
     exceptions::{PyTypeError, PyValueError},
     intern,
     prelude::*,
     sync::PyOnceLock,
-    types::{PyModule, PyString},
+    types::{PyList, PyModule, PyString},
 };
 
 // Retain the resolved callable so arrow-pyarrow only sees one lookup on the producer.
@@ -93,6 +95,231 @@ fn collect_reader(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, Schem
     Table::try_new(batches, schema)
         .map(Table::into_inner)
         .map_err(|error| PyTypeError::new_err(error.to_string()))
+}
+
+pub(crate) fn same_ffi_schema(left: &SchemaRef, right: &SchemaRef) -> bool {
+    if Arc::ptr_eq(left, right) {
+        return true;
+    }
+    left.metadata() == right.metadata() && same_ffi_fields(left.fields(), right.fields())
+}
+
+fn same_ffi_fields(left: &Fields, right: &Fields) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_ffi_field(l, r))
+}
+
+fn same_ffi_union_fields(left: &UnionFields, right: &UnionFields) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|((lt, lf), (rt, rf))| lt == rt && same_ffi_field(lf, rf))
+}
+
+fn same_ffi_field(left: &Field, right: &Field) -> bool {
+    left.name() == right.name()
+        && left.is_nullable() == right.is_nullable()
+        && left.metadata() == right.metadata()
+        && left.dict_is_ordered() == right.dict_is_ordered()
+        && same_ffi_data_type(left.data_type(), right.data_type())
+}
+
+fn same_ffi_data_type(left: &DataType, right: &DataType) -> bool {
+    match (left, right) {
+        (DataType::List(l), DataType::List(r))
+        | (DataType::LargeList(l), DataType::LargeList(r))
+        | (DataType::ListView(l), DataType::ListView(r))
+        | (DataType::LargeListView(l), DataType::LargeListView(r)) => same_ffi_field(l, r),
+        (DataType::Map(l, ls), DataType::Map(r, rs)) => ls == rs && same_ffi_field(l, r),
+        (DataType::FixedSizeList(l, ls), DataType::FixedSizeList(r, rs)) => {
+            ls == rs && same_ffi_field(l, r)
+        }
+        _ => same_ffi_composite_or_scalar(left, right),
+    }
+}
+
+fn same_ffi_composite_or_scalar(left: &DataType, right: &DataType) -> bool {
+    match (left, right) {
+        (DataType::Struct(l), DataType::Struct(r)) => same_ffi_fields(l, r),
+        (DataType::Union(l, lm), DataType::Union(r, rm)) => lm == rm && same_ffi_union_fields(l, r),
+        (DataType::RunEndEncoded(lr, lv), DataType::RunEndEncoded(rr, rv)) => {
+            same_ffi_field(lr, rr) && same_ffi_field(lv, rv)
+        }
+        (DataType::Dictionary(lk, lv), DataType::Dictionary(rk, rv)) => {
+            lk == rk && same_ffi_data_type(lv, rv)
+        }
+        _ => left == right,
+    }
+}
+
+#[derive(Default)]
+struct SchemaCacheState {
+    closed: bool,
+    named: BTreeMap<String, (SchemaRef, Py<PyAny>)>,
+}
+
+/// Caches exported `PyArrow` `Schema` objects keyed by output name to avoid
+/// rebuilding FFI schemas on repeated batches with unchanged Arrow schemas.
+///
+/// The internal mutex is a pure leaf lock: Python calls and `Py<PyAny>` drops
+/// always happen outside the lock to avoid GC reentrancy and GIL-order deadlocks.
+#[derive(Default)]
+pub(crate) struct OutputSchemaCache(Mutex<SchemaCacheState>);
+
+fn field_uses_extension_registry(field: &Field) -> bool {
+    field.extension_type_name().is_some() || type_uses_extension_registry(field.data_type())
+}
+
+fn type_uses_extension_registry(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => field_uses_extension_registry(field),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| field_uses_extension_registry(field)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| field_uses_extension_registry(field)),
+        DataType::Dictionary(_, values) => type_uses_extension_registry(values),
+        DataType::RunEndEncoded(ends, values) => {
+            field_uses_extension_registry(ends) || field_uses_extension_registry(values)
+        }
+        _ => false,
+    }
+}
+
+fn schema_uses_extension_registry(schema: &Schema) -> bool {
+    schema.metadata().contains_key("ARROW:extension:name")
+        || schema
+            .fields()
+            .iter()
+            .any(|field| field_uses_extension_registry(field))
+}
+
+impl OutputSchemaCache {
+    pub(crate) fn get_or_export(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        schema: &SchemaRef,
+    ) -> PyResult<Py<PyAny>> {
+        {
+            let guard = self.0.lock();
+            if let Some((cached_ref, cached_py)) = guard.named.get(name)
+                && same_ffi_schema(cached_ref, schema)
+            {
+                return Ok(cached_py.clone_ref(py));
+            }
+        }
+        let exported = schema.to_pyarrow(py)?.unbind();
+        // Python resolves extension metadata through its mutable type registry.
+        if schema_uses_extension_registry(schema) {
+            return Ok(exported);
+        }
+        let displaced = {
+            let mut guard = self.0.lock();
+            if guard.closed {
+                None
+            } else {
+                guard.named.insert(
+                    name.to_owned(),
+                    (Arc::clone(schema), exported.clone_ref(py)),
+                )
+            }
+        };
+        drop(displaced);
+        Ok(exported)
+    }
+
+    pub(crate) fn clear(&self) {
+        let named = std::mem::take(&mut self.0.lock().named);
+        drop(named);
+    }
+
+    pub(crate) fn close(&self) {
+        let named = {
+            let mut guard = self.0.lock();
+            guard.closed = true;
+            std::mem::take(&mut guard.named)
+        };
+        drop(named);
+    }
+
+    pub(crate) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let guard = self.0.lock();
+        for (_, schema) in guard.named.values() {
+            visit.call(schema)?;
+        }
+        Ok(())
+    }
+}
+
+fn record_batch_import_c(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    static RECORD_BATCH_IMPORT_C: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    RECORD_BATCH_IMPORT_C
+        .get_or_try_init(py, || {
+            Ok::<Py<PyAny>, PyErr>(
+                py.import(intern!(py, "pyarrow"))?
+                    .getattr(intern!(py, "RecordBatch"))?
+                    .getattr(intern!(py, "_import_from_c"))?
+                    .unbind(),
+            )
+        })
+        .map(|obj| obj.bind(py))
+}
+
+pub(crate) fn table_from_batches(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    static TABLE_FROM_BATCHES: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    TABLE_FROM_BATCHES
+        .get_or_try_init(py, || {
+            Ok::<Py<PyAny>, PyErr>(
+                py.import(intern!(py, "pyarrow"))?
+                    .getattr(intern!(py, "Table"))?
+                    .getattr(intern!(py, "from_batches"))?
+                    .unbind(),
+            )
+        })
+        .map(|obj| obj.bind(py))
+}
+
+pub(crate) fn append_record_batches(
+    py: Python<'_>,
+    cache: &OutputSchemaCache,
+    name: &str,
+    batches: &[RecordBatch],
+    records: &Bound<'_, PyList>,
+) -> PyResult<()> {
+    let Some(first) = batches.first() else {
+        return Ok(());
+    };
+    let importer = record_batch_import_c(py)?;
+    let first_ref = first.schema_ref();
+    let first_pa = cache.get_or_export(py, name, first_ref)?.into_bound(py);
+    for record in batches {
+        let record_ref = record.schema_ref();
+        let pa_schema = if same_ffi_schema(record_ref, first_ref) {
+            first_pa.clone()
+        } else {
+            cache.get_or_export(py, name, record_ref)?.into_bound(py)
+        };
+        append_record(importer, record, &pa_schema, records)?;
+    }
+    Ok(())
+}
+
+fn append_record(
+    importer: &Bound<'_, PyAny>,
+    record: &RecordBatch,
+    schema: &Bound<'_, PyAny>,
+    records: &Bound<'_, PyList>,
+) -> PyResult<()> {
+    let mut ffi_array = FFI_ArrowArray::new(&StructArray::from(record.clone()).into());
+    let array_ptr = std::ptr::from_mut(&mut ffi_array).expose_provenance();
+    records.append(importer.call1((array_ptr, schema))?)
 }
 
 pub(crate) fn export_table(
@@ -194,5 +421,210 @@ impl ArrowSchema {
 
     pub(crate) fn into_pyarrow(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         self.0.to_pyarrow(py)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn output_schema_cache_reuses_identical_and_invalidates_on_dict_order_or_metadata() {
+        Python::initialize();
+        Python::attach(|py| {
+            let cache = OutputSchemaCache::default();
+            let base_field = Field::new(
+                "label",
+                DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                true,
+            )
+            .with_dict_is_ordered(false)
+            .with_metadata(HashMap::from([("unit".into(), "code".into())]));
+            let schema_a = Arc::new(
+                Schema::new(vec![base_field.clone()])
+                    .with_metadata(HashMap::from([("owner".into(), "s1".into())])),
+            );
+            let schema_a_copy = Arc::new(
+                Schema::new(vec![base_field.clone()])
+                    .with_metadata(HashMap::from([("owner".into(), "s1".into())])),
+            );
+            let schema_ordered = Arc::new(
+                Schema::new(vec![base_field.clone().with_dict_is_ordered(true)])
+                    .with_metadata(HashMap::from([("owner".into(), "s1".into())])),
+            );
+            let schema_meta = Arc::new(
+                Schema::new(vec![base_field])
+                    .with_metadata(HashMap::from([("owner".into(), "s2".into())])),
+            );
+
+            // Confirm why same_ffi_schema is necessary: arrow-schema PartialEq ignores dict_is_ordered.
+            assert_eq!(schema_a, schema_ordered);
+            assert!(!same_ffi_schema(&schema_a, &schema_ordered));
+
+            let exported_first = cache.get_or_export(py, "out", &schema_a).unwrap();
+            let exported_same_arc = cache.get_or_export(py, "out", &schema_a).unwrap();
+            let exported_same_val = cache.get_or_export(py, "out", &schema_a_copy).unwrap();
+            assert!(exported_first.bind(py).is(exported_same_arc.bind(py)));
+            assert!(exported_first.bind(py).is(exported_same_val.bind(py)));
+
+            let exported_ordered = cache.get_or_export(py, "out", &schema_ordered).unwrap();
+            assert!(!exported_first.bind(py).is(exported_ordered.bind(py)));
+            let is_ordered: bool = exported_ordered
+                .bind(py)
+                .call_method1("field", (0,))
+                .unwrap()
+                .getattr("type")
+                .unwrap()
+                .getattr("ordered")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(is_ordered);
+
+            let exported_meta = cache.get_or_export(py, "out", &schema_meta).unwrap();
+            assert!(!exported_ordered.bind(py).is(exported_meta.bind(py)));
+
+            // A second output preserves the first output’s cached schema.
+            let exported_second = cache.get_or_export(py, "other", &schema_a).unwrap();
+            let exported_second_hit = cache.get_or_export(py, "other", &schema_a).unwrap();
+            assert!(exported_second.bind(py).is(exported_second_hit.bind(py)));
+            let exported_first_still_cached = cache.get_or_export(py, "out", &schema_meta).unwrap();
+            assert!(
+                exported_meta
+                    .bind(py)
+                    .is(exported_first_still_cached.bind(py))
+            );
+
+            cache.clear();
+            let exported_after_clear = cache.get_or_export(py, "out", &schema_meta).unwrap();
+            assert!(!exported_meta.bind(py).is(exported_after_clear.bind(py)));
+
+            // Once closed, exports still succeed but are not retained in the cache.
+            cache.close();
+            let post_close_a = cache.get_or_export(py, "out", &schema_meta).unwrap();
+            let post_close_b = cache.get_or_export(py, "out", &schema_meta).unwrap();
+            assert!(!post_close_a.bind(py).is(post_close_b.bind(py)));
+        });
+    }
+
+    #[test]
+    fn extension_metadata_at_the_root_or_inside_run_ends_bypasses_the_cache() {
+        let metadata = HashMap::from([(
+            "ARROW:extension:name".into(),
+            "calc_flow.test.registry".into(),
+        )]);
+        let ends = Field::new("run_ends", DataType::Int16, false).with_metadata(metadata.clone());
+        let values = Field::new("values", DataType::Int64, true);
+        let encoded = DataType::RunEndEncoded(Arc::new(ends), Arc::new(values));
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(encoded.clone()));
+        let schemas = [
+            Schema::empty().with_metadata(metadata),
+            Schema::new(vec![Field::new("encoded", encoded, true)]),
+            Schema::new(vec![Field::new("dictionary", dictionary, true)]),
+        ];
+        Python::initialize();
+        Python::attach(|py| {
+            let cache = OutputSchemaCache::default();
+            for schema in schemas.map(Arc::new) {
+                let first = cache.get_or_export(py, "out", &schema).unwrap();
+                let second = cache.get_or_export(py, "out", &schema).unwrap();
+                assert!(!first.bind(py).is(second.bind(py)), "{schema:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn same_ffi_schema_detects_nested_dict_order_metadata_and_map_sorting() {
+        use datafusion::arrow::datatypes::{Fields, UnionFields, UnionMode};
+
+        let dict_field = |ordered: bool, meta: (&str, &str)| {
+            Arc::new(
+                Field::new(
+                    "d",
+                    DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+                    true,
+                )
+                .with_dict_is_ordered(ordered)
+                .with_metadata(HashMap::from([(meta.0.into(), meta.1.into())])),
+            )
+        };
+
+        // Nested Struct containing a dictionary field with differing dict_is_ordered.
+        let s1 = Arc::new(Schema::new(vec![Field::new(
+            "st",
+            DataType::Struct(Fields::from(vec![dict_field(false, ("k", "1"))])),
+            true,
+        )]));
+        let s2 = Arc::new(Schema::new(vec![Field::new(
+            "st",
+            DataType::Struct(Fields::from(vec![dict_field(true, ("k", "1"))])),
+            true,
+        )]));
+        assert_eq!(s1, s2);
+        assert!(!same_ffi_schema(&s1, &s2));
+
+        // Nested List containing a dictionary element with differing dict_is_ordered.
+        let l1 = Arc::new(Schema::new(vec![Field::new(
+            "ls",
+            DataType::List(dict_field(false, ("k", "1"))),
+            true,
+        )]));
+        let l2 = Arc::new(Schema::new(vec![Field::new(
+            "ls",
+            DataType::List(dict_field(true, ("k", "1"))),
+            true,
+        )]));
+        assert_eq!(l1, l2);
+        assert!(!same_ffi_schema(&l1, &l2));
+
+        // Map keys_sorted difference and nested entry metadata difference.
+        let map_entries = |ordered: bool| {
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Arc::new(Field::new("keys", DataType::Utf8, false)),
+                    dict_field(ordered, ("k", "1")),
+                ])),
+                false,
+            ))
+        };
+        let m1 = Arc::new(Schema::new(vec![Field::new(
+            "mp",
+            DataType::Map(map_entries(false), false),
+            true,
+        )]));
+        let m2 = Arc::new(Schema::new(vec![Field::new(
+            "mp",
+            DataType::Map(map_entries(false), true),
+            true,
+        )]));
+        let m3 = Arc::new(Schema::new(vec![Field::new(
+            "mp",
+            DataType::Map(map_entries(true), false),
+            true,
+        )]));
+        assert!(!same_ffi_schema(&m1, &m2));
+        assert!(!same_ffi_schema(&m1, &m3));
+
+        // Union containing a dictionary variant with differing dict_is_ordered.
+        let u1 = Arc::new(Schema::new(vec![Field::new(
+            "un",
+            DataType::Union(
+                UnionFields::try_new(vec![0], vec![dict_field(false, ("k", "1"))]).unwrap(),
+                UnionMode::Sparse,
+            ),
+            true,
+        )]));
+        let u2 = Arc::new(Schema::new(vec![Field::new(
+            "un",
+            DataType::Union(
+                UnionFields::try_new(vec![0], vec![dict_field(true, ("k", "1"))]).unwrap(),
+                UnionMode::Sparse,
+            ),
+            true,
+        )]));
+        assert!(!same_ffi_schema(&u1, &u2));
     }
 }

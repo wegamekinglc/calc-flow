@@ -76,10 +76,16 @@ class StreamSession(Generic[T]):
     __slots__ = (
         "_native",
         "_input",
+        "_input_path",
+        "_watermark_path",
         "_outputs",
         "_empty",
         "_table_output",
         "_copy_empty_program",
+        "_use_single_table",
+        "_single_name",
+        "_single_physical",
+        "_single_empty",
     )
 
     def __init__(
@@ -93,6 +99,8 @@ class StreamSession(Generic[T]):
     ) -> None:
         self._native = native
         self._input = session_input
+        self._input_path = f"session.inputs.{session_input.name}"
+        self._watermark_path = f"session.watermark.{session_input.name}"
         self._outputs = outputs
         self._empty = dict(empty)
         self._table_output = table_output
@@ -101,6 +109,11 @@ class StreamSession(Generic[T]):
             and len(outputs) > 1
             and tuple(self._empty) == tuple(name for name, _ in outputs)
         )
+        single = len(outputs) == 1 and (not table_output or outputs[0][0] == "result")
+        self._use_single_table = single and isinstance(native, _StreamSession)
+        self._single_name = outputs[0][0] if single else ""
+        self._single_physical = outputs[0][1] if single else ""
+        self._single_empty = self._empty[outputs[0][0]] if single else None
 
     def push(
         self,
@@ -117,26 +130,78 @@ class StreamSession(Generic[T]):
         one-entry mapping for program sessions).
         """
         data = self._data(inputs)
-        micros = None if watermark is None else self._watermark_micros(watermark)
-        path = f"session.inputs.{self._input.name}"
-        batch = _session_batch(data, self._input.schema, path)
+        if watermark is None:
+            micros = None
+        elif type(watermark) is Watermark:
+            micros = _datetime_micros(watermark.at)
+        else:
+            micros = self._watermark_micros(watermark)
+        if self._use_single_table:
+            return self._push_single_table(data, micros)
+        batch = _session_batch(data, self._input.schema, self._input_path)
         try:
             emitted = self._native.push(self._input.physical, batch, micros)
         except ValueError:
-            # Native validation rejected a Batch before any operator ran.
             if not isinstance(data, Batch):
                 raise
-            normalized = _table_batch(data, path)
-            if normalized is data or not _same_schema(normalized, self._input.schema):
-                raise ValueError(
-                    f"{path}.schema: expected declared Arrow schema"
-                ) from None
+            normalized = self._normalize_rejected_batch(data)
             emitted = self._native.push(self._input.physical, normalized, micros)
         return self._result(emitted)
 
+    def _normalize_rejected_batch(self, data: Batch) -> Batch:
+        # Native validation rejected a Batch before any operator ran.
+        normalized = _table_batch(data, self._input_path)
+        if normalized is data or not _same_schema(normalized, self._input.schema):
+            raise ValueError(
+                f"{self._input_path}.schema: expected declared Arrow schema"
+            ) from None
+        return normalized
+
+    def _push_single_table(self, data: TableData, micros: int | None) -> T:
+        batch: pa.Table | pa.RecordBatch | Batch = (
+            data
+            if type(data) is Batch
+            else _session_batch(data, self._input.schema, self._input_path)
+        )
+        try:
+            table = self._native._push_table(
+                self._input.physical,
+                batch,
+                self._single_physical,
+                micros,
+                self._input_path,
+            )
+        except ValueError:
+            if not isinstance(data, Batch):
+                raise
+            normalized = self._normalize_rejected_batch(data)
+            table = self._native._push_table(
+                self._input.physical,
+                normalized,
+                self._single_physical,
+                micros,
+                self._input_path,
+            )
+        resolved = self._single_empty if table is None else table
+        return cast(
+            T, resolved if self._table_output else {self._single_name: resolved}
+        )
+
     def advance(self, watermark: WatermarkValue | Mapping[str, WatermarkValue]) -> T:
         """Advance the input watermark without data; returns the rows it closes."""
-        micros = self._watermark_micros(watermark)
+        micros = (
+            _datetime_micros(watermark.at)
+            if type(watermark) is Watermark
+            else self._watermark_micros(watermark)
+        )
+        if self._use_single_table:
+            table = self._native._advance_table(
+                self._input.physical, self._single_physical, micros
+            )
+            resolved = self._single_empty if table is None else table
+            return cast(
+                T, resolved if self._table_output else {self._single_name: resolved}
+            )
         return self._result(self._native.advance(self._input.physical, micros))
 
     def checkpoint(self) -> int:
@@ -146,6 +211,12 @@ class StreamSession(Generic[T]):
 
     def finish(self) -> T:
         """End the input, flush every operator and finish the session."""
+        if self._use_single_table:
+            table = self._native._finish_table(self._single_physical)
+            resolved = self._single_empty if table is None else table
+            return cast(
+                T, resolved if self._table_output else {self._single_name: resolved}
+            )
         return self._result(self._native.finish())
 
     def close(self) -> None:
@@ -185,7 +256,7 @@ class StreamSession(Generic[T]):
     def _watermark_micros(
         self, watermark: WatermarkValue | Mapping[str, WatermarkValue]
     ) -> int:
-        path = f"session.watermark.{self._input.name}"
+        path = self._watermark_path
         if not self._table_output and isinstance(watermark, Mapping):
             if set(watermark) != {self._input.name}:
                 raise ValueError(f"{path}: expected one entry for the dynamic input")

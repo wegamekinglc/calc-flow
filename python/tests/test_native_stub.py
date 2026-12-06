@@ -75,3 +75,26 @@ def test_native_stub_omits_legacy_continuous_classes() -> None:
     ):
         assert name not in classes
     assert "_StreamingRunner" in classes
+
+
+def test_session_stubs_match_native_methods() -> None:
+    stub_path = Path(__file__).resolve().parents[1] / "calc_flow" / "_native.pyi"
+    module = ast.parse(stub_path.read_text(encoding="utf-8"))
+    classes = {
+        node.name: {
+            item.name for item in node.body if isinstance(item, ast.FunctionDef)
+        }
+        for node in module.body
+        if isinstance(node, ast.ClassDef)
+    }
+
+    for method in (
+        "push",
+        "_push_table",
+        "advance",
+        "_advance_table",
+        "finish",
+        "_finish_table",
+    ):
+        assert method in classes["_StreamSession"]
+        assert hasattr(_native._StreamSession, method)

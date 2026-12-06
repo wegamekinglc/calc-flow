@@ -2,16 +2,15 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_pyarrow::{FromPyArrow, ToPyArrow};
-use datafusion::arrow::{array::StructArray, datatypes::Field, record_batch::RecordBatch};
+use arrow_pyarrow::FromPyArrow;
+use datafusion::arrow::record_batch::RecordBatch;
 use parking_lot::Mutex;
 use pyo3::{
     PyTraverseError, PyVisit,
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     intern,
     prelude::*,
-    types::{PyAny, PyCapsule, PyDict, PyList, PyTuple},
+    types::{PyAny, PyDict, PyList, PyTuple},
 };
 
 use crate::arrow_compat;
@@ -137,22 +136,33 @@ pub(crate) struct PyStreamSession {
     input_ids: Vec<String>,
     output_ids: Vec<String>,
     owner: Mutex<Option<Py<PyAny>>>,
+    schemas: arrow_compat::OutputSchemaCache,
 }
 
 impl PyStreamSession {
     /// Runs one native call on the caller's thread with the GIL released.
-    fn call(
+    fn call_native(
         &self,
         py: Python<'_>,
         finishes: bool,
         operation: impl FnOnce(&mut calc_flow::StreamSession) -> NativeResult + Send,
-    ) -> PyResult<Py<PyDict>> {
+    ) -> PyResult<calc_flow::SessionOutput> {
         let (guard, mut session) =
             CallGuard::begin(&self.state).map_err(PyRuntimeError::new_err)?;
         let (session, result) = py.detach(move || {
             let result = operation(&mut session);
             (session, result)
         });
+        self.complete_call(guard, session, result, finishes)
+    }
+
+    fn complete_call<T>(
+        &self,
+        guard: CallGuard<'_, NativeSession>,
+        session: NativeSession,
+        result: calc_flow::Result<T>,
+        finishes: bool,
+    ) -> PyResult<T> {
         let failed = session.is_failed();
         let completion = match &result {
             Ok(_) if finishes => Completion::Finished,
@@ -161,8 +171,57 @@ impl PyStreamSession {
         };
         let released = guard.complete(session, completion);
         drop(released);
-        let output = result.map_err(|error| session_py_err(error, failed))?;
-        outputs_to_python(py, &output)
+        if failed {
+            self.schemas.close();
+        }
+        result.map_err(|error| session_py_err(error, failed))
+    }
+
+    fn call(
+        &self,
+        py: Python<'_>,
+        finishes: bool,
+        operation: impl FnOnce(&mut calc_flow::StreamSession) -> NativeResult + Send,
+    ) -> PyResult<Py<PyDict>> {
+        let output = self.call_native(py, finishes, operation)?;
+        self.outputs_to_python(py, &output)
+    }
+
+    fn outputs_to_python(
+        &self,
+        py: Python<'_>,
+        output: &calc_flow::SessionOutput,
+    ) -> PyResult<Py<PyDict>> {
+        let outputs = PyDict::new(py);
+        for (name, batches) in output.iter_batches() {
+            let records = PyList::empty(py);
+            for batch in batches {
+                append_batch_to_python_cached(py, &self.schemas, name, batch, &records)?;
+            }
+            outputs.set_item(name, records)?;
+        }
+        Ok(outputs.unbind())
+    }
+
+    fn single_table_to_python(
+        &self,
+        py: Python<'_>,
+        output_id: &str,
+        output: &calc_flow::SessionOutput,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let batches = output.batches(output_id);
+        if batches.is_empty() {
+            return Ok(None);
+        }
+        let records = PyList::empty(py);
+        for batch in batches {
+            append_table_records(py, &self.schemas, output_id, batch, &records)?;
+        }
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let table = arrow_compat::table_from_batches(py)?.call1((records,))?;
+        Ok(Some(table.unbind()))
     }
 }
 
@@ -206,6 +265,7 @@ impl PyStreamSession {
             input_ids,
             output_ids,
             owner: Mutex::new(Some(owner)),
+            schemas: arrow_compat::OutputSchemaCache::default(),
         })
     }
 
@@ -216,52 +276,82 @@ impl PyStreamSession {
             let result = session.checkpoint();
             (session, result)
         });
-        let failed = session.is_failed();
-        let completion = match &result {
-            Err(error) if failed => Completion::Failed(error.to_string()),
-            _ => Completion::Open,
-        };
-        let released = guard.complete(session, completion);
-        drop(released);
-        result
+        self.complete_call(guard, session, result, false)
             .map(calc_flow::Epoch::as_u64)
-            .map_err(|error| session_py_err(error, failed))
     }
 
     #[pyo3(signature = (input, batch, watermark_micros=None))]
     fn push(
         &self,
         py: Python<'_>,
-        input: String,
+        input: &str,
         batch: &Bound<'_, PyAny>,
         watermark_micros: Option<i64>,
     ) -> PyResult<Py<PyDict>> {
         let batch = input_batch(batch)?;
         let watermark = watermark_micros.map(calc_flow::EventTime::from_micros);
         self.call(py, false, move |session| {
-            session.push(&input, batch, watermark)
+            session.push(input, batch, watermark)
         })
     }
 
-    fn advance(
+    #[pyo3(signature = (input, batch, output, watermark_micros=None, input_path=None))]
+    fn _push_table(
         &self,
         py: Python<'_>,
-        input: String,
-        watermark_micros: i64,
-    ) -> PyResult<Py<PyDict>> {
+        input: &str,
+        batch: &Bound<'_, PyAny>,
+        output: &str,
+        watermark_micros: Option<i64>,
+        input_path: Option<&str>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let batch = table_input_batch(batch, input_path.unwrap_or("session.input"))?;
+        let watermark = watermark_micros.map(calc_flow::EventTime::from_micros);
+        let emitted = self.call_native(py, false, move |session| {
+            session.push(input, batch, watermark)
+        })?;
+        self.single_table_to_python(py, output, &emitted)
+    }
+
+    fn advance(&self, py: Python<'_>, input: &str, watermark_micros: i64) -> PyResult<Py<PyDict>> {
         let watermark = calc_flow::EventTime::from_micros(watermark_micros);
-        self.call(py, false, move |session| session.advance(&input, watermark))
+        self.call(py, false, move |session| session.advance(input, watermark))
+    }
+
+    fn _advance_table(
+        &self,
+        py: Python<'_>,
+        input: &str,
+        output: &str,
+        watermark_micros: i64,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let watermark = calc_flow::EventTime::from_micros(watermark_micros);
+        let emitted =
+            self.call_native(py, false, move |session| session.advance(input, watermark))?;
+        self.single_table_to_python(py, output, &emitted)
     }
 
     fn finish(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        self.call(py, true, calc_flow::StreamSession::finish)
+        let emitted = self.call_native(py, true, calc_flow::StreamSession::finish)?;
+        let result = self.outputs_to_python(py, &emitted);
+        self.schemas.close();
+        result
+    }
+
+    fn _finish_table(&self, py: Python<'_>, output: &str) -> PyResult<Option<Py<PyAny>>> {
+        let emitted = self.call_native(py, true, calc_flow::StreamSession::finish)?;
+        let result = self.single_table_to_python(py, output, &emitted);
+        self.schemas.close();
+        result
     }
 
     /// Closes without flushing; idempotent. A running call drops its session.
     fn close(&self) {
         let released = self.state.lock().close();
         drop(released);
-        drop(self.owner.lock().take());
+        let owner = self.owner.lock().take();
+        drop(owner);
+        self.schemas.close();
     }
 
     #[getter]
@@ -290,11 +380,13 @@ impl PyStreamSession {
         if let Some(owner) = self.owner.lock().as_ref() {
             visit.call(owner)?;
         }
-        Ok(())
+        self.schemas.traverse(&visit)
     }
 
     fn __clear__(&self) {
-        drop(self.owner.lock().take());
+        let owner = self.owner.lock().take();
+        drop(owner);
+        self.schemas.clear();
     }
 }
 
@@ -324,6 +416,25 @@ fn session_py_err(error: calc_flow::CalcFlowError, failed: bool) -> PyErr {
         }
         _ => crate::error::to_py_err(error),
     }
+}
+
+fn table_input_batch(batch: &Bound<'_, PyAny>, path: &str) -> PyResult<calc_flow::Batch> {
+    if let Ok(native) = batch.cast::<PyBatch>() {
+        let inner = native.get().clone_inner()?;
+        if inner.kind() != calc_flow::BatchKind::Table {
+            return Err(PyTypeError::new_err(format!(
+                "{path}: expected table input, got array Batch"
+            )));
+        }
+        return Ok(inner);
+    }
+    if batch.cast::<crate::array::PyNativeArray>().is_ok() || is_numpy_array(batch) {
+        return Err(PyTypeError::new_err(format!(
+            "{path}: expected table input, got array Batch"
+        )));
+    }
+    calc_flow::Batch::table(arrow_records(batch)?, calc_flow::BatchMetadata::default())
+        .map_err(crate::error::to_py_err)
 }
 
 fn input_batch(batch: &Bound<'_, PyAny>) -> PyResult<calc_flow::Batch> {
@@ -373,20 +484,25 @@ fn table_records(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     Ok(records)
 }
 
-fn outputs_to_python(py: Python<'_>, output: &calc_flow::SessionOutput) -> PyResult<Py<PyDict>> {
-    let outputs = PyDict::new(py);
-    for (name, batches) in output.iter_batches() {
-        let records = PyList::empty(py);
-        for batch in batches {
-            append_batch_to_python(py, name, batch, &records)?;
-        }
-        outputs.set_item(name, records)?;
-    }
-    Ok(outputs.unbind())
-}
-
+#[cfg(test)]
 fn append_batch_to_python(
     py: Python<'_>,
+    name: &str,
+    batch: &calc_flow::Batch,
+    records: &Bound<'_, PyList>,
+) -> PyResult<()> {
+    append_batch_to_python_cached(
+        py,
+        &arrow_compat::OutputSchemaCache::default(),
+        name,
+        batch,
+        records,
+    )
+}
+
+fn append_batch_to_python_cached(
+    py: Python<'_>,
+    cache: &arrow_compat::OutputSchemaCache,
     name: &str,
     batch: &calc_flow::Batch,
     records: &Bound<'_, PyList>,
@@ -394,31 +510,20 @@ fn append_batch_to_python(
     if batch.kind() == calc_flow::BatchKind::Array {
         return append_array_to_python(py, name, batch, records);
     }
+    append_table_records(py, cache, name, batch, records)
+}
+
+fn append_table_records(
+    py: Python<'_>,
+    cache: &arrow_compat::OutputSchemaCache,
+    name: &str,
+    batch: &calc_flow::Batch,
+    records: &Bound<'_, PyList>,
+) -> PyResult<()> {
     let table = batch.table_payload().map_err(|_| {
         PyTypeError::new_err(format!("session output {name:?} has no table payload"))
     })?;
-    if !arrow_compat::supports_capsules(py)? {
-        for record in table.batches() {
-            records.append(record.to_pyarrow(py)?)?;
-        }
-        return Ok(());
-    }
-    let importer = py
-        .import(intern!(py, "pyarrow"))?
-        .getattr(intern!(py, "RecordBatch"))?
-        .getattr(intern!(py, "_import_from_c_capsule"))?;
-    for record in table.batches() {
-        let schema = record.schema_ref();
-        let field = Field::new_struct("", schema.fields().clone(), false)
-            .with_metadata(schema.metadata().clone());
-        let ffi_schema = FFI_ArrowSchema::try_from(&field)
-            .map_err(|error| PyTypeError::new_err(error.to_string()))?;
-        let ffi_array = FFI_ArrowArray::new(&StructArray::from(record.clone()).into());
-        let schema = PyCapsule::new_with_value(py, ffi_schema, c"arrow_schema")?;
-        let array = PyCapsule::new_with_value(py, ffi_array, c"arrow_array")?;
-        records.append(importer.call1((schema, array))?)?;
-    }
-    Ok(())
+    arrow_compat::append_record_batches(py, cache, name, table.batches(), records)
 }
 
 fn append_array_to_python(
