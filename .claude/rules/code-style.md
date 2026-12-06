@@ -76,9 +76,10 @@ Follow the local scope, CI responsibilities, and three full-test exceptions in
 [AGENTS.md](../../AGENTS.md#verification). Use the smallest checks for the
 change and necessary formatter/linter/type checks for directly affected modules.
 Full regression gates belong to regular CI; routine benchmarks run twice daily
-on their own schedule. The Python package release verifies both distributions,
-runs installed-wheel unit tests for portable wheels, and smoke-tests a clean
-x86-64-v3 installation. The complete command groups in AGENTS.md remain CI or
+on their own schedule. The Python release verifies the portable distribution
+and tests installed portable wheels. When v3 is selected, it also verifies
+the v3 wheels and smoke-tests a clean x86-64-v3 installation. The complete
+command groups in AGENTS.md remain CI or
 explicitly scoped full-verification references.
 Preserve the Rust 90% line coverage floor. Do not repeat
 unchanged passing checks or rebuild native code only to review documentation.

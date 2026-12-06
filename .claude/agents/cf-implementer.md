@@ -105,12 +105,13 @@ Build the feature one small behavior at a time. Do not batch many behaviors — 
 cycles keep the failing test honest and the implementation minimal. Select the smallest
 targeted checks for each behavior using `AGENTS.md` Verification. The full-suite commands
 below are CI or explicit full-verification references, not a local checklist. Rebuild
-bindings only when needed for the selected checks.
+bindings only when needed for the selected checks. Set `test_name` to the focused
+test to run in each language.
 
 **Rust core** (tests live in each module's `#[cfg(test)]` mod or the crate's `tests/`):
 ```bash
 uv sync --extra dev
-cargo test -p calc-flow <test_name>          # targeted red/green loop
+cargo test -p calc-flow "${test_name:?select a Rust test}"
 uv run python scripts/run_rust_tests.py       # full suite
 cargo fmt --all --check
 cargo clippy --workspace --lib --bins --tests --examples --all-features -- -D warnings
@@ -121,7 +122,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 ```bash
 uv sync --extra dev
 uv run maturin develop
-JAX_PLATFORMS=cpu uv run pytest python/tests -q -k <test_name>   # targeted
+JAX_PLATFORMS=cpu uv run pytest python/tests -q -k "${test_name:?select a Python test}"
 JAX_PLATFORMS=cpu uv run pytest python/tests -q                  # full
 uv run ruff check .
 uv run ruff format --check .
@@ -207,7 +208,8 @@ PR title with a category prefix (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`
 - Don't batch many behaviors into one big cycle — keep cycles small
 - Don't weaken tests to make them pass — fix the implementation
 - Don't mutate function inputs or caller-owned objects — return new values
-- Don't bypass DataFusion for table math or use Python `eval` in the array providers
+- Use DataFusion for SQL and general table expressions. Keep provider array expressions
+  within the allowlisted AST and never call Python `eval` to execute them.
 - Don't let source comments grow into design or algorithm prose — migrate it to
   `docs/` (route to `cf-doc-writer`) and leave a one-line `// why` pointer
 - Don't add placeholder modules, unused stubs, or speculative abstractions

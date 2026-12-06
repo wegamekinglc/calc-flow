@@ -58,8 +58,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p calc-flow --no-deps
 
 ## Native array storage
 
-`calc_flow::array` exposes immutable native float32/float64 and packed Boolean storage for Rust
-extensions. `FloatView` borrows contiguous values and an optional Arrow
+`calc_flow::array` stores Float32, Float64, Int32 and packed Boolean values.
+`FloatView` borrows contiguous floating-point values and an optional Arrow
 `NullBuffer` for synchronous work. `NativeArray` owns Arrow buffers and supports
 scalar shape `[]`, vector shape `[length]`, or packed row-major matrix shape
 `[rows, columns]`; a scalar has exactly one value. `len()` counts logical rows;
@@ -78,15 +78,15 @@ fn native_input() -> Result<Batch> {
 }
 ```
 
-`from_f32` and `from_f64` take ownership of their vectors; `from_boolean`
-takes ownership of a `BooleanBuffer`. `from_arrow` shares existing concrete
-Float32/Float64/Boolean Arrow storage and preserves slice and validity
-offsets. `as_arrow` exports a read-only Arrow reference, while `float_view`
-borrows the typed values. Clones share Arrow buffers, and debug output contains
-descriptors without element values. These objects need no Python process.
-For non-matrix Boolean storage, `float_view` returns an `input.dtype` error;
-all matrix `float_view` calls return `input.shape`. `view` borrows either dtype
-and preserves the stored scalar, vector or matrix shape.
+`from_f32`, `from_f64` and `from_i32` take ownership of their vectors.
+`from_boolean` takes ownership of a `BooleanBuffer`. `from_arrow` shares
+Arrow storage for all four types, preserving sliced values and validity.
+`as_arrow` exports a read-only Arrow reference. Clones share Arrow buffers,
+and debug output contains descriptors without element values. These objects need no Python process.
+`view` borrows any supported dtype and preserves the scalar, vector or
+matrix shape. `float_view` accepts floating scalars and vectors. It returns
+an `input.shape` error for matrices and an `input.dtype` error for Int32 or
+Boolean scalars and vectors.
 
 `estimated_bytes` charges visible typed slots, the bitmap byte span and shape
 entries. `retained_buffer_bytes` reports exposed backing-buffer capacities plus
@@ -345,10 +345,10 @@ pushes and session checkpoints.
 
 ## Native elementwise arrays
 
-`ArrayView` is a read-only, copyable operand descriptor. `from_float(FloatView)`
-and `from_boolean(&BooleanBuffer, Option<&NullBuffer>)` borrow vectors;
-`scalar_f32(Option<f32>)`, `scalar_f64(Option<f64>)`, and
-`scalar_boolean(Option<bool>)` create nullable inline scalars without allocating.
+`ArrayView` is a read-only, copyable operand descriptor. `from_float`,
+`from_i32` and `from_boolean` borrow typed vectors with optional validity.
+`scalar_f32`, `scalar_f64`, `scalar_i32` and `scalar_boolean` create
+nullable inline scalars without allocating.
 `NativeArray::view()` borrows existing storage without copying. Boolean values
 and validity can have independent bit offsets; both visible spans and retained
 buffer capacities participate in native payload accounting.
@@ -367,10 +367,10 @@ expanded input copies.
 |-----------------------------------------------------------|--------------------------------------------------------------------|
 | `neg`, `abs`, `sqrt`, `log`, `exp`                        | Floating input; same floating dtype                                |
 | `add`, `subtract`, `multiply`, `divide`, `pow`            | Floating operands; float32 together, otherwise float64             |
-| `equal`, `not_equal`                                      | Floating pairs or Boolean pairs; packed Boolean output             |
-| `less`, `less_equal`, `greater`, `greater_equal`          | Floating operands; packed Boolean output                           |
+| `equal`, `not_equal`                                      | Floating, Int32 or Boolean pairs produce packed Boolean values     |
+| `less`, `less_equal`, `greater`, `greater_equal`          | Floating or Int32 pairs produce packed Boolean values              |
 | `logical_not`, `logical_and`, `logical_or`, `logical_xor` | Boolean operands; packed Boolean output                            |
-| `where_(condition, if_true, if_false, execution)`         | Boolean condition; floating branches promoted, or Boolean branches |
+| `where_(condition, if_true, if_false, execution)`         | Boolean mask with floating, matching Int32 or Boolean branches     |
 
 `pow` requires a non-null finite scalar exponent whose absolute value is at
 most 64; a one-element exponent vector is rejected. Boolean values never

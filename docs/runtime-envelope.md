@@ -829,16 +829,18 @@ queue, state-lease, transaction, provisional-launch, and reaper ownership.
 
 `StreamSession` is a second public execution path for a compiled
 `StreamExecutionPlan`. It drives an admitted plan from the caller's thread
-instead of from source, operator, and sink tasks. The Python
-`TableExpr.session` and `Program.session` adapters bind it. The rules below
+instead of from source, operator, and sink tasks. Python binds this path for
+tables through `TableExpr.session` and `Program.session`, and for ordered native
+arrays through `ArrayExpr.session`. The rules below
 differ from the runner path; everything else follows the per-operator code
 described above.
 
 **Admission.** Construction admits one dynamic source binding and plans with
 Rolling, Expression, Union, and native array-sequence nodes. This includes
 rolling RSI, ATR and MACD and rolling late side outputs. Static inputs and
-ExactlyOnce outputs are outside the admitted set. The Python session adapter
-exposes table inputs and outputs. Rejections are `InvalidArgument` values at
+ExactlyOnce outputs are outside the admitted set. Python table sessions accept
+and emit Arrow tables. A [native array session](python-api.md#native-array-sessions)
+accepts one floating vector per push and returns an aligned Float64 vector. Rejections are `InvalidArgument` values at
 the `session.*` field paths listed in the
 [Rust reference](rust-api.md#caller-driven-stream-sessions).
 

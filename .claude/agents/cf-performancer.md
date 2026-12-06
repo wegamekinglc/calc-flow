@@ -31,12 +31,13 @@ the dominant failure mode and refuse to cry wolf on single-run swings.
 | `standard` | 100,000    | 100,000        | 256              |
 | `nightly`  | 1,000,000  | 1,000,000      | 512              |
 
-- Run command per scale:
+- To run an explicitly scoped scale suite, set `scale` to the selected table entry:
   ```bash
   uv sync --extra benchmark
-  CALC_FLOW_BENCHMARK_SCALE=<scale> JAX_PLATFORMS=cpu \
-    uv run pytest benchmarks --benchmark-only \
-    --benchmark-json=target/benchmark-results/<scale>.json
+  mkdir -p target/benchmark-results
+  CALC_FLOW_BENCHMARK_SCALE="${scale:?select a benchmark scale}" JAX_PLATFORMS=cpu \
+    uv run --extra benchmark pytest benchmarks --benchmark-only \
+    --benchmark-json="target/benchmark-results/$scale.json"
   ```
 - `docs/benchmark-suite.md`, `scripts/benchmark_suite/`, and
   `.github/workflows/benchmark-suite.yml` define the suite scheduled at 06:00
@@ -223,7 +224,7 @@ issue if the user wants.
 
 | Element            | Convention                                                                                                                                             |
 |--------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Run command        | `CALC_FLOW_BENCHMARK_SCALE=<scale> JAX_PLATFORMS=cpu uv run pytest benchmarks --benchmark-only --benchmark-json=target/benchmark-results/<scale>.json` |
+| Run command        | Use the per-scale command under Project Context.                                                                                                       |
 | Scales             | `overhead` (1k/1k/16), `small` (10k/10k/64), `standard` (100k/100k/256), `nightly` (1M/1M/512)                                                         |
 | Local default      | ≤5 targeted cases; smallest relevant scale; ten-minute budget                                                                                          |
 | Compatibility      | classify only matching contract-v2 fingerprints (machine/deps/workload)                                                                                |

@@ -42,7 +42,7 @@ Package users need:
 Source developers additionally need:
 
 - Git;
-- Rust 1.94 or newer;
+- Rust 1.95.0 or newer (the checkout pins 1.95.0 in `rust-toolchain.toml`);
 - Python 3.13 or newer;
 - uv.
 

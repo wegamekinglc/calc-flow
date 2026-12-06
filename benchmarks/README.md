@@ -90,7 +90,7 @@ uv sync --extra benchmark
 mkdir -p target/benchmark-results
 CALC_FLOW_BENCHMARK_SCALE=overhead \
   JAX_PLATFORMS=cpu \
-  uv run pytest benchmarks --benchmark-only \
+  uv run --extra benchmark pytest benchmarks --benchmark-only \
   --benchmark-json=target/benchmark-results/overhead.json
 ```
 
@@ -537,13 +537,14 @@ compilation cases cannot retain allocator or memory-pool state before this
 isolated measurement:
 
 ```bash
+mkdir -p target/benchmark-results
 CALC_FLOW_BENCHMARK_SCALE=standard \
   JAX_PLATFORMS=cpu \
-  uv run pytest \
+  uv run --extra benchmark pytest \
   benchmarks/test_symbolic_baseline.py::test_stream_window_checkpoint_and_recovery \
-  --benchmark-only --benchmark-json=<stream-output>.json
+  --benchmark-only --benchmark-json=target/benchmark-results/lifecycle.json
 uv run python scripts/verify_stream_lifecycle_evidence.py \
-  <stream-output>.json --minimum-rounds 20
+  target/benchmark-results/lifecycle.json --minimum-rounds 20
 ```
 
 The evidence contract requires at least 20 lifecycle rounds and 20 diagnostic
@@ -567,10 +568,11 @@ see [revision comparisons](../docs/benchmark-suite.md#revision-comparisons-and-r
 Reproduce a recorded run with:
 
 ```bash
+mkdir -p target/benchmark-results
 CALC_FLOW_BENCHMARK_SCALE=standard \
   JAX_PLATFORMS=cpu \
-  uv run pytest benchmarks/test_symbolic_baseline.py -q --benchmark-only \
-  --benchmark-json=<output>.json
+  uv run --extra benchmark pytest benchmarks/test_symbolic_baseline.py -q --benchmark-only \
+  --benchmark-json=target/benchmark-results/symbolic.json
 ```
 
 ## Sparse changelog through the Python stream API
