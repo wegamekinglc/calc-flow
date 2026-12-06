@@ -84,7 +84,7 @@ class NativeArray:
     @property
     def __array_interface__(self) -> dict[str, object]: ...
     def to_numpy(
-        self, *, fill_value: float | bool | None = None, copy: bool = True
+        self, *, fill_value: float | int | bool | None = None, copy: bool = True
     ) -> object: ...
 
 @final

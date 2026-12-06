@@ -3,7 +3,10 @@ use super::{
     capture::Captures,
     codec::{KernelOptions, SequenceSpec, SequenceState},
 };
-use crate::{StateSegment, array::EwmaOptions};
+use crate::{
+    StateSegment,
+    array::{ArrayDType, EwmaOptions},
+};
 
 fn fixture() -> (SequenceSpec, SequenceState) {
     let spec = SequenceSpec::new(

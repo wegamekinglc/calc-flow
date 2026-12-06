@@ -26,6 +26,10 @@ fn typed(
         ArrayDType::Float32 => float32(view, profile.elements, shape, check),
         ArrayDType::Float64 => float64(view, profile.elements, shape, check),
         ArrayDType::Boolean => boolean(view, profile.elements, shape, check),
+        ArrayDType::Int32 => Err(source::invalid(
+            "dtype",
+            "static arrays do not support int32",
+        )),
     }
 }
 fn verify(array: &NativeArray, admitted: usize) -> Result<()> {

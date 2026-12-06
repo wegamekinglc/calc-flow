@@ -1608,14 +1608,15 @@ positions. Arrow export is flat; NumPy export restores the stored shape. Byte es
 retained bytes count backing-buffer capacities, rather than process RSS.
 `from_arrow(array, shape=())` declares a scalar and requires one element;
 the default shape is `(len(array),)`. `from_numpy(ndarray)` accepts exact native-endian
-bool/float32/float64 ndarrays with zero, one or two dimensions, including
+bool/float32/float64/int32 ndarrays with zero, one or two dimensions, including
 empty vectors and zero-sized matrix axes.
 
 `to_arrow()` preserves validity. `to_numpy()` rejects arrays containing nulls
 unless a numeric `fill_value` is supplied, for example
 `values.to_numpy(fill_value=float("nan"))`. Boolean arrays also accept Boolean
 fill values. Rust reads the Arrow validity bitmap, fills only null positions,
-and unpacks Boolean values. Valid NaN values remain valid NaNs. NumPy views
+and unpacks Boolean values. Int32 arrays require integer fill values in the
+signed 32-bit range. Valid NaN values remain valid NaNs. NumPy views
 the resulting immutable bytes without an additional copy. Neither the returned
 array nor its base arrays can regain write access. Conversions never mutate
 the caller's array.
@@ -1624,12 +1625,12 @@ Use `array.asarray(values, copy=False)` to require shared storage. It returns
 an existing `NativeArray` by identity and borrows supported aligned PyArrow
 arrays. The Arrow producer must keep borrowed values and validity stable for
 the lifetime of every consumer. In particular, writing through a NumPy alias
-to a borrowed PyArrow buffer violates this contract. Floating slices imported
+to a borrowed PyArrow buffer violates this contract. Nullable primitive slices imported
 from Arrow keep the values and validity buffers and their original shared
 offset when exported after an aliasing reshape, transpose, or native Batch
 roundtrip.
 
-NumPy borrowing requires a native-endian float32 or float64 array of rank zero
+NumPy borrowing requires a native-endian float32, float64 or int32 array of rank zero
 through two with natural alignment and C-contiguous storage. The underlying
 owner must be verifiably immutable, such as immutable bytes or a compatible
 native array. Compatible read-only memoryviews and buffer-backed
@@ -1638,12 +1639,19 @@ writable owner or a descriptor carrying only an external pointer raises
 `BufferError`. Use `from_numpy(values)` or `asarray(values, copy=True)`
 with an ordinary ndarray to take a snapshot of mutable input.
 
-`NativeArray.to_numpy(copy=False)` shares dense floating values and retains
+`NativeArray.to_numpy(copy=False)` shares dense floating-point or Int32 values and retains
 their native owner. It requires NumPy and accepts arrays without actual nulls.
 Use `to_arrow()` to share packed Boolean values or retain null masks, or use the
 copying NumPy conversion above. `numpy.asarray(owner)` uses the same view when
 the requested dtype and layout match; NumPy 2 also accepts
 `numpy.asarray(owner, copy=False)` to require sharing. [Array guide](array-guide.md#share-array-buffers)
+
+Int32 arrays preserve signed integer values through comparisons, `where_`,
+`reshape`, and `transpose`. Comparing or selecting Int32 values requires
+matching Int32 operands. Construct a scalar branch explicitly with
+`from_numpy(np.array(0, dtype="int32"))`. Arithmetic, matrix products and
+reductions require floating-point operands. Array expressions and sessions
+continue to use the dtypes declared in their respective capability rules.
 
 `sum`, `mean`, `min`, `max`, `var`, and `std` return scalar native arrays
 by default. Nulls propagate unless `skip_nulls=True`. Empty or all-null inputs
