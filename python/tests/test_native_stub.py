@@ -77,7 +77,7 @@ def test_native_stub_omits_legacy_continuous_classes() -> None:
     assert "_StreamingRunner" in classes
 
 
-def test_streaming_boundary_stubs_match_native_methods() -> None:
+def test_session_stubs_match_native_methods() -> None:
     stub_path = Path(__file__).resolve().parents[1] / "calc_flow" / "_native.pyi"
     module = ast.parse(stub_path.read_text(encoding="utf-8"))
     classes = {
@@ -88,9 +88,6 @@ def test_streaming_boundary_stubs_match_native_methods() -> None:
         if isinstance(node, ast.ClassDef)
     }
 
-    for method in ("try_next", "try_next_table", "export_table", "next_async"):
-        assert method in classes["_ArrowResultQueue"]
-        assert hasattr(_native._ArrowResultQueue, method)
     for method in (
         "push",
         "_push_table",

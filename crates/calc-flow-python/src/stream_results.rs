@@ -2,17 +2,16 @@ use std::sync::Arc;
 
 use calc_flow::{Batch, CalcFlowError, Result, StreamSink};
 use parking_lot::Mutex;
-use pyo3::{PyTraverseError, PyVisit, exceptions::PyRuntimeError, prelude::*};
+use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use tokio::sync::mpsc;
 
-use crate::{arrow_compat, batch::PyBatch};
+use crate::batch::PyBatch;
 
 type Output = (String, Batch);
 
 struct NativeResultQueue {
     sender: Mutex<Option<mpsc::Sender<Output>>>,
     receiver: tokio::sync::Mutex<mpsc::Receiver<Output>>,
-    schemas: arrow_compat::OutputSchemaCache,
 }
 
 impl NativeResultQueue {
@@ -21,21 +20,6 @@ impl NativeResultQueue {
             .lock()
             .clone()
             .ok_or_else(|| PyRuntimeError::new_err("native stream result queue is closed"))
-    }
-
-    fn export_table_output(&self, py: Python<'_>, output: Output) -> PyResult<(String, Py<PyAny>)> {
-        let (name, batch) = output;
-        let table = batch.table_payload().map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err("array batches do not contain a PyArrow table")
-        })?;
-        let py_table = arrow_compat::export_table_with_cache(
-            py,
-            &self.schemas,
-            &name,
-            table.schema(),
-            table.batches(),
-        )?;
-        Ok((name, py_table.unbind()))
     }
 }
 
@@ -63,7 +47,6 @@ impl PyArrowResultQueue {
             inner: Arc::new(NativeResultQueue {
                 sender: Mutex::new(Some(sender)),
                 receiver: tokio::sync::Mutex::new(receiver),
-                schemas: arrow_compat::OutputSchemaCache::default(),
             }),
         })
     }
@@ -73,41 +56,16 @@ impl PyArrowResultQueue {
     }
 
     fn try_next(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyBatch>)>> {
-        let received = {
-            let mut receiver = self.inner.receiver.try_lock().map_err(|_| {
+        let mut receiver =
+            self.inner.receiver.try_lock().map_err(|_| {
                 PyRuntimeError::new_err("native stream result read is already pending")
             })?;
-            receiver.try_recv()
-        };
-        match received {
+        match receiver.try_recv() {
             Ok(output) => python_output(py, output).map(Some),
             Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
                 Ok(None)
             }
         }
-    }
-
-    fn try_next_table(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyAny>)>> {
-        let received = {
-            let mut receiver = self.inner.receiver.try_lock().map_err(|_| {
-                PyRuntimeError::new_err("native stream result read is already pending")
-            })?;
-            receiver.try_recv()
-        };
-        match received {
-            Ok(output) => self.inner.export_table_output(py, output).map(Some),
-            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
-                Ok(None)
-            }
-        }
-    }
-
-    fn export_table(&self, py: Python<'_>, name: &str, batch: &PyBatch) -> PyResult<Py<PyAny>> {
-        let inner = batch.clone_inner()?;
-        let (_, table) = self
-            .inner
-            .export_table_output(py, (name.to_owned(), inner))?;
-        Ok(table)
     }
 
     fn next_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -119,27 +77,14 @@ impl PyArrowResultQueue {
     }
 
     fn close_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        // Releasing a cached schema can run a Python finalizer on this thread.
-        self.inner.schemas.close();
         let queue = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             queue.sender.lock().take();
-            {
-                let mut receiver = queue.receiver.lock().await;
-                receiver.close();
-                while receiver.try_recv().is_ok() {}
-            }
+            let mut receiver = queue.receiver.lock().await;
+            receiver.close();
+            while receiver.try_recv().is_ok() {}
             Ok::<(), PyErr>(())
         })
-    }
-
-    #[allow(clippy::needless_pass_by_value)]
-    fn __traverse__(&self, visit: PyVisit<'_>) -> std::result::Result<(), PyTraverseError> {
-        self.inner.schemas.traverse(&visit)
-    }
-
-    fn __clear__(&self) {
-        self.inner.schemas.clear();
     }
 }
 
@@ -248,54 +193,5 @@ mod tests {
         let (name, second) = receiver.recv().await.unwrap();
         assert_eq!(name, "result");
         assert_eq!(second.num_rows(), 2);
-    }
-
-    #[test]
-    fn result_queue_try_next_table_reuses_schema_and_clears_on_clear() {
-        Python::initialize();
-        Python::attach(|py| {
-            let queue = PyArrowResultQueue::new(4).unwrap();
-            let sender = queue.inner.sender().unwrap();
-            sender.try_send(("out".into(), batch())).unwrap();
-            sender.try_send(("out".into(), batch())).unwrap();
-
-            let (name1, table1) = queue.try_next_table(py).unwrap().unwrap();
-            let (name2, table2) = queue.try_next_table(py).unwrap().unwrap();
-            assert_eq!(name1, "out");
-            assert_eq!(name2, "out");
-            let rows1: usize = table1
-                .bind(py)
-                .getattr("num_rows")
-                .unwrap()
-                .extract()
-                .unwrap();
-            let rows2: usize = table2
-                .bind(py)
-                .getattr("num_rows")
-                .unwrap()
-                .extract()
-                .unwrap();
-            assert_eq!((rows1, rows2), (2, 2));
-            let same_schema: bool = table1
-                .bind(py)
-                .getattr("schema")
-                .unwrap()
-                .call_method1("equals", (table2.bind(py).getattr("schema").unwrap(),))
-                .unwrap()
-                .extract()
-                .unwrap();
-            assert!(same_schema);
-            assert!(queue.try_next_table(py).unwrap().is_none());
-
-            // Non-table array batch raises TypeError on table export.
-            let native =
-                calc_flow::array::NativeArray::from_f64(vec![1.0, 2.0], vec![2], None).unwrap();
-            let array_batch = Batch::external(Arc::new(native), BatchMetadata::default()).unwrap();
-            sender.try_send(("arr".into(), array_batch)).unwrap();
-            let err = queue.try_next_table(py).unwrap_err();
-            assert!(err.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
-
-            queue.__clear__();
-        });
     }
 }

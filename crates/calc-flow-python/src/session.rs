@@ -667,22 +667,11 @@ value_buffers = [b.address for b in dictionary.dictionary.buffers() if b is not 
                 .collect();
             let batch = calc_flow::Batch::table(pair, calc_flow::BatchMetadata::default()).unwrap();
             super::append_batch_to_python(py, "out", &batch, &records).unwrap();
-            let table = batch.table_payload().unwrap();
-            let exported = crate::arrow_compat::export_table_with_cache(
-                py,
-                &crate::arrow_compat::OutputSchemaCache::default(),
-                "out",
-                table.schema(),
-                table.batches(),
-            )
-            .unwrap();
-            locals.set_item("table", exported).unwrap();
             drop(batch);
             locals.set_item("outputs", records).unwrap();
             let check = cr#"del inputs, pair, ordered, rich, dictionary, indices
 gc.collect()
 assert original() is None, "source RecordBatch still has an owner"
-assert table.schema.equals(schema, check_metadata=True) and table.num_rows == 6
 normal, empty, zero_columns, zero_rows, first, second = outputs
 assert [row.schema.field(0).type.ordered for row in (first, second)] == [False, True]
 assert normal.schema.equals(schema, check_metadata=True)

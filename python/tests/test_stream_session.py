@@ -278,6 +278,69 @@ def test_program_session_returns_every_declared_output() -> None:
     assert second["large"].schema.equals(schemas["large"])
 
 
+def test_multi_output_session_normalizes_native_batches_and_rejects_arrays() -> None:
+    import numpy as np
+
+    quotes = _quotes()
+    program = Program(
+        "batch_inputs",
+        mode="stream",
+        outputs={"signals": _signals(quotes), "raw": quotes},
+    )
+    table = _rows((0, "a", 0, 1.0))
+    metadata = {b"origin": b"caller"}
+    wrapped = cf.Batch.from_pyarrow(table.replace_schema_metadata(metadata))
+    with program.session(
+        config=CONFIG, watermarks=cf.SourceProvidedWatermarks()
+    ) as session:
+        with pytest.raises(
+            TypeError, match="expected a mapping by declared input name"
+        ):
+            session.push(wrapped)
+        with pytest.raises(
+            TypeError,
+            match=r"session\.inputs\.quotes: expected table input, got array Batch",
+        ):
+            session.push(
+                {"quotes": cf.Batch.from_array(np.array([1.0]), backend="numpy")}
+            )
+        result = session.push(
+            {"quotes": wrapped}, watermark={"quotes": cf.Watermark(_at(0))}
+        )
+    assert result["raw"].equals(table, check_metadata=True)
+    assert result["signals"]["avg"].to_pylist() == [1.0]
+    assert wrapped.to_pyarrow().schema.metadata == metadata
+
+
+def test_program_session_rejects_invalid_watermarks_without_advancing() -> None:
+    quotes = _quotes()
+    program = Program(
+        "watermark_errors", mode="stream", outputs={"signals": _signals(quotes)}
+    )
+    with program.session(
+        config=CONFIG, watermarks=cf.SourceProvidedWatermarks()
+    ) as session:
+        assert (
+            session.push({"quotes": _rows((0, "a", 0, 3.0))})["signals"].num_rows == 0
+        )
+        with pytest.raises(
+            ValueError, match=r"session\.watermark\.quotes: expected one entry"
+        ):
+            session.advance({"other": _at(1)})
+        with pytest.raises(
+            TypeError,
+            match=r"session\.watermark\.quotes: expected a timezone-aware datetime",
+        ):
+            session.advance({"quotes": "now"})
+        with pytest.raises(
+            ValueError,
+            match=r"session\.watermark\.quotes: datetime must be timezone-aware",
+        ):
+            session.advance({"quotes": _at(1).replace(tzinfo=None)})
+        emitted = session.advance({"quotes": cf.Watermark(_at(0))})
+    assert emitted["signals"]["avg"].to_pylist() == [3.0]
+
+
 def test_table_output_session_requires_a_result_binding() -> None:
     program = Program("named", mode="stream", outputs={"signals": _signals()})
     with program.session(config=CONFIG) as named:
@@ -737,7 +800,7 @@ def test_schema_cache_export_does_not_deadlock_on_gc_reentrancy() -> None:
         arr = pa.ExtensionArray.from_storage(
             ext_type, pa.array([1, 2], type=pa.int64())
         )
-        table = pa.table({"x": arr})
+        batch = cf.Batch.from_pyarrow(pa.table({"x": arr}))
         plan = (
             cf.PipelineBuilder("gc_reentrant")
             .expression("keep", "", select=("x",))
@@ -747,12 +810,21 @@ def test_schema_cache_export_does_not_deadlock_on_gc_reentrancy() -> None:
         (input_id,) = session.input_ids
         (output_id,) = session.output_ids
         try:
-            first = session._push_table(input_id, table, output_id)
+            first = session._push_table(input_id, batch, output_id)
             assert first is not None
             assert first.num_rows == 2
             assert first.schema.field("x").type == ext_type
             assert gc_triggers >= 1
-            second = session._push_table(input_id, table, output_id)
+            pa.unregister_extension_type(ext_name)
+            try:
+                plain = session._push_table(input_id, batch, output_id)
+                assert plain is not None
+                assert plain.equals(batch.to_pyarrow(), check_metadata=True)
+                assert plain.schema.field("x").type == pa.int64()
+            finally:
+                pa.register_extension_type(ext_type)
+
+            second = session._push_table(input_id, batch, output_id)
             assert second is not None
             assert second.num_rows == 2
             assert second.schema.field("x").type == ext_type
