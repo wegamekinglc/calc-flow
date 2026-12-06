@@ -5,7 +5,7 @@ use arrow_pyarrow::{FromPyArrow, IntoPyArrow, Table, ToPyArrow};
 use datafusion::arrow::{
     array::{Array, ArrayData, ArrayRef, StructArray, make_array},
     datatypes::{DataType, Field, Fields, Schema, SchemaRef, UnionFields},
-    record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader},
+    record_batch::{RecordBatch, RecordBatchReader},
 };
 use parking_lot::Mutex;
 use pyo3::{
@@ -258,7 +258,7 @@ impl OutputSchemaCache {
     }
 }
 
-pub(crate) fn record_batch_import_c(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+fn record_batch_import_c(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     static RECORD_BATCH_IMPORT_C: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     RECORD_BATCH_IMPORT_C
         .get_or_try_init(py, || {
@@ -322,35 +322,10 @@ fn append_record(
     records.append(importer.call1((array_ptr, schema))?)
 }
 
-pub(crate) fn export_table_with_cache<'py>(
-    py: Python<'py>,
-    cache: &OutputSchemaCache,
-    name: &str,
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-) -> PyResult<Bound<'py, PyAny>> {
-    // One Arrow C stream preserves the table-level schema for every chunk.
-    if batches.len() > 1 {
-        return export_table(py, schema, batches.to_vec());
-    }
-    let from_batches = table_from_batches(py)?;
-    let records = PyList::empty(py);
-    if batches.is_empty() {
-        let pa_schema = cache.get_or_export(py, name, schema)?;
-        return from_batches.call1((records, pa_schema.bind(py)));
-    }
-    append_record_batches(py, cache, name, batches, &records)?;
-    from_batches.call1((records,))
-}
-
-pub(crate) fn export_table<'py>(
-    py: Python<'py>,
-    schema: &SchemaRef,
-    batches: Vec<RecordBatch>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let records = batches.into_iter().map(Ok);
-    let reader: Box<dyn RecordBatchReader + Send> =
-        Box::new(RecordBatchIterator::new(records, Arc::clone(schema)));
+pub(crate) fn export_table(
+    py: Python<'_>,
+    reader: Box<dyn RecordBatchReader + Send>,
+) -> PyResult<Bound<'_, PyAny>> {
     let reader = reader.into_pyarrow(py)?;
     if supports_capsules(py)? {
         py.import(intern!(py, "pyarrow"))?
@@ -453,8 +428,6 @@ impl ArrowSchema {
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::arrow::array::Int64Array;
-
     use super::*;
 
     #[test]
@@ -523,33 +496,6 @@ mod tests {
                     .bind(py)
                     .is(exported_first_still_cached.bind(py))
             );
-
-            // Empty batches preserve exact schema and metadata via export_table_with_cache.
-            let empty_table =
-                export_table_with_cache(py, &cache, "empty", &schema_meta, &[]).unwrap();
-            let num_rows: usize = empty_table.getattr("num_rows").unwrap().extract().unwrap();
-            assert_eq!(num_rows, 0);
-            let actual_schema = empty_table.getattr("schema").unwrap();
-            let expected_schema = cache.get_or_export(py, "empty", &schema_meta).unwrap();
-            let equal: bool = actual_schema
-                .call_method("equals", (expected_schema.bind(py),), None)
-                .unwrap()
-                .extract()
-                .unwrap();
-            assert!(equal);
-
-            // Non-empty single batch exports values and exact schema.
-            let simple_schema =
-                Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-            let record = RecordBatch::try_new(
-                Arc::clone(&simple_schema),
-                vec![Arc::new(Int64Array::from(vec![10, 20]))],
-            )
-            .unwrap();
-            let table =
-                export_table_with_cache(py, &cache, "simple", &simple_schema, &[record]).unwrap();
-            let rows: usize = table.getattr("num_rows").unwrap().extract().unwrap();
-            assert_eq!(rows, 2);
 
             cache.clear();
             let exported_after_clear = cache.get_or_export(py, "out", &schema_meta).unwrap();
@@ -680,41 +626,5 @@ mod tests {
             true,
         )]));
         assert!(!same_ffi_schema(&u1, &u2));
-    }
-
-    #[test]
-    fn export_table_with_cache_handles_multi_batch_and_zero_column_batches() {
-        Python::initialize();
-        Python::attach(|py| {
-            let cache = OutputSchemaCache::default();
-            let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-            let r1 = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(Int64Array::from(vec![1, 2]))],
-            )
-            .unwrap();
-            let r2 = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(Int64Array::from(vec![3]))],
-            )
-            .unwrap();
-            let table = export_table_with_cache(py, &cache, "multi", &schema, &[r1, r2]).unwrap();
-            let rows: usize = table.getattr("num_rows").unwrap().extract().unwrap();
-            assert_eq!(rows, 3);
-
-            // Zero-column non-zero-row batch preserves row count.
-            let empty_schema = Arc::new(Schema::empty());
-            let zero_col = RecordBatch::try_new_with_options(
-                Arc::clone(&empty_schema),
-                vec![],
-                &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(4)),
-            )
-            .unwrap();
-            let ztable =
-                export_table_with_cache(py, &cache, "zero", &empty_schema, &[zero_col]).unwrap();
-            let zrows: usize = ztable.getattr("num_rows").unwrap().extract().unwrap();
-            let zcols: usize = ztable.getattr("num_columns").unwrap().extract().unwrap();
-            assert_eq!((zrows, zcols), (4, 0));
-        });
     }
 }
