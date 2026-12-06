@@ -352,6 +352,69 @@ fn numeric_binary(
     }
 }
 
+pub(super) struct OwnedF64 {
+    pub values: Vec<f64>,
+    pub validity: Option<NullBuffer>,
+    pub shape: Box<[usize]>,
+}
+
+fn numeric_owned(
+    left: OwnedF64,
+    right: ArrayView<'_>,
+    execution: &ArrayExecutionOptions,
+    mut operation: impl FnMut(f64, f64) -> f64,
+) -> Result<NativeArray> {
+    let OwnedF64 {
+        mut values,
+        validity,
+        shape,
+    } = left;
+    let len = values.len();
+    let rank = shape.len();
+    let mut dimensions = [1; 2];
+    dimensions[2 - rank..].copy_from_slice(&shape);
+    let shape_out = Shape {
+        len,
+        dimensions,
+        rank,
+    };
+    let left_nullable = validity.as_ref().is_some_and(|mask| mask.null_count() != 0);
+    let nullable = left_nullable || right.has_nulls();
+    // The live input already accounts for the reused values and shape.
+    let bytes = required_shape_bytes(ArrayDType::Float64, len, rank, nullable)?
+        - size_of_val(values.as_slice())
+        - size_of_val(shape.as_ref());
+    execution.validate_allocation(len, bytes, 0)?;
+    if !nullable
+        && right.shape() == shape.as_ref()
+        && let Some(right) = right.packed_f64()
+    {
+        for (left, &right) in values.iter_mut().zip(right) {
+            *left = operation(*left, right);
+        }
+        return NativeArray::from_f64(values, shape.into_vec(), None);
+    }
+    let right = BroadcastView::new(right, shape_out);
+    let mut output_validity = Validity::new(len, nullable);
+    for (index, value) in values.iter_mut().enumerate() {
+        let result = if validity.as_ref().is_none_or(|mask| mask.is_valid(index)) {
+            right.number64(index).map(|right| operation(*value, right))
+        } else {
+            None
+        };
+        output_validity.record(index, result.is_some());
+        *value = result.unwrap_or_default();
+    }
+    NativeArray::from_f64(values, shape.into_vec(), output_validity.finish())
+}
+
+pub(super) fn can_reuse_left(left: ArrayView<'_>, right: ArrayView<'_>) -> bool {
+    left.dtype() == ArrayDType::Float64
+        && right.dtype().is_float()
+        && resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])
+            .is_ok_and(|output| left.shape() == &output.dimensions[2 - output.rank..])
+}
+
 macro_rules! unary {
     ($name:ident, $checked:ident, $doc:literal, $f32:expr, $f64:expr) => {
         #[doc = $doc]
@@ -402,7 +465,7 @@ unary!(
 );
 
 macro_rules! binary {
-    ($name:ident, $checked:ident, $doc:literal, $operator:tt) => {
+    ($name:ident, $checked:ident, $owned:ident, $doc:literal, $operator:tt) => {
         #[doc = $doc]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
@@ -411,13 +474,16 @@ macro_rules! binary {
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
             numeric_binary(left, right, execution, check, |left, right| left $operator right, |left, right| left $operator right)
         }
+        pub(super) fn $owned(left: OwnedF64, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
+            numeric_owned(left, right, execution, |left, right| left $operator right)
+        }
     };
 }
 
-binary!(add, add_checked, "Adds floating operands with scalar or matrix-axis broadcasting.", +);
-binary!(subtract, subtract_checked, "Subtracts floating operands with scalar or matrix-axis broadcasting.", -);
-binary!(multiply, multiply_checked, "Multiplies floating operands with scalar or matrix-axis broadcasting.", *);
-binary!(divide, divide_checked, "Divides floating operands; division by zero remains an IEEE value.", /);
+binary!(add, add_checked, add_owned, "Adds floating operands with scalar or matrix-axis broadcasting.", +);
+binary!(subtract, subtract_checked, subtract_owned, "Subtracts floating operands with scalar or matrix-axis broadcasting.", -);
+binary!(multiply, multiply_checked, multiply_owned, "Multiplies floating operands with scalar or matrix-axis broadcasting.", *);
+binary!(divide, divide_checked, divide_owned, "Divides floating operands; division by zero remains an IEEE value.", /);
 
 /// Raises floating values to a bounded, valid scalar exponent.
 ///

@@ -42,7 +42,8 @@ from calc_flow.symbolic.types import CompileMode
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from calc_flow._native import ExecutionOptions, NativeArray
+    from calc_flow._native import ExecutionOptions, NativeArray, PreparedArrayGraph
+    from calc_flow._native_array import ArrayExecutionOptions
     from calc_flow.compute import TableData
     from calc_flow.config import ProjectDocument
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
@@ -132,8 +133,14 @@ def _validate_engine_node(
             f"{path}: unsupported_mode: snapshot_sql outputs must connect "
             "directly to sinks"
         )
-    if engine == "streaming" and node.op.name == "sql":
-        _validate_stream_sql(node, path)
+    if engine == "streaming":
+        if node.op.name == "sql":
+            _validate_stream_sql(node, path)
+        if node.op.name == "array_ta_output":
+            raise ValueError(
+                f"{path}: unsupported_mode: TA array declarations require "
+                "a batch program"
+            )
     if engine == "sql" and node.op.name in _STREAM_ONLY_OPS:
         raise ValueError(
             f"{path}: unsupported_mode: {node.op.name} requires the streaming engine"
@@ -877,6 +884,34 @@ class Program:
                 late_policy,
                 datafusion=controls.datafusion,
             )
+
+    def prepare_arrays(
+        self,
+        *,
+        runtime: Runtime,
+        array_options: ArrayExecutionOptions | None = None,
+    ) -> PreparedArrayGraph:
+        """Compile a reusable graph over named native array inputs and outputs."""
+        self._require_engine("sql")
+        from calc_flow.symbolic.prepared_arrays import prepare_array_graph
+
+        return prepare_array_graph(self, runtime, array_options)
+
+    def collect_arrays(
+        self,
+        inputs: Mapping[str, NativeArray],
+        /,
+        *,
+        runtime: Runtime,
+        array_options: ArrayExecutionOptions | None = None,
+    ) -> dict[str, NativeArray]:
+        """Compute finite native array results using the declared output names."""
+        from calc_flow.compute import _require_blocking
+
+        _require_blocking("collect_arrays")
+        return self.prepare_arrays(runtime=runtime, array_options=array_options).run(
+            inputs
+        )
 
     def collect(
         self,

@@ -2,13 +2,13 @@ use super::super::{elementwise::broadcast_extent, invalid};
 use crate::Result;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Shape {
+pub(in crate::array) enum Shape {
     Scalar,
     Vector(Option<usize>),
     Matrix(Option<usize>, Option<usize>),
 }
 impl Shape {
-    pub(super) fn from_declaration(shape: &[Option<usize>]) -> Self {
+    pub(in crate::array) fn from_declaration(shape: &[Option<usize>]) -> Self {
         match shape {
             [] => Self::Scalar,
             [len] => Self::Vector(*len),
@@ -44,7 +44,7 @@ impl Shape {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| invalid("nodes.shape", "runtime extents must be concrete"))
     }
-    pub(super) fn elements(self) -> Result<Option<usize>> {
+    pub(in crate::array) fn elements(self) -> Result<Option<usize>> {
         match self {
             Self::Scalar => Ok(Some(1)),
             Self::Vector(len) => Ok(len),
@@ -60,14 +60,14 @@ impl Shape {
         self.elements()?
             .ok_or_else(|| invalid("nodes.shape", "runtime extents must be concrete"))
     }
-    pub(super) const fn rank(self) -> usize {
+    pub(in crate::array) const fn rank(self) -> usize {
         match self {
             Self::Scalar => 0,
             Self::Vector(_) => 1,
             Self::Matrix(..) => 2,
         }
     }
-    pub(super) fn broadcast(self, other: Self) -> Result<Self> {
+    pub(in crate::array) fn broadcast(self, other: Self) -> Result<Self> {
         match (self, other) {
             (Self::Scalar, other) | (other, Self::Scalar) => Ok(other),
             (Self::Vector(left), Self::Vector(right)) => dimension(left, right).map(Self::Vector),

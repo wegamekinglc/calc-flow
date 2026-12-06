@@ -27,6 +27,10 @@ pub struct MinMaxIndex {
 }
 
 impl MinMaxIndex {
+    pub(in crate::array) const fn with_execution(self, execution: ArrayExecutionOptions) -> Self {
+        Self { execution, ..self }
+    }
+
     /// Prepares a window with a period in `2..=100_000`.
     ///
     /// # Errors
@@ -98,6 +102,10 @@ pub struct CdlEngulfing {
 }
 
 impl CdlEngulfing {
+    pub(in crate::array) const fn with_execution(self, execution: ArrayExecutionOptions) -> Self {
+        Self { execution, ..self }
+    }
+
     /// Prepares the pattern with the selected result limits.
     ///
     /// # Errors

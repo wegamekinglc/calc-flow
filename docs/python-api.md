@@ -1845,6 +1845,67 @@ STOCHRSI needs 16,528 output bytes and 16,128 scratch bytes, for a total of
 scratch allocations for this MAVP case and two for STOCHRSI. These byte counts
 exclude borrowed inputs and fixed object and allocator overhead.
 
+### Prepared native array graphs
+
+Use `Program.prepare_arrays(runtime=...)` when a batch program has several
+native array results or a chain of array operations. This batch path accepts
+native array inputs, TA-Lib indicators, and elementwise `ArrayExpr` operators.
+Declare inputs with `array_input` and name the output ports you need.
+Register the native array provider on the runtime before preparing the program.
+
+```python
+import calc_flow as cf
+import pyarrow as pa
+from calc_flow import array as cfa
+
+runtime = cf.Runtime()
+cfa.register_native(runtime)
+close = cf.array_input("close", dtype="float64", shape=(None,))
+bands = cfa.ta.bbands(close, time_period=2)
+indices = cfa.ta.minmaxindex(close, time_period=2)
+program = (
+    cf.Program("bands_and_indices", mode="batch")
+    .with_input(close)
+    .output("upper_band", bands.real_upper_band)
+    .output("max_index", indices.max_idx)
+)
+
+plan = program.prepare_arrays(runtime=runtime)
+prices = cfa.asarray(pa.array([9.0, 11.0, 10.0]), copy=False)
+results = plan.run({"close": prices})
+if results["max_index"].to_arrow().to_pylist() != [None, 1, 1]:
+    raise ValueError("unexpected MINMAXINDEX result")
+```
+
+Pass a mapping of logical input names to `NativeArray` owners. The plan
+takes the owners once per run, then runs the graph in Rust. A multi-output
+indicator executes once when several of its ports are used. Results come
+back as a dictionary of native owners in output declaration order, with
+the dtype and validity of each port preserved. Reuse the same plan with
+new owners. For a single run, `program.collect_arrays(inputs, runtime=...)`
+prepares and runs the same graph.
+
+Use `array.asarray(value, copy=False)` to borrow a compatible Arrow array
+or immutable NumPy buffer before passing it to the plan. Export the results
+with the existing [array buffer sharing](array-guide.md#share-array-buffers)
+methods. At the last use of a private Float64 intermediate, eligible
+arithmetic can write into the same values buffer. Borrowed inputs and
+returned arrays retain their owners and contents across runs.
+
+The prepared path supports the eight TA-Lib batch indicators above. Their
+inputs retain the rank-one, finite, non-null Float64 contract. Warmup nulls
+can be returned or passed to graph arithmetic, comparisons, and Boolean
+operations supported by array expressions. Use an Int32 input or another
+Int32 port for signed integer comparisons. Python numeric literals in array
+arithmetic are Float64.
+
+Use `array_options` on `prepare_arrays` or `collect_arrays` to bound result
+sizes and participating storage. The element limit applies to each operation
+and to all published results together. The byte limit applies to graph-owned
+values, validity buffers,
+shape descriptors, and kernel scratch that can be live at the same time.
+Input owners continue to hold their borrowed buffers.
+
 ### Native elementwise operations
 
 The native eager elementwise functions accept explicit `NativeArray` operands:

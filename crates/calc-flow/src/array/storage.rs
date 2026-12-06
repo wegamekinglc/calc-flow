@@ -5,7 +5,7 @@ use datafusion::arrow::{
         Array, ArrayData, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array,
         make_array,
     },
-    buffer::{BooleanBuffer, NullBuffer, ScalarBuffer},
+    buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer},
     datatypes::DataType,
 };
 
@@ -242,6 +242,66 @@ impl NativeArray {
         let array = Int32Array::try_new(ScalarBuffer::from(values), validity)
             .map_err(|error| invalid("input.validity", error.to_string()))?;
         Self::from_arrow(Arc::new(array), shape)
+    }
+
+    pub(super) fn value_buffer(&self) -> &Buffer {
+        let array = self.values.as_any();
+        match self.dtype {
+            ArrayDType::Float32 => array
+                .downcast_ref::<Float32Array>()
+                .unwrap()
+                .values()
+                .inner(),
+            ArrayDType::Float64 => array
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .values()
+                .inner(),
+            ArrayDType::Int32 => array.downcast_ref::<Int32Array>().unwrap().values().inner(),
+            ArrayDType::Boolean => array
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .values()
+                .inner(),
+        }
+    }
+
+    pub(super) fn try_take_f64(self) -> std::result::Result<super::elementwise::OwnedF64, Self> {
+        if self.dtype != ArrayDType::Float64
+            || self.export_data.is_some()
+            || Arc::strong_count(&self.values) != 1
+        {
+            return Err(self);
+        }
+        let buffer = self.value_buffer().clone();
+        let validity = self.values.nulls().cloned();
+        let len = self.element_count();
+        let Self {
+            values,
+            shape,
+            visible_bytes,
+            retained_bytes,
+            ..
+        } = self;
+        drop(values);
+        match buffer.into_vec() {
+            Ok(values) => Ok(super::elementwise::OwnedF64 {
+                values,
+                validity,
+                shape,
+            }),
+            Err(buffer) => Err(Self {
+                values: Arc::new(Float64Array::new(
+                    ScalarBuffer::new(buffer, 0, len),
+                    validity,
+                )),
+                export_data: None,
+                dtype: ArrayDType::Float64,
+                shape,
+                visible_bytes,
+                retained_bytes,
+            }),
+        }
     }
 
     /// Returns the exact element type.

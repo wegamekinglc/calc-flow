@@ -11,13 +11,13 @@ use crate::array::PyNativeArray;
 mod integer;
 mod supertrend;
 
-fn execution_limits(execution: (usize, usize)) -> ArrayExecutionOptions {
+pub(crate) fn execution_limits(execution: (usize, usize)) -> ArrayExecutionOptions {
     ArrayExecutionOptions::default()
         .with_max_elements(execution.0)
         .with_max_allocation_bytes(execution.1)
 }
 
-fn run_with_signals<R: Send>(
+pub(crate) fn run_with_signals<R: Send>(
     py: Python<'_>,
     operation: impl FnOnce() -> calc_flow::Result<R> + Send,
 ) -> PyResult<R> {

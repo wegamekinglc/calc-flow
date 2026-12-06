@@ -1,6 +1,7 @@
 //! Python bindings for Calc Flow's Rust-native v3 engine.
 
 mod array;
+mod array_graph;
 mod array_indicators;
 mod array_ta;
 mod arrow_compat;
@@ -39,6 +40,7 @@ fn calc_flow_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
 fn register_types(module: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register(module)?;
     array::register(module)?;
+    array_graph::register(module)?;
     array_indicators::register(module)?;
     array_ta::register(module)?;
     batch::register(module)?;

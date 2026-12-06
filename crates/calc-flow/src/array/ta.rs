@@ -86,6 +86,10 @@ pub struct Sma {
 }
 
 impl Sma {
+    pub(in crate::array) const fn with_execution(self, execution: ArrayExecutionOptions) -> Self {
+        Self { execution, ..self }
+    }
+
     /// Prepares a simple moving average with a period in `1..=100_000`.
     ///
     /// # Errors
@@ -175,6 +179,10 @@ pub struct Bbands {
 }
 
 impl Bbands {
+    pub(in crate::array) const fn with_execution(self, execution: ArrayExecutionOptions) -> Self {
+        Self { execution, ..self }
+    }
+
     /// Prepares a moving window with independent band multipliers.
     ///
     /// The period is in `2..=10_000` and multipliers in `[-3e37, 3e37]`.

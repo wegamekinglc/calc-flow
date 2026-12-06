@@ -333,6 +333,8 @@ _NO_ATTRS: dict[str, PrimitiveSpec] = {
 }
 
 _PRIMITIVES: dict[str, PrimitiveSpec] = {
+    "array_ta_kernel": PrimitiveSpec(frozenset({"function", "options"}), CMap(())),
+    "array_ta_output": PrimitiveSpec(frozenset({"port"}), CMap(())),
     "array_reshape": PrimitiveSpec(frozenset({"shape"}), CMap(())),
     "array_transpose": PrimitiveSpec(frozenset(), CMap(())),
     "array_reduce": PrimitiveSpec(

@@ -22,6 +22,7 @@ mod elementwise;
 mod execution;
 pub(crate) mod indicators;
 mod matrix;
+pub mod prepared;
 mod provider;
 pub(crate) use provider::{
     Pending as RollingPending, RollingWorkerIdentity, Scope as RollingScope,

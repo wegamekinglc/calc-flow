@@ -187,6 +187,16 @@ impl<'a> ArrayView<'a> {
         self.rank == 0
     }
 
+    pub(super) const fn packed_f64(&self) -> Option<&'a [f64]> {
+        if let Values::Float(values) = self.values
+            && let FloatValues::Float64(buffer) = values.values()
+        {
+            Some(buffer)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::array) fn has_nulls(&self) -> bool {
         self.null_count() != 0
     }

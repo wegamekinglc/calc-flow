@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-06: Prepare native array graphs once with `Program.prepare_arrays`.
+  Bind Python owners once per run, consume typed TA-Lib output ports in Rust,
+  and reuse private value buffers after their last use. See
+  [prepared array graphs](docs/python-api.md#prepared-native-array-graphs).
+
 - 2026-12-06: Add the TA-Lib MAVP and STOCHRSI SMA branches to
   `calc_flow.array.ta`, with prepared calls, zero-copy native inputs, aligned
   warmup nulls, and checked kernel scratch and work budgets.
