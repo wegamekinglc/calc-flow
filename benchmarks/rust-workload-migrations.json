@@ -2,6 +2,90 @@
   "schema": "calc-flow.rust-workload-migrations.v1",
   "migrations": [
     {
+      "target": "stream_join_perf",
+      "baseline_sha256": "2533de442d20cc252c0fbef406777d6d080ae901fb1a5e247078d807a771213b",
+      "candidate_sha256": "f3044f27f03c84aa68a3d5a7d1d68984027369b2c7d56583685d0ee312f66865",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes.",
+      "reference": "DAL-607 / 61a81f20 to 68dcffd2"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "0aa67fed5b67f03fb84fbf688749a2263edd253d160ab8d01d06bec332a5fb95",
+      "candidate_sha256": "f3044f27f03c84aa68a3d5a7d1d68984027369b2c7d56583685d0ee312f66865",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes.",
+      "reference": "DAL-607 / calc-flow-python-v2026.11.14 to 68dcffd2"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "bacd89af25eba826a41de1046f53e9f00f78738b832aff005cd22d191e4ff7f6",
+      "candidate_sha256": "f3044f27f03c84aa68a3d5a7d1d68984027369b2c7d56583685d0ee312f66865",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes.",
+      "reference": "DAL-607 / ec402c59 to 68dcffd2"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "6d8d90fbf5afbdd74e8fe7f1ea89b5fe8f403fbbcf2e8e426edbc6c0c6bea7da",
+      "candidate_sha256": "f3044f27f03c84aa68a3d5a7d1d68984027369b2c7d56583685d0ee312f66865",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes.",
+      "reference": "DAL-607 / dcb74d45 to 68dcffd2"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "b379815c0fe8b28fc8131681c538a43881498741cb167c1c31c60492d1a9b4a0",
+      "candidate_sha256": "f3044f27f03c84aa68a3d5a7d1d68984027369b2c7d56583685d0ee312f66865",
+      "reason": "The common harness expresses the same 300-second and 60-second join bounds in minutes. All five cases retain their fixtures, oracles and timing boundaries.",
+      "reference": "DAL-607 / calc-flow-python-v2026.12.1 to 68dcffd2"
+    },
+    {
+      "target": "sql_datafusion_performance",
+      "baseline_sha256": "edeac3050279be916529bcddb23e039afba1be2afd3bfaf005cc1b973c86083b",
+      "candidate_sha256": "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f",
+      "reason": "Includes the fixed 1T/4T profiles and auto_rows and auto_plan metadata already declared through PR #549. The new asof_join case checks AsOfJoinExec and validates every left row during warmup. It has its own case ID and no historical samples.",
+      "reference": "DAL-607 / 07dc169e to 55017044"
+    },
+    {
+      "target": "sql_datafusion_performance",
+      "baseline_sha256": "0e0a25159e20e4a1a28d5851fe15e8221c26c1e83140cc528e2bcfc7ec486579",
+      "candidate_sha256": "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f",
+      "reason": "The new asof_join case checks AsOfJoinExec and validates every left row during warmup. It has its own case ID and no historical samples. The original six queries retain their fixtures and sampling boundaries.",
+      "reference": "DAL-607 / calc-flow-python-v2026.12.1 to 55017044"
+    },
+    {
+      "target": "stream_asof_perf",
+      "baseline_sha256": "8b1b5502793b2746e46e71ec2bf61aa154fc7836aa4cbba8d26f764c48e607a8",
+      "candidate_sha256": "cc344655f573ffe16367cfbc249e147698d80396d0f40cb0b8bcba6e8c73d334",
+      "reason": "The eight scheduled cases keep the historical 10,000-row and 64 MiB output limits. The latest-row lookup is selected before settlement and restored within the separate restore timer, as declared for PRs #482 and #619. The optional paired probe still has a ten-minute deadline.",
+      "reference": "DAL-607 / 61a81f20 to 68dcffd2"
+    },
+    {
+      "target": "stream_asof_perf",
+      "baseline_sha256": "681d0671855c9f2f9a12289c4dfa9bf090fc7d149911e33d8f60d2c9e79e0ac9",
+      "candidate_sha256": "cc344655f573ffe16367cfbc249e147698d80396d0f40cb0b8bcba6e8c73d334",
+      "reason": "The eight scheduled cases retain their limits, fixtures and settlement clock. The latest-row lookup is selected before settlement and restored within the separate restore timer, as declared for PR #619. The optional paired probe still has a ten-minute deadline.",
+      "reference": "DAL-607 / abadd7fe to 68dcffd2"
+    },
+    {
+      "target": "stream_asof_perf",
+      "baseline_sha256": "9db82b971f3a5c716b7896df8d4db11a8c8fb6f46ff4eaed3c9fa1264e8142f2",
+      "candidate_sha256": "cc344655f573ffe16367cfbc249e147698d80396d0f40cb0b8bcba6e8c73d334",
+      "reason": "The optional paired probe still has a ten-minute deadline. Only its duration literals changed from seconds to minutes.",
+      "reference": "DAL-607 / calc-flow-python-v2026.12.1 to 68dcffd2"
+    },
+    {
+      "target": "stream_join_materialization",
+      "baseline_sha256": "97894cebbd84d0933bfde106cf9a48d353f0f27dff0da74c605b4261415c7e5c",
+      "candidate_sha256": "bc11ee0230398eee7db7553442e0f33cd0e46a9fc9793d871f73a7badea5814a",
+      "reason": "The harness explicitly pins the original 10,000-row and 64 MiB output budget as declared for PR #482. The timed cases and cancellation check express the same 300-second and 60-second join bounds in minutes.",
+      "reference": "DAL-607 / 61a81f20 to 68dcffd2"
+    },
+    {
+      "target": "stream_join_materialization",
+      "baseline_sha256": "26f40d42e335ae53d1502f4d4758e33ff48f0de7b7aaab22fe4f5d2fb0e8b4f6",
+      "candidate_sha256": "bc11ee0230398eee7db7553442e0f33cd0e46a9fc9793d871f73a7badea5814a",
+      "reason": "The timed cases and cancellation check express the same 300-second and 60-second join bounds in minutes. Input rows, fanout and timing boundaries are preserved.",
+      "reference": "DAL-607 / calc-flow-python-v2026.12.1 to 68dcffd2"
+    },
+    {
       "target": "core",
       "baseline_sha256": "8465fa7b62e4d66c34224967a5d479257218c94f11594234c42d5ea8d57e11e5",
       "candidate_sha256": "f1188db4f665772afc6a6678d53c4d2ea7e4a45f7f9d1659b329b1c9c75f0789",
