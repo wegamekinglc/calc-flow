@@ -166,6 +166,12 @@ struct SchemaCacheState {
 #[derive(Default)]
 pub(crate) struct OutputSchemaCache(Mutex<SchemaCacheState>);
 
+fn uses_extension_registry(field: &Field) -> bool {
+    // Arrow flattens the values of run-end encoded fields but skips the run ends.
+    field.extension_type_name().is_some()
+        || matches!(field.data_type(), DataType::RunEndEncoded(ends, _) if ends.extension_type_name().is_some())
+}
+
 impl OutputSchemaCache {
     pub(crate) fn get_or_export(
         &self,
@@ -186,7 +192,7 @@ impl OutputSchemaCache {
         if schema
             .flattened_fields()
             .iter()
-            .any(|field| field.extension_type_name().is_some())
+            .any(|field| uses_extension_registry(field))
         {
             return Ok(exported);
         }
@@ -530,6 +536,24 @@ mod tests {
             let post_close_a = cache.get_or_export(py, "out", &schema_meta).unwrap();
             let post_close_b = cache.get_or_export(py, "out", &schema_meta).unwrap();
             assert!(!post_close_a.bind(py).is(post_close_b.bind(py)));
+        });
+    }
+
+    #[test]
+    fn run_end_extension_metadata_keeps_schema_sensitive_to_the_registry() {
+        let ends = Field::new("run_ends", DataType::Int16, false).with_metadata(HashMap::from([(
+            "ARROW:extension:name".into(),
+            "calc_flow.test.run_end".into(),
+        )]));
+        let values = Field::new("values", DataType::Int64, true);
+        let encoded = DataType::RunEndEncoded(Arc::new(ends), Arc::new(values));
+        let schema = Arc::new(Schema::new(vec![Field::new("encoded", encoded, true)]));
+        Python::initialize();
+        Python::attach(|py| {
+            let cache = OutputSchemaCache::default();
+            let first = cache.get_or_export(py, "out", &schema).unwrap();
+            let second = cache.get_or_export(py, "out", &schema).unwrap();
+            assert!(!first.bind(py).is(second.bind(py)));
         });
     }
 
