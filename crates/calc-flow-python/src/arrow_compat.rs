@@ -166,10 +166,38 @@ struct SchemaCacheState {
 #[derive(Default)]
 pub(crate) struct OutputSchemaCache(Mutex<SchemaCacheState>);
 
-fn uses_extension_registry(field: &Field) -> bool {
-    // Arrow flattens the values of run-end encoded fields but skips the run ends.
-    field.extension_type_name().is_some()
-        || matches!(field.data_type(), DataType::RunEndEncoded(ends, _) if ends.extension_type_name().is_some())
+fn field_uses_extension_registry(field: &Field) -> bool {
+    field.extension_type_name().is_some() || type_uses_extension_registry(field.data_type())
+}
+
+fn type_uses_extension_registry(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => field_uses_extension_registry(field),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| field_uses_extension_registry(field)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| field_uses_extension_registry(field)),
+        DataType::Dictionary(_, values) => type_uses_extension_registry(values),
+        DataType::RunEndEncoded(ends, values) => {
+            field_uses_extension_registry(ends) || field_uses_extension_registry(values)
+        }
+        _ => false,
+    }
+}
+
+fn schema_uses_extension_registry(schema: &Schema) -> bool {
+    schema.metadata().contains_key("ARROW:extension:name")
+        || schema
+            .fields()
+            .iter()
+            .any(|field| field_uses_extension_registry(field))
 }
 
 impl OutputSchemaCache {
@@ -189,11 +217,7 @@ impl OutputSchemaCache {
         }
         let exported = schema.to_pyarrow(py)?.unbind();
         // Python resolves extension metadata through its mutable type registry.
-        if schema
-            .flattened_fields()
-            .iter()
-            .any(|field| uses_extension_registry(field))
-        {
+        if schema_uses_extension_registry(schema) {
             return Ok(exported);
         }
         let displaced = {
@@ -540,20 +564,28 @@ mod tests {
     }
 
     #[test]
-    fn run_end_extension_metadata_keeps_schema_sensitive_to_the_registry() {
-        let ends = Field::new("run_ends", DataType::Int16, false).with_metadata(HashMap::from([(
+    fn extension_metadata_at_the_root_or_inside_run_ends_bypasses_the_cache() {
+        let metadata = HashMap::from([(
             "ARROW:extension:name".into(),
-            "calc_flow.test.run_end".into(),
-        )]));
+            "calc_flow.test.registry".into(),
+        )]);
+        let ends = Field::new("run_ends", DataType::Int16, false).with_metadata(metadata.clone());
         let values = Field::new("values", DataType::Int64, true);
         let encoded = DataType::RunEndEncoded(Arc::new(ends), Arc::new(values));
-        let schema = Arc::new(Schema::new(vec![Field::new("encoded", encoded, true)]));
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(encoded.clone()));
+        let schemas = [
+            Schema::empty().with_metadata(metadata),
+            Schema::new(vec![Field::new("encoded", encoded, true)]),
+            Schema::new(vec![Field::new("dictionary", dictionary, true)]),
+        ];
         Python::initialize();
         Python::attach(|py| {
             let cache = OutputSchemaCache::default();
-            let first = cache.get_or_export(py, "out", &schema).unwrap();
-            let second = cache.get_or_export(py, "out", &schema).unwrap();
-            assert!(!first.bind(py).is(second.bind(py)));
+            for schema in schemas.map(Arc::new) {
+                let first = cache.get_or_export(py, "out", &schema).unwrap();
+                let second = cache.get_or_export(py, "out", &schema).unwrap();
+                assert!(!first.bind(py).is(second.bind(py)), "{schema:?}");
+            }
         });
     }
 
