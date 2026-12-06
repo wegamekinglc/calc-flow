@@ -49,6 +49,25 @@ regressions.
 cargo test -p calc-flow --lib array::prepared -- --nocapture
 ```
 
+## Results after complexity cleanup
+
+The repeat study used source `8f863835bdf9e307b43b0736c49d162599247c3a`, the same
+host, interpreter, input digests and sampling protocol. The study took
+14.56 s. Each pair compares the new installed wheel’s prepared graph and
+prepared eager execution. [Raw observations](results-after-complexity.json)
+
+| Workload                           | Prepared eager p50 | Prepared graph p50 | Paired median changes |
+|------------------------------------|--------------------|--------------------|-----------------------|
+| 32 native OHLC rows                | 8.81 µs            | 7.64 µs            | −11.4%, −14.7%        |
+| 8,192 raw NumPy OHLC rows          | 114.55 µs          | 110.13 µs          | −3.8%, −1.7%          |
+| 1,048,576 rows, BOP and arithmetic | 48.98 ms           | 7.84 ms            | −84.2%, −84.1%        |
+
+The long chain’s median additional resident memory during the call was
+17.56 MiB for eager execution and 8.78 MiB for the graph.
+Median absolute process peaks were 141.96 MiB and 143.39 MiB.
+The repeat Rust allocation test reported 4,194,656 B and 2,097,392 B of peak live
+allocation for the same eager and graph workload in the 262,144-row test.
+
 ## Reproduce
 
 From a clean checkout of the measured source commit, build a local wheel and
