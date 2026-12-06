@@ -119,6 +119,8 @@ impl PyArrowResultQueue {
     }
 
     fn close_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        // Releasing a cached schema can run a Python finalizer on this thread.
+        self.inner.schemas.close();
         let queue = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             queue.sender.lock().take();
@@ -127,7 +129,6 @@ impl PyArrowResultQueue {
                 receiver.close();
                 while receiver.try_recv().is_ok() {}
             }
-            Python::attach(|_| queue.schemas.close());
             Ok::<(), PyErr>(())
         })
     }

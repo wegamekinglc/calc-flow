@@ -4,8 +4,8 @@ use arrow_array::{ffi::FFI_ArrowArray, ffi_stream::RecordBatchStreamReader};
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow, Table, ToPyArrow};
 use datafusion::arrow::{
     array::{Array, ArrayData, ArrayRef, StructArray, make_array},
-    datatypes::{DataType, Field, Schema, SchemaRef},
-    record_batch::{RecordBatch, RecordBatchReader},
+    datatypes::{DataType, Field, Fields, Schema, SchemaRef, UnionFields},
+    record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader},
 };
 use parking_lot::Mutex;
 use pyo3::{
@@ -101,13 +101,19 @@ pub(crate) fn same_ffi_schema(left: &SchemaRef, right: &SchemaRef) -> bool {
     if Arc::ptr_eq(left, right) {
         return true;
     }
-    left.metadata() == right.metadata()
-        && left.fields().len() == right.fields().len()
+    left.metadata() == right.metadata() && same_ffi_fields(left.fields(), right.fields())
+}
+
+fn same_ffi_fields(left: &Fields, right: &Fields) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_ffi_field(l, r))
+}
+
+fn same_ffi_union_fields(left: &UnionFields, right: &UnionFields) -> bool {
+    left.len() == right.len()
         && left
-            .fields()
             .iter()
-            .zip(right.fields().iter())
-            .all(|(l, r)| same_ffi_field(l, r))
+            .zip(right.iter())
+            .all(|((lt, lf), (rt, rf))| lt == rt && same_ffi_field(lf, rf))
 }
 
 fn same_ffi_field(left: &Field, right: &Field) -> bool {
@@ -128,16 +134,14 @@ fn same_ffi_data_type(left: &DataType, right: &DataType) -> bool {
         (DataType::FixedSizeList(l, ls), DataType::FixedSizeList(r, rs)) => {
             ls == rs && same_ffi_field(l, r)
         }
-        (DataType::Struct(l), DataType::Struct(r)) => {
-            l.len() == r.len() && l.iter().zip(r.iter()).all(|(a, b)| same_ffi_field(a, b))
-        }
-        (DataType::Union(l, lm), DataType::Union(r, rm)) => {
-            lm == rm
-                && l.len() == r.len()
-                && l.iter()
-                    .zip(r.iter())
-                    .all(|((lt, lf), (rt, rf))| lt == rt && same_ffi_field(lf, rf))
-        }
+        _ => same_ffi_composite_or_scalar(left, right),
+    }
+}
+
+fn same_ffi_composite_or_scalar(left: &DataType, right: &DataType) -> bool {
+    match (left, right) {
+        (DataType::Struct(l), DataType::Struct(r)) => same_ffi_fields(l, r),
+        (DataType::Union(l, lm), DataType::Union(r, rm)) => lm == rm && same_ffi_union_fields(l, r),
         (DataType::RunEndEncoded(lr, lv), DataType::RunEndEncoded(rr, rv)) => {
             same_ffi_field(lr, rr) && same_ffi_field(lv, rv)
         }
@@ -151,7 +155,6 @@ fn same_ffi_data_type(left: &DataType, right: &DataType) -> bool {
 #[derive(Default)]
 struct SchemaCacheState {
     closed: bool,
-    single: Option<(String, SchemaRef, Py<PyAny>)>,
     named: BTreeMap<String, (SchemaRef, Py<PyAny>)>,
 }
 
@@ -172,60 +175,30 @@ impl OutputSchemaCache {
     ) -> PyResult<Py<PyAny>> {
         {
             let guard = self.0.lock();
-            if guard.closed {
-                drop(guard);
-                return Ok(schema.to_pyarrow(py)?.unbind());
-            }
-            if guard.named.is_empty() {
-                if let Some((cached_name, cached_ref, cached_py)) = &guard.single
-                    && cached_name == name
-                    && same_ffi_schema(cached_ref, schema)
-                {
-                    return Ok(cached_py.clone_ref(py));
-                }
-            } else if let Some((cached_ref, cached_py)) = guard.named.get(name)
+            if let Some((cached_ref, cached_py)) = guard.named.get(name)
                 && same_ffi_schema(cached_ref, schema)
             {
                 return Ok(cached_py.clone_ref(py));
             }
         }
         let exported = schema.to_pyarrow(py)?.unbind();
+        // Python resolves extension metadata through its mutable type registry.
+        if schema
+            .flattened_fields()
+            .iter()
+            .any(|field| field.extension_type_name().is_some())
+        {
+            return Ok(exported);
+        }
         let displaced = {
             let mut guard = self.0.lock();
             if guard.closed {
                 None
-            } else if guard.named.is_empty() {
-                match &guard.single {
-                    Some((cached_name, _, _)) if cached_name == name => guard
-                        .single
-                        .replace((name.to_owned(), Arc::clone(schema), exported.clone_ref(py)))
-                        .map(|(_, _, old)| old),
-                    None => {
-                        guard.single =
-                            Some((name.to_owned(), Arc::clone(schema), exported.clone_ref(py)));
-                        None
-                    }
-                    Some(_) => {
-                        if let Some((prev_name, prev_ref, prev_py)) = guard.single.take() {
-                            guard.named.insert(prev_name, (prev_ref, prev_py));
-                        }
-                        guard
-                            .named
-                            .insert(
-                                name.to_owned(),
-                                (Arc::clone(schema), exported.clone_ref(py)),
-                            )
-                            .map(|(_, old)| old)
-                    }
-                }
             } else {
-                guard
-                    .named
-                    .insert(
-                        name.to_owned(),
-                        (Arc::clone(schema), exported.clone_ref(py)),
-                    )
-                    .map(|(_, old)| old)
+                guard.named.insert(
+                    name.to_owned(),
+                    (Arc::clone(schema), exported.clone_ref(py)),
+                )
             }
         };
         drop(displaced);
@@ -233,29 +206,21 @@ impl OutputSchemaCache {
     }
 
     pub(crate) fn clear(&self) {
-        let (single, named) = {
-            let mut guard = self.0.lock();
-            (guard.single.take(), std::mem::take(&mut guard.named))
-        };
-        drop(single);
+        let named = std::mem::take(&mut self.0.lock().named);
         drop(named);
     }
 
     pub(crate) fn close(&self) {
-        let (single, named) = {
+        let named = {
             let mut guard = self.0.lock();
             guard.closed = true;
-            (guard.single.take(), std::mem::take(&mut guard.named))
+            std::mem::take(&mut guard.named)
         };
-        drop(single);
         drop(named);
     }
 
     pub(crate) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
         let guard = self.0.lock();
-        if let Some((_, _, schema)) = guard.single.as_ref() {
-            visit.call(schema)?;
-        }
         for (_, schema) in guard.named.values() {
             visit.call(schema)?;
         }
@@ -293,37 +258,38 @@ pub(crate) fn table_from_batches(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> 
 
 pub(crate) fn append_record_batches(
     py: Python<'_>,
-    cache: Option<&OutputSchemaCache>,
+    cache: &OutputSchemaCache,
     name: &str,
     batches: &[RecordBatch],
     records: &Bound<'_, PyList>,
-) -> PyResult<Option<(SchemaRef, Py<PyAny>, bool)>> {
+) -> PyResult<()> {
     let Some(first) = batches.first() else {
-        return Ok(None);
+        return Ok(());
     };
     let importer = record_batch_import_c(py)?;
     let first_ref = first.schema_ref();
-    let first_pa = match cache {
-        Some(cache) => cache.get_or_export(py, name, first_ref)?,
-        None => first_ref.to_pyarrow(py)?.unbind(),
-    };
-    let mut uniform_schema = true;
+    let first_pa = cache.get_or_export(py, name, first_ref)?.into_bound(py);
     for record in batches {
         let record_ref = record.schema_ref();
         let pa_schema = if same_ffi_schema(record_ref, first_ref) {
-            first_pa.bind(py).clone()
+            first_pa.clone()
         } else {
-            uniform_schema = false;
-            match cache {
-                Some(cache) => cache.get_or_export(py, name, record_ref)?.into_bound(py),
-                None => record_ref.to_pyarrow(py)?,
-            }
+            cache.get_or_export(py, name, record_ref)?.into_bound(py)
         };
-        let mut ffi_array = FFI_ArrowArray::new(&StructArray::from(record.clone()).into());
-        let array_ptr = std::ptr::from_mut(&mut ffi_array).expose_provenance();
-        records.append(importer.call1((array_ptr, pa_schema))?)?;
+        append_record(importer, record, &pa_schema, records)?;
     }
-    Ok(Some((Arc::clone(first_ref), first_pa, uniform_schema)))
+    Ok(())
+}
+
+fn append_record(
+    importer: &Bound<'_, PyAny>,
+    record: &RecordBatch,
+    schema: &Bound<'_, PyAny>,
+    records: &Bound<'_, PyList>,
+) -> PyResult<()> {
+    let mut ffi_array = FFI_ArrowArray::new(&StructArray::from(record.clone()).into());
+    let array_ptr = std::ptr::from_mut(&mut ffi_array).expose_provenance();
+    records.append(importer.call1((array_ptr, schema))?)
 }
 
 pub(crate) fn export_table_with_cache<'py>(
@@ -333,22 +299,28 @@ pub(crate) fn export_table_with_cache<'py>(
     schema: &SchemaRef,
     batches: &[RecordBatch],
 ) -> PyResult<Bound<'py, PyAny>> {
+    // One Arrow C stream preserves the table-level schema for every chunk.
+    if batches.len() > 1 {
+        return export_table(py, schema, batches);
+    }
     let from_batches = table_from_batches(py)?;
     let records = PyList::empty(py);
-    match append_record_batches(py, Some(cache), name, batches, &records)? {
-        Some((_, pa_schema, true)) => from_batches.call1((records, pa_schema.bind(py))),
-        Some((_, _, false)) => from_batches.call1((records,)),
-        None => {
-            let pa_schema = cache.get_or_export(py, name, schema)?;
-            from_batches.call1((records, pa_schema.bind(py)))
-        }
+    if batches.is_empty() {
+        let pa_schema = cache.get_or_export(py, name, schema)?;
+        return from_batches.call1((records, pa_schema.bind(py)));
     }
+    append_record_batches(py, cache, name, batches, &records)?;
+    from_batches.call1((records,))
 }
 
-pub(crate) fn export_table(
-    py: Python<'_>,
-    reader: Box<dyn RecordBatchReader + Send>,
-) -> PyResult<Bound<'_, PyAny>> {
+pub(crate) fn export_table<'py>(
+    py: Python<'py>,
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> PyResult<Bound<'py, PyAny>> {
+    let records = batches.to_vec().into_iter().map(Ok);
+    let reader: Box<dyn RecordBatchReader + Send> =
+        Box::new(RecordBatchIterator::new(records, Arc::clone(schema)));
     let reader = reader.into_pyarrow(py)?;
     if supports_capsules(py)? {
         py.import(intern!(py, "pyarrow"))?
@@ -511,7 +483,7 @@ mod tests {
             let exported_meta = cache.get_or_export(py, "out", &schema_meta).unwrap();
             assert!(!exported_ordered.bind(py).is(exported_meta.bind(py)));
 
-            // Promote from single slot to named map when a second output name arrives.
+            // A second output preserves the first output’s cached schema.
             let exported_second = cache.get_or_export(py, "other", &schema_a).unwrap();
             let exported_second_hit = cache.get_or_export(py, "other", &schema_a).unwrap();
             assert!(exported_second.bind(py).is(exported_second_hit.bind(py)));

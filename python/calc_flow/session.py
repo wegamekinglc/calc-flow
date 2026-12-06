@@ -142,14 +142,14 @@ class StreamSession(Generic[T]):
         try:
             emitted = self._native.push(self._input.physical, batch, micros)
         except ValueError:
+            if not isinstance(data, Batch):
+                raise
             normalized = self._normalize_rejected_batch(data)
             emitted = self._native.push(self._input.physical, normalized, micros)
         return self._result(emitted)
 
-    def _normalize_rejected_batch(self, data: TableData) -> Batch:
+    def _normalize_rejected_batch(self, data: Batch) -> Batch:
         # Native validation rejected a Batch before any operator ran.
-        if not isinstance(data, Batch):
-            raise
         normalized = _table_batch(data, self._input_path)
         if normalized is data or not _same_schema(normalized, self._input.schema):
             raise ValueError(
@@ -172,6 +172,8 @@ class StreamSession(Generic[T]):
                 self._input_path,
             )
         except ValueError:
+            if not isinstance(data, Batch):
+                raise
             normalized = self._normalize_rejected_batch(data)
             table = self._native._push_table(
                 self._input.physical,

@@ -153,6 +153,16 @@ impl PyStreamSession {
             let result = operation(&mut session);
             (session, result)
         });
+        self.complete_call(guard, session, result, finishes)
+    }
+
+    fn complete_call<T>(
+        &self,
+        guard: CallGuard<'_, NativeSession>,
+        session: NativeSession,
+        result: calc_flow::Result<T>,
+        finishes: bool,
+    ) -> PyResult<T> {
         let failed = session.is_failed();
         let completion = match &result {
             Ok(_) if finishes => Completion::Finished,
@@ -161,6 +171,9 @@ impl PyStreamSession {
         };
         let released = guard.complete(session, completion);
         drop(released);
+        if failed {
+            self.schemas.close();
+        }
         result.map_err(|error| session_py_err(error, failed))
     }
 
@@ -183,7 +196,7 @@ impl PyStreamSession {
         for (name, batches) in output.iter_batches() {
             let records = PyList::empty(py);
             for batch in batches {
-                append_batch_to_python_cached(py, Some(&self.schemas), name, batch, &records)?;
+                append_batch_to_python_cached(py, &self.schemas, name, batch, &records)?;
             }
             outputs.set_item(name, records)?;
         }
@@ -201,42 +214,13 @@ impl PyStreamSession {
             return Ok(None);
         }
         let records = PyList::empty(py);
-        let mut first_schema: Option<(datafusion::arrow::datatypes::SchemaRef, Py<PyAny>)> = None;
-        let mut uniform_schema = true;
         for batch in batches {
-            let table = batch.table_payload().map_err(|_| {
-                PyTypeError::new_err(format!("session output {output_id:?} has no table payload"))
-            })?;
-            if let Some((schema_ref, pa_schema, batch_uniform)) =
-                arrow_compat::append_record_batches(
-                    py,
-                    Some(&self.schemas),
-                    output_id,
-                    table.batches(),
-                    &records,
-                )?
-            {
-                uniform_schema &= batch_uniform;
-                match &first_schema {
-                    None => first_schema = Some((schema_ref, pa_schema)),
-                    Some((prev_ref, _)) => {
-                        if !arrow_compat::same_ffi_schema(prev_ref, &schema_ref) {
-                            uniform_schema = false;
-                        }
-                    }
-                }
-            }
+            append_table_records(py, &self.schemas, output_id, batch, &records)?;
         }
         if records.is_empty() {
             return Ok(None);
         }
-        let from_batches = arrow_compat::table_from_batches(py)?;
-        let table = match first_schema {
-            Some((_, pa_schema)) if uniform_schema => {
-                from_batches.call1((records, pa_schema.bind(py)))?
-            }
-            _ => from_batches.call1((records,))?,
-        };
+        let table = arrow_compat::table_from_batches(py)?.call1((records,))?;
         Ok(Some(table.unbind()))
     }
 }
@@ -292,16 +276,8 @@ impl PyStreamSession {
             let result = session.checkpoint();
             (session, result)
         });
-        let failed = session.is_failed();
-        let completion = match &result {
-            Err(error) if failed => Completion::Failed(error.to_string()),
-            _ => Completion::Open,
-        };
-        let released = guard.complete(session, completion);
-        drop(released);
-        result
+        self.complete_call(guard, session, result, false)
             .map(calc_flow::Epoch::as_u64)
-            .map_err(|error| session_py_err(error, failed))
     }
 
     #[pyo3(signature = (input, batch, watermark_micros=None))]
@@ -515,12 +491,18 @@ fn append_batch_to_python(
     batch: &calc_flow::Batch,
     records: &Bound<'_, PyList>,
 ) -> PyResult<()> {
-    append_batch_to_python_cached(py, None, name, batch, records)
+    append_batch_to_python_cached(
+        py,
+        &arrow_compat::OutputSchemaCache::default(),
+        name,
+        batch,
+        records,
+    )
 }
 
 fn append_batch_to_python_cached(
     py: Python<'_>,
-    cache: Option<&arrow_compat::OutputSchemaCache>,
+    cache: &arrow_compat::OutputSchemaCache,
     name: &str,
     batch: &calc_flow::Batch,
     records: &Bound<'_, PyList>,
@@ -528,11 +510,20 @@ fn append_batch_to_python_cached(
     if batch.kind() == calc_flow::BatchKind::Array {
         return append_array_to_python(py, name, batch, records);
     }
+    append_table_records(py, cache, name, batch, records)
+}
+
+fn append_table_records(
+    py: Python<'_>,
+    cache: &arrow_compat::OutputSchemaCache,
+    name: &str,
+    batch: &calc_flow::Batch,
+    records: &Bound<'_, PyList>,
+) -> PyResult<()> {
     let table = batch.table_payload().map_err(|_| {
         PyTypeError::new_err(format!("session output {name:?} has no table payload"))
     })?;
-    let _ = arrow_compat::append_record_batches(py, cache, name, table.batches(), records)?;
-    Ok(())
+    arrow_compat::append_record_batches(py, cache, name, table.batches(), records)
 }
 
 fn append_array_to_python(
@@ -676,11 +667,22 @@ value_buffers = [b.address for b in dictionary.dictionary.buffers() if b is not 
                 .collect();
             let batch = calc_flow::Batch::table(pair, calc_flow::BatchMetadata::default()).unwrap();
             super::append_batch_to_python(py, "out", &batch, &records).unwrap();
+            let table = batch.table_payload().unwrap();
+            let exported = crate::arrow_compat::export_table_with_cache(
+                py,
+                &crate::arrow_compat::OutputSchemaCache::default(),
+                "out",
+                table.schema(),
+                table.batches(),
+            )
+            .unwrap();
+            locals.set_item("table", exported).unwrap();
             drop(batch);
             locals.set_item("outputs", records).unwrap();
             let check = cr#"del inputs, pair, ordered, rich, dictionary, indices
 gc.collect()
 assert original() is None, "source RecordBatch still has an owner"
+assert table.schema.equals(schema, check_metadata=True) and table.num_rows == 6
 normal, empty, zero_columns, zero_rows, first, second = outputs
 assert [row.schema.field(0).type.ordered for row in (first, second)] == [False, True]
 assert normal.schema.equals(schema, check_metadata=True)

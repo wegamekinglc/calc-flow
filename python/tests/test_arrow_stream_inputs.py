@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import threading
 import weakref
 from datetime import timedelta
 
@@ -9,6 +10,7 @@ import pyarrow as pa
 import pytest
 
 import calc_flow as cf
+from calc_flow import _native
 from calc_flow._stream_inputs import _IterableSource
 
 
@@ -430,6 +432,10 @@ def test_materialized_input_is_bounded_when_consumer_stops_and_cancelled() -> No
             await asyncio.sleep(0.05)
             status = results.job.status()
             assert sum(item["data_batches"] for item in status["sources"].values()) < 20
+            # The caller has consumed one result and the queue can hold one more.
+            assert (
+                sum(item["delivered_batches"] for item in status["sinks"].values()) <= 2
+            )
         assert results.job.status()["state"] == "cancelled"
         assert results.job.status()["task_count"] == 0
         await results.aclose()
@@ -840,9 +846,40 @@ def test_materialized_stream_prefetch_queue_preserves_order_and_cancellation() -
     assert asyncio.run(run_early_stop()) == list(range(10))
 
 
-def test_native_result_queue_gc_reentrancy_and_concurrent_close() -> None:
-    from calc_flow import _native
+def test_result_queue_releases_cached_schema_on_caller_thread() -> None:
+    async def run() -> None:
+        queue = _native._ArrowResultQueue(1)
+        queue.export_table("out", cf.Batch.from_pyarrow(pa.table({"v": [1]})))
+        (schema,) = [
+            obj for obj in gc.get_referents(queue) if isinstance(obj, pa.Schema)
+        ]
+        released = []
+        reference = weakref.ref(
+            schema, lambda _: released.append(threading.get_ident())
+        )
+        del schema
+        await queue.close_async()
+        assert reference() is None
+        assert released == [threading.get_ident()]
 
+    asyncio.run(run())
+
+
+def _export_across_registry_change(
+    queue: _native._ArrowResultQueue, batch: cf.Batch, ext_type: pa.ExtensionType
+) -> pa.Table:
+    pa.unregister_extension_type(ext_type.extension_name)
+    try:
+        unregistered = queue.export_table("out", batch)
+        assert unregistered.schema.equals(
+            batch.to_pyarrow().schema, check_metadata=True
+        )
+    finally:
+        pa.register_extension_type(ext_type)
+    return queue.export_table("out", batch)
+
+
+def test_native_result_queue_gc_reentrancy_and_concurrent_close() -> None:
     ext_name = "calc_flow.test.gc_reentrant_queue_schema"
     gc_triggers = 0
 
@@ -904,10 +941,10 @@ def test_native_result_queue_gc_reentrancy_and_concurrent_close() -> None:
             second = queue.try_next_table()
             assert second is not None
             assert second[1].num_rows == 1
-            assert gc_triggers == triggers_after_first
-            exported = queue.export_table("out", batch)
+            assert second[1].schema.field("x").type == ext_type
+            exported = _export_across_registry_change(queue, batch, ext_type)
             assert exported.num_rows == 2
-            assert gc_triggers == triggers_after_first
+            assert exported.schema.field("x").type == ext_type
             # Cancel a pending read concurrently with close_async.
             pending = asyncio.ensure_future(queue.next_async())
             await asyncio.sleep(0)

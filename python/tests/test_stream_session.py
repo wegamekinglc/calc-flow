@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -541,8 +542,14 @@ def test_static_parameters_and_idle_timeouts_are_rejected() -> None:
 def test_operator_failure_raises_execution_error_then_fails_session() -> None:
     with _explicit_session() as session:
         session.push(_rows((0, "a", 0, 1.0)), watermark=_at(0))
+        assert any(
+            isinstance(obj, pa.Schema) for obj in gc.get_referents(session._native)
+        )
         with pytest.raises(cf.ExecutionError, match="late"):
             session.push(_rows((0, "a", 1, 2.0)))
+        assert not any(
+            isinstance(obj, pa.Schema) for obj in gc.get_referents(session._native)
+        )
         for call in (
             lambda: session.push(_rows((1, "a", 2, 3.0))),
             lambda: session.advance(_at(5)),
@@ -705,8 +712,6 @@ def test_datetime_micros_handles_utc_offsets_and_pre_epoch() -> None:
 
 
 def test_schema_cache_export_does_not_deadlock_on_gc_reentrancy() -> None:
-    import gc
-
     ext_name = "calc_flow.test.gc_reentrant_session_schema"
     gc_triggers = 0
 
@@ -747,12 +752,10 @@ def test_schema_cache_export_does_not_deadlock_on_gc_reentrancy() -> None:
             assert first.num_rows == 2
             assert first.schema.field("x").type == ext_type
             assert gc_triggers >= 1
-            triggers_after_first = gc_triggers
-            # Cache hit does not re-export schema through Python.
             second = session._push_table(input_id, table, output_id)
             assert second is not None
             assert second.num_rows == 2
-            assert gc_triggers == triggers_after_first
+            assert second.schema.field("x").type == ext_type
             assert session._finish_table(output_id) is None
         finally:
             session.close()

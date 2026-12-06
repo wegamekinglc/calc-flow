@@ -316,7 +316,7 @@ class StreamResults(Generic[T]):
         if sources and all(
             isinstance(binding.source, _ArrowSource) for binding in sources.values()
         ):
-            self._native_queue = _ArrowResultQueue(8)
+            self._native_queue = _ArrowResultQueue(1)
         sinks: dict[str, list[SinkBinding]] = {}
         for name, _ in self._request.program.outputs:
             sink = (
