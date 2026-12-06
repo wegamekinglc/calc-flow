@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::arrow_compat;
-use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator};
+use datafusion::arrow::record_batch::RecordBatch;
 use ndarray::{ArrayD, IxDyn};
 use num_complex::{Complex32, Complex64};
 use numpy::{Element, IntoPyArray};
@@ -415,13 +415,7 @@ impl PyBatch {
         let table = inner
             .table_payload()
             .map_err(|_| PyTypeError::new_err("array batches do not contain a PyArrow table"))?;
-        // Core TableBatch already validates schemas. Transfer one owned set of
-        // record clones instead of revalidating and cloning a PyTable again.
-        let records = table.batches().to_vec().into_iter().map(Ok);
-        arrow_compat::export_table(
-            py,
-            Box::new(RecordBatchIterator::new(records, table.schema().clone())),
-        )
+        arrow_compat::export_table(py, table.schema(), table.batches().to_vec())
     }
 
     #[getter]

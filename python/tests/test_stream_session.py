@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -541,8 +542,14 @@ def test_static_parameters_and_idle_timeouts_are_rejected() -> None:
 def test_operator_failure_raises_execution_error_then_fails_session() -> None:
     with _explicit_session() as session:
         session.push(_rows((0, "a", 0, 1.0)), watermark=_at(0))
+        assert any(
+            isinstance(obj, pa.Schema) for obj in gc.get_referents(session._native)
+        )
         with pytest.raises(cf.ExecutionError, match="late"):
             session.push(_rows((0, "a", 1, 2.0)))
+        assert not any(
+            isinstance(obj, pa.Schema) for obj in gc.get_referents(session._native)
+        )
         for call in (
             lambda: session.push(_rows((1, "a", 2, 3.0))),
             lambda: session.advance(_at(5)),
@@ -602,3 +609,155 @@ def test_empty_program_results_copy_declared_tables_without_physical_lookups() -
             table_output=False,
         )
         assert list(manual._result({})) == list(second)
+
+
+def test_single_output_session_direct_table_path_handles_fallback_and_errors() -> None:
+    import numpy as np
+
+    schema = pa.schema(
+        [
+            pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+            pa.field("symbol", pa.string(), nullable=False),
+            pa.field("sequence", pa.uint64(), nullable=False),
+            pa.field("price", pa.float64(), nullable=False),
+        ]
+    )
+    source = cf.table_input(
+        "quotes",
+        schema=schema,
+        entity_by=("symbol",),
+        event_time="ts",
+        sequence_by=("sequence",),
+    )
+    out_expr = source.select(
+        "ts",
+        "symbol",
+        "price",
+        avg=cf.ts.mean(source["price"], window=cf.rows(2)),
+    )
+    program = Program("single", mode="stream", outputs={"signal": out_expr})
+
+    def make_table(
+        ts: int, seq: int, price: float, *, extra_meta: bool = False
+    ) -> pa.Table:
+        s = schema.with_metadata({b"origin": b"caller"}) if extra_meta else schema
+        return pa.table(
+            {
+                "ts": pa.array([_at(ts)], type=pa.timestamp("us", tz="UTC")),
+                "symbol": pa.array(["S0"], type=pa.string()),
+                "sequence": pa.array([seq], type=pa.uint64()),
+                "price": pa.array([price], type=pa.float64()),
+            },
+            schema=s,
+        )
+
+    with program.session(
+        config=CONFIG, watermarks={"quotes": cf.SourceProvidedWatermarks()}
+    ) as session:
+        assert session._use_single_table
+        # Array Batch rejected with exact TypeError message.
+        arr_batch = cf.Batch.from_array(np.array([1.0]), backend="numpy")
+        with pytest.raises(
+            TypeError,
+            match=r"session\.inputs\.quotes: expected table input, got array Batch",
+        ):
+            session.push({"quotes": arr_batch})
+        # Push without a watermark buffers the row and returns an empty table.
+        first = session.push({"quotes": cf.Batch.from_pyarrow(make_table(10, 0, 2.0))})
+        assert first["signal"].num_rows == 0
+        # Advance closes row via _advance_table.
+        closed = session.advance({"quotes": _at(10)})
+        assert closed["signal"]["avg"].to_pylist() == [2.0]
+        assert closed["signal"].schema.equals(
+            first["signal"].schema, check_metadata=True
+        )
+        # Push Batch with caller schema metadata exercises normalization fallback.
+        second = session.push(
+            {"quotes": cf.Batch.from_pyarrow(make_table(11, 1, 4.0, extra_meta=True))},
+            watermark=cf.Watermark(_at(11)),
+        )
+        assert second["signal"]["avg"].to_pylist() == [3.0]
+        # Push mismatched schema Batch raises ValueError without failing session.
+        wrong = cf.Batch.from_pyarrow(pa.table({"other": [1]}))
+        with pytest.raises(ValueError, match=r"session\.inputs\.quotes\.schema"):
+            session.push({"quotes": wrong})
+        # Session stays usable after rejected input and finishes via _finish_table.
+        third = session.push(
+            {"quotes": make_table(12, 2, 6.0)},
+            watermark=cf.Watermark(_at(12)),
+        )
+        assert third["signal"]["avg"].to_pylist() == [5.0]
+        ended = session.finish()
+        assert ended["signal"].num_rows == 0
+
+
+def test_datetime_micros_handles_utc_offsets_and_pre_epoch() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from calc_flow.runtime import _datetime_micros
+
+    assert _datetime_micros(datetime(1970, 1, 1, tzinfo=timezone.utc)) == 0
+    assert (
+        _datetime_micros(
+            datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+        )
+        == -1
+    )
+    utc_dt = datetime(2026, 12, 7, 1, 2, 3, 456789, tzinfo=timezone.utc)
+    plus8 = utc_dt.astimezone(timezone(timedelta(hours=8)))
+    minus530 = utc_dt.astimezone(timezone(timedelta(hours=-5, minutes=-30)))
+    expected = _datetime_micros(utc_dt)
+    assert _datetime_micros(plus8) == expected
+    assert _datetime_micros(minus530) == expected
+
+
+def test_schema_cache_export_does_not_deadlock_on_gc_reentrancy() -> None:
+    ext_name = "calc_flow.test.gc_reentrant_session_schema"
+    gc_triggers = 0
+
+    class GcReentrantInt64(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.int64(), ext_name)
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b"v1"
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, storage_type: pa.DataType, serialized: bytes
+        ) -> GcReentrantInt64:
+            nonlocal gc_triggers
+            gc_triggers += 1
+            gc.collect()
+            return cls()
+
+    pa.register_extension_type(GcReentrantInt64())
+    try:
+        ext_type = GcReentrantInt64()
+        arr = pa.ExtensionArray.from_storage(
+            ext_type, pa.array([1, 2], type=pa.int64())
+        )
+        table = pa.table({"x": arr})
+        plan = (
+            cf.PipelineBuilder("gc_reentrant")
+            .expression("keep", "", select=("x",))
+            .compile_stream()
+        )
+        session = _native._StreamSession(plan._inner, CONFIG._native(), {})
+        (input_id,) = session.input_ids
+        (output_id,) = session.output_ids
+        try:
+            first = session._push_table(input_id, table, output_id)
+            assert first is not None
+            assert first.num_rows == 2
+            assert first.schema.field("x").type == ext_type
+            assert gc_triggers >= 1
+            second = session._push_table(input_id, table, output_id)
+            assert second is not None
+            assert second.num_rows == 2
+            assert second.schema.field("x").type == ext_type
+            assert session._finish_table(output_id) is None
+        finally:
+            session.close()
+    finally:
+        pa.unregister_extension_type(ext_name)

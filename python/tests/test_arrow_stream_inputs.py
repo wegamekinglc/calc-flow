@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import threading
 import weakref
 from datetime import timedelta
 
@@ -9,6 +10,7 @@ import pyarrow as pa
 import pytest
 
 import calc_flow as cf
+from calc_flow import _native
 from calc_flow._stream_inputs import _IterableSource
 
 
@@ -430,6 +432,10 @@ def test_materialized_input_is_bounded_when_consumer_stops_and_cancelled() -> No
             await asyncio.sleep(0.05)
             status = results.job.status()
             assert sum(item["data_batches"] for item in status["sources"].values()) < 20
+            # The caller has consumed one result and the queue can hold one more.
+            assert (
+                sum(item["delivered_batches"] for item in status["sinks"].values()) <= 2
+            )
         assert results.job.status()["state"] == "cancelled"
         assert results.job.status()["task_count"] == 0
         await results.aclose()
@@ -810,3 +816,146 @@ def test_failed_materialized_stream_start_releases_foreign_buffer_owner(
     asyncio.run(run())
     gc.collect()
     assert reference() is None
+
+
+def test_materialized_stream_prefetch_queue_preserves_order_and_cancellation() -> None:
+    schema = pa.schema([pa.field("value", pa.int64(), nullable=False)])
+    data = pa.table({"value": list(range(32))}, schema=schema)
+    source = cf.table_input("events", schema=schema)
+    config = cf.StreamRuntimeConfig(edge_budget=cf.EdgeBudget(1, 1024))
+
+    async def run() -> list[pa.Table]:
+        async with source.stream(data, config=config) as results:
+            return [table async for table in results]
+
+    tables = asyncio.run(run())
+    assert len(tables) == 32
+    assert all(table.schema.equals(schema, check_metadata=True) for table in tables)
+    assert pa.concat_tables(tables)["value"].to_pylist() == list(range(32))
+
+    async def run_early_stop() -> list[int]:
+        collected: list[int] = []
+        async with source.stream(data, config=config) as results:
+            async for table in results:
+                collected.extend(table["value"].to_pylist())
+                if len(collected) == 10:
+                    break
+        assert results.job.status()["task_count"] == 0
+        return collected
+
+    assert asyncio.run(run_early_stop()) == list(range(10))
+
+
+def test_result_queue_releases_cached_schema_on_caller_thread() -> None:
+    async def run() -> None:
+        queue = _native._ArrowResultQueue(1)
+        queue.export_table("out", cf.Batch.from_pyarrow(pa.table({"v": [1]})))
+        (schema,) = [
+            obj for obj in gc.get_referents(queue) if isinstance(obj, pa.Schema)
+        ]
+        released = []
+        reference = weakref.ref(
+            schema, lambda _: released.append(threading.get_ident())
+        )
+        del schema
+        await queue.close_async()
+        assert reference() is None
+        assert released == [threading.get_ident()]
+
+    asyncio.run(run())
+
+
+def _export_across_registry_change(
+    queue: _native._ArrowResultQueue, batch: cf.Batch, ext_type: pa.ExtensionType
+) -> pa.Table:
+    pa.unregister_extension_type(ext_type.extension_name)
+    try:
+        unregistered = queue.export_table("out", batch)
+        assert unregistered.schema.equals(
+            batch.to_pyarrow().schema, check_metadata=True
+        )
+    finally:
+        pa.register_extension_type(ext_type)
+    return queue.export_table("out", batch)
+
+
+def test_native_result_queue_gc_reentrancy_and_concurrent_close() -> None:
+    ext_name = "calc_flow.test.gc_reentrant_queue_schema"
+    gc_triggers = 0
+
+    class GcReentrantInt64(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.int64(), ext_name)
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b"v1"
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, storage_type: pa.DataType, serialized: bytes
+        ) -> GcReentrantInt64:
+            nonlocal gc_triggers
+            gc_triggers += 1
+            gc.collect()
+            return cls()
+
+    pa.register_extension_type(GcReentrantInt64())
+    try:
+        ext_type = GcReentrantInt64()
+        arr = pa.ExtensionArray.from_storage(
+            ext_type, pa.array([10, 20], type=pa.int64())
+        )
+        data = pa.table({"x": arr})
+        batch = cf.Batch.from_pyarrow(data)
+        plan = (
+            cf.PipelineBuilder("gc_queue")
+            .expression("keep", "", select=("x",))
+            .compile_stream()
+        )
+
+        async def run() -> None:
+            queue = _native._ArrowResultQueue(4)
+            sink = _native._ArrowResultSink(queue, "out")
+            queue.seal()
+            runner = cf.StreamingRunner(
+                plan,
+                {
+                    "input": cf.SourceBinding.from_arrow(
+                        batch, budget=cf.EdgeBudget(1, 1024)
+                    )
+                },
+                {"output": [cf.SinkBinding.ordinary("sink", sink)]},
+                config=cf.StreamRuntimeConfig(checkpointing=False),
+            )
+            job = await runner.start_async()
+            outcome = await job.wait_async()
+            assert outcome.state == "completed"
+            first = queue.try_next_table()
+            assert first is not None
+            name, tbl = first
+            assert name == "out"
+            assert tbl.num_rows == 1
+            assert tbl.schema.field("x").type == ext_type
+            assert gc_triggers >= 1
+            triggers_after_first = gc_triggers
+            second = queue.try_next_table()
+            assert second is not None
+            assert second[1].num_rows == 1
+            assert second[1].schema.field("x").type == ext_type
+            exported = _export_across_registry_change(queue, batch, ext_type)
+            assert exported.num_rows == 2
+            assert exported.schema.field("x").type == ext_type
+            # Cancel a pending read concurrently with close_async.
+            pending = asyncio.ensure_future(queue.next_async())
+            await asyncio.sleep(0)
+            pending.cancel()
+            await queue.close_async()
+            await asyncio.gather(pending, return_exceptions=True)
+            # Post-close export still works without repopulating cache.
+            post_close = queue.export_table("out", batch)
+            assert post_close.num_rows == 2
+            assert gc_triggers > triggers_after_first
+
+        asyncio.run(run())
+    finally:
+        pa.unregister_extension_type(ext_name)

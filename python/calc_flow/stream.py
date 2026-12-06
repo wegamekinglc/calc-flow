@@ -459,11 +459,15 @@ class StreamResults(Generic[T]):
     async def _next_native_output(self) -> StreamOutput:
         queue = cast(_ArrowResultQueue, self._native_queue)
         waiter = cast(asyncio.Task[JobOutcome], self._waiter)
+        direct_table = isinstance(queue, _ArrowResultQueue)
         while True:
-            output = queue.try_next()
+            output = queue.try_next_table() if direct_table else queue.try_next()
             if output is not None:
-                name, batch = output
-                return StreamOutput(name, batch.to_pyarrow())
+                name, payload = output
+                return StreamOutput(
+                    name,
+                    cast(pa.Table, payload) if direct_table else payload.to_pyarrow(),
+                )
             if waiter.done():
                 await self.aclose()
                 raise StopAsyncIteration
@@ -481,7 +485,10 @@ class StreamResults(Generic[T]):
                 await self.aclose()
                 raise StopAsyncIteration
             name, batch = output
-            return StreamOutput(name, batch.to_pyarrow())
+            table = (
+                queue.export_table(name, batch) if direct_table else batch.to_pyarrow()
+            )
+            return StreamOutput(name, table)
 
     def _raise_failure(self, outcome: JobOutcome | None) -> None:
         if outcome is not None and outcome.state in ("failed", "recovery_required"):
