@@ -1,0 +1,48 @@
+{
+  "ta_lib_version": "0.8.4",
+  "source_revision": "88f4ea374afcdeca25134e888f6c5ed5dca4bcdc",
+  "extension_sha256": "0d0a7532cf7b6d60c45988517f34b164304144d4bf537ee3c35757eedbb46b6f",
+  "fixture_rows": 1024,
+  "entry_points": [
+    "direct",
+    "prepared"
+  ],
+  "focused_test_environments": [
+    {
+      "python": "3.13.9",
+      "numpy": "2.5.1",
+      "pyarrow": "24.0.0",
+      "passed": 35
+    },
+    {
+      "python": "3.9.25",
+      "numpy": "1.26.4",
+      "pyarrow": "12.0.1",
+      "passed": 35
+    }
+  ],
+  "golden": {
+    "MINMAXINDEX": {
+      "warmup_nulls_per_column": 29,
+      "columns": [
+        {
+          "values_verified": 995,
+          "sha256": "ddceee54acdbee72a7c4a27bc4bfc0a70c1478ab29dcfef4ca76b976d9197ebb"
+        },
+        {
+          "values_verified": 995,
+          "sha256": "17fd16385abdba9bbe4d8b58cd55a7db0248230c7c8af1bbce8910fc90850369"
+        }
+      ]
+    },
+    "CDLENGULFING": {
+      "warmup_nulls_per_column": 2,
+      "columns": [
+        {
+          "values_verified": 1022,
+          "sha256": "b8e70afa9d21077d3fcbca5dc46588320ac02e39a55aa42941af4ce54d29d59a"
+        }
+      ]
+    }
+  }
+}

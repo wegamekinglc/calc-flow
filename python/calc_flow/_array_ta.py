@@ -17,9 +17,12 @@ if TYPE_CHECKING:
     from calc_flow._native import (
         _PreparedBbands,
         _PreparedBop,
+        _PreparedCdlEngulfing,
         _PreparedMavp,
+        _PreparedMinMaxIndex,
         _PreparedSma,
         _PreparedStochRsi,
+        _PreparedSupertrend,
     )
 
 
@@ -29,6 +32,20 @@ class BbandsOutputs(NamedTuple):
     real_upper_band: NativeArray
     real_middle_band: NativeArray
     real_lower_band: NativeArray
+
+
+class MinMaxIndexOutputs(NamedTuple):
+    """Same-length Int32 input indices of the minimum and maximum."""
+
+    min_idx: NativeArray
+    max_idx: NativeArray
+
+
+class SupertrendOutputs(NamedTuple):
+    """Same-length Float64 band and signed Int32 direction."""
+
+    supertrend: NativeArray
+    trend: NativeArray
 
 
 def _limits(execution: ArrayExecutionOptions | None) -> tuple[int, int]:
@@ -137,9 +154,96 @@ class _Bbands:
         )
 
 
-bop = _Bop()
-sma = _Sma()
-bbands = _Bbands()
+class _MinMaxIndex:
+    def __call__(
+        self,
+        values: object,
+        /,
+        *,
+        time_period: int = 30,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> MinMaxIndexOutputs:
+        """Compute zero-based input indices of the latest window extrema."""
+        return self.prepare(time_period=time_period, execution=execution)(
+            asarray(values, copy=False)
+        )
+
+    def prepare(
+        self,
+        *,
+        time_period: int = 30,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> _PreparedMinMaxIndex:
+        """Validate the period and return a reusable native-array call."""
+        return _native._prepare_ta_minmaxindex(
+            _integer(time_period, "options.time_period"),
+            _limits(execution),
+            MinMaxIndexOutputs,
+        )
+
+
+class _CdlEngulfing:
+    def __call__(
+        self,
+        open: object,
+        high: object,
+        low: object,
+        close: object,
+        /,
+        *,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> NativeArray:
+        """Score the Engulfing Pattern for each bar in OHLC order."""
+        return self.prepare(execution=execution)(
+            asarray(open, copy=False),
+            asarray(high, copy=False),
+            asarray(low, copy=False),
+            asarray(close, copy=False),
+        )
+
+    def prepare(
+        self, *, execution: ArrayExecutionOptions | None = None
+    ) -> _PreparedCdlEngulfing:
+        """Return a reusable call that accepts native OHLC arrays."""
+        return _native._prepare_ta_cdlengulfing(_limits(execution))
+
+
+class _Supertrend:
+    # Preserve named TA parameters on the public callable.
+    def __call__(  # noqa: PLR0913
+        self,
+        high: object,
+        low: object,
+        close: object,
+        /,
+        *,
+        time_period: int = 10,
+        multiplier: float = 3.0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> SupertrendOutputs:
+        """Compute the trailing band and a signed direction for each HLC bar."""
+        return self.prepare(
+            time_period=time_period, multiplier=multiplier, execution=execution
+        )(
+            asarray(high, copy=False),
+            asarray(low, copy=False),
+            asarray(close, copy=False),
+        )
+
+    def prepare(
+        self,
+        *,
+        time_period: int = 10,
+        multiplier: float = 3.0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> _PreparedSupertrend:
+        """Return a reusable native HLC call with validated parameters."""
+        return _native._prepare_ta_supertrend(
+            _integer(time_period, "options.time_period"),
+            _real(multiplier, "options.multiplier"),
+            _limits(execution),
+            SupertrendOutputs,
+        )
 
 
 class StochRsiOutputs(NamedTuple):
@@ -238,5 +342,11 @@ class _StochRsi:
         )
 
 
+bop = _Bop()
+sma = _Sma()
+bbands = _Bbands()
+minmaxindex = _MinMaxIndex()
+cdlengulfing = _CdlEngulfing()
+supertrend = _Supertrend()
 mavp = _Mavp()
 stochrsi = _StochRsi()

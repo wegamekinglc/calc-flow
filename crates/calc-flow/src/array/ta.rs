@@ -22,11 +22,15 @@ use ta_lib::{Core, MAType, OutRange, RetCode};
 use super::{ArrayDType, ArrayExecutionOptions, FloatValues, NativeArray, invalid};
 use crate::{CalcFlowError, Result};
 
+mod integer;
 mod mavp;
 mod stochrsi;
+mod supertrend;
 
+pub use integer::{CdlEngulfing, MinMaxIndex, MinMaxIndexOutputs};
 pub use mavp::Mavp;
 pub use stochrsi::{StochRsi, StochRsiOutputs};
+pub use supertrend::{Supertrend, SupertrendOutputs};
 
 static CORE: LazyLock<Core> = LazyLock::new(Core::new);
 const MAX_BBANDS_WINDOW_VISITS: usize = 100_000_000;
@@ -348,13 +352,42 @@ fn preflight(
     columns: usize,
     execution: &ArrayExecutionOptions,
 ) -> Result<()> {
-    preflight_with_scratch(len, prefix, columns, execution, 0)
+    preflight_layout(len, prefix, columns, columns * size_of::<f64>(), execution)
+}
+
+fn preflight_layout(
+    len: usize,
+    prefix: usize,
+    columns: usize,
+    output_row_bytes: usize,
+    execution: &ArrayExecutionOptions,
+) -> Result<()> {
+    // Only kernels audited to use no scratch heap can use this preflight.
+    preflight_allocation(len, prefix, columns, output_row_bytes, execution, 0)
 }
 
 fn preflight_with_scratch(
     len: usize,
     prefix: usize,
     columns: usize,
+    execution: &ArrayExecutionOptions,
+    scratch_bytes: usize,
+) -> Result<()> {
+    preflight_allocation(
+        len,
+        prefix,
+        columns,
+        columns * size_of::<f64>(),
+        execution,
+        scratch_bytes,
+    )
+}
+
+fn preflight_allocation(
+    len: usize,
+    prefix: usize,
+    columns: usize,
+    output_row_bytes: usize,
     execution: &ArrayExecutionOptions,
     scratch_bytes: usize,
 ) -> Result<()> {
@@ -368,8 +401,8 @@ fn preflight_with_scratch(
         )
     })?;
     let bitmap_bytes = if prefix == 0 { 0 } else { len.div_ceil(8) };
-    let output_bytes = count
-        .checked_mul(size_of::<f64>())
+    let output_bytes = len
+        .checked_mul(output_row_bytes)
         .and_then(|values| values.checked_add(columns * size_of::<usize>()))
         .and_then(|values| values.checked_add(bitmap_bytes))
         .ok_or_else(|| invalid("outputs.output.bytes", "TA-Lib result size overflow"))?;

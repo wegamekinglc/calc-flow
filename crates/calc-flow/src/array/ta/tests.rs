@@ -1,6 +1,6 @@
 use datafusion::arrow::{
     array::{Float64Array, cast::AsArray},
-    datatypes::Float64Type,
+    datatypes::{Float64Type, Int32Type},
 };
 
 use super::*;
@@ -14,6 +14,14 @@ fn values(output: &NativeArray) -> Vec<Option<f64>> {
     output
         .as_arrow()
         .as_primitive::<Float64Type>()
+        .iter()
+        .collect()
+}
+
+fn integers(output: &NativeArray) -> Vec<Option<i32>> {
+    output
+        .as_arrow()
+        .as_primitive::<Int32Type>()
         .iter()
         .collect()
 }
@@ -123,6 +131,51 @@ fn prepared_indicators_reject_invalid_parameters_and_report_bad_row() {
             ))
     );
     assert!(preflight(Core::INDEX_MAX + 2, 0, 1, &limits).is_err());
+}
+
+#[test]
+fn minmaxindex_picks_the_latest_equal_extreme_and_can_reject_large_windows() {
+    let limits = ArrayExecutionOptions::default();
+    let plan = MinMaxIndex::new(3, limits).unwrap();
+    let prices = input(vec![4.0, -1.0, -1.0, 3.0, 3.0, 0.0]);
+    let outputs = plan.run(&prices).unwrap();
+    assert_eq!(
+        integers(&outputs.min_idx),
+        [None, None, Some(2), Some(2), Some(2), Some(5)]
+    );
+    assert_eq!(
+        integers(&outputs.max_idx),
+        [None, None, Some(0), Some(3), Some(4), Some(4)]
+    );
+    let plan = MinMaxIndex::new(10_000, limits).unwrap();
+    let large = input(vec![0.0; 15_000]);
+    assert!(plan.run(&large).is_err_and(|error| matches!(
+        error,
+        CalcFlowError::InvalidArgument { field, .. } if field == "options.minmaxindex.work"
+    )));
+}
+
+#[test]
+fn cdlengulfing_keeps_signed_pattern_scores() {
+    let plan = CdlEngulfing::new(ArrayExecutionOptions::default()).unwrap();
+    let open = input(vec![10.0, 10.0, 7.0, 15.0, 11.0, 12.0, 10.0]);
+    let high = input(vec![16.0; 7]);
+    let low = input(vec![5.0; 7]);
+    let close = input(vec![11.0, 8.0, 14.0, 6.0, 12.0, 10.0, 14.0]);
+    let scores = plan.run(&open, &high, &low, &close).unwrap();
+    assert_eq!(plan.lookback(), 2);
+    assert_eq!(
+        integers(&scores),
+        [
+            None,
+            None,
+            Some(100),
+            Some(-100),
+            Some(0),
+            Some(-80),
+            Some(80)
+        ]
+    );
 }
 
 #[test]

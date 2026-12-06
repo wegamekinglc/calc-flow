@@ -13,15 +13,44 @@ import pyarrow as pa
 from calc_flow import array
 
 CASES = {
-    "BOP": (0, ("Open", "High", "Low", "Close")),
-    "SMA": (29, ("inReal",)),
-    "BBANDS": (19, ("inReal",)),
+    "BOP": (0, ("float64",), ("Open", "High", "Low", "Close")),
+    "SMA": (29, ("float64",), ("inReal",)),
+    "BBANDS": (19, ("float64",) * 3, ("inReal",)),
+    "MINMAXINDEX": (29, ("int32", "int32"), ("inReal",)),
+    "CDLENGULFING": (2, ("int32",), ("Open", "High", "Low", "Close")),
+    "SUPERTREND": (10, ("float64", "int32"), ("High", "Low", "Close")),
 }
+PILOT = ("BOP", "SMA", "BBANDS")
 
 
-def run(root: Path) -> dict[str, dict[str, object]]:
+def check_columns(root, name, prefix, dtypes, output):
+    columns = (output,) if isinstance(output, array.NativeArray) else output
+    if len(columns) != len(dtypes):
+        raise AssertionError(f"{name} returned an unexpected column count")
+    checks = []
+    for index, native in enumerate(columns):
+        oracle = (root / "rust" / f"{name}.{index}.bin").read_bytes()
+        arrow = native.to_arrow()
+        if native.dtype != dtypes[index]:
+            raise AssertionError(f"{name} column {index} has unexpected dtype")
+        if arrow.slice(0, prefix).null_count != prefix:
+            raise AssertionError(f"{name} column {index} warmup validity mismatch")
+        actual = arrow.slice(prefix).to_numpy(zero_copy_only=True).tobytes()
+        if oracle != actual:
+            raise AssertionError(f"{name} column {index} differs from TA-Lib")
+        checks.append(
+            {
+                "values_verified": len(actual) // (arrow.type.bit_width // 8),
+                "sha256": hashlib.sha256(actual).hexdigest(),
+            }
+        )
+    return checks
+
+
+def run(root: Path, names: tuple[str, ...] | list[str]) -> dict[str, dict[str, object]]:
     evidence = {}
-    for name, (prefix, roles) in CASES.items():
+    for name in names:
+        prefix, dtypes, roles = CASES[name]
         call = getattr(array.ta, name.lower())
         inputs = []
         for role in roles:
@@ -29,28 +58,12 @@ def run(root: Path) -> dict[str, dict[str, object]]:
             prices = np.frombuffer(payload, dtype="<f8")
             inputs.append(array.from_arrow(pa.array(prices)))
         prepared = call.prepare()
+        if prepared.lookback != prefix:
+            raise AssertionError(f"{name} lookback differs from the TA-Lib catalog")
         outputs = call(*inputs), prepared(*inputs)
-        observed = []
-        for output in outputs:
-            columns = (output,) if isinstance(output, array.NativeArray) else output
-            column_checks = []
-            for index, native in enumerate(columns):
-                oracle = (root / "rust" / f"{name}.{index}.bin").read_bytes()
-                arrow = native.to_arrow()
-                if arrow.slice(0, prefix).null_count != prefix:
-                    raise AssertionError(
-                        f"{name} column {index} warmup validity mismatch"
-                    )
-                actual = arrow.slice(prefix).to_numpy(zero_copy_only=True).tobytes()
-                if oracle != actual:
-                    raise AssertionError(f"{name} column {index} differs from TA-Lib")
-                column_checks.append(
-                    {
-                        "values_verified": len(actual) // 8,
-                        "sha256": hashlib.sha256(actual).hexdigest(),
-                    }
-                )
-            observed.append(column_checks)
+        observed = [
+            check_columns(root, name, prefix, dtypes, output) for output in outputs
+        ]
         if observed[0] != observed[1]:
             raise AssertionError(f"{name} direct and prepared outputs disagree")
         evidence[name] = {"warmup_nulls_per_column": prefix, "columns": observed[0]}
@@ -60,5 +73,6 @@ def run(root: Path) -> dict[str, dict[str, object]]:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("catalog_dir", type=Path)
+    parser.add_argument("--names", nargs="+", choices=tuple(CASES), default=PILOT)
     args = parser.parse_args()
-    print(json.dumps(run(args.catalog_dir), indent=2))
+    print(json.dumps(run(args.catalog_dir, args.names), indent=2))

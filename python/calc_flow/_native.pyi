@@ -8,7 +8,12 @@ from typing import Literal, Protocol, TypedDict, final
 import pyarrow as pa
 from typing_extensions import Never, TypeAlias
 
-from calc_flow._array_ta import BbandsOutputs, StochRsiOutputs
+from calc_flow._array_ta import (
+    BbandsOutputs,
+    MinMaxIndexOutputs,
+    StochRsiOutputs,
+    SupertrendOutputs,
+)
 from calc_flow.symbolic.query_analysis import QueryAnalysis
 
 def _union_all_queries(query: str, aliases: list[str]) -> str: ...
@@ -113,6 +118,37 @@ class _PreparedBbands:
     def __call__(self, values: NativeArray, /) -> BbandsOutputs: ...
 
 @final
+class _PreparedMinMaxIndex:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(self, values: NativeArray, /) -> MinMaxIndexOutputs: ...
+
+@final
+class _PreparedCdlEngulfing:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(
+        self,
+        open: NativeArray,
+        high: NativeArray,
+        low: NativeArray,
+        close: NativeArray,
+        /,
+    ) -> NativeArray: ...
+
+@final
+class _PreparedSupertrend:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(
+        self,
+        high: NativeArray,
+        low: NativeArray,
+        close: NativeArray,
+        /,
+    ) -> SupertrendOutputs: ...
+
+@final
 class _PreparedMavp:
     @property
     def lookback(self) -> int: ...
@@ -134,6 +170,12 @@ def _prepare_ta_stochrsi(
     execution: tuple[int, int],
     result_type: type[StochRsiOutputs],
 ) -> _PreparedStochRsi: ...
+def _prepare_ta_minmaxindex(
+    time_period: int,
+    execution: tuple[int, int],
+    result_type: type[MinMaxIndexOutputs],
+) -> _PreparedMinMaxIndex: ...
+def _prepare_ta_cdlengulfing(execution: tuple[int, int]) -> _PreparedCdlEngulfing: ...
 def _prepare_ta_bop(execution: tuple[int, int]) -> _PreparedBop: ...
 def _prepare_ta_sma(time_period: int, execution: tuple[int, int]) -> _PreparedSma: ...
 def _prepare_ta_bbands(
@@ -143,6 +185,12 @@ def _prepare_ta_bbands(
     execution: tuple[int, int],
     result_type: type[BbandsOutputs],
 ) -> _PreparedBbands: ...
+def _prepare_ta_supertrend(
+    time_period: int,
+    multiplier: float,
+    execution: tuple[int, int],
+    result_type: type[SupertrendOutputs],
+) -> _PreparedSupertrend: ...
 def _native_array_from_bytes(
     values: bytes, dtype: str, shape: list[int]
 ) -> NativeArray: ...

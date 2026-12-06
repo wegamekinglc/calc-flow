@@ -1,0 +1,49 @@
+{
+  "c_library_sha256": "9b4a4beac928db212586fdd1d1cc9fd48f5d51e4f1ace944642c170abba42232",
+  "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "physical_input_addresses_match_native": true,
+  "rows": 1024,
+  "fixtures": [
+    "a9d730990fda708a3d8c956264fa5183b9047c167bdb6e748dc2185f1190cdff",
+    "5630e3cfb6eb836be31efd0852c71597db00fb354ba29c2a1952a710dc8076e9",
+    "69d5676d74cad208f239cf5a34363f397c862987e5414c2b082ff7d1b19f0d61"
+  ],
+  "cases": [
+    {
+      "period": 10,
+      "multiplier": 3.0,
+      "count": 1014,
+      "lookback": 10,
+      "direction_counts": {
+        "-1": 706,
+        "1": 308
+      },
+      "line_sha256": "19a63fd8bca22c41914d578927f886d867509a1b0cd36bc7637b75527d3e8527",
+      "trend_sha256": "a9a27f525b15cbd40bd711fdb60c5f0a28865d05a80512a726f8b4cfd628443f"
+    },
+    {
+      "period": 2,
+      "multiplier": 1.0,
+      "count": 1022,
+      "lookback": 2,
+      "direction_counts": {
+        "-1": 456,
+        "1": 566
+      },
+      "line_sha256": "a93976b54018e54ccd305168294e67a431a730ea8ccf28e5168cbf4d4db93023",
+      "trend_sha256": "16b6688d5d02e0485db72e57af43be55898dc0a33e39c7d289c991fcabcc3c6d"
+    },
+    {
+      "period": 21,
+      "multiplier": 0.0,
+      "count": 1003,
+      "lookback": 21,
+      "direction_counts": {
+        "-1": 438,
+        "1": 565
+      },
+      "line_sha256": "481df60adb2bda5d6be3c524e1a176cbb7394cc0a21ec88f9a04ef76c8dcef2f",
+      "trend_sha256": "2e49ef806eb22df6cc9d54652ed108fda7a3cb01b76ff5f7942587b39f5180bc"
+    }
+  ]
+}
