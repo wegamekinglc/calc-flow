@@ -36,7 +36,7 @@ the dominant failure mode and refuse to cry wolf on single-run swings.
   uv sync --extra benchmark
   mkdir -p target/benchmark-results
   CALC_FLOW_BENCHMARK_SCALE="${scale:?select a benchmark scale}" JAX_PLATFORMS=cpu \
-    uv run --extra benchmark pytest benchmarks --benchmark-only \
+    uv run --extra benchmark pytest benchmarks -m "not stream_lifecycle" --benchmark-only \
     --benchmark-json="target/benchmark-results/$scale.json"
   ```
 - `docs/benchmark-suite.md`, `scripts/benchmark_suite/`, and

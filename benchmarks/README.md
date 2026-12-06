@@ -90,7 +90,7 @@ uv sync --extra benchmark
 mkdir -p target/benchmark-results
 CALC_FLOW_BENCHMARK_SCALE=overhead \
   JAX_PLATFORMS=cpu \
-  uv run --extra benchmark pytest benchmarks --benchmark-only \
+  uv run --extra benchmark pytest benchmarks -m "not stream_lifecycle" --benchmark-only \
   --benchmark-json=target/benchmark-results/overhead.json
 ```
 
@@ -571,7 +571,8 @@ Reproduce a recorded run with:
 mkdir -p target/benchmark-results
 CALC_FLOW_BENCHMARK_SCALE=standard \
   JAX_PLATFORMS=cpu \
-  uv run --extra benchmark pytest benchmarks/test_symbolic_baseline.py -q --benchmark-only \
+  uv run --extra benchmark pytest benchmarks/test_symbolic_baseline.py \
+  -m "not stream_lifecycle" -q --benchmark-only \
   --benchmark-json=target/benchmark-results/symbolic.json
 ```
 

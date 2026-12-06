@@ -49,7 +49,7 @@ editors or validating stored declarations:
 | NumPy/JAX matrix          | yes               | exact supported shape        | one static `weights` parameter and one allowlisted matmul             |
 | event `window`            | yes               | batch/stream with aggregates | fixed UTC tumbling/hopping; stateless table work on either side       |
 | native table-array bridge | yes               | batch and stream             | row-preserving work; at most one static-RHS matmul per table stage    |
-| native array outputs      | yes               | batch or sequence session    | array/table roots in batch, one ordered native vector in a session    |
+| native array outputs      | yes               | batch only                   | array/table roots in batch; `ArrayExpr.session` for one sequence      |
 | NumPy/JAX array outputs   | yes               | no                           | use the existing supported table attachment                           |
 
 `Program.analyze` reports `unsupported_type` for stateful operands outside
@@ -133,10 +133,10 @@ the analysis proves:
   `state cross_section, duration(60000000)`-style facts; and
 - stream safety: temporal and cross-section inputs need an event-time column
   with entity and sequence keys; event windows require an exact supported
-  timestamp field without that ordering metadata. Program stream outputs must
-  be tables. For a standalone native array, use `ArrayExpr.collect_array` for
-  batch results or a [native array session](python-api.md#native-array-sessions)
-  for an admitted sequence.
+  timestamp field without that ordering metadata. A native array output in a
+  stream-mode Program reports `unsupported_mode`. Use `ArrayExpr.collect_array`
+  for batch results. For ordered pushes, open a
+  [native array session](python-api.md#native-array-sessions) on a supported sequence.
   Existing NumPy/JAX stream-mode array outputs carrying row-axis lineage are
   reported as unbounded state.
 

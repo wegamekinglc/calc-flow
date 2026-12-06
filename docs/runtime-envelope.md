@@ -840,9 +840,12 @@ Rolling, Expression, Union, and native array-sequence nodes. This includes
 rolling RSI, ATR and MACD and rolling late side outputs. Static inputs and
 ExactlyOnce outputs are outside the admitted set. Python table sessions accept
 and emit Arrow tables. A [native array session](python-api.md#native-array-sessions)
-accepts one floating vector per push and returns an aligned Float64 vector. Rejections are `InvalidArgument` values at
-the `session.*` field paths listed in the
-[Rust reference](rust-api.md#caller-driven-stream-sessions).
+accepts one floating vector per push and returns an aligned Float64 vector.
+Before compiling the plan, Python raises `ValueError` for an unsupported
+sequence declaration. For example, `source.session(runtime=runtime)` raises
+this error when `source` is a bare `array_input`. Rust plan admission reports
+unsupported graphs as `InvalidArgument` at the `session.*` field paths listed
+in the [Rust reference](rust-api.md#caller-driven-stream-sessions).
 
 **Scheduling.** A call first validates its input: input ID, batch kind and
 exact schema, input envelope budget, watermark, `Ordered` event time, and the

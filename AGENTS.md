@@ -80,7 +80,7 @@ Run informational benchmarks with:
 ```bash
 CALC_FLOW_BENCHMARK_SCALE=overhead \
   JAX_PLATFORMS=cpu \
-  uv run --extra benchmark pytest benchmarks --benchmark-only
+  uv run --extra benchmark pytest benchmarks -m "not stream_lifecycle" --benchmark-only
 ```
 
 ## Git conventions
