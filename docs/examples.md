@@ -15,7 +15,7 @@ named Python examples to their native equivalents.
 
 ## Calculate a finite dataset
 
-Read the [batch guide](batch-guide.md) while running 01 and 09 to compose and
+Read the [batch guide](table-engine/batch-guide.md) while running 01 and 09 to compose and
 filter order expressions with `cf.compute`, collect named outputs, and build
 reusable financial features. The
 [DataFusion quickstart notebook](../examples/notebooks/datafusion_quickstart.ipynb)
@@ -31,7 +31,7 @@ and a following column expression, then
 for reusable `pipe` functions around SQL. The checked final values are
 `doubled=[140, 216, 72]` and `net=[18.0, 27.0]`, respectively.
 Example 32 also runs a
-[replacement aggregate](streaming-guide.md#restricted-replacement-aggregates)
+[replacement aggregate](table-engine/streaming-guide.md#restricted-replacement-aggregates)
 with an explicit state budget and checks successive results of 1 and 6.
 Example 03 covers explicit typed UDF registration. Runtime contributors can pair
 Rust's `01_datafusion_pipeline` with `02_sql_join` for the same order datasets and
@@ -46,13 +46,15 @@ matches in both modes.
 
 ## Calculate with arrays
 
-Read the [array guide](array-guide.md) while running 06 → 07 → 11: center a
+Read the [array guide](array-engine/guide.md) while running 06 → 07 → 11: center a
 NumPy array, multiply Arrow columns by NumPy/JAX weights, then reuse static
 weights in a symbolic batch or continuous program.
 For built-in native arrays, run [native_arrays.py](../examples/native_arrays.py),
 [native_matrices.py](../examples/native_matrices.py), and
 [native_macd.py](../examples/native_macd.py). They cover synchronous array
 operations, packed matrices, and the shared MACD recurrence.
+Run [native_prepared_graph.py](../examples/native_prepared_graph.py) for graph
+reuse, typed multi-output indicators and an Arrow buffer identity check.
 
 ## Consume a stateful pipeline
 
@@ -61,10 +63,10 @@ batches synchronously from your own code. It pushes ordered rows through a
 two-row rolling mean, uses an explicit watermark to close the first push, and
 calls `finish()` for the last row. It then checkpoints a durable session at
 epoch 1, reopens it, and checks that `finish()` returns the same buffered
-quote's mean of 13.5. See [stream sessions](python-api.md#stream-sessions)
+quote's mean of 13.5. See [stream sessions](table-engine/python-api.md#stream-sessions)
 for setup and ownership.
 
-Read the [first-stream tutorial](streaming-guide.md#first-python-continuous-job)
+Read the [first-stream tutorial](table-engine/streaming-guide.md#first-python-continuous-job)
 while running [33_streaming_pipeline.py](../examples/33_streaming_pipeline.py).
 It composes a price delta, a mean of that delta, and SQL projection, using one
 native job across input batches. Its source stays open while the first three
@@ -74,7 +76,7 @@ Program and consume named events. Both use `async with` and `async for`, require
 no external service, and run without checkpoint storage.
 
 Event-time iterables default to nondecreasing arrival times and native watermarks.
-Use an explicit [watermark policy](streaming-guide.md#watermark-policies) for
+Use an explicit [watermark policy](table-engine/streaming-guide.md#watermark-policies) for
 disorder or source-provided progress. Async iterables have no replay; use explicit
 sinks and a stable checkpoint root for durable recovery.
 
@@ -82,18 +84,18 @@ Run [03_registered_udf.py](../examples/03_registered_udf.py) with `--native`
 to migrate a checked Int64 absolute-value callback to a DataFusion SQL
 projection in an owned stream. It checks `magnitude=[100, None, 0, 250]`
 without Python scalar UDF registration. See the
-[Int64 migration guide](streaming-guide.md#migrate-a-checked-int64-absolute-value-callback).
+[Int64 migration guide](table-engine/streaming-guide.md#migrate-a-checked-int64-absolute-value-callback).
 
 Run [26_late_side_output.py](../examples/26_late_side_output.py) for paired
 normal/late outputs of one rolling stage. A single Program iterator checks
 `normal=[20.0]` and `late=[10.0]` using explicit source watermarks; the
 checks also run under `python -O`. Read
-[late-row routing](streaming-guide.md#route-late-rows) for schemas, physical
+[late-row routing](table-engine/streaming-guide.md#route-late-rows) for schemas, physical
 bindings, and the separate durable-recovery contract.
 
 ## Operate a recoverable stream
 
-Read the [streaming guide](streaming-guide.md) while running 04 → 08 → 10:
+Read the [streaming guide](table-engine/streaming-guide.md) while running 04 → 08 → 10:
 own a source/sink lifecycle, recover a completed stream, then restore a
 multi-stage rolling calculation from a checkpoint taken during processing.
 Examples 04 and 08 use blocking runner calls. Example 10 coordinates a
@@ -103,7 +105,7 @@ traits and watermark-driven tumbling windows.
 
 The native [late-output file recovery example](../crates/calc-flow-connectors/examples/late_output_recovery.rs)
 checks both output directories across an empty late epoch, a durable cut, and
-terminal restart. Its [three-phase commands](streaming-guide.md#run-the-file-recovery-example)
+terminal restart. Its [three-phase commands](table-engine/streaming-guide.md#run-the-file-recovery-example)
 use the same new persistent root across separate processes.
 
 Those examples use local application-owned connectors and temporary state
@@ -117,7 +119,7 @@ filter rows, then write and verify Parquet results. No external service is
 needed; the default wheel includes the file connector.
 
 Choose a transport from the
-[complete read/write inventory](connectors/README.md). Kafka, PostgreSQL,
+[complete read/write inventory](table-engine/connectors/README.md). Kafka, PostgreSQL,
 MySQL, ClickHouse, HTTP, and WebSocket each have a source example, and Kafka
 adds protobuf and custom-decoder source examples; every transport supporting
 writes also has a sink example. HTTP, WebSocket, and the protobuf and custom
@@ -125,7 +127,7 @@ Kafka payload formats are source-only. The connector guides include optional
 native build features, service/data preparation, environment variables, and
 commands for each script.
 
-The [fixed-schema WebSocket to NDJSON example](connectors/native-websocket-ndjson.md)
+The [fixed-schema WebSocket to NDJSON example](table-engine/connectors/native-websocket-ndjson.md)
 uses a data-only project with an exact source schema and an output pipe on
 Linux.
 
@@ -154,7 +156,7 @@ two-stream match followed by an ordered nested join. Consult the
 Run [35_stream_asof_join.py](../examples/35_stream_asof_join.py) for each
 trade's latest eligible historical quote. It checks that equal watermarks do
 not emit, then produces one matched price and one null after progress. Read the
-[ASOF guide](asof-join-guide.md) for strict types, tie ordering, and delivery limits.
+[ASOF guide](table-engine/asof-join-guide.md) for strict types, tie ordering, and delivery limits.
 
 ## Compare finite and bounded execution
 
@@ -166,4 +168,4 @@ across Batch and Streaming, then run
 [bounded_analytic_over.py](../examples/bounded_analytic_over.py) to compare
 complete finite input with one final result at stream EOF.
 
-Next: [batch calculations](batch-guide.md).
+Next: [batch calculations](table-engine/batch-guide.md).

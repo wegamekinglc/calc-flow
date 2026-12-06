@@ -10,31 +10,31 @@ owns table execution, state, and recovery.
 ## What you can do
 
 - Calculate columns with Python operators, select and filter rows, and collect
-  Arrow results: [batch guide](batch-guide.md).
+  Arrow results: [batch guide](table-engine/batch-guide.md).
 - Mix read-only DataFusion SQL with column expressions and reusable Python
-  functions in one pipeline: [SQL pipelines](batch-guide.md#compose-sql-and-python-pipelines)
-  and [named SQL joins](batch-guide.md#named-inputs-and-sql-joins).
+  functions in one pipeline: [SQL pipelines](table-engine/batch-guide.md#compose-sql-and-python-pipelines)
+  and [named SQL joins](table-engine/batch-guide.md#named-inputs-and-sql-joins).
 - Register typed scalar UDFs and explicitly selected NumPy/JAX array providers:
-  [batch guide](batch-guide.md#registered-scalar-functions) and
-  [array guide](array-guide.md).
+  [batch guide](table-engine/batch-guide.md#registered-scalar-functions) and
+  [array guide](array-engine/guide.md).
 - Compute rolling features, cross-section statistics, and bounded event-time
   joins: [expression workflows](symbolic-workflows.md).
 - Attach the latest historical value to each event with a bounded
-  [backward ASOF Join](asof-join-guide.md), preserving unmatched left rows.
+  [backward ASOF Join](table-engine/asof-join-guide.md), preserving unmatched left rows.
 - Iterate Arrow results from async sources with native state across batches:
-  [streaming guide](streaming-guide.md#first-python-continuous-job). Use explicit
+  [streaming guide](table-engine/streaming-guide.md#first-python-continuous-job). Use explicit
   sources, sinks, and managed checkpoints for durable recovery.
 - Route rolling/cross-section late input rows to a separate diagnostic table
-  with [`LateOutputs`](streaming-guide.md#route-late-rows), consuming both
+  with [`LateOutputs`](table-engine/streaming-guide.md#route-late-rows), consuming both
   branches through one Program.
 - Persist strict JSON/YAML projects and use registered file, Kafka, PostgreSQL,
   MySQL, ClickHouse, HTTP, or WebSocket connectors:
-  [projects](projects-guide.md) and [connectors](connectors/README.md).
+  [projects](projects-guide.md) and [connectors](table-engine/connectors/README.md).
 
 ## The basic vocabulary
 
 A `TableExpr` declares a table calculation; `t["price"]` selects a `ColumnExpr`.
-Both Python and Rust have [typed DataFrame and SQL relation interfaces](relational-frontends.md).
+Both Python and Rust have [typed DataFrame and SQL relation interfaces](table-engine/relational-frontends.md).
 Python arithmetic, comparisons, and `&`, `|`, `~` compose expressions.
 `with_columns`, `select`, and `filter` return new declarations without changing
 inputs. `sql` adds a read-only query to that same graph. `pipe` applies a
@@ -92,14 +92,16 @@ Use `cf.table_input(name, schema=...)` and
 `cf.Program(name, mode="batch", outputs={...})`
 for reusable declarations, named outputs, analysis, or project export.
 Temporal calculations declare entity, event-time, and sequence keys on
-`table_input`; see [temporal ordering](python-api.md#temporal-ordering).
+`table_input`; see [temporal ordering](table-engine/python-api.md#temporal-ordering).
 `TableExpr.collect` returns one Arrow table; `Program.collect` returns tables by
 logical output name. Async forms use the same calculation and cancellation
-contract. A native `ArrayExpr.collect_array` separately returns one NativeArray
-from array or table/SQL roots, using an explicitly registered runtime. It is a
-blocking batch method; Table stream mappings accept NativeArray values only for
-static parameters. See [batch calculations](batch-guide.md) and
-[native arrays](python-api.md#native-arrayexpr-declarations-and-collection).
+contract. The array engine has blocking batch entry points that use an
+explicitly registered runtime. `ArrayExpr.collect_array` returns one
+`NativeArray` from native array or table/SQL roots. A pure array batch
+`Program` can reuse a compiled graph via `prepare_arrays` or collect named
+native results via `collect_arrays`. Table stream mappings accept native
+arrays for static parameters. See [batch calculations](table-engine/batch-guide.md)
+and the [array engine](array-engine/README.md).
 
 Pass `options=cf.RunOptions(...)` when you need execution settings, DataFusion
 parallelism, stream tuning, watermarks, or a checkpoint directory. The same
@@ -116,7 +118,7 @@ events. Inputs bind by logical declaration name. Event-time iterables default
 to nondecreasing arrival times and watermarks that finalize earlier timestamps
 before EOF. Select `watermarks` for disorder or source-provided progress; inputs
 without event time need no progress configuration for stateless work. See the
-[streaming guide](streaming-guide.md#first-python-continuous-job).
+[streaming guide](table-engine/streaming-guide.md#first-python-continuous-job).
 
 Use `TableExpr.session()` or `Program.session()` when the application holds
 each batch and wants its results returned by the same synchronous call. A
@@ -128,10 +130,10 @@ complete epoch.
 A session accepts one dynamic input feeding rolling, row-local expression, and
 union stages. Existing `push`, `advance`, `finish`, and `close` calls may run
 inside an event loop; construction, restore, and `checkpoint()` reject one. See
-[stream sessions](python-api.md#stream-sessions). Rust exposes the same native
+[stream sessions](table-engine/python-api.md#stream-sessions). Rust exposes the same native
 durability through `StreamSession::new_with_checkpoints`, `restore`, and
 `checkpoint`; see
-[caller-driven stream sessions](rust-api.md#caller-driven-stream-sessions).
+[caller-driven stream sessions](table-engine/rust-api.md#caller-driven-stream-sessions).
 
 Convenience streams run without checkpoints by default.
 `RunOptions(stream=cf.StreamRuntimeConfig(checkpointing=True))` adds temporary
@@ -151,16 +153,16 @@ advanced graph, UDF, provider, and lifecycle controls. Rust crate APIs are docum
 
 DataFusion 56 executes table expressions and SQL. SQL nodes accept one
 read-only `SELECT` or CTE. Batch SQL supports multiple aliases and the native
-[`ASOF JOIN`](asof-join-guide.md#datafusion-asof-in-batch-sql). Streaming SQL
+[`ASOF JOIN`](table-engine/asof-join-guide.md#datafusion-asof-in-batch-sql). Streaming SQL
 accepts one alias for append SQL, or the exact-schema
-[UNION ALL subset](relational-frontends.md#same-schema-union). Ordinary aggregates and `GROUP BY` emit a
+[UNION ALL subset](table-engine/relational-frontends.md#same-schema-union). Ordinary aggregates and `GROUP BY` emit a
 full cumulative snapshot after each native batch by default. Eligible queries, including the supported
 grouped ordered `LAST_VALUE`, update compact state; other aggregate shapes
 retain input and rerun over its history. Other SQL evaluates each batch
 separately. `cf.changelog_sql` and `TableExpr.changelog_sql` explicitly select
 compact-only retract/upsert output for a single-alias stream aggregate. See
-[SQL stream boundaries](streaming-guide.md#stream-ownership-and-sql-boundaries)
-and [changelog aggregate output](streaming-guide.md#changelog-aggregate-output).
+[SQL stream boundaries](table-engine/streaming-guide.md#stream-ownership-and-sql-boundaries)
+and [changelog aggregate output](table-engine/streaming-guide.md#changelog-aggregate-output).
 SQL output has a new row lineage and does not inherit temporal ordering.
 Row-local expressions may follow append SQL; compute rolling features before
 a SQL stage.
@@ -176,8 +178,8 @@ delivered whole at snapshot ingress; sliced `SourceBinding.from_arrow` inputs
 are rejected there, but may feed upstream append aggregates. Outputs currently
 connect directly to sinks, and MVP ExactlyOnce is rejected. Durable recovery
 needs an explicit runner, replayable sources and a stable state root; ordinary
-iterables have no replay. See [snapshot SQL](streaming-guide.md#complete-replacement-snapshot-sql)
-and the [native account valuation example](streaming-guide.md#account-market-values).
+iterables have no replay. See [snapshot SQL](table-engine/streaming-guide.md#complete-replacement-snapshot-sql)
+and the [native account valuation example](table-engine/streaming-guide.md#account-market-values).
 
 Recursive CTEs and the `generate_series` and `range` table generators are
 rejected. Each DataFusion runtime accounts for its own memory reservations without
@@ -204,7 +206,7 @@ with the prior runtime and replay input into a new lineage when upgrading.
 Native ASOF checkpoints use their own layout/accounting version `12` and
 `arrow-columnar-60.2.0` encoding. Resume a layout `11` checkpoint with the
 previous runtime and replay input into a new lineage when upgrading.
-See [ASOF recovery](asof-join-guide.md#recovery-status-and-delivery).
+See [ASOF recovery](table-engine/asof-join-guide.md#recovery-status-and-delivery).
 
 Streaming delivery is checked per output against source, operator, and sink
 capabilities. Ordinary sinks can receive duplicates after recovery; exactly-once

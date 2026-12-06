@@ -414,9 +414,9 @@ class ArrayExpr(Expr[object]):
         *,
         axis: int | None = None,
         keepdims: bool = False,
-        skip_nulls: bool = False,
+        skip_nulls: bool = True,
     ) -> ArrayExpr:
-        """Declare an exact native sum over all positions or one axis."""
+        """Declare an exact native sum that skips nulls by default."""
         return _array_reduce(self, "sum", (axis, keepdims, skip_nulls))
 
     def mean(
@@ -424,9 +424,9 @@ class ArrayExpr(Expr[object]):
         *,
         axis: int | None = None,
         keepdims: bool = False,
-        skip_nulls: bool = False,
+        skip_nulls: bool = True,
     ) -> ArrayExpr:
-        """Declare an exact native mean over all positions or one axis."""
+        """Declare an exact native mean that skips nulls by default."""
         return _array_reduce(self, "mean", (axis, keepdims, skip_nulls))
 
     def min(
@@ -434,9 +434,9 @@ class ArrayExpr(Expr[object]):
         *,
         axis: int | None = None,
         keepdims: bool = False,
-        skip_nulls: bool = False,
+        skip_nulls: bool = True,
     ) -> ArrayExpr:
-        """Declare a native minimum over all positions or one axis."""
+        """Declare a native minimum in total order that skips nulls by default."""
         return _array_reduce(self, "min", (axis, keepdims, skip_nulls))
 
     def max(
@@ -444,9 +444,9 @@ class ArrayExpr(Expr[object]):
         *,
         axis: int | None = None,
         keepdims: bool = False,
-        skip_nulls: bool = False,
+        skip_nulls: bool = True,
     ) -> ArrayExpr:
-        """Declare a native maximum over all positions or one axis."""
+        """Declare a native maximum in total order that skips nulls by default."""
         return _array_reduce(self, "max", (axis, keepdims, skip_nulls))
 
     def var(
@@ -454,10 +454,10 @@ class ArrayExpr(Expr[object]):
         *,
         axis: int | None = None,
         keepdims: bool = False,
-        skip_nulls: bool = False,
+        skip_nulls: bool = True,
         ddof: Literal[0, 1] = 1,
     ) -> ArrayExpr:
-        """Declare a Float64 variance over all positions or one axis."""
+        """Declare a Float64 variance that skips nulls by default."""
         return _array_reduce(self, "var", (axis, keepdims, skip_nulls), ddof=ddof)
 
     def std(
@@ -465,10 +465,10 @@ class ArrayExpr(Expr[object]):
         *,
         axis: int | None = None,
         keepdims: bool = False,
-        skip_nulls: bool = False,
+        skip_nulls: bool = True,
         ddof: Literal[0, 1] = 1,
     ) -> ArrayExpr:
-        """Declare a Float64 standard deviation over all positions or one axis."""
+        """Declare a Float64 standard deviation that skips nulls by default."""
         return _array_reduce(self, "std", (axis, keepdims, skip_nulls), ddof=ddof)
 
     def __eq__(self, other: ArrayOperand, /) -> ArrayExpr:

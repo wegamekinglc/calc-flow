@@ -413,22 +413,22 @@ fn axis_reduction_reuses_null_nan_and_signed_zero_contracts() {
     )
     .unwrap();
     let options = array::ReductionOptions::default().with_axis(Some(1));
-    let result = array::reduce(input.view(), array::Reduction::Mean, options, &limits).unwrap();
-    assert_eq!(values(&result)[0], None);
-    assert_eq!(values(&result)[1].unwrap().to_bits(), 0x7ff8_0000_0000_0000);
     let result = array::reduce(
         input.view(),
         array::Reduction::Mean,
-        options.with_skip_nulls(true),
+        options.with_skip_nulls(false),
         &limits,
     )
     .unwrap();
+    assert_eq!(values(&result)[0], None);
+    assert_eq!(values(&result)[1].unwrap().to_bits(), 0x7ff8_0000_0000_0000);
+    let result = array::reduce(input.view(), array::Reduction::Mean, options, &limits).unwrap();
     assert_eq!(values(&result)[0], Some(2.0));
     assert_eq!(values(&result)[1].unwrap().to_bits(), 0x7ff8_0000_0000_0000);
 }
 
 #[test]
-fn reduction_axes_and_output_budgets_are_validated_without_changing_m1_defaults() {
+fn reduction_axes_and_output_budgets_are_validated() {
     let limits = ArrayExecutionOptions::default();
     let input = NativeArray::from_f64(vec![1.0; 6], vec![2, 3], None).unwrap();
     let options = array::ReductionOptions::default()

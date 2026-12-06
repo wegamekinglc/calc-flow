@@ -19,14 +19,24 @@ pub(super) fn reduction_requirements(
 
 /// Missing-value handling for native whole-array reductions.
 ///
-/// By default any null input makes the result null. Valid NaNs remain values
-/// and produce a canonical NaN, including when nulls are skipped.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Nulls are skipped by default. Use `with_skip_nulls(false)` to propagate
+/// any null input to its output lane. NaNs remain valid values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
 pub struct ReductionOptions {
     skip_nulls: bool,
     axis: Option<usize>,
     keepdims: bool,
+}
+
+impl Default for ReductionOptions {
+    fn default() -> Self {
+        Self {
+            skip_nulls: true,
+            axis: None,
+            keepdims: false,
+        }
+    }
 }
 
 impl ReductionOptions {
@@ -69,9 +79,9 @@ pub enum Reduction {
     Sum,
     /// Exact finite accumulation and division before float64 rounding.
     Mean,
-    /// Minimum, retaining input dtype and signed-zero rules.
+    /// Minimum by floating-point total order, retaining the input dtype.
     Min,
-    /// Maximum, retaining input dtype and signed-zero rules.
+    /// Maximum by floating-point total order, retaining the input dtype.
     Max,
     /// Float64 variance.
     Variance {
@@ -96,8 +106,8 @@ impl Reduction {
 
 /// Reduces all positions or one axis of a scalar, vector or packed matrix.
 ///
-/// Each lane preserves the exact sum/mean, canonical NaN, null and signed-zero
-/// contracts of the original whole-vector functions. Empty lanes are null.
+/// Each lane uses the whole-vector operation's numeric and null rules.
+/// Empty lanes are null.
 /// Variance and standard deviation return null for lanes with at most `ddof`
 /// valid values. An accepted NaN or infinity yields NaN for dispersion.
 ///
@@ -214,8 +224,9 @@ pub(super) fn mean_checked(
 
 /// Returns a minimum, preserving the input dtype; defaults produce a scalar.
 ///
-/// Valid NaNs propagate as a canonical NaN. Mixed signed zeros select negative
-/// zero; a single zero sign is preserved. Empty or unaccepted input is null.
+/// Floating-point total order puts negative NaNs below negative infinity and
+/// orders negative zero before positive zero. The selected value retains its
+/// bit pattern. Empty or unaccepted input is null.
 ///
 /// # Errors
 ///
@@ -246,8 +257,9 @@ pub(super) fn min_checked(
 
 /// Returns a maximum, preserving the input dtype; defaults produce a scalar.
 ///
-/// Valid NaNs propagate as a canonical NaN. Mixed signed zeros select positive
-/// zero; a single zero sign is preserved. Empty or unaccepted input is null.
+/// Floating-point total order puts positive NaNs above positive infinity and
+/// orders positive zero after negative zero. The selected value retains its
+/// bit pattern. Empty or unaccepted input is null.
 ///
 /// # Errors
 ///
@@ -278,16 +290,4 @@ pub(super) fn max_checked(
 
 pub(super) const fn exact_scratch_bytes() -> usize {
     exact::ExactSum::scratch_bytes()
-}
-
-fn better_extremum(next: f64, current: f64, maximum: bool) -> bool {
-    if current.is_nan() {
-        false
-    } else if next.is_nan() {
-        true
-    } else if maximum {
-        next.total_cmp(&current).is_gt()
-    } else {
-        next.total_cmp(&current).is_lt()
-    }
 }

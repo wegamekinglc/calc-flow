@@ -69,7 +69,7 @@ fn test_int32_comparisons_and_selection_preserve_nullability() {
             .as_primitive::<Int32Type>()
             .iter()
             .collect::<Vec<_>>(),
-        [Some(i32::MIN), None, Some(0)]
+        [Some(i32::MIN), Some(0), Some(0)]
     );
     assert!(matches!(
         array::neg(input.view(), &execution),

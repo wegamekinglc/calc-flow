@@ -5,7 +5,10 @@ use calc_flow::{
     ExternalOperatorSpec, JsonMap, Port, RunContext,
     array::{NativeArray, NativeArrayFactory},
 };
-use datafusion::arrow::array::{Float32Array, Float64Array};
+use datafusion::arrow::{
+    array::{Float32Array, Float64Array},
+    buffer::NullBuffer,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -100,6 +103,40 @@ async fn test_ir2_executes_matmul_transpose_reshape_and_axis_through_shared_kern
     ));
 }
 
+#[tokio::test]
+async fn test_persisted_reductions_with_omitted_skip_nulls_propagate_nulls() {
+    let input = NativeArray::from_f64(
+        vec![1.0, 0.0, 3.0],
+        vec![3],
+        Some(NullBuffer::from(vec![true, false, true])),
+    )
+    .unwrap();
+    let inputs = BTreeMap::from([("x".into(), batch(input))]);
+    for ir_version in [1, 2] {
+        let options = json!({
+            "ir_version": ir_version,
+            "inputs": [{"name": "x", "dtype": "float64", "shape": [3]}],
+            "nodes": [
+                {"id": "x", "op": "input", "name": "x"},
+                {"id": "default", "op": "reduce", "function": "sum", "input": "x"},
+                {"id": "skip", "op": "reduce", "function": "sum", "input": "x", "skip_nulls": true}
+            ],
+            "outputs": [
+                {"name": "default", "node": "default", "dtype": "float64", "shape": []},
+                {"name": "skip", "node": "skip", "dtype": "float64", "shape": []}
+            ]
+        });
+        let result = run_program(options, inputs.clone()).await.unwrap();
+        assert_eq!(native(&result["default"]).as_arrow().null_count(), 1);
+        let skipped = native(&result["skip"])
+            .as_arrow()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(skipped.iter().collect::<Vec<_>>(), [Some(4.0)]);
+    }
+}
+
 fn mapping(value: Value) -> JsonMap {
     serde_json::from_value(value).unwrap()
 }
@@ -161,7 +198,7 @@ async fn test_ir2_transpose_preflight_accounts_for_an_explicit_all_valid_bitmap(
     let input = NativeArray::from_f64(
         vec![1.0, 2.0, 3.0, 4.0],
         vec![2, 2],
-        Some(datafusion::arrow::buffer::NullBuffer::new_valid(4)),
+        Some(NullBuffer::new_valid(4)),
     )
     .unwrap();
     let inputs = BTreeMap::from([("x".into(), batch(input))]);

@@ -50,7 +50,7 @@ diagnostic internals; ordinary applications need no crate features. Transport
 implementations live in the separate `calc-flow-connectors` workspace crate.
 
 DataFrame and SQL declarations can be mixed in one graph and compiled for
-batch or streaming. See the [Rust relation guide](https://github.com/wegamekinglc/calc-flow/blob/main/docs/relational-frontends.md#rust)
+batch or streaming. See the [Rust relation guide](https://github.com/wegamekinglc/calc-flow/blob/main/docs/table-engine/relational-frontends.md#rust)
 and the independently runnable `32_sql_expression_pipeline` example.
 
 ## A first calculation

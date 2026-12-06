@@ -138,16 +138,24 @@ fn test_unary_math_and_nonfinite_arithmetic_keep_ieee_results_valid() {
         &abs(source.view(), &execution).unwrap(),
         &[Some(0.0), Some(4.0), Some(4.0)],
     );
-    let result = sqrt(source.view(), &execution).unwrap();
+    let bytes = 3 * size_of::<f64>() + size_of::<usize>();
+    assert_error_field(
+        sqrt(
+            source.view(),
+            &execution.with_max_allocation_bytes(bytes - 1),
+        ),
+        "outputs.output.bytes",
+    );
+    let result = sqrt(source.view(), &execution.with_max_allocation_bytes(bytes)).unwrap();
     let values = result
         .as_arrow()
         .as_any()
-        .downcast_ref::<Float32Array>()
+        .downcast_ref::<Float64Array>()
         .unwrap();
-    assert_eq!(values.value(0).to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(values.value(0).to_bits(), (-0.0_f64).to_bits());
     assert!(values.value(1).is_nan());
     assert!(values.is_valid(1));
-    assert_eq!(values.value(2).to_bits(), 2.0_f32.to_bits());
+    assert_eq!(values.value(2).to_bits(), 2.0_f64.to_bits());
 
     let zero = ArrayView::scalar_f64(Some(0.0));
     let one = ArrayView::scalar_f64(Some(1.0));
@@ -230,8 +238,8 @@ fn test_numeric_shape_dtype_and_exponent_rejections_precede_execution() {
 #[test]
 fn test_comparisons_keep_nan_values_valid_and_reject_boolean_numeric_coercion() {
     let execution = ArrayExecutionOptions::default();
-    let source =
-        NativeArray::from_f64(vec![f64::NAN, 1.0, -0.0, f64::INFINITY], vec![4], None).unwrap();
+    let nan = f64::from_bits(0x7ff8_0000_0000_0001);
+    let source = NativeArray::from_f64(vec![nan, 1.0, -0.0, f64::INFINITY], vec![4], None).unwrap();
     let one = ArrayView::scalar_f32(Some(1.0));
     assert_boolean(
         &equal(source.view(), one, &execution).unwrap(),
@@ -251,11 +259,11 @@ fn test_comparisons_keep_nan_values_valid_and_reject_boolean_numeric_coercion() 
     );
     assert_boolean(
         &greater(source.view(), one, &execution).unwrap(),
-        &[Some(false), Some(false), Some(false), Some(true)],
+        &[Some(true), Some(false), Some(false), Some(true)],
     );
     assert_boolean(
         &greater_equal(source.view(), one, &execution).unwrap(),
-        &[Some(false), Some(true), Some(false), Some(true)],
+        &[Some(true), Some(true), Some(false), Some(true)],
     );
     let boolean = ArrayView::scalar_boolean(Some(true));
     assert_boolean(&equal(boolean, boolean, &execution).unwrap(), &[Some(true)]);
@@ -389,7 +397,7 @@ fn test_where_selects_nullable_branches_with_numeric_promotion_and_scalar_broadc
     )
     .unwrap();
     assert_eq!(result.shape(), &[4]);
-    assert_f64(&result, &[Some(2.0), Some(-0.0), None, Some(-0.0)]);
+    assert_f64(&result, &[Some(2.0), Some(-0.0), Some(-0.0), Some(-0.0)]);
     let scalar = where_(
         ArrayView::scalar_boolean(Some(false)),
         ArrayView::scalar_f32(None),
@@ -402,7 +410,7 @@ fn test_where_selects_nullable_branches_with_numeric_promotion_and_scalar_broadc
     let null = where_(
         ArrayView::scalar_boolean(None),
         ArrayView::scalar_f64(Some(f64::NAN)),
-        ArrayView::scalar_f64(Some(3.0)),
+        ArrayView::scalar_f64(None),
         &execution,
     )
     .unwrap();
@@ -423,7 +431,10 @@ fn test_where_selects_nullable_branches_with_numeric_promotion_and_scalar_broadc
         &execution,
     )
     .unwrap();
-    assert_boolean(&boolean, &[Some(true), Some(false), None, Some(false)]);
+    assert_boolean(
+        &boolean,
+        &[Some(true), Some(false), Some(false), Some(false)],
+    );
 }
 
 #[test]

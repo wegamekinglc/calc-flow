@@ -21,7 +21,7 @@ session calls. The async examples cover event-loop integration, streaming
 iterators, and connector lifecycle coordination.
 
 Use [native_websocket_ndjson.py](native_websocket_ndjson.py) with the
-[fixed-schema WebSocket and NDJSON pipe project guide](../docs/connectors/native-websocket-ndjson.md)
+[fixed-schema WebSocket and NDJSON pipe project guide](../docs/table-engine/connectors/native-websocket-ndjson.md)
 to run a native transport pipeline on Linux.
 
 [`native_matrices.py`](native_matrices.py) demonstrates packed rank-2 multiplication,
@@ -37,6 +37,10 @@ shared recurrence.
 means, explicit scalar broadcasting, Boolean selection and scalar reduction.
 It requires no NumPy/JAX provider or optional array backend. Run it with
 `uv run --no-sync python examples/native_arrays.py` after installing the package.
+
+[`native_prepared_graph.py`](native_prepared_graph.py) binds two sets of prices
+to the same prepared plan. It checks shared Arrow values for a pass-through
+output, a Float64 band and Int32 maximum indices.
 
 ## Notebook
 
@@ -92,7 +96,7 @@ listed below also need no service. The twelve connector read/write examples in
 [the connector inventory](#connector-readwrite-examples) require prepared
 services and opt-in native connector features; the runner skips them unless
 passed `--include-services`. Default wheels include the native file connector.
-Follow [connector setup](../docs/connectors/README.md) to build additional native
+Follow [connector setup](../docs/table-engine/connectors/README.md) to build additional native
 features and prepare both source data and empty sink destinations before
 running them directly or enabling that flag. Example 14 also uses a temporary
 directory. For a constrained checkout, set `TMPDIR` on Linux or `TEMP` and `TMP` on Windows to
@@ -119,7 +123,7 @@ try {
 
 ## Paired batch and streaming examples
 
-The [SQL](sql/) and [streaming](streaming/) directories share Arrow fixtures
+The [SQL](sql) and [streaming](streaming) directories share Arrow fixtures
 and verify their results. The SQL directory shows finite batch collection,
 including both DataFrame and SQL declarations. Run either member of a pair
 from the repository root. The streaming examples drain through EOF. Grouped
@@ -148,57 +152,57 @@ For lifecycle-specific examples, see [02 SQL join](02_sql_join.py) and
    gross amounts with `cf.compute`, project columns, and filter small orders.
    Checks orders `A-100` / `A-102` with gross values `30` / `40`, then collects
    reusable `totals` and `quantities` logical outputs.
-   Guide: [batch calculations](../docs/batch-guide.md).
+   Guide: [batch calculations](../docs/table-engine/batch-guide.md).
 2. [02_sql_join.py](02_sql_join.py) — bind SQL aliases `o` and `f` to named
    table inputs `orders` and `fees`, then compose a column transform with `pipe`.
-   Checks `doubled=[140, 216, 72]` in order-ID order. Guide: [SQL joins](../docs/batch-guide.md#named-inputs-and-sql-joins).
+   Checks `doubled=[140, 216, 72]` in order-ID order. Guide: [SQL joins](../docs/table-engine/batch-guide.md#named-inputs-and-sql-joins).
 3. [03_registered_udf.py](03_registered_udf.py) — register and explicitly
    select a typed vectorized `double_amount` UDF. Checks totals
    `[200, 500, 800]`; prints registration metadata.
-   Guide: [scalar functions](../docs/batch-guide.md#registered-scalar-functions).
+   Guide: [scalar functions](../docs/table-engine/batch-guide.md#registered-scalar-functions).
    With `--native`, stream nullable Int64 values through DataFusion SQL `abs`
    and check `[100, None, 0, 250]` without Python scalar UDF registration.
-   See the [Int64 migration guide](../docs/streaming-guide.md#migrate-a-checked-int64-absolute-value-callback).
+   See the [Int64 migration guide](../docs/table-engine/streaming-guide.md#migrate-a-checked-int64-absolute-value-callback).
 4. [04_continuous_runtime.py](04_continuous_runtime.py) — start a runner and
    wait for completion synchronously. Its async source and sink callbacks use
    replay cursors and managed checkpoints. Checks lifecycle completion.
-   Guide: [continuous streaming](../docs/streaming-guide.md).
+   Guide: [continuous streaming](../docs/table-engine/streaming-guide.md).
 5. [05_async_execution.py](05_async_execution.py) — await `cf.compute_async` alongside
    an asyncio heartbeat with settings and a deadline. Checks totals `[3, 7]`.
-   Guide: [async execution](../docs/batch-guide.md#async-execution-and-deadlines).
+   Guide: [async execution](../docs/table-engine/batch-guide.md#async-execution-and-deadlines).
 6. [06_numpy_array.py](06_numpy_array.py) — register NumPy and center an array
    with `x - mean(x)`. Checks `[-2.25, -1.25, 0.75, 2.75]`.
-   Guide: [arrays](../docs/array-guide.md#center-an-array).
+   Guide: [arrays](../docs/array-engine/guide.md#center-an-array).
 7. [07_array_and_dataframe.py](07_array_and_dataframe.py) — multiply ordered
    Arrow columns by NumPy/JAX weights. Checks
    `[[6.0, 10.0], [2.0, 12.0], [8.0, 10.0]]`, shape, backend, and input
    immutability under ordinary execution and `python -O`.
-   Guide: [table matrices](../docs/array-guide.md#multiply-table-columns-by-weights).
+   Guide: [table matrices](../docs/array-engine/guide.md#multiply-table-columns-by-weights).
 8. [08_streaming_recovery.py](08_streaming_recovery.py) — run a completed
    lineage again from its checkpoint. Checks that ended sources stay closed
    and final output is not duplicated.
-   Guide: [recovery](../docs/streaming-guide.md#checkpoints-and-recovery).
+   Guide: [recovery](../docs/table-engine/streaming-guide.md#checkpoints-and-recovery).
 9. [09_symbolic_financial_features.py](09_symbolic_financial_features.py) —
    analyze and run momentum, Bollinger, RSI, EMA/MACD, and cross-section
    features composed by a reusable Python mapping function. Analyzes with a
    default runtime, prints explanation, and collects checked Arrow output.
-   Guide: [financial features](../docs/symbolic-workflows.md#compose-and-run-financial-features).
+   Guide: [financial features](../docs/table-engine/workflows.md#compose-and-run-financial-features).
 10. [10_symbolic_streaming_recovery.py](10_symbolic_streaming_recovery.py) —
     checkpoint a two-stage rolling program mid-stream, cancel, and resume.
     Checks restored values and terminal recovery without duplicate output.
-    Guide: [symbolic recovery](../docs/symbolic-workflows.md#run-continuously-and-recover).
+    Guide: [symbolic recovery](../docs/table-engine/workflows.md#run-continuously-and-recover).
 11. [11_symbolic_static_matrix.py](11_symbolic_static_matrix.py) — reuse an
     immutable NumPy weight matrix in batch and stream modes. Checks parity,
     provider failure, and one-time static placement.
-    Guide: [static matrices](../docs/array-guide.md#reuse-static-weights-in-batch-and-stream-modes).
+    Guide: [static matrices](../docs/array-engine/guide.md#reuse-static-weights-in-batch-and-stream-modes).
 12. [12_symbolic_stream_join.py](12_symbolic_stream_join.py) — match ordered
     authorization and payment streams with explicit time/state bounds. Checks
     results across independent batch segmentations.
-    Guide: [symbolic joins](../docs/symbolic-workflows.md#join-two-symbolic-streams).
+    Guide: [symbolic joins](../docs/table-engine/workflows.md#join-two-symbolic-streams).
 13. [13_symbolic_relational_dag.py](13_symbolic_relational_dag.py) — feed an
     ordered authorization/payment join into a settlement join. Checks nested
     join results.
-    Guide: [symbolic joins](../docs/symbolic-workflows.md#join-two-symbolic-streams).
+    Guide: [symbolic joins](../docs/table-engine/workflows.md#join-two-symbolic-streams).
 14. [14_project_persistence.py](14_project_persistence.py) — round-trip a
     `Program.to_project()` document through JSON, YAML, and a local file store
     using blocking methods. Execute its physical `input`/`output` bindings
@@ -216,15 +220,15 @@ preparation, environment variables, complete run commands, and delivery limits.
 
 | Connector and setup                                   | Read example                                               | Write example                                  |
 |-------------------------------------------------------|------------------------------------------------------------|------------------------------------------------|
-| [File](../docs/connectors/file.md)                    | [15_file_source.py](15_file_source.py)                     | Same script: Parquet sink                      |
-| [Kafka](../docs/connectors/kafka.md)                  | [16_kafka_source.py](16_kafka_source.py)                   | [22_kafka_sink.py](22_kafka_sink.py)           |
-| [Kafka](../docs/connectors/kafka.md) (protobuf)       | [27_kafka_protobuf_source.py](27_kafka_protobuf_source.py) | Source-only format                             |
-| [Kafka](../docs/connectors/kafka.md) (custom decoder) | [28_kafka_custom_decoder.py](28_kafka_custom_decoder.py)   | Source-only format                             |
-| [PostgreSQL](../docs/connectors/postgresql.md)        | [17_postgresql_source.py](17_postgresql_source.py)         | [23_postgresql_sink.py](23_postgresql_sink.py) |
-| [MySQL](../docs/connectors/mysql.md)                  | [18_mysql_source.py](18_mysql_source.py)                   | [24_mysql_sink.py](24_mysql_sink.py)           |
-| [ClickHouse](../docs/connectors/clickhouse.md)        | [19_clickhouse_source.py](19_clickhouse_source.py)         | [25_clickhouse_sink.py](25_clickhouse_sink.py) |
-| [HTTP](../docs/connectors/http.md)                    | [20_http_source.py](20_http_source.py)                     | Source-only connector                          |
-| [WebSocket](../docs/connectors/websocket.md)          | [21_websocket_source.py](21_websocket_source.py)           | Source-only connector                          |
+| [File](../docs/table-engine/connectors/file.md)                    | [15_file_source.py](15_file_source.py)                     | Same script: Parquet sink                      |
+| [Kafka](../docs/table-engine/connectors/kafka.md)                  | [16_kafka_source.py](16_kafka_source.py)                   | [22_kafka_sink.py](22_kafka_sink.py)           |
+| [Kafka](../docs/table-engine/connectors/kafka.md) (protobuf)       | [27_kafka_protobuf_source.py](27_kafka_protobuf_source.py) | Source-only format                             |
+| [Kafka](../docs/table-engine/connectors/kafka.md) (custom decoder) | [28_kafka_custom_decoder.py](28_kafka_custom_decoder.py)   | Source-only format                             |
+| [PostgreSQL](../docs/table-engine/connectors/postgresql.md)        | [17_postgresql_source.py](17_postgresql_source.py)         | [23_postgresql_sink.py](23_postgresql_sink.py) |
+| [MySQL](../docs/table-engine/connectors/mysql.md)                  | [18_mysql_source.py](18_mysql_source.py)                   | [24_mysql_sink.py](24_mysql_sink.py)           |
+| [ClickHouse](../docs/table-engine/connectors/clickhouse.md)        | [19_clickhouse_source.py](19_clickhouse_source.py)         | [25_clickhouse_sink.py](25_clickhouse_sink.py) |
+| [HTTP](../docs/table-engine/connectors/http.md)                    | [20_http_source.py](20_http_source.py)                     | Source-only connector                          |
+| [WebSocket](../docs/table-engine/connectors/websocket.md)          | [21_websocket_source.py](21_websocket_source.py)           | Source-only connector                          |
 
 `15_file_source.py` creates CSV, JSON Lines, and Parquet inputs and checks
 Parquet totals `[20.0, 60.0]` with exactly-once delivery for each format. It
@@ -264,37 +268,37 @@ example runner.
   A second Program feeds full aggregate snapshots into a replacement aggregate.
   It declares `latest_relation` updates, supplies `sql_replacement_state_budget`,
   and checks `value=1` followed by `value=6`.
-  Guides: [SQL pipelines](../docs/batch-guide.md#compose-sql-and-python-pipelines)
-  and [replacement aggregates](../docs/streaming-guide.md#restricted-replacement-aggregates).
+  Guides: [SQL pipelines](../docs/table-engine/batch-guide.md#compose-sql-and-python-pipelines)
+  and [replacement aggregates](../docs/table-engine/streaming-guide.md#restricted-replacement-aggregates).
 - [33_streaming_pipeline.py](33_streaming_pipeline.py) — retain native delta
   and nested rolling-mean state across two input batches, followed by SQL.
   The source stays open while `async for` receives `delta=[None, 2.0, 3.0]` and
   `mean_delta=[None, 2.0, 2.5]`. Exiting `async with` cancels the waiting source
   and awaits job cleanup; the latest timestamp remains buffered.
-  Guide: [first stream](../docs/streaming-guide.md#first-python-continuous-job).
+  Guide: [first stream](../docs/table-engine/streaming-guide.md#first-python-continuous-job).
 - [34_streaming_outputs.py](34_streaming_outputs.py) — branch a Program and
   consume independent `StreamOutput` events by name. Checks
   `double=[2, 4, 6]` and `large=[2, 3]` without assuming cross-output order.
-  Guide: [named outputs](../docs/streaming-guide.md#named-streaming-outputs).
+  Guide: [named outputs](../docs/table-engine/streaming-guide.md#named-streaming-outputs).
 - [35_stream_asof_join.py](35_stream_asof_join.py) — attach the latest quote
   within ten microseconds to each trade. Checks no output while both
   watermarks equal 105, then `quote__price=[10.2, None]` after they advance to
   122. Uses explicit source watermarks and runs without checkpoints; no external
   service or durable iterable replay is required.
-  Guide: [bounded backward ASOF Join](../docs/asof-join-guide.md).
+  Guide: [bounded backward ASOF Join](../docs/table-engine/asof-join-guide.md).
 
 - [26_late_side_output.py](26_late_side_output.py) — consume both ports of one
   rolling stage through one owned Program iterator. Explicit source watermarks
   route `normal=[20.0]` and `late=[10.0]`; checks remain active under `python -O`.
   Runs without external services or checkpoints and cleans up its job.
-  Guide: [late-row routing](../docs/streaming-guide.md#route-late-rows).
+  Guide: [late-row routing](../docs/table-engine/streaming-guide.md#route-late-rows).
 
 - [29_sql_stream_switch.py](29_sql_stream_switch.py) — declare the aggregate SQL
   once in a `mode="batch"` program and use `for_mode("stream")` for streaming.
   Call `execute()` in both modes.
   Batch SQL returns `total=6`; streaming emits cumulative snapshots `total=1`,
   then `total=6`. The default runs both and checks their final result.
-  Guide: [SQL stream boundaries](../docs/streaming-guide.md#stream-ownership-and-sql-boundaries).
+  Guide: [SQL stream boundaries](../docs/table-engine/streaming-guide.md#stream-ownership-and-sql-boundaries).
 
 - [30_streaming_stock_positions.py](30_streaming_stock_positions.py) — filter
   real trades, sign buy/sell quantities, then use SQL `GROUP BY account, stock`
@@ -308,7 +312,7 @@ example runner.
   and also batched by 1,000.
   Override `--rows`, `--accounts`, `--stocks`, and `--batch-size` for smaller
   runs. No external service is needed.
-  Guide and input fields: [stock account positions](../docs/streaming-guide.md#stock-account-positions).
+  Guide and input fields: [stock account positions](../docs/table-engine/streaming-guide.md#stock-account-positions).
 
 - [31_streaming_account_market_values.py](31_streaming_account_market_values.py)
   — consume trade and quote streams through one owning streaming Program.
@@ -326,13 +330,13 @@ example runner.
   including data preparation, every live valuation, and stream cleanup.
   Override `--rows`, `--accounts`, `--stocks`, `--batch-size`, and `--quote-rows`
   for smaller runs. No external service is needed.
-  Guide and execution boundaries: [account market values](../docs/streaming-guide.md#account-market-values).
+  Guide and execution boundaries: [account market values](../docs/table-engine/streaming-guide.md#account-market-values).
 
 The [36_symbolic_event_window.py](36_symbolic_event_window.py)
 example computes grouped one-minute trade count, volume, low, high, and
 arithmetic average price. It checks native final output with explicit source
 watermarks and a `price_range` branch sharing the same window declaration.
-Guide: [symbolic event windows](../docs/symbolic-workflows.md#aggregate-event-time-windows).
+Guide: [symbolic event windows](../docs/table-engine/workflows.md#aggregate-event-time-windows).
 
 - [37_stream_session.py](37_stream_session.py) — push two ordered quote batches
   through a two-row `cf.ts.mean` on the calling thread. An explicit watermark
@@ -340,7 +344,7 @@ Guide: [symbolic event windows](../docs/symbolic-workflows.md#aggregate-event-ti
   empty table, then `finish()` emits `[13.5]`. The durable variant checkpoints
   the same buffered quote at epoch 1 and restores it from a temporary managed
   v4 lineage. The restored session also emits `[13.5]` at `finish()`.
-  Guide: [stream sessions](../docs/python-api.md#stream-sessions).
+  Guide: [stream sessions](../docs/table-engine/python-api.md#stream-sessions).
 
 ## Finite and bounded relations
 
@@ -392,7 +396,7 @@ either committed directory. Both routes request and prove exactly-once delivery;
 their commits do not promise simultaneous visibility across destinations.
 The default run removes its temporary root after settling all jobs.
 For separate-process recovery with a persistent root, follow the
-[three-phase commands](../docs/streaming-guide.md#run-the-file-recovery-example).
+[three-phase commands](../docs/table-engine/streaming-guide.md#run-the-file-recovery-example).
 The user-example runner includes this native example too.
 
 The [Rust inventory](../crates/calc-flow/examples/README.md) maps numbered and
@@ -405,7 +409,7 @@ updates a tracked artifact.
 JAX matrix results remain on the selected backend: there is
 no result-to-host round trip during operator execution. The example's later
 `.tolist()` call transfers values for checking and printing, outside operator
-execution. See [arrays and matrices](../docs/array-guide.md) for usage and
+execution. See [arrays and matrices](../docs/array-engine/guide.md) for usage and
 [symbolic compiler design](../docs/symbolic-design.md) for copy boundaries.
 
 Checks validate values and lifecycle behavior. Timings, IDs, diagnostic text,
@@ -423,4 +427,4 @@ discovers numbered Python files automatically and uses the same stems for Rust.
 Verify discovery with `python -m unittest scripts.test_run_examples`.
 List examples requiring external services in `SERVICE_PYTHON_EXAMPLES` in
 the runner so they require `--include-services`, and add their setup to
-[the connector instructions](../docs/connectors/README.md).
+[the connector instructions](../docs/table-engine/connectors/README.md).

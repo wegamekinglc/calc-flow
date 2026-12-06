@@ -1,4 +1,8 @@
-use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use datafusion::arrow::{
+    array::ArrowNativeTypeOp,
+    buffer::{BooleanBuffer, Buffer, NullBuffer},
+};
+use datafusion::common::float_semantics::normalize_float;
 
 use super::{ArrayDType, ArrayExecutionOptions, NativeArray, control, invalid};
 use crate::Result;
@@ -304,23 +308,19 @@ fn numeric_unary(
     input: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
-    mut operation32: impl FnMut(f32) -> f32,
+    operation32: Option<fn(f32) -> f32>,
     mut operation64: impl FnMut(f64) -> f64,
 ) -> Result<NativeArray> {
     let dtype = numeric_dtype(input, "inputs.input.dtype")?;
     let shape = resolve_shape(&[(input, "inputs.input.shape")])?;
-    match dtype {
-        ArrayDType::Float32 => {
-            primitive_output(shape, input.has_nulls(), execution, check, |index| {
-                input.number32(index).map(&mut operation32)
-            })
-        }
-        ArrayDType::Float64 => {
-            primitive_output(shape, input.has_nulls(), execution, check, |index| {
-                input.number64(index).map(&mut operation64)
-            })
-        }
-        ArrayDType::Boolean | ArrayDType::Int32 => unreachable!("floating dtype was validated"),
+    if let (ArrayDType::Float32, Some(operation32)) = (dtype, operation32) {
+        primitive_output(shape, input.has_nulls(), execution, check, |index| {
+            input.number32(index).map(operation32)
+        })
+    } else {
+        primitive_output(shape, input.has_nulls(), execution, check, |index| {
+            input.number64(index).map(&mut operation64)
+        })
     }
 }
 
@@ -448,35 +448,35 @@ unary!(
     neg,
     neg_checked,
     "Negates floating values, propagating nulls.",
-    |value| -value,
+    Some(|value| -value),
     |value| -value
 );
 unary!(
     abs,
     abs_checked,
     "Returns floating absolute values, propagating nulls.",
-    f32::abs,
+    Some(f32::abs),
     f64::abs
 );
 unary!(
     sqrt,
     sqrt_checked,
-    "Returns square roots; negative finite values yield valid NaNs.",
-    f32::sqrt,
+    "Returns Float64 square roots. Negative finite values yield valid NaNs.",
+    None,
     f64::sqrt
 );
 unary!(
     log,
     log_checked,
-    "Returns natural logarithms with valid IEEE special values.",
-    f32::ln,
+    "Returns Float64 natural logarithms with valid IEEE special values.",
+    None,
     f64::ln
 );
 unary!(
     exp,
     exp_checked,
-    "Returns exponentials with valid IEEE special values.",
-    f32::exp,
+    "Returns Float64 exponentials with valid IEEE special values.",
+    None,
     f64::exp
 );
 
@@ -577,28 +577,37 @@ fn compare(
     right: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
-    mut float_operation: impl FnMut(f64, f64) -> bool,
-    mut int_operation: impl FnMut(i32, i32) -> bool,
+    mut compare_f32: impl FnMut(f32, f32) -> bool,
+    mut compare_f64: impl FnMut(f64, f64) -> bool,
+    mut compare_integer: impl FnMut(i32, i32) -> bool,
 ) -> Result<NativeArray> {
-    let integer = left.dtype() == ArrayDType::Int32 && right.dtype() == ArrayDType::Int32;
-    if !integer {
-        numeric_promotion(left, right)?;
-    }
+    let dtype = if left.dtype() == ArrayDType::Int32 && right.dtype() == ArrayDType::Int32 {
+        ArrayDType::Int32
+    } else {
+        numeric_promotion(left, right)?
+    };
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
     let nullable = left.has_nulls() || right.has_nulls();
     let left = BroadcastView::new(left, shape);
     let right = BroadcastView::new(right, shape);
-    if integer {
-        boolean_output(shape, nullable, execution, check, |index| {
-            Some(int_operation(left.int32(index)?, right.int32(index)?))
-        })
-    } else {
-        boolean_output(shape, nullable, execution, check, |index| {
-            Some(float_operation(
-                left.number64(index)?,
-                right.number64(index)?,
+    match dtype {
+        ArrayDType::Int32 => boolean_output(shape, nullable, execution, check, |index| {
+            Some(compare_integer(left.int32(index)?, right.int32(index)?))
+        }),
+        // Match DataFusion comparisons without normalizing or widening the input buffers.
+        ArrayDType::Float32 => boolean_output(shape, nullable, execution, check, |index| {
+            Some(compare_f32(
+                normalize_float(left.number32(index)?),
+                normalize_float(right.number32(index)?),
             ))
-        })
+        }),
+        ArrayDType::Float64 => boolean_output(shape, nullable, execution, check, |index| {
+            Some(compare_f64(
+                normalize_float(left.number64(index)?),
+                normalize_float(right.number64(index)?),
+            ))
+        }),
+        ArrayDType::Boolean => unreachable!("numeric comparisons require numeric operands"),
     }
 }
 
@@ -621,45 +630,44 @@ fn boolean_binary(
 }
 
 macro_rules! ordered {
-    ($name:ident, $checked:ident, $operator:tt) => {
+    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident) => {
         #[doc = concat!("Compares floating or Int32 operands using `", stringify!($operator), "`, propagating nulls.")]
+        #[doc = "\nFloating comparisons use IEEE total order with signed zeros treated as equal."]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating or Int32 operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
         }
-        #[allow(clippy::float_cmp, reason = "The public contract requires exact IEEE equality.")]
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
-            compare(left, right, execution, check, |left, right| left $operator right, |left, right| left $operator right)
+            compare(left, right, execution, check, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
         }
     };
 }
 
-ordered!(less, less_checked, <);
-ordered!(less_equal, less_equal_checked, <=);
-ordered!(greater, greater_checked, >);
-ordered!(greater_equal, greater_equal_checked, >=);
+ordered!(less, less_checked, <, is_lt);
+ordered!(less_equal, less_equal_checked, <=, is_le);
+ordered!(greater, greater_checked, >, is_gt);
+ordered!(greater_equal, greater_equal_checked, >=, is_ge);
 
 macro_rules! equality {
-    ($name:ident, $checked:ident, $operator:tt) => {
+    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident) => {
         #[doc = concat!("Compares floating, Int32 or Boolean operands using `", stringify!($operator), "`, propagating nulls.")]
+        #[doc = "\nFloating comparisons use IEEE total order with signed zeros treated as equal."]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible operand types or shapes, or output limits."]
-        #[allow(clippy::float_cmp, reason = "The public contract requires exact IEEE equality.")]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             $checked(left, right, execution, &mut || Ok(()))
         }
-        #[allow(clippy::float_cmp, reason = "The public contract requires exact IEEE equality.")]
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
             if left.dtype() == ArrayDType::Boolean {
                 boolean_binary(left, right, execution, check, |left, right| Some(left? $operator right?))
             } else {
-                compare(left, right, execution, check, |left, right| left $operator right, |left, right| left $operator right)
+                compare(left, right, execution, check, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
             }
         }
     };
 }
 
-equality!(equal, equal_checked, ==);
-equality!(not_equal, not_equal_checked, !=);
+equality!(equal, equal_checked, ==, is_eq);
+equality!(not_equal, not_equal_checked, !=, is_ne);
 
 /// Negates Boolean values, propagating nulls.
 ///
@@ -757,10 +765,10 @@ fn select<'a, T>(
     index: usize,
     value: impl FnOnce(&BroadcastView<'a>, usize) -> Option<T>,
 ) -> Option<T> {
-    match condition {
-        Some(true) => value(&if_true, index),
-        Some(false) => value(&if_false, index),
-        None => None,
+    if condition == Some(true) {
+        value(&if_true, index)
+    } else {
+        value(&if_false, index)
     }
 }
 
@@ -776,14 +784,15 @@ fn selection_layout(
         (if_true, "if_true.shape"),
         (if_false, "if_false.shape"),
     ])?;
-    let nullable = condition.has_nulls() || if_true.has_nulls() || if_false.has_nulls();
+    let nullable = if_true.has_nulls() || if_false.has_nulls();
     Ok((dtype, shape, nullable))
 }
 
 /// Selects values using a Boolean condition and explicit scalar broadcasting.
 ///
-/// A null condition produces a null. Only the selected branch value is read;
-/// both branches participate in dtype, shape, and allocation validation.
+/// A false or null condition selects the false branch, as in SQL `CASE WHEN`.
+/// Only the selected branch value is read. Both branches participate in dtype,
+/// shape, and allocation validation.
 ///
 /// # Examples
 ///

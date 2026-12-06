@@ -34,7 +34,7 @@ struct LateRow {
 /// Stages one input envelope's late rows and bounded diagnostic chunks ahead
 /// of any emission: state, metrics, and output sequences advance only after
 /// `PreparedLateOutput::emit` succeeds, so a failed envelope leaves no
-/// partial late output. See docs/rust-api.md "Late-row policy contract".
+/// partial late output. See docs/table-engine/rust-api.md "Late-row policy contract".
 pub(crate) struct LateOutputPlan<'a> {
     input: &'a Batch,
     schema: SchemaRef,

@@ -12,7 +12,7 @@ def main() -> None:
     average = cfa.rolling_mean(values, window=2)
     threshold = cfa.from_arrow(pa.array([4.0]), shape=())
     zero = cfa.from_arrow(pa.array([0.0]), shape=())
-    result = cfa.where_(cfa.greater_equal(average, threshold), average, zero)
+    result = cfa.where(cfa.greater_equal(average, threshold), average, zero)
     exported = result.to_arrow()
     total = cfa.sum(result).to_arrow()[0].as_py()
     if exported.to_pylist() != [0.0, 0.0, 4.0, 6.0]:

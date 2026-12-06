@@ -120,6 +120,7 @@ from calc_flow._native_array import (
 )
 from calc_flow._native_array import transpose as transpose
 from calc_flow._native_array import var as var
+from calc_flow._native_array import where as where
 from calc_flow._native_array import (
     where_ as where_,
 )

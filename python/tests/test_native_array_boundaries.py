@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import struct
 from collections.abc import Callable
 
 import pyarrow as pa
@@ -17,6 +18,78 @@ def _runtime() -> cf.Runtime:
 
 def _values() -> cfa.NativeArray:
     return cfa.from_arrow(pa.array([2.0, None, 4.0]))
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected"), [("sum", 6.0), ("mean", 3.0), ("min", 2.0), ("max", 4.0)]
+)
+def test_native_reductions_share_table_default_null_handling(
+    operation: str, expected: float
+) -> None:
+    values = pa.array([2.0, None, 4.0])
+    table = cf.compute(
+        pa.table({"values": values}),
+        lambda source: source.aggregate(
+            {"out": getattr(source["values"], operation)()}
+        ),
+    )
+    assert table["out"].to_pylist() == [expected]
+    eager = getattr(cfa, operation)
+    array = cfa.from_arrow(values)
+    assert eager(array).to_arrow().to_pylist() == [expected]
+    assert eager(array, skip_nulls=False).to_arrow().to_pylist() == [None]
+
+    source = cf.array_input("values", dtype="float64", shape=(None,))
+    symbolic = getattr(source, operation)
+    runtime = _runtime()
+    for expression, result in [
+        (symbolic(), expected),
+        (symbolic(skip_nulls=False), None),
+    ]:
+        collected = expression.collect_array({"values": array}, runtime=runtime)
+        assert collected.to_arrow().to_pylist() == [result]
+
+
+@pytest.mark.parametrize(
+    ("values", "minimum", "maximum"),
+    [
+        (
+            (0x7FF8000000000011, 0x4000000000000000),
+            0x4000000000000000,
+            0x7FF8000000000011,
+        ),
+        (
+            (0xFFF8000000000022, 0x4000000000000000),
+            0xFFF8000000000022,
+            0x4000000000000000,
+        ),
+        (
+            (0x7FF0000000000011, 0xFFF0000000000022),
+            0xFFF0000000000022,
+            0x7FF0000000000011,
+        ),
+        ((0, 0x8000000000000000), 0x8000000000000000, 0),
+    ],
+)
+def test_native_extrema_share_table_float_ordering(
+    values: tuple[int, int], minimum: int, maximum: int
+) -> None:
+    arrow = pa.Array.from_buffers(
+        pa.float64(), 2, [None, pa.py_buffer(struct.pack("=QQ", *values))]
+    )
+    table = cf.compute(
+        pa.table({"values": arrow}),
+        lambda source: source.aggregate(
+            {"min": source["values"].min(), "max": source["values"].max()}
+        ),
+    )
+    array = cfa.from_arrow(arrow)
+    for name, expected in [("min", minimum), ("max", maximum)]:
+        assert (
+            struct.unpack_from("=Q", table[name].chunk(0).buffers()[1])[0] == expected
+        )
+        result = getattr(cfa, name)(array).to_arrow()
+        assert struct.unpack_from("=Q", result.buffers()[1])[0] == expected
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,11 @@
-use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use std::cmp::Ordering;
 
-use super::{Reduction, ReductionOptions, better_extremum, dispersion, exact::ExactSum};
+use datafusion::arrow::{
+    array::ArrowNativeTypeOp,
+    buffer::{BooleanBuffer, Buffer, NullBuffer},
+};
+
+use super::{Reduction, ReductionOptions, dispersion, exact::ExactSum};
 use crate::{
     Result,
     array::{
@@ -22,7 +27,9 @@ pub(in crate::array) fn reduce_checked(
     let plan = Lanes::new(input, options)?;
     match operation {
         Reduction::Sum | Reduction::Mean => {
-            execute::<Exact, f64>(input, plan, options, operation, execution, check)
+            execute::<Exact, f64>(input, plan, options, operation, execution, check, |index| {
+                input.number64(index)
+            })
         }
         Reduction::Min | Reduction::Max => {
             extremes(input, plan, options, operation, execution, check)
@@ -30,7 +37,7 @@ pub(in crate::array) fn reduce_checked(
         Reduction::Variance { .. } | Reduction::Stddev { .. } => {
             let read = |lane, work: &mut usize, check: Check<'_>| {
                 dispersion::collect(
-                    plan.values(input, lane),
+                    plan.indices(lane).map(|index| input.number64(index)),
                     options.skip_nulls(),
                     operation,
                     work,
@@ -96,7 +103,7 @@ fn descriptor_scratch(plan: Lanes, operation: Reduction, minimum: usize) -> usiz
     }
     match operation {
         Reduction::Sum | Reduction::Mean => Exact::SCRATCH,
-        Reduction::Min | Reduction::Max => Extremum::SCRATCH,
+        Reduction::Min | Reduction::Max => Extremum::<f64>::SCRATCH,
         Reduction::Variance { .. } | Reduction::Stddev { .. } => dispersion::SCRATCH_BYTES,
     }
 }
@@ -149,13 +156,9 @@ impl Lanes {
             || (self.covers_input(input) && !skip_nulls && input.has_nulls())
     }
 
-    fn values(
-        self,
-        input: ArrayView<'_>,
-        lane: usize,
-    ) -> impl Iterator<Item = Option<f64>> + Clone {
+    fn indices(self, lane: usize) -> impl Iterator<Item = usize> + Clone {
         let base = lane * self.base_stride;
-        (0..self.len).map(move |position| input.number64(base + position * self.stride))
+        (0..self.len).map(move |position| base + position * self.stride)
     }
 }
 
@@ -185,18 +188,18 @@ fn lane_layout(input: &[usize], elements: usize, axis: Option<usize>) -> (usize,
     }
 }
 
-trait State {
+trait State<T> {
     const SCRATCH: usize;
     fn new(mode: bool) -> Self;
-    fn push(&mut self, value: f64) -> Result<()>;
-    fn result(self) -> Option<f64>;
+    fn push(&mut self, value: T) -> Result<()>;
+    fn result(self) -> Option<T>;
 }
 
 struct Exact {
     total: ExactSum,
     average: bool,
 }
-impl State for Exact {
+impl State<f64> for Exact {
     const SCRATCH: usize = ExactSum::scratch_bytes();
     fn new(average: bool) -> Self {
         Self {
@@ -218,40 +221,37 @@ impl State for Exact {
     }
 }
 
-struct Extremum {
-    selected: Option<f64>,
-    maximum: bool,
+struct Extremum<T> {
+    selected: Option<T>,
+    order: Ordering,
 }
-impl State for Extremum {
+impl<T: ArrowNativeTypeOp> State<T> for Extremum<T> {
     const SCRATCH: usize = 0;
     fn new(maximum: bool) -> Self {
         Self {
             selected: None,
-            maximum,
+            order: if maximum {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            },
         }
     }
-    fn push(&mut self, value: f64) -> Result<()> {
+    fn push(&mut self, value: T) -> Result<()> {
         if self
             .selected
-            .is_none_or(|current| better_extremum(value, current, self.maximum))
+            .is_none_or(|current| value.compare(current) == self.order)
         {
             self.selected = Some(value);
         }
         Ok(())
     }
-    fn result(self) -> Option<f64> {
-        self.selected.map(|value| {
-            if value.is_nan() {
-                f64::from_bits(0x7ff8_0000_0000_0000)
-            } else {
-                value
-            }
-        })
+    fn result(self) -> Option<T> {
+        self.selected
     }
 }
 
 trait Output: Copy + Default {
-    fn number(value: f64) -> Self;
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -259,9 +259,6 @@ trait Output: Copy + Default {
     ) -> Result<NativeArray>;
 }
 impl Output for f64 {
-    fn number(value: f64) -> Self {
-        value
-    }
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -271,17 +268,6 @@ impl Output for f64 {
     }
 }
 impl Output for f32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Extrema select an original float32 value or a canonical NaN."
-    )]
-    fn number(value: f64) -> Self {
-        if value.is_nan() {
-            Self::from_bits(0x7fc0_0000)
-        } else {
-            value as Self
-        }
-    }
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -300,30 +286,43 @@ fn extremes(
     check: Check<'_>,
 ) -> Result<NativeArray> {
     match input.dtype() {
-        ArrayDType::Float32 => {
-            execute::<Extremum, f32>(input, plan, options, operation, execution, check)
-        }
-        ArrayDType::Float64 => {
-            execute::<Extremum, f64>(input, plan, options, operation, execution, check)
-        }
+        ArrayDType::Float32 => execute::<Extremum<f32>, f32>(
+            input,
+            plan,
+            options,
+            operation,
+            execution,
+            check,
+            |index| input.number32(index),
+        ),
+        ArrayDType::Float64 => execute::<Extremum<f64>, f64>(
+            input,
+            plan,
+            options,
+            operation,
+            execution,
+            check,
+            |index| input.number64(index),
+        ),
         ArrayDType::Boolean | ArrayDType::Int32 => {
             unreachable!("nonfloating reductions were rejected")
         }
     }
 }
 
-fn execute<S: State, O: Output>(
+fn execute<S: State<O>, O: Output>(
     input: ArrayView<'_>,
     plan: Lanes,
     options: ReductionOptions,
     operation: Reduction,
     execution: &ArrayExecutionOptions,
     check: Check<'_>,
+    read_value: impl Fn(usize) -> Option<O>,
 ) -> Result<NativeArray> {
     let mode = lane_mode(operation);
     let read = |lane, work: &mut usize, check: Check<'_>| {
-        collect::<S>(
-            plan.values(input, lane),
+        collect::<S, O>(
+            plan.indices(lane).map(&read_value),
             options.skip_nulls(),
             mode,
             work,
@@ -340,7 +339,7 @@ fn execute_lanes<O: Output>(
     operation: Reduction,
     execution: &ArrayExecutionOptions,
     check: Check<'_>,
-    mut read: impl FnMut(usize, &mut usize, Check<'_>) -> Result<Option<f64>>,
+    mut read: impl FnMut(usize, &mut usize, Check<'_>) -> Result<Option<O>>,
 ) -> Result<NativeArray> {
     let invalid = plan.all_invalid(input, options.skip_nulls(), minimum_samples(operation)?);
     let nullable = nullable_output(input, plan, invalid);
@@ -358,7 +357,7 @@ fn execute_lanes<O: Output>(
         } else {
             read(lane, &mut work, check)?
         };
-        output.push(value.map_or_else(O::default, O::number));
+        output.push(value.unwrap_or_default());
         validity.record(lane, value.is_some());
     }
     control::finish(
@@ -379,13 +378,13 @@ fn scratch_bytes(plan: Lanes, invalid: bool, predicted: usize) -> usize {
     }
 }
 
-fn collect<S: State>(
-    values: impl Iterator<Item = Option<f64>>,
+fn collect<S: State<T>, T>(
+    values: impl Iterator<Item = Option<T>>,
     skip_nulls: bool,
     mode: bool,
     work: &mut usize,
     check: Check<'_>,
-) -> Result<Option<f64>> {
+) -> Result<Option<T>> {
     let mut state = S::new(mode);
     let mut has_null = false;
     for value in values {

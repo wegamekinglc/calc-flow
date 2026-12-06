@@ -305,10 +305,15 @@ fn pointwise_dtype(kind: Kind, args: &[Descriptor]) -> Result<ArrayDType> {
     };
 
     match kind {
-        Neg | Abs | Sqrt | Log | Exp => args[0]
+        Neg | Abs => args[0]
             .dtype
             .is_float()
             .then_some(args[0].dtype)
+            .ok_or_else(incompatible_dtypes),
+        Sqrt | Log | Exp => args[0]
+            .dtype
+            .is_float()
+            .then_some(ArrayDType::Float64)
             .ok_or_else(incompatible_dtypes),
         LogicalNot | LogicalAnd | LogicalOr | LogicalXor => args
             .iter()

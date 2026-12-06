@@ -19,7 +19,7 @@ unreleased APIs.
 
 For examples and lifecycle detail, see the [executable example guide](examples.md),
 [Rust runtime reference](rust-api.md), [Python API](python-api.md), and
-[continuous streaming guide](streaming-guide.md).
+[continuous streaming guide](table-engine/streaming-guide.md).
 
 On this page:
 
@@ -55,7 +55,7 @@ Run the user examples that need no external service with
 `JAX_PLATFORMS=cpu uv run --no-sync python scripts/run_examples.py`.
 To include the service-backed connector read/write examples, prepare the
 optional native features, source data, and empty sink destinations from the
-[connector overview](connectors/README.md), then add `--include-services`.
+[connector overview](table-engine/connectors/README.md), then add `--include-services`.
 
 ## Python package
 
@@ -72,7 +72,7 @@ Arrow schema inferred from data.
 
 The inferred input has no ordering. Temporal calculations declare ordering on
 `table_input` and execute through `collect` or `collect_async`; see
-[temporal ordering](python-api.md#temporal-ordering).
+[temporal ordering](table-engine/python-api.md#temporal-ordering).
 
 `TableExpr` provides indexing, overloaded column operators, append-only
 `with_columns`, `select`, `filter`, `sql`, `changelog_sql`, `pipe`, collection,
@@ -90,7 +90,7 @@ modes; `for_mode` creates an independent declaration wrapper for another mode.
 Explicit opposite modes in `analyze` and `explain` provide diagnostics only;
 compilation, project export, and execution use the Program's mode.
 
-See the [Python contracts](python-api.md#compute-arrow-data) for exact
+See the [Python contracts](table-engine/python-api.md#compute-arrow-data) for exact
 signatures, supported schema/name restrictions, async ownership, independent
 collection state, streaming ownership, and logical versus physical bindings.
 
@@ -119,25 +119,26 @@ collection state, streaming ownership, and logical versus physical bindings.
 
 SQL schema planning reads declarations, not data. Batch SQL accepts multiple
 aliases; append stream SQL accepts one alias or the exact-schema
-[UNION ALL subset](relational-frontends.md#same-schema-union). Ordinary aggregates and `GROUP BY`
+[UNION ALL subset](table-engine/relational-frontends.md#same-schema-union). Ordinary aggregates and `GROUP BY`
 emit full cumulative snapshots after each batch by default. `changelog_sql`
 requires one compact single-alias stream aggregate and instead emits full-row
 retract/upsert changes with non-null Utf8 `_cf_op`; see
-[changelog aggregate output](streaming-guide.md#changelog-aggregate-output).
+[changelog aggregate output](table-engine/streaming-guide.md#changelog-aggregate-output).
 Eligible aggregate queries update compact state; unsupported shapes rerun over
 retained input unless compact execution is explicitly required. Other append
 SQL executes per batch. `snapshot_sql` supports multiple aliases, waits for all
 relations to initialize, then emits a complete result after each replacement.
 Its outputs currently connect directly to sinks and reject ExactlyOnce. See
-[snapshot SQL](streaming-guide.md#complete-replacement-snapshot-sql) for the
+[snapshot SQL](table-engine/streaming-guide.md#complete-replacement-snapshot-sql) for the
 whole-message, state-budget, and recovery contracts.
 SQL output does not inherit temporal ordering. Row-local expressions after
 ordinary `sql` stages and rolling before those stages are supported.
 A deterministic single-input row-local SQL stage can feed a fixed UTC event
 window when it passes through or renames the time column. `Program.collect`
-returns tables. Native array declarations have a separate blocking batch entry point:
-`ArrayExpr.collect_array(inputs, /, *, runtime, options=None, array_options=None)`
-returns one `NativeArray`; see [native collection](python-api.md#native-arrayexpr-declarations-and-collection).
+returns tables. The array engine has two blocking batch paths. For one
+native result, use [`ArrayExpr.collect_array`](array-engine/python-api.md#native-arrayexpr-declarations-and-collection).
+For named results from a pure native batch graph, use
+[`Program.prepare_arrays` or `Program.collect_arrays`](array-engine/python-api.md#prepared-native-array-graphs).
 
 `stream` requires `async with` and `async for`. It preserves state across batches
 and binds inputs by logical declaration name. Event-time iterables default to
@@ -150,8 +151,8 @@ streams default to checkpointing off. Set
 `options=RunOptions(stream=StreamRuntimeConfig(checkpointing=True))` or pass the
 same runtime config as `config=` for temporary checkpoints. Explicit bindings
 and managed state provide the separate durable-recovery path. Multi-output streams yield named
-events rather than synchronized dictionaries. See [Python contracts](python-api.md#streaming-results)
-and the [streaming guide](streaming-guide.md).
+events rather than synchronized dictionaries. See [Python contracts](table-engine/python-api.md#streaming-results)
+and the [streaming guide](table-engine/streaming-guide.md).
 
 `session` compiles once and returns a `StreamSession` whose `push`, `advance`,
 and `finish` run synchronously on the calling thread and return the emitted
@@ -165,8 +166,8 @@ Use `RunOptions(checkpoint_directory=path)` or pass a
 no queue backpressure. Existing `push`, `advance`, `finish`, and `close` calls
 may run inside an event loop; construction, restore, and checkpoint reject one,
 and checkpoint has no async alternative. Lifecycle errors raise `RuntimeError`.
-See [table sessions](python-api.md#stream-sessions). For an ordered native
-floating vector, [`ArrayExpr.session`](python-api.md#native-array-sessions)
+See [table sessions](table-engine/python-api.md#stream-sessions). For an ordered native
+floating vector, [`ArrayExpr.session`](array-engine/python-api.md#native-array-sessions)
 returns an `ArrayStreamSession` whose `push` returns a `NativeArray`.
 
 ### Bounded backward ASOF Join
@@ -177,8 +178,8 @@ in batch or stream mode with required `tolerance` and `limits` and optional
 are inherited from each operand. The result preserves every accepted left row
 and makes right fields nullable. In stream mode, final output waits for strict
 progress on both inputs. See the
-[Python entry points](python-api.md#bounded-backward-asof-join) and
-[ASOF contract](asof-join-guide.md).
+[Python entry points](table-engine/python-api.md#bounded-backward-asof-join) and
+[ASOF contract](table-engine/asof-join-guide.md).
 
 ### Batch
 
@@ -373,7 +374,7 @@ table allocation and one result; JAX permits one host staging buffer, one
 device table buffer, and one device result. JAX performs no result-to-host round trip during operator execution. These are execution ceilings, not
 end-to-end zero-copy claims. `symbolic_matrix@1` is the fused
 table-to-array-to-table provider described in the
-[symbolic matrix compilation guide](symbolic-api.md#symbolic-matrix-compilation).
+[symbolic matrix compilation guide](array-engine/expressions.md#symbolic-matrix-compilation).
 
 ### Projects and stores
 
@@ -386,16 +387,16 @@ or `"changelog"`. Omission and explicit `"snapshot"` are equivalent, and
 canonical serialization omits the default. `"changelog"` selects the compact
 single-alias stream aggregate protocol and is not a field on `snapshot_sql`
 nodes. The mode participates in node configuration and semantic identity. See
-[SQL aggregate output](projects-guide.md#sql-aggregate-output).
+[SQL aggregate output](table-engine/projects.md#sql-aggregate-output).
 
 Rolling and cross-section `LatePolicySpec` supports `side_output` in native
 stream projects, with `metrics_version: 1` and `schema_version: 1`. Its `late`
 diagnostic port has no watermark/idle progress, but participates in aligned
 checkpoints and recovery alongside normal output. Batch mode rejects this
 policy. The `error` object requires `scope: "envelope"`. See the
-[late-row policy contract](rust-api.md#late-row-policy-contract) for native
+[late-row policy contract](table-engine/rust-api.md#late-row-policy-contract) for native
 ports, routing, and recovery. Python selects this policy locally through
-[`with_late_output`](python-api.md#lateoutputs-and-local-late-policy);
+[`with_late_output`](table-engine/python-api.md#lateoutputs-and-local-late-policy);
 the global compilation argument continues to accept only error/drop.
 
 Project v3 carries an explicit batch or stream runtime. Stream documents bind
@@ -431,7 +432,7 @@ runner and returns a `StreamingJob`; use `trigger_checkpoint_async()`,
 Guarded blocking forms are available outside an event loop. Connector methods
 must be declared with `async def`. `static_inputs` supplies the immutable
 `Batch` side values a plan declares; see
-[static inputs](streaming-guide.md#static-inputs).
+[static inputs](table-engine/streaming-guide.md#static-inputs).
 
 Blocking `start()` owns a dedicated event-loop thread for the lifetime of its
 job. Blocking terminal calls execute on that loop, and async terminal calls
@@ -508,7 +509,7 @@ The `calc_flow` crate re-exports its supported public types from
 | Errors                | `CalcFlowError`, `Result<T>`                                                                                                                                                                        |
 
 `SqlAggregateOutputMode` is the crate-root SQL aggregate output selector; see
-[SQL operators](rust-api.md#sql-operators).
+[SQL operators](table-engine/rust-api.md#sql-operators).
 
 `compile_project` produces a `BatchExecutionPlan`. `compile_batch` and
 `compile_stream` are the Rust graph-compilation entry points. A
@@ -521,7 +522,7 @@ callers can also use `StreamSession::new_with_checkpoints` to start a fresh
 managed durable lineage, `StreamSession::restore` to resume the highest complete
 session epoch after validating lineage compatibility, and
 `StreamSession::checkpoint` to capture state synchronously; see
-[caller-driven stream sessions](rust-api.md#caller-driven-stream-sessions). Static array inspection uses `StaticArraySnapshot` and `StaticArrayValues`.
+[caller-driven stream sessions](table-engine/rust-api.md#caller-driven-stream-sessions). Static array inspection uses `StaticArraySnapshot` and `StaticArrayValues`.
 `Batch::static_array_snapshot()` is an explicit owned host-neutral copy for a
 latched static array: its backend, dtype, shape, optional full null bitmap, and
 compact scalar carrier are available through read-only accessors. The snapshot

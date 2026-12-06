@@ -37,7 +37,7 @@ Rust user-example list. Use `--surface python` or `--surface rust` to select
 one language. It skips the service-backed connector
 read/write examples by default and stops with the first failing program's exit
 code. Add `--include-services`
-only after the [connector setup](connectors/README.md) has prepared native
+only after the [connector setup](table-engine/connectors/README.md) has prepared native
 features, services, source data, and empty sink destinations.
 Schema exporters are separate tools because generation updates a tracked
 artifact. See [the example inventory](../examples/README.md).
@@ -126,8 +126,8 @@ passed them.
 
 ## Performance and releases
 
-Use the [benchmark suite](benchmark-suite.md), [SQL measurements](sql-datafusion-performance.md),
-and [warm-stream measurements](warm-stream-performance.md) for timing work.
+Use the [benchmark suite](benchmark-suite.md), [SQL measurements](table-engine/sql-datafusion-performance.md),
+and [warm-stream measurements](table-engine/warm-stream-performance.md) for timing work.
 Do not run benchmarks alongside builds or tests. Preserve raw failed and
 inconclusive results as well as successful ones.
 

@@ -489,3 +489,30 @@ def test_real_ir2_program_combines_matmul_and_axis_reduction() -> None:
     assert output.to_arrow().to_pylist() == [8.0, 18.0]
     assert values.to_arrow().to_pylist() == [1.0, 2.0, 3.0, 4.0]
     assert result.datafusion_metrics == []
+
+
+@pytest.mark.parametrize("operation", ["sqrt", "log", "exp"])
+def test_real_ir2_promotes_f32_transcendental_results(operation: str) -> None:
+    runtime = Runtime()
+    array_module.register_native(runtime)
+    program = {
+        "ir_version": 2,
+        "inputs": [{"name": "input", "dtype": "float32", "shape": [3]}],
+        "nodes": [
+            {"id": "x", "op": "input", "name": "input"},
+            {"id": "y", "op": "unary", "function": operation, "input": "x"},
+        ],
+        "outputs": [{"name": "output", "node": "y", "dtype": "float64", "shape": [3]}],
+    }
+    plan = (
+        PipelineBuilder("native-unary")
+        .external("calc", "native", "array_expr", "1", program)
+        .compile_batch(runtime)
+    )
+    values = array_module.from_arrow(pa.array([2.0, None, 90.0], type=pa.float32()))
+    batch = Batch.from_array(values, backend="native")
+    output = plan.execute({"input": batch}).outputs["output"].array
+
+    assert output.dtype == "float64"
+    expected = getattr(array_module, operation)(values).to_arrow()
+    assert output.to_arrow().equals(expected)

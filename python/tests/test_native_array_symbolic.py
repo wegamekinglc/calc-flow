@@ -967,7 +967,9 @@ def test_real_native_planning_binding_limits_utf8_bytes_before_json_parsing() ->
 
 
 def test_real_documented_native_array_collection_example(tmp_path: Path) -> None:
-    document = (Path(__file__).resolve().parents[2] / "docs/python-api.md").read_text()
+    document = (
+        Path(__file__).resolve().parents[2] / "docs/array-engine/python-api.md"
+    ).read_text()
     section = document.split("### Native ArrayExpr declarations and collection", 1)[1]
     snippet = section.split("```python\n", 1)[1].split("```", 1)[0]
     script = tmp_path / "native_array_collection.py"

@@ -9,6 +9,41 @@ import calc_flow as cf
 import calc_flow.array as cfa
 
 
+@pytest.mark.parametrize(
+    ("operation", "sql", "options", "expected"),
+    [
+        ("var", "var_samp", {}, 2.0),
+        ("std", "stddev_samp", {}, math.sqrt(2.0)),
+        ("var", "var_pop", {"ddof": 0}, 1.0),
+        ("std", "stddev_pop", {"ddof": 0}, 1.0),
+    ],
+)
+def test_dispersion_shares_table_default_null_handling(
+    operation: str, sql: str, options: dict[str, int], expected: float
+) -> None:
+    values = pa.array([2.0, None, 4.0])
+    table = cf.compute(
+        pa.table({"values": values}),
+        lambda source: source.sql(f"SELECT {sql}(values) AS out FROM input"),
+    )
+    assert table["out"].to_pylist() == pytest.approx([expected])
+    eager = getattr(cfa, operation)
+    array = cfa.from_arrow(values)
+    assert eager(array, **options).to_arrow().to_pylist() == pytest.approx([expected])
+    assert eager(array, skip_nulls=False, **options).to_arrow().to_pylist() == [None]
+
+    runtime = cf.Runtime()
+    cfa.register_native(runtime)
+    source = cf.array_input("values", dtype="float64", shape=(None,))
+    symbolic = getattr(source, operation)
+    actual = symbolic(**options).collect_array({"values": array}, runtime=runtime)
+    assert actual.to_arrow().to_pylist() == pytest.approx([expected])
+    propagated = symbolic(skip_nulls=False, **options).collect_array(
+        {"values": array}, runtime=runtime
+    )
+    assert propagated.to_arrow().to_pylist() == [None]
+
+
 def test_dispersion_uses_axis_keepdims_and_f64_output() -> None:
     values = cfa.from_arrow(
         pa.array([1.0, 4.0, 7.0, 3.0, 8.0, 13.0], type=pa.float32()),
@@ -31,13 +66,14 @@ def test_dispersion_distinguishes_null_nan_and_too_few_values() -> None:
         pa.array([1.0, None, 4.0, 2.0, 4.0, float("nan"), 5.0, float("inf")]),
         shape=(4, 2),
     )
-    result = cfa.var(values, axis=1, skip_nulls=True).to_arrow()
+    result = cfa.var(values, axis=1).to_arrow()
     assert result.to_pylist()[:2] == [None, 2.0]
     assert result.null_count == 1
     assert math.isnan(result[2].as_py()) and math.isnan(result[3].as_py())
 
-    assert cfa.std(values, axis=1, ddof=0).to_arrow()[0].as_py() is None
-    assert cfa.std(values, axis=1, ddof=0, skip_nulls=True).to_arrow()[0].as_py() == 0
+    propagated = cfa.std(values, axis=1, ddof=0, skip_nulls=False)
+    assert propagated.to_arrow()[0].as_py() is None
+    assert cfa.std(values, axis=1, ddof=0).to_arrow()[0].as_py() == 0
     empty = cfa.from_arrow(pa.array([], type=pa.float64()), shape=(0, 2))
     assert cfa.std(empty, axis=0).to_arrow().to_pylist() == [None, None]
 
