@@ -22,6 +22,12 @@ use ta_lib::{Core, MAType, OutRange, RetCode};
 use super::{ArrayDType, ArrayExecutionOptions, FloatValues, NativeArray, invalid};
 use crate::{CalcFlowError, Result};
 
+mod mavp;
+mod stochrsi;
+
+pub use mavp::Mavp;
+pub use stochrsi::{StochRsi, StochRsiOutputs};
+
 static CORE: LazyLock<Core> = LazyLock::new(Core::new);
 const MAX_BBANDS_WINDOW_VISITS: usize = 100_000_000;
 
@@ -293,8 +299,8 @@ impl<'a> Input<'a> {
         values[..first_null.unwrap_or(values.len())]
             .iter()
             .position(|value| !value.is_finite())
-            .map(|index| (index, "expected a finite price"))
-            .or_else(|| first_null.map(|index| (index, "null is not a finite price")))
+            .map(|index| (index, "expected a finite value"))
+            .or_else(|| first_null.map(|index| (index, "null is not a finite value")))
     }
 }
 
@@ -314,11 +320,15 @@ fn validate_values(inputs: &[Input<'_>]) -> Result<()> {
 }
 
 fn validate_period(period: i32, min: i32, max: i32) -> Result<()> {
+    validate_period_field("options.time_period", period, min, max)
+}
+
+fn validate_period_field(field: &str, period: i32, min: i32, max: i32) -> Result<()> {
     if (min..=max).contains(&period) {
         Ok(())
     } else {
         Err(invalid(
-            "options.time_period",
+            field,
             format!("expected a period from {min} through {max}"),
         ))
     }
@@ -338,6 +348,16 @@ fn preflight(
     columns: usize,
     execution: &ArrayExecutionOptions,
 ) -> Result<()> {
+    preflight_with_scratch(len, prefix, columns, execution, 0)
+}
+
+fn preflight_with_scratch(
+    len: usize,
+    prefix: usize,
+    columns: usize,
+    execution: &ArrayExecutionOptions,
+    scratch_bytes: usize,
+) -> Result<()> {
     if len > Core::INDEX_MAX + 1 {
         return Err(invalid("inputs.length", "exceeds TA-Lib's index range"));
     }
@@ -353,8 +373,7 @@ fn preflight(
         .and_then(|values| values.checked_add(columns * size_of::<usize>()))
         .and_then(|values| values.checked_add(bitmap_bytes))
         .ok_or_else(|| invalid("outputs.output.bytes", "TA-Lib result size overflow"))?;
-    // TA-Lib 0.8.4 BOP, SMA and the BBANDS SMA branch use no scratch heap.
-    execution.validate_allocation(count, output_bytes, 0)
+    execution.validate_allocation(count, output_bytes, scratch_bytes)
 }
 
 fn preflight_bbands_work(len: usize, prefix: usize) -> Result<()> {
@@ -408,5 +427,7 @@ fn validate_range(range: OutRange, prefix: usize, len: usize) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+mod adaptive_allocation_tests;
 #[cfg(test)]
 mod tests;

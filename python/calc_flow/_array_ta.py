@@ -14,7 +14,13 @@ from calc_flow._native_array import (
 )
 
 if TYPE_CHECKING:
-    from calc_flow._native import _PreparedBbands, _PreparedBop, _PreparedSma
+    from calc_flow._native import (
+        _PreparedBbands,
+        _PreparedBop,
+        _PreparedMavp,
+        _PreparedSma,
+        _PreparedStochRsi,
+    )
 
 
 class BbandsOutputs(NamedTuple):
@@ -134,3 +140,103 @@ class _Bbands:
 bop = _Bop()
 sma = _Sma()
 bbands = _Bbands()
+
+
+class StochRsiOutputs(NamedTuple):
+    """Fast K and its SMA-smoothed fast D, aligned to the original rows."""
+
+    fast_k: NativeArray
+    fast_d: NativeArray
+
+
+def _ta_period(value: int, field: str) -> int:
+    value = _integer(value, field)
+    if value > 2**31 - 1:
+        raise _native.ConfigError(f"{field}: exceeds TA-Lib's integer range")
+    return value
+
+
+class _Mavp:
+    # Preserve named TA parameters on the public callable.
+    def __call__(  # noqa: PLR0913
+        self,
+        values: object,
+        periods: object,
+        /,
+        *,
+        min_period: int = 2,
+        max_period: int = 30,
+        ma_type: int = 0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> NativeArray:
+        """Select the SMA window independently at each output row."""
+        return self.prepare(
+            min_period=min_period,
+            max_period=max_period,
+            ma_type=ma_type,
+            execution=execution,
+        )(asarray(values, copy=False), asarray(periods, copy=False))
+
+    def prepare(
+        self,
+        *,
+        min_period: int = 2,
+        max_period: int = 30,
+        ma_type: int = 0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> _PreparedMavp:
+        """Validate the inclusive period bounds and return a reusable call."""
+        if _integer(ma_type, "options.ma_type") != 0:
+            raise _native.ConfigError("options.ma_type: expected SMA (0)")
+        return _native._prepare_ta_mavp(
+            _ta_period(min_period, "options.min_period"),
+            _ta_period(max_period, "options.max_period"),
+            _limits(execution),
+        )
+
+
+class _StochRsi:
+    # Preserve named TA parameters on the public callable.
+    def __call__(  # noqa: PLR0913
+        self,
+        values: object,
+        /,
+        *,
+        time_period: int = 14,
+        fast_k_period: int = 5,
+        fast_d_period: int = 3,
+        fast_d_ma_type: int = 0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> StochRsiOutputs:
+        """Compute stochastic RSI with SMA smoothing of the fast D line."""
+        return self.prepare(
+            time_period=time_period,
+            fast_k_period=fast_k_period,
+            fast_d_period=fast_d_period,
+            fast_d_ma_type=fast_d_ma_type,
+            execution=execution,
+        )(asarray(values, copy=False))
+
+    def prepare(
+        self,
+        *,
+        time_period: int = 14,
+        fast_k_period: int = 5,
+        fast_d_period: int = 3,
+        fast_d_ma_type: int = 0,
+        execution: ArrayExecutionOptions | None = None,
+    ) -> _PreparedStochRsi:
+        """Validate all three windows and return a reusable call."""
+        if _integer(fast_d_ma_type, "options.fast_d_ma_type") != 0:
+            raise _native.ConfigError("options.fast_d_ma_type: expected SMA (0)")
+        return _native._prepare_ta_stochrsi(
+            _ta_period(time_period, "options.time_period"),
+            _ta_period(fast_k_period, "options.fast_k_period"),
+            _ta_period(fast_d_period, "options.fast_d_period"),
+            _limits(execution),
+            StochRsiOutputs,
+        )
+
+
+mavp = _Mavp()
+stochrsi = _StochRsi()
