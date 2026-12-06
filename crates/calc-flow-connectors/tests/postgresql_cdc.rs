@@ -68,20 +68,7 @@ fn cdc_options() -> BTreeMap<String, Value> {
     ])
 }
 
-#[tokio::test]
-#[ignore = "container-backed; PostgreSQL must use wal_level=logical"]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one gated exported-snapshot and pgoutput handoff flow"
-)]
-async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
-    if !containers_enabled() {
-        return;
-    }
-    let (client, connection) = tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
-        .await
-        .expect("connects to PostgreSQL");
-    let connection = tokio::spawn(connection);
+async fn prepare_cdc_snapshot(client: &tokio_postgres::Client) {
     client
         .batch_execute(
             "DROP PUBLICATION IF EXISTS calc_flow_cdc_publication; \
@@ -96,6 +83,44 @@ async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
         )
         .await
         .expect("prepares CDC relation and publication");
+}
+
+async fn cleanup_cdc_snapshot(client: &tokio_postgres::Client) {
+    client
+        .batch_execute(
+            "SELECT pg_drop_replication_slot('calc_flow_cdc_orders') \
+             WHERE EXISTS (SELECT 1 FROM pg_replication_slots \
+                           WHERE slot_name = 'calc_flow_cdc_orders'); \
+             DROP PUBLICATION calc_flow_cdc_publication; \
+             DROP TABLE cdc_orders; \
+             DROP SCHEMA calc_flow_cdc_other CASCADE;",
+        )
+        .await
+        .expect("cleans CDC artifacts");
+    assert!(
+        client
+            .query_opt(
+                "SELECT slot_name FROM pg_replication_slots WHERE slot_name = $1",
+                &[&"calc_flow_cdc_orders"],
+            )
+            .await
+            .expect("checks CDC slot cleanup")
+            .is_none(),
+        "CDC cleanup retained its replication slot"
+    );
+}
+
+#[tokio::test]
+#[ignore = "container-backed; PostgreSQL must use wal_level=logical"]
+async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
+    if !containers_enabled() {
+        return;
+    }
+    let (client, connection) = tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connects to PostgreSQL");
+    let connection = tokio::spawn(connection);
+    prepare_cdc_snapshot(&client).await;
 
     let factory = PostgresSourceFactory::new();
     let mut source = factory
@@ -162,28 +187,7 @@ async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
 
     source.close().await.expect("joins the replication worker");
     wait_for_inactive_slot(&client, "calc_flow_cdc_orders").await;
-    client
-        .batch_execute(
-            "SELECT pg_drop_replication_slot('calc_flow_cdc_orders') \
-             WHERE EXISTS (SELECT 1 FROM pg_replication_slots \
-                           WHERE slot_name = 'calc_flow_cdc_orders'); \
-             DROP PUBLICATION calc_flow_cdc_publication; \
-             DROP TABLE cdc_orders; \
-             DROP SCHEMA calc_flow_cdc_other CASCADE;",
-        )
-        .await
-        .expect("cleans CDC artifacts");
-    assert!(
-        client
-            .query_opt(
-                "SELECT slot_name FROM pg_replication_slots WHERE slot_name = $1",
-                &[&"calc_flow_cdc_orders"],
-            )
-            .await
-            .expect("checks CDC slot cleanup")
-            .is_none(),
-        "CDC cleanup retained its replication slot"
-    );
+    cleanup_cdc_snapshot(&client).await;
     drop(client);
     connection
         .await
