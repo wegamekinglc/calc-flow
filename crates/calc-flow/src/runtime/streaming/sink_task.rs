@@ -17,7 +17,7 @@ use super::{
     context::{StreamTaskContext, wait_for_task_gate},
     failure::panic_message,
     job::ValidatedOrdinarySink,
-    metrics::{MetricsRecorder, sink_metric_id},
+    metrics::SinkMetricsHandle,
     supervisor::{TaskFailureSignal, TaskId, TaskSupervisor},
 };
 use crate::{
@@ -353,10 +353,10 @@ pub(crate) struct SinkTaskInputs {
     pub(crate) output_id: String,
     pub(crate) pipeline_name: Option<String>,
     pub(crate) sinks: Vec<ValidatedOrdinarySink>,
+    pub(crate) sink_metrics: Vec<SinkMetricsHandle>,
     pub(crate) input: EdgeReceiver,
     pub(crate) context: StreamTaskContext,
     pub(crate) progress: SinkProgress,
-    pub(crate) metrics: MetricsRecorder,
     pub(crate) data_gate: watch::Receiver<bool>,
     pub(crate) launch_cancel: CancellationToken,
     pub(crate) lifecycle_timeout: Duration,
@@ -367,6 +367,11 @@ pub(crate) struct SinkTaskInputs {
 }
 
 pub(crate) fn spawn_sink_task(supervisor: &mut TaskSupervisor, inputs: SinkTaskInputs) -> TaskId {
+    assert_eq!(
+        inputs.sinks.len(),
+        inputs.sink_metrics.len(),
+        "sink task must supply one metrics handle per sink"
+    );
     let task_name = format!("sink:{}", inputs.output_id);
     supervisor.spawn_with_failure_signal(task_name, move |failure_signal| async move {
         run_sink_task(inputs, failure_signal).await
@@ -556,13 +561,12 @@ async fn deliver_data(
             };
         }
     };
-    for sink in &mut inputs.sinks {
+    for (sink, metrics) in inputs.sinks.iter_mut().zip(&inputs.sink_metrics) {
         match write_sink(
             sink,
             batch,
             cost,
-            &inputs.output_id,
-            &inputs.metrics,
+            metrics,
             inputs.context.job().cancellation(),
             task_id,
         )
@@ -591,8 +595,7 @@ async fn write_sink(
     sink: &mut ValidatedOrdinarySink,
     batch: &crate::Batch,
     cost: EnvelopeCost,
-    output_id: &str,
-    metrics: &MetricsRecorder,
+    metrics: &SinkMetricsHandle,
     cancellation: &CancellationToken,
     task_id: TaskId,
 ) -> Result<bool> {
@@ -611,11 +614,7 @@ async fn write_sink(
             });
         }
     }
-    metrics.record_sink_delivery(
-        &sink_metric_id(output_id, sink.sink_id.as_str()),
-        cost,
-        &timer,
-    )?;
+    metrics.record_delivery(cost, &timer)?;
     Ok(true)
 }
 
@@ -2145,16 +2144,28 @@ mod tests {
         let (data, data_rx) = watch::channel(false);
         let progress = SinkProgress::default();
         let mut supervisor = TaskSupervisor::new(cancellation.clone());
+        let metrics = super::super::metrics::MetricsRecorder::default();
+        let sink_metrics = sinks
+            .iter()
+            .map(|sink| {
+                metrics
+                    .sink(&super::super::metrics::sink_metric_id(
+                        "output",
+                        sink.sink_id.as_str(),
+                    ))
+                    .unwrap()
+            })
+            .collect();
         spawn_sink_task(
             &mut supervisor,
             SinkTaskInputs {
                 output_id: "output".into(),
                 pipeline_name: checkpoint.as_ref().map(|_| "pipeline".into()),
                 sinks,
+                sink_metrics,
                 input: receiver,
                 context: context.for_sink("output").unwrap(),
                 progress: progress.clone(),
-                metrics: super::MetricsRecorder::default(),
                 data_gate: data_rx,
                 launch_cancel: CancellationToken::new(),
                 lifecycle_timeout,

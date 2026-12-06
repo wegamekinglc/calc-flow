@@ -1509,33 +1509,74 @@ async fn dispatch_or_cancel(
 type ReceiveFuture<'a> =
     Pin<Box<dyn Future<Output = (Arc<str>, Result<Option<StreamMessage>>)> + Send + 'a>>;
 
+fn ingress_key(map_name: &str, ingress: &OperatorIngress) -> Arc<str> {
+    if ingress.name.as_ref() == map_name {
+        Arc::clone(&ingress.name)
+    } else {
+        Arc::from(map_name)
+    }
+}
+
 async fn receive_ready(
     ingresses: &mut BTreeMap<String, OperatorIngress>,
     barrier_alignment: &OperatorBarrierAlignment,
     last_ingress: Option<&str>,
 ) -> Result<(Arc<str>, Option<StreamMessage>)> {
-    if ingresses.len() == 1 {
-        let (map_name, ingress) = ingresses.iter_mut().next().expect("one ingress");
-        if !ingress.saw_explicit_eof && !barrier_alignment.is_blocked(map_name) {
-            let name = Arc::clone(&ingress.name);
-            return Ok((name, ingress.recv().await?));
+    let is_active = |name: &str, ingress: &OperatorIngress| {
+        !ingress.saw_explicit_eof && !barrier_alignment.is_blocked(name)
+    };
+    let active_count = ingresses
+        .iter()
+        .filter(|(name, ingress)| is_active(name, ingress))
+        .take(3)
+        .count();
+    match active_count {
+        1 => {
+            let (map_name, ingress) = ingresses
+                .iter_mut()
+                .find(|(name, ingress)| is_active(name, ingress))
+                .expect("one active ingress");
+            let key = ingress_key(map_name, ingress);
+            return Ok((key, ingress.recv().await?));
         }
+        2 => {
+            let mut active = ingresses
+                .iter_mut()
+                .filter(|(name, ingress)| is_active(name, ingress));
+            let (name_a, ingress_a) = active.next().expect("first active ingress");
+            let (name_b, ingress_b) = active.next().expect("second active ingress");
+            let poll_b_first =
+                last_ingress.is_some_and(|last| name_a.as_str() <= last && last < name_b.as_str());
+            let (first_name, first_ingress, second_name, second_ingress) = if poll_b_first {
+                (name_b.as_str(), ingress_b, name_a.as_str(), ingress_a)
+            } else {
+                (name_a.as_str(), ingress_a, name_b.as_str(), ingress_b)
+            };
+            return tokio::select! {
+                biased;
+                result = first_ingress.recv() => {
+                    let message = result?;
+                    Ok((ingress_key(first_name, first_ingress), message))
+                }
+                result = second_ingress.recv() => {
+                    let message = result?;
+                    Ok((ingress_key(second_name, second_ingress), message))
+                }
+            };
+        }
+        _ => {}
     }
     let start = last_ingress.map_or(0, |last| {
         ingresses
             .iter()
-            .filter(|(name, ingress)| {
-                name.as_str() <= last
-                    && !ingress.saw_explicit_eof
-                    && !barrier_alignment.is_blocked(name)
-            })
+            .filter(|(name, ingress)| name.as_str() <= last && is_active(name, ingress))
             .count()
     });
     let mut receives = ingresses
         .iter_mut()
-        .filter(|(name, ingress)| !ingress.saw_explicit_eof && !barrier_alignment.is_blocked(name))
+        .filter(|(name, ingress)| is_active(name, ingress))
         .map(|(name, ingress)| {
-            let name: Arc<str> = name.as_str().into();
+            let name = ingress_key(name, ingress);
             Box::pin(async move { (name, ingress.recv().await) }) as ReceiveFuture<'_>
         })
         .collect::<Vec<_>>();
@@ -3523,7 +3564,7 @@ pub(super) mod tests {
                     max_rows: 64,
                     max_bytes: 1 << 20,
                 },
-                metrics.clone(),
+                &metrics,
             )
             .unwrap();
         input_sender.send(message).await.unwrap();
@@ -3534,7 +3575,7 @@ pub(super) mod tests {
                     max_rows: 64,
                     max_bytes: 1 << 20,
                 },
-                metrics.clone(),
+                &metrics,
             )
             .unwrap();
         let output_port = Port::new("output", BatchKind::Table, false, None).unwrap();
@@ -4029,7 +4070,7 @@ pub(super) mod tests {
                     max_rows: 64,
                     max_bytes: 1 << 20,
                 },
-                metrics.clone(),
+                &metrics,
             )
             .unwrap();
             inputs.insert((*name).into(), sender);
@@ -4047,7 +4088,7 @@ pub(super) mod tests {
                     max_rows: 64,
                     max_bytes: 1 << 20,
                 },
-                metrics.clone(),
+                &metrics,
             )
             .unwrap();
             output_senders.push(sender.into());
@@ -4267,6 +4308,164 @@ pub(super) mod tests {
             second.1.unwrap().as_watermark(),
             Some(EventTime::from_micros(10))
         );
+    }
+
+    #[test]
+    fn two_active_ingresses_ready_receive_is_zero_alloc_and_alternates_fairly() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (mut left, left_receiver) = crate::edge_channel("left", EdgeBudget::default()).unwrap();
+        let (mut right, right_receiver) =
+            crate::edge_channel("right", EdgeBudget::default()).unwrap();
+        for sequence in 0..2 {
+            runtime
+                .block_on(left.send(StreamMessage::data(batch("L", sequence))))
+                .unwrap();
+            runtime
+                .block_on(right.send(StreamMessage::data(batch("R", sequence))))
+                .unwrap();
+        }
+        let mut ingresses = BTreeMap::from([
+            (
+                "left".into(),
+                OperatorIngress::new("left", "left".into(), left_receiver),
+            ),
+            (
+                "right".into(),
+                OperatorIngress::new("right", "right".into(), right_receiver),
+            ),
+        ]);
+        let alignment = super::OperatorBarrierAlignment::default();
+        let measured = allocation_counter::measure(|| {
+            let first = runtime
+                .block_on(super::receive_ready(&mut ingresses, &alignment, None))
+                .unwrap();
+            assert_eq!(first.0.as_ref(), "left");
+            let second = runtime
+                .block_on(super::receive_ready(
+                    &mut ingresses,
+                    &alignment,
+                    Some(first.0.as_ref()),
+                ))
+                .unwrap();
+            assert_eq!(second.0.as_ref(), "right");
+            let third = runtime
+                .block_on(super::receive_ready(
+                    &mut ingresses,
+                    &alignment,
+                    Some(second.0.as_ref()),
+                ))
+                .unwrap();
+            assert_eq!(third.0.as_ref(), "left");
+        });
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+    }
+
+    #[test]
+    fn three_ingresses_with_one_excluded_uses_two_active_zero_alloc_path() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (mut a_tx, a_rx) = crate::edge_channel("a", EdgeBudget::default()).unwrap();
+        let (mut b_tx, b_rx) = crate::edge_channel("b", EdgeBudget::default()).unwrap();
+        let (mut c_tx, c_rx) = crate::edge_channel("c", EdgeBudget::default()).unwrap();
+        for sequence in 0..2 {
+            runtime
+                .block_on(a_tx.send(StreamMessage::data(batch("A", sequence))))
+                .unwrap();
+            runtime
+                .block_on(b_tx.send(StreamMessage::data(batch("B", sequence))))
+                .unwrap();
+            runtime
+                .block_on(c_tx.send(StreamMessage::data(batch("C", sequence))))
+                .unwrap();
+        }
+        let mut ingresses = BTreeMap::from([
+            ("a".into(), OperatorIngress::new("a", "a".into(), a_rx)),
+            ("b".into(), OperatorIngress::new("b", "b".into(), b_rx)),
+            ("c".into(), OperatorIngress::new("c", "c".into(), c_rx)),
+        ]);
+        let mut alignment = super::OperatorBarrierAlignment::default();
+        alignment
+            .accept("node", "b", crate::Epoch::INITIAL)
+            .unwrap();
+        let measured = allocation_counter::measure(|| {
+            // With "b" blocked, last_ingress = Some("b") must rotate past "a" to "c".
+            let first = runtime
+                .block_on(super::receive_ready(&mut ingresses, &alignment, Some("b")))
+                .unwrap();
+            assert_eq!(first.0.as_ref(), "c");
+            let second = runtime
+                .block_on(super::receive_ready(
+                    &mut ingresses,
+                    &alignment,
+                    Some(first.0.as_ref()),
+                ))
+                .unwrap();
+            assert_eq!(second.0.as_ref(), "a");
+        });
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+
+        // Also verify EOF exclusion shrinks 3 -> 2 active ingresses cleanly.
+        let empty_alignment = super::OperatorBarrierAlignment::default();
+        ingresses.get_mut("b").unwrap().saw_explicit_eof = true;
+        let measured_eof = allocation_counter::measure(|| {
+            let next = runtime
+                .block_on(super::receive_ready(&mut ingresses, &empty_alignment, None))
+                .unwrap();
+            assert_eq!(next.0.as_ref(), "a");
+            let after = runtime
+                .block_on(super::receive_ready(
+                    &mut ingresses,
+                    &empty_alignment,
+                    Some(next.0.as_ref()),
+                ))
+                .unwrap();
+            assert_eq!(after.0.as_ref(), "c");
+        });
+        assert_eq!(measured_eof.count_total, 0, "{measured_eof:?}");
+    }
+
+    #[tokio::test]
+    async fn receive_ready_preserves_map_key_when_ingress_name_differs() {
+        let (mut left_tx, left_rx) = crate::edge_channel("left", EdgeBudget::default()).unwrap();
+        let (_right_tx, right_rx) = crate::edge_channel("right", EdgeBudget::default()).unwrap();
+        left_tx
+            .send(StreamMessage::data(batch("L", 0)))
+            .await
+            .unwrap();
+        left_tx
+            .send(StreamMessage::data(batch("L", 1)))
+            .await
+            .unwrap();
+
+        let alignment = super::OperatorBarrierAlignment::default();
+        // 1 active ingress with mismatched OperatorIngress.name
+        let mut single = BTreeMap::from([(
+            "left".into(),
+            OperatorIngress::new("input", "left".into(), left_rx),
+        )]);
+        let (single_key, single_msg) = super::receive_ready(&mut single, &alignment, None)
+            .await
+            .unwrap();
+        assert_eq!(single_key.as_ref(), "left");
+        assert!(single_msg.unwrap().as_data().is_some());
+
+        // 2 active ingresses where first has mismatched OperatorIngress.name
+        let left_ingress = single.remove("left").unwrap();
+        let mut pair = BTreeMap::from([
+            ("left".into(), left_ingress),
+            (
+                "right".into(),
+                OperatorIngress::new("right", "right".into(), right_rx),
+            ),
+        ]);
+        let (pair_key, pair_msg) = super::receive_ready(&mut pair, &alignment, None)
+            .await
+            .unwrap();
+        assert_eq!(pair_key.as_ref(), "left");
+        assert!(pair_msg.unwrap().as_data().is_some());
     }
 
     #[tokio::test]

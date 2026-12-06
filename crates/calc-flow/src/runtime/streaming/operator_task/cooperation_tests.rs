@@ -228,11 +228,10 @@ async fn fixture(messages: Vec<StreamMessage>) -> Fixture {
         ["rolling".into(), "project".into()],
         [],
     );
-    let (mut source, first_input) =
-        edge_channel_with_metrics("source", budget, metrics.clone()).unwrap();
+    let (mut source, first_input) = edge_channel_with_metrics("source", budget, &metrics).unwrap();
     let (first_output, second_input) =
-        edge_channel_with_metrics("internal", budget, metrics.clone()).unwrap();
-    let (second_output, sink) = edge_channel_with_metrics("sink", budget, metrics.clone()).unwrap();
+        edge_channel_with_metrics("internal", budget, &metrics).unwrap();
+    let (second_output, sink) = edge_channel_with_metrics("sink", budget, &metrics).unwrap();
     for message in messages {
         source.send(message).await.unwrap();
     }
@@ -430,8 +429,8 @@ fn open_native_task(projection: bool) -> OpenNativeTask {
         ["rolling".into(), "project".into()],
         [],
     );
-    let (source, input) = edge_channel_with_metrics("source", budget, metrics.clone()).unwrap();
-    let (output, sink) = edge_channel_with_metrics("sink", budget, metrics.clone()).unwrap();
+    let (source, input) = edge_channel_with_metrics("source", budget, &metrics).unwrap();
+    let (output, sink) = edge_channel_with_metrics("sink", budget, &metrics).unwrap();
     let cancellation = CancellationToken::new();
     let context = StreamJobContext::new(
         7,

@@ -3976,8 +3976,7 @@ fn create_runtime_edges(
     };
     for (edge_id, edge) in &plan.edges {
         let (sender, receiver) = if let Some(head) = local_edges.get(edge_id.as_str()) {
-            let (sender, receiver, owner) =
-                local_edge(edge_id.clone(), edge.budget, metrics.clone())?;
+            let (sender, receiver, owner) = local_edge(edge_id.clone(), edge.budget, metrics)?;
             channels
                 .local_owners
                 .entry((*head).clone())
@@ -3989,7 +3988,7 @@ fn create_runtime_edges(
             )
         } else {
             let (sender, receiver) =
-                edge_channel_with_metrics(edge_id.clone(), edge.budget, metrics.clone())?;
+                edge_channel_with_metrics(edge_id.clone(), edge.budget, metrics)?;
             (sender.into(), receiver.into())
         };
         channels.senders.insert(edge_id.clone(), sender);
@@ -4040,7 +4039,7 @@ fn create_inline_runtime_edges(
     for (edge_id, edge) in &plan.edges {
         let (sender, receiver) = if edge.kind == crate::pipeline::RuntimeEdgeKind::SinkBoundary {
             let (sender, receiver) =
-                edge_channel_with_metrics(edge_id.clone(), edge.budget, metrics.clone())?;
+                edge_channel_with_metrics(edge_id.clone(), edge.budget, metrics)?;
             (sender.into(), receiver.into())
         } else {
             let (sender, receiver) = session_edge(edge_id.clone(), edge.budget)?;
@@ -4751,7 +4750,7 @@ fn register_boundary_tasks(
                 binding,
                 runtime.data_gate.subscribe(),
                 core.launch_cancel.clone(),
-                core.metrics.clone(),
+                &core.metrics,
                 coordinated.clone(),
             )
         } else {
@@ -4783,7 +4782,7 @@ fn register_boundary_tasks(
                     outputs,
                     runtime.data_gate.subscribe(),
                     core.launch_cancel.clone(),
-                    core.metrics.clone(),
+                    &core.metrics,
                 )
             }
         }
@@ -4817,6 +4816,14 @@ fn register_boundary_tasks(
                 }
             }) as super::sink_task::SinkCommitFaultHook
         });
+        let sink_metrics = bindings
+            .iter()
+            .map(|sink| {
+                core.metrics
+                    .sink(&sink_metric_id(&output_id, sink.sink_id.as_str()))
+                    .expect("preflight registered every sink metric ID")
+            })
+            .collect();
         spawn_sink_task(
             &mut runtime.supervisor,
             SinkTaskInputs {
@@ -4825,12 +4832,12 @@ fn register_boundary_tasks(
                     .as_ref()
                     .map(|checkpoint| checkpoint.identity.pipeline_name.clone()),
                 sinks: bindings,
+                sink_metrics,
                 input,
                 context: context
                     .for_sink(&output_id)
                     .expect("preflight validated every sink task scope"),
                 progress: progress.clone(),
-                metrics: core.metrics.clone(),
                 data_gate: runtime.data_gate.subscribe(),
                 launch_cancel: core.launch_cancel.clone(),
                 lifecycle_timeout: core.sink_lifecycle_timeout,

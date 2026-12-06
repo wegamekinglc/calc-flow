@@ -1,7 +1,10 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{Arc, OnceLock},
+};
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -14,7 +17,7 @@ use super::{
     failure::panic_message,
     inline_pipeline::SharedInlinePipeline,
     local_edge::OperatorEdgeSender,
-    metrics::MetricsRecorder,
+    metrics::{MetricsRecorder, SourceMetricsHandle},
     progress::{
         BindingIdentity, DeclaredSchema, ExistingPrivateToggleRoute, LiveProgressCoordinator,
         NativeWatermarkCapability, PreparedSourceBinding, RawIngressEvent, RawUpstreamPosition,
@@ -73,6 +76,22 @@ impl Cursor {
             return Err(CalcFlowError::InvalidArgument {
                 field: "cursor.order".into(),
                 message: format!("must not exceed {MAX_CURSOR_ORDER_BYTES} bytes"),
+            });
+        }
+        if payload.is_empty() {
+            let owned_bytes = 1024_usize
+                .checked_add(order.len())
+                .and_then(|bytes| bytes.checked_add(256))
+                .ok_or_else(|| CalcFlowError::InvalidArgument {
+                    field: "cursor.payload".into(),
+                    message: "owned byte count overflowed".into(),
+                })?;
+            return Ok(Self {
+                source_id,
+                order: order.into(),
+                payload: empty_cursor_payload(),
+                owned_bytes,
+                payload_bytes: 2,
             });
         }
         let invalid = |error: CalcFlowError| CalcFlowError::InvalidArgument {
@@ -177,6 +196,11 @@ impl Cursor {
         }
         hex::decode(order).map_err(|_| invalid_manifest_cursor_order())
     }
+}
+
+fn empty_cursor_payload() -> Arc<JsonMap> {
+    static EMPTY: OnceLock<Arc<JsonMap>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(JsonMap::new())))
 }
 
 fn is_lowercase_hex_digit(byte: u8) -> bool {
@@ -1089,7 +1113,7 @@ struct SourceTaskInputs {
     acceptance: Arc<SourceAcceptance>,
     cancellation: crate::CancellationToken,
     launch_cancel: crate::CancellationToken,
-    metrics: MetricsRecorder,
+    metrics: SourceMetricsHandle,
     live_progress: Option<LiveSourceProgress>,
 }
 
@@ -1109,7 +1133,7 @@ struct SourcePumpInputs {
     acceptance: Arc<SourceAcceptance>,
     data_gate: watch::Receiver<bool>,
     binding_id: String,
-    metrics: MetricsRecorder,
+    metrics: SourceMetricsHandle,
 }
 
 /// Registers the pump and source task as two owned supervised units.
@@ -1155,7 +1179,7 @@ pub(crate) fn spawn_source_tasks_gated(
         outputs,
         data_gate,
         launch_cancel,
-        MetricsRecorder::default(),
+        &MetricsRecorder::default(),
     )
 }
 
@@ -1172,7 +1196,7 @@ pub(crate) fn spawn_source_tasks_gated_with_metrics(
     outputs: impl IntoIterator<Item = impl Into<OperatorEdgeSender>>,
     data_gate: watch::Receiver<bool>,
     launch_cancel: crate::CancellationToken,
-    metrics: MetricsRecorder,
+    metrics: &MetricsRecorder,
 ) -> Result<SourceProgress> {
     let outputs = outputs.into_iter().map(Into::into).collect::<Vec<_>>();
     spawn_source_tasks_gated_with_optional_progress(
@@ -1200,7 +1224,7 @@ pub(crate) fn spawn_source_tasks_gated_with_live_progress(
     binding: SourceBinding,
     data_gate: watch::Receiver<bool>,
     launch_cancel: crate::CancellationToken,
-    metrics: MetricsRecorder,
+    metrics: &MetricsRecorder,
     live_progress: LiveProgressCoordinator,
 ) -> Result<SourceProgress> {
     // Whole-job preflight already validated this binding's sampled maximum
@@ -1250,7 +1274,7 @@ pub(in crate::runtime::streaming) fn spawn_source_tasks_gated_with_inline(
         outputs,
         data_gate,
         launch_cancel,
-        metrics,
+        &metrics,
         None,
         Some(pipeline),
     )
@@ -1269,7 +1293,7 @@ fn spawn_source_tasks_gated_with_optional_progress(
     outputs: Vec<OperatorEdgeSender>,
     data_gate: watch::Receiver<bool>,
     launch_cancel: crate::CancellationToken,
-    metrics: MetricsRecorder,
+    metrics: &MetricsRecorder,
     live_progress: Option<LiveProgressCoordinator>,
     pipeline: Option<SharedInlinePipeline>,
 ) -> Result<SourceProgress> {
@@ -1289,6 +1313,7 @@ fn spawn_source_tasks_gated_with_optional_progress(
             coordinator,
             binding,
         });
+    let metrics = metrics.source(&binding_id)?;
 
     Ok(spawn_validated_source_tasks(
         supervisor,
@@ -1387,7 +1412,7 @@ fn spawn_validated_source_tasks(
     outputs: Vec<OperatorEdgeSender>,
     data_gate: watch::Receiver<bool>,
     launch_cancel: crate::CancellationToken,
-    metrics: MetricsRecorder,
+    metrics: SourceMetricsHandle,
     live_progress: Option<LiveSourceProgress>,
     pipeline: Option<SharedInlinePipeline>,
 ) -> SourceProgress {
@@ -1524,7 +1549,6 @@ async fn run_source_pump(
         &launch_cancel,
         &acceptance,
         &mut data_gate,
-        &binding_id,
         &metrics,
         task_id,
     )
@@ -1597,8 +1621,7 @@ async fn run_source_pump_operation(
     launch_cancel: &crate::CancellationToken,
     acceptance: &SourceAcceptance,
     data_gate: &mut watch::Receiver<bool>,
-    binding_id: &str,
-    metrics: &MetricsRecorder,
+    metrics: &SourceMetricsHandle,
     task_id: TaskId,
 ) -> Result<PumpCompletion> {
     if let Some(completion) = open_source(
@@ -1629,7 +1652,6 @@ async fn run_source_pump_operation(
         cancellation,
         launch_cancel,
         acceptance,
-        binding_id,
         metrics,
         task_id,
     )
@@ -1715,18 +1737,13 @@ async fn read_source_event(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the poll loop coordinates one source with its slot and cancellation boundaries"
-)]
 async fn poll_source_events(
     source: &mut Box<dyn StreamSource>,
     slot: &mpsc::Sender<PumpEvent>,
     cancellation: &crate::CancellationToken,
     launch_cancel: &crate::CancellationToken,
     acceptance: &SourceAcceptance,
-    binding_id: &str,
-    metrics: &MetricsRecorder,
+    metrics: &SourceMetricsHandle,
     task_id: TaskId,
 ) -> Result<PumpCompletion> {
     loop {
@@ -1738,7 +1755,7 @@ async fn poll_source_events(
             PumpReservation::Cancelled => return Ok(PumpCompletion::Cancelled),
             PumpReservation::Draining => return Ok(PumpCompletion::Draining),
         };
-        metrics.record_source_poll(binding_id)?;
+        metrics.record_poll()?;
         let event =
             match read_source_event(source, cancellation, launch_cancel, acceptance, task_id)
                 .await?
@@ -1918,9 +1935,7 @@ async fn process_source_data(
         inputs.keep_source_cursor.then_some(&cursor),
     )?;
     if let Some(progress) = &inputs.live_progress {
-        inputs
-            .metrics
-            .record_source_data(&inputs.binding_id, cost, sequence)?;
+        inputs.metrics.record_data(cost, sequence)?;
         let sequenced = message
             .as_data()
             .expect("sequenced source message always carries data")
@@ -1933,9 +1948,7 @@ async fn process_source_data(
                 data_upstream_position(&cursor, sequence)?,
             )
             .await?;
-        inputs
-            .metrics
-            .record_source_output(&inputs.binding_id, cost)?;
+        inputs.metrics.record_output(cost)?;
         record_source_progress(inputs, order, cursor, sequence);
         return Ok(SourceLoopStep::Continue);
     }
@@ -1979,16 +1992,12 @@ async fn send_source_data(
     cost: EnvelopeCost,
     sequence: u64,
 ) -> Result<bool> {
-    inputs
-        .metrics
-        .record_source_data(&inputs.binding_id, cost, sequence)?;
+    inputs.metrics.record_data(cost, sequence)?;
     if !send_fanout(&mut inputs.outputs, message, &inputs.cancellation).await? {
         return Ok(false);
     }
     drain_inline(inputs).await?;
-    inputs
-        .metrics
-        .record_source_output(&inputs.binding_id, cost)?;
+    inputs.metrics.record_output(cost)?;
     Ok(true)
 }
 
@@ -2084,7 +2093,7 @@ async fn on_source_end(inputs: &mut SourceTaskInputs) -> Result<()> {
                 end_upstream_position(&snapshot),
             )
             .await?;
-        inputs.metrics.record_source_end(&inputs.binding_id)?;
+        inputs.metrics.record_end();
         inputs.progress.snapshot.lock().ended = true;
         inputs.acceptance.mark_closed();
         return Ok(());
@@ -2097,7 +2106,7 @@ async fn on_source_end(inputs: &mut SourceTaskInputs) -> Result<()> {
     .await?
     {
         drain_inline(inputs).await?;
-        inputs.metrics.record_source_end(&inputs.binding_id)?;
+        inputs.metrics.record_end();
         inputs.progress.snapshot.lock().ended = true;
     }
     inputs.acceptance.mark_closed();
@@ -2243,6 +2252,36 @@ mod tests {
             serde_json::to_vec(cursor.payload()).unwrap().len()
         );
         assert_eq!(cursor.manifest_entry(), compact.manifest_entry());
+    }
+
+    #[test]
+    fn empty_cursor_payload_shares_backing_and_preserves_exact_byte_accounting() {
+        let bound = Cursor::new("orders", vec![1, 2, 3], JsonMap::new()).unwrap();
+        let unbound = Cursor::unbound(vec![4, 5], JsonMap::new()).unwrap();
+        assert!(Arc::ptr_eq(&bound.payload, &unbound.payload));
+        assert_eq!(bound.payload_bytes(), 2);
+        assert_eq!(
+            bound.payload_bytes(),
+            serde_json::to_vec(bound.payload()).unwrap().len()
+        );
+        assert_eq!(bound.owned_bytes, 1024 + 3 + 256);
+        assert_eq!(
+            bound.retained_bytes().unwrap(),
+            1024 + 3 + 256 + "orders".len()
+        );
+        assert_eq!(unbound.payload_bytes(), 2);
+        assert_eq!(unbound.owned_bytes, 1024 + 2 + 256);
+        assert_eq!(unbound.retained_bytes().unwrap(), 1024 + 2 + 256);
+        assert!(bound.manifest_entry().payload.is_empty());
+        assert!(Cursor::new("orders", Vec::new(), JsonMap::new()).is_err());
+        assert!(
+            Cursor::new(
+                "orders",
+                vec![0; super::MAX_CURSOR_ORDER_BYTES + 1],
+                JsonMap::new()
+            )
+            .is_err()
+        );
     }
 
     struct DriftingDescriptorSource {
@@ -2929,14 +2968,14 @@ mod tests {
         let (left_tx, mut left_rx) = crate::runtime::streaming::channel::edge_channel_with_metrics(
             "source->left",
             budget,
-            metrics.clone(),
+            &metrics,
         )
         .unwrap();
         let (right_tx, mut right_rx) =
             crate::runtime::streaming::channel::edge_channel_with_metrics(
                 "source->right",
                 budget,
-                metrics.clone(),
+                &metrics,
             )
             .unwrap();
         right_rx.close();
@@ -2950,7 +2989,7 @@ mod tests {
             vec![left_tx, right_tx],
             data_gate,
             CancellationToken::new(),
-            metrics.clone(),
+            &metrics,
         )
         .unwrap();
 
@@ -3438,7 +3477,7 @@ mod tests {
                 acceptance: Arc::new(SourceAcceptance::new()),
                 data_gate: watch::channel(true).1,
                 binding_id: "source".into(),
-                metrics: MetricsRecorder::default(),
+                metrics: MetricsRecorder::default().source("source").unwrap(),
             },
             TaskId::new(0),
             || {},

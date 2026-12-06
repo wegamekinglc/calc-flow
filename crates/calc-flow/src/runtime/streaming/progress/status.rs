@@ -157,18 +157,24 @@ impl LiveProgressStatusHandle {
         })))
     }
 
-    pub(crate) fn publish(&self, current: StreamProgressStatus) {
+    pub(crate) fn observe_unsettled(&self, unsettled_receipts: usize) {
         let mut evidence = self.0.lock();
+        evidence.maximum_unsettled_receipts =
+            evidence.maximum_unsettled_receipts.max(unsettled_receipts);
+    }
+
+    pub(crate) fn update_in_place(&self, update: impl FnOnce(&mut StreamProgressStatus)) {
+        let mut evidence = self.0.lock();
+        update(&mut evidence.current);
         evidence.maximum_unsettled_receipts = evidence
             .maximum_unsettled_receipts
-            .max(current.unsettled_receipts);
+            .max(evidence.current.unsettled_receipts);
         evidence.maximum_timer_entries = evidence
             .maximum_timer_entries
-            .max(current.counters.timer_entries);
+            .max(evidence.current.counters.timer_entries);
         evidence.maximum_trace_records = evidence
             .maximum_trace_records
-            .max(current.counters.trace_records);
-        evidence.current = current;
+            .max(evidence.current.counters.trace_records);
     }
 
     pub(crate) fn observe_settlement_latency(&self, latency: Duration) {

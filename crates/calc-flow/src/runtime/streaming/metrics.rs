@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     ChannelMetrics, EnvelopeCost, StreamMessage,
@@ -150,11 +150,232 @@ impl MetricsTimer {
     }
 }
 
+#[derive(Default)]
+struct SharedMetrics {
+    job: JobMetrics,
+    checkpoints: CheckpointMetrics,
+}
+
 struct MetricsInner {
-    snapshot: Mutex<M2MetricsSnapshot>,
+    shared: Mutex<SharedMetrics>,
+    edges: BTreeMap<String, Arc<Mutex<EdgeRuntimeMetrics>>>,
+    sources: BTreeMap<String, Arc<Mutex<SourceMetrics>>>,
     operators: BTreeMap<String, Arc<Mutex<OperatorMetrics>>>,
+    sinks: BTreeMap<String, Arc<Mutex<SinkMetrics>>>,
     clock: Arc<dyn MetricsClock>,
     strict_ids: bool,
+}
+
+fn lock_components<T>(
+    components: &BTreeMap<String, Arc<Mutex<T>>>,
+) -> Vec<(&str, MutexGuard<'_, T>)> {
+    components
+        .iter()
+        .map(|(id, metrics)| (id.as_str(), metrics.lock()))
+        .collect()
+}
+
+fn copy_components<T: Clone>(locked: Vec<(&str, MutexGuard<'_, T>)>) -> BTreeMap<String, T> {
+    locked
+        .into_iter()
+        .map(|(id, metrics)| (id.to_owned(), metrics.clone()))
+        .collect()
+}
+
+#[derive(Clone)]
+pub(crate) struct EdgeMetricsHandle {
+    edge_id: Arc<str>,
+    metrics: Option<Arc<Mutex<EdgeRuntimeMetrics>>>,
+    clock: Arc<dyn MetricsClock>,
+}
+
+impl EdgeMetricsHandle {
+    pub(super) fn timer(&self) -> MetricsTimer {
+        MetricsTimer {
+            started: self.clock.now(),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
+    /// Records one successful enqueue while the channel queue lock is held.
+    pub(super) fn record_enqueue(
+        &self,
+        traffic: EdgeTraffic,
+        blocked_elapsed: Option<Duration>,
+    ) -> Result<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let mut metrics = metrics.lock();
+        let (batches, rows, bytes) = next_edge_input(&metrics, traffic, &self.edge_id)?;
+        let channel =
+            next_edge_enqueue_channel(&metrics.channel, traffic, blocked_elapsed, &self.edge_id)?;
+        metrics.input_batches = batches;
+        metrics.input_rows = rows;
+        metrics.input_bytes = bytes;
+        metrics.channel = channel;
+        Ok(())
+    }
+
+    pub(super) fn record_blocked(&self) -> Result<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let mut metrics = metrics.lock();
+        checked_inc(
+            &mut metrics.channel.blocked_sends,
+            &self.edge_id,
+            "blocked_sends",
+        )
+    }
+
+    /// Records one successful dequeue before the infallible queue pop and
+    /// reservation release, while the channel queue lock is held.
+    pub(super) fn record_dequeue(&self, traffic: EdgeTraffic) -> Result<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let mut metrics = metrics.lock();
+        let (batches, rows, bytes) = next_edge_output(&metrics, traffic, &self.edge_id)?;
+        let channel = next_edge_dequeue_channel(&metrics.channel, traffic, &self.edge_id)?;
+        metrics.output_batches = batches;
+        metrics.output_rows = rows;
+        metrics.output_bytes = bytes;
+        metrics.channel = channel;
+        Ok(())
+    }
+
+    pub(super) fn record_drop(&self, released: EnvelopeCost) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let mut metrics = metrics.lock();
+        let decremented = metrics
+            .channel
+            .queue_depth
+            .checked_sub(released.messages())
+            .zip(metrics.channel.charged_rows.checked_sub(released.rows()))
+            .zip(metrics.channel.charged_bytes.checked_sub(released.bytes()));
+        match decremented {
+            Some(((queue_depth, charged_rows), charged_bytes)) => {
+                metrics.channel.queue_depth = queue_depth;
+                metrics.channel.charged_rows = charged_rows;
+                metrics.channel.charged_bytes = charged_bytes;
+            }
+            None => metrics.drop_invariant_violated = true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SourceMetricsHandle {
+    source_id: Arc<str>,
+    metrics: Option<Arc<Mutex<SourceMetrics>>>,
+}
+
+impl SourceMetricsHandle {
+    pub(crate) fn record_poll(&self) -> Result<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let mut metrics = metrics.lock();
+        checked_inc(&mut metrics.poll_count, &self.source_id, "poll_count")
+    }
+
+    pub(crate) fn record_data(&self, cost: EnvelopeCost, sequence: u64) -> Result<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let mut metrics = metrics.lock();
+        let (batches, rows, bytes) = traffic_values(cost)?;
+        let next_batches = checked_sum(
+            metrics.data_batches,
+            batches,
+            &self.source_id,
+            "data_batches",
+        )?;
+        let next_rows = checked_sum(metrics.data_rows, rows, &self.source_id, "data_rows")?;
+        let next_bytes = checked_sum(metrics.data_bytes, bytes, &self.source_id, "data_bytes")?;
+        metrics.data_batches = next_batches;
+        metrics.data_rows = next_rows;
+        metrics.data_bytes = next_bytes;
+        metrics.latest_sequence = Some(sequence);
+        Ok(())
+    }
+
+    pub(crate) fn record_output(&self, cost: EnvelopeCost) -> Result<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let mut guard = metrics.lock();
+        let metrics = &mut *guard;
+        checked_traffic(
+            &mut metrics.fully_fanned_out_batches,
+            &mut metrics.fully_fanned_out_rows,
+            &mut metrics.fully_fanned_out_bytes,
+            cost,
+            &self.source_id,
+            "fully_fanned_out",
+        )
+    }
+
+    pub(crate) fn record_end(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.lock().ended = true;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SinkMetricsHandle {
+    sink_id: Arc<str>,
+    metrics: Option<Arc<Mutex<SinkMetrics>>>,
+    clock: Arc<dyn MetricsClock>,
+}
+
+impl SinkMetricsHandle {
+    pub(crate) fn timer(&self) -> MetricsTimer {
+        MetricsTimer {
+            started: self.clock.now(),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
+    pub(crate) fn record_delivery(&self, cost: EnvelopeCost, timer: &MetricsTimer) -> Result<()> {
+        let elapsed = timer.elapsed(&self.sink_id, "write_duration")?;
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        let mut metrics = metrics.lock();
+        let (batches, rows, bytes) = traffic_values(cost)?;
+        let next_batches = checked_sum(
+            metrics.delivered_batches,
+            batches,
+            &self.sink_id,
+            "delivered_batches",
+        )?;
+        let next_rows = checked_sum(
+            metrics.delivered_rows,
+            rows,
+            &self.sink_id,
+            "delivered_rows",
+        )?;
+        let next_bytes = checked_sum(
+            metrics.delivered_bytes,
+            bytes,
+            &self.sink_id,
+            "delivered_bytes",
+        )?;
+        let next_duration = metrics
+            .write_duration
+            .checked_add(elapsed)
+            .ok_or_else(|| metrics_error(&self.sink_id, "write_duration", "counter overflow"))?;
+        metrics.delivered_batches = next_batches;
+        metrics.delivered_rows = next_rows;
+        metrics.delivered_bytes = next_bytes;
+        metrics.write_duration = next_duration;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -264,8 +485,11 @@ impl Default for MetricsRecorder {
     /// wiring always constructs a strict registry from the compiled plan.
     fn default() -> Self {
         Self(Arc::new(MetricsInner {
-            snapshot: Mutex::new(M2MetricsSnapshot::default()),
+            shared: Mutex::new(SharedMetrics::default()),
+            edges: BTreeMap::new(),
+            sources: BTreeMap::new(),
             operators: BTreeMap::new(),
+            sinks: BTreeMap::new(),
             clock: Arc::new(MonotonicMetricsClock::default()),
             strict_ids: false,
         }))
@@ -295,44 +519,64 @@ impl MetricsRecorder {
         sinks: impl IntoIterator<Item = String>,
         clock: Arc<dyn MetricsClock>,
     ) -> Self {
+        let edges = edges
+            .into_iter()
+            .map(|(id, budget)| {
+                (
+                    id,
+                    Arc::new(Mutex::new(EdgeRuntimeMetrics {
+                        message_slot_limit: budget.max_rows,
+                        ..EdgeRuntimeMetrics::default()
+                    })),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let sources = sources
+            .into_iter()
+            .map(|id| (id, Arc::new(Mutex::new(SourceMetrics::default()))))
+            .collect::<BTreeMap<_, _>>();
         let operators = nodes
             .into_iter()
             .map(|id| (id, Arc::new(Mutex::new(OperatorMetrics::default()))))
             .collect::<BTreeMap<_, _>>();
-        let snapshot = M2MetricsSnapshot {
-            job: JobMetrics::default(),
-            edges: edges
-                .into_iter()
-                .map(|(id, budget)| {
-                    (
-                        id,
-                        EdgeRuntimeMetrics {
-                            message_slot_limit: budget.max_rows,
-                            ..EdgeRuntimeMetrics::default()
-                        },
-                    )
-                })
-                .collect(),
-            sources: sources
-                .into_iter()
-                .map(|id| (id, SourceMetrics::default()))
-                .collect(),
-            nodes: operators
-                .keys()
-                .map(|id| (id.clone(), OperatorMetrics::default()))
-                .collect(),
-            sinks: sinks
-                .into_iter()
-                .map(|id| (id, SinkMetrics::default()))
-                .collect(),
-            checkpoints: CheckpointMetrics::default(),
-        };
+        let sinks = sinks
+            .into_iter()
+            .map(|id| (id, Arc::new(Mutex::new(SinkMetrics::default()))))
+            .collect::<BTreeMap<_, _>>();
         Self(Arc::new(MetricsInner {
-            snapshot: Mutex::new(snapshot),
+            shared: Mutex::new(SharedMetrics::default()),
+            edges,
+            sources,
             operators,
+            sinks,
             clock,
             strict_ids: true,
         }))
+    }
+
+    pub(crate) fn edge(&self, edge_id: &str) -> Result<EdgeMetricsHandle> {
+        let metrics = match self.0.edges.get(edge_id) {
+            Some(metrics) => Some(Arc::clone(metrics)),
+            None if self.0.strict_ids => return Err(unregistered_id("edge", edge_id)),
+            None => None,
+        };
+        Ok(EdgeMetricsHandle {
+            edge_id: edge_id.into(),
+            metrics,
+            clock: Arc::clone(&self.0.clock),
+        })
+    }
+
+    pub(crate) fn source(&self, source_id: &str) -> Result<SourceMetricsHandle> {
+        let metrics = match self.0.sources.get(source_id) {
+            Some(metrics) => Some(Arc::clone(metrics)),
+            None if self.0.strict_ids => return Err(unregistered_id("source", source_id)),
+            None => None,
+        };
+        Ok(SourceMetricsHandle {
+            source_id: source_id.into(),
+            metrics,
+        })
     }
 
     pub(crate) fn operator(&self, node_id: &str) -> Result<OperatorMetricsHandle> {
@@ -348,14 +592,35 @@ impl MetricsRecorder {
         })
     }
 
+    pub(crate) fn sink(&self, sink_id: &str) -> Result<SinkMetricsHandle> {
+        let metrics = match self.0.sinks.get(sink_id) {
+            Some(metrics) => Some(Arc::clone(metrics)),
+            None if self.0.strict_ids => return Err(unregistered_id("sink", sink_id)),
+            None => None,
+        };
+        Ok(SinkMetricsHandle {
+            sink_id: sink_id.into(),
+            metrics,
+            clock: Arc::clone(&self.0.clock),
+        })
+    }
+
     pub(crate) fn snapshot(&self) -> M2MetricsSnapshot {
-        let mut snapshot = self.0.snapshot.lock().clone();
-        for (node_id, metrics) in &self.0.operators {
-            snapshot
-                .nodes
-                .insert(node_id.clone(), metrics.lock().clone());
+        // Match terminal error accounting's shared-first lock order and hold all
+        // guards until the last component is locked. Counters then share one cut.
+        let shared = self.0.shared.lock();
+        let edges = lock_components(&self.0.edges);
+        let sources = lock_components(&self.0.sources);
+        let nodes = lock_components(&self.0.operators);
+        let sinks = lock_components(&self.0.sinks);
+        M2MetricsSnapshot {
+            job: shared.job.clone(),
+            edges: copy_components(edges),
+            sources: copy_components(sources),
+            nodes: copy_components(nodes),
+            sinks: copy_components(sinks),
+            checkpoints: shared.checkpoints.clone(),
         }
-        snapshot
     }
 
     pub(crate) fn timer(&self) -> MetricsTimer {
@@ -365,171 +630,36 @@ impl MetricsRecorder {
         }
     }
 
-    pub(crate) fn record_source_poll(&self, source_id: &str) -> Result<()> {
-        self.with_source(source_id, |metrics| {
-            checked_inc(&mut metrics.poll_count, source_id, "poll_count")
-        })
-    }
-
-    pub(crate) fn record_source_data(
-        &self,
-        source_id: &str,
-        cost: EnvelopeCost,
-        sequence: u64,
-    ) -> Result<()> {
-        self.with_source(source_id, |metrics| {
-            let (batches, rows, bytes) = traffic_values(cost)?;
-            let next_batches =
-                checked_sum(metrics.data_batches, batches, source_id, "data_batches")?;
-            let next_rows = checked_sum(metrics.data_rows, rows, source_id, "data_rows")?;
-            let next_bytes = checked_sum(metrics.data_bytes, bytes, source_id, "data_bytes")?;
-            metrics.data_batches = next_batches;
-            metrics.data_rows = next_rows;
-            metrics.data_bytes = next_bytes;
-            metrics.latest_sequence = Some(sequence);
-            Ok(())
-        })
-    }
-
-    pub(crate) fn record_source_output(&self, source_id: &str, cost: EnvelopeCost) -> Result<()> {
-        self.with_source(source_id, |metrics| {
-            checked_traffic(
-                &mut metrics.fully_fanned_out_batches,
-                &mut metrics.fully_fanned_out_rows,
-                &mut metrics.fully_fanned_out_bytes,
-                cost,
-                source_id,
-                "fully_fanned_out",
-            )
-        })
-    }
-
-    pub(crate) fn record_source_end(&self, source_id: &str) -> Result<()> {
-        self.with_source(source_id, |metrics| {
-            metrics.ended = true;
-            Ok(())
-        })
-    }
-
-    pub(crate) fn record_sink_delivery(
-        &self,
-        sink_id: &str,
-        cost: EnvelopeCost,
-        timer: &MetricsTimer,
-    ) -> Result<()> {
-        let elapsed = timer.elapsed(sink_id, "write_duration")?;
-        self.with_sink(sink_id, |metrics| {
-            let (batches, rows, bytes) = traffic_values(cost)?;
-            let next_batches = checked_sum(
-                metrics.delivered_batches,
-                batches,
-                sink_id,
-                "delivered_batches",
-            )?;
-            let next_rows = checked_sum(metrics.delivered_rows, rows, sink_id, "delivered_rows")?;
-            let next_bytes =
-                checked_sum(metrics.delivered_bytes, bytes, sink_id, "delivered_bytes")?;
-            let next_duration = metrics
-                .write_duration
-                .checked_add(elapsed)
-                .ok_or_else(|| metrics_error(sink_id, "write_duration", "counter overflow"))?;
-            metrics.delivered_batches = next_batches;
-            metrics.delivered_rows = next_rows;
-            metrics.delivered_bytes = next_bytes;
-            metrics.write_duration = next_duration;
-            Ok(())
-        })
-    }
-
-    /// Records one successful enqueue while the channel queue lock is held.
-    pub(super) fn record_edge_enqueue(
-        &self,
-        edge_id: &str,
-        traffic: EdgeTraffic,
-        blocked_elapsed: Option<Duration>,
-    ) -> Result<()> {
-        self.with_edge(edge_id, |metrics| {
-            let (batches, rows, bytes) = next_edge_input(metrics, traffic, edge_id)?;
-            let channel =
-                next_edge_enqueue_channel(&metrics.channel, traffic, blocked_elapsed, edge_id)?;
-            metrics.input_batches = batches;
-            metrics.input_rows = rows;
-            metrics.input_bytes = bytes;
-            metrics.channel = channel;
-            Ok(())
-        })
-    }
-
-    pub(super) fn record_edge_blocked(&self, edge_id: &str) -> Result<()> {
-        self.with_edge(edge_id, |metrics| {
-            checked_inc(&mut metrics.channel.blocked_sends, edge_id, "blocked_sends")
-        })
-    }
-
-    /// Records one successful dequeue before the infallible queue pop and
-    /// reservation release, while the channel queue lock is held.
-    pub(super) fn record_edge_dequeue(&self, edge_id: &str, traffic: EdgeTraffic) -> Result<()> {
-        self.with_edge(edge_id, |metrics| {
-            let (batches, rows, bytes) = next_edge_output(metrics, traffic, edge_id)?;
-            let channel = next_edge_dequeue_channel(&metrics.channel, traffic, edge_id)?;
-            metrics.output_batches = batches;
-            metrics.output_rows = rows;
-            metrics.output_bytes = bytes;
-            metrics.channel = channel;
-            Ok(())
-        })
-    }
-
-    pub(super) fn record_edge_drop(&self, edge_id: &str, released: EnvelopeCost) {
-        let mut snapshot = self.0.snapshot.lock();
-        if let Some(metrics) = snapshot.edges.get_mut(edge_id) {
-            let decremented = metrics
-                .channel
-                .queue_depth
-                .checked_sub(released.messages())
-                .zip(metrics.channel.charged_rows.checked_sub(released.rows()))
-                .zip(metrics.channel.charged_bytes.checked_sub(released.bytes()));
-            match decremented {
-                Some(((queue_depth, charged_rows), charged_bytes)) => {
-                    metrics.channel.queue_depth = queue_depth;
-                    metrics.channel.charged_rows = charged_rows;
-                    metrics.channel.charged_bytes = charged_bytes;
-                }
-                None => metrics.drop_invariant_violated = true,
-            }
-        }
-    }
-
     pub(crate) fn record_terminal(&self, state: ContinuousJobState, cause: TerminalCause) {
-        let mut snapshot = self.0.snapshot.lock();
-        if snapshot.job.terminal_state.is_none() {
-            snapshot.job.terminal_state = Some(state);
-            snapshot.job.terminal_cause = Some(cause);
+        let mut shared = self.0.shared.lock();
+        if shared.job.terminal_state.is_none() {
+            shared.job.terminal_state = Some(state);
+            shared.job.terminal_cause = Some(cause);
         }
     }
 
     pub(crate) fn record_checkpoint_requested(&self, terminal: bool) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        let requested = checked_sum(snapshot.checkpoints.requested, 1, "checkpoint", "requested")?;
+        let mut shared = self.0.shared.lock();
+        let requested = checked_sum(shared.checkpoints.requested, 1, "checkpoint", "requested")?;
         let terminal_requested = if terminal {
             checked_sum(
-                snapshot.checkpoints.terminal_requested,
+                shared.checkpoints.terminal_requested,
                 1,
                 "checkpoint",
                 "terminal_requested",
             )?
         } else {
-            snapshot.checkpoints.terminal_requested
+            shared.checkpoints.terminal_requested
         };
-        snapshot.checkpoints.requested = requested;
-        snapshot.checkpoints.terminal_requested = terminal_requested;
+        shared.checkpoints.requested = requested;
+        shared.checkpoints.terminal_requested = terminal_requested;
         Ok(())
     }
 
     pub(crate) fn record_checkpoint_promoted_terminal(&self) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        snapshot.checkpoints.terminal_requested = checked_sum(
-            snapshot.checkpoints.terminal_requested,
+        let mut shared = self.0.shared.lock();
+        shared.checkpoints.terminal_requested = checked_sum(
+            shared.checkpoints.terminal_requested,
             1,
             "checkpoint",
             "terminal_requested",
@@ -542,8 +672,8 @@ impl MetricsRecorder {
         phase: CheckpointPhase,
         elapsed: Duration,
     ) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        let previous = snapshot
+        let mut shared = self.0.shared.lock();
+        let previous = shared
             .checkpoints
             .phase_duration
             .get(&phase)
@@ -552,15 +682,15 @@ impl MetricsRecorder {
         let duration = checked_duration(previous, elapsed, "phase_duration")?;
         let alignment_duration = if phase == CheckpointPhase::SourcesCut {
             checked_duration(
-                snapshot.checkpoints.alignment_duration,
+                shared.checkpoints.alignment_duration,
                 elapsed,
                 "alignment_duration",
             )?
         } else {
-            snapshot.checkpoints.alignment_duration
+            shared.checkpoints.alignment_duration
         };
-        snapshot.checkpoints.phase_duration.insert(phase, duration);
-        snapshot.checkpoints.alignment_duration = alignment_duration;
+        shared.checkpoints.phase_duration.insert(phase, duration);
+        shared.checkpoints.alignment_duration = alignment_duration;
         Ok(())
     }
 
@@ -569,21 +699,21 @@ impl MetricsRecorder {
         state_bytes: u64,
         manifest_bytes: u64,
     ) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
+        let mut shared = self.0.shared.lock();
         let next_state = checked_sum(
-            snapshot.checkpoints.state_bytes,
+            shared.checkpoints.state_bytes,
             state_bytes,
             "checkpoint",
             "state_bytes",
         )?;
         let next_manifest = checked_sum(
-            snapshot.checkpoints.manifest_bytes,
+            shared.checkpoints.manifest_bytes,
             manifest_bytes,
             "checkpoint",
             "manifest_bytes",
         )?;
-        snapshot.checkpoints.state_bytes = next_state;
-        snapshot.checkpoints.manifest_bytes = next_manifest;
+        shared.checkpoints.state_bytes = next_state;
+        shared.checkpoints.manifest_bytes = next_manifest;
         Ok(())
     }
 
@@ -592,44 +722,41 @@ impl MetricsRecorder {
         terminal: bool,
         elapsed: Duration,
     ) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        let completed = checked_sum(snapshot.checkpoints.completed, 1, "checkpoint", "completed")?;
+        let mut shared = self.0.shared.lock();
+        let completed = checked_sum(shared.checkpoints.completed, 1, "checkpoint", "completed")?;
         let terminal_completed = if terminal {
             checked_sum(
-                snapshot.checkpoints.terminal_completed,
+                shared.checkpoints.terminal_completed,
                 1,
                 "checkpoint",
                 "terminal_completed",
             )?
         } else {
-            snapshot.checkpoints.terminal_completed
+            shared.checkpoints.terminal_completed
         };
-        let duration = checked_duration(
-            snapshot.checkpoints.total_duration,
-            elapsed,
-            "total_duration",
-        )?;
-        snapshot.checkpoints.completed = completed;
-        snapshot.checkpoints.terminal_completed = terminal_completed;
-        snapshot.checkpoints.total_duration = duration;
+        let duration =
+            checked_duration(shared.checkpoints.total_duration, elapsed, "total_duration")?;
+        shared.checkpoints.completed = completed;
+        shared.checkpoints.terminal_completed = terminal_completed;
+        shared.checkpoints.total_duration = duration;
         Ok(())
     }
 
     pub(crate) fn record_checkpoint_failed(&self, terminal: bool) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        let failed = checked_sum(snapshot.checkpoints.failed, 1, "checkpoint", "failed")?;
+        let mut shared = self.0.shared.lock();
+        let failed = checked_sum(shared.checkpoints.failed, 1, "checkpoint", "failed")?;
         let terminal_failed = if terminal {
             checked_sum(
-                snapshot.checkpoints.terminal_failed,
+                shared.checkpoints.terminal_failed,
                 1,
                 "checkpoint",
                 "terminal_failed",
             )?
         } else {
-            snapshot.checkpoints.terminal_failed
+            shared.checkpoints.terminal_failed
         };
-        snapshot.checkpoints.failed = failed;
-        snapshot.checkpoints.terminal_failed = terminal_failed;
+        shared.checkpoints.failed = failed;
+        shared.checkpoints.terminal_failed = terminal_failed;
         Ok(())
     }
 
@@ -640,20 +767,20 @@ impl MetricsRecorder {
     ) -> Result<()> {
         let retries = u64::try_from(sink_commit_retries)
             .map_err(|_| metrics_error("checkpoint", "sink_commit_retries", "counter overflow"))?;
-        let mut snapshot = self.0.snapshot.lock();
+        let mut shared = self.0.shared.lock();
         let restore_duration = checked_duration(
-            snapshot.checkpoints.restore_duration,
+            shared.checkpoints.restore_duration,
             elapsed,
             "restore_duration",
         )?;
         let retries = checked_sum(
-            snapshot.checkpoints.sink_commit_retries,
+            shared.checkpoints.sink_commit_retries,
             retries,
             "checkpoint",
             "sink_commit_retries",
         )?;
-        snapshot.checkpoints.restore_duration = restore_duration;
-        snapshot.checkpoints.sink_commit_retries = retries;
+        shared.checkpoints.restore_duration = restore_duration;
+        shared.checkpoints.sink_commit_retries = retries;
         Ok(())
     }
 
@@ -661,9 +788,9 @@ impl MetricsRecorder {
         let removed = u64::try_from(removed).map_err(|_| {
             metrics_error("checkpoint", "orphan_segments_removed", "counter overflow")
         })?;
-        let mut snapshot = self.0.snapshot.lock();
-        snapshot.checkpoints.orphan_segments_removed = checked_sum(
-            snapshot.checkpoints.orphan_segments_removed,
+        let mut shared = self.0.shared.lock();
+        shared.checkpoints.orphan_segments_removed = checked_sum(
+            shared.checkpoints.orphan_segments_removed,
             removed,
             "checkpoint",
             "orphan_segments_removed",
@@ -672,36 +799,36 @@ impl MetricsRecorder {
     }
 
     pub(crate) fn record_reaper_join(&self) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        let result = checked_inc(&mut snapshot.job.reaper_joins, "job", "reaper_joins");
+        let mut shared = self.0.shared.lock();
+        let result = checked_inc(&mut shared.job.reaper_joins, "job", "reaper_joins");
         if result.is_err() {
-            snapshot.job.metrics_overflowed = true;
+            shared.job.metrics_overflowed = true;
         }
         result
     }
 
     pub(crate) fn record_reaper_join_error(&self) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
+        let mut shared = self.0.shared.lock();
         let result = checked_inc(
-            &mut snapshot.job.reaper_join_errors,
+            &mut shared.job.reaper_join_errors,
             "job",
             "reaper_join_errors",
         );
         if result.is_err() {
-            snapshot.job.metrics_overflowed = true;
+            shared.job.metrics_overflowed = true;
         }
         result
     }
 
     pub(crate) fn record_abandoned_runner_drop(&self) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
+        let mut shared = self.0.shared.lock();
         let result = checked_inc(
-            &mut snapshot.job.abandoned_runner_drops,
+            &mut shared.job.abandoned_runner_drops,
             "job",
             "abandoned_runner_drops",
         );
         if result.is_err() {
-            snapshot.job.metrics_overflowed = true;
+            shared.job.metrics_overflowed = true;
         }
         result
     }
@@ -714,11 +841,11 @@ impl MetricsRecorder {
     ) -> Option<Arc<RuntimeFailure>> {
         let mut ordered = failures.iter().collect::<Vec<_>>();
         ordered.sort_by(|left, right| left.origin.cmp(&right.origin));
-        let mut snapshot = self.0.snapshot.lock();
+        let mut shared = self.0.shared.lock();
         let mut first_overflow: Option<(String, &'static str)> = None;
         for failure in ordered {
             attempt_terminal_increment(
-                &mut snapshot.job.task_errors,
+                &mut shared.job.task_errors,
                 "job",
                 "task_errors",
                 &mut first_overflow,
@@ -737,24 +864,26 @@ impl MetricsRecorder {
                 }
                 FailureOrigin::SourceOpen { binding_id }
                 | FailureOrigin::SourceClose { binding_id } => {
-                    attempt_source_error(&mut snapshot.sources, binding_id, &mut first_overflow);
+                    attempt_source_error(&self.0.sources, binding_id, &mut first_overflow);
                 }
                 FailureOrigin::SinkOpen { output_id, sink_id }
                 | FailureOrigin::SinkClose { output_id, sink_id }
                 | FailureOrigin::SinkWrite { output_id, sink_id }
                 | FailureOrigin::SinkCheckpoint { output_id, sink_id } => attempt_sink_error(
-                    &mut snapshot.sinks,
+                    &self.0.sinks,
                     &sink_metric_id(output_id, sink_id),
                     &mut first_overflow,
                 ),
                 FailureOrigin::SinkIngress { output_id, .. } => {
-                    for (sink_id, metrics) in snapshot
+                    let prefix = sink_metric_prefix(output_id);
+                    for (sink_id, metrics) in self
+                        .0
                         .sinks
-                        .iter_mut()
-                        .filter(|(id, _)| id.starts_with(&sink_metric_prefix(output_id)))
+                        .iter()
+                        .filter(|(id, _)| id.starts_with(&prefix))
                     {
                         attempt_terminal_increment(
-                            &mut metrics.errors,
+                            &mut metrics.lock().errors,
                             sink_id,
                             "errors",
                             &mut first_overflow,
@@ -766,7 +895,7 @@ impl MetricsRecorder {
                         .strip_prefix("source:")
                         .and_then(|name| name.rsplit_once(':').map(|(id, _)| id))
                     {
-                        attempt_source_error(&mut snapshot.sources, source_id, &mut first_overflow);
+                        attempt_source_error(&self.0.sources, source_id, &mut first_overflow);
                     } else if let Some(node_id) = task_name.strip_prefix("operator:") {
                         attempt_node_error(&self.0.operators, node_id, &mut first_overflow);
                     }
@@ -777,7 +906,7 @@ impl MetricsRecorder {
             }
         }
         let (component_id, counter) = first_overflow?;
-        snapshot.job.metrics_overflowed = true;
+        shared.job.metrics_overflowed = true;
         Some(Arc::new(RuntimeFailure {
             origin: FailureOrigin::Metrics {
                 component_id: component_id.clone(),
@@ -799,46 +928,7 @@ impl MetricsRecorder {
 
     #[cfg(test)]
     pub(crate) fn preset_job_task_errors_for_test(&self, value: u64) {
-        self.0.snapshot.lock().job.task_errors = value;
-    }
-
-    fn with_edge(
-        &self,
-        edge_id: &str,
-        record: impl FnOnce(&mut EdgeRuntimeMetrics) -> Result<()>,
-    ) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        match snapshot.edges.get_mut(edge_id) {
-            Some(metrics) => record(metrics),
-            None if !self.0.strict_ids => Ok(()),
-            None => Err(unregistered_id("edge", edge_id)),
-        }
-    }
-
-    fn with_source(
-        &self,
-        source_id: &str,
-        record: impl FnOnce(&mut SourceMetrics) -> Result<()>,
-    ) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        match snapshot.sources.get_mut(source_id) {
-            Some(metrics) => record(metrics),
-            None if !self.0.strict_ids => Ok(()),
-            None => Err(unregistered_id("source", source_id)),
-        }
-    }
-
-    fn with_sink(
-        &self,
-        sink_id: &str,
-        record: impl FnOnce(&mut SinkMetrics) -> Result<()>,
-    ) -> Result<()> {
-        let mut snapshot = self.0.snapshot.lock();
-        match snapshot.sinks.get_mut(sink_id) {
-            Some(metrics) => record(metrics),
-            None if !self.0.strict_ids => Ok(()),
-            None => Err(unregistered_id("sink", sink_id)),
-        }
+        self.0.shared.lock().job.task_errors = value;
     }
 }
 
@@ -1086,12 +1176,12 @@ fn checked_duration(value: Duration, add: Duration, counter: &'static str) -> Re
 }
 
 fn attempt_source_error(
-    sources: &mut BTreeMap<String, SourceMetrics>,
+    sources: &BTreeMap<String, Arc<Mutex<SourceMetrics>>>,
     source_id: &str,
     overflow: &mut Option<(String, &'static str)>,
 ) {
-    if let Some(metrics) = sources.get_mut(source_id) {
-        attempt_terminal_increment(&mut metrics.errors, source_id, "errors", overflow);
+    if let Some(metrics) = sources.get(source_id) {
+        attempt_terminal_increment(&mut metrics.lock().errors, source_id, "errors", overflow);
     }
 }
 
@@ -1106,12 +1196,12 @@ fn attempt_node_error(
 }
 
 fn attempt_sink_error(
-    sinks: &mut BTreeMap<String, SinkMetrics>,
+    sinks: &BTreeMap<String, Arc<Mutex<SinkMetrics>>>,
     sink_id: &str,
     overflow: &mut Option<(String, &'static str)>,
 ) {
-    if let Some(metrics) = sinks.get_mut(sink_id) {
-        attempt_terminal_increment(&mut metrics.errors, sink_id, "errors", overflow);
+    if let Some(metrics) = sinks.get(sink_id) {
+        attempt_terminal_increment(&mut metrics.lock().errors, sink_id, "errors", overflow);
     }
 }
 
@@ -1212,6 +1302,43 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_preserve_source_to_sink_delivery_order_during_updates() {
+        let recorder = MetricsRecorder::new(
+            [],
+            ["source".into()],
+            (0..32).map(|index| format!("node-{index}")),
+            ["sink".into()],
+        );
+        let source = recorder.source("source").unwrap();
+        let sink = recorder.sink("sink").unwrap();
+        let cost = EnvelopeCost::new(1, 1, 8);
+        let ready = std::sync::Barrier::new(2);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let violation = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                for sequence in 0.. {
+                    source.record_data(cost, sequence).unwrap();
+                    sink.record_delivery(cost, &sink.timer()).unwrap();
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+            ready.wait();
+            let violation = (0..100).find_map(|_| {
+                let snapshot = recorder.snapshot();
+                let received = snapshot.sources["source"].data_batches;
+                let delivered = snapshot.sinks["sink"].delivered_batches;
+                (delivered > received).then_some((received, delivered))
+            });
+            stop.store(true, Ordering::Relaxed);
+            violation
+        });
+        assert_eq!(violation, None);
+    }
+
+    #[test]
     fn edge_message_slot_limit_is_copied_from_the_validated_budget() {
         let recorder = MetricsRecorder::new(
             [("edge".into(), EdgeBudget::new(3, 64).unwrap())],
@@ -1273,12 +1400,10 @@ mod tests {
     #[test]
     fn ordinary_counter_overflow_is_exact_and_never_wraps() {
         let recorder = MetricsRecorder::new([], ["source".into()], [], []);
-        {
-            let mut snapshot = recorder.0.snapshot.lock();
-            snapshot.sources.get_mut("source").unwrap().poll_count = u64::MAX;
-        }
+        let source = recorder.source("source").unwrap();
+        recorder.0.sources["source"].lock().poll_count = u64::MAX;
 
-        let error = recorder.record_source_poll("source").unwrap_err();
+        let error = source.record_poll().unwrap_err();
 
         assert!(matches!(
             error,
@@ -1296,20 +1421,283 @@ mod tests {
             [],
             [],
         );
+        let edge_handle = recorder.edge("edge").unwrap();
         {
-            let mut snapshot = recorder.0.snapshot.lock();
-            let edge = snapshot.edges.get_mut("edge").unwrap();
+            let mut edge = recorder.0.edges["edge"].lock();
             edge.channel.queue_depth = 1;
             edge.channel.charged_rows = 0;
             edge.channel.charged_bytes = 1;
         }
 
-        recorder.record_edge_drop("edge", EnvelopeCost::new(1, 1, 1));
+        edge_handle.record_drop(EnvelopeCost::new(1, 1, 1));
 
         let edge = &recorder.snapshot().edges["edge"];
         assert_eq!(edge.channel.queue_depth, 1);
         assert_eq!(edge.channel.charged_rows, 0);
         assert_eq!(edge.channel.charged_bytes, 1);
         assert!(edge.drop_invariant_violated);
+    }
+
+    #[test]
+    fn edge_handle_preserves_accounting_overflow_drop_underflow_and_strict_ids() {
+        let clock = Arc::new(TestClock::default());
+        let recorder = MetricsRecorder::with_clock(
+            [("edge".into(), EdgeBudget::new(4, 64).unwrap())],
+            [],
+            [],
+            [],
+            clock.clone(),
+        );
+        assert!(matches!(
+            recorder.edge("missing"),
+            Err(CalcFlowError::Internal { ref message })
+                if message == "unregistered streaming metrics edge ID \"missing\""
+        ));
+
+        let noop = MetricsRecorder::default().edge("unregistered").unwrap();
+        let record = datafusion::arrow::record_batch::RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(datafusion::arrow::array::Int64Array::from(vec![1]))
+                as datafusion::arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let data = crate::StreamMessage::data(
+            crate::Batch::table(vec![record], crate::BatchMetadata::default()).unwrap(),
+        );
+        let traffic = super::EdgeTraffic::of_message(&data, EnvelopeCost::new(1, 2, 16)).unwrap();
+        noop.record_blocked().unwrap();
+        noop.record_enqueue(traffic, Some(Duration::from_nanos(5)))
+            .unwrap();
+        noop.record_dequeue(traffic).unwrap();
+        noop.record_drop(EnvelopeCost::new(1, 2, 16));
+        assert!(MetricsRecorder::default().snapshot().edges.is_empty());
+
+        let edge = recorder.edge("edge").unwrap();
+        edge.record_blocked().unwrap();
+        let timer = edge.timer();
+        clock.0.store(12, Ordering::SeqCst);
+        let blocked_elapsed = timer.elapsed("edge", "blocked_duration").unwrap();
+        edge.record_enqueue(traffic, Some(blocked_elapsed)).unwrap();
+        let after_enqueue = &recorder.snapshot().edges["edge"];
+        assert_eq!(after_enqueue.input_batches, 1);
+        assert_eq!(after_enqueue.input_rows, 2);
+        assert_eq!(after_enqueue.input_bytes, 16);
+        assert_eq!(after_enqueue.channel.queue_depth, 1);
+        assert_eq!(after_enqueue.channel.charged_rows, 2);
+        assert_eq!(after_enqueue.channel.charged_bytes, 16);
+        assert_eq!(after_enqueue.channel.high_water_depth, 1);
+        assert_eq!(after_enqueue.channel.high_water_rows, 2);
+        assert_eq!(after_enqueue.channel.high_water_bytes, 16);
+        assert_eq!(after_enqueue.channel.blocked_sends, 1);
+        assert_eq!(
+            after_enqueue.channel.blocked_duration,
+            Duration::from_nanos(12)
+        );
+
+        edge.record_dequeue(traffic).unwrap();
+        let after_dequeue = &recorder.snapshot().edges["edge"];
+        assert_eq!(after_dequeue.output_batches, 1);
+        assert_eq!(after_dequeue.output_rows, 2);
+        assert_eq!(after_dequeue.output_bytes, 16);
+        assert_eq!(after_dequeue.channel.queue_depth, 0);
+        assert_eq!(after_dequeue.channel.charged_rows, 0);
+        assert_eq!(after_dequeue.channel.charged_bytes, 0);
+
+        edge.metrics.as_ref().unwrap().lock().input_batches = u64::MAX;
+        let overflow = edge.record_enqueue(traffic, None).unwrap_err();
+        assert!(matches!(
+            overflow,
+            CalcFlowError::InvalidArgument { ref field, ref message }
+                if field == "runtime.metrics.edge.input_batches" && message == "counter overflow"
+        ));
+        let unchanged = &recorder.snapshot().edges["edge"];
+        assert_eq!(unchanged.input_batches, u64::MAX);
+        assert_eq!(unchanged.channel.queue_depth, 0);
+
+        {
+            let mut guard = edge.metrics.as_ref().unwrap().lock();
+            guard.channel.queue_depth = 1;
+            guard.channel.charged_rows = 0;
+            guard.channel.charged_bytes = 1;
+        }
+        edge.record_drop(EnvelopeCost::new(1, 1, 1));
+        let dropped = &recorder.snapshot().edges["edge"];
+        assert!(dropped.drop_invariant_violated);
+        assert_eq!(dropped.channel.queue_depth, 1);
+        assert_eq!(dropped.channel.charged_rows, 0);
+        assert_eq!(dropped.channel.charged_bytes, 1);
+    }
+
+    #[test]
+    fn source_handle_preserves_accounting_overflow_and_strict_ids() {
+        let recorder = MetricsRecorder::new([], ["src".into()], [], []);
+        assert!(matches!(
+            recorder.source("missing"),
+            Err(CalcFlowError::Internal { ref message })
+                if message == "unregistered streaming metrics source ID \"missing\""
+        ));
+
+        let noop = MetricsRecorder::default().source("unregistered").unwrap();
+        noop.record_poll().unwrap();
+        noop.record_data(EnvelopeCost::new(1, 3, 24), 7).unwrap();
+        noop.record_output(EnvelopeCost::new(1, 3, 24)).unwrap();
+        noop.record_end();
+
+        let source = recorder.source("src").unwrap();
+        source.record_poll().unwrap();
+        source.record_data(EnvelopeCost::new(1, 3, 24), 7).unwrap();
+        source.record_output(EnvelopeCost::new(1, 3, 24)).unwrap();
+        source.record_end();
+
+        let snap = &recorder.snapshot().sources["src"];
+        assert_eq!(snap.poll_count, 1);
+        assert_eq!(snap.data_batches, 1);
+        assert_eq!(snap.data_rows, 3);
+        assert_eq!(snap.data_bytes, 24);
+        assert_eq!(snap.fully_fanned_out_batches, 1);
+        assert_eq!(snap.fully_fanned_out_rows, 3);
+        assert_eq!(snap.fully_fanned_out_bytes, 24);
+        assert_eq!(snap.latest_sequence, Some(7));
+        assert!(snap.ended);
+
+        source.metrics.as_ref().unwrap().lock().data_rows = u64::MAX;
+        let overflow = source
+            .record_data(EnvelopeCost::new(1, 1, 8), 8)
+            .unwrap_err();
+        assert!(matches!(
+            overflow,
+            CalcFlowError::InvalidArgument { ref field, ref message }
+                if field == "runtime.metrics.src.data_rows" && message == "counter overflow"
+        ));
+        let unchanged = &recorder.snapshot().sources["src"];
+        assert_eq!(unchanged.data_batches, 1);
+        assert_eq!(unchanged.data_rows, u64::MAX);
+        assert_eq!(unchanged.data_bytes, 24);
+        assert_eq!(unchanged.latest_sequence, Some(7));
+    }
+
+    #[test]
+    fn sink_handle_preserves_accounting_overflow_clock_error_and_strict_ids() {
+        let clock = Arc::new(TestClock::default());
+        let metric_id = super::sink_metric_id("out", "s1");
+        let recorder = MetricsRecorder::with_clock([], [], [], [metric_id.clone()], clock.clone());
+        assert!(matches!(
+            recorder.sink("missing"),
+            Err(CalcFlowError::Internal { ref message })
+                if message == "unregistered streaming metrics sink ID \"missing\""
+        ));
+
+        let noop = MetricsRecorder::default().sink("unregistered").unwrap();
+        let noop_timer = noop.timer();
+        noop.record_delivery(EnvelopeCost::new(1, 2, 16), &noop_timer)
+            .unwrap();
+
+        let sink = recorder.sink(&metric_id).unwrap();
+        let timer = sink.timer();
+        clock.0.store(25, Ordering::SeqCst);
+        sink.record_delivery(EnvelopeCost::new(1, 4, 32), &timer)
+            .unwrap();
+        let snap = &recorder.snapshot().sinks[&metric_id];
+        assert_eq!(snap.delivered_batches, 1);
+        assert_eq!(snap.delivered_rows, 4);
+        assert_eq!(snap.delivered_bytes, 32);
+        assert_eq!(snap.write_duration, Duration::from_nanos(25));
+
+        let backwards_timer = sink.timer();
+        clock.0.store(10, Ordering::SeqCst);
+        let backwards = sink
+            .record_delivery(EnvelopeCost::new(1, 1, 8), &backwards_timer)
+            .unwrap_err();
+        assert!(matches!(
+            backwards,
+            CalcFlowError::InvalidArgument { ref field, ref message }
+                if *field == format!("runtime.metrics.{metric_id}.write_duration")
+                    && message == "clock moved backwards"
+        ));
+
+        clock.0.store(30, Ordering::SeqCst);
+        let overflow_timer = sink.timer();
+        clock.0.store(35, Ordering::SeqCst);
+        sink.metrics.as_ref().unwrap().lock().write_duration = Duration::MAX;
+        let overflow = sink
+            .record_delivery(EnvelopeCost::new(1, 1, 8), &overflow_timer)
+            .unwrap_err();
+        assert!(matches!(
+            overflow,
+            CalcFlowError::InvalidArgument { ref field, ref message }
+                if *field == format!("runtime.metrics.{metric_id}.write_duration")
+                    && message == "counter overflow"
+        ));
+        let unchanged = &recorder.snapshot().sinks[&metric_id];
+        assert_eq!(unchanged.delivered_batches, 1);
+        assert_eq!(unchanged.delivered_rows, 4);
+        assert_eq!(unchanged.delivered_bytes, 32);
+        assert_eq!(unchanged.write_duration, Duration::MAX);
+    }
+
+    #[test]
+    fn account_terminal_errors_once_updates_per_component_source_and_sink_maps() {
+        let s1 = super::sink_metric_id("out", "s1");
+        let s2 = super::sink_metric_id("out", "s2");
+        let recorder = MetricsRecorder::new(
+            [],
+            ["src".into()],
+            ["node".into()],
+            [s1.clone(), s2.clone()],
+        );
+        recorder.0.sinks[&s2].lock().errors = u64::MAX;
+
+        let failures = vec![
+            Arc::new(RuntimeFailure {
+                origin: FailureOrigin::SourceOpen {
+                    binding_id: "src".into(),
+                },
+                error: CalcFlowError::Internal {
+                    message: "open".into(),
+                },
+            }),
+            Arc::new(RuntimeFailure {
+                origin: FailureOrigin::Task {
+                    task_id: crate::runtime::streaming::supervisor::TaskId::new(1),
+                    task_name: "source:src:pump".into(),
+                },
+                error: CalcFlowError::Internal {
+                    message: "pump".into(),
+                },
+            }),
+            Arc::new(RuntimeFailure {
+                origin: FailureOrigin::SinkWrite {
+                    output_id: "out".into(),
+                    sink_id: "s1".into(),
+                },
+                error: CalcFlowError::Internal {
+                    message: "write".into(),
+                },
+            }),
+            Arc::new(RuntimeFailure {
+                origin: FailureOrigin::SinkIngress {
+                    output_id: "out".into(),
+                    edge_id: "edge".into(),
+                },
+                error: CalcFlowError::Internal {
+                    message: "ingress".into(),
+                },
+            }),
+        ];
+
+        let overflow = recorder
+            .account_terminal_errors_once(&failures)
+            .expect("s2 error counter overflow returns one secondary");
+        assert!(matches!(
+            overflow.origin,
+            FailureOrigin::Metrics { ref component_id, counter }
+                if *component_id == s2 && counter == "errors"
+        ));
+        let snap = recorder.snapshot();
+        assert_eq!(snap.job.task_errors, 4);
+        assert!(snap.job.metrics_overflowed);
+        assert_eq!(snap.sources["src"].errors, 2);
+        assert_eq!(snap.sinks[&s1].errors, 2);
+        assert_eq!(snap.sinks[&s2].errors, u64::MAX);
     }
 }
