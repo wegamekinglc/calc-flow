@@ -331,7 +331,7 @@ pub(crate) fn export_table_with_cache<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     // One Arrow C stream preserves the table-level schema for every chunk.
     if batches.len() > 1 {
-        return export_table(py, schema, batches);
+        return export_table(py, schema, batches.to_vec());
     }
     let from_batches = table_from_batches(py)?;
     let records = PyList::empty(py);
@@ -346,9 +346,9 @@ pub(crate) fn export_table_with_cache<'py>(
 pub(crate) fn export_table<'py>(
     py: Python<'py>,
     schema: &SchemaRef,
-    batches: &[RecordBatch],
+    batches: Vec<RecordBatch>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let records = batches.to_vec().into_iter().map(Ok);
+    let records = batches.into_iter().map(Ok);
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new(records, Arc::clone(schema)));
     let reader = reader.into_pyarrow(py)?;

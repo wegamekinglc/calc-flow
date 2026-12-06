@@ -415,7 +415,7 @@ impl PyBatch {
         let table = inner
             .table_payload()
             .map_err(|_| PyTypeError::new_err("array batches do not contain a PyArrow table"))?;
-        arrow_compat::export_table(py, table.schema(), table.batches())
+        arrow_compat::export_table(py, table.schema(), table.batches().to_vec())
     }
 
     #[getter]
