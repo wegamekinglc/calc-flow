@@ -23,6 +23,22 @@ impl calc_flow::SecretResolver for TestUrl {
     }
 }
 
+struct TestUrlWithOtherSchema;
+
+impl calc_flow::SecretResolver for TestUrlWithOtherSchema {
+    fn resolve(
+        &self,
+        _reference: &calc_flow::SecretReference,
+    ) -> calc_flow::Result<calc_flow::SecretHandle> {
+        let url = connection_url();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        Ok(calc_flow::SecretHandle::from_bytes(
+            format!("{url}{separator}options=-csearch_path%3Dpublic%2Ccalc_flow_cdc_other")
+                .as_bytes(),
+        ))
+    }
+}
+
 fn connection_url() -> String {
     std::env::var("CALC_FLOW_PG_TEST_URL").unwrap_or_else(|_| {
         "postgresql://postgres:postgres@localhost:5432/postgres?sslmode=disable".into()
@@ -52,6 +68,48 @@ fn cdc_options() -> BTreeMap<String, Value> {
     ])
 }
 
+async fn prepare_cdc_snapshot(client: &tokio_postgres::Client) {
+    client
+        .batch_execute(
+            "DROP PUBLICATION IF EXISTS calc_flow_cdc_publication; \
+             DROP SCHEMA IF EXISTS calc_flow_cdc_other CASCADE; \
+             DROP TABLE IF EXISTS cdc_orders; \
+             CREATE SCHEMA calc_flow_cdc_other; \
+             CREATE TABLE calc_flow_cdc_other.cdc_orders (id TEXT NOT NULL, label BIGINT); \
+             CREATE TABLE cdc_orders (id BIGINT PRIMARY KEY, label TEXT NOT NULL); \
+             ALTER TABLE cdc_orders REPLICA IDENTITY FULL; \
+             INSERT INTO cdc_orders VALUES (1, 'one'), (2, 'two'), (3, 'three'); \
+             CREATE PUBLICATION calc_flow_cdc_publication FOR TABLE cdc_orders;",
+        )
+        .await
+        .expect("prepares CDC relation and publication");
+}
+
+async fn cleanup_cdc_snapshot(client: &tokio_postgres::Client) {
+    client
+        .batch_execute(
+            "SELECT pg_drop_replication_slot('calc_flow_cdc_orders') \
+             WHERE EXISTS (SELECT 1 FROM pg_replication_slots \
+                           WHERE slot_name = 'calc_flow_cdc_orders'); \
+             DROP PUBLICATION calc_flow_cdc_publication; \
+             DROP TABLE cdc_orders; \
+             DROP SCHEMA calc_flow_cdc_other CASCADE;",
+        )
+        .await
+        .expect("cleans CDC artifacts");
+    assert!(
+        client
+            .query_opt(
+                "SELECT slot_name FROM pg_replication_slots WHERE slot_name = $1",
+                &[&"calc_flow_cdc_orders"],
+            )
+            .await
+            .expect("checks CDC slot cleanup")
+            .is_none(),
+        "CDC cleanup retained its replication slot"
+    );
+}
+
 #[tokio::test]
 #[ignore = "container-backed; PostgreSQL must use wal_level=logical"]
 async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
@@ -62,21 +120,11 @@ async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
         .await
         .expect("connects to PostgreSQL");
     let connection = tokio::spawn(connection);
-    client
-        .batch_execute(
-            "DROP PUBLICATION IF EXISTS calc_flow_cdc_publication; \
-             DROP TABLE IF EXISTS cdc_orders; \
-             CREATE TABLE cdc_orders (id BIGINT PRIMARY KEY, label TEXT NOT NULL); \
-             ALTER TABLE cdc_orders REPLICA IDENTITY FULL; \
-             INSERT INTO cdc_orders VALUES (1, 'one'), (2, 'two'), (3, 'three'); \
-             CREATE PUBLICATION calc_flow_cdc_publication FOR TABLE cdc_orders;",
-        )
-        .await
-        .expect("prepares CDC relation and publication");
+    prepare_cdc_snapshot(&client).await;
 
     let factory = PostgresSourceFactory::new();
     let mut source = factory
-        .open(&cdc_options(), &TestUrl)
+        .open(&cdc_options(), &TestUrlWithOtherSchema)
         .await
         .expect("factory opens the CDC source");
     source
@@ -119,6 +167,16 @@ async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
         Value::Bool(true)
     );
     let record = &first_cdc.table_payload().unwrap().batches()[0];
+    calc_flow::EventTime::import_timestamp(
+        0,
+        record
+            .schema()
+            .field_with_name("commit_time")
+            .unwrap()
+            .data_type(),
+        "commit_time",
+    )
+    .expect("CDC commit time is valid event time");
     let operations = record
         .column(0)
         .as_any()
@@ -129,27 +187,80 @@ async fn exported_snapshot_hands_off_to_pgoutput_without_a_gap() {
 
     source.close().await.expect("joins the replication worker");
     wait_for_inactive_slot(&client, "calc_flow_cdc_orders").await;
+    cleanup_cdc_snapshot(&client).await;
+    drop(client);
+    connection
+        .await
+        .expect("connection task joins")
+        .expect("connection closes");
+}
+
+#[tokio::test]
+#[ignore = "container-backed; PostgreSQL must use wal_level=logical"]
+async fn cdc_preflight_rejects_a_same_named_table_from_another_schema() {
+    if !containers_enabled() {
+        return;
+    }
+    let (client, connection) = tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connects to PostgreSQL");
+    let connection = tokio::spawn(connection);
     client
         .batch_execute(
-            "SELECT pg_drop_replication_slot('calc_flow_cdc_orders') \
+            "SELECT pg_drop_replication_slot('calc_flow_cdc_identity') \
              WHERE EXISTS (SELECT 1 FROM pg_replication_slots \
-                           WHERE slot_name = 'calc_flow_cdc_orders'); \
-             DROP PUBLICATION calc_flow_cdc_publication; \
-             DROP TABLE cdc_orders;",
+                           WHERE slot_name = 'calc_flow_cdc_identity' AND NOT active);\
+             DROP PUBLICATION IF EXISTS calc_flow_cdc_identity_publication;\
+             DROP SCHEMA IF EXISTS calc_flow_cdc_other CASCADE;\
+             DROP TABLE IF EXISTS cdc_identity_target;\
+             CREATE SCHEMA calc_flow_cdc_other;\
+             CREATE TABLE cdc_identity_target (id BIGINT PRIMARY KEY, label TEXT NOT NULL);\
+             ALTER TABLE cdc_identity_target REPLICA IDENTITY FULL;\
+             CREATE TABLE calc_flow_cdc_other.cdc_identity_target (\
+                 id BIGINT PRIMARY KEY, label TEXT NOT NULL);\
+             ALTER TABLE calc_flow_cdc_other.cdc_identity_target REPLICA IDENTITY FULL;\
+             CREATE PUBLICATION calc_flow_cdc_identity_publication \
+               FOR TABLE calc_flow_cdc_other.cdc_identity_target;",
         )
         .await
-        .expect("cleans CDC artifacts");
+        .expect("prepares a publication for only the decoy relation");
+    let mut options = cdc_options();
+    options.insert("table".into(), json!("cdc_identity_target"));
+    options.insert("slot".into(), json!("calc_flow_cdc_identity"));
+    options.insert(
+        "publication".into(),
+        json!("calc_flow_cdc_identity_publication"),
+    );
+    let factory = PostgresSourceFactory::new();
+    let mut source = factory
+        .open(&options, &TestUrlWithOtherSchema)
+        .await
+        .expect("factory opens the configured source");
+    let error = source
+        .open(None)
+        .await
+        .expect_err("publication membership must match the resolved relation");
+    assert!(error.to_string().contains("publication"), "{error}");
     assert!(
         client
             .query_opt(
                 "SELECT slot_name FROM pg_replication_slots WHERE slot_name = $1",
-                &[&"calc_flow_cdc_orders"],
+                &[&"calc_flow_cdc_identity"],
             )
             .await
-            .expect("checks CDC slot cleanup")
+            .expect("checks preflight has no lifecycle side effects")
             .is_none(),
-        "CDC cleanup retained its replication slot"
+        "rejected relation created a replication slot"
     );
+    source.close().await.expect("closes rejected source");
+    client
+        .batch_execute(
+            "DROP PUBLICATION calc_flow_cdc_identity_publication;\
+             DROP TABLE cdc_identity_target;\
+             DROP SCHEMA calc_flow_cdc_other CASCADE;",
+        )
+        .await
+        .expect("cleans relation identity fixtures");
     drop(client);
     connection
         .await

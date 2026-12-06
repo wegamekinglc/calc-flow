@@ -292,6 +292,106 @@ fn factories_register_both_postgresql_lifecycles() {
     );
 }
 
+async fn prepare_projected_relations(client: &tokio_postgres::Client) {
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS calc_flow_other CASCADE;\
+             DROP TABLE IF EXISTS projection_orders;\
+             CREATE SCHEMA calc_flow_other;\
+             CREATE TABLE calc_flow_other.projection_orders (id TEXT NOT NULL, note BIGINT);\
+             CREATE TABLE public.projection_orders (\
+                 id BIGINT PRIMARY KEY, updated_at TIMESTAMPTZ NOT NULL, label TEXT NOT NULL);\
+             INSERT INTO public.projection_orders VALUES (7, '2026-01-01 00:00:00+00', 'kept');",
+        )
+        .await
+        .expect("creates same-named relations");
+}
+
+fn projected_options() -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("table".into(), json!("projection_orders")),
+        ("mode".into(), json!("snapshot")),
+        (
+            "columns".into(),
+            json!([
+                {"name": "id", "data_type": "int64", "nullable": false},
+                {"name": "updated_at", "data_type": "timestamp[us, UTC]", "nullable": false}
+            ]),
+        ),
+    ])
+}
+
+async fn assert_one_projected_row(
+    source: &mut calc_flow_connectors::postgresql::PostgresSource,
+    expected: &arrow::datatypes::SchemaRef,
+) {
+    let Some(calc_flow::SourceEvent::Data { batch, .. }) =
+        source.next_with_secrets(&PassUrl).await.expect("reads")
+    else {
+        panic!("expected one projected row");
+    };
+    let payload = batch.table_payload().unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(payload.schema(), expected);
+    calc_flow::EventTime::import_timestamp(0, payload.schema().field(1).data_type(), "updated_at")
+        .expect("TIMESTAMPTZ is valid event time");
+}
+
+#[test]
+#[ignore = "broker-backed; set CALC_FLOW_CONNECTOR_CONTAINERS=1 with a PostgreSQL service"]
+fn projected_snapshot_uses_the_selected_relation_and_core_compatible_timestamps() {
+    if !containers_enabled() {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        use calc_flow::StreamSource as _;
+
+        let (client, conn) = tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+            .await
+            .expect("connects");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        prepare_projected_relations(&client).await;
+        let mut options = projected_options();
+        let expected = calc_flow_connectors::arrow_schema::schema_from_spec(
+            &PostgresSourceConfig::from_options(&options)
+                .unwrap()
+                .columns,
+        )
+        .expect("declared schema");
+        for incremental in [false, true] {
+            if incremental {
+                options.insert("mode".into(), json!("incremental_query"));
+                options.insert("cursor_columns".into(), json!(["updated_at", "id"]));
+            }
+            let config = PostgresSourceConfig::from_options(&options).unwrap();
+            let mut source = calc_flow_connectors::postgresql::PostgresSource::new(config).unwrap();
+            let calc_flow::SourceSchema::Exact(capability) = source.capabilities().schema else {
+                panic!("projection must expose an exact schema");
+            };
+            assert_eq!(capability, expected);
+            source
+                .open_with_secrets(None, &PassUrl)
+                .await
+                .expect("opens");
+            assert_one_projected_row(&mut source, &expected).await;
+            source.close().await.expect("closes");
+        }
+        client
+            .batch_execute(
+                "DROP TABLE public.projection_orders;\
+                 DROP SCHEMA calc_flow_other CASCADE;",
+            )
+            .await
+            .expect("cleans relations");
+    });
+}
+
 #[test]
 #[ignore = "broker-backed; set CALC_FLOW_CONNECTOR_CONTAINERS=1 with a PostgreSQL service"]
 #[allow(

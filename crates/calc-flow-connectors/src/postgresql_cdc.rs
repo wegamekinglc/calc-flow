@@ -69,6 +69,7 @@ pub(crate) struct PostgresCdcSource {
     config: PostgresSourceConfig,
     endpoint_url: String,
     client: Option<ReplicationClient>,
+    relation_id: Option<u32>,
     relations: BTreeMap<u32, Arc<Relation>>,
     transaction: Option<Transaction>,
     pending_events: VecDeque<SourceEvent>,
@@ -118,6 +119,7 @@ impl PostgresCdcSource {
             config,
             endpoint_url,
             client: None,
+            relation_id: None,
             relations: BTreeMap::new(),
             transaction: None,
             pending_events: VecDeque::new(),
@@ -220,7 +222,7 @@ impl PostgresCdcSource {
         }
     }
 
-    async fn preflight_relation(&self) -> Result<()> {
+    async fn preflight_relation(&mut self) -> Result<()> {
         let (client, driver) = crate::postgresql::connect_postgres(&self.endpoint_url).await?;
         let result = validate_cdc_relation(&client, &self.config).await;
         drop(client);
@@ -228,7 +230,8 @@ impl PostgresCdcSource {
             driver.abort();
         }
         let _ = driver.await;
-        result
+        self.relation_id = Some(result?);
+        Ok(())
     }
 
     async fn ensure_slot_absent(&self) -> Result<()> {
@@ -404,7 +407,7 @@ impl PostgresCdcSource {
     // Slot preflight keeps the complete server-side compatibility matrix at the
     // I/O boundary so no replication task starts from an ambiguous state.
     // #lizard forgives
-    async fn preflight_slot(&self, start_lsn: u64) -> Result<()> {
+    async fn preflight_slot(&mut self, start_lsn: u64) -> Result<()> {
         let (client, driver) = crate::postgresql::connect_postgres(&self.endpoint_url).await?;
         let result = async {
             let row = client
@@ -468,7 +471,8 @@ impl PostgresCdcSource {
             driver.abort();
         }
         let _ = driver.await;
-        result
+        self.relation_id = Some(result?);
+        Ok(())
     }
 
     // pgoutput messages form one transaction state machine; branching here is
@@ -558,7 +562,7 @@ impl PostgresCdcSource {
             b'R' => {
                 let relation = Arc::new(decoder.relation()?);
                 decoder.finish()?;
-                if relation.name != self.config.table {
+                if self.relation_id != Some(relation.id) || relation.name != self.config.table {
                     return Err(cdc_error(
                         "schema",
                         format!(
@@ -1335,15 +1339,17 @@ struct SnapshotColumn {
     key: bool,
 }
 
-async fn validate_cdc_relation(client: &Client, config: &PostgresSourceConfig) -> Result<()> {
+async fn validate_cdc_relation(client: &Client, config: &PostgresSourceConfig) -> Result<u32> {
     let row = client
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_publication_tables \
-             WHERE pubname = $1 AND tablename = $2), \
+            "SELECT EXISTS (SELECT 1 FROM pg_publication_tables p \
+             WHERE p.pubname = $1 AND p.tablename = $2 \
+               AND p.schemaname = (SELECT n.nspname FROM pg_class c \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   WHERE c.oid = to_regclass($2))), \
              (SELECT c.relreplident::text FROM pg_class c \
-              JOIN pg_namespace n ON n.oid = c.relnamespace \
-              WHERE c.relname = $2 \
-                AND n.nspname = ANY(current_schemas(false)) LIMIT 1)",
+              WHERE c.oid = to_regclass($2)), \
+             (SELECT c.oid FROM pg_class c WHERE c.oid = to_regclass($2))",
             &[&config.publication.as_deref(), &config.table],
         )
         .await
@@ -1360,7 +1366,8 @@ async fn validate_cdc_relation(client: &Client, config: &PostgresSourceConfig) -
             "require_before needs REPLICA IDENTITY FULL",
         ));
     }
-    Ok(())
+    row.get::<_, Option<u32>>(2)
+        .ok_or_else(|| cdc_error("preflight", "configured table is missing"))
 }
 
 async fn load_snapshot_columns(
@@ -1374,8 +1381,7 @@ async fn load_snapshot_columns(
                      AND i.indisprimary AND a.attnum = ANY(i.indkey)) \
              FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relname = $1 AND n.nspname = ANY(current_schemas(false)) \
+             WHERE c.oid = to_regclass($1) \
                AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped \
              ORDER BY a.attnum",
             &[&config.table],
@@ -1509,7 +1515,7 @@ fn snapshot_record_batch(
             Arc::new(UInt64Array::from(vec![consistent_lsn; row_count])),
             Arc::new(
                 TimestampMicrosecondArray::from(vec![snapshot_time_unix_micros; row_count])
-                    .with_timezone_utc(),
+                    .with_timezone("UTC"),
             ),
             Arc::new(key),
             Arc::new(before),
@@ -1527,7 +1533,7 @@ fn cdc_event_schema(nested_fields: Fields) -> Arc<Schema> {
         Field::new("commit_lsn", DataType::UInt64, false),
         Field::new(
             "commit_time",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             false,
         ),
         Field::new("key", DataType::Struct(nested_fields.clone()), true),
@@ -1933,7 +1939,7 @@ fn transaction_record_batch(
     let xids = UInt32Array::from(vec![transaction.xid; changes.len()]);
     let lsns = UInt64Array::from(vec![commit_lsn; changes.len()]);
     let times = TimestampMicrosecondArray::from(vec![commit_time_unix_micros; changes.len()])
-        .with_timezone_utc();
+        .with_timezone("UTC");
     let key = change_struct_array(
         &relation,
         &nested_fields,
@@ -2107,7 +2113,7 @@ fn cdc_column_array(column: &RelationColumn, values: &[Option<&[u8]>]) -> Result
                 .map(|value| value.as_deref().map(parse_timestamptz_text).transpose())
                 .collect::<Result<Vec<_>>>()?;
             Ok(Arc::new(
-                TimestampMicrosecondArray::from(values).with_timezone_utc(),
+                TimestampMicrosecondArray::from(values).with_timezone("UTC"),
             ))
         }
         PgType::UUID => {
@@ -2251,6 +2257,18 @@ mod tests {
         validate_relation_schema(&config, &relation).unwrap();
         relation.columns[1].name = "renamed".into();
         assert!(validate_relation_schema(&config, &relation).is_err());
+    }
+
+    #[test]
+    fn pgoutput_rejects_relation_without_the_preflight_oid() {
+        let mut source = PostgresCdcSource::new(cdc_config(), "unused".into()).unwrap();
+        source.relation_id = Some(42);
+        let mut message = relation_message();
+        message[1..5].copy_from_slice(&43_u32.to_be_bytes());
+        let error = source
+            .decode_change(&message)
+            .expect_err("same-named relation with another OID must be rejected");
+        assert!(error.to_string().contains("unexpected relation"), "{error}");
     }
 
     #[test]

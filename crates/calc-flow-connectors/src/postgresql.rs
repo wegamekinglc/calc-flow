@@ -371,20 +371,7 @@ impl PostgresSource {
         let schema = if config.columns.is_empty() {
             SourceSchema::DynamicOrUnknown
         } else {
-            SourceSchema::Exact(
-                arrow_schema(
-                    &config
-                        .columns
-                        .iter()
-                        .map(|field| PgColumn {
-                            name: field.name.clone(),
-                            data_type: tokio_postgres::types::Type::TEXT,
-                            nullable: field.nullable,
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(|error| fail("open", &error.to_string()))?,
-            )
+            SourceSchema::Exact(crate::arrow_schema::schema_from_spec(&config.columns)?)
         };
         let capabilities = SourceCapabilities {
             replay_positioning: match config.mode {
@@ -438,6 +425,10 @@ impl PostgresSource {
             let _ = settle_connection(&mut self.client, &mut self.connection_driver).await;
             return Err(primary);
         }
+        if let Err(error) = self.apply_projection() {
+            let _ = settle_connection(&mut self.client, &mut self.connection_driver).await;
+            return Err(error);
+        }
         if let Err(error) = self.validate_cursor_columns() {
             let _ = settle_connection(&mut self.client, &mut self.connection_driver).await;
             return Err(error);
@@ -472,7 +463,7 @@ impl PostgresSource {
                 "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
-                 WHERE c.relname = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+                 WHERE c.oid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attnum",
                 &[&self.config.table],
             )
@@ -490,6 +481,39 @@ impl PostgresSource {
                 }
             })
             .collect();
+        Ok(())
+    }
+
+    fn apply_projection(&mut self) -> Result<()> {
+        if self.config.columns.is_empty() {
+            return Ok(());
+        }
+        let projected = self
+            .config
+            .columns
+            .iter()
+            .map(|field| {
+                self.columns
+                    .iter()
+                    .find(|column| column.name == field.name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        fail(
+                            "open",
+                            &format!("projection column {:?} is missing", field.name),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let actual = arrow_schema(&projected)?;
+        let expected = crate::arrow_schema::schema_from_spec(&self.config.columns)?;
+        if actual != expected {
+            return Err(fail(
+                "open",
+                "table schema differs from the declared Arrow projection",
+            ));
+        }
+        self.columns = projected;
         Ok(())
     }
 
@@ -521,11 +545,10 @@ impl PostgresSource {
                 "SELECT array_agg(a.attname ORDER BY key.ordinality) \
                  FROM pg_index i \
                  JOIN pg_class c ON c.oid = i.indrelid \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
                  JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS key(attnum, ordinality) \
                    ON key.ordinality <= i.indnkeyatts \
                  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = key.attnum \
-                 WHERE c.relname = $1 AND n.nspname = ANY(current_schemas(false)) \
+                 WHERE c.oid = to_regclass($1) \
                    AND i.indisunique AND i.indisvalid \
                  GROUP BY i.indexrelid",
                 &[&self.config.table],
@@ -1952,6 +1975,26 @@ mod tests {
             ("pipeline".into(), Value::String("pipeline".into())),
             ("output".into(), Value::String("output".into())),
         ])
+    }
+
+    #[test]
+    fn explicit_source_projection_preserves_declared_schema() {
+        let mut options = source_options("snapshot");
+        options.insert(
+            "columns".into(),
+            serde_json::json!([
+                {"name": "id", "data_type": "int64", "nullable": false}
+            ]),
+        );
+        let config = PostgresSourceConfig::from_options(&options).unwrap();
+        let source = PostgresSource::new(config).unwrap();
+        let SourceSchema::Exact(schema) = source.capabilities.schema else {
+            panic!("explicit projection must have an exact schema");
+        };
+        assert_eq!(
+            schema.field(0).data_type(),
+            &arrow::datatypes::DataType::Int64
+        );
     }
 
     #[test]

@@ -325,6 +325,25 @@ fn test_rolling_projection_with_explicit_watermarks_matches_runner() {
 }
 
 #[test]
+fn durable_session_drop_inside_tokio_runtime_does_not_panic() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("managed");
+    let mut config = session_config();
+    config.checkpointing = true;
+    let session = StreamSession::new_with_checkpoints(
+        rolling_projection_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async move { drop(session) });
+}
+
+#[test]
 fn durable_session_checkpoint_restores_operator_and_input_progress() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("managed");
