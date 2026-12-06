@@ -806,6 +806,46 @@ mod checkpoint_cut_tests {
         }
     }
 
+    #[tokio::test]
+    async fn backpressured_submit_publishes_queued_admission_before_drain() {
+        let prepared = Arc::new(
+            prepare_stream_job(
+                "compiled",
+                &[source("only")],
+                StreamProgressRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let (sender, _receiver) = edge_channel("only", EdgeBudget::default()).unwrap();
+        let coordinator = LiveProgressCoordinator::new(
+            &prepared,
+            BTreeMap::from([("only".into(), vec![sender])]),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let active_drive = coordinator.0.drive_serial.lock().await;
+        let mut submit = Box::pin(coordinator.submit(
+            binding("only"),
+            RawIngressEvent::Data(batch(0)),
+            exact(1),
+        ));
+        assert!(futures::poll!(submit.as_mut()).is_pending());
+        let status = coordinator.status_handle().snapshot().current;
+        assert_eq!(status.unsettled_receipts, 1);
+        assert_eq!(status.bindings[&binding("only")].queued_envelopes, 1);
+        assert_eq!(status.counters.accepted_envelopes, 1);
+        drop(active_drive);
+        submit.await.unwrap();
+        assert_eq!(
+            coordinator
+                .status_handle()
+                .snapshot()
+                .current
+                .unsettled_receipts,
+            0
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn live_coordinator_does_not_wake_for_disabled_batches_until_terminal() {
         let prepared = Arc::new(
@@ -3712,7 +3752,19 @@ impl LiveProgressCoordinator {
         self.0
             .status
             .observe_unsettled(receipt.unsettled_after_accept());
-        let _drive = self.0.drive_serial.lock().await;
+        let _drive = if let Ok(guard) = self.0.drive_serial.try_lock() {
+            guard
+        } else {
+            // A prior drain may wait on downstream capacity. Report the queued
+            // admission while this caller waits for that drain to finish.
+            {
+                let driver = self.0.driver.lock().await;
+                self.0
+                    .status
+                    .update_in_place(|status| driver.update_status_in_place(status));
+            }
+            self.0.drive_serial.lock().await
+        };
         // One snapshot includes this receipt unless an earlier turn settled it.
         // Timers that become due during dispatch can run in a later turn.
         self.drive_once(&self.0.cancellation).await?;

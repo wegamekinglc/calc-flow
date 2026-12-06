@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     ChannelMetrics, EnvelopeCost, StreamMessage,
@@ -150,7 +150,7 @@ impl MetricsTimer {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct SharedMetrics {
     job: JobMetrics,
     checkpoints: CheckpointMetrics,
@@ -164,6 +164,22 @@ struct MetricsInner {
     sinks: BTreeMap<String, Arc<Mutex<SinkMetrics>>>,
     clock: Arc<dyn MetricsClock>,
     strict_ids: bool,
+}
+
+fn lock_components<T>(
+    components: &BTreeMap<String, Arc<Mutex<T>>>,
+) -> Vec<(&str, MutexGuard<'_, T>)> {
+    components
+        .iter()
+        .map(|(id, metrics)| (id.as_str(), metrics.lock()))
+        .collect()
+}
+
+fn copy_components<T: Clone>(locked: Vec<(&str, MutexGuard<'_, T>)>) -> BTreeMap<String, T> {
+    locked
+        .into_iter()
+        .map(|(id, metrics)| (id.to_owned(), metrics.clone()))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -590,34 +606,20 @@ impl MetricsRecorder {
     }
 
     pub(crate) fn snapshot(&self) -> M2MetricsSnapshot {
-        let shared = self.0.shared.lock().clone();
+        // Match terminal error accounting's shared-first lock order and hold all
+        // guards until the last component is locked. Counters then share one cut.
+        let shared = self.0.shared.lock();
+        let edges = lock_components(&self.0.edges);
+        let sources = lock_components(&self.0.sources);
+        let nodes = lock_components(&self.0.operators);
+        let sinks = lock_components(&self.0.sinks);
         M2MetricsSnapshot {
-            job: shared.job,
-            edges: self
-                .0
-                .edges
-                .iter()
-                .map(|(edge_id, metrics)| (edge_id.clone(), metrics.lock().clone()))
-                .collect(),
-            sources: self
-                .0
-                .sources
-                .iter()
-                .map(|(source_id, metrics)| (source_id.clone(), metrics.lock().clone()))
-                .collect(),
-            nodes: self
-                .0
-                .operators
-                .iter()
-                .map(|(node_id, metrics)| (node_id.clone(), metrics.lock().clone()))
-                .collect(),
-            sinks: self
-                .0
-                .sinks
-                .iter()
-                .map(|(sink_id, metrics)| (sink_id.clone(), metrics.lock().clone()))
-                .collect(),
-            checkpoints: shared.checkpoints,
+            job: shared.job.clone(),
+            edges: copy_components(edges),
+            sources: copy_components(sources),
+            nodes: copy_components(nodes),
+            sinks: copy_components(sinks),
+            checkpoints: shared.checkpoints.clone(),
         }
     }
 
@@ -1297,6 +1299,43 @@ mod tests {
         );
         assert_eq!(snapshot.nodes["node"].late_rows, 3);
         assert_eq!(snapshot.nodes["node"].affected_batches, 2);
+    }
+
+    #[test]
+    fn snapshots_preserve_source_to_sink_delivery_order_during_updates() {
+        let recorder = MetricsRecorder::new(
+            [],
+            ["source".into()],
+            (0..32).map(|index| format!("node-{index}")),
+            ["sink".into()],
+        );
+        let source = recorder.source("source").unwrap();
+        let sink = recorder.sink("sink").unwrap();
+        let cost = EnvelopeCost::new(1, 1, 8);
+        let ready = std::sync::Barrier::new(2);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let violation = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                for sequence in 0.. {
+                    source.record_data(cost, sequence).unwrap();
+                    sink.record_delivery(cost, &sink.timer()).unwrap();
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+            ready.wait();
+            let violation = (0..100).find_map(|_| {
+                let snapshot = recorder.snapshot();
+                let received = snapshot.sources["source"].data_batches;
+                let delivered = snapshot.sinks["sink"].delivered_batches;
+                (delivered > received).then_some((received, delivered))
+            });
+            stop.store(true, Ordering::Relaxed);
+            violation
+        });
+        assert_eq!(violation, None);
     }
 
     #[test]
