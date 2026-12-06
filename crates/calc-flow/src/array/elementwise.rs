@@ -579,7 +579,7 @@ fn compare(
     check: &mut dyn FnMut() -> Result<()>,
     mut compare_f32: impl FnMut(f32, f32) -> bool,
     mut compare_f64: impl FnMut(f64, f64) -> bool,
-    mut compare_i32: impl FnMut(i32, i32) -> bool,
+    mut compare_integer: impl FnMut(i32, i32) -> bool,
 ) -> Result<NativeArray> {
     let dtype = if left.dtype() == ArrayDType::Int32 && right.dtype() == ArrayDType::Int32 {
         ArrayDType::Int32
@@ -592,7 +592,7 @@ fn compare(
     let right = BroadcastView::new(right, shape);
     match dtype {
         ArrayDType::Int32 => boolean_output(shape, nullable, execution, check, |index| {
-            Some(compare_i32(left.int32(index)?, right.int32(index)?))
+            Some(compare_integer(left.int32(index)?, right.int32(index)?))
         }),
         // Match DataFusion comparisons without normalizing or widening the input buffers.
         ArrayDType::Float32 => boolean_output(shape, nullable, execution, check, |index| {

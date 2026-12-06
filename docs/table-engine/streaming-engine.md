@@ -217,11 +217,13 @@ epoch-idempotent sinks pre-commit at the cut. The runtime publishes the
 v4 manifest before committing the recorded sink decisions. An explicit
 checkpoint request completes after those decisions settle.
 
-The runner uses the highest complete compatible manifest. It validates the
-semantic plan fingerprint, binding and participant identities, state
-versions, and persisted objects before releasing the data gate. Sources
-resume at their recorded next unread positions. A published decision can
-require sink recovery even when the earlier job did not report completion.
+The runner validates each published manifest in the lineage and selects the
+highest complete epoch. A corrupt or incompatible manifest stops recovery.
+Before releasing the data gate, the runner checks the semantic plan
+fingerprint, binding and participant identities, state versions, and
+persisted objects. Sources resume at their recorded next unread positions.
+A published decision can require sink recovery even when the earlier job did
+not report completion.
 A terminal checkpoint records the drained graph. Resuming a compatible
 terminal manifest settles sinks and returns completion without rereading
 ended sources or re-emitting final rows. [Manifest and recovery](runtime-envelope.md#manifest-publication-and-recovery)
