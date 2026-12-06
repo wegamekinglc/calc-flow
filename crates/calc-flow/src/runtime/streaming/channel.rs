@@ -224,13 +224,13 @@ pub fn edge_channel(
     edge: impl Into<String>,
     budget: EdgeBudget,
 ) -> Result<(EdgeSender, EdgeReceiver)> {
-    edge_channel_with_metrics(edge, budget, MetricsRecorder::default())
+    edge_channel_with_metrics(edge, budget, &MetricsRecorder::default())
 }
 
 pub(crate) fn edge_channel_with_metrics(
     edge: impl Into<String>,
     budget: EdgeBudget,
-    metrics: MetricsRecorder,
+    metrics: &MetricsRecorder,
 ) -> Result<(EdgeSender, EdgeReceiver)> {
     let shared = Arc::new(Shared {
         core: EdgeQueueCore::new(edge.into(), budget, metrics)?,
@@ -707,7 +707,7 @@ mod tests {
                 max_rows: 4,
                 max_bytes: 64,
             },
-            recorder.clone(),
+            &recorder,
         )
         .unwrap();
 
@@ -765,14 +765,14 @@ mod tests {
                 max_rows: 1,
                 max_bytes: 8,
             },
-            recorder.clone(),
+            &recorder,
         )
         .unwrap();
         let message = data_message(&[1]);
         let cost = EnvelopeCost::of_message(&message).unwrap();
         sender.send(message).await.unwrap();
 
-        recorder.record_edge_drop("edge", cost);
+        recorder.edge("edge").unwrap().record_drop(cost);
         drop(receiver);
 
         let edge = &recorder.snapshot().edges["edge"];

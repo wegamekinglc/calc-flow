@@ -709,6 +709,244 @@ mod checkpoint_cut_tests {
             Some(Epoch::INITIAL)
         );
     }
+
+    fn idle_source(value: &str, idle_timeout: std::time::Duration) -> SourceBindingSpec {
+        SourceBindingSpec {
+            descriptor: SourceDescriptor::new(
+                binding(value),
+                DeclaredSchema::DynamicOrUnknown,
+                NativeWatermarkCapability::NeverEmits,
+                ReplayPositioningCapability::ExactPauseReportAndSeek,
+                None,
+            ),
+            watermark_policy: WatermarkPolicy::Disabled {
+                idle_timeout: Some(idle_timeout),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn live_progress_in_place_status_matches_fresh_status_and_tracks_peaks() {
+        let prepared = Arc::new(
+            prepare_stream_job(
+                "compiled",
+                &[generated_source("left"), source("right")],
+                StreamProgressRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let budget = EdgeBudget {
+            max_rows: 8,
+            max_bytes: 1 << 20,
+        };
+        let (left_sender, mut left_receiver) = edge_channel("left", budget).unwrap();
+        let (right_sender, mut right_receiver) = edge_channel("right", budget).unwrap();
+        let coordinator = LiveProgressCoordinator::new(
+            &prepared,
+            BTreeMap::from([
+                ("left".into(), vec![left_sender]),
+                ("right".into(), vec![right_sender]),
+            ]),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let status_handle = coordinator.status_handle();
+
+        coordinator
+            .submit(
+                binding("left"),
+                RawIngressEvent::Data(timestamp_batch(0, 20)),
+                exact(1),
+            )
+            .await
+            .unwrap();
+        let _ = left_receiver.recv().await.unwrap().unwrap();
+
+        {
+            let driver = coordinator.0.driver.lock().await;
+            let evidence = status_handle.snapshot();
+            assert_eq!(evidence.current, driver.status());
+            assert!(evidence.maximum_unsettled_receipts >= 1);
+            assert_eq!(
+                evidence.current.bindings[&binding("left")].generated_max_nanos,
+                Some(20_000)
+            );
+            assert!(evidence.current.terminal_gate_cuts.is_empty());
+        }
+
+        coordinator
+            .submit(binding("right"), RawIngressEvent::EndOfInput, exact(2))
+            .await
+            .unwrap();
+        let _ = right_receiver.recv().await.unwrap().unwrap();
+
+        {
+            let driver = coordinator.0.driver.lock().await;
+            let evidence = status_handle.snapshot();
+            assert_eq!(evidence.current, driver.status());
+            assert!(
+                evidence
+                    .current
+                    .terminal_gate_cuts
+                    .contains_key(&binding("right"))
+            );
+            assert!(
+                !evidence
+                    .current
+                    .terminal_gate_cuts
+                    .contains_key(&binding("left"))
+            );
+
+            // Also verify direct helper methods update an existing status identically.
+            let mut copy = evidence.current.clone();
+            driver.update_status_in_place(&mut copy);
+            assert_eq!(copy, driver.status());
+            status_handle.observe_unsettled(5);
+            assert_eq!(status_handle.snapshot().maximum_unsettled_receipts, 5);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_coordinator_does_not_wake_for_disabled_batches_until_terminal() {
+        let prepared = Arc::new(
+            prepare_stream_job(
+                "compiled",
+                &[source("only")],
+                StreamProgressRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let budget = EdgeBudget {
+            max_rows: 16,
+            max_bytes: 1 << 20,
+        };
+        let (only_sender, mut only_receiver) = edge_channel("only", budget).unwrap();
+        let cancel = CancellationToken::new();
+        let coord = LiveProgressCoordinator::new(
+            &prepared,
+            BTreeMap::from([("only".into(), vec![only_sender])]),
+            cancel.clone(),
+        )
+        .unwrap();
+        let runner = tokio::spawn({
+            let coord = coord.clone();
+            let cancel = cancel.clone();
+            async move { coord.run(cancel).await }
+        });
+        tokio::task::yield_now().await;
+        for seq in 0..8_u8 {
+            coord
+                .submit(
+                    binding("only"),
+                    RawIngressEvent::Data(batch(u64::from(seq))),
+                    exact(seq),
+                )
+                .await
+                .unwrap();
+            let _ = only_receiver.recv().await.unwrap().unwrap();
+        }
+        assert_eq!(coord.wake_notifications_for_test(), 0);
+        coord
+            .submit(binding("only"), RawIngressEvent::EndOfInput, exact(9))
+            .await
+            .unwrap();
+        assert_eq!(
+            only_receiver.recv().await.unwrap().unwrap().kind(),
+            StreamMessageKind::EndOfInput
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), runner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(coord.wake_notifications_for_test(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_coordinator_wakes_only_when_timer_deadline_moves_earlier() {
+        let prepared = Arc::new(
+            prepare_stream_job(
+                "compiled",
+                &[
+                    idle_source("left", std::time::Duration::from_secs(10)),
+                    idle_source("right", std::time::Duration::from_secs(2)),
+                ],
+                StreamProgressRuntimeConfig::default(),
+            )
+            .unwrap(),
+        );
+        let budget = EdgeBudget {
+            max_rows: 16,
+            max_bytes: 1 << 20,
+        };
+        let (left_sender, mut left_receiver) = edge_channel("left", budget).unwrap();
+        let (right_sender, mut right_receiver) = edge_channel("right", budget).unwrap();
+        let cancel = CancellationToken::new();
+        let coord = LiveProgressCoordinator::new(
+            &prepared,
+            BTreeMap::from([
+                ("left".into(), vec![left_sender]),
+                ("right".into(), vec![right_sender]),
+            ]),
+            cancel.clone(),
+        )
+        .unwrap();
+        let runner = tokio::spawn({
+            let coord = coord.clone();
+            let cancel = cancel.clone();
+            async move { coord.run(cancel).await }
+        });
+        tokio::task::yield_now().await;
+
+        // First data on left arms 10s timer -> wakes runner from pending().
+        coord
+            .submit(binding("left"), RawIngressEvent::Data(batch(0)), exact(1))
+            .await
+            .unwrap();
+        let _ = left_receiver.recv().await.unwrap().unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(coord.wake_notifications_for_test(), 1);
+
+        // Advancing 1s and sending another data on left pushes deadline to 11s (> 10s) -> no wake.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        coord
+            .submit(binding("left"), RawIngressEvent::Data(batch(1)), exact(2))
+            .await
+            .unwrap();
+        let _ = left_receiver.recv().await.unwrap().unwrap();
+        assert_eq!(coord.wake_notifications_for_test(), 1);
+
+        // Data on right at t=1s arms an earlier deadline at t=3s (< 10s) -> wakes runner.
+        coord
+            .submit(binding("right"), RawIngressEvent::Data(batch(0)), exact(3))
+            .await
+            .unwrap();
+        let _ = right_receiver.recv().await.unwrap().unwrap();
+        assert_eq!(coord.wake_notifications_for_test(), 2);
+
+        // Advancing 2s to t=3s fires right's idle timer promptly.
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert_eq!(
+            right_receiver.recv().await.unwrap().unwrap().kind(),
+            StreamMessageKind::Idle
+        );
+
+        coord
+            .submit(binding("left"), RawIngressEvent::EndOfInput, exact(4))
+            .await
+            .unwrap();
+        coord
+            .submit(binding("right"), RawIngressEvent::EndOfInput, exact(5))
+            .await
+            .unwrap();
+        let _ = left_receiver.recv().await.unwrap().unwrap();
+        let _ = right_receiver.recv().await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), runner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
 
 impl RawIngressEvent {
@@ -731,6 +969,7 @@ pub(crate) struct CommittedRawInput {
 
 pub(crate) struct RawCommitReceipt {
     settled: oneshot::Receiver<Result<CommittedRawInput>>,
+    unsettled_after_accept: usize,
 }
 
 impl RawCommitReceipt {
@@ -738,6 +977,10 @@ impl RawCommitReceipt {
         self.settled.await.map_err(|_| CalcFlowError::Internal {
             message: "progress driver dropped a raw receipt without a settlement attempt".into(),
         })?
+    }
+
+    pub(crate) const fn unsettled_after_accept(&self) -> usize {
+        self.unsettled_after_accept
     }
 }
 
@@ -972,8 +1215,12 @@ impl RawIngressSender {
                 settlement,
             });
         state.unsettled_receipts += 1;
+        let unsettled_after_accept = state.unsettled_receipts;
         state.trace = trace;
-        Ok(RawCommitReceipt { settled })
+        Ok(RawCommitReceipt {
+            settled,
+            unsettled_after_accept,
+        })
     }
 }
 
@@ -2433,6 +2680,67 @@ impl<C: DriverLogicalClock> StreamProgressDriver<C> {
         }
     }
 
+    pub(crate) fn update_status_in_place(&self, status: &mut StreamProgressStatus) {
+        let admission = self.admission.lock();
+        let mut counters = admission.trace.counters();
+        counters.progress_emissions = self.state.aggregate.next_global_sequence();
+        counters.timer_entries = u64::try_from(self.state.timer_heap.len()).unwrap_or(u64::MAX);
+        status.phase = self.phase;
+        status.logical_instant = self.state.clock.instant;
+        status.aggregate_watermark = self.state.aggregate.last_emitted_watermark();
+        status.idle_latched = self.state.aggregate.idle_latched();
+        status.counters = counters;
+        status.unsettled_receipts = admission.unsettled_receipts;
+        status.next_central_wake = self.next_central_wake();
+        self.update_binding_statuses(&admission, &mut status.bindings);
+        update_terminal_gate_cuts(&admission, &mut status.terminal_gate_cuts);
+    }
+
+    fn update_binding_statuses(
+        &self,
+        admission: &AdmissionState,
+        bindings: &mut BTreeMap<BindingIdentity, BindingProgressStatus>,
+    ) {
+        for (ordinal, state) in &self.state.bindings {
+            let admission_binding = &admission.bindings[ordinal];
+            let activity = self
+                .state
+                .aggregate
+                .activity(*ordinal)
+                .expect("aggregate and driver bindings share ordinals");
+            let generated_max_nanos = state
+                .generated
+                .as_ref()
+                .and_then(GeneratedWatermarkState::max_observed_nanos);
+            if let Some(entry) = bindings.get_mut(&state.prepared.identity) {
+                entry.ordinal = *ordinal;
+                entry.activity = activity;
+                entry.last_source_watermark = state.last_source_watermark;
+                entry.generated_max_nanos = generated_max_nanos;
+                entry.gate_state = admission_binding.gate.state;
+                entry.gate_generation = admission_binding.gate.generation.0;
+                entry.queued_envelopes = admission_binding.accepted.len();
+            } else {
+                bindings.insert(
+                    state.prepared.identity.clone(),
+                    BindingProgressStatus {
+                        identity: state.prepared.identity.clone(),
+                        ordinal: *ordinal,
+                        activity,
+                        last_source_watermark: state.last_source_watermark,
+                        generated_max_nanos,
+                        gate_state: admission_binding.gate.state,
+                        gate_generation: admission_binding.gate.generation.0,
+                        queued_envelopes: admission_binding.accepted.len(),
+                    },
+                );
+            }
+        }
+        if bindings.len() != self.state.bindings.len() {
+            bindings.retain(|identity, _| admission.ordinal_by_identity.contains_key(identity));
+        }
+    }
+
     #[cfg(test)]
     fn install_after_freeze(&mut self, after_freeze: impl FnOnce() + Send + 'static) {
         assert!(self.after_freeze.replace(Box::new(after_freeze)).is_none());
@@ -2766,16 +3074,10 @@ fn evaluate_raw(
     }
     match &envelope.event {
         RawIngressEvent::Data(batch) => {
-            let binding_id = binding.prepared.identity.as_str().to_owned();
-            if let Some(generated) = state
-                .bindings
-                .get_mut(&ordinal)
-                .expect("binding exists")
-                .generated
-                .as_mut()
-            {
+            let binding_state = state.bindings.get_mut(&ordinal).expect("binding exists");
+            if let Some(generated) = binding_state.generated.as_mut() {
                 generated
-                    .observe_batch(batch, &binding_id)
+                    .observe_batch(batch, binding_state.prepared.identity.as_str())
                     .map_err(|error| {
                         selected_error(key, "runtime.progress.generated", &error.to_string())
                     })?;
@@ -3247,6 +3549,35 @@ impl DriverLogicalClock for RuntimeLogicalClock {
     }
 }
 
+fn update_terminal_gate_cuts(
+    admission: &AdmissionState,
+    terminal_gate_cuts: &mut BTreeMap<BindingIdentity, AdmissionGateCloseCoordinate>,
+) {
+    let mut close_count = 0_usize;
+    for binding in admission.bindings.values() {
+        match &binding.gate.close {
+            Some(close) => {
+                close_count += 1;
+                match terminal_gate_cuts.get_mut(&binding.identity) {
+                    Some(existing) if existing == close => {}
+                    Some(existing) => *existing = close.clone(),
+                    None => {
+                        terminal_gate_cuts.insert(binding.identity.clone(), close.clone());
+                    }
+                }
+            }
+            None if !terminal_gate_cuts.is_empty() => {
+                terminal_gate_cuts.remove(&binding.identity);
+            }
+            None => {}
+        }
+    }
+    if terminal_gate_cuts.len() != close_count {
+        terminal_gate_cuts
+            .retain(|identity, _| admission.ordinal_by_identity.contains_key(identity));
+    }
+}
+
 struct LiveProgressInner {
     sender: RawIngressSender,
     driver: tokio::sync::Mutex<StreamProgressDriver<RuntimeLogicalClock>>,
@@ -3254,7 +3585,10 @@ struct LiveProgressInner {
     cancellation: crate::CancellationToken,
     status: LiveProgressStatusHandle,
     drive_serial: tokio::sync::Mutex<()>,
+    armed_wake: Mutex<Option<LogicalInstant>>,
     wake: tokio::sync::Notify,
+    #[cfg(test)]
+    wake_notifications: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -3325,6 +3659,7 @@ impl LiveProgressCoordinator {
         }
         // Managed durable recovery uses manifest facts, not an in-process replay prefix.
         driver.admission.lock().trace.use_live_mode()?;
+        let initial_wake = driver.next_central_wake();
         let status = LiveProgressStatusHandle::new(driver.status());
         Ok(Self(Arc::new(LiveProgressInner {
             sender,
@@ -3333,7 +3668,10 @@ impl LiveProgressCoordinator {
             cancellation,
             status,
             drive_serial: tokio::sync::Mutex::new(()),
+            armed_wake: Mutex::new(initial_wake),
             wake: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            wake_notifications: std::sync::atomic::AtomicU64::new(0),
         })))
     }
 
@@ -3352,22 +3690,28 @@ impl LiveProgressCoordinator {
         {
             Ok(receipt) => receipt,
             Err(error) => {
-                let outcome = {
-                    self.0
-                        .driver
-                        .lock()
-                        .await
-                        .reconcile_pending_admission_fatal()
+                let (outcome, should_wake) = {
+                    let mut driver = self.0.driver.lock().await;
+                    let outcome = driver.reconcile_pending_admission_fatal();
+                    let should_wake = if outcome.is_some() {
+                        self.update_status_and_check_wake(&driver)
+                    } else {
+                        false
+                    };
+                    (outcome, should_wake)
                 };
+                if should_wake {
+                    self.notify_wake();
+                }
                 if let Some(outcome) = outcome {
-                    self.publish_status().await;
                     return outcome.and(Err(error));
                 }
                 return Err(error);
             }
         };
-        self.publish_status().await;
-        self.0.wake.notify_one();
+        self.0
+            .status
+            .observe_unsettled(receipt.unsettled_after_accept());
         let _drive = self.0.drive_serial.lock().await;
         // One snapshot includes this receipt unless an earlier turn settled it.
         // Timers that become due during dispatch can run in a later turn.
@@ -3480,32 +3824,38 @@ impl LiveProgressCoordinator {
     }
 
     async fn drive_once(&self, cancellation: &crate::CancellationToken) -> Result<()> {
-        let drain = {
+        let (drain, should_wake) = {
             let mut driver = self.0.driver.lock().await;
             if !driver.has_ready() {
                 return Ok(());
             }
             let drain = driver.drain_ready();
-            self.0.status.publish(driver.status());
-            drain?
+            let should_wake = self.update_status_and_check_wake(&driver);
+            (drain, should_wake)
         };
+        if should_wake {
+            self.notify_wake();
+        }
+        let drain = drain?;
         self.dispatch(drain.emissions, cancellation).await
     }
 
     async fn run(&self, cancellation: crate::CancellationToken) -> Result<()> {
         loop {
             if cancellation.is_cancelled() {
-                self.0.driver.lock().await.cancel()?;
-                self.publish_status().await;
+                self.cancel_and_update_status().await?;
                 return Ok(());
             }
-            let (ready, next_wake, phase) = {
+            let (ready, next_wake, now, phase) = {
                 let driver = self.0.driver.lock().await;
-                (
-                    driver.has_ready(),
-                    driver.next_central_wake(),
-                    driver.phase(),
-                )
+                let ready = driver.has_ready();
+                let next_wake = driver.next_central_wake();
+                let now = driver.clock.coordinate().instant;
+                let phase = driver.phase();
+                if !ready && !matches!(phase, DriverPhase::Terminal | DriverPhase::Cancelled) {
+                    *self.0.armed_wake.lock() = next_wake;
+                }
+                (ready, next_wake, now, phase)
             };
             if matches!(phase, DriverPhase::Terminal | DriverPhase::Cancelled) {
                 return Ok(());
@@ -3518,7 +3868,6 @@ impl LiveProgressCoordinator {
             let timer_wait = async {
                 match next_wake {
                     Some(deadline) => {
-                        let now = self.0.driver.lock().await.clock.coordinate().instant;
                         let delay_nanos = deadline.0.saturating_sub(now.0);
                         let delay =
                             Duration::from_nanos(u64::try_from(delay_nanos).unwrap_or(u64::MAX));
@@ -3530,8 +3879,7 @@ impl LiveProgressCoordinator {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled() => {
-                    self.0.driver.lock().await.cancel()?;
-                    self.publish_status().await;
+                    self.cancel_and_update_status().await?;
                     return Ok(());
                 }
                 () = self.0.wake.notified() => {}
@@ -3544,8 +3892,52 @@ impl LiveProgressCoordinator {
         self.0.status.clone()
     }
 
-    async fn publish_status(&self) {
-        self.0.status.publish(self.0.driver.lock().await.status());
+    fn update_status_and_check_wake(
+        &self,
+        driver: &StreamProgressDriver<RuntimeLogicalClock>,
+    ) -> bool {
+        self.0
+            .status
+            .update_in_place(|status| driver.update_status_in_place(status));
+        let next_wake = driver.next_central_wake();
+        let terminal = matches!(
+            driver.phase(),
+            DriverPhase::Terminal | DriverPhase::Cancelled
+        );
+        let mut armed = self.0.armed_wake.lock();
+        let wake_for_timer = match (*armed, next_wake) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(current), Some(next)) => next < current,
+        };
+        if wake_for_timer {
+            *armed = next_wake;
+        }
+        terminal || wake_for_timer
+    }
+
+    fn notify_wake(&self) {
+        #[cfg(test)]
+        self.0
+            .wake_notifications
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.wake.notify_one();
+    }
+
+    #[cfg(test)]
+    fn wake_notifications_for_test(&self) -> u64 {
+        self.0
+            .wake_notifications
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn cancel_and_update_status(&self) -> Result<()> {
+        let mut driver = self.0.driver.lock().await;
+        driver.cancel()?;
+        self.0
+            .status
+            .update_in_place(|status| driver.update_status_in_place(status));
+        Ok(())
     }
 
     async fn dispatch(

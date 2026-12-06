@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 
 use super::{
     ChannelMetrics, EnvelopeCost, StreamMessage,
-    metrics::{EdgeTraffic, MetricsRecorder, MetricsTimer},
+    metrics::{EdgeMetricsHandle, EdgeTraffic, MetricsRecorder, MetricsTimer},
 };
 use crate::{CalcFlowError, EdgeBudget, Result};
 
@@ -22,7 +22,7 @@ struct ChannelState {
 pub(super) struct EdgeQueueCore {
     pub(super) edge: String,
     pub(super) budget: EdgeBudget,
-    metrics: MetricsRecorder,
+    metrics: EdgeMetricsHandle,
     state: Mutex<ChannelState>,
 }
 
@@ -86,8 +86,7 @@ impl EdgeQueueCore {
         let metrics_blocked_elapsed = metrics_blocked_since
             .map(|timer| timer.elapsed(&self.edge, "blocked_duration"))
             .transpose()?;
-        self.metrics.record_edge_enqueue(
-            &self.edge,
+        self.metrics.record_enqueue(
             EdgeTraffic::of_message(message, cost)?,
             metrics_blocked_elapsed,
         )?;
@@ -118,7 +117,7 @@ impl EdgeQueueCore {
                     message: "counter overflow".into(),
                 }
             })?;
-            self.metrics.record_edge_blocked(&self.edge)?;
+            self.metrics.record_blocked()?;
             state.blocked_sends = next_blocked;
             *blocked_since = Some(tokio::time::Instant::now());
             *metrics_blocked_since = Some(self.metrics.timer());
@@ -146,7 +145,7 @@ pub(super) fn reject_oversize(edge: &str, budget: EdgeBudget, cost: &EnvelopeCos
 }
 
 impl EdgeQueueCore {
-    pub(super) fn new(edge: String, budget: EdgeBudget, metrics: MetricsRecorder) -> Result<Self> {
+    pub(super) fn new(edge: String, budget: EdgeBudget, metrics: &MetricsRecorder) -> Result<Self> {
         if edge.is_empty() {
             return Err(CalcFlowError::InvalidArgument {
                 field: "edge".into(),
@@ -154,6 +153,7 @@ impl EdgeQueueCore {
             });
         }
         EdgeBudget::new(budget.max_rows, budget.max_bytes)?;
+        let metrics = metrics.edge(&edge)?;
         Ok(Self {
             edge,
             budget,
@@ -199,7 +199,7 @@ impl EdgeQueueCore {
         let mut state = self.state.lock();
         if let Some((message, cost)) = state.queue.front() {
             self.metrics
-                .record_edge_dequeue(&self.edge, EdgeTraffic::of_message(message, *cost)?)?;
+                .record_dequeue(EdgeTraffic::of_message(message, *cost)?)?;
             let charged = state.charged.checked_sub(cost)?;
             let (message, _) = state
                 .queue
@@ -231,7 +231,7 @@ impl EdgeQueueCore {
     pub(super) fn drop_receiver(&self) {
         let mut state = self.state.lock();
         state.receiver_closed = true;
-        self.metrics.record_edge_drop(&self.edge, state.charged);
+        self.metrics.record_drop(state.charged);
         state.queue.clear();
         state.charged = EnvelopeCost::ZERO;
     }

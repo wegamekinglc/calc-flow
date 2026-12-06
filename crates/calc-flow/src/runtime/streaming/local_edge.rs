@@ -34,7 +34,7 @@ pub(crate) struct LocalEdgeReceiver(Arc<Shared>);
 pub(super) fn local_edge(
     edge: String,
     budget: EdgeBudget,
-    metrics: MetricsRecorder,
+    metrics: &MetricsRecorder,
 ) -> Result<(LocalEdgeSender, LocalEdgeReceiver, LocalEdgeOwner)> {
     let shared = Arc::new(Shared {
         core: EdgeQueueCore::new(edge, budget, metrics)?,

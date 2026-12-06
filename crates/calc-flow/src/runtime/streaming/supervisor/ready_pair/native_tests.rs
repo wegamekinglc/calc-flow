@@ -197,11 +197,10 @@ fn observed_native_pair(
         ["rolling".into(), "project".into()],
         [],
     );
-    let (source, first_input) =
-        edge_channel_with_metrics("source", budget, metrics.clone()).unwrap();
+    let (source, first_input) = edge_channel_with_metrics("source", budget, &metrics).unwrap();
     let (first_output, second_input) =
-        edge_channel_with_metrics("internal", budget, metrics.clone()).unwrap();
-    let (second_output, sink) = edge_channel_with_metrics("sink", budget, metrics.clone()).unwrap();
+        edge_channel_with_metrics("internal", budget, &metrics).unwrap();
+    let (second_output, sink) = edge_channel_with_metrics("sink", budget, &metrics).unwrap();
     let cancellation = CancellationToken::new();
     let context = StreamJobContext::new(
         7,
