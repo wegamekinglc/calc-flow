@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::{
     BTreeMap, Duration, EventTime, GeneratedWatermarkState, Lifecycle, Result, SessionInput,
     SessionWatermark, StreamExecutionPlan, StreamRuntimeConfig, StreamSession, WatermarkMode,
-    session_block_on, session_error, session_runtime,
+    release_session_runtime, session_block_on, session_error, session_runtime,
 };
 use crate::runtime::streaming::progress::prepare::{ArrowTimestampUnit, ResolvedEventTimeColumn};
 use crate::{
@@ -27,7 +27,15 @@ use crate::{
 pub(super) struct SessionCheckpoints {
     _opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
     coordinator: V4Coordinator,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for SessionCheckpoints {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            release_session_runtime(runtime);
+        }
+    }
 }
 
 impl SessionCheckpoints {
@@ -39,7 +47,7 @@ impl SessionCheckpoints {
         Ok(Self {
             _opened: opened,
             coordinator: V4Coordinator::with_completed(store, last_completed),
-            runtime: session_runtime()?,
+            runtime: Some(session_runtime()?),
         })
     }
 
@@ -119,6 +127,9 @@ impl SessionCheckpoints {
                 runtime,
                 ..
             } = self;
+            let runtime = runtime
+                .as_ref()
+                .expect("session checkpoint runtime is present until drop");
             session_block_on(runtime, Self::capture_async(coordinator, session, epoch))
         };
         if result.is_err() {
@@ -169,7 +180,9 @@ impl StreamSession {
         checkpoints: crate::ManagedCheckpointRuntime,
     ) -> Result<crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime> {
         let runtime = session_runtime()?;
-        session_block_on(&runtime, checkpoints.open(self.job.cancellation()))
+        let opened = session_block_on(&runtime, checkpoints.open(self.job.cancellation()));
+        release_session_runtime(runtime);
+        opened
     }
 
     /// # Errors

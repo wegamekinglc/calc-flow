@@ -70,7 +70,7 @@ pub fn arrow_data_type(data_type: &PgType) -> Result<DataType> {
         | PgType::JSONB => DataType::Utf8,
         PgType::BYTEA => DataType::Binary,
         PgType::TIMESTAMP => DataType::Timestamp(TimeUnit::Microsecond, None),
-        PgType::TIMESTAMPTZ => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+        PgType::TIMESTAMPTZ => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         PgType::DATE => DataType::Date32,
         PgType::UUID => DataType::FixedSizeBinary(16),
         other => {
@@ -237,7 +237,7 @@ fn timestamptz_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef>
             .map_err(cell_error(name))?;
         values.push(value.map(|stamp| stamp.timestamp_micros()));
     }
-    Ok(Arc::new(TimestampMicrosecondArray::from(values)) as ArrayRef)
+    Ok(Arc::new(TimestampMicrosecondArray::from(values).with_timezone("UTC")) as ArrayRef)
 }
 
 fn uuid_array(rows: &[Row], index: usize, name: &str) -> Result<ArrayRef> {
@@ -806,6 +806,12 @@ mod tests {
     }
 
     #[test]
+    fn timestamptz_is_accepted_as_core_event_time() {
+        let data_type = arrow_data_type(&PgType::TIMESTAMPTZ).unwrap();
+        calc_flow::EventTime::import_timestamp(0, &data_type, "event_time").unwrap();
+    }
+
+    #[test]
     fn reviewed_postgresql_types_build_the_exact_arrow_schema() {
         let pairs = [
             (PgType::BOOL, DataType::Boolean),
@@ -828,7 +834,7 @@ mod tests {
             ),
             (
                 PgType::TIMESTAMPTZ,
-                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             ),
             (PgType::DATE, DataType::Date32),
             (PgType::UUID, DataType::FixedSizeBinary(16)),
