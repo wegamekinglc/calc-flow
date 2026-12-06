@@ -9,15 +9,31 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-06: Add dedicated [SQL engine](docs/table-engine/sql-engine.md) and
+  [streaming engine](docs/table-engine/streaming-engine.md) guides. Put table
+  architecture, compilation, lifecycle APIs, stream projects, connector
+  guides, and the stream runtime contract under the
+  [table engine index](docs/table-engine/README.md).
+
+- 2026-12-06: Use the table calculation rules for native array conditional
+  selection, floating comparisons, and reduction extrema. Python exposes
+  `array.where` with `where_` as an alias. Array reductions skip nulls by
+  default, and `sqrt`, `log`, and `exp` now return Float64 for Float32 inputs.
+  Update output assertions when regenerating a typed graph using one of these
+  unary operations. Affected table/array bridge stream graphs require a new
+  checkpoint lineage. See the separate [array engine](docs/array-engine/README.md)
+  and [table engine](docs/table-engine/README.md) guides.
+
 - 2026-12-06: Prepare native array graphs once with `Program.prepare_arrays`.
   Bind Python owners once per run, consume typed TA-Lib output ports in Rust,
   and reuse private value buffers after their last use. See
-  [prepared array graphs](docs/python-api.md#prepared-native-array-graphs).
+  [prepared array graphs](docs/array-engine/python-api.md#prepared-native-array-graphs).
 
-- 2026-12-06: Add the TA-Lib MAVP and STOCHRSI SMA branches to
-  `calc_flow.array.ta`, with prepared calls, zero-copy native inputs, aligned
-  warmup nulls, and checked kernel scratch and work budgets.
-  See [MAVP and STOCHRSI](docs/python-api.md#mavp-and-stochrsi).
+- 2026-12-06: Add `ta.bop`, `ta.sma`, `ta.bbands`, `ta.mavp`,
+  `ta.stochrsi`, `ta.minmaxindex`, `ta.cdlengulfing`, and `ta.supertrend`
+  with prepared calls, zero-copy native inputs, aligned warmup nulls, and
+  checked kernel scratch and work budgets.
+  See [TA-Lib batch indicators](docs/array-engine/python-api.md#ta-lib-batch-indicators).
 
 - 2026-12-06: Support signed Int32 native arrays for shared NumPy and Arrow
   transport, comparisons, conditional selection, reshape, and transpose.
@@ -26,14 +42,14 @@ measurements. Use the current guides for supported behavior.
 - 2026-12-06: Add opt-in bidirectional zero-copy NumPy interoperability for
   compatible native float arrays. Preserve Arrow validity buffers and offsets
   across nullable float slice exports, reshapes, and native Batch conversions.
-  See [array buffer sharing](docs/array-guide.md#share-array-buffers).
+  See [array buffer sharing](docs/array-engine/guide.md#share-array-buffers).
 
 - 2026-12-06: Add caller-driven `ArrayExpr.session` with native vector results
   and managed v4 checkpoints. The same rolling mean, EWMA, and rolling standard
   deviation declarations support finite collection. Add native trailing-axis
   broadcasting for matrix operands and axis-aware `var` and `std`. Sequence IR4
   uses layout 4 for rolling mean and standard deviation, preserving numerical
-  repair cadence across recovery. See [arrays and matrices](docs/array-guide.md).
+  repair cadence across recovery. See [arrays and matrices](docs/array-engine/guide.md).
 
 - 2026-12-05: Prepare the aligned `calc-flow` and portable
   `calc-flow-python` 2026.12.5 releases. This release includes DataFusion 56
@@ -49,29 +65,29 @@ measurements. Use the current guides for supported behavior.
   paired native SQL ASOF benchmark and upgrade the Polars benchmark comparator
   to 2.2.0. DataFusion 55 SQL state and Arrow 59 native ASOF state require replay
   into a new lineage when upgrading. See the
-  [ASOF guide](docs/asof-join-guide.md#datafusion-asof-in-batch-sql).
+  [ASOF guide](docs/table-engine/asof-join-guide.md#datafusion-asof-in-batch-sql).
 
 - 2026-12-02: Export a managed checkpoint to a new local root through
   `calc-flow-checkpoint export` or the Rust `export_checkpoint` function.
   Export verifies reachable immutable objects during the copy and publishes the
   selected manifest last. See
-  [checkpoint backup export](docs/streaming-guide.md#export-a-checkpoint-backup).
+  [checkpoint backup export](docs/table-engine/streaming-guide.md#export-a-checkpoint-backup).
 
 - 2026-12-02: Verify the persisted bytes reachable from offline managed
   checkpoints with `calc-flow-checkpoint verify` and the Rust
   `verify_checkpoint` function. Verification follows native partition indexes
   to their pages and includes references to earlier epochs. See
-  [checkpoint object verification](docs/streaming-guide.md#verify-checkpoint-objects).
+  [checkpoint object verification](docs/table-engine/streaming-guide.md#verify-checkpoint-objects).
 
 - 2026-12-02: Add `StreamingRunner::preflight_checkpoint` to compare an offline
   managed v4 checkpoint with a target runner's plan, bindings, and static
   inputs before starting the job. See
-  [Runner checkpoint identity preflight](docs/rust-api.md#runner-checkpoint-identity-preflight).
+  [Runner checkpoint identity preflight](docs/table-engine/rust-api.md#runner-checkpoint-identity-preflight).
 
 - 2026-12-02: Add `calc-flow-checkpoint inspect` and the Rust
   `inspect_checkpoint` function for payload-safe JSON summaries of offline
   managed runner and session manifests. See
-  [offline checkpoint inspection](docs/streaming-guide.md#inspect-an-offline-checkpoint).
+  [offline checkpoint inspection](docs/table-engine/streaming-guide.md#inspect-an-offline-checkpoint).
 
 - 2026-12-01: Prepare the aligned `calc-flow` and portable
   `calc-flow-python` 2026.12.1 releases. Python `RunOptions` and the
@@ -101,7 +117,7 @@ measurements. Use the current guides for supported behavior.
   manifests. Existing v3 runner checkpoints require a new lineage. Project
   documents still use format 3. The release also adds compact stream SQL
   changelog output and improves native rolling, Join, and ASOF execution.
-  See the [streaming guide](docs/streaming-guide.md),
+  See the [streaming guide](docs/table-engine/streaming-guide.md),
   [Python release guide](docs/python-release.md), and
   [Rust release guide](docs/rust-release.md).
 
@@ -110,7 +126,7 @@ measurements. Use the current guides for supported behavior.
   regressions. All window declarations use per-window accumulators and layouts
   1/2; experimental pane snapshots are rejected. The 2026-11-18 pane entry is
   superseded. Existing window tests pass 46 with one ignored, and all-feature
-  Clippy passes. See [window state and storage](docs/runtime-envelope.md#window-state-and-storage)
+  Clippy passes. See [window state and storage](docs/table-engine/runtime-envelope.md#window-state-and-storage)
   and [the performance evidence](benchmarks/window-panes/p7-count-min-max-20261121/summary.json).
 
 - 2026-11-18: Replace production ASOF state with shared-key columnar runs.
@@ -131,7 +147,7 @@ measurements. Use the current guides for supported behavior.
   native layouts are rejected and require a new lineage. Verification passed
   133 focused tests and independent review approved the migration. Final P5
   performance acceptance, P6, and final CI remain open. See
-  [ASOF state and recovery](docs/asof-join-guide.md#recovery-status-and-delivery).
+  [ASOF state and recovery](docs/table-engine/asof-join-guide.md#recovery-status-and-delivery).
 
 - 2026-11-18: Make immutable source history native to runner checkpoint v4.
   `SourceHistoryManifestEntry` now carries canonically ordered public
@@ -147,7 +163,7 @@ measurements. Use the current guides for supported behavior.
   runs on a blocking worker. Legacy v3 history is rejected rather than
   converted. Verification passed 6 source-history, 12 frozen-connector, 697
   non-soak streaming, and 67 soak tests.
-  See [manifest publication and recovery](docs/runtime-envelope.md#manifest-publication-and-recovery).
+  See [manifest publication and recovery](docs/table-engine/runtime-envelope.md#manifest-publication-and-recovery).
 
 - 2026-11-18: Persist `StreamingRunner` checkpoints as manifest v4 with
   `job_kind=runner`. Source cuts, opaque operator snapshots with ingress and
@@ -187,7 +203,7 @@ measurements. Use the current guides for supported behavior.
   `StreamJoinOperator` admission and durable v4 state-page wiring are not
   connected yet; existing managed Join layouts 1–3 and recovery contracts remain
   unchanged. Final old-layout deletion and performance gates remain open. See
-  [the columnar run core](docs/streaming-guide.md#columnar-run-core).
+  [the columnar run core](docs/table-engine/streaming-guide.md#columnar-run-core).
 
 - 2026-11-18: Add N=1 pane preaggregation for hopping windows whose complete
   aggregate list contains only `count`, `min`, and `max`. Slide-aligned panes
@@ -209,7 +225,7 @@ measurements. Use the current guides for supported behavior.
   `avg` retain the legacy per-window path; other aggregate admission,
   partitioned dispatch, performance acceptance, and final old-path deletion
   remain open. See
-  [window state and storage](docs/runtime-envelope.md#window-state-and-storage).
+  [window state and storage](docs/table-engine/runtime-envelope.md#window-state-and-storage).
 
 - 2026-11-17: Add the separate, explicitly installed `calc-flow-python-v3`
   distribution for x86-64-v3 processors. It shares the calendar version and
@@ -237,7 +253,7 @@ measurements. Use the current guides for supported behavior.
   requires visible `GROUP BY` identity, rejects outer `ORDER BY`/`LIMIT` and
   noncompact shapes, includes `HAVING` transitions and exact floating-bit
   changes, suppresses unchanged rows, and restores without bootstrap upserts.
-  See [changelog aggregate output](docs/streaming-guide.md#changelog-aggregate-output).
+  See [changelog aggregate output](docs/table-engine/streaming-guide.md#changelog-aggregate-output).
 
 - 2026-11-17: Expose durable session checkpoints in Python.
   `TableExpr.session` and `Program.session` accept
@@ -251,7 +267,7 @@ measurements. Use the current guides for supported behavior.
   alternative; `push`, `advance`, `finish`, and `close` retain their
   caller-thread synchronous contract. Runner checkpoint wiring, the full fault
   matrix, and performance-gate verification remain open. See
-  [stream sessions](docs/python-api.md#stream-sessions).
+  [stream sessions](docs/table-engine/python-api.md#stream-sessions).
 
 - 2026-11-17: Add durable checkpoints to Rust `StreamSession`.
   `new_with_checkpoints` starts a fresh managed lineage and rejects one that
@@ -266,7 +282,7 @@ measurements. Use the current guides for supported behavior.
   and is otherwise unchanged. Python session checkpoint construction, restore,
   and capture are not wired yet. Runner checkpoint wiring, the full fault
   matrix, and performance-gate verification remain open. See
-  [caller-driven stream sessions](docs/rust-api.md#caller-driven-stream-sessions)
+  [caller-driven stream sessions](docs/table-engine/rust-api.md#caller-driven-stream-sessions)
   and the [re-architecture plan](https://github.com/wegamekinglc/calc-flow/blob/4f83be5d5b12bbc2a93b1233f106033a487479df/docs/plans/2026-11-15-streaming-core-rearchitecture.md).
 
 - 2026-11-16: Replace selectable rolling numerical profiles with one
@@ -284,8 +300,8 @@ measurements. Use the current guides for supported behavior.
   DataFusion rewrite use the same arithmetic, with sticky NaN retained for the
   rewrite. Rolling checkpoints carrying removed profile markers or prior kernel
   identities are rejected rather than recovered; start a new lineage. See
-  [rolling windows](docs/rust-api.md#rolling-windows) and
-  [native arrays](docs/python-api.md#native-arrays).
+  [rolling windows](docs/table-engine/rust-api.md#rolling-windows) and
+  [native arrays](docs/array-engine/python-api.md#native-arrays).
 
 - 2026-11-15: Add the synchronous `StreamSession` push API. Rust
   `StreamSession`, `SessionWatermark`, and `SessionOutput`, and Python
@@ -299,8 +315,8 @@ measurements. Use the current guides for supported behavior.
   1- and 99-row appends and 1.9x faster for 6,400 rows, with no runner
   regression, but missed the pre-registered 20 µs one-row gate (152.9 µs p50
   with forced GC); that gate moves to plan phase P2. See
-  [stream sessions](docs/python-api.md#stream-sessions), the
-  [Rust reference](docs/rust-api.md#caller-driven-stream-sessions), and the
+  [stream sessions](docs/table-engine/python-api.md#stream-sessions), the
+  [Rust reference](docs/table-engine/rust-api.md#caller-driven-stream-sessions), and the
   [re-architecture plan](https://github.com/wegamekinglc/calc-flow/blob/4f83be5d5b12bbc2a93b1233f106033a487479df/docs/plans/2026-11-15-streaming-core-rearchitecture.md).
 
 - 2026-11-15: Default convenience streams (`TableExpr.stream`,
@@ -322,8 +338,8 @@ measurements. Use the current guides for supported behavior.
   (`benchmarks/test_stream_operators.py`, `benchmarks/test_program_engine.py`,
   `benchmarks/arrow_source.py`) now run checkpoint-off, with per-batch
   watermarks for event-time inputs, so earlier baselines are not comparable.
-  See [streaming results](docs/python-api.md#streaming-results) and
-  [watermark policies](docs/streaming-guide.md#watermark-policies).
+  See [streaming results](docs/table-engine/python-api.md#streaming-results) and
+  [watermark policies](docs/table-engine/streaming-guide.md#watermark-policies).
 
 - 2026-11-14: Prepare the aligned `calc-flow` and `calc-flow-python`
   2026.11.14 releases, synchronizing workspace versions, exact internal
@@ -343,7 +359,7 @@ measurements. Use the current guides for supported behavior.
   advances to revision 9. Local window Error preserves layout2 compatibility;
   Drop persists transactional late metrics in layout3. Ordinary per-batch SQL
   DISTINCT is unchanged. See
-  [the final DISTINCT guide](docs/bounded-global-distinct.md) for budget scope.
+  [the final DISTINCT guide](docs/table-engine/bounded-global-distinct.md) for budget scope.
 
 - 2026-11-12: Isolate nested JSON reads from Python `Cursor.payload` and
   `SinkRecovery.pre_commit`, including mapping views and snapshots, so reader
@@ -968,7 +984,7 @@ measurements. Use the current guides for supported behavior.
   remain unchanged. The Python inventory reports layouts `(1, 2, 3)`.
   Rebuild checkpoint history after checkpoint-disabled updates, and reject
   emitted-row counter overflow before sending output from the input batch.
-  See [Join recovery](docs/streaming-guide.md#join-output-materialization-and-recovery).
+  See [Join recovery](docs/table-engine/streaming-guide.md#join-output-materialization-and-recovery).
 
 - 2026-10-14: Cut per-row and per-batch cost in `WindowAggregateOperator`
   input processing. Rows in the same slide interval share one resolved set of

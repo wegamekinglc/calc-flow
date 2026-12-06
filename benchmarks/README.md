@@ -239,7 +239,7 @@ the run. Use a new output path for each build.
 
 The independent `stream_asof_perf` target covers eight pending/retained,
 fixed-output, skewed-key and restored ASOF workloads. Run the maintained
-commands in [ASOF settlement measurements](../docs/benchmark-suite.md#asof-settlement-measurements).
+commands in [ASOF settlement measurements](../docs/table-engine/benchmarks.md#asof-settlement-measurements).
 Normal mode produces one full row oracle and 20 samples per case.
 `--check` or `--test` produces oracle-only reports with no performance samples.
 The strict loader in `scripts/benchmark_suite/asof.py` requires the complete
@@ -251,7 +251,7 @@ active allocation peak and sampled process RSS separate. Output chunks adapt
 to the default context's row/byte budget and available workspace. Stable right
 history avoids repeated retained-state cloning; checkpoint encoding is deferred
 until capture; see
-[state preparation and recovery](../docs/asof-join-guide.md#bounded-state-and-workspace).
+[state preparation and recovery](../docs/table-engine/asof-join-guide.md#bounded-state-and-workspace).
 
 Candidate-only collection establishes coverage; Rust whole-suite ABBA deltas
 remain informational. A version verdict requires separate compatible paired
@@ -262,7 +262,7 @@ nor a later source revision inherit that verdict.
 
 `stream_join_materialization` covers four narrow/wide payload, fan-out and
 slow-sink cases with a real bounded edge. The maintained commands and case
-dimensions are in [Join materialization measurements](../docs/benchmark-suite.md#join-materialization-measurements).
+dimensions are in [Join materialization measurements](../docs/table-engine/benchmarks.md#join-materialization-measurements).
 Normal mode produces one full row oracle and 20 samples per case;
 `--check` or `--test` produces oracle-only reports with no performance samples.
 The Rust-suite loader preserves configuration, oracle and raw observations,
@@ -273,7 +273,7 @@ and sink drain/delay. Setup, left-state preload and full row validation stay
 outside performance samples. Keep cumulative allocation, active allocation
 peak, RSS, logical chunk/queue bytes and blocked-send metrics distinct.
 State, match descriptors, nested/dictionary preflight and sink-held chunks
-remain separate costs; [Join output and recovery](../docs/streaming-guide.md#join-output-materialization-and-recovery)
+remain separate costs; [Join output and recovery](../docs/table-engine/streaming-guide.md#join-output-materialization-and-recovery)
 does not promise total RSS below the edge budget or rollback of accepted output.
 
 Candidate-only samples establish coverage and whole-suite ABBA deltas remain
@@ -450,8 +450,8 @@ interpreter, while TA-Lib calls a much thinner C-backed API. Results from
 virtualized or changing-power hosts must not be generalized to production
 hardware.
 
-Read [native rolling design](../docs/symbolic-design.md#native-rolling-state)
-and [SQL performance controls](../docs/sql-datafusion-performance.md) for the
+Read [native rolling design](../docs/table-engine/compiler.md#native-rolling-state)
+and [SQL performance controls](../docs/table-engine/sql-datafusion-performance.md) for the
 current implementation and measurement boundaries.
 The clean-commit reports with full provenance and raw samples are
 [`SMA(20)`](rolling/rolling-mean-0052da7.json) and

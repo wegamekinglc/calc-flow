@@ -182,7 +182,7 @@ dashes span the full column width, including cell spaces.
   backpressure. `StreamSession::new` retains the in-memory behavior;
   `new_with_checkpoints`, `restore`, and `checkpoint` add opt-in managed
   durable snapshots using v4 manifests with `job_kind=session`. See
-  `docs/runtime-envelope.md`.
+  `docs/table-engine/runtime-envelope.md`.
 - `Port` declares name, `BatchKind`, required flag, and optional exact Arrow
   schema.
 - `OperatorMetadata` owns shared graph metadata. `BatchOperator` and

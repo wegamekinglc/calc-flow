@@ -76,7 +76,7 @@ def test_table_matmul_docs_describe_jax_result_residency() -> None:
     claim = "no result-to-host round trip during operator execution"
     documents = (
         root / "examples" / "README.md",
-        root / "docs" / "python-api.md",
+        root / "docs" / "array-engine" / "python-api.md",
         root / "docs" / "api-reference.md",
     )
 

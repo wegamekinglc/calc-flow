@@ -2,8 +2,8 @@
 
 Both access paths — the convenience ``.stream()`` feed and the explicit
 ``StreamingRunner`` bindings — must admit 10,000-row fact batches under the
-limits ``docs/asof-join-guide.md`` recommends, and a workspace-limit failure
-must surface the underlying operator message and reason code in its error
+limits ``docs/table-engine/asof-join-guide.md`` recommends, and a workspace-limit
+failure must surface the underlying operator message and reason code in its error
 text instead of an opaque ``operator ... execution failed``.
 """
 

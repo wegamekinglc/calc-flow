@@ -74,7 +74,7 @@ an ordinary synchronous function once while building the calculation.
 For synchronous one-input pipelines, `TableExpr.session` and `Program.session`
 keep state between calls to `push`, `advance`, and `finish` on the caller's
 thread. Sessions start in memory by default and support explicit durable
-captures. See [stream sessions](docs/python-api.md#stream-sessions) and the
+captures. See [stream sessions](docs/table-engine/python-api.md#stream-sessions) and the
 [runnable session example](examples/37_stream_session.py).
 
 For streams, use `async with output.stream(batches()) as results`, then
@@ -82,20 +82,20 @@ For streams, use `async with output.stream(batches()) as results`, then
 owns cleanup. Declared event-time inputs default to validated nondecreasing
 timestamps and watermarks that produce finalized results before EOF. Use
 `watermarks` for explicit disorder or source-provided progress; see
-[watermark policies](docs/streaming-guide.md#watermark-policies).
+[watermark policies](docs/table-engine/streaming-guide.md#watermark-policies).
 A `Program` yields named `StreamOutput` events for multiple
 outputs. The convenience stream runs without checkpoints by default and has
 best-effort iterable delivery; durable recovery uses explicit source/sink
 bindings and a managed checkpoint root.
 
-Continue with [SQL and reusable pipelines](docs/batch-guide.md#compose-sql-and-python-pipelines)
-and the [first streaming pipeline](docs/streaming-guide.md#first-python-continuous-job).
+Continue with [SQL and reusable pipelines](docs/table-engine/batch-guide.md#compose-sql-and-python-pipelines)
+and the [first streaming pipeline](docs/table-engine/streaming-guide.md#first-python-continuous-job).
 The [DataFusion quickstart notebook](examples/notebooks/datafusion_quickstart.ipynb)
 walks through Arrow input, a SQL stage, and named batch outputs in Jupyter.
 The runnable examples cover [SQL composition](examples/32_sql_expression_pipeline.py),
 [stateful streaming](examples/33_streaming_pipeline.py), and
 [named streaming outputs](examples/34_streaming_outputs.py). The
-[connector examples](docs/connectors/README.md) cover all seven transports
+[connector examples](docs/table-engine/connectors/README.md) cover all seven transports
 and every supported read/write direction, with service setup and output checks.
 The default wheel includes file; other transports require native build features.
 [Expression workflows](docs/symbolic-workflows.md) cover financial features,
@@ -157,10 +157,10 @@ The PyO3 binding also links `calc-flow-connectors` for the enabled transports.
   normalized to UTC.
 - `TableExpr.stream` and `Program.stream` own a single native job with bounded
   backpressure. Append SQL accepts one alias or the exact-schema
-  [UNION ALL subset](docs/relational-frontends.md#same-schema-union) in a stream. Ordinary aggregates and
+  [UNION ALL subset](docs/table-engine/relational-frontends.md#same-schema-union) in a stream. Ordinary aggregates and
   `GROUP BY` emit full cumulative snapshots; other SQL runs per batch.
   Stream-only `cf.snapshot_sql` queries complete latest relations across aliases;
-  see [semantics and recovery](docs/streaming-guide.md#complete-replacement-snapshot-sql).
+  see [semantics and recovery](docs/table-engine/streaming-guide.md#complete-replacement-snapshot-sql).
 - `Program(name, mode="batch")` or `Program(name, mode="stream")` fixes
   the lifecycle when the immutable program is created. Legacy
   `engine="sql"|"streaming"` is an exclusive alias; exactly one selector is
@@ -177,7 +177,7 @@ The PyO3 binding also links `calc-flow-connectors` for the enabled transports.
 The capabilities and execution model are introduced in
 [docs/introduction.md](docs/introduction.md). The complete component and
 lifecycle design is in [docs/design.md](docs/design.md), and the practical
-continuous tutorial is [docs/streaming-guide.md](docs/streaming-guide.md).
+continuous tutorial is [docs/streaming-guide.md](docs/table-engine/streaming-guide.md).
 
 ## Trusted extensions
 
@@ -236,10 +236,13 @@ the maintained repository commands and constraints.
 - **[Introduction](docs/introduction.md)** — capabilities, vocabulary, and execution modes
 - **[getting started](docs/getting-started.md)** — installation and smoke test
 - **[Executable examples](docs/examples.md)** — verified example matrix and runner
-- **[Batch calculations](docs/batch-guide.md)** — expressions, SQL, UDFs, and async execution
-- **[Arrays and matrices](docs/array-guide.md)** — NumPy/JAX and static weights
-- **[Continuous streaming](docs/streaming-guide.md)** — source-to-recovery tutorial
-- **[Connectors](docs/connectors/README.md)** — transport configuration and guarantees
+- **[Table engine](docs/table-engine/README.md)** — Arrow tables and native operators
+- **[SQL engine](docs/table-engine/sql-engine.md)** — DataFusion planning and SQL execution modes
+- **[Streaming engine](docs/table-engine/streaming-engine.md)** — sessions, jobs, event time, checkpoints, and delivery
+- **[Batch calculations](docs/table-engine/batch-guide.md)** — expressions, SQL, UDFs, and async execution
+- **[Arrays and matrices](docs/array-engine/guide.md)** — NumPy/JAX and static weights
+- **[Continuous streaming](docs/table-engine/streaming-guide.md)** — source-to-recovery tutorial
+- **[Connectors](docs/table-engine/connectors/README.md)** — transport configuration and guarantees
 - **[Projects and persistence](docs/projects-guide.md)** — JSON/YAML and file stores
 - **[Python API](docs/python-api.md)** — Python surface and examples
 - **[Expression workflows](docs/symbolic-workflows.md)** — batch, stream,

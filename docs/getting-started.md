@@ -120,7 +120,7 @@ releases. The `array` extra installs both NumPy and JAX providers.
 Project-document validation uses the native Rust runtime and does not
 require Pydantic.
 
-Continue with the [batch guide](batch-guide.md) after installation. Native
+Continue with the [batch guide](table-engine/batch-guide.md) after installation. Native
 runtime and extension authors can find crate installation and examples in the
 [Rust runtime reference](rust-api.md).
 
@@ -280,11 +280,11 @@ an extended-length absolute `TEMP` and `TMP` for the example process.
 - Run the complete [executable example inventory](examples.md).
 - Open the [DataFusion quickstart notebook](../examples/notebooks/datafusion_quickstart.ipynb)
   with the package installed in your Jupyter kernel.
-- Compose [SQL and Python pipelines](batch-guide.md#compose-sql-and-python-pipelines).
-- Push batches synchronously with a [stream session](python-api.md#stream-sessions).
-- Iterate a [stateful stream](streaming-guide.md#first-python-continuous-job),
+- Compose [SQL and Python pipelines](table-engine/batch-guide.md#compose-sql-and-python-pipelines).
+- Push batches synchronously with a [stream session](table-engine/python-api.md#stream-sessions).
+- Iterate a [stateful stream](table-engine/streaming-guide.md#first-python-continuous-job),
   then add explicit recovery when needed.
-- Configure production transports with the [connector guide](connectors/README.md).
+- Configure production transports with the [connector guide](table-engine/connectors/README.md).
 - Understand component ownership in the [design and architecture guide](design.md).
 - Look up exact names in the [Python API](python-api.md),
   [Rust runtime reference](rust-api.md), or [API reference](api-reference.md).
