@@ -157,9 +157,9 @@ ASOF feeds one interleaved batch pair at a time and awaits delivery of every
 left row in that pair before feeding the next. Window sum uses ten-second
 tumbling windows. These cases retain bounded in-flight state
 rather than both complete input streams.
-Missing DataFusion, Polars, TA-Lib, or Finance-Python fails its shard. DataFusion Python 55 matches
-the core's DataFusion major; the shared requirements file pins all Python
-build/benchmark dependencies with hashes.
+Missing DataFusion, Polars, TA-Lib, or Finance-Python fails its shard. The
+Python comparison uses DataFusion 55, pinned in `benchmarks/requirements.lock`.
+The Rust runtime uses DataFusion 56.
 
 Finance-Python 0.9.10 runs from commit
 `3e33d3e70c3458b4c6dcf76b88df6148229b402c` in a separate Python 3.9

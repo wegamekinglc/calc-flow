@@ -80,7 +80,7 @@ Run informational benchmarks with:
 ```bash
 CALC_FLOW_BENCHMARK_SCALE=overhead \
   JAX_PLATFORMS=cpu \
-  uv run --extra benchmark pytest benchmarks --benchmark-only
+  uv run --extra benchmark pytest benchmarks -m "not stream_lifecycle" --benchmark-only
 ```
 
 ## Git conventions
@@ -442,9 +442,10 @@ git diff --check
 ```
 
 The Python release workflow builds and verifies the portable core wheels and
-source distribution plus the separate v3 wheel matrix. It tests installed
-portable Linux wheels across supported Python versions, checks v3 numeric vector
-instructions and a clean v3 installation, and independently publishes the two
-distributions on release tags after their respective gates. Benchmarks, soaks,
+source distribution and tests the installed portable Linux wheels across
+supported Python versions. When v3 is selected, the workflow also verifies
+the v3 wheel matrix, checks vector instructions and smoke-tests a clean v3
+installation. Each selected distribution publishes on release tags after its
+own gates. Benchmarks, soaks,
 audits, crate packaging, and documentation checks do not run in that workflow.
 Select local release verification under the same scope and exception rules above.

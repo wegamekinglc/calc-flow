@@ -49,7 +49,7 @@ editors or validating stored declarations:
 | NumPy/JAX matrix          | yes               | exact supported shape        | one static `weights` parameter and one allowlisted matmul             |
 | event `window`            | yes               | batch/stream with aggregates | fixed UTC tumbling/hopping; stateless table work on either side       |
 | native table-array bridge | yes               | batch and stream             | row-preserving work; at most one static-RHS matmul per table stage    |
-| native array outputs      | yes               | batch only                   | single ArrayExpr.collect_array; array/table roots; no mixed outputs   |
+| native array outputs      | yes               | batch only                   | array/table roots in batch; `ArrayExpr.session` for one sequence      |
 | NumPy/JAX array outputs   | yes               | no                           | use the existing supported table attachment                           |
 
 `Program.analyze` reports `unsupported_type` for stateful operands outside
@@ -133,8 +133,10 @@ the analysis proves:
   `state cross_section, duration(60000000)`-style facts; and
 - stream safety: temporal and cross-section inputs need an event-time column
   with entity and sequence keys; event windows require an exact supported
-  timestamp field without that ordering metadata. Native ArrayExpr outputs
-  require batch `collect_array`; standalone native array streams are unsupported.
+  timestamp field without that ordering metadata. A native array output in a
+  stream-mode Program reports `unsupported_mode`. Use `ArrayExpr.collect_array`
+  for batch results. For ordered pushes, open a
+  [native array session](python-api.md#native-array-sessions) on a supported sequence.
   Existing NumPy/JAX stream-mode array outputs carrying row-axis lineage are
   reported as unbounded state.
 
@@ -701,8 +703,8 @@ results retain their existing Table return types and owned stream lifecycle.
 ## Native array compilation
 
 Explicit `calc_flow.array.register_native(runtime)` installs the native array
-batch factory and the row-preserving table bridge atomically. Native
-`array_input` and static array parameters contain descriptors only. A single
+batch factory, row-preserving table bridge and stateful sequence factory
+atomically. Native `array_input` and static array parameters contain descriptors only. A single
 ArrayExpr result may depend on native arrays, table/SQL roots and static
 parameters together; `collect_array` returns one NativeArray. Table collection
 and `compute` retain their Arrow table result contract. See
@@ -734,12 +736,12 @@ aliases. The runtime shares validated canonical-body preparation and placement
 within one run or job; each physical alias retains its own descriptor checks,
 name-dependent digest-v1 hashing and recovery comparison before sources open.
 This does not remove per-alias hashing work or introduce a serialized cache key.
-NativeArray entries in TableExpr/Program stream mappings bind static parameters;
-high-level ArrayExpr streams remain unsupported. The separate advanced native
-`array_sequence@1` provider owns one ordered vector sequence with its native
-checkpoint codec; it does not expand symbolic attachment or mixed-result APIs.
-Existing ASOF and
-event-window admission restrictions remain in force.
+NativeArray entries in TableExpr/Program stream mappings bind static parameters.
+Use `ArrayExpr.session(runtime=runtime)` to push ordered chunks to one rolling
+mean, EWMA or rolling standard deviation declared directly on a native
+float32 or float64 vector with `shape=(None,)`. The session lowers to
+`native:array_sequence@1` and returns a NativeArray for each push. See
+[native array sessions](python-api.md#native-array-sessions) for capture and restore.
 
 ## Symbolic matrix compilation
 

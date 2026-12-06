@@ -29,18 +29,18 @@ Repository: `wegamekinglc/calc-flow`
 
 ### Step 1: Gather PR Information
 
-Get the PR details and diff:
+Set `pr_number` to the number of the PR under review. Retrieve its details and diff:
 
 ```bash
-gh pr view <PR_NUMBER> --json number,title,body,state,headRefName,baseRefName,author,files,createdAt
-gh pr diff <PR_NUMBER>
+gh pr view "${pr_number:?set the PR number}" --json number,title,body,state,headRefName,baseRefName,author,files,createdAt
+gh pr diff "$pr_number"
 ```
 
 Also check the PR's check runs and review status:
 
 ```bash
-gh pr view <PR_NUMBER> --json statusCheckRollup
-gh pr view <PR_NUMBER> --json reviews
+gh pr view "$pr_number" --json statusCheckRollup
+gh pr view "$pr_number" --json reviews
 ```
 
 Review and test the actual PR head, not whatever branch happens to be checked out
@@ -48,15 +48,16 @@ locally. Prefer an isolated worktree so local user changes are not disturbed:
 
 ```bash
 mkdir -p .worktrees
-git fetch origin pull/<PR_NUMBER>/head
-git worktree add --detach .worktrees/pr-<PR_NUMBER>-review FETCH_HEAD
-cd .worktrees/pr-<PR_NUMBER>-review
+git fetch origin "refs/pull/$pr_number/head"
+git worktree add --detach ".worktrees/pr-$pr_number-review" FETCH_HEAD
+cd ".worktrees/pr-$pr_number-review"
 ```
 
-If you use `gh pr checkout <PR_NUMBER>` instead, first confirm the current working tree
+If you use `gh pr checkout "$pr_number"` instead, first confirm the current working tree
 has no unrelated changes that would be overwritten or mixed into the review.
 
-If there is no PR (a branch review), adapt: diff with `git diff <base>...<branch>`,
+If there is no PR (a branch review), set `base` and `branch` to the two refs,
+diff with `git diff "${base:?}...${branch:?}"`,
 create the detached worktree at the branch head, and record the branch and base in the
 report header instead of `PR #<N>`. Note in the report when there are no check runs or
 prior reviews to consult.
@@ -198,12 +199,12 @@ stale as the PR evolves.
 
 ### Step 6: Act on the Verdict
 
-If the user explicitly asked you to post or submit the review to GitHub, submit it based
-on the verdict:
+If the user explicitly asked you to post or submit the review to GitHub, save the review text to a file, set
+`review_file` to its path and submit the corresponding verdict:
 
-- **Approve**: `gh pr review <N> --approve -b "<review body>"`
-- **Request Changes**: `gh pr review <N> --request-changes -b "<review body>"`
-- **Comment Only**: `gh pr review <N> --comment -b "<review body>"`
+- **Approve**: `gh pr review "${pr_number:?set the PR number}" --approve --body-file "${review_file:?set the review body file}"`
+- **Request Changes**: `gh pr review "${pr_number:?set the PR number}" --request-changes --body-file "${review_file:?set the review body file}"`
+- **Comment Only**: `gh pr review "${pr_number:?set the PR number}" --comment --body-file "${review_file:?set the review body file}"`
 
 If the user only asked for a review, report the findings in chat and do not call
 `gh pr review`.
@@ -212,7 +213,7 @@ If the user only asked for a review, report the findings in chat and do not call
 
 If the user explicitly asks to merge the PR after review and the verdict is **Approve**:
 ```bash
-gh pr merge <N> --squash
+gh pr merge "${pr_number:?set the PR number}" --squash
 ```
 
 Never merge a PR with blocking issues or failing checks. If there are blocking issues or

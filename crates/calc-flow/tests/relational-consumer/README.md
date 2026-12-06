@@ -9,8 +9,7 @@ cargo run --manifest-path crates/calc-flow/tests/relational-consumer/Cargo.toml
 This separate Cargo workspace uses only the public `calc-flow` calculation API,
 plus Tokio and async-trait for the source/sink lifecycle. It has no DataFusion,
 PyO3, Python, repository support helper, manual ports, node IDs or Project JSON
-construction. The patches preserve the repository's selected Arrow dependency
-implementations.
+construction. Its manifest depends directly on the local `calc-flow` crate.
 
 The executable checks pure DataFrame, pure SQL, DF→SQL→DF→SQL and SQL→DF→SQL,
 using the public `UpdateSemantics::LatestRelation` selector, and checks

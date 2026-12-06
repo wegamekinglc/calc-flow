@@ -165,7 +165,9 @@ Use `RunOptions(checkpoint_directory=path)` or pass a
 no queue backpressure. Existing `push`, `advance`, `finish`, and `close` calls
 may run inside an event loop; construction, restore, and checkpoint reject one,
 and checkpoint has no async alternative. Lifecycle errors raise `RuntimeError`.
-See [stream sessions](python-api.md#stream-sessions).
+See [table sessions](python-api.md#stream-sessions). For an ordered native
+floating vector, [`ArrayExpr.session`](python-api.md#native-array-sessions)
+returns an `ArrayStreamSession` whose `push` returns a `NativeArray`.
 
 ### Bounded backward ASOF Join
 

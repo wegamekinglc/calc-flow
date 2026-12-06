@@ -1581,7 +1581,7 @@ The full version is [`examples/05_async_execution.py`](../examples/05_async_exec
 ## Native arrays
 
 `calc_flow.array` exposes owned CPU arrays and synchronous Rust calculations.
-The native owner accepts float32/float64 and Boolean scalars, vectors and
+The native owner accepts float32, float64, int32 and Boolean scalars, vectors and
 packed row-major matrices. Arrow imports retain the producer's buffer owners.
 NumPy is optional and imported only for NumPy conversion.
 
