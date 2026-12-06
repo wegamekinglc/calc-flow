@@ -1,6 +1,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{infer, worker};
+use super::{
+    infer,
+    ir::{Binary, Node, Reduce, Unary},
+    worker,
+};
 use crate::{
     Batch, BatchOperator, BatchOperatorContext, BatchOperatorFactory, ExternalOperatorSpec,
     JsonMap, OperatorMetadata, Port, Result, array::invalid,
@@ -40,6 +44,7 @@ struct TableOperator {
     inputs: Vec<Port>,
     outputs: Vec<Port>,
     options: JsonMap,
+    revised_numeric_semantics: bool,
 }
 
 pub(super) fn template(
@@ -90,6 +95,7 @@ impl NativeTableArrayFactory {
             inputs,
             outputs,
             options: spec.options().clone(),
+            revised_numeric_semantics: false,
         })
     }
 }
@@ -110,11 +116,43 @@ impl crate::StreamOperatorFactory for NativeTableArrayFactory {
         inputs: Vec<Port>,
         outputs: Vec<Port>,
     ) -> Result<Box<dyn crate::StreamOperator>> {
-        let operator = self.operator(spec, inputs, outputs)?;
+        let mut operator = self.operator(spec, inputs, outputs)?;
         lineage::stream(&operator.plan.numeric)?;
+        operator.revised_numeric_semantics = operator
+            .plan
+            .numeric
+            .program
+            .nodes
+            .iter()
+            .any(revised_numeric_semantics);
         Ok(Box::new(operator))
     }
 }
+
+fn revised_numeric_semantics(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Where { .. }
+            | Node::Reduce {
+                function: Reduce::Min | Reduce::Max,
+                ..
+            }
+            | Node::Unary {
+                function: Unary::Sqrt | Unary::Log | Unary::Exp,
+                ..
+            }
+            | Node::Binary {
+                function: Binary::Equal
+                    | Binary::NotEqual
+                    | Binary::Less
+                    | Binary::LessEqual
+                    | Binary::Greater
+                    | Binary::GreaterEqual,
+                ..
+            }
+    )
+}
+
 impl OperatorMetadata for TableOperator {
     fn name(&self) -> &'static str {
         "native:table_array@1"
@@ -126,7 +164,7 @@ impl OperatorMetadata for TableOperator {
         &self.outputs
     }
     fn configuration(&self) -> JsonMap {
-        BTreeMap::from([
+        let mut config = BTreeMap::from([
             ("provider".into(), "native".into()),
             ("name".into(), "table_array".into()),
             ("version".into(), "1".into()),
@@ -134,7 +172,13 @@ impl OperatorMetadata for TableOperator {
                 "options".into(),
                 serde_json::to_value(&self.options).expect("JSON options serialize"),
             ),
-        ])
+        ]);
+        // Revision belongs to the stream fingerprint, so downstream state
+        // cannot resume under a different interpretation of upstream rows.
+        if self.revised_numeric_semantics {
+            config.insert("numeric_semantics".into(), 1.into());
+        }
+        config
     }
 }
 fn stream_inputs(

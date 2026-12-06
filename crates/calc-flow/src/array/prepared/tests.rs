@@ -239,21 +239,25 @@ fn validates_shapes_ports_and_runtime_arity() {
 }
 
 #[test]
-fn where_broadcasts_vectors_against_the_maximum_rank() {
-    use datafusion::arrow::buffer::{BooleanBuffer, Buffer};
+fn where_broadcasts_nullable_predicates_without_allocating_output_validity() {
+    use datafusion::arrow::{
+        array::Float64Array,
+        buffer::{BooleanBuffer, NullBuffer},
+    };
     let input = NativeArray::from_boolean(
-        BooleanBuffer::new(Buffer::from_vec(vec![1_u8]), 0, 1),
-        vec![1],
-        None,
+        BooleanBuffer::from(vec![true, true, false]),
+        vec![3],
+        Some(NullBuffer::from(vec![true, false, true])),
     )
     .unwrap();
     let vector = NativeArray::from_f64(vec![1.0, 2.0, 3.0], vec![3], None).unwrap();
     let matrix = NativeArray::from_f64(vec![9.0; 6], vec![2, 3], None).unwrap();
-    let execution = ArrayExecutionOptions::default();
+    let bytes = 6 * size_of::<f64>() + 2 * size_of::<usize>();
+    let execution = ArrayExecutionOptions::default().with_max_allocation_bytes(bytes);
     let plan = PreparedPlan::from_json(
         r#"{
           "inputs":[
-            {"name":"select","dtype":"bool","shape":[1]},
+            {"name":"select","dtype":"bool","shape":[3]},
             {"name":"price","dtype":"float64","shape":[3]},
             {"name":"base","dtype":"float64","shape":[2,3]}
           ],
@@ -262,11 +266,43 @@ fn where_broadcasts_vectors_against_the_maximum_rank() {
         }"#,
         execution,
     ).unwrap();
-    let expected =
-        crate::array::where_(input.view(), vector.view(), matrix.view(), &execution).unwrap();
+    let expected = Float64Array::from(vec![1.0, 9.0, 9.0, 1.0, 9.0, 9.0]);
     let result = plan.run(&[&input, &vector, &matrix]).unwrap();
     assert_eq!(result[0].shape(), [2, 3]);
-    assert_eq!(result[0].as_arrow().as_ref(), expected.as_arrow().as_ref());
+    assert_eq!(result[0].as_arrow().as_ref(), &expected);
+    assert_eq!(result[0].retained_buffer_bytes(), bytes);
+}
+
+#[test]
+fn promotes_f32_transcendental_outputs_to_f64_within_the_output_budget() {
+    use datafusion::arrow::{array::Float64Array, buffer::NullBuffer};
+    let input = NativeArray::from_f32(
+        vec![2.0, 0.0, 90.0],
+        vec![3],
+        Some(NullBuffer::from(vec![true, false, true])),
+    )
+    .unwrap();
+    let bytes = 3 * size_of::<f64>() + size_of::<usize>() + 1;
+    let plan = PreparedPlan::from_json(
+        r#"{
+          "inputs":[{"name":"x","dtype":"float32","shape":[3]}],
+          "nodes":[
+            {"op":"sqrt","inputs":[{"node":0,"port":0}]},
+            {"op":"log","inputs":[{"node":0,"port":0}]},
+            {"op":"exp","inputs":[{"node":0,"port":0}]}
+          ],
+          "outputs":[{"node":1,"port":0},{"node":2,"port":0},{"node":3,"port":0}]
+        }"#,
+        ArrayExecutionOptions::default().with_max_allocation_bytes(3 * bytes),
+    )
+    .unwrap();
+    let outputs = plan.run(&[&input]).unwrap();
+    let operations: [fn(f64) -> f64; 3] = [f64::sqrt, f64::ln, f64::exp];
+    for (output, operation) in outputs.iter().zip(operations) {
+        let expected = Float64Array::from(vec![Some(operation(2.0)), None, Some(operation(90.0))]);
+        assert_eq!(output.as_arrow().as_ref(), &expected);
+        assert_eq!(output.retained_buffer_bytes(), bytes);
+    }
 }
 
 #[test]

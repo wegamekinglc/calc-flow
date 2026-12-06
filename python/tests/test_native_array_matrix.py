@@ -101,8 +101,9 @@ def test_native_matrix_reductions_axes_and_keepdims(operation: str) -> None:
 
 def test_native_matrix_null_and_empty_reduction_lanes() -> None:
     matrix = cfa.from_arrow(pa.array([1.0, None, 3.0, 5.0]), shape=(2, 2))
-    assert cfa.sum(matrix, axis=1).to_arrow().to_pylist() == [None, 8.0]
-    assert cfa.sum(matrix, axis=1, skip_nulls=True).to_arrow().to_pylist() == [1.0, 8.0]
+    propagated = cfa.sum(matrix, axis=1, skip_nulls=False)
+    assert propagated.to_arrow().to_pylist() == [None, 8.0]
+    assert cfa.sum(matrix, axis=1).to_arrow().to_pylist() == [1.0, 8.0]
     empty = cfa.from_numpy(np.empty((0, 3)))
     assert cfa.sum(empty, axis=0).to_arrow().to_pylist() == [None, None, None]
     assert cfa.sum(empty, axis=1).shape == (0,)

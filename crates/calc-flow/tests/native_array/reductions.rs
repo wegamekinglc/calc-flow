@@ -36,7 +36,7 @@ fn test_sum_and_mean_round_exactly_without_intermediate_overflow() {
 }
 
 #[test]
-fn test_reductions_preserve_nulls_or_explicitly_skip_them() {
+fn test_reductions_skip_nulls_by_default_or_explicitly_propagate_them() {
     let execution = ArrayExecutionOptions::default();
     let values = [1.0_f64, f64::from_bits(0x7ff0_0000_0000_0042), 3.0];
     let validity = NullBuffer::from(vec![
@@ -44,12 +44,12 @@ fn test_reductions_preserve_nulls_or_explicitly_skip_them() {
     ])
     .slice(7, 3);
     let input = FloatView::try_new(FloatValues::Float64(&values), Some(&validity)).unwrap();
-    let preserved = sum(input, ReductionOptions::default(), &execution).unwrap();
+    let options = ReductionOptions::default();
+    let preserved = sum(input, options.with_skip_nulls(false), &execution).unwrap();
     assert_null_scalar(&preserved, ArrayDType::Float64);
     assert_eq!(preserved.estimated_bytes(), 9);
     assert_eq!(preserved.retained_buffer_bytes(), 9);
 
-    let options = ReductionOptions::default().with_skip_nulls(true);
     assert!(options.skip_nulls());
     assert_eq!(
         scalar_f64(&sum(input, options, &execution).unwrap()).to_bits(),
@@ -78,7 +78,6 @@ fn test_scalar_limits_charge_output_and_kernel_scratch_without_limiting_input_le
     let execution = ArrayExecutionOptions::default();
     assert_eq!(execution.max_elements(), 10_000_000);
     assert_eq!(execution.max_allocation_bytes(), 256 * 1024 * 1024);
-    assert!(!options.skip_nulls());
     let one_result = execution.with_max_elements(1);
     assert_eq!(
         scalar_f64(&sum(input, options, &one_result).unwrap()).to_bits(),
@@ -155,53 +154,54 @@ fn test_extrema_preserve_dtype_and_signed_zero_rules() {
 }
 
 #[test]
-fn test_extrema_keep_nan_valid_and_charge_nullable_output_without_accumulator_scratch() {
+fn test_extrema_select_by_total_order_without_accumulator_scratch() {
     let options = ReductionOptions::default();
     let execution = ArrayExecutionOptions::default();
     let values = [1.0, f32::from_bits(0xff80_0042)];
     let input = FloatView::from_f32(&values);
-    for result in [
-        min(input, options, &execution),
-        max(input, options, &execution),
-    ] {
-        assert_eq!(scalar_f32(&result.unwrap()).to_bits(), 0x7fc0_0000);
-    }
-    let values = [f64::from_bits(0xfff0_0000_0000_0042), 1.0];
+    assert_eq!(
+        scalar_f32(&min(input, options, &execution).unwrap()).to_bits(),
+        0xff80_0042
+    );
+    assert_eq!(
+        scalar_f32(&max(input, options, &execution).unwrap()).to_bits(),
+        1.0_f32.to_bits()
+    );
+    let values = [f64::from_bits(0x7ff0_0000_0000_0042), 1.0];
     let input = FloatView::from_f64(&values);
-    for result in [
-        min(input, options, &execution),
-        max(input, options, &execution),
-    ] {
-        assert_eq!(
-            scalar_f64(&result.unwrap()).to_bits(),
-            0x7ff8_0000_0000_0000
-        );
-    }
+    assert_eq!(
+        scalar_f64(&min(input, options, &execution).unwrap()).to_bits(),
+        1.0_f64.to_bits()
+    );
+    assert_eq!(
+        scalar_f64(&max(input, options, &execution).unwrap()).to_bits(),
+        0x7ff0_0000_0000_0042
+    );
 
     let values = [-3.0_f32, f32::NAN, 7.0];
     let validity = NullBuffer::from(vec![true, false, true]);
     let input = FloatView::try_new(FloatValues::Float32(&values), Some(&validity)).unwrap();
     let nullable_budget = execution.with_max_allocation_bytes(5);
+    let propagate = options.with_skip_nulls(false);
     assert_null_scalar(
-        &min(input, options, &nullable_budget).unwrap(),
+        &min(input, propagate, &nullable_budget).unwrap(),
         ArrayDType::Float32,
     );
     assert_error_field(
-        max(input, options, &execution.with_max_allocation_bytes(4)),
+        max(input, propagate, &execution.with_max_allocation_bytes(4)),
         "outputs.output.bytes",
     );
-    let skip = options.with_skip_nulls(true);
     let scalar_budget = execution.with_max_elements(1).with_max_allocation_bytes(4);
     assert_eq!(
-        scalar_f32(&min(input, skip, &scalar_budget).unwrap()).to_bits(),
+        scalar_f32(&min(input, options, &scalar_budget).unwrap()).to_bits(),
         (-3.0_f32).to_bits()
     );
     assert_eq!(
-        scalar_f32(&max(input, skip, &scalar_budget).unwrap()).to_bits(),
+        scalar_f32(&max(input, options, &scalar_budget).unwrap()).to_bits(),
         7.0_f32.to_bits()
     );
     assert_null_scalar(
-        &max(FloatView::from_f64(&[]), skip, &execution).unwrap(),
+        &max(FloatView::from_f64(&[]), options, &execution).unwrap(),
         ArrayDType::Float64,
     );
 }

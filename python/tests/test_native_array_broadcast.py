@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import struct
 
 import pyarrow as pa
 import pytest
@@ -49,7 +50,7 @@ def test_matrix_broadcast_preserves_three_operand_selection_and_kleene_logic() -
     assert predicate.to_arrow().to_pylist() == [True, None, False, True, True, True]
     assert cfa.where_(predicate, first, second).to_arrow().to_pylist() == [
         5.0,
-        None,
+        7.0,
         8.0,
         5.0,
         5.0,
@@ -57,7 +58,7 @@ def test_matrix_broadcast_preserves_three_operand_selection_and_kleene_logic() -
     ]
     assert cfa.where_(
         columns, first, cfa.from_arrow(pa.array([9.0, 10.0]), shape=(2, 1))
-    ).to_arrow().to_pylist() == [5.0, None, 9.0, 5.0, None, 10.0]
+    ).to_arrow().to_pylist() == [5.0, 9.0, 9.0, 5.0, 10.0, 10.0]
     assert cfa.greater(
         second, cfa.from_arrow(pa.array([6.0, 7.0]), shape=(2, 1))
     ).to_arrow().to_pylist() == [False, True, True, False, False, True]
@@ -145,6 +146,42 @@ def test_ir_where_infers_matrix_axes_before_combining_vectors() -> None:
             "shape": [None, 3],
         }
     ]
+
+
+def test_ir_where_runs_with_nullable_predicate_at_exact_output_budget() -> None:
+    runtime = cf.Runtime()
+    cfa.register_native(runtime)
+    program = {
+        "ir_version": 2,
+        "inputs": [{"name": "input", "dtype": "bool", "shape": [3]}],
+        "nodes": [
+            {"id": "cond", "op": "input", "name": "input"},
+            {"id": "yes", "op": "literal", "dtype": "float64", "value": 5.0},
+            {"id": "no", "op": "literal", "dtype": "float64", "value": 9.0},
+            {
+                "id": "selected",
+                "op": "where",
+                "condition": "cond",
+                "if_true": "yes",
+                "if_false": "no",
+            },
+        ],
+        "outputs": [
+            {"name": "output", "node": "selected", "dtype": "float64", "shape": [3]}
+        ],
+        "execution": {"max_allocation_bytes": 5 * 8 + struct.calcsize("P")},
+    }
+    plan = (
+        cf.PipelineBuilder("native-selection")
+        .external("calc", "native", "array_expr", "1", program)
+        .compile_batch(runtime)
+    )
+    predicate = cfa.from_arrow(pa.array([True, None, False]))
+    batch = cf.Batch.from_array(predicate, backend="native")
+    output = plan.execute({"input": batch}).outputs["output"].array.to_arrow()
+
+    assert output.to_pylist() == [5.0, 9.0, 9.0]
+    assert output.buffers()[0] is None
 
 
 def test_rowwise_broadcast_can_attach_in_batch_and_stream() -> None:

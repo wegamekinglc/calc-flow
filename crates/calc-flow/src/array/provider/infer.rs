@@ -366,7 +366,12 @@ fn unary(function: Unary, input: Descriptor) -> Result<Descriptor> {
         Unary::LogicalNot => require_bool(input.dtype)?,
         _ => require_numeric(input.dtype)?,
     }
+    let dtype = match function {
+        Unary::Sqrt | Unary::Log | Unary::Exp => DType::Float64,
+        _ => input.dtype,
+    };
     Ok(Descriptor {
+        dtype,
         validity: input.nullable,
         ..input
     })
@@ -424,7 +429,7 @@ fn selection(condition: Descriptor, yes: Descriptor, no: Descriptor) -> Result<D
     } else {
         shape(shape(condition.shape, yes.shape)?, no.shape)?
     };
-    Ok(computed(dtype, output_shape, &[condition, yes, no]))
+    Ok(computed(dtype, output_shape, &[yes, no]))
 }
 fn computed(dtype: DType, shape: Shape, inputs: &[Descriptor]) -> Descriptor {
     let nullable = inputs.iter().any(|input| input.nullable);

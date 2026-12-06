@@ -229,48 +229,48 @@ def _reduce(
 def sum(
     array: NativeArray,
     *,
-    skip_nulls: bool = False,
+    skip_nulls: bool = True,
     axis: int | None = None,
     keepdims: bool = False,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Return a float64 sum along the selected axis; nulls propagate."""
+    """Return an exact Float64 sum, skipping nulls by default."""
     return _reduce(array, "sum", (skip_nulls, axis, keepdims), execution)
 
 
 def mean(
     array: NativeArray,
     *,
-    skip_nulls: bool = False,
+    skip_nulls: bool = True,
     axis: int | None = None,
     keepdims: bool = False,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Return a float64 mean along the selected axis; nulls propagate."""
+    """Return an exact Float64 mean, skipping nulls by default."""
     return _reduce(array, "mean", (skip_nulls, axis, keepdims), execution)
 
 
 def min(
     array: NativeArray,
     *,
-    skip_nulls: bool = False,
+    skip_nulls: bool = True,
     axis: int | None = None,
     keepdims: bool = False,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Return the native minimum along the selected axis, preserving the input dtype."""
+    """Return the minimum in floating-point total order, skipping nulls by default."""
     return _reduce(array, "min", (skip_nulls, axis, keepdims), execution)
 
 
 def max(
     array: NativeArray,
     *,
-    skip_nulls: bool = False,
+    skip_nulls: bool = True,
     axis: int | None = None,
     keepdims: bool = False,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Return the native maximum along the selected axis, preserving the input dtype."""
+    """Return the maximum in floating-point total order, skipping nulls by default."""
     return _reduce(array, "max", (skip_nulls, axis, keepdims), execution)
 
 
@@ -286,11 +286,11 @@ def var(  # noqa: PLR0913
     *,
     axis: int | None = None,
     keepdims: bool = False,
-    skip_nulls: bool = False,
+    skip_nulls: bool = True,
     ddof: Literal[0, 1] = 1,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Return float64 variance, with null for lanes with at most ddof samples."""
+    """Return Float64 variance, skipping nulls by default."""
     return _reduce(
         array, "var", (skip_nulls, axis, keepdims), execution, ddof=_ddof(ddof)
     )
@@ -301,11 +301,11 @@ def std(  # noqa: PLR0913
     *,
     axis: int | None = None,
     keepdims: bool = False,
-    skip_nulls: bool = False,
+    skip_nulls: bool = True,
     ddof: Literal[0, 1] = 1,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Return float64 standard deviation along the selected axis."""
+    """Return Float64 standard deviation, skipping nulls by default."""
     return _reduce(
         array, "std", (skip_nulls, axis, keepdims), execution, ddof=_ddof(ddof)
     )
@@ -480,21 +480,21 @@ def abs(
 def sqrt(
     array: NativeArray, *, execution: ArrayExecutionOptions | None = None
 ) -> NativeArray:
-    """Return IEEE square roots."""
+    """Return Float64 IEEE square roots of floating values."""
     return _unary(array, "sqrt", execution)
 
 
 def log(
     array: NativeArray, *, execution: ArrayExecutionOptions | None = None
 ) -> NativeArray:
-    """Return IEEE natural logarithms."""
+    """Return Float64 IEEE natural logarithms of floating values."""
     return _unary(array, "log", execution)
 
 
 def exp(
     array: NativeArray, *, execution: ArrayExecutionOptions | None = None
 ) -> NativeArray:
-    """Return IEEE exponentials."""
+    """Return Float64 IEEE exponentials of floating values."""
     return _unary(array, "exp", execution)
 
 
@@ -645,21 +645,25 @@ def logical_xor(
     return _binary(left, right, "logical_xor", execution)
 
 
-def where_(
+def where(
     condition: NativeArray,
     if_true: NativeArray,
     if_false: NativeArray,
     *,
     execution: ArrayExecutionOptions | None = None,
 ) -> NativeArray:
-    """Select a branch by Boolean condition and preserve Int32 by type.
+    """Select a branch by Boolean condition, as in ``calc_flow.row.where``.
 
-    A null condition produces null. An Int32 branch requires an Int32 peer.
+    False and null conditions select ``if_false``. A null in the selected
+    branch produces null. An Int32 branch requires an Int32 peer.
     """
     limits = _execution(execution)
     return _native._native_array_where(
         condition, if_true, if_false, limits.max_elements, limits.max_allocation_bytes
     )
+
+
+where_ = where
 
 
 def matmul(
