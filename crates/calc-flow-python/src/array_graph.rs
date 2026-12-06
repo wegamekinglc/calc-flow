@@ -27,12 +27,17 @@ impl PyPreparedArrayGraph {
         py: Python<'py>,
         bindings: &Bound<'py, PyMapping>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let dictionary = bindings.cast::<PyDict>().ok();
         let owners = self
             .inputs
             .iter()
-            .map(|name| bind_input(bindings, name.bind(py)))
+            .map(|name| bind_input(bindings, dictionary, name.bind(py)))
             .collect::<PyResult<Vec<_>>>()?;
-        if bindings.len()? != owners.len() {
+        let input_count = match dictionary {
+            Some(dict) => dict.len(),
+            None => bindings.len()?,
+        };
+        if input_count != owners.len() {
             return Err(PyValueError::new_err("inputs: unexpected input name"));
         }
         let values = owners
@@ -50,15 +55,20 @@ impl PyPreparedArrayGraph {
 
 fn bind_input<'py>(
     bindings: &Bound<'py, PyMapping>,
+    dictionary: Option<&Bound<'py, PyDict>>,
     name: &Bound<'py, PyString>,
 ) -> PyResult<Bound<'py, PyNativeArray>> {
-    let value = bindings.get_item(name).map_err(|error| {
-        if error.is_instance_of::<PyKeyError>(bindings.py()) {
-            PyValueError::new_err(format!("inputs.{name}: missing array input"))
-        } else {
-            error
-        }
-    })?;
+    let missing = || PyValueError::new_err(format!("inputs.{name}: missing array input"));
+    let value = match dictionary {
+        Some(dict) => dict.get_item(name)?.ok_or_else(missing)?,
+        None => bindings.get_item(name).map_err(|error| {
+            if error.is_instance_of::<PyKeyError>(bindings.py()) {
+                missing()
+            } else {
+                error
+            }
+        })?,
+    };
     value
         .cast_into::<PyNativeArray>()
         .map_err(|_| PyTypeError::new_err(format!("inputs.{name}: expected a NativeArray")))

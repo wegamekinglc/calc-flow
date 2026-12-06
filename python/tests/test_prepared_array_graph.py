@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import UserDict
+from collections import UserDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -117,6 +117,10 @@ def test_graph_can_retry_and_return_int32_arrow_slices() -> None:
 
     with pytest.raises(ValueError, match=r"inputs\.x"):
         plan.run({})
+    defaulted = defaultdict(lambda: owner)
+    with pytest.raises(ValueError, match=r"inputs\.x"):
+        plan.run(defaulted)
+    assert not defaulted
     with pytest.raises(ValueError, match="unexpected input"):
         plan.run({"x": owner, "unused": owner})
     with pytest.raises(TypeError, match=r"inputs\.x.*NativeArray"):
