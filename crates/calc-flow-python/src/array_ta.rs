@@ -1,3 +1,5 @@
+mod adaptive;
+
 use calc_flow::array::{
     ArrayExecutionOptions,
     ta::{Bbands, Bop, Sma},
@@ -125,6 +127,7 @@ fn _prepare_ta_bbands(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    adaptive::register(module)?;
     module.add_class::<PyPreparedBop>()?;
     module.add_class::<PyPreparedSma>()?;
     module.add_class::<PyPreparedBbands>()?;

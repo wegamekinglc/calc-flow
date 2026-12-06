@@ -8,7 +8,12 @@ from typing import Literal, Protocol, TypedDict, final
 import pyarrow as pa
 from typing_extensions import Never, TypeAlias
 
-from calc_flow._array_ta import BbandsOutputs, MinMaxIndexOutputs, SupertrendOutputs
+from calc_flow._array_ta import (
+    BbandsOutputs,
+    MinMaxIndexOutputs,
+    StochRsiOutputs,
+    SupertrendOutputs,
+)
 from calc_flow.symbolic.query_analysis import QueryAnalysis
 
 def _union_all_queries(query: str, aliases: list[str]) -> str: ...
@@ -143,6 +148,28 @@ class _PreparedSupertrend:
         /,
     ) -> SupertrendOutputs: ...
 
+@final
+class _PreparedMavp:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(self, values: NativeArray, periods: NativeArray, /) -> NativeArray: ...
+
+@final
+class _PreparedStochRsi:
+    @property
+    def lookback(self) -> int: ...
+    def __call__(self, values: NativeArray, /) -> StochRsiOutputs: ...
+
+def _prepare_ta_mavp(
+    min_period: int, max_period: int, execution: tuple[int, int]
+) -> _PreparedMavp: ...
+def _prepare_ta_stochrsi(
+    time_period: int,
+    k_window: int,
+    smoothing_period: int,
+    execution: tuple[int, int],
+    result_type: type[StochRsiOutputs],
+) -> _PreparedStochRsi: ...
 def _prepare_ta_minmaxindex(
     time_period: int,
     execution: tuple[int, int],
