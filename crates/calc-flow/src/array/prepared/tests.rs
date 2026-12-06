@@ -339,6 +339,129 @@ fn compiles_each_ta_kernel_and_matches_eager_port_order() {
     }
 }
 
+fn assert_pointwise_results(
+    inputs: &[(&str, &NativeArray)],
+    cases: &[(&str, usize, NativeArray)],
+    execution: ArrayExecutionOptions,
+) {
+    let reference = |node| json!({"node": node, "port": 0});
+    let bindings: Vec<_> = inputs.iter().map(|&(_, array)| array).collect();
+    let declarations: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, (dtype, array))| {
+            json!({"name": format!("input{index}"), "dtype": dtype, "shape": array.shape()})
+        })
+        .collect();
+    let nodes: Vec<_> = cases
+        .iter()
+        .map(|(op, arity, _)| {
+            json!({"op": op, "inputs": (0..*arity).map(reference).collect::<Vec<_>>()})
+        })
+        .collect();
+    let outputs: Vec<_> = (inputs.len()..inputs.len() + cases.len())
+        .map(reference)
+        .collect();
+    let doc = json!({"inputs": declarations, "nodes": nodes, "outputs": outputs});
+    let plan = PreparedPlan::from_json(&doc.to_string(), execution).unwrap();
+    let actual = plan.run(&bindings).unwrap();
+    assert_eq!(actual.len(), cases.len());
+    for (actual, (op, _, expected)) in actual.iter().zip(cases) {
+        assert_eq!(actual.dtype(), expected.dtype(), "{op}");
+        assert_eq!(actual.shape(), expected.shape(), "{op}");
+        assert_eq!(
+            actual.as_arrow().as_ref(),
+            expected.as_arrow().as_ref(),
+            "{op}"
+        );
+    }
+}
+
+#[test]
+fn pointwise_dispatch_matches_eager_kernels_and_dtypes() {
+    use crate::array::{self, ArrayView};
+    use datafusion::arrow::buffer::BooleanBuffer;
+
+    type Unary = fn(ArrayView<'_>, &ArrayExecutionOptions) -> crate::Result<NativeArray>;
+    type Binary =
+        fn(ArrayView<'_>, ArrayView<'_>, &ArrayExecutionOptions) -> crate::Result<NativeArray>;
+
+    let execution = ArrayExecutionOptions::default();
+    let values = NativeArray::from_f32(vec![0.25, 2.0, 4.0], vec![3], None).unwrap();
+    let scalar = NativeArray::from_f64(vec![2.0], vec![], None).unwrap();
+    let unary: [(&str, Unary); 5] = [
+        ("neg", array::neg),
+        ("abs", array::abs),
+        ("sqrt", array::sqrt),
+        ("log", array::log),
+        ("exp", array::exp),
+    ];
+    let binary: [(&str, Binary); 11] = [
+        ("add", array::add),
+        ("subtract", array::subtract),
+        ("multiply", array::multiply),
+        ("divide", array::divide),
+        ("pow", array::pow),
+        ("equal", array::equal),
+        ("not_equal", array::not_equal),
+        ("less", array::less),
+        ("less_equal", array::less_equal),
+        ("greater", array::greater),
+        ("greater_equal", array::greater_equal),
+    ];
+    let numeric_cases: Vec<_> = unary
+        .into_iter()
+        .map(|(op, eval)| (op, 1, eval(values.view(), &execution).unwrap()))
+        .chain(binary.into_iter().map(|(op, eval)| {
+            (
+                op,
+                2,
+                eval(values.view(), scalar.view(), &execution).unwrap(),
+            )
+        }))
+        .collect();
+    assert_pointwise_results(
+        &[("float32", &values), ("float64", &scalar)],
+        &numeric_cases,
+        execution,
+    );
+
+    let left = NativeArray::from_boolean(
+        BooleanBuffer::from(vec![false, true, false, true]),
+        vec![4],
+        None,
+    )
+    .unwrap();
+    let right = NativeArray::from_boolean(
+        BooleanBuffer::from(vec![true, false, false, true]),
+        vec![4],
+        None,
+    )
+    .unwrap();
+    let boolean: [(&str, Binary); 5] = [
+        ("logical_and", array::logical_and),
+        ("logical_or", array::logical_or),
+        ("logical_xor", array::logical_xor),
+        ("equal", array::equal),
+        ("not_equal", array::not_equal),
+    ];
+    let mut boolean_cases = vec![(
+        "logical_not",
+        1,
+        array::logical_not(left.view(), &execution).unwrap(),
+    )];
+    boolean_cases.extend(
+        boolean
+            .into_iter()
+            .map(|(op, eval)| (op, 2, eval(left.view(), right.view(), &execution).unwrap())),
+    );
+    assert_pointwise_results(
+        &[("bool", &left), ("bool", &right)],
+        &boolean_cases,
+        execution,
+    );
+}
+
 #[test]
 fn fanout_keeps_a_shared_operand_until_its_second_branch() {
     let inputs = [10.0, 14.0, 8.0, 12.0]

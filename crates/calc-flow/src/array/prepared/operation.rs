@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smallvec::{SmallVec, smallvec};
 
@@ -43,103 +46,120 @@ pub(super) enum Operation {
 impl Operation {
     pub(super) fn compile(
         kind: Kind,
-        parameters: std::collections::BTreeMap<String, Value>,
+        parameters: BTreeMap<String, Value>,
         execution: ArrayExecutionOptions,
     ) -> Result<Self> {
         let operation = match kind {
             Kind::Literal => return Scalar::new(decode(parameters)?).map(Self::Literal),
             Kind::Bop => Self::Bop,
-            Kind::Sma => {
-                let options: document::Period = decode(parameters)?;
-                return Ok(Self::Sma(ta::Sma::new(options.time_period, execution)?));
-            }
-            Kind::Bbands => {
-                let options: document::Bands = decode(parameters)?;
-                return Ok(Self::Bbands(ta::Bbands::new(
-                    options.time_period,
-                    options.nb_dev_up,
-                    options.nb_dev_dn,
-                    execution,
-                )?));
-            }
-            Kind::Mavp => {
-                let options: document::Adaptive = decode(parameters)?;
-                return Ok(Self::Mavp(ta::Mavp::new(
-                    options.min_period,
-                    options.max_period,
-                    execution,
-                )?));
-            }
-            Kind::Stochrsi => {
-                let options: document::Stochastic = decode(parameters)?;
-                return Ok(Self::Stochrsi(ta::StochRsi::new(
-                    options.time,
-                    options.fast_k,
-                    options.fast_d,
-                    execution,
-                )?));
-            }
-            Kind::Minmaxindex => {
-                let options: document::Period = decode(parameters)?;
-                return Ok(Self::Minmaxindex(ta::MinMaxIndex::new(
-                    options.time_period,
-                    execution,
-                )?));
-            }
             Kind::Cdlengulfing => Self::Cdlengulfing(ta::CdlEngulfing::new(execution)?),
-            Kind::Supertrend => {
-                let options: document::Trend = decode(parameters)?;
-                return Ok(Self::Supertrend(ta::Supertrend::new(
-                    options.time_period,
-                    options.multiplier,
-                    execution,
-                )?));
-            }
-            pointwise => Self::pointwise(pointwise),
+            _ => match Self::pointwise(kind) {
+                Some(operation) => operation,
+                None => return Self::compile_configured_indicator(kind, parameters, execution),
+            },
         };
         let _: document::NoParameters = decode(parameters)?;
         Ok(operation)
     }
 
-    const fn pointwise(kind: Kind) -> Self {
+    fn compile_configured_indicator(
+        kind: Kind,
+        parameters: BTreeMap<String, Value>,
+        execution: ArrayExecutionOptions,
+    ) -> Result<Self> {
         match kind {
-            Kind::Neg => Self::Unary(array::neg),
-            Kind::Abs => Self::Unary(array::abs),
-            Kind::Sqrt => Self::Unary(array::sqrt),
-            Kind::Log => Self::Unary(array::log),
-            Kind::Exp => Self::Unary(array::exp),
-            Kind::LogicalNot => Self::Unary(array::logical_not),
-            Kind::Add => Self::arithmetic(array::add, elementwise::add_owned),
-            Kind::Subtract => Self::arithmetic(array::subtract, elementwise::subtract_owned),
-            Kind::Multiply => Self::arithmetic(array::multiply, elementwise::multiply_owned),
-            Kind::Divide => Self::arithmetic(array::divide, elementwise::divide_owned),
-            Kind::Pow => Self::binary(array::pow),
-            Kind::Equal => Self::binary(array::equal),
-            Kind::NotEqual => Self::binary(array::not_equal),
-            Kind::Less => Self::binary(array::less),
-            Kind::LessEqual => Self::binary(array::less_equal),
-            Kind::Greater => Self::binary(array::greater),
-            Kind::GreaterEqual => Self::binary(array::greater_equal),
-            Kind::LogicalAnd => Self::binary(array::logical_and),
-            Kind::LogicalOr => Self::binary(array::logical_or),
-            Kind::LogicalXor => Self::binary(array::logical_xor),
-            Kind::Where => Self::Where,
-            _ => unreachable!(),
+            Kind::Sma => compile_indicator(
+                parameters,
+                |options: document::Period| ta::Sma::new(options.time_period, execution),
+                Self::Sma,
+            ),
+            Kind::Bbands => compile_indicator(
+                parameters,
+                |options: document::Bands| {
+                    ta::Bbands::new(
+                        options.time_period,
+                        options.nb_dev_up,
+                        options.nb_dev_dn,
+                        execution,
+                    )
+                },
+                Self::Bbands,
+            ),
+            Kind::Mavp => compile_indicator(
+                parameters,
+                |options: document::Adaptive| {
+                    ta::Mavp::new(options.min_period, options.max_period, execution)
+                },
+                Self::Mavp,
+            ),
+            Kind::Stochrsi => compile_indicator(
+                parameters,
+                |options: document::Stochastic| {
+                    ta::StochRsi::new(options.time, options.fast_k, options.fast_d, execution)
+                },
+                Self::Stochrsi,
+            ),
+            Kind::Minmaxindex => compile_indicator(
+                parameters,
+                |options: document::Period| ta::MinMaxIndex::new(options.time_period, execution),
+                Self::Minmaxindex,
+            ),
+            Kind::Supertrend => compile_indicator(
+                parameters,
+                |options: document::Trend| {
+                    ta::Supertrend::new(options.time_period, options.multiplier, execution)
+                },
+                Self::Supertrend,
+            ),
+            _ => unreachable!("configured indicator kind"),
         }
     }
 
-    const fn arithmetic(normal: Binary, owned: OwnedBinary) -> Self {
-        Self::Binary {
-            normal,
-            owned: Some(owned),
-        }
-    }
+    fn pointwise(kind: Kind) -> Option<Self> {
+        const UNARY: [(Kind, Unary); 6] = [
+            (Kind::Neg, array::neg),
+            (Kind::Abs, array::abs),
+            (Kind::Sqrt, array::sqrt),
+            (Kind::Log, array::log),
+            (Kind::Exp, array::exp),
+            (Kind::LogicalNot, array::logical_not),
+        ];
+        const BINARY: [(Kind, Binary, Option<OwnedBinary>); 14] = [
+            (Kind::Add, array::add, Some(elementwise::add_owned)),
+            (
+                Kind::Subtract,
+                array::subtract,
+                Some(elementwise::subtract_owned),
+            ),
+            (
+                Kind::Multiply,
+                array::multiply,
+                Some(elementwise::multiply_owned),
+            ),
+            (Kind::Divide, array::divide, Some(elementwise::divide_owned)),
+            (Kind::Pow, array::pow, None),
+            (Kind::Equal, array::equal, None),
+            (Kind::NotEqual, array::not_equal, None),
+            (Kind::Less, array::less, None),
+            (Kind::LessEqual, array::less_equal, None),
+            (Kind::Greater, array::greater, None),
+            (Kind::GreaterEqual, array::greater_equal, None),
+            (Kind::LogicalAnd, array::logical_and, None),
+            (Kind::LogicalOr, array::logical_or, None),
+            (Kind::LogicalXor, array::logical_xor, None),
+        ];
+        let key = std::mem::discriminant(&kind);
+        let matches_kind = |candidate: Kind| std::mem::discriminant(&candidate) == key;
 
-    const fn binary(normal: Binary) -> Self {
-        Self::Binary {
-            normal,
-            owned: None,
-        }
+        UNARY
+            .iter()
+            .find_map(|&(candidate, kernel)| matches_kind(candidate).then_some(Self::Unary(kernel)))
+            .or_else(|| {
+                BINARY.iter().find_map(|&(candidate, normal, owned)| {
+                    matches_kind(candidate).then_some(Self::Binary { normal, owned })
+                })
+            })
+            .or_else(|| matches_kind(Kind::Where).then_some(Self::Where))
     }
 
     pub(super) const fn arity(&self) -> usize {
@@ -161,40 +181,66 @@ impl Operation {
         args: &[&NativeArray],
         limits: &ArrayExecutionOptions,
     ) -> Result<Results> {
-        let value = match self {
-            Self::Literal(value) => value.array(limits)?,
-            Self::Unary(f) => f(args[0].view(), limits)?,
-            Self::Binary { normal, .. } => normal(args[0].view(), args[1].view(), limits)?,
-            Self::Where => array::where_(args[0].view(), args[1].view(), args[2].view(), limits)?,
-            Self::Bop => ta::Bop::new(*limits).run(args[0], args[1], args[2], args[3])?,
-            Self::Sma(f) => f.with_execution(*limits).run(args[0])?,
-            Self::Mavp(f) => f.with_execution(*limits).run(args[0], args[1])?,
+        let result = match self {
+            Self::Literal(value) => value.array(limits),
+            Self::Unary(f) => f(args[0].view(), limits),
+            Self::Binary { normal, .. } => normal(args[0].view(), args[1].view(), limits),
+            Self::Where => array::where_(args[0].view(), args[1].view(), args[2].view(), limits),
+            Self::Bop => ta::Bop::new(*limits).run(args[0], args[1], args[2], args[3]),
+            Self::Sma(f) => f.with_execution(*limits).run(args[0]),
+            _ => return self.evaluate_indicator(args, limits),
+        };
+        result.map(single_result)
+    }
+
+    fn evaluate_indicator(
+        &self,
+        args: &[&NativeArray],
+        limits: &ArrayExecutionOptions,
+    ) -> Result<Results> {
+        match self {
+            Self::Mavp(f) => f
+                .with_execution(*limits)
+                .run(args[0], args[1])
+                .map(single_result),
             Self::Cdlengulfing(f) => f
                 .with_execution(*limits)
-                .run(args[0], args[1], args[2], args[3])?,
-            Self::Bbands(f) => {
-                let bands = f.with_execution(*limits).run(args[0])?;
-                return Ok(smallvec![
+                .run(args[0], args[1], args[2], args[3])
+                .map(single_result),
+            Self::Bbands(f) => f.with_execution(*limits).run(args[0]).map(|bands| {
+                smallvec![
                     bands.real_upper_band,
                     bands.real_middle_band,
                     bands.real_lower_band
-                ]);
-            }
-            Self::Stochrsi(f) => {
-                let rsi = f.with_execution(*limits).run(args[0])?;
-                return Ok(smallvec![rsi.fast_k, rsi.fast_d]);
-            }
-            Self::Minmaxindex(f) => {
-                let indices = f.with_execution(*limits).run(args[0])?;
-                return Ok(smallvec![indices.min_idx, indices.max_idx]);
-            }
-            Self::Supertrend(f) => {
-                let trend = f.with_execution(*limits).run(args[0], args[1], args[2])?;
-                return Ok(smallvec![trend.supertrend, trend.trend]);
-            }
-        };
-        Ok(smallvec![value])
+                ]
+            }),
+            Self::Stochrsi(f) => f
+                .with_execution(*limits)
+                .run(args[0])
+                .map(|rsi| smallvec![rsi.fast_k, rsi.fast_d]),
+            Self::Minmaxindex(f) => f
+                .with_execution(*limits)
+                .run(args[0])
+                .map(|indices| smallvec![indices.min_idx, indices.max_idx]),
+            Self::Supertrend(f) => f
+                .with_execution(*limits)
+                .run(args[0], args[1], args[2])
+                .map(|trend| smallvec![trend.supertrend, trend.trend]),
+            _ => unreachable!("indicator evaluation was delegated"),
+        }
     }
+}
+
+fn compile_indicator<P: DeserializeOwned, T>(
+    parameters: BTreeMap<String, Value>,
+    prepare: impl FnOnce(P) -> Result<T>,
+    wrap: impl FnOnce(T) -> Operation,
+) -> Result<Operation> {
+    prepare(decode(parameters)?).map(wrap)
+}
+
+fn single_result(value: NativeArray) -> Results {
+    smallvec![value]
 }
 
 pub(super) fn output_descriptors(
@@ -202,13 +248,6 @@ pub(super) fn output_descriptors(
     operation: &Operation,
     args: &[Descriptor],
 ) -> Result<Descriptors> {
-    use ArrayDType::{Boolean, Float32, Float64, Int32};
-    use Kind::{
-        Abs, Add, Bbands, Bop, Cdlengulfing, Divide, Equal, Exp, Greater, GreaterEqual, Less,
-        LessEqual, Literal, Log, LogicalAnd, LogicalNot, LogicalOr, LogicalXor, Mavp, Minmaxindex,
-        Multiply, Neg, NotEqual, Pow, Sma, Sqrt, Stochrsi, Subtract, Supertrend, Where,
-    };
-
     let widest = args
         .iter()
         .map(|arg| arg.shape)
@@ -217,69 +256,118 @@ pub(super) fn output_descriptors(
     let shape = args
         .iter()
         .try_fold(widest, |shape, arg| shape.broadcast(arg.shape))?;
-    let output = |dtype| Descriptor { dtype, shape };
-    let dtypes = match kind {
-        Literal => {
-            let Operation::Literal(scalar) = operation else {
-                unreachable!("compiled literal")
-            };
-            smallvec![scalar.dtype()]
-        }
-        Bop | Sma | Bbands | Mavp | Stochrsi | Minmaxindex | Cdlengulfing | Supertrend => {
-            if args
-                .iter()
-                .any(|arg| arg.dtype != Float64 || arg.shape.rank() != 1)
-            {
-                return Err(invalid(
-                    "graph.nodes.inputs",
-                    "TA indicators require rank-one float64 operands",
-                ));
-            }
-            match kind {
-                Bbands => smallvec![Float64, Float64, Float64],
-                Stochrsi => smallvec![Float64, Float64],
-                Minmaxindex => smallvec![Int32, Int32],
-                Cdlengulfing => smallvec![Int32],
-                Supertrend => smallvec![Float64, Int32],
-                _ => smallvec![Float64],
-            }
-        }
-        Neg | Abs | Sqrt | Log | Exp if args[0].dtype.is_float() => smallvec![args[0].dtype],
-        LogicalNot | LogicalAnd | LogicalOr | LogicalXor
-            if args.iter().all(|arg| arg.dtype == Boolean) =>
+    let dtypes = output_dtypes(kind, operation, args)?;
+    Ok(dtypes
+        .into_iter()
+        .map(|dtype| Descriptor { dtype, shape })
+        .collect())
+}
+
+type DTypes = SmallVec<[ArrayDType; 3]>;
+
+fn output_dtypes(kind: Kind, operation: &Operation, args: &[Descriptor]) -> Result<DTypes> {
+    if let Operation::Literal(scalar) = operation {
+        return Ok(smallvec![scalar.dtype()]);
+    }
+    if let Some(dtypes) = indicator_dtypes(operation) {
+        if args
+            .iter()
+            .any(|arg| arg.dtype != ArrayDType::Float64 || arg.shape.rank() != 1)
         {
-            smallvec![Boolean]
+            return Err(invalid(
+                "graph.nodes.inputs",
+                "TA indicators require rank-one float64 operands",
+            ));
         }
-        Equal | NotEqual if args.iter().all(|arg| arg.dtype == Boolean) => smallvec![Boolean],
-        Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
-            if args.iter().all(|arg| arg.dtype.is_float())
-                || args.iter().all(|arg| arg.dtype == Int32) =>
-        {
-            smallvec![Boolean]
-        }
-        Add | Subtract | Multiply | Divide | Pow if args.iter().all(|arg| arg.dtype.is_float()) => {
-            if matches!(kind, Pow) && args[1].shape.rank() != 0 {
-                return Err(invalid(
-                    "graph.nodes.inputs",
-                    "pow requires a scalar exponent",
-                ));
-            }
-            smallvec![if args.iter().any(|arg| arg.dtype == Float64) {
-                Float64
-            } else {
-                Float32
-            }]
-        }
-        Where if args[0].dtype == Boolean && args[1].dtype == args[2].dtype => {
-            smallvec![args[1].dtype]
-        }
-        Where if args[0].dtype == Boolean && args[1..].iter().all(|arg| arg.dtype.is_float()) => {
-            smallvec![Float64]
-        }
-        _ => return Err(invalid("graph.nodes.inputs", "incompatible operand dtypes")),
+        return Ok(dtypes);
+    }
+    pointwise_dtype(kind, args).map(|dtype| smallvec![dtype])
+}
+
+fn indicator_dtypes(operation: &Operation) -> Option<DTypes> {
+    use ArrayDType::{Float64, Int32};
+
+    match operation {
+        Operation::Bop | Operation::Sma(_) | Operation::Mavp(_) => Some(smallvec![Float64]),
+        Operation::Bbands(_) => Some(smallvec![Float64, Float64, Float64]),
+        Operation::Stochrsi(_) => Some(smallvec![Float64, Float64]),
+        Operation::Minmaxindex(_) => Some(smallvec![Int32, Int32]),
+        Operation::Cdlengulfing(_) => Some(smallvec![Int32]),
+        Operation::Supertrend(_) => Some(smallvec![Float64, Int32]),
+        _ => None,
+    }
+}
+
+fn pointwise_dtype(kind: Kind, args: &[Descriptor]) -> Result<ArrayDType> {
+    use Kind::{
+        Abs, Add, Divide, Equal, Exp, Greater, GreaterEqual, Less, LessEqual, Log, LogicalAnd,
+        LogicalNot, LogicalOr, LogicalXor, Multiply, Neg, NotEqual, Pow, Sqrt, Subtract, Where,
     };
-    let dtypes: SmallVec<[ArrayDType; 3]> = dtypes;
-    Ok(dtypes.into_iter().map(output).collect())
+
+    match kind {
+        Neg | Abs | Sqrt | Log | Exp => args[0]
+            .dtype
+            .is_float()
+            .then_some(args[0].dtype)
+            .ok_or_else(incompatible_dtypes),
+        LogicalNot | LogicalAnd | LogicalOr | LogicalXor => args
+            .iter()
+            .all(|arg| arg.dtype == ArrayDType::Boolean)
+            .then_some(ArrayDType::Boolean)
+            .ok_or_else(incompatible_dtypes),
+        Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
+            comparison_dtype(kind, args)
+        }
+        Add | Subtract | Multiply | Divide | Pow => arithmetic_dtype(kind, args),
+        Where => selection_dtype(args),
+        _ => unreachable!("pointwise kind"),
+    }
+}
+
+fn comparison_dtype(kind: Kind, args: &[Descriptor]) -> Result<ArrayDType> {
+    let boolean_equality = matches!(kind, Kind::Equal | Kind::NotEqual)
+        && args.iter().all(|arg| arg.dtype == ArrayDType::Boolean);
+    (boolean_equality
+        || args.iter().all(|arg| arg.dtype.is_float())
+        || args.iter().all(|arg| arg.dtype == ArrayDType::Int32))
+    .then_some(ArrayDType::Boolean)
+    .ok_or_else(incompatible_dtypes)
+}
+
+fn arithmetic_dtype(kind: Kind, args: &[Descriptor]) -> Result<ArrayDType> {
+    if !args.iter().all(|arg| arg.dtype.is_float()) {
+        return Err(incompatible_dtypes());
+    }
+    if matches!(kind, Kind::Pow) && args[1].shape.rank() != 0 {
+        return Err(invalid(
+            "graph.nodes.inputs",
+            "pow requires a scalar exponent",
+        ));
+    }
+    Ok(if args.iter().any(|arg| arg.dtype == ArrayDType::Float64) {
+        ArrayDType::Float64
+    } else {
+        ArrayDType::Float32
+    })
+}
+
+fn selection_dtype(args: &[Descriptor]) -> Result<ArrayDType> {
+    if args[0].dtype != ArrayDType::Boolean {
+        return Err(incompatible_dtypes());
+    }
+    let left = args[1].dtype;
+    let right = args[2].dtype;
+    if left == right {
+        Ok(left)
+    } else if left.is_float() && right.is_float() {
+        Ok(ArrayDType::Float64)
+    } else {
+        Err(incompatible_dtypes())
+    }
+}
+
+fn incompatible_dtypes() -> crate::CalcFlowError {
+    invalid("graph.nodes.inputs", "incompatible operand dtypes")
 }
 
 pub(super) enum Scalar {

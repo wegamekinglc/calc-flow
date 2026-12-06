@@ -394,10 +394,26 @@ fn numeric_owned(
         }
         return NativeArray::from_f64(values, shape.into_vec(), None);
     }
-    let right = BroadcastView::new(right, shape_out);
-    let mut output_validity = Validity::new(len, nullable);
+    let validity = update_broadcast_values(
+        &mut values,
+        validity.as_ref(),
+        BroadcastView::new(right, shape_out),
+        nullable,
+        operation,
+    );
+    NativeArray::from_f64(values, shape.into_vec(), validity)
+}
+
+fn update_broadcast_values(
+    values: &mut [f64],
+    validity: Option<&NullBuffer>,
+    right: BroadcastView<'_>,
+    nullable: bool,
+    mut operation: impl FnMut(f64, f64) -> f64,
+) -> Option<NullBuffer> {
+    let mut output_validity = Validity::new(values.len(), nullable);
     for (index, value) in values.iter_mut().enumerate() {
-        let result = if validity.as_ref().is_none_or(|mask| mask.is_valid(index)) {
+        let result = if validity.is_none_or(|mask| mask.is_valid(index)) {
             right.number64(index).map(|right| operation(*value, right))
         } else {
             None
@@ -405,7 +421,7 @@ fn numeric_owned(
         output_validity.record(index, result.is_some());
         *value = result.unwrap_or_default();
     }
-    NativeArray::from_f64(values, shape.into_vec(), output_validity.finish())
+    output_validity.finish()
 }
 
 pub(super) fn can_reuse_left(left: ArrayView<'_>, right: ArrayView<'_>) -> bool {

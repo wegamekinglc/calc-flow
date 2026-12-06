@@ -11,7 +11,7 @@ mod document;
 mod operation;
 mod run;
 
-use document::{Document, Input, Reference};
+use document::{Document, Input, Node, Reference};
 use operation::Operation;
 
 #[derive(Clone, Copy)]
@@ -149,54 +149,10 @@ fn compile(doc: Document, execution: ArrayExecutionOptions) -> Result<PreparedPl
             "expected 1–512 outputs and at most 512 inputs and nodes",
         ));
     }
-    let mut names = BTreeSet::new();
-    let mut descriptors = Vec::new();
-    for input in &doc.inputs {
-        if input.name.is_empty() || !names.insert(input.name.as_str()) || input.shape.len() > 2 {
-            return Err(invalid(
-                "graph.inputs",
-                "expected unique nonempty input names and rank at most two",
-            ));
-        }
-        let shape = Shape::from_declaration(&input.shape);
-        shape.elements()?;
-        descriptors.push(Descriptor {
-            dtype: input.dtype.into(),
-            shape,
-        });
-    }
+    let mut descriptors = describe_inputs(&doc.inputs)?;
     let input_count = descriptors.len();
     let mut ends: Vec<_> = (0..=input_count).collect();
-    let mut steps = Vec::with_capacity(doc.nodes.len());
-    for node in doc.nodes {
-        let operation = Operation::compile(node.op, node.parameters, execution)?;
-        if node.inputs.len() != operation.arity() {
-            return Err(invalid(
-                "graph.nodes.inputs",
-                "operand count differs from operation arity",
-            ));
-        }
-        let arguments = node
-            .inputs
-            .iter()
-            .map(|reference| resolve(reference, &ends))
-            .collect::<Result<SmallVec<_>>>()?;
-        let operands = arguments
-            .iter()
-            .map(|&slot| descriptors[slot])
-            .collect::<SmallVec<[_; 4]>>();
-        let first_result = descriptors.len();
-        descriptors.extend(operation::output_descriptors(
-            node.op, &operation, &operands,
-        )?);
-        ends.push(descriptors.len());
-        steps.push(Step {
-            operation,
-            arguments,
-            first_result,
-            release: SmallVec::new(),
-        });
-    }
+    let mut steps = compile_steps(doc.nodes, &mut descriptors, &mut ends, execution)?;
     let slot_count = descriptors.len();
     let output_slots = doc
         .outputs
@@ -217,6 +173,65 @@ fn compile(doc: Document, execution: ArrayExecutionOptions) -> Result<PreparedPl
         slot_count,
         execution,
     })
+}
+
+fn describe_inputs(inputs: &[Input]) -> Result<Vec<Descriptor>> {
+    let mut names = BTreeSet::new();
+    let mut descriptors = Vec::new();
+    for input in inputs {
+        if input.name.is_empty() || !names.insert(input.name.as_str()) || input.shape.len() > 2 {
+            return Err(invalid(
+                "graph.inputs",
+                "expected unique nonempty input names and rank at most two",
+            ));
+        }
+        let shape = Shape::from_declaration(&input.shape);
+        shape.elements()?;
+        descriptors.push(Descriptor {
+            dtype: input.dtype.into(),
+            shape,
+        });
+    }
+    Ok(descriptors)
+}
+
+fn compile_steps(
+    nodes: Vec<Node>,
+    descriptors: &mut Vec<Descriptor>,
+    ends: &mut Vec<usize>,
+    execution: ArrayExecutionOptions,
+) -> Result<Vec<Step>> {
+    let mut steps = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let operation = Operation::compile(node.op, node.parameters, execution)?;
+        if node.inputs.len() != operation.arity() {
+            return Err(invalid(
+                "graph.nodes.inputs",
+                "operand count differs from operation arity",
+            ));
+        }
+        let arguments = node
+            .inputs
+            .iter()
+            .map(|reference| resolve(reference, ends))
+            .collect::<Result<SmallVec<_>>>()?;
+        let operands = arguments
+            .iter()
+            .map(|&slot| descriptors[slot])
+            .collect::<SmallVec<[_; 4]>>();
+        let first_result = descriptors.len();
+        descriptors.extend(operation::output_descriptors(
+            node.op, &operation, &operands,
+        )?);
+        ends.push(descriptors.len());
+        steps.push(Step {
+            operation,
+            arguments,
+            first_result,
+            release: SmallVec::new(),
+        });
+    }
+    Ok(steps)
 }
 
 fn resolve(reference: &Reference, ends: &[usize]) -> Result<usize> {
@@ -254,9 +269,24 @@ fn schedule(
         .into_iter()
         .rev()
         .collect();
-    let mut used = pinned.clone();
-    let mut last_use = vec![None; slot_count];
-    for (index, step) in steps.iter_mut().enumerate().rev() {
+    let last_use = last_uses(steps, ends, input_count, &pinned)?;
+    for (slot, step) in last_use.into_iter().enumerate() {
+        if let Some(step) = step {
+            steps[step].release.push(slot);
+        }
+    }
+    Ok(outputs)
+}
+
+fn last_uses(
+    steps: &[Step],
+    ends: &[usize],
+    input_count: usize,
+    pinned: &[bool],
+) -> Result<Vec<Option<usize>>> {
+    let mut used = pinned.to_vec();
+    let mut last_use = vec![None; pinned.len()];
+    for (index, step) in steps.iter().enumerate().rev() {
         let ports = step.first_result..ends[index + 1];
         if !used[ports.clone()].iter().any(|&needed| needed) {
             return Err(invalid("graph.nodes", "unreachable operation"));
@@ -273,12 +303,7 @@ fn schedule(
             }
         }
     }
-    for (slot, step) in last_use.into_iter().enumerate() {
-        if let Some(step) = step {
-            steps[step].release.push(slot);
-        }
-    }
-    Ok(outputs)
+    Ok(last_use)
 }
 
 #[cfg(test)]
