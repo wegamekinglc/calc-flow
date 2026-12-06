@@ -93,6 +93,14 @@ class NativeArray:
     ) -> object: ...
 
 @final
+class PreparedArrayGraph:
+    def run(self, bindings: Mapping[str, NativeArray], /) -> dict[str, NativeArray]: ...
+
+def _prepare_array_graph(
+    document: str, output_names: Sequence[str], execution: tuple[int, int]
+) -> PreparedArrayGraph: ...
+
+@final
 class _PreparedBop:
     @property
     def lookback(self) -> int: ...

@@ -27,6 +27,10 @@ pub struct Mavp {
 }
 
 impl Mavp {
+    pub(in crate::array) const fn with_execution(self, execution: ArrayExecutionOptions) -> Self {
+        Self { execution, ..self }
+    }
+
     /// Prepares an SMA calculation with each period in `1..=10_000`.
     ///
     /// # Errors

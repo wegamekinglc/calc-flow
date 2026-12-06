@@ -1,0 +1,657 @@
+{
+  "python": "3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:16:10) [GCC 11.2.0]",
+  "numpy": "2.5.1",
+  "pyarrow": "24.0.0",
+  "host": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "cpu_affinity": [
+    4
+  ],
+  "binary_sha256": "fe852d688cd97ad34d0f430e6918bcebceb01c348748902f0655c86424790909",
+  "wheel_sha256": "5d0e8277305f97554d274f61739bdbf1a5a16dbbd56c51bbe1d42a7848390714",
+  "source_sha": "8f863835bdf9e307b43b0736c49d162599247c3a",
+  "source_tree": "3c4ef38cf8112fdb15eca2bf6565e800da1129eb",
+  "study_sha256": "3bd05a6d6e39403b04b8cd7eb0b66c2155c5cd5aed123e2ada4fe02cc01fcdfa",
+  "timing": [
+    {
+      "workload": "indicators_32",
+      "rows": 32,
+      "iterations": 512,
+      "input_sha256": "1b390a3b323c6639343cafba0b96645bc903870c2a9262517d8bef67e2c95a98",
+      "sample_ns_per_call": [
+        [
+          {
+            "eager": 8812.60546875,
+            "prepared_graph": 7832.708984375
+          },
+          {
+            "prepared_graph": 7622.69140625,
+            "eager": 9284.796875
+          },
+          {
+            "eager": 9224.447265625,
+            "prepared_graph": 7692.24609375
+          },
+          {
+            "prepared_graph": 7660.8828125,
+            "eager": 8877.6484375
+          },
+          {
+            "eager": 8694.646484375,
+            "prepared_graph": 8085.62109375
+          },
+          {
+            "prepared_graph": 8780.34375,
+            "eager": 9653.6484375
+          },
+          {
+            "eager": 8919.673828125,
+            "prepared_graph": 7501.193359375
+          },
+          {
+            "prepared_graph": 7639.91796875,
+            "eager": 8353.861328125
+          },
+          {
+            "eager": 8575.068359375,
+            "prepared_graph": 7574.64453125
+          },
+          {
+            "prepared_graph": 7278.548828125,
+            "eager": 8070.572265625
+          }
+        ],
+        [
+          {
+            "prepared_graph": 6572.0234375,
+            "eager": 7254.4765625
+          },
+          {
+            "eager": 8807.650390625,
+            "prepared_graph": 7552.021484375
+          },
+          {
+            "prepared_graph": 7404.673828125,
+            "eager": 9403.689453125
+          },
+          {
+            "eager": 9004.1015625,
+            "prepared_graph": 7640.0
+          },
+          {
+            "prepared_graph": 7238.166015625,
+            "eager": 8605.326171875
+          },
+          {
+            "eager": 8761.75390625,
+            "prepared_graph": 7663.529296875
+          },
+          {
+            "prepared_graph": 7739.2109375,
+            "eager": 8913.794921875
+          },
+          {
+            "eager": 9186.8125,
+            "prepared_graph": 7642.861328125
+          },
+          {
+            "prepared_graph": 7756.0546875,
+            "eager": 8715.107421875
+          },
+          {
+            "eager": 8399.39453125,
+            "prepared_graph": 7120.5625
+          }
+        ]
+      ],
+      "summary_ns_per_call": [
+        {
+          "median": {
+            "eager": 8845.126953125,
+            "prepared_graph": 7650.400390625
+          },
+          "paired_percent": {
+            "median": -11.392958415294807,
+            "low": -16.610222030156365,
+            "high": -8.54626778363392,
+            "coverage": 0.978515625
+          }
+        },
+        {
+          "median": {
+            "eager": 8784.7021484375,
+            "prepared_graph": 7596.0107421875
+          },
+          "paired_percent": {
+            "median": -14.702948197693278,
+            "low": -16.80616831871773,
+            "high": -11.004485520944574,
+            "coverage": 0.978515625
+          }
+        }
+      ],
+      "verdict": "improved"
+    },
+    {
+      "workload": "indicators_8192_raw",
+      "rows": 8192,
+      "iterations": 32,
+      "input_sha256": "1fc4dc3534972e8630aa457ec34cb7bbb26b958ee6269e0c8a8bcb6c03b21d6f",
+      "sample_ns_per_call": [
+        [
+          {
+            "eager": 103299.40625,
+            "prepared_graph": 105275.5
+          },
+          {
+            "prepared_graph": 101176.375,
+            "eager": 107194.25
+          },
+          {
+            "eager": 104893.90625,
+            "prepared_graph": 105222.125
+          },
+          {
+            "prepared_graph": 100508.1875,
+            "eager": 105625.4375
+          },
+          {
+            "eager": 114296.0625,
+            "prepared_graph": 109943.96875
+          },
+          {
+            "prepared_graph": 110314.46875,
+            "eager": 114693.1875
+          },
+          {
+            "eager": 114410.4375,
+            "prepared_graph": 106640.8125
+          },
+          {
+            "prepared_graph": 107392.4375,
+            "eager": 110914.6875
+          },
+          {
+            "eager": 111582.03125,
+            "prepared_graph": 110309.15625
+          },
+          {
+            "prepared_graph": 97561.34375,
+            "eager": 119057.59375
+          }
+        ],
+        [
+          {
+            "prepared_graph": 109740.53125,
+            "eager": 114069.96875
+          },
+          {
+            "eager": 113612.125,
+            "prepared_graph": 107296.875
+          },
+          {
+            "prepared_graph": 132460.78125,
+            "eager": 128161.75
+          },
+          {
+            "eager": 124643.5625,
+            "prepared_graph": 121648.125
+          },
+          {
+            "prepared_graph": 130308.90625,
+            "eager": 125108.78125
+          },
+          {
+            "eager": 115877.90625,
+            "prepared_graph": 121368.65625
+          },
+          {
+            "prepared_graph": 118604.09375,
+            "eager": 123978.0
+          },
+          {
+            "eager": 129144.78125,
+            "prepared_graph": 127737.5
+          },
+          {
+            "prepared_graph": 128281.875,
+            "eager": 131237.46875
+          },
+          {
+            "eager": 136111.25,
+            "prepared_graph": 139179.53125
+          }
+        ]
+      ],
+      "summary_ns_per_call": [
+        {
+          "median": {
+            "eager": 111248.359375,
+            "prepared_graph": 105958.15625
+          },
+          "paired_percent": {
+            "median": -3.812752163926109,
+            "low": -6.791010654076035,
+            "high": 0.31290545059665664,
+            "coverage": 0.978515625
+          }
+        },
+        {
+          "median": {
+            "eager": 124876.171875,
+            "prepared_graph": 124692.8125
+          },
+          "paired_percent": {
+            "median": -1.6708943355253303,
+            "low": -4.334564398522323,
+            "high": 4.156482820825169,
+            "coverage": 0.978515625
+          }
+        }
+      ],
+      "verdict": "no-confirmed-regression"
+    },
+    {
+      "workload": "arithmetic_1048576",
+      "rows": 1048576,
+      "iterations": 1,
+      "input_sha256": "82436d3a77795edec61039c5c50be0651bf9ecace4922fe79a4246dbf284e708",
+      "sample_ns_per_call": [
+        [
+          {
+            "eager": 49176830.0,
+            "prepared_graph": 8273623.0
+          },
+          {
+            "prepared_graph": 7949313.0,
+            "eager": 50156045.0
+          },
+          {
+            "eager": 48616601.0,
+            "prepared_graph": 7881959.0
+          },
+          {
+            "prepared_graph": 7059865.0,
+            "eager": 48853048.0
+          },
+          {
+            "eager": 49459124.0,
+            "prepared_graph": 8413679.0
+          },
+          {
+            "prepared_graph": 7699364.0,
+            "eager": 49530836.0
+          },
+          {
+            "eager": 51217372.0,
+            "prepared_graph": 8114031.0
+          },
+          {
+            "prepared_graph": 7927057.0,
+            "eager": 50106071.0
+          },
+          {
+            "eager": 48773976.0,
+            "prepared_graph": 8168694.0
+          },
+          {
+            "prepared_graph": 7329151.0,
+            "eager": 48232269.0
+          }
+        ],
+        [
+          {
+            "prepared_graph": 8032253.0,
+            "eager": 50541331.0
+          },
+          {
+            "eager": 50190720.0,
+            "prepared_graph": 8044910.0
+          },
+          {
+            "prepared_graph": 7592614.0,
+            "eager": 49108957.0
+          },
+          {
+            "eager": 48828343.0,
+            "prepared_graph": 7638902.0
+          },
+          {
+            "prepared_graph": 7806425.0,
+            "eager": 49404000.0
+          },
+          {
+            "eager": 47506204.0,
+            "prepared_graph": 7664162.0
+          },
+          {
+            "prepared_graph": 7188699.0,
+            "eager": 48408693.0
+          },
+          {
+            "eager": 47805008.0,
+            "prepared_graph": 7911803.0
+          },
+          {
+            "prepared_graph": 7346622.0,
+            "eager": 45911632.0
+          },
+          {
+            "eager": 47637436.0,
+            "prepared_graph": 7571582.0
+          }
+        ]
+      ],
+      "summary_ns_per_call": [
+        {
+          "median": {
+            "eager": 49317977.0,
+            "prepared_graph": 7938185.0
+          },
+          "paired_percent": {
+            "median": -84.15424805543893,
+            "low": -84.8044656576285,
+            "high": -83.17576997134626,
+            "coverage": 0.978515625
+          }
+        },
+        {
+          "median": {
+            "eager": 48618518.0,
+            "prepared_graph": 7651532.0
+          },
+          "paired_percent": {
+            "median": -84.10668544633154,
+            "low": -84.53924810498418,
+            "high": -83.86702924106501,
+            "coverage": 0.978515625
+          }
+        }
+      ],
+      "verdict": "improved"
+    }
+  ],
+  "memory": {
+    "samples_bytes": [
+      [
+        {
+          "eager": {
+            "before_rss": 130445312,
+            "peak_rss": 148852736,
+            "delta_rss": 18407424
+          },
+          "prepared_graph": {
+            "before_rss": 141443072,
+            "peak_rss": 150831104,
+            "delta_rss": 9388032
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 141254656,
+            "peak_rss": 150458368,
+            "delta_rss": 9203712
+          },
+          "eager": {
+            "before_rss": 130035712,
+            "peak_rss": 148447232,
+            "delta_rss": 18411520
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 130240512,
+            "peak_rss": 148709376,
+            "delta_rss": 18468864
+          },
+          "prepared_graph": {
+            "before_rss": 141414400,
+            "peak_rss": 150622208,
+            "delta_rss": 9207808
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 141230080,
+            "peak_rss": 150618112,
+            "delta_rss": 9388032
+          },
+          "eager": {
+            "before_rss": 130113536,
+            "peak_rss": 148525056,
+            "delta_rss": 18411520
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 132440064,
+            "peak_rss": 151089152,
+            "delta_rss": 18649088
+          },
+          "prepared_graph": {
+            "before_rss": 141373440,
+            "peak_rss": 151224320,
+            "delta_rss": 9850880
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 141381632,
+            "peak_rss": 150347776,
+            "delta_rss": 8966144
+          },
+          "eager": {
+            "before_rss": 132476928,
+            "peak_rss": 151003136,
+            "delta_rss": 18526208
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 130338816,
+            "peak_rss": 148746240,
+            "delta_rss": 18407424
+          },
+          "prepared_graph": {
+            "before_rss": 141139968,
+            "peak_rss": 150282240,
+            "delta_rss": 9142272
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 141062144,
+            "peak_rss": 150208512,
+            "delta_rss": 9146368
+          },
+          "eager": {
+            "before_rss": 130113536,
+            "peak_rss": 148537344,
+            "delta_rss": 18423808
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 130330624,
+            "peak_rss": 148738048,
+            "delta_rss": 18407424
+          },
+          "prepared_graph": {
+            "before_rss": 141213696,
+            "peak_rss": 150360064,
+            "delta_rss": 9146368
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 140963840,
+            "peak_rss": 150106112,
+            "delta_rss": 9142272
+          },
+          "eager": {
+            "before_rss": 130064384,
+            "peak_rss": 148471808,
+            "delta_rss": 18407424
+          }
+        }
+      ],
+      [
+        {
+          "prepared_graph": {
+            "before_rss": 141111296,
+            "peak_rss": 150200320,
+            "delta_rss": 9089024
+          },
+          "eager": {
+            "before_rss": 132554752,
+            "peak_rss": 151142400,
+            "delta_rss": 18587648
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 130445312,
+            "peak_rss": 148852736,
+            "delta_rss": 18407424
+          },
+          "prepared_graph": {
+            "before_rss": 141053952,
+            "peak_rss": 150200320,
+            "delta_rss": 9146368
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 141647872,
+            "peak_rss": 151035904,
+            "delta_rss": 9388032
+          },
+          "eager": {
+            "before_rss": 132390912,
+            "peak_rss": 150855680,
+            "delta_rss": 18464768
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 130482176,
+            "peak_rss": 148889600,
+            "delta_rss": 18407424
+          },
+          "prepared_graph": {
+            "before_rss": 141238272,
+            "peak_rss": 150327296,
+            "delta_rss": 9089024
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 140939264,
+            "peak_rss": 150212608,
+            "delta_rss": 9273344
+          },
+          "eager": {
+            "before_rss": 130211840,
+            "peak_rss": 148619264,
+            "delta_rss": 18407424
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 132698112,
+            "peak_rss": 150953984,
+            "delta_rss": 18255872
+          },
+          "prepared_graph": {
+            "before_rss": 141131776,
+            "peak_rss": 150282240,
+            "delta_rss": 9150464
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 141283328,
+            "peak_rss": 150736896,
+            "delta_rss": 9453568
+          },
+          "eager": {
+            "before_rss": 132251648,
+            "peak_rss": 150654976,
+            "delta_rss": 18403328
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 132509696,
+            "peak_rss": 151158784,
+            "delta_rss": 18649088
+          },
+          "prepared_graph": {
+            "before_rss": 141189120,
+            "peak_rss": 150392832,
+            "delta_rss": 9203712
+          }
+        },
+        {
+          "prepared_graph": {
+            "before_rss": 141271040,
+            "peak_rss": 150474752,
+            "delta_rss": 9203712
+          },
+          "eager": {
+            "before_rss": 130252800,
+            "peak_rss": 148660224,
+            "delta_rss": 18407424
+          }
+        },
+        {
+          "eager": {
+            "before_rss": 132395008,
+            "peak_rss": 150863872,
+            "delta_rss": 18468864
+          },
+          "prepared_graph": {
+            "before_rss": 141082624,
+            "peak_rss": 150294528,
+            "delta_rss": 9211904
+          }
+        }
+      ]
+    ],
+    "summary_bytes": [
+      {
+        "median": {
+          "eager": 148723712.0,
+          "prepared_graph": 150409216.0
+        },
+        "paired_percent": {
+          "median": 1.1129165564496502,
+          "low": 0.08946241223195539,
+          "high": 1.3547817449368171,
+          "coverage": 0.978515625
+        }
+      },
+      {
+        "median": {
+          "eager": 150755328.0,
+          "prepared_graph": 150310912.0
+        },
+        "paired_percent": {
+          "median": 0.08692186287169168,
+          "low": -0.506720138738348,
+          "high": 1.0720978943887127,
+          "coverage": 0.978515625
+        }
+      }
+    ],
+    "median_growth_bytes": [
+      {
+        "eager": 18411520.0,
+        "prepared_graph": 9175040.0
+      },
+      {
+        "eager": 18407424.0,
+        "prepared_graph": 9203712.0
+      }
+    ]
+  }
+}

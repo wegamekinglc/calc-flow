@@ -1026,9 +1026,16 @@ def _cv_schema(fields: Sequence[Field], /) -> CSeq:
     )
 
 
-def _require_native_descriptor(dtype: str, shape: Sequence[object], path: str) -> None:
-    if dtype not in {"bool", "float32", "float64"}:
-        raise ValueError(f"{path}.dtype: expected bool, float32 or float64")
+def _require_native_descriptor(
+    dtype: str, shape: Sequence[object], path: str, *, allow_int32: bool = False
+) -> None:
+    accepted = (
+        ("bool", "float32", "float64", "int32")
+        if allow_int32
+        else ("bool", "float32", "float64")
+    )
+    if dtype not in accepted:
+        raise ValueError(f"{path}.dtype: expected one of {', '.join(accepted)}")
     if len(shape) > 2:
         raise ValueError(f"{path}.shape: expected rank at most two")
 
@@ -1050,7 +1057,7 @@ def array_input(
         raise ValueError(f"{path}.backend: expected native")
     if isinstance(shape, (str, bytes)) or not isinstance(shape, Sequence):
         raise TypeError(f"{path}.shape: expected a sequence of dimensions")
-    _require_native_descriptor(dtype, shape, path)
+    _require_native_descriptor(dtype, shape, path, allow_int32=True)
     dimensions = tuple(
         CNull()
         if value is None

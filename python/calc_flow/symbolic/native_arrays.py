@@ -352,6 +352,14 @@ def _operand_context(
 def analyze_native_array(node: Node, analyzer: _Analyzer, path: str) -> ArrayFacts:
     from calc_flow.symbolic.analyzer import ArrayFacts
 
+    if node.op.name in {"array_ta_kernel", "array_ta_output"}:
+        analyzer.issue(
+            path,
+            "unsupported_mode",
+            "TA array declarations require Program.prepare_arrays "
+            "or Program.collect_arrays",
+        )
+        return ArrayFacts("native", None, (), None, frozenset())
     required = "table_array" if node.op.name == "from_columns" else "array_expr"
     capabilities = (
         () if analyzer._capabilities is None else analyzer._capabilities.providers

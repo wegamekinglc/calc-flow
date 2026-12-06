@@ -44,6 +44,10 @@ pub struct StochRsi {
 }
 
 impl StochRsi {
+    pub(in crate::array) const fn with_execution(self, execution: ArrayExecutionOptions) -> Self {
+        Self { execution, ..self }
+    }
+
     /// Prepares the RSI period and the fast K and fast D windows.
     ///
     /// # Errors

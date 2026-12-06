@@ -35,6 +35,10 @@ pub struct Supertrend {
 }
 
 impl Supertrend {
+    pub(in crate::array) const fn with_execution(self, execution: ArrayExecutionOptions) -> Self {
+        Self { execution, ..self }
+    }
+
     /// Prepares a period in `2..=100_000` and multiplier in `0.0..=3e37`.
     ///
     /// # Errors

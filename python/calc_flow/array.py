@@ -13,6 +13,7 @@ from typing_extensions import Never
 from calc_flow import _array_ta, _native
 from calc_flow._compat import dataclass
 from calc_flow._macd import MacdOutputs as MacdOutputs
+from calc_flow._native import PreparedArrayGraph as PreparedArrayGraph
 from calc_flow._native_array import (
     ArrayExecutionOptions as ArrayExecutionOptions,
 )
