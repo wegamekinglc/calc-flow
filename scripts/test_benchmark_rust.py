@@ -129,6 +129,21 @@ class AddedRustTargetTests(unittest.IsolatedAsyncioTestCase):
                 Path("target/test"),
             )
 
+    async def test_sql_collector_requests_four_partitions_on_both_sides(self):
+        target = "sql_datafusion_performance"
+        for side in ("baseline", "candidate"):
+            root = Path(side)
+            with (
+                self.subTest(side=side),
+                patch("scripts.benchmark_suite.rust.command") as command,
+                patch("scripts.benchmark_suite.rust.sql_rows"),
+            ):
+                await run_binary(target, root / target, root, root / "output", side)
+                command.assert_awaited_once()
+                argv = command.await_args.args[0]
+                self.assertEqual(argv.count("--partitions"), 1)
+                self.assertEqual(argv[argv.index("--partitions") + 1], "4")
+
     async def test_materialization_collector_retains_memory_and_backpressure_samples(
         self,
     ):
