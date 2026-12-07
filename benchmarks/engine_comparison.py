@@ -354,6 +354,21 @@ def _distinct_timestamps(data: Workload) -> Workload:
     return Workload(table, data.dimension, data.entities)
 
 
+def _case_input(case: dict) -> Workload:
+    data = workload(case["rows"], scenario=case["scenario"])
+    if case.get("fixture") == "window-distinct-timestamps":
+        return _distinct_timestamps(data)
+    return data
+
+
+def _calc_flow_case(data: Workload, case: dict):
+    if case.get("fixture") == "native-window-batch":
+        return _native_window_batch(data)
+    return _calc_flow(
+        data, case["scenario"], target_partitions=worker_thread_count(case)
+    )
+
+
 def _datafusion(data: Workload, scenario: str, target_partitions: int = THREADS):
     from datafusion import SessionConfig, SessionContext
 
@@ -561,9 +576,7 @@ class EngineCase:
             if pl.thread_pool_size() != 1:
                 raise ValueError("Polars single-thread reference requires one thread")
         self.case, self.root, self.count = case, root, 0
-        self.data = workload(case["rows"], scenario=scenario)
-        if case.get("fixture") == "window-distinct-timestamps":
-            self.data = _distinct_timestamps(self.data)
+        self.data = _case_input(case)
         self.expected = expected_output(self.data, scenario)
         self.loop = None
         self.finance = None
@@ -606,12 +619,8 @@ class EngineCase:
             except BaseException:
                 self.finance.close()
                 raise
-        elif case.get("fixture") == "native-window-batch":
-            self.calculate = _native_window_batch(self.data)
         elif backend.startswith("calc-flow-sql"):
-            self.calculate = _calc_flow(
-                self.data, scenario, target_partitions=worker_thread_count(case)
-            )
+            self.calculate = _calc_flow_case(self.data, case)
         elif backend == "datafusion":
             self.calculate = _datafusion(
                 self.data, scenario, target_partitions=worker_thread_count(case)
