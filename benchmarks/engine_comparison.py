@@ -20,6 +20,7 @@ from benchmarks.engine_stream import (
     stream_dimension,
     stream_events,
     stream_plan,
+    stream_program,
 )
 from benchmarks.rolling_indicator_comparison import (
     FinancePythonWorker,
@@ -28,7 +29,7 @@ from benchmarks.rolling_indicator_comparison import (
     ta_lib_expected_rolling_mean,
 )
 from benchmarks.warm_stream import BASE, _segment
-from calc_flow import Batch, PipelineBuilder
+from calc_flow import Batch, DataFusionConfig, PipelineBuilder, RunOptions
 from scripts.benchmark_suite.catalog import (
     BATCH_ROWS,
     CAPABILITIES,
@@ -331,6 +332,28 @@ def _calc_flow(data: Workload, scenario: str, target_partitions: int = THREADS):
     return lambda: plan.execute(inputs).outputs["output"].to_pyarrow()
 
 
+def _native_window_batch(data: Workload):
+    program = stream_program("group_by", data.table, data.dimension).for_mode("batch")
+    plan = program.compile_batch(
+        options=RunOptions(datafusion=DataFusionConfig(target_partitions=1))
+    )
+    (source,) = plan.external_inputs
+    (output,) = plan.external_outputs
+    inputs = {source: Batch.from_pyarrow(data.table)}
+    return lambda: plan.execute(inputs).outputs[output].to_pyarrow()
+
+
+def _distinct_timestamps(data: Workload) -> Workload:
+    table = data.table
+    timestamp = table.schema.field("event_time")
+    origin = table["event_time"][0].value
+    times = pa.array(
+        origin + np.arange(table.num_rows, dtype=np.int64), type=timestamp.type
+    )
+    table = table.set_column(table.column_names.index(timestamp.name), timestamp, times)
+    return Workload(table, data.dimension, data.entities)
+
+
 def _datafusion(data: Workload, scenario: str, target_partitions: int = THREADS):
     from datafusion import SessionConfig, SessionContext
 
@@ -539,6 +562,8 @@ class EngineCase:
                 raise ValueError("Polars single-thread reference requires one thread")
         self.case, self.root, self.count = case, root, 0
         self.data = workload(case["rows"], scenario=scenario)
+        if case.get("fixture") == "window-distinct-timestamps":
+            self.data = _distinct_timestamps(self.data)
         self.expected = expected_output(self.data, scenario)
         self.loop = None
         self.finance = None
@@ -581,6 +606,8 @@ class EngineCase:
             except BaseException:
                 self.finance.close()
                 raise
+        elif case.get("fixture") == "native-window-batch":
+            self.calculate = _native_window_batch(self.data)
         elif backend.startswith("calc-flow-sql"):
             self.calculate = _calc_flow(
                 self.data, scenario, target_partitions=worker_thread_count(case)

@@ -1,5 +1,10 @@
 use super::*;
 
+thread_local! {
+    pub(super) static TIMESTAMP_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static WINDOW_START_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn record(values: ArrayRef) -> RecordBatch {
     RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -523,6 +528,116 @@ fn columnar_fast_path_matches_row_reference_bitwise() {
         300,
         21,
     );
+}
+
+fn timestamp_reuse_record(
+    times: ArrayRef,
+    groups: Vec<&str>,
+    values: Vec<Option<f64>>,
+) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("time", times.data_type().clone(), true),
+            Field::new("group", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, true),
+        ])),
+        vec![
+            times,
+            Arc::new(StringArray::from(groups)),
+            Arc::new(Float64Array::from(values)),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn repeated_timestamps_reuse_window_assignments_and_count_late_rows() {
+    let record = timestamp_reuse_record(
+        Arc::new(TimestampMicrosecondArray::new(
+            vec![12, 12, 12, 12, 3, 3, 17, 17, 17, 12, 12, 4, 4, 25].into(),
+            Some(NullBuffer::from(vec![
+                true, true, false, true, true, true, true, true, true, true, true, true, true, true,
+            ])),
+        )),
+        vec![
+            "a", "a", "a", "a", "a", "b", "b", "b", "b", "b", "a", "b", "b", "c",
+        ],
+        vec![
+            Some(1e16),
+            Some(1.0),
+            Some(1000.0),
+            Some(-1e16),
+            Some(50.0),
+            Some(70.0),
+            None,
+            None,
+            Some(2.0),
+            Some(2.0),
+            Some(4.0),
+            Some(90.0),
+            Some(100.0),
+            None,
+        ],
+    );
+    let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let operator = WindowAggregateOperator::new("window", record.schema(), spec).unwrap();
+    let batch = Batch::table(
+        vec![record.slice(0, 8), record.slice(8, 6)],
+        crate::BatchMetadata::default(),
+    )
+    .unwrap();
+    let job = equivalence_job();
+    let context = StreamOperatorContext::new(&job, "window", Some(EventTime::from_micros(10)));
+
+    TIMESTAMP_CONVERSIONS.with(|calls| calls.set(0));
+    WINDOW_START_LOOKUPS.with(|calls| calls.set(0));
+    let update = operator.prepare_input_batch(&batch, &context).unwrap();
+    assert_eq!(update.metrics.late_rows, 4);
+    assert_eq!(update.metrics.max_lateness_micros, Some(0));
+    assert_eq!(update.metrics.null_event_time_rows, 1);
+    let output = update
+        .accumulators
+        .iter()
+        .map(|(key, entry)| {
+            let value = finalize_accumulator(&entry.aggregates[0])
+                .unwrap()
+                .map(|value| float_value(&value).unwrap().to_bits());
+            (key.start.as_micros(), value)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        output,
+        vec![
+            (10, Some(5.0_f64.to_bits())),
+            (10, Some(4.0_f64.to_bits())),
+            (20, None)
+        ]
+    );
+    assert_eq!(TIMESTAMP_CONVERSIONS.with(std::cell::Cell::get), 8);
+    assert_eq!(WINDOW_START_LOOKUPS.with(std::cell::Cell::get), 8);
+}
+
+#[test]
+fn repeated_timestamps_preserve_the_first_conversion_error() {
+    let record = timestamp_reuse_record(
+        Arc::new(TimestampSecondArray::new(
+            vec![1, 1, i64::MAX, i64::MAX].into(),
+            Some(NullBuffer::from(vec![true, true, false, true])),
+        )),
+        vec!["a"; 4],
+        vec![Some(1.0); 4],
+    );
+    let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let operator = WindowAggregateOperator::new("window", record.schema(), spec).unwrap();
+    let batch = Batch::table(vec![record], crate::BatchMetadata::default()).unwrap();
+    let job = equivalence_job();
+    let context = StreamOperatorContext::new(&job, "window", None);
+    let Err(error) = operator.prepare_input_batch(&batch, &context) else {
+        panic!("the first unrepresentable timestamp must reject the batch");
+    };
+    assert!(error.to_string().contains("event-time conversion failed"));
+    assert!(error.to_string().contains("timestamp value overflows"));
+    assert!(operator.state.accumulators.is_empty());
 }
 
 fn xorshift_rolls(count: usize) -> Vec<u64> {

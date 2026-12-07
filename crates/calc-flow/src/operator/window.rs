@@ -1350,7 +1350,7 @@ impl WindowAggregateOperator {
         scratch: &mut BatchScratch<'a>,
         pairs: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
-        let Some(group) = self.resolve_row(columns, row, context, scratch)? else {
+        let Some(group) = self.resolve_next_row(columns, row, context, scratch)? else {
             return Ok(());
         };
         let pair_row = u32::try_from(row)
@@ -1367,10 +1367,10 @@ impl WindowAggregateOperator {
         Ok(())
     }
 
-    /// Resolves one row into the scratch assignment plan and interns its
-    /// group, recording null event times and late assignments on the way.
+    /// Resolves the next sequential row of a record under one input watermark.
+    /// A repeated valid timestamp shares its preceding row's assignments.
     /// `None` means the row opens no window.
-    fn resolve_row<'a>(
+    fn resolve_next_row<'a>(
         &self,
         columns: &RecordColumns<'a>,
         row: usize,
@@ -1378,26 +1378,30 @@ impl WindowAggregateOperator {
         scratch: &mut BatchScratch<'a>,
     ) -> Result<Option<usize>> {
         let operator_id = context.operator_id();
-        let Some(event_time) =
-            columns
-                .event_time
-                .at(row, operator_id, &self.spec.event_time_column)?
-        else {
+        let times = &columns.event_time;
+        if !times.is_valid(row) {
             record_null_event_time(&mut scratch.metrics, operator_id)?;
             return Ok(None);
-        };
-        let latest_start = latest_window_start(
-            event_time,
-            self.compiled.geometry,
-            &mut scratch.assignment_cache,
-        );
-        plan_assignments(
-            &mut scratch.assignment_plan,
-            latest_start,
-            self.compiled.geometry,
-            context.input_watermark(),
-            operator_id,
-        )?;
+        }
+        let raw_time = times.values[row];
+        if !times.repeats_previous(row, raw_time) {
+            let event_time =
+                times.normalize(raw_time, operator_id, &self.spec.event_time_column)?;
+            #[cfg(test)]
+            kernel_tests::WINDOW_START_LOOKUPS.with(|calls| calls.set(calls.get() + 1));
+            let latest_start = latest_window_start(
+                event_time,
+                self.compiled.geometry,
+                &mut scratch.assignment_cache,
+            );
+            plan_assignments(
+                &mut scratch.assignment_plan,
+                latest_start,
+                self.compiled.geometry,
+                context.input_watermark(),
+                operator_id,
+            )?;
+        }
         record_planned_late(&mut scratch.metrics, &scratch.assignment_plan, operator_id)?;
         if scratch.assignment_plan.open.is_empty() {
             return Ok(None);
@@ -1487,7 +1491,7 @@ impl WindowAggregateOperator {
         context: &WindowInputContext<'_>,
         scratch: &mut BatchScratch<'a>,
     ) -> Result<()> {
-        let Some(group) = self.resolve_row(columns, row, context, scratch)? else {
+        let Some(group) = self.resolve_next_row(columns, row, context, scratch)? else {
             return Ok(());
         };
         for ordinal in 0..scratch.assignment_plan.open.len() {
@@ -2578,7 +2582,7 @@ fn record_late_assignment(
 /// The event-time column downcast once per record; every supported unit
 /// stores `i64` values.
 struct EventTimeColumn<'a> {
-    array: &'a dyn Array,
+    nulls: Option<&'a NullBuffer>,
     unit: TimeUnit,
     values: &'a [i64],
 }
@@ -2638,24 +2642,29 @@ impl<'a> EventTimeColumn<'a> {
             .map(|array| array.values().as_ref()),
         }?;
         Ok(Self {
-            array,
+            nulls: array.nulls(),
             unit,
             values,
         })
     }
 
-    fn at(&self, row: usize, operator_id: &str, column: &str) -> Result<Option<EventTime>> {
-        if self.array.is_null(row) {
-            return Ok(None);
-        }
-        EventTime::import_timestamp_unit(self.values[row], self.unit, column)
-            .map(Some)
-            .map_err(|error| {
-                operator_error(
-                    operator_id,
-                    &format!("event-time conversion failed: {error}"),
-                )
-            })
+    fn is_valid(&self, row: usize) -> bool {
+        self.nulls.is_none_or(|nulls| nulls.is_valid(row))
+    }
+
+    fn repeats_previous(&self, row: usize, raw_time: i64) -> bool {
+        row > 0 && self.values[row - 1] == raw_time && self.is_valid(row - 1)
+    }
+
+    fn normalize(&self, raw_time: i64, operator_id: &str, column: &str) -> Result<EventTime> {
+        #[cfg(test)]
+        kernel_tests::TIMESTAMP_CONVERSIONS.with(|calls| calls.set(calls.get() + 1));
+        EventTime::import_timestamp_unit(raw_time, self.unit, column).map_err(|error| {
+            operator_error(
+                operator_id,
+                &format!("event-time conversion failed: {error}"),
+            )
+        })
     }
 }
 
