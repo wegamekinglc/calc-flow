@@ -8,7 +8,10 @@ use crate::runtime::streaming::{
 use crate::{Result, RunContext, StreamOperatorContext};
 use datafusion::{
     arrow::{
-        compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take},
+        compute::{
+            LexicographicalComparator, SortColumn, SortOptions, concat_batches, lexsort_to_indices,
+            take,
+        },
         record_batch::RecordBatch,
     },
     execution::memory_pool::{MemoryPool, MemoryReservation},
@@ -69,12 +72,18 @@ impl FinalWork {
                 }),
             }));
         }
-        let indices = lexsort_to_indices(&keys, None).map_err(owned::error)?;
         let n = input.num_rows();
         let start = usize::try_from(self.offset).map_err(owned::error)?.min(n);
         let count = self
             .fetch
             .map_or(n - start, |k| usize::try_from(k).unwrap().min(n - start));
+        let end = start + count;
+        let limit = if self.fetch.is_some() {
+            small_top_k_limit(&keys, n, end)?
+        } else {
+            None
+        };
+        let indices = lexsort_to_indices(&keys, limit).map_err(owned::error)?;
         Ok(indices.slice(start, count))
     }
 }
@@ -205,6 +214,19 @@ impl BoundedOrderOperator {
     }
 }
 
+fn small_top_k_limit(keys: &[SortColumn], rows: usize, end: usize) -> Result<Option<usize>> {
+    // Use Arrow's bounded heap only for a small prefix with multiple sort keys.
+    if keys.len() < 2 || end == 0 || end > 64.min(rows / 10) {
+        return Ok(None);
+    }
+
+    // An existing descending run is cheap for the full sort. Avoid making each
+    // row replace the heap root when even the first 16 comparisons go backwards.
+    let compare = LexicographicalComparator::try_new(keys).map_err(owned::error)?;
+    let reverse = (1..rows.min(17)).all(|row| compare.compare(row, row - 1).is_lt());
+    Ok((!reverse).then_some(end))
+}
+
 fn take_batch(
     input: &RecordBatch,
     indices: &datafusion::arrow::array::UInt32Array,
@@ -274,4 +296,99 @@ pub(super) fn validate_concat(history: &owned::OwnedBatch) -> Result<()> {
         validate_string_capacity(dtype, bytes)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BoundedOrderOperator, NullPlacement, SortDirection, SortSpec, StateBudget};
+    use datafusion::arrow::{
+        array::{Int64Array, UInt64Array},
+        datatypes::{DataType, Field, Schema},
+    };
+
+    #[test]
+    fn test_small_top_k_uses_bounded_sort_indices_after_offset() {
+        const ROWS: usize = 32_768;
+        const OFFSET: usize = 7;
+        const FETCH: usize = 19;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("score", DataType::Int64, true),
+            Field::new("sequence", DataType::UInt64, false),
+        ]));
+        let scores = (0..ROWS)
+            .map(|row| (row % 13 != 0).then(|| i64::try_from((row * 89) % 71).unwrap()))
+            .collect::<Vec<_>>();
+        let sequence = (0..u64::try_from(ROWS).unwrap()).rev().collect::<Vec<_>>();
+        let record = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(scores.clone())),
+                Arc::new(UInt64Array::from(sequence.clone())),
+            ],
+        )
+        .unwrap();
+        let mut expected = (0..ROWS).collect::<Vec<_>>();
+        expected.sort_by_key(|row| (scores[*row].is_none(), scores[*row], sequence[*row]));
+        let operator = BoundedOrderOperator::new(
+            "order",
+            schema,
+            vec![SortKey::new("score", SortDirection::Ascending, NullPlacement::Last).unwrap()],
+            Some(u64::try_from(FETCH).unwrap()),
+            SortSpec::bounded_source(
+                StateBudget::new(u64::try_from(ROWS).unwrap(), 64 << 20).unwrap(),
+            )
+            .unwrap()
+            .with_sequence_by(vec!["sequence".into()])
+            .unwrap()
+            .with_offset(u64::try_from(OFFSET).unwrap())
+            .unwrap(),
+        )
+        .unwrap();
+        let pool: Arc<dyn MemoryPool> = operator.pool.clone();
+        let input = Batch::table(vec![record.clone()], crate::BatchMetadata::default()).unwrap();
+        let history = owned::normalize(&input, &operator.columns, &pool, None, &|| Ok(())).unwrap();
+        let work = operator
+            .final_work(history, pool, operator.declaration.clone())
+            .unwrap();
+
+        let used = allocation_counter::measure(|| {
+            let actual = work.sorted_indices(&record).unwrap();
+            assert_eq!(actual.len(), FETCH);
+            for (actual, expected) in actual
+                .values()
+                .iter()
+                .zip(&expected[OFFSET..OFFSET + FETCH])
+            {
+                assert_eq!(usize::try_from(*actual).unwrap(), *expected);
+            }
+        });
+        assert!(
+            used.bytes_total < 16_384,
+            "bounded top-k allocated {} bytes for {FETCH} matches",
+            used.bytes_total
+        );
+    }
+
+    #[test]
+    fn test_reverse_top_k_keeps_the_full_sort_at_the_heap_limit() {
+        let mut keys = [
+            SortColumn {
+                values: Arc::new(Int64Array::from_iter_values((0..1024).map(|row| row / 64))),
+                options: Some(SortOptions {
+                    descending: true,
+                    nulls_first: false,
+                }),
+            },
+            SortColumn {
+                values: Arc::new(UInt64Array::from_iter_values((0..1024).rev())),
+                options: None,
+            },
+        ];
+        assert_eq!(small_top_k_limit(&keys, 1024, 64).unwrap(), None);
+        keys[0].options = None;
+        keys[1].values = Arc::new(UInt64Array::from_iter_values(0..1024));
+        assert_eq!(small_top_k_limit(&keys, 1024, 64).unwrap(), Some(64));
+        assert_eq!(small_top_k_limit(&keys, 1024, 65).unwrap(), None);
+    }
 }
