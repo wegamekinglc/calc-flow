@@ -11,9 +11,13 @@ use crate::{
     Batch, BatchMetadata, CalcFlowError, EdgeBudget, EventTime, Result, StreamingFailureReason,
 };
 use datafusion::arrow::{
-    array::{Array, BooleanArray, StringArray, UInt64Array},
+    array::{Array, BooleanArray, GenericByteArray, StringArray, UInt64Array},
+    buffer::NullBuffer,
     compute::take,
-    datatypes::{DataType, SchemaRef},
+    datatypes::{
+        ArrowNativeType, BinaryType, ByteArrayType, DataType, LargeBinaryType, LargeUtf8Type,
+        SchemaRef, Utf8Type,
+    },
     record_batch::{RecordBatch, RecordBatchOptions},
 };
 #[cfg(test)]
@@ -222,6 +226,9 @@ impl RunCharge {
         if let Some(row) = fixed {
             return Ok(Self::Fixed { row });
         }
+        if let Some(rows) = flat_offset_run_charges(record) {
+            return Ok(Self::Variable { rows });
+        }
         let rows = (0..record.num_rows())
             .map(|row| {
                 record.columns().iter().try_fold(0usize, |total, column| {
@@ -272,6 +279,86 @@ impl RunCharge {
         }
         .ok_or_else(overflow)
     }
+}
+
+fn flat_offset_run_charges(record: &RecordBatch) -> Option<Vec<usize>> {
+    let (column, null_row_charge) = flat_offset_layout(record)?;
+    match column.data_type() {
+        DataType::Utf8 => flat_offset_row_charges::<Utf8Type>(column, null_row_charge),
+        DataType::Binary => flat_offset_row_charges::<BinaryType>(column, null_row_charge),
+        DataType::LargeUtf8 => flat_offset_row_charges::<LargeUtf8Type>(column, null_row_charge),
+        DataType::LargeBinary => {
+            flat_offset_row_charges::<LargeBinaryType>(column, null_row_charge)
+        }
+        _ => None,
+    }
+}
+
+fn flat_offset_layout(record: &RecordBatch) -> Option<(&dyn Array, usize)> {
+    let mut offset_column = None;
+    // Mixed rows include one validity byte per column, including a null offset cell.
+    let mut null_row_charge = record.num_columns();
+    for column in record.columns() {
+        if let Some(width) = super::fixed_cell_charge(column.data_type()) {
+            if column.null_count() != 0 {
+                return None;
+            }
+            null_row_charge = null_row_charge.checked_add(usize::try_from(width).ok()?)?;
+        } else if offset_column.replace(column.as_ref()).is_some() {
+            return None;
+        }
+    }
+    offset_column.map(|column| (column, null_row_charge))
+}
+
+fn flat_offset_row_charges<T: ByteArrayType>(
+    column: &dyn Array,
+    null_row_charge: usize,
+) -> Option<Vec<usize>> {
+    let column = column.as_any().downcast_ref::<GenericByteArray<T>>()?;
+    let valid_row_charge = null_row_charge.checked_add(size_of::<T::Offset>())?;
+    let offsets = column.value_offsets();
+    let mut rows = Vec::with_capacity(column.len());
+    if let Some(nulls) = column.nulls().filter(|nulls| nulls.null_count() != 0) {
+        append_nullable_offset_charges(
+            &mut rows,
+            offsets,
+            nulls,
+            valid_row_charge,
+            null_row_charge,
+        )?;
+    } else {
+        for pair in offsets.array_windows::<2>() {
+            rows.push(flat_offset_pair_charge(pair, valid_row_charge)?);
+        }
+    }
+    Some(rows)
+}
+
+fn append_nullable_offset_charges<O: ArrowNativeType>(
+    rows: &mut Vec<usize>,
+    offsets: &[O],
+    nulls: &NullBuffer,
+    valid_row_charge: usize,
+    null_row_charge: usize,
+) -> Option<()> {
+    for (pair, valid) in offsets.array_windows::<2>().zip(nulls.iter()) {
+        rows.push(if valid {
+            flat_offset_pair_charge(pair, valid_row_charge)?
+        } else {
+            null_row_charge
+        });
+    }
+    Some(())
+}
+
+#[inline]
+fn flat_offset_pair_charge<O: ArrowNativeType>(
+    [start, end]: &[O; 2],
+    valid_row_charge: usize,
+) -> Option<usize> {
+    let bytes = end.to_usize()?.checked_sub(start.to_usize()?)?;
+    valid_row_charge.checked_add(bytes)
 }
 
 struct Run {
@@ -2394,6 +2481,194 @@ fn test_fanout_probe_stores_ranges_per_input_row() {
 
 #[cfg(test)]
 #[test]
+fn test_run_charge_reads_flat_offsets_without_scalar_cells() {
+    use datafusion::arrow::{
+        array::{BinaryArray, Int32Array, LargeBinaryArray, LargeStringArray, make_array},
+        buffer::NullBuffer,
+    };
+
+    let strings = ["outside", "a", "hidden", "", "é", "outside"];
+    let bytes = strings.map(str::as_bytes);
+    let columns = [
+        Arc::new(StringArray::from(strings.to_vec())) as Arc<dyn Array>,
+        Arc::new(LargeStringArray::from(strings.to_vec())),
+        Arc::new(BinaryArray::from(bytes.to_vec())),
+        Arc::new(LargeBinaryArray::from(bytes.to_vec())),
+    ];
+    for variable in columns {
+        for nullable in [false, true] {
+            let variable = if nullable {
+                // The null at row 2 still spans the bytes for "hidden".
+                make_array(
+                    variable
+                        .to_data()
+                        .into_builder()
+                        .nulls(Some(NullBuffer::from(vec![
+                            true, true, false, true, true, true,
+                        ])))
+                        .build()
+                        .unwrap(),
+                )
+            } else {
+                Arc::clone(&variable)
+            };
+            let record = RecordBatch::try_from_iter([
+                (
+                    "number",
+                    Arc::new(Int32Array::from(vec![1; 6])) as Arc<dyn Array>,
+                ),
+                ("value", variable),
+                ("flag", Arc::new(BooleanArray::from(vec![true; 6]))),
+            ])
+            .unwrap()
+            .slice(1, 4);
+            let expected = (0..record.num_rows())
+                .map(|row| {
+                    record
+                        .columns()
+                        .iter()
+                        .map(|column| {
+                            usize::try_from(
+                                super::logical_cell_charge(column.as_ref(), row).unwrap(),
+                            )
+                            .unwrap()
+                        })
+                        .sum::<usize>()
+                })
+                .collect::<Vec<_>>();
+            let prefix_width = match record.column(1).data_type() {
+                DataType::Utf8 | DataType::Binary => 4,
+                DataType::LargeUtf8 | DataType::LargeBinary => 8,
+                kind => panic!("unexpected fixture type {kind:?}"),
+            };
+            assert_eq!(expected[0], 8 + prefix_width + 1);
+            assert_eq!(expected[1], if nullable { 8 } else { 8 + prefix_width + 6 });
+            assert_eq!(expected[2], 8 + prefix_width);
+            assert_eq!(expected[3], 8 + prefix_width + 2);
+
+            super::reset_join_work();
+            let charge = RunCharge::read(&record).unwrap();
+            let RunCharge::Variable { ref rows } = charge else {
+                panic!("variable payload requires row charges");
+            };
+            assert_eq!(rows, &expected);
+            assert_eq!(
+                charge.total(record.num_rows()).unwrap(),
+                expected.iter().sum::<usize>()
+                    + record.num_rows() * ROW_COLUMN_BYTES
+                    + RUN_OWNER_BYTES
+            );
+            assert_eq!(
+                charge.rows_charge([3, 1].into_iter()).unwrap(),
+                expected[3] + expected[1] + 2 * ROW_COLUMN_BYTES
+            );
+            assert_eq!(
+                super::join_work().scalar_charge_cells,
+                0,
+                "{:?} with nullable={nullable}",
+                record.column(1).data_type()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_run_charge_preserves_fixed_and_mixed_fallback_accounting() {
+    use datafusion::arrow::array::Int32Array;
+
+    let fixed = RecordBatch::try_from_iter([
+        (
+            "number",
+            Arc::new(Int32Array::from(vec![7])) as Arc<dyn Array>,
+        ),
+        ("flag", Arc::new(BooleanArray::from(vec![true]))),
+    ])
+    .unwrap();
+    super::reset_join_work();
+    let RunCharge::Fixed { row } = RunCharge::read(&fixed).unwrap() else {
+        panic!("null-free fixed payload requires a constant charge");
+    };
+    assert_eq!(row, 5);
+    assert_eq!(super::join_work().scalar_charge_cells, 0);
+
+    let nullable_fixed = RecordBatch::try_from_iter([
+        (
+            "value",
+            Arc::new(StringArray::from(vec!["alpha", "beta"])) as Arc<dyn Array>,
+        ),
+        ("number", Arc::new(Int32Array::from(vec![Some(7), None]))),
+    ])
+    .unwrap();
+    let multiple_variables = RecordBatch::try_from_iter([
+        (
+            "value",
+            Arc::new(StringArray::from(vec!["alpha", "beta"])) as Arc<dyn Array>,
+        ),
+        ("next", Arc::new(StringArray::from(vec![Some("x"), None]))),
+    ])
+    .unwrap();
+    for (record, expected) in [(nullable_fixed, [15, 10]), (multiple_variables, [16, 10])] {
+        super::reset_join_work();
+        let RunCharge::Variable { rows } = RunCharge::read(&record).unwrap() else {
+            panic!("mixed payload requires row charges");
+        };
+        assert_eq!(rows, expected);
+        assert_eq!(super::join_work().scalar_charge_cells, 4);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_run_charge_enforces_the_variable_payload_byte_limit() {
+    use datafusion::arrow::array::Int64Array;
+
+    let payload = RecordBatch::try_from_iter([
+        (
+            "number",
+            Arc::new(Int64Array::from(vec![7, 8])) as Arc<dyn Array>,
+        ),
+        (
+            "value",
+            Arc::new(StringArray::from(vec![Some("entry"), None])),
+        ),
+    ])
+    .unwrap();
+    let incoming = Incoming {
+        payload,
+        ..super::run_tests::fanout_input(2, 0, true)
+    };
+    let run = Run::new(RunId(0), &incoming).unwrap().unwrap();
+    let payload_bytes = 2 * (8 + 1) + (5 + 4 + 1) + 1;
+    let expected_bytes = RUN_OWNER_BYTES
+        + 2 * ROW_COLUMN_BYTES
+        + payload_bytes
+        + BUCKET_OWNER_BYTES
+        + 4 * size_of::<LocatorEntry>();
+    let limit = u64::try_from(expected_bytes).unwrap();
+    let side = Side::empty();
+    let admitted = SideUpdate::prepare(
+        &side,
+        vec![Arc::clone(&run)],
+        JoinStateLimits::new(2, limit, 100).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(admitted.bytes, expected_bytes);
+    assert!(matches!(
+        SideUpdate::prepare(
+            &side,
+            vec![run],
+            JoinStateLimits::new(2, limit - 1, 100).unwrap()
+        ),
+        Err(CalcFlowError::OperatorReason {
+            reason_code: StreamingFailureReason::JoinStateLimitExceeded,
+            ..
+        })
+    ));
+}
+
+#[cfg(test)]
+#[test]
 fn test_fixed_prefix_charge_uses_only_the_number_of_expired_rows() {
     let visits = std::cell::Cell::new(0);
     let charge = RunCharge::Fixed { row: 17 };
@@ -2467,7 +2742,8 @@ fn test_deferred_charge_avoids_per_row_locator_placeholders() {
         KeySchema::groupable(record.schema().fields().to_vec()).unwrap(),
         runtime.incremental_reservation("deferred-charge"),
     );
-    let expected_bytes = RunCharge::read(&record).unwrap().total(4096).unwrap()
+    let expected_bytes = RUN_OWNER_BYTES
+        + 4096 * (2 + 4 + 1 + ROW_COLUMN_BYTES)
         + 4 * BUCKET_OWNER_BYTES
         + 8192 * size_of::<LocatorEntry>();
     let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
