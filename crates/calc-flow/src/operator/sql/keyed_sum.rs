@@ -1,6 +1,6 @@
 use super::{
-    AggregateFunctionExpr, ArrayRef, BooleanArray, CHUNK_ROWS, GroupKey, Int64Array, RecordBatch,
-    Result, ScalarValue, SchemaRef, UInt64Array, grouped_sum, predicate,
+    AggregateFunctionExpr, ArrayRef, BooleanArray, CHUNK_ROWS, GroupKey, Int64Array, RETRACT,
+    RecordBatch, Result, ScalarValue, SchemaRef, UInt64Array, UPSERT, grouped_sum, predicate,
 };
 use crate::StateBudget;
 use crate::operator::keyed::{ExportValue, GroupId, KeyCut, KeySchema, KeyStore, MORSEL_ROWS};
@@ -295,22 +295,8 @@ impl KeyedSum {
     }
 }
 
-const RETRACT: &str = "retract";
-const UPSERT: &str = "upsert";
-
 pub(super) fn operation_bytes(upserts: usize, retracts: usize) -> Result<usize> {
-    let bytes = super::checked_bytes(
-        0,
-        [(upserts, UPSERT.len()), (retracts, RETRACT.len())],
-        "keyed SUM",
-    )?;
-    i32::try_from(bytes).map_err(|_| {
-        super::df_error(
-            "keyed SUM",
-            "changelog operation tags exceed Arrow Utf8 offsets",
-        )
-    })?;
-    Ok(bytes)
+    super::changelog_operation_bytes(upserts, retracts, "keyed SUM")
 }
 
 impl Transaction {

@@ -96,3 +96,28 @@ def test_isolated_worker_retains_per_batch_oracle_evidence(monkeypatch, tmp_path
         assert active.finish() == {"state": "completed"}
     finally:
         active.close()
+
+
+def test_count_oracle_observes_updates_with_unchanged_sum():
+    from benchmarks.sparse_changelog import COUNT_OUTPUT, observe, validate
+
+    batches = inputs()
+    _, actual = asyncio.run(observe(batches, with_count=True))
+    assert validate(batches, actual, with_count=True) == [2, 4, 2]
+    assert actual[-1].schema.equals(COUNT_OUTPUT, check_metadata=True)
+    assert actual[-1].to_pylist() == [
+        {
+            "account": "b",
+            "stock": "x",
+            "position": 1,
+            "trade_count": 2,
+            "_cf_op": "retract",
+        },
+        {
+            "account": "b",
+            "stock": "x",
+            "position": 1,
+            "trade_count": 3,
+            "_cf_op": "upsert",
+        },
+    ]

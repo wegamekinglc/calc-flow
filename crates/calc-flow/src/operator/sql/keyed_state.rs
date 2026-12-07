@@ -13,6 +13,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+#[path = "keyed_state_changelog.rs"]
+mod changelog;
+
 #[cfg(test)]
 pub(super) type StateSnapshot = (Vec<ScalarValue>, Vec<Vec<ScalarValue>>, Vec<ScalarValue>);
 

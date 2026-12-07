@@ -17,6 +17,8 @@ use crate::{
 };
 
 const GROUPED: &str = "SELECT key, SUM(value) AS total FROM events GROUP BY key";
+const GENERIC_GROUPED: &str =
+    "SELECT key, SUM(value) AS total, COUNT(value) AS n FROM events GROUP BY key";
 
 fn changelog(query: &str) -> SqlOperator {
     let mut operator =
@@ -414,6 +416,135 @@ async fn test_changelog_failed_emit_retries_projected_changes_in_group_id_order(
             vec![text("b"), flag(false), text("retract")],
             vec![text("c"), flag(false), text("upsert")],
             vec![text("new"), flag(false), text("upsert")],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_generic_keyed_changelog_projects_only_touched_group_versions() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "changes", None);
+    let mut operator = changelog(GENERIC_GROUPED);
+    operator
+        .set_compact_state_budget(Some(StateBudget::new(257, 16 << 20).unwrap()))
+        .unwrap();
+    let keys = (0..256)
+        .map(|index| format!("key-{index}"))
+        .collect::<Vec<_>>();
+    let names = keys
+        .iter()
+        .map(|key| Some(key.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        process(
+            &mut operator,
+            input(&names, &vec![Some(1); keys.len()]),
+            &context
+        )
+        .await
+        .len(),
+        keys.len()
+    );
+
+    let mut limited = EdgeCollector::new(operator.output_ports().to_vec());
+    let denied = operator
+        .process_data(
+            "events",
+            input(
+                &[Some(&keys[0]), Some("new"), None],
+                &[Some(4), Some(8), None],
+            ),
+            &context,
+            &mut limited,
+        )
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("group budget"), "{denied}");
+    assert!(limited.drain("output").is_empty());
+
+    let incoming = input(
+        &[None, Some(&keys[255]), Some(&keys[1]), Some(&keys[0])],
+        &[None, Some(4), None, Some(2)],
+    );
+    let mut reject_output = EdgeCollector::new(Vec::new());
+    assert!(
+        matches!(operator.process_data("events", incoming.clone(), &context, &mut reject_output).await,
+                 Err(CalcFlowError::Compile { message }) if message.contains("unknown output port"))
+    );
+    operator
+        .incremental
+        .as_ref()
+        .unwrap()
+        .keyed_output_rows
+        .store(0, Relaxed);
+    assert_eq!(
+        process(&mut operator, incoming, &context).await,
+        vec![
+            vec![text(&keys[0]), int(1), int(1), text("retract")],
+            vec![text(&keys[0]), int(3), int(2), text("upsert")],
+            vec![text(&keys[255]), int(1), int(1), text("retract")],
+            vec![text(&keys[255]), int(5), int(2), text("upsert")],
+            vec![
+                ScalarValue::Utf8(None),
+                ScalarValue::Int64(None),
+                int(0),
+                text("upsert")
+            ],
+        ]
+    );
+    let projected = |operator: &SqlOperator| {
+        operator
+            .incremental
+            .as_ref()
+            .unwrap()
+            .keyed_output_rows
+            .load(Relaxed)
+    };
+    assert_eq!(
+        projected(&operator),
+        5,
+        "only emitted versions were projected"
+    );
+
+    assert!(
+        process(
+            &mut operator,
+            input(&[None, Some(&keys[0])], &[None, None]),
+            &context
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(projected(&operator), 5, "no-op update projected no rows");
+}
+
+#[tokio::test]
+async fn test_generic_keyed_changelog_restores_committed_group_versions() {
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "changes", None);
+    let mut operator = changelog(GENERIC_GROUPED);
+    process(
+        &mut operator,
+        input(&[Some("b"), Some("a")], &[Some(1), None]),
+        &context,
+    )
+    .await;
+    operator.prepare_checkpoint_async(&context).await.unwrap();
+    let snapshot = operator.checkpoint(Epoch::INITIAL).unwrap();
+    let mut restored = changelog(GENERIC_GROUPED);
+    StreamOperator::restore(&mut restored, &snapshot).unwrap();
+    assert_eq!(
+        process(
+            &mut restored,
+            input(&[Some("a"), Some("b")], &[Some(3), None]),
+            &context,
+        )
+        .await,
+        vec![
+            vec![text("a"), ScalarValue::Int64(None), int(0), text("retract")],
+            vec![text("a"), int(3), int(1), text("upsert")],
         ]
     );
 }

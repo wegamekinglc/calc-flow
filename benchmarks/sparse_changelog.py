@@ -24,6 +24,9 @@ OUTPUT = pa.schema(
 )
 
 
+COUNT_OUTPUT = OUTPUT.insert(3, pa.field("trade_count", pa.int64(), nullable=False))
+
+
 def load_fixture(path: Path) -> tuple[pa.Table, ...]:
     if file_hash(path) != FIXTURE_SHA256:
         raise ValueError("expected grouped_sum_state_benchmark sparse.arrow")
@@ -36,7 +39,9 @@ def load_fixture(path: Path) -> tuple[pa.Table, ...]:
     return batches
 
 
-async def observe(batches: tuple[pa.Table, ...]) -> tuple[int, list[pa.Table]]:
+async def observe(
+    batches: tuple[pa.Table, ...], *, with_count: bool = False
+) -> tuple[int, list[pa.Table]]:
     async def source():
         for batch in batches:
             yield batch
@@ -51,8 +56,9 @@ async def observe(batches: tuple[pa.Table, ...]) -> tuple[int, list[pa.Table]]:
             trades["side"] == "buy", trades["quantity"], -trades["quantity"]
         ),
     )
+    count = ", COUNT(*) AS trade_count" if with_count else ""
     positions = deltas.changelog_sql(
-        "SELECT account, stock, SUM(delta) AS position "
+        f"SELECT account, stock, SUM(delta) AS position{count} "
         "FROM input GROUP BY account, stock"
     )
     config = cf.StreamRuntimeConfig(
@@ -64,8 +70,11 @@ async def observe(batches: tuple[pa.Table, ...]) -> tuple[int, list[pa.Table]]:
 
 
 def _positions_after(
-    previous: dict[tuple[str, str], int], batch: pa.Table
-) -> dict[tuple[str, str], int]:
+    previous: dict[tuple[str, str], tuple[int, int]],
+    batch: pa.Table,
+    *,
+    with_count: bool,
+) -> dict[tuple[str, str], tuple[int, int]]:
     positions = previous.copy()
     columns = ["account", "stock", "side", "quantity", "flow_type"]
     for account, stock, side, quantity, kind in zip(
@@ -73,22 +82,23 @@ def _positions_after(
     ):
         if kind == "trade":
             key = (account, stock)
-            positions[key] = positions.get(key, 0) + (
-                quantity if side == "buy" else -quantity
-            )
+            position, trades = positions.get(key, (0, 0))
+            delta = quantity if side == "buy" else -quantity
+            positions[key] = (position + delta, trades + int(with_count))
     return positions
 
 
-def _ordered_changes(previous, positions):
-    for key, value in positions.items():
-        if key not in previous or value != previous[key]:
+def _ordered_changes(previous, positions, *, with_count):
+    width = 2 if with_count else 1
+    for key, values in positions.items():
+        if key not in previous or values != previous[key]:
             if key in previous:
-                yield (*key, previous[key], "retract")
-            yield (*key, value, "upsert")
+                yield (*key, *previous[key][:width], "retract")
+            yield (*key, *values[:width], "upsert")
 
 
-def _checked_changes(table: pa.Table, expected, index: int):
-    if not table.schema.equals(OUTPUT, check_metadata=True):
+def _checked_changes(table: pa.Table, expected, index: int, schema: pa.Schema):
+    if not table.schema.equals(schema, check_metadata=True):
         raise ValueError(f"unexpected output schema at batch {index}: {table.schema}")
     changes = list(zip(*table.to_pydict().values()))
     if changes != list(expected):
@@ -96,21 +106,26 @@ def _checked_changes(table: pa.Table, expected, index: int):
     return changes
 
 
-def validate(batches: tuple[pa.Table, ...], outputs: list[pa.Table]) -> list[int]:
+def validate(
+    batches: tuple[pa.Table, ...], outputs: list[pa.Table], *, with_count: bool = False
+) -> list[int]:
     if len(batches) != len(outputs):
         raise ValueError(f"expected {len(batches)} outputs, got {len(outputs)}")
     positions = {}
     reconstructed = {}
+    schema = COUNT_OUTPUT if with_count else OUTPUT
     for index, (batch, table) in enumerate(zip(batches, outputs)):
         previous = positions
-        positions = _positions_after(previous, batch)
-        changes = _checked_changes(table, _ordered_changes(previous, positions), index)
-        for account, stock, value, op in changes:
+        positions = _positions_after(previous, batch, with_count=with_count)
+        ordered = _ordered_changes(previous, positions, with_count=with_count)
+        for account, stock, value, *tail in _checked_changes(
+            table, ordered, index, schema
+        ):
             key = (account, stock)
-            if op == "retract":
+            if tail[-1] == "retract":
                 del reconstructed[key]
             else:
-                reconstructed[key] = value
+                reconstructed[key] = (value, tail[0] if with_count else 0)
         if reconstructed != positions:
             raise ValueError(f"incorrect reconstructed positions at batch {index}")
     return [table.num_rows for table in outputs]
@@ -120,12 +135,16 @@ class SparseChangelogCase:
     """Own the isolated benchmark worker's event loop and sealed input."""
 
     def __init__(self, case: dict, _root: Path):
-        self.batches = load_fixture(Path(case["fixture"]))
+        batches = load_fixture(Path(case["fixture"]))
+        self.batches = batches[:1] if case.get("bootstrap_only") else batches
+        self.with_count = case.get("with_count", False)
         self.loop = asyncio.new_event_loop()
 
     def sample(self) -> dict:
-        elapsed, outputs = self.loop.run_until_complete(observe(self.batches))
-        rows = validate(self.batches, outputs)
+        elapsed, outputs = self.loop.run_until_complete(
+            observe(self.batches, with_count=self.with_count)
+        )
+        rows = validate(self.batches, outputs, with_count=self.with_count)
         return {
             "seconds": elapsed / 1e9,
             "verified_output_rows": rows,
