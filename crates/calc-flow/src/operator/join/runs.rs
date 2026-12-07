@@ -12,6 +12,7 @@ use crate::{
 };
 use datafusion::arrow::{
     array::{Array, BooleanArray, GenericByteArray, StringArray, UInt64Array},
+    buffer::NullBuffer,
     compute::take,
     datatypes::{
         ArrowNativeType, BinaryType, ByteArrayType, DataType, LargeBinaryType, LargeUtf8Type,
@@ -281,6 +282,19 @@ impl RunCharge {
 }
 
 fn flat_offset_run_charges(record: &RecordBatch) -> Option<Vec<usize>> {
+    let (column, null_row_charge) = flat_offset_layout(record)?;
+    match column.data_type() {
+        DataType::Utf8 => flat_offset_row_charges::<Utf8Type>(column, null_row_charge),
+        DataType::Binary => flat_offset_row_charges::<BinaryType>(column, null_row_charge),
+        DataType::LargeUtf8 => flat_offset_row_charges::<LargeUtf8Type>(column, null_row_charge),
+        DataType::LargeBinary => {
+            flat_offset_row_charges::<LargeBinaryType>(column, null_row_charge)
+        }
+        _ => None,
+    }
+}
+
+fn flat_offset_layout(record: &RecordBatch) -> Option<(&dyn Array, usize)> {
     let mut offset_column = None;
     // Mixed rows include one validity byte per column, including a null offset cell.
     let mut null_row_charge = record.num_columns();
@@ -294,16 +308,7 @@ fn flat_offset_run_charges(record: &RecordBatch) -> Option<Vec<usize>> {
             return None;
         }
     }
-    let column = offset_column?;
-    match column.data_type() {
-        DataType::Utf8 => flat_offset_row_charges::<Utf8Type>(column, null_row_charge),
-        DataType::Binary => flat_offset_row_charges::<BinaryType>(column, null_row_charge),
-        DataType::LargeUtf8 => flat_offset_row_charges::<LargeUtf8Type>(column, null_row_charge),
-        DataType::LargeBinary => {
-            flat_offset_row_charges::<LargeBinaryType>(column, null_row_charge)
-        }
-        _ => None,
-    }
+    offset_column.map(|column| (column, null_row_charge))
 }
 
 fn flat_offset_row_charges<T: ByteArrayType>(
@@ -312,26 +317,48 @@ fn flat_offset_row_charges<T: ByteArrayType>(
 ) -> Option<Vec<usize>> {
     let column = column.as_any().downcast_ref::<GenericByteArray<T>>()?;
     let valid_row_charge = null_row_charge.checked_add(size_of::<T::Offset>())?;
-    let charge = |[start, end]: &[T::Offset; 2]| {
-        let bytes = end.to_usize()?.checked_sub(start.to_usize()?)?;
-        valid_row_charge.checked_add(bytes)
-    };
-    let offsets = column.value_offsets().array_windows::<2>();
+    let offsets = column.value_offsets();
     let mut rows = Vec::with_capacity(column.len());
     if let Some(nulls) = column.nulls().filter(|nulls| nulls.null_count() != 0) {
-        for (pair, valid) in offsets.zip(nulls.iter()) {
-            rows.push(if valid {
-                charge(pair)?
-            } else {
-                null_row_charge
-            });
-        }
+        append_nullable_offset_charges(
+            &mut rows,
+            offsets,
+            nulls,
+            valid_row_charge,
+            null_row_charge,
+        )?;
     } else {
-        for pair in offsets {
-            rows.push(charge(pair)?);
+        for pair in offsets.array_windows::<2>() {
+            rows.push(flat_offset_pair_charge(pair, valid_row_charge)?);
         }
     }
     Some(rows)
+}
+
+fn append_nullable_offset_charges<O: ArrowNativeType>(
+    rows: &mut Vec<usize>,
+    offsets: &[O],
+    nulls: &NullBuffer,
+    valid_row_charge: usize,
+    null_row_charge: usize,
+) -> Option<()> {
+    for (pair, valid) in offsets.array_windows::<2>().zip(nulls.iter()) {
+        rows.push(if valid {
+            flat_offset_pair_charge(pair, valid_row_charge)?
+        } else {
+            null_row_charge
+        });
+    }
+    Some(())
+}
+
+#[inline]
+fn flat_offset_pair_charge<O: ArrowNativeType>(
+    [start, end]: &[O; 2],
+    valid_row_charge: usize,
+) -> Option<usize> {
+    let bytes = end.to_usize()?.checked_sub(start.to_usize()?)?;
+    valid_row_charge.checked_add(bytes)
 }
 
 struct Run {
