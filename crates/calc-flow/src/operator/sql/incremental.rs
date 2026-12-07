@@ -35,6 +35,8 @@ use crate::{
 };
 
 const CHUNK_ROWS: usize = 8192;
+const RETRACT: &str = "retract";
+const UPSERT: &str = "upsert";
 
 #[path = "ordered_last.rs"]
 pub(in crate::operator::sql) mod ordered_last;
@@ -139,6 +141,7 @@ pub(super) struct IncrementalSql {
     keyed_sum: Option<keyed_sum::KeyedSum>,
     keyed_state: Option<keyed_state::KeyedState>,
     output_mode: SqlAggregateOutputMode,
+    changelog_aggregate_slots: Option<Vec<usize>>,
     schema: SchemaRef,
     ordered_last: bool,
     pub(in crate::operator::sql) compact_budget: Option<crate::StateBudget>,
@@ -1021,6 +1024,7 @@ impl IncrementalSql {
     fn from_parts(parts: PlanParts<'_>) -> Self {
         Self {
             output_mode: SqlAggregateOutputMode::Snapshot,
+            changelog_aggregate_slots: None,
             keyed_sum: parts.keyed_sum,
             keyed_state: parts.keyed_state,
             ordered_last: parts
@@ -1379,8 +1383,35 @@ impl IncrementalSql {
                 }
             }
         }
+        self.changelog_aggregate_slots = if mode == SqlAggregateOutputMode::Changelog {
+            self.direct_changelog_aggregate_slots()
+        } else {
+            None
+        };
         self.output_mode = mode;
         Ok(())
+    }
+
+    fn direct_changelog_aggregate_slots(&self) -> Option<Vec<usize>> {
+        if self.keyed_state.is_none()
+            || self.keys.is_empty()
+            || self.post_filter.is_some()
+            || self.post_order.is_some()
+            || !self
+                .aggregates
+                .iter()
+                .all(|aggregate| aggregate.field().data_type().is_numeric())
+        {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for expression in &self.projection {
+            let column = expression.downcast_ref::<Column>()?;
+            if let Some(slot) = column.index().checked_sub(self.keys.len()) {
+                slots.push(slot);
+            }
+        }
+        Some(slots)
     }
 
     pub async fn update(
@@ -1405,7 +1436,9 @@ impl IncrementalSql {
         if self.keyed_sum.is_some() {
             return self.update_keyed_sum(batch, context, name).await;
         }
-        let baseline = if self.output_mode == SqlAggregateOutputMode::Changelog {
+        let baseline = if self.output_mode == SqlAggregateOutputMode::Changelog
+            && self.changelog_aggregate_slots.is_none()
+        {
             Some(self.visible_group_rows_current(context, name)?)
         } else {
             None
@@ -1621,17 +1654,17 @@ impl IncrementalSql {
         let _ = rows;
         let finalizer_reservation = self.reservation.new_empty();
         ensure_reservation(&finalizer_reservation, self.finalizer_bytes, name)?;
+        let prepared = if let Some(slots) = self.changelog_aggregate_slots.as_deref() {
+            self.prepare_grouped_changes(&mut transaction, slots, &reservation, context, name)
+        } else {
+            self.prepare_keyed_records(&transaction, &reservation, context, name)
+        };
         let PreparedKeyedOutput {
             records,
             checkpointing,
             dirty,
         } = self
-            .prepare_keyed_output(
-                self.prepare_keyed_records(&transaction, &reservation, context, name),
-                &reservation,
-                context,
-                name,
-            )
+            .prepare_keyed_output(prepared, &reservation, context, name)
             .await?;
         Ok(Transaction {
             keyed_sum: None,
@@ -1932,13 +1965,7 @@ impl IncrementalSql {
                 reserve,
             )?;
             context.check_cancelled()?;
-            let mut columns = self
-                .keyed_output_record(&aggregate, name)?
-                .columns()
-                .to_vec();
-            columns.push(operations);
-            let record = RecordBatch::try_new(self.changelog_schema(), columns)
-                .map_err(|error| df_error(name, error))?;
+            let record = self.project_change_record(&aggregate, operations, name)?;
             return Ok((vec![record], transaction.group_count()));
         }
         let mut changes = Vec::new();
@@ -1959,6 +1986,49 @@ impl IncrementalSql {
             self.changelog_records(changes, name)?,
             transaction.group_count(),
         ))
+    }
+
+    fn prepare_grouped_changes(
+        &self,
+        transaction: &mut keyed_state::Transaction,
+        slots: &[usize],
+        reservation: &MemoryReservation,
+        context: &StreamOperatorContext<'_>,
+        name: &str,
+    ) -> Result<PreparedKeyedRecords> {
+        let width = self.keyed_output_charge(0, 1, name)?;
+        let (aggregate, operations) = transaction.change_record(
+            &self.aggregate_schema,
+            slots,
+            || context.check_cancelled(),
+            |total, key_bytes, versions| {
+                let row_bytes = checked_bytes(width, [(key_bytes, 3)], name)?;
+                checked_bytes(total, [(row_bytes, versions)], name)
+            },
+            |bytes| {
+                let total = checked_bytes(reservation.size(), [(1, bytes)], name)?;
+                reservation
+                    .try_resize(total)
+                    .map_err(|error| df_error(name, error))
+            },
+        )?;
+        let record = self.project_change_record(&aggregate, operations, name)?;
+        Ok((vec![record], transaction.group_count()))
+    }
+
+    fn project_change_record(
+        &self,
+        aggregate: &RecordBatch,
+        operations: ArrayRef,
+        name: &str,
+    ) -> Result<RecordBatch> {
+        let mut columns = self
+            .keyed_output_record(aggregate, name)?
+            .columns()
+            .to_vec();
+        columns.push(operations);
+        RecordBatch::try_new(self.changelog_schema(), columns)
+            .map_err(|error| df_error(name, error))
     }
 
     /// A changed sum is always visible when a direct output column retains its value.
@@ -4074,8 +4144,19 @@ fn push_visible_changes(
     {
         return;
     }
-    changes.extend(old.map(|row| (row, "retract")));
-    changes.extend(new.map(|row| (row, "upsert")));
+    changes.extend(old.map(|row| (row, RETRACT)));
+    changes.extend(new.map(|row| (row, UPSERT)));
+}
+
+fn changelog_operation_bytes(upserts: usize, retracts: usize, name: &str) -> Result<usize> {
+    let bytes = checked_bytes(
+        0,
+        [(upserts, UPSERT.len()), (retracts, RETRACT.len())],
+        name,
+    )?;
+    i32::try_from(bytes)
+        .map_err(|_| df_error(name, "changelog operation tags exceed Arrow Utf8 offsets"))?;
+    Ok(bytes)
 }
 
 fn visible_row_eq(left: &[ScalarValue], right: &[ScalarValue]) -> bool {
