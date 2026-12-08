@@ -29,10 +29,18 @@ thread_local! {
     pub(super) static COMMITTED_ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RETIRED_IDENTITY_LOCATORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static BULK_IDENTITY_RUN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PREFIX_BUCKET_VISITS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     static FINALITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LATEST_BINARY_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CANDIDATE_TIME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_prefix_bucket_visit(axis: usize) {
+    let mut visits = PREFIX_BUCKET_VISITS.get();
+    visits[axis] += 1;
+    PREFIX_BUCKET_VISITS.set(visits);
 }
 
 #[cfg(test)]
@@ -62,6 +70,35 @@ pub(in crate::operator::asof) struct Progress {
     pub(in crate::operator::asof) right_watermark: Option<i64>,
     pub(in crate::operator::asof) left_ended: bool,
     pub(in crate::operator::asof) right_ended: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RightExpiry {
+    identity_next: i128,
+    payload_next: i128,
+}
+
+impl RightExpiry {
+    const UNKNOWN: Self = Self {
+        identity_next: i128::MIN,
+        payload_next: i128::MIN,
+    };
+    const EMPTY: Self = Self {
+        identity_next: i128::MAX,
+        payload_next: i128::MAX,
+    };
+}
+
+struct SingletonMinimum {
+    earliest: i64,
+    multiple_rows: bool,
+}
+
+impl SingletonMinimum {
+    const EMPTY: Self = Self {
+        earliest: i64::MAX,
+        multiple_rows: false,
+    };
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -339,6 +376,7 @@ pub(in crate::operator::asof) struct ColumnarState {
     right_rows: usize,
     right_payloads: usize,
     right_identity_only: usize,
+    right_expiry: RightExpiry,
     pub(super) next_run: u64,
     // Older runs may share a single IPC allocation across all payload columns.
     pub(super) first_fresh_run: u64,
@@ -454,6 +492,7 @@ impl ColumnarState {
             right_rows: 0,
             right_payloads: 0,
             right_identity_only: 0,
+            right_expiry: RightExpiry::UNKNOWN,
             next_run: 0,
             first_fresh_run: 0,
         })
@@ -851,6 +890,7 @@ impl ColumnarState {
             self.run_bytes += run.charge();
             self.right_runs.insert(run_id, run);
             self.install_right(run_id, &locators, ordered_by_key);
+            self.right_expiry = RightExpiry::UNKNOWN;
         }
         self.next_run = next_run;
         self.sync_reservation();
@@ -1136,6 +1176,7 @@ impl ColumnarState {
             .resize_with(self.keys.len(), LocatorColumn::default);
         self.right_by_key
             .resize_with(self.keys.len(), RightBucket::default);
+        self.right_expiry = RightExpiry::UNKNOWN;
         Ok(())
     }
 
@@ -1209,6 +1250,7 @@ impl ColumnarState {
                 .count();
             self.right_runs.insert(run_id, run);
             self.install_right_restored(run_id, &payloads, &identities);
+            self.right_expiry = RightExpiry::UNKNOWN;
         }
         self.sync_reservation();
         Ok(())
@@ -1472,18 +1514,37 @@ impl ColumnarState {
             i128::from(self.left_runs[&locator.run].time(locator))
         });
         let threshold = future.min(pending);
-        let tolerance = self.spec.tolerance_micros();
         let identity_bound = if progress.right_ended {
             i128::MAX
         } else {
             progress.right_watermark.map_or(i128::MIN, i128::from)
         };
+        if identity_bound < self.right_expiry.identity_next
+            && threshold < self.right_expiry.payload_next
+        {
+            return EvictionSummary::default();
+        }
+        let tolerance = self.spec.tolerance_micros();
+        if let Some(retired) = self.retire_right_whole_columns(threshold, tolerance, identity_bound)
+        {
+            return retired;
+        }
+        self.retire_right_prefixes(threshold, tolerance, identity_bound)
+    }
+
+    fn retire_right_whole_columns(
+        &mut self,
+        threshold: i128,
+        tolerance: u64,
+        identity_bound: i128,
+    ) -> Option<EvictionSummary> {
         // With no left frontier every payload can still match a future left row.
         if threshold == i128::MIN
             && identity_bound != i128::MIN
+            && identity_bound >= self.right_expiry.identity_next
             && let Some(retired) = self.try_retire_right_identities(identity_bound)
         {
-            return retired;
+            return Some(retired);
         }
         if !self.right_runs.is_empty()
             && self.right_by_key.iter().all(|bucket| {
@@ -1493,9 +1554,9 @@ impl ColumnarState {
                 ) && self.column_before(&bucket.identities, identity_bound)
             })
         {
-            return self.retire_right_runs();
+            return Some(self.retire_right_runs());
         }
-        self.retire_right_prefixes(threshold, tolerance, identity_bound)
+        None
     }
 
     fn retire_right_prefixes(
@@ -1505,14 +1566,37 @@ impl ColumnarState {
         identity_bound: i128,
     ) -> EvictionSummary {
         let mut summary = EvictionSummary::default();
+        let mut expiry = self.right_expiry;
         // A run can span keys. Drop all expiring identities before detaching its last payload.
+        if identity_bound >= expiry.identity_next {
+            (summary.identities, expiry.identity_next) =
+                self.retire_right_identity_prefixes(identity_bound);
+        }
+        if threshold >= expiry.payload_next {
+            (summary.payloads, expiry.payload_next) =
+                self.retire_right_payload_prefixes(threshold, tolerance);
+        }
+        self.right_expiry = expiry;
+        self.finish_retirement();
+        summary
+    }
+
+    fn retire_right_identity_prefixes(&mut self, bound: i128) -> (u64, i128) {
+        let mut retired = 0;
+        let mut minimum = SingletonMinimum::EMPTY;
         for bucket in &mut self.right_by_key {
-            let identity_count = bucket.identities.rows().partition_point(|locator| {
-                i128::from(self.right_runs[&locator.run].time(*locator)) < identity_bound
+            #[cfg(test)]
+            count_prefix_bucket_visit(0);
+            let rows = bucket.identities.rows();
+            let identity_count = identity_prefix_len(rows, bound, &mut minimum, |locator| {
+                self.right_runs[&locator.run].time(locator)
             });
+            if identity_count == 0 && !rows.is_empty() {
+                continue;
+            }
             #[cfg(test)]
             RETIRED_IDENTITY_LOCATORS.set(RETIRED_IDENTITY_LOCATORS.get() + identity_count);
-            for &locator in &bucket.identities.rows()[..identity_count] {
+            for &locator in &rows[..identity_count] {
                 retire_from_run(
                     &mut self.right_runs,
                     &mut self.run_bytes,
@@ -1520,7 +1604,7 @@ impl ColumnarState {
                     |run| {
                         let has_payload = run.has_payload(locator);
                         if run.drop_identity(locator) {
-                            summary.identities += 1;
+                            retired += 1;
                             if !has_payload {
                                 self.right_rows -= 1;
                                 self.right_identity_only -= 1;
@@ -1532,12 +1616,29 @@ impl ColumnarState {
             let (before, after) = bucket.identities.drop_prefix(identity_count);
             self.index_bytes = self.index_bytes - before + after;
         }
+        let earliest = if minimum.multiple_rows {
+            i64::MIN
+        } else {
+            minimum.earliest
+        };
+        (retired, i128::from(earliest) + 1)
+    }
+
+    fn retire_right_payload_prefixes(&mut self, threshold: i128, tolerance: u64) -> (u64, i128) {
+        let mut retired = 0;
+        let mut minimum = SingletonMinimum::EMPTY;
         for bucket in &mut self.right_by_key {
+            #[cfg(test)]
+            count_prefix_bucket_visit(1);
+            let rows = bucket.payloads.rows();
             let payload_count =
-                payload_prefix_len(bucket.payloads.rows(), threshold, tolerance, |locator| {
+                payload_prefix_len(rows, threshold, tolerance, &mut minimum, |locator| {
                     self.right_runs[&locator.run].time(locator)
                 });
-            for &locator in &bucket.payloads.rows()[..payload_count] {
+            if payload_count == 0 && !rows.is_empty() {
+                continue;
+            }
+            for &locator in &rows[..payload_count] {
                 retire_from_run(
                     &mut self.right_runs,
                     &mut self.run_bytes,
@@ -1545,7 +1646,7 @@ impl ColumnarState {
                     |run| {
                         let has_identity = run.has_identity(locator);
                         if run.drop_payload(locator) {
-                            summary.payloads += 1;
+                            retired += 1;
                             self.right_payloads -= 1;
                             if has_identity {
                                 self.right_identity_only += 1;
@@ -1559,8 +1660,13 @@ impl ColumnarState {
             let (before, after) = bucket.payloads.drop_prefix(payload_count);
             self.index_bytes = self.index_bytes - before + after;
         }
-        self.finish_retirement();
-        summary
+        // A longer column may lose a dominated row before its tolerance expires.
+        let next = if minimum.multiple_rows {
+            i128::from(i64::MIN)
+        } else {
+            i128::from(minimum.earliest) + i128::from(tolerance) + 1
+        };
+        (retired, next)
     }
 
     // Per-key columns are in event-time order, including after restore.
@@ -1596,6 +1702,8 @@ impl ColumnarState {
         }
         self.right_rows = self.right_payloads;
         self.right_identity_only = 0;
+        self.right_expiry.identity_next = i128::MAX;
+        self.right_expiry.payload_next = self.right_expiry.payload_next.max(i128::from(i64::MIN));
         self.finish_retirement();
         Some(EvictionSummary {
             payloads: 0,
@@ -1631,6 +1739,7 @@ impl ColumnarState {
         self.right_rows = 0;
         self.right_payloads = 0;
         self.right_identity_only = 0;
+        self.right_expiry = RightExpiry::EMPTY;
         self.finish_retirement();
         summary
     }
@@ -1722,6 +1831,7 @@ impl ColumnarState {
             self.right_by_key = Vec::new();
             self.key_ranks = Vec::new();
             self.index_bytes = 0;
+            self.right_expiry = RightExpiry::EMPTY;
         }
         self.sync_reservation();
     }
@@ -1846,6 +1956,7 @@ impl ColumnarState {
                 return Err(self.state_limit());
             }
         }
+        self.right_expiry = RightExpiry::UNKNOWN;
         for ((bucket, payloads), identities) in self
             .right_by_key
             .iter_mut()
@@ -1869,17 +1980,49 @@ impl ColumnarState {
     }
 }
 
+fn identity_prefix_len(
+    rows: &[RowLocator],
+    bound: i128,
+    minimum: &mut SingletonMinimum,
+    time: impl Fn(RowLocator) -> i64,
+) -> usize {
+    match rows {
+        [] => 0,
+        [only] => {
+            let time = time(*only);
+            let expired = i128::from(time) < bound;
+            if !expired {
+                minimum.earliest = minimum.earliest.min(time);
+            }
+            usize::from(expired)
+        }
+        _ => {
+            minimum.multiple_rows = true;
+            rows.partition_point(|locator| i128::from(time(*locator)) < bound)
+        }
+    }
+}
+
 fn payload_prefix_len(
     rows: &[RowLocator],
     threshold: i128,
     tolerance: u64,
+    minimum: &mut SingletonMinimum,
     time: impl Fn(RowLocator) -> i64,
 ) -> usize {
     let tolerance = i128::from(tolerance);
     match rows {
         [] => 0,
-        [only] => usize::from(i128::from(time(*only)) + tolerance < threshold),
+        [only] => {
+            let time = time(*only);
+            let expired = i128::from(time) + tolerance < threshold;
+            if !expired {
+                minimum.earliest = minimum.earliest.min(time);
+            }
+            usize::from(expired)
+        }
         _ => {
+            minimum.multiple_rows = true;
             let visible = rows.partition_point(|locator| i128::from(time(*locator)) <= threshold);
             let Some(last) = visible.checked_sub(1) else {
                 return 0;
@@ -1940,7 +2083,7 @@ fn replace_projected_column(
 
 #[cfg(test)]
 mod tests {
-    use super::{Run, payload_prefix_len};
+    use super::{Run, SingletonMinimum, payload_prefix_len};
     use std::cell::Cell;
 
     fn reference_prefix(times: &[i64], threshold: i128, tolerance: u64) -> usize {
@@ -1958,7 +2101,8 @@ mod tests {
     fn measure_prefix(times: &[i64], threshold: i128, tolerance: u64) -> usize {
         let reads = Cell::new(0);
         let rows = Run::fresh_locators(0, times.len());
-        let prefix = payload_prefix_len(&rows, threshold, tolerance, |locator| {
+        let mut minimum = SingletonMinimum::EMPTY;
+        let prefix = payload_prefix_len(&rows, threshold, tolerance, &mut minimum, |locator| {
             reads.set(reads.get() + 1);
             times[locator.row as usize]
         });
