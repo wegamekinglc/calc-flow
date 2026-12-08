@@ -80,6 +80,14 @@ impl JobMorselOwner {
         }
     }
 
+    pub(crate) fn cap_workers_before_start(&mut self, limit: usize) {
+        let inner = Arc::get_mut(&mut self.inner).expect("the job morsel owner is unpublished");
+        debug_assert!(lock(&inner.state).pool.is_none(), "the morsel pool is idle");
+        let config = &mut inner.config;
+        config.workers = config.workers.min(limit);
+        config.max_morsels = config.workers.saturating_mul(2);
+    }
+
     pub(crate) fn client(&self) -> Result<MorselClient> {
         let mut state = lock(&self.inner.state);
         if state.closed {

@@ -1294,12 +1294,22 @@ def _runner_checkpoints(
     return checkpoints
 
 
+def _validate_window_key_sharding(enabled: bool, checkpointing: bool | None) -> None:
+    if type(enabled) is not bool:
+        raise TypeError("window_key_sharding must be a bool")
+    if enabled and checkpointing is not False:
+        raise ValueError("window_key_sharding requires disabled checkpoints")
+
+
 class StreamingRunner:
     """One-shot source-driven continuous runner owning all bindings.
 
     Checkpointing is on unless ``config.checkpointing=False``: enabled jobs
     require managed checkpoint storage and disabled jobs require
     ``checkpoints=None``. Mode is fixed for the job's lifetime.
+
+    Set ``window_key_sharding=True`` on a checkpoint-disabled runner for a
+    supported keyed tumbling Window. Qualifying batches use four lanes.
     """
 
     __slots__ = ("_inner", "__weakref__")
@@ -1314,6 +1324,7 @@ class StreamingRunner:
         options: RunOptions | None = None,
         config: StreamRuntimeConfig | None = None,
         static_inputs: Mapping[str, _native.Batch] | None = None,
+        window_key_sharding: bool = False,
     ) -> None:
         from calc_flow.pipeline import StreamExecutionPlan
 
@@ -1356,6 +1367,9 @@ class StreamingRunner:
         if not isinstance(sinks, Mapping):
             raise TypeError("sinks must be a mapping of sink bindings")
         selected_config = _resolved_config(config, True)
+        _validate_window_key_sharding(
+            window_key_sharding, selected_config.checkpointing
+        )
         native_config = selected_config._native()
         checkpoints = _runner_checkpoints(
             checkpoints, directory, selected_config.checkpointing
@@ -1367,6 +1381,7 @@ class StreamingRunner:
             None if checkpoints is None else checkpoints._inner,
             native_config,
             _runner_static_inputs(static_inputs),
+            window_key_sharding=window_key_sharding,
         )
 
     async def start_async(self) -> StreamingJob:

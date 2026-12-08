@@ -1358,10 +1358,80 @@ fn compact_budget_limits(
         .map_err(crate::error::to_py_err)
 }
 
+fn runner_start_config(
+    plan: &PyStreamExecutionPlan,
+    config: &Bound<'_, PyDict>,
+    has_storage: bool,
+    window_key_sharding: bool,
+) -> PyResult<calc_flow::StreamRuntimeConfig> {
+    let config = runtime_config(config)?;
+    if window_key_sharding && config.checkpointing {
+        return Err(PyValueError::new_err(
+            "window_key_sharding requires disabled checkpoints",
+        ));
+    }
+    if config.checkpointing != has_storage {
+        return Err(PyValueError::new_err(
+            "checkpointing must match the presence of managed checkpoint storage",
+        ));
+    }
+    plan.with_plan(|plan| plan.validate_sql_budgets(&config))?
+        .map_err(crate::error::to_py_err)?;
+    Ok(config)
+}
+
+type PythonRunnerBindings = (
+    BTreeMap<String, calc_flow::SourceBinding>,
+    BTreeMap<String, Vec<calc_flow::SinkBinding>>,
+    Vec<Arc<PythonRoot>>,
+);
+
+fn build_runner_bindings(
+    plan: &PyStreamExecutionPlan,
+    sources: &Bound<'_, PyDict>,
+    sinks: &Bound<'_, PyDict>,
+    awaits: &Arc<PythonAwaitRegistry>,
+    context: &Arc<Mutex<Option<Arc<PythonAsyncContext>>>>,
+    ownership: &Arc<ConnectorOwnership>,
+) -> PyResult<PythonRunnerBindings> {
+    let snapshot_inputs =
+        plan.with_plan(calc_flow::StreamExecutionPlan::snapshot_source_binding_ids)?;
+    let (sources, mut roots) =
+        build_sources(sources, awaits, context, ownership, &snapshot_inputs)?;
+    let (sinks, sink_roots) = build_sinks(sinks, awaits, context, ownership)?;
+    roots.extend(sink_roots);
+    Ok((sources, sinks, roots))
+}
+
+fn native_streaming_runner(
+    plan: calc_flow::StreamExecutionPlan,
+    sources: BTreeMap<String, calc_flow::SourceBinding>,
+    sinks: BTreeMap<String, Vec<calc_flow::SinkBinding>>,
+    checkpoints: Option<PyRef<'_, PyManagedCheckpointRuntime>>,
+    config: calc_flow::StreamRuntimeConfig,
+    static_inputs: &Bound<'_, PyDict>,
+    window_key_sharding: bool,
+) -> PyResult<calc_flow::StreamingRunner> {
+    let checkpoints = checkpoints.map(|value| value.take()).transpose()?;
+    let static_inputs = build_static_inputs(static_inputs)?;
+    let options = calc_flow::StreamingRunnerOptions {
+        config: Some(config),
+        checkpoints,
+    };
+    let runner = calc_flow::StreamingRunner::with_options(plan, sources, sinks, options)
+        .and_then(|runner| runner.with_static_inputs(static_inputs))
+        .map_err(streaming_py_err)?;
+    if window_key_sharding {
+        runner.with_window_key_sharding().map_err(streaming_py_err)
+    } else {
+        Ok(runner)
+    }
+}
+
 #[pymethods]
 impl PyContinuousStreamingRunner {
     #[new]
-    #[pyo3(signature = (plan, sources, sinks, checkpoints, config, static_inputs))]
+    #[pyo3(signature = (plan, sources, sinks, checkpoints, config, static_inputs, *, window_key_sharding = false))]
     #[allow(
         clippy::needless_pass_by_value,
         reason = "PyO3 constructor extraction owns its PyRef boundary values"
@@ -1373,42 +1443,33 @@ impl PyContinuousStreamingRunner {
         checkpoints: Option<PyRef<'_, PyManagedCheckpointRuntime>>,
         config: &Bound<'_, PyDict>,
         static_inputs: &Bound<'_, PyDict>,
+        window_key_sharding: bool,
     ) -> PyResult<Self> {
         #[cfg(feature = "benchmark-internals")]
         let project_overrides = config
             .get_item("benchmark_project_overrides")?
             .is_some_and(|value| value.extract::<bool>().unwrap_or(false));
-        let config = runtime_config(config)?;
-        if config.checkpointing != checkpoints.is_some() {
-            return Err(PyValueError::new_err(
-                "checkpointing must match the presence of managed checkpoint storage",
-            ));
-        }
-        plan.with_plan(|p| p.validate_sql_budgets(&config))?
-            .map_err(crate::error::to_py_err)?;
+        let config =
+            runner_start_config(&plan, config, checkpoints.is_some(), window_key_sharding)?;
         let awaits = Arc::new(PythonAwaitRegistry::new());
         let context = Arc::new(Mutex::new(None));
         let ownership = Arc::new(ConnectorOwnership::new());
-        let snapshot_inputs =
-            plan.with_plan(calc_flow::StreamExecutionPlan::snapshot_source_binding_ids)?;
-        let (sources, mut roots) =
-            build_sources(sources, &awaits, &context, &ownership, &snapshot_inputs)?;
-        let (sinks, sink_roots) = build_sinks(sinks, &awaits, &context, &ownership)?;
-        roots.extend(sink_roots);
+        let (sources, sinks, mut roots) =
+            build_runner_bindings(&plan, sources, sinks, &awaits, &context, &ownership)?;
         let (plan, plan_owner) = plan.take()?;
         #[cfg(feature = "benchmark-internals")]
         let (plan, sources, sinks) =
             benchmark_bindings(plan, sources, sinks, project_overrides, &config)?;
         roots.push(Arc::new(PythonRoot::new(plan_owner)));
-        let checkpoints = checkpoints.map(|value| value.take()).transpose()?;
-        let static_inputs = build_static_inputs(static_inputs)?;
-        let options = calc_flow::StreamingRunnerOptions {
-            config: Some(config),
+        let runner = native_streaming_runner(
+            plan,
+            sources,
+            sinks,
             checkpoints,
-        };
-        let runner = calc_flow::StreamingRunner::with_options(plan, sources, sinks, options)
-            .and_then(|runner| runner.with_static_inputs(static_inputs))
-            .map_err(streaming_py_err)?;
+            config,
+            static_inputs,
+            window_key_sharding,
+        )?;
         Ok(Self {
             inner: Arc::new(RunnerStartState {
                 runner: Mutex::new(Some(runner)),
@@ -4059,6 +4120,7 @@ binding = Binding()
                 Some(checkpoints.borrow(py)),
                 &config,
                 &static_inputs,
+                false,
             )
             .unwrap();
             locals

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
+from typing import Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -699,18 +701,50 @@ async def run_stream(
     *,
     static_join: bool = False,
 ) -> tuple[pa.Table, float]:
+    mode = "static-join" if static_join else "ordinary"
+    return await _run_ready_stream(plan, streams, root, expected_rows, mode)
+
+
+async def run_window_sharding_stream(
+    plan,
+    streams: dict[str, tuple],
+    root: Path,
+    expected_rows: int,
+    *,
+    window_key_sharding: bool = False,
+) -> tuple[pa.Table, float]:
+    """Measure the same ready-to-Arrow path with Window checkpoints disabled."""
+
+    mode = "window-sharding" if window_key_sharding else "checkpoint-off"
+    return await _run_ready_stream(plan, streams, root, expected_rows, mode)
+
+
+async def _run_ready_stream(
+    plan,
+    streams: dict[str, tuple],
+    root: Path,
+    expected_rows: int,
+    mode: Literal["ordinary", "static-join", "checkpoint-off", "window-sharding"],
+) -> tuple[pa.Table, float]:
     timed = _validated_timed_streams(plan, streams)
     sources = {name: _ReadySource() for name in streams}
     sink = _CollectSink(expected_rows)
-    job = await StreamingRunner(
+    checkpointing = mode in ("ordinary", "static-join")
+    runner = (
+        partial(StreamingRunner, window_key_sharding=True)
+        if mode == "window-sharding"
+        else StreamingRunner
+    )
+    job = await runner(
         plan,
         {
             name: SourceBinding(source, watermark_policy=SourceProvidedWatermarks())
             for name, source in sources.items()
         },
         {"output": [SinkBinding.ordinary("suite", sink)]},
-        ManagedCheckpointRuntime(root),
+        ManagedCheckpointRuntime(root) if checkpointing else None,
         config=StreamRuntimeConfig(
+            checkpointing=checkpointing,
             checkpoint_interval=timedelta(hours=24),
             edge_budget=EdgeBudget(max_rows=BATCH_ROWS, max_bytes=64 << 20),
         ),
@@ -718,7 +752,7 @@ async def run_stream(
 
     async def measure_and_end():
         result = await _measure_ready(
-            sources, sink, timed, job, static_join=static_join
+            sources, sink, timed, job, static_join=mode == "static-join"
         )
         for source in sources.values():
             await source.push(None)

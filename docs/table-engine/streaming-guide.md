@@ -1336,6 +1336,34 @@ layouts 1 and 2, with bit-identical continuation after compatible restore. See
 [window state and storage](runtime-envelope.md#window-state-and-storage) for
 exact extrema, retirement, atomic rejection, and checkpoint details.
 
+### Opt in to Window key sharding
+
+An explicit runner with checkpoints disabled can opt in to four-way Window
+key sharding. The graph must connect one source to a tumbling Window with one
+Utf8 group key and one Float64 SUM, then to one ordinary sink. The source may
+use the identity projection inserted by symbolic lowering. An exact column
+projection may sit between the Window and the sink.
+
+```python
+runner = cf.StreamingRunner(
+    plan,
+    sources,
+    sinks,
+    config=cf.StreamRuntimeConfig(checkpointing=False),
+    window_key_sharding=True,
+)
+```
+
+Rust callers use `StreamingRunner::without_checkpoints(...)?` followed by
+`.with_window_key_sharding()?`. The runner uses a dedicated pool of four
+native workers when it has the CPU and memory capacity and receives a single
+Arrow record batch of at least 262,144 rows. The keys must be null-free and
+every complete 512-row key block must match the first. Every lane must receive
+data, and the busiest lane may own up to half the rows. The first nonempty
+batch that cannot use this path selects serial execution for the rest of the
+job. The Window orders closed rows by start, end, and encoded group key and
+assigns one output sequence for the job.
+
 ## Sink contract
 
 An ordinary sink implements async `open`, `write`, and `close`. It can provide

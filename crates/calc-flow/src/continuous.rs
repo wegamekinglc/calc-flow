@@ -1019,6 +1019,7 @@ pub struct StreamingRunner {
     checkpoints: Option<ManagedCheckpointRuntime>,
     config: StreamRuntimeConfig,
     static_inputs: BTreeMap<String, Batch>,
+    window_key_sharding: bool,
 }
 
 impl StreamingRunner {
@@ -1119,6 +1120,7 @@ impl StreamingRunner {
             },
             checkpoints,
             static_inputs: BTreeMap::new(),
+            window_key_sharding: false,
         })
     }
 
@@ -1162,6 +1164,39 @@ impl StreamingRunner {
             }));
         }
         self.config = config;
+        Ok(self)
+    }
+
+    /// Requests the four-way key-sharded Window pilot.
+    ///
+    /// A supported runner connects one source to a grouped tumbling Window
+    /// with one `Utf8` key and one `Float64` SUM, then to one ordinary sink.
+    /// An exact terminal projection is also supported. Eligible large batches
+    /// use four lanes when the runner has sufficient CPU and memory capacity.
+    /// An ineligible nonempty batch selects serial execution for the rest of
+    /// the job.
+    ///
+    /// # Errors
+    /// Returns a validation error for managed checkpoint storage. Start
+    /// rejects incompatible graph topology before opening connectors.
+    ///
+    /// ```no_run
+    /// # use std::collections::BTreeMap;
+    /// # use calc_flow::{Result, SinkBinding, SourceBinding, StreamExecutionPlan, StreamingRunner};
+    /// # fn build(plan: StreamExecutionPlan, sources: BTreeMap<String, SourceBinding>,
+    /// #     sinks: BTreeMap<String, Vec<SinkBinding>>) -> Result<StreamingRunner> {
+    /// StreamingRunner::without_checkpoints(plan, sources, sinks)?.with_window_key_sharding()
+    /// # }
+    /// ```
+    #[must_use = "the returned runner carries the Window pilot selection"]
+    pub fn with_window_key_sharding(mut self) -> Result<Self> {
+        if self.config.checkpointing {
+            return Err(safe_error(CalcFlowError::InvalidArgument {
+                field: "window_key_sharding".into(),
+                message: "requires disabled checkpoints".into(),
+            }));
+        }
+        self.window_key_sharding = true;
         Ok(self)
     }
 
@@ -1318,6 +1353,7 @@ impl StreamingRunner {
             checkpoints,
             config,
             static_inputs,
+            window_key_sharding,
         } = runner_inputs;
         plan.validate_sql_budgets(&config).map_err(safe_error)?;
         let job_id = allocate_job_id()?;
@@ -1328,7 +1364,8 @@ impl StreamingRunner {
             None,
             CancellationToken::new(),
         )
-        .with_checkpointing(config.checkpointing);
+        .with_checkpointing(config.checkpointing)
+        .with_window_key_sharding(window_key_sharding);
         let pending_inputs = crate::array::Preparation::from_parts(Arc::new(static_inputs), lease);
         let copies = plan.native_context_copies()?;
         let mut prepared_static_inputs = prepare_startup_statics(
@@ -1785,6 +1822,8 @@ fn start_error(job_id: u64, failure: &StartFailure) -> CalcFlowError {
 mod checkpointing_tests;
 #[cfg(test)]
 mod native_static_tests;
+#[cfg(test)]
+pub(crate) mod window_sharding_tests;
 
 #[cfg(test)]
 mod tests {

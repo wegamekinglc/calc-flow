@@ -8,6 +8,7 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ from benchmarks.engine_stream import (
     dimension_events,
     run_stream,
     run_variant_stream,
+    run_window_sharding_stream,
     stream_dimension,
     stream_events,
     stream_plan,
@@ -354,11 +356,38 @@ def _distinct_timestamps(data: Workload) -> Workload:
     return Workload(table, data.dimension, data.entities)
 
 
-def _case_input(case: dict) -> Workload:
+def _fragmented_group_by(data: Workload) -> Workload:
+    rows = np.arange(data.table.num_rows, dtype=np.int64)
+    ticks = rows // data.entities
+    tick_starts = ticks * data.entities
+    tick_widths = np.minimum(data.entities, data.table.num_rows - tick_starts)
+    # Rotate rows within each timestamp so the key sequence varies across tiles.
+    rotated = tick_starts + (rows - tick_starts + ticks) % tick_widths
+    return Workload(data.table.take(pa.array(rotated)), data.dimension, data.entities)
+
+
+def _late_fragmented_group_by(data: Workload) -> Workload:
+    tile_rows = 512
+    last_tile = data.table.num_rows // tile_rows * tile_rows - tile_rows
+    if last_tile < tile_rows:
+        raise ValueError("late fragmentation requires two complete 512-row tiles")
+    # Stay within one timestamp even when the tile meets an entity-tick boundary.
+    first = last_tile + int((last_tile + 1) % data.entities == 0)
+    rotated = np.arange(data.table.num_rows, dtype=np.int64)
+    rotated[first : first + 2] = [first + 1, first]
+    return Workload(data.table.take(pa.array(rotated)), data.dimension, data.entities)
+
+
+def _workloads_for_case(case: dict) -> tuple[Workload, Workload]:
     data = workload(case["rows"], scenario=case["scenario"])
-    if case.get("fixture") == "window-distinct-timestamps":
-        return _distinct_timestamps(data)
-    return data
+    fixture = case.get("fixture")
+    if fixture == "window-distinct-timestamps":
+        data = _distinct_timestamps(data)
+    if fixture == "window-sharding-fragmented":
+        return _fragmented_group_by(data), data
+    if fixture == "window-sharding-late-fragmented":
+        return _late_fragmented_group_by(data), data
+    return data, data
 
 
 def _calc_flow_case(data: Workload, case: dict):
@@ -576,8 +605,8 @@ class EngineCase:
             if pl.thread_pool_size() != 1:
                 raise ValueError("Polars single-thread reference requires one thread")
         self.case, self.root, self.count = case, root, 0
-        self.data = _case_input(case)
-        self.expected = expected_output(self.data, scenario)
+        self.data, reference = _workloads_for_case(case)
+        self.expected = expected_output(reference, scenario)
         self.loop = None
         self.finance = None
         if backend.startswith("calc-flow-stream"):
@@ -653,13 +682,28 @@ class EngineCase:
                 )
             )
         plan = stream_plan(self.case["scenario"], self.data.table, self.data.dimension)
+        run = (
+            partial(
+                run_window_sharding_stream,
+                window_key_sharding=os.environ.get(
+                    "CALC_FLOW_BENCHMARK_WINDOW_SHARDING_PILOT"
+                )
+                == "1",
+            )
+            if self.case.get("fixture")
+            in (
+                "window-sharding",
+                "window-sharding-fragmented",
+                "window-sharding-late-fragmented",
+            )
+            else partial(run_stream, static_join=self.case["scenario"] == "join")
+        )
         return self.loop.run_until_complete(
-            run_stream(
+            run(
                 plan,
                 self.streams,
                 self.root / f"sample-{self.count}",
                 self.expected.num_rows,
-                static_join=self.case["scenario"] == "join",
             )
         )
 

@@ -308,6 +308,70 @@ def test_ready_stream_repeated_samples_use_fresh_execution_plans(scenario, tmp_p
         runner.close()
 
 
+@pytest.mark.parametrize(
+    "fixture",
+    (
+        "window-sharding",
+        "window-sharding-fragmented",
+        "window-sharding-late-fragmented",
+    ),
+)
+@pytest.mark.parametrize("pilot", (False, True))
+def test_window_sharding_fixtures_forward_explicit_pilot_selection(
+    fixture, pilot, monkeypatch, tmp_path
+):
+    worker_flag = "CALC_FLOW_BENCHMARK_WINDOW_SHARDING_PILOT"
+    if pilot:
+        monkeypatch.setenv(worker_flag, "1")
+    else:
+        monkeypatch.delenv(worker_flag, raising=False)
+    case = {
+        "backend": "calc-flow-stream",
+        "scenario": "group_by",
+        "rows": 4096,
+        "fixture": fixture,
+    }
+    runner = EngineCase(case, tmp_path)
+    calls = []
+
+    async def run(*args, window_key_sharding=False):
+        calls.append(window_key_sharding)
+        return runner.expected, 1.0
+
+    monkeypatch.setattr(engine_comparison, "run_window_sharding_stream", run)
+    try:
+        assert runner.sample()["correctness"]["passed"]
+    finally:
+        runner.close()
+    assert calls == [pilot]
+
+
+def test_window_sharding_late_fragmented_fixture_preserves_one_record_and_oracle(
+    tmp_path,
+):
+    case = {
+        "backend": "calc-flow-stream",
+        "scenario": "group_by",
+        "rows": 4096 + 64,
+        "fixture": "window-sharding-late-fragmented",
+    }
+    original = workload(case["rows"], scenario=case["scenario"])
+    runner = EngineCase(case, tmp_path)
+    try:
+        source = runner.events[0].batch.to_pyarrow()
+        assert len(source.to_batches()) == 1
+        last_tile = case["rows"] // 512 * 512 - 512
+        changed = np.flatnonzero(
+            source["symbol"].to_numpy() != original.table["symbol"].to_numpy()
+        )
+        assert changed.tolist() == [last_tile, last_tile + 1]
+        assert source.sort_by("sequence").equals(original.table, check_metadata=True)
+        assert runner.expected.equals(expected_output(original, case["scenario"]))
+        assert runner.sample()["correctness"]["passed"]
+    finally:
+        runner.close()
+
+
 @pytest.mark.parametrize("scenario", ("join", "asof_join"))
 def test_join_streams_complete_many_chunks_with_bounded_state(scenario, tmp_path):
     case = next(

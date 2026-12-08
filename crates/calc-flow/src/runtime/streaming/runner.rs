@@ -219,7 +219,9 @@ impl JobCore {
         #[cfg(test)]
         let gather_work = super::gather_work::JobGatherOwner::new(job_id.to_string().into());
         #[cfg(test)]
-        let morsel_workers = gather_work.parallelism();
+        let morsel_workers = crate::continuous::window_sharding_tests::WINDOW_MORSEL_WIDTH
+            .try_with(|probe| probe.available)
+            .unwrap_or_else(|_| gather_work.parallelism());
         #[cfg(not(test))]
         let morsel_workers = std::thread::available_parallelism().map_or(1, usize::from);
         let morsels = JobMorselOwner::new(
@@ -280,6 +282,18 @@ impl JobCore {
             #[cfg(test)]
             launch_probe: None,
         }
+    }
+
+    fn configure_morsel_workers(&mut self, limit: Option<usize>) {
+        if let Some(limit) = limit {
+            self.morsels.cap_workers_before_start(limit);
+        }
+        #[cfg(test)]
+        let _ = crate::continuous::window_sharding_tests::WINDOW_MORSEL_WIDTH.try_with(|probe| {
+            probe
+                .configured
+                .store(self.morsels.parallelism(usize::MAX), Ordering::SeqCst);
+        });
     }
 
     fn prepare_driver_report(&self, report: DriverReport) -> LaunchId {
@@ -1310,7 +1324,7 @@ impl ContinuousRunner {
         let job_id = validated.context.job_id();
         let status_projection = StatusProjection::new(&validated);
         let metrics = metrics_for_job(&validated);
-        let core = JobCore {
+        let mut core = JobCore {
             sink_lifecycle_timeout: config.checkpoint_timeout,
             ..JobCore::new(
                 launch_id,
@@ -1322,6 +1336,7 @@ impl ContinuousRunner {
                 validated.plan.name.clone(),
             )
         };
+        core.configure_morsel_workers(validated.morsel_worker_limit);
         #[cfg(test)]
         let core = JobCore {
             launch_probe,
@@ -2120,6 +2135,7 @@ async fn run_job_driver(
     let ValidatedContinuousJob {
         context,
         mut plan,
+        morsel_worker_limit: _,
         mut sources,
         sinks,
         progress: prepared_progress,
