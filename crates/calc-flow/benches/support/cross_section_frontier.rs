@@ -1,6 +1,6 @@
 //! Paired CrossSection watermark cases with Arrow and checkpoint oracles.
 //!
-//! Run `stream_cross_section_frontier CASE [--check]` for a JSON observation.
+//! Run `core --cross-section-frontier CASE [--check]` for a JSON observation.
 //! The timer covers only the calls to `on_watermark`.
 
 use std::{io::Cursor, sync::Arc, time::Instant};
@@ -271,12 +271,8 @@ async fn observe(case: &Case, check: bool) -> Value {
     })
 }
 
-fn main() {
-    // Arguments select a local benchmark case; they do not authorize access.
-    let args = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args
-    let (name, check) = match args.as_slice() {
-        [] => ("many-nonclosing", false),
-        [flag] if flag == "--bench" => ("many-nonclosing", false),
+pub(super) fn run(arguments: &[String]) {
+    let (name, check) = match arguments {
         [name] => (name.as_str(), false),
         [name, flag] if flag == "--check" => (name.as_str(), true),
         _ => panic!("expected CASE or CASE --check"),
