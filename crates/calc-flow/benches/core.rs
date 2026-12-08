@@ -10,9 +10,12 @@ use calc_flow::{
     StreamJobContext, StreamMessage, StreamOperator, StreamOperatorContext, StreamRequirements,
     StreamSink, StreamingRunner, UdfReference, UdfRegistry, canonical_json, edge_channel,
 };
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 use datafusion::arrow::{array::Int64Array, record_batch::RecordBatch};
 use serde_json::json;
+
+#[path = "support/cross_section_frontier.rs"]
+mod cross_section_frontier;
 
 fn expression_operator() -> ExpressionOperator {
     ExpressionOperator::new("calculate", "total = a + b", Vec::new(), None, Vec::new()).unwrap()
@@ -670,7 +673,17 @@ criterion_group!(
     stream_saturated_backpressure,
     rolling_state_history
 );
-criterion_main!(core_benchmarks);
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect(); // nosemgrep: args
+    if let [mode, options @ ..] = arguments.as_slice()
+        && mode == "--cross-section-frontier"
+    {
+        cross_section_frontier::run(options);
+        return;
+    }
+    core_benchmarks();
+    Criterion::default().configure_from_args().final_summary();
+}
 
 mod rolling_history {
     use std::{
