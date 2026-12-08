@@ -129,7 +129,24 @@ impl ColumnarState {
                 .map(|column| logical_array_range_charge(range.record.column(column), &range.rows))
                 .try_fold(charge, add_charge)
         })?;
-        Ok(Some((charge, SideLayout::Ranges(ranges))))
+        // Arrow concat reserves its values buffer before validating narrow offsets.
+        Ok((charge <= i32::MAX as usize).then_some((charge, SideLayout::Ranges(ranges))))
+    }
+
+    #[cfg(test)]
+    pub(in crate::operator::asof::columnar) fn partial_run_charge(
+        &self,
+        locators: &[RowLocator],
+        column: usize,
+        overhead: usize,
+    ) -> Option<usize> {
+        match self
+            .run_output_charge(0, locators, &std::iter::once(column), overhead)
+            .unwrap()
+        {
+            Some((charge, SideLayout::Ranges(_))) => Some(charge),
+            _ => None,
+        }
     }
 
     fn indexed_output_charge(

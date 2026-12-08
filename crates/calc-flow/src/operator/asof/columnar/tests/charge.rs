@@ -87,6 +87,26 @@ fn complete_run_charge_counts_exact_bytes_without_per_row_scratch() {
     );
 }
 
+#[test]
+fn test_asof_partial_run_charge_respects_narrow_offset_limit() {
+    let declaration = spec(0, 100, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut state = state(&declaration, &pool);
+    for start in [0, 9] {
+        let rows: Vec<_> = (start..start + 9)
+            .map(|time| (0, time, time, Some("text")))
+            .collect();
+        admit(&mut state, 0, &record(&rows)).unwrap();
+    }
+    let selection = select(&state, None, true, 17);
+    let range_charge = |overhead| state.partial_run_charge(&selection.left, 3, overhead);
+    let payload_charge = range_charge(0).expect("ordered partial runs with a Utf8 column");
+    let limit = i32::MAX as usize;
+    let overhead = limit - payload_charge;
+    assert_eq!(range_charge(overhead), Some(limit));
+    assert_eq!(range_charge(overhead + 1), None);
+}
+
 const PARTIAL_RUN_ROWS: usize = 1_025;
 const PARTIAL_RUN_PREFIX: usize = 17;
 const PARTIAL_RUN_SUFFIX: usize = 23;
