@@ -116,6 +116,10 @@ def _create_case(case: dict, root: Path):
 
 def _diagnostic_factory(family: str):
     match family:
+        case "order-topk":
+            from benchmarks.engine_order_topk import OrderTopKCase
+
+            return OrderTopKCase
         case "engine-diagnostic":
             from benchmarks.performance_diagnostics import EngineDiagnosticCase
 
