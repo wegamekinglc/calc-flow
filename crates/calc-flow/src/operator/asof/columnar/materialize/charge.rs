@@ -4,7 +4,8 @@ use super::{
 };
 use crate::Result;
 use crate::operator::asof::columnar::run::{
-    logical_array_indices_charge, logical_full_selection_charge, logical_null_charge,
+    logical_array_indices_charge, logical_array_range_charge, logical_full_selection_charge,
+    logical_null_charge,
 };
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -92,37 +93,90 @@ impl ColumnarState {
             (&selection.right, Some(&selection.right_validity))
         };
         let unmatched = validity.map_or(0, |bits| locators.len() - bits.count_set_bits());
-        let mut total = self.column_overhead(side, columns.clone(), locators.len(), unmatched)?;
+        let overhead = self.column_overhead(side, columns.clone(), locators.len(), unmatched)?;
         if unmatched == 0
-            && let Some(records) = self.complete_runs(side, locators)
+            && let Some(charged) = self.run_output_charge(side, locators, columns, overhead)?
         {
-            let charge = records.iter().try_fold(total, |charge, record| {
-                complete_record_charge(record, columns.clone(), charge)
-            })?;
-            return Ok((charge, SideLayout::Complete(records)));
-        }
-        for (run, rows) in selected_rows(locators, validity) {
-            let record = self
-                .run(side, run)
-                .payload_record()
-                .expect("selected live ASOF payload");
-            total = columns
-                .clone()
-                .map(|column| {
-                    logical_array_indices_charge(
-                        record.column(column),
-                        rows.len(),
-                        rows.iter().copied(),
-                    )
-                })
-                .try_fold(total, add_charge)?;
+            return Ok(charged);
         }
         Ok((
-            total,
+            self.indexed_output_charge(side, locators, validity, columns, overhead)?,
             SideLayout::Indexed {
                 has_unmatched: unmatched != 0,
             },
         ))
+    }
+
+    fn run_output_charge(
+        &self,
+        side: usize,
+        locators: &[RowLocator],
+        columns: &(impl Iterator<Item = usize> + Clone),
+        overhead: usize,
+    ) -> Result<Option<(usize, SideLayout<'_>)>> {
+        if let Some(records) = self.complete_runs(side, locators) {
+            let charge = records.iter().try_fold(overhead, |charge, record| {
+                complete_record_charge(record, columns.clone(), charge)
+            })?;
+            return Ok(Some((charge, SideLayout::Complete(records))));
+        }
+        let Some(ranges) = self.contiguous_run_ranges(side, locators) else {
+            return Ok(None);
+        };
+        let charge = ranges.iter().try_fold(overhead, |charge, range| {
+            columns
+                .clone()
+                .map(|column| logical_array_range_charge(range.record.column(column), &range.rows))
+                .try_fold(charge, add_charge)
+        })?;
+        // Arrow concat reserves its values buffer before validating narrow offsets.
+        Ok(i32::try_from(charge)
+            .is_ok()
+            .then_some((charge, SideLayout::Ranges(ranges))))
+    }
+
+    #[cfg(test)]
+    pub(in crate::operator::asof::columnar) fn partial_run_charge(
+        &self,
+        locators: &[RowLocator],
+        column: usize,
+        overhead: usize,
+    ) -> Option<usize> {
+        match self
+            .run_output_charge(0, locators, &std::iter::once(column), overhead)
+            .unwrap()
+        {
+            Some((charge, SideLayout::Ranges(_))) => Some(charge),
+            _ => None,
+        }
+    }
+
+    fn indexed_output_charge(
+        &self,
+        side: usize,
+        locators: &[RowLocator],
+        validity: Option<&BooleanBuffer>,
+        columns: &(impl Iterator<Item = usize> + Clone),
+        overhead: usize,
+    ) -> Result<usize> {
+        selected_rows(locators, validity)
+            .into_iter()
+            .try_fold(overhead, |charge, (run, rows)| {
+                let record = self
+                    .run(side, run)
+                    .payload_record()
+                    .expect("selected live ASOF payload");
+                columns
+                    .clone()
+                    .map(|column| {
+                        logical_array_indices_charge(
+                            record.column(column),
+                            rows.len(),
+                            rows.iter().copied(),
+                        )
+                    })
+                    .try_fold(charge, add_charge)
+            })
     }
 
     fn column_overhead(

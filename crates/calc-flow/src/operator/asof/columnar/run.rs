@@ -18,6 +18,7 @@ use datafusion::arrow::{
 };
 use std::{
     cmp::Ordering,
+    ops::Range,
     sync::{Arc, OnceLock},
 };
 
@@ -332,6 +333,11 @@ pub(super) fn logical_array_indices_charge(
         .saturating_add(count.div_ceil(8))
 }
 
+pub(super) fn logical_array_range_charge(array: &ArrayRef, rows: &Range<usize>) -> usize {
+    let values = ValueOffsets::from_array(array).map_or(0, |offsets| offsets.range_bytes(rows));
+    logical_array_indices_charge(array, rows.len(), std::iter::empty()).saturating_add(values)
+}
+
 pub(super) fn logical_null_charge(data_type: &DataType, rows: usize) -> usize {
     match data_type {
         DataType::Null => 0,
@@ -382,6 +388,15 @@ impl<'a> ValueOffsets<'a> {
             Self::Wide(offsets) => {
                 usize::try_from(offsets[row + 1] - offsets[row]).expect("nonnegative value length")
             }
+        }
+    }
+
+    fn range_bytes(&self, rows: &Range<usize>) -> usize {
+        match self {
+            Self::Narrow(offsets) => usize::try_from(offsets[rows.end] - offsets[rows.start])
+                .expect("nonnegative value length"),
+            Self::Wide(offsets) => usize::try_from(offsets[rows.end] - offsets[rows.start])
+                .expect("nonnegative value length"),
         }
     }
 }
