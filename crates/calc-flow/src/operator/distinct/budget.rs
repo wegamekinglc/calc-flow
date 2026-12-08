@@ -20,6 +20,16 @@ const ROLES: &[&str] = &[
     "late metric transaction",
 ];
 
+pub(super) fn exhausted(error: &CalcFlowError, name: &str) -> bool {
+    matches!(
+        error,
+        CalcFlowError::OperatorReason {
+            reason_code: crate::StreamingFailureReason::StateBudgetExceeded,
+            ..
+        }
+    ) || detail(error, name).is_some()
+}
+
 pub(super) fn detail(error: &CalcFlowError, node: &str) -> Option<String> {
     match error {
         CalcFlowError::InvalidArgument { field, message }

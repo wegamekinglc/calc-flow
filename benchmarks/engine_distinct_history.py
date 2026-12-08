@@ -16,7 +16,11 @@ class DistinctHistoryCase:
 
     def __init__(self, case: dict, _root: Path) -> None:
         rows = case["rows"]
-        values = [None if row % 17 == 0 else row % 64 for row in range(rows)]
+        distinct_from = case.get("distinct_from", rows)
+        values = [
+            None if row % 17 == 0 else (row if row >= distinct_from else row % 64)
+            for row in range(rows)
+        ]
         table = pa.table({"key": pa.array(values, type=pa.int64())})
         schema = pa.schema([pa.field("key", pa.int64())])
         source = cf.table_input("events", schema=schema)
@@ -26,7 +30,10 @@ class DistinctHistoryCase:
         )
         self.binding = cf.SourceBinding.from_arrow(
             table,
-            budget=cf.EdgeBudget(max_rows=case["source_batch_rows"], max_bytes=4096),
+            budget=cf.EdgeBudget(
+                max_rows=case["source_batch_rows"],
+                max_bytes=max(4096, 16 * case["source_batch_rows"]),
+            ),
         )
         self.config = cf.StreamRuntimeConfig(checkpointing=False)
         self.schema = schema

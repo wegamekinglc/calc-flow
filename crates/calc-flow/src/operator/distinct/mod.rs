@@ -48,6 +48,7 @@ struct StreamState {
     pool: Arc<dyn MemoryPool>,
     history: Vec<Arc<owned::OwnedBatch>>,
     packed: Option<owned::PackedTail>,
+    indexed: Option<Box<owned::IndexedHistory>>,
     accepted: usize,
     closed: bool,
     watermark: Option<EventTime>,
@@ -256,6 +257,7 @@ impl DistinctOperator {
                 pool,
                 history: vec![],
                 packed: None,
+                indexed: None,
                 accepted: 0,
                 closed: false,
                 watermark: None,
@@ -272,11 +274,15 @@ impl DistinctOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        let Some((combined, pool)) = self.close_input(context)? else {
+        context
+            .check_cancelled()
+            .and_then(|()| self.ensure_stream())?;
+        let state = self.stream.as_ref().unwrap();
+        if state.closed {
             return Ok(());
-        };
+        }
         let result = self
-            .finalize(&combined, pool, &|| context.check_cancelled())
+            .final_stream_result(state, &|| context.check_cancelled())
             .await?;
         validate_final(&result.batch, context.output_budget())?;
         context.check_cancelled()?;
@@ -285,21 +291,25 @@ impl DistinctOperator {
         state.closed = true;
         state.history = Vec::new();
         state.packed = None;
+        state.indexed = None;
         state.capture = None;
         Ok(())
     }
-    fn close_input(
-        &mut self,
-        context: &StreamOperatorContext<'_>,
-    ) -> Result<Option<(owned::OwnedBatch, Arc<dyn MemoryPool>)>> {
-        context.check_cancelled()?;
-        self.ensure_stream()?;
-        let state = self.stream.as_ref().unwrap();
-        if state.closed {
-            return Ok(None);
+    async fn final_stream_result(
+        &self,
+        state: &StreamState,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<owned::OwnedBatch> {
+        if let Some(indexed) = state.complete_index() {
+            return indexed.final_result(
+                &self.name,
+                self.output[0].schema().unwrap(),
+                &state.pool,
+                check,
+            );
         }
-        let combined = self.combine_history(state, &|| context.check_cancelled())?;
-        Ok(Some((combined, state.pool.clone())))
+        let combined = self.combine_history(state, check)?;
+        self.finalize(&combined, state.pool.clone(), check).await
     }
     fn combine_history(
         &self,
@@ -307,6 +317,9 @@ impl DistinctOperator {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<owned::OwnedBatch> {
         let schema = self.output[0].schema().unwrap();
+        if let Some(indexed) = &state.indexed {
+            return indexed.history(state.packed.as_ref(), schema, &state.pool, check);
+        }
         let Some(packed) = &state.packed else {
             return owned::combine(&state.history, schema, &self.columns, &state.pool, check);
         };
@@ -340,11 +353,97 @@ impl DistinctOperator {
     }
     fn admit_data(&mut self, raw: Batch, context: &StreamOperatorContext<'_>) -> Result<()> {
         let check = || context.check_cancelled();
+        if self
+            .stream
+            .as_ref()
+            .and_then(StreamState::complete_index)
+            .is_some()
+        {
+            return self.admit_indexed(raw, &check);
+        }
         if let Some(array) = self.singleton_column(&raw)? {
             let value = array.is_valid(0).then(|| array.value(0));
             return self.admit_singleton(value, raw.metadata(), &check);
         }
+        if self.try_start_index(&raw, &check)? {
+            return Ok(());
+        }
         self.admit_arrow(raw, &check)
+    }
+
+    #[inline(never)]
+    fn try_start_index(&mut self, raw: &Batch, check: &dyn Fn() -> Result<()>) -> Result<bool> {
+        let Some(key) = self.probe_index(raw)? else {
+            return Ok(false);
+        };
+        let accepted = self.accepted_rows(raw.num_rows())?;
+        self.ensure_stream()?;
+        let Some(candidate) = self.index_candidate(raw, key, check)? else {
+            return Ok(false);
+        };
+        let state = self.stream.as_mut().unwrap();
+        state.indexed = Some(Box::new(candidate));
+        state.accepted = accepted;
+        state.capture = None;
+        Ok(true)
+    }
+
+    fn probe_index(&self, raw: &Batch) -> Result<Option<usize>> {
+        let Some(key) = self.packed_key.filter(|_| {
+            raw.num_rows() >= owned::INDEX_PROBE_ROWS
+                && self
+                    .stream
+                    .as_ref()
+                    .is_none_or(|state| state.history.is_empty() && state.packed.is_none())
+        }) else {
+            return Ok(None);
+        };
+        owned::IndexedHistory::admitted_shape(raw, key).map(|admitted| admitted.then_some(key))
+    }
+
+    fn index_candidate(
+        &self,
+        raw: &Batch,
+        key: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<owned::IndexedHistory>> {
+        let pool = &self.stream.as_ref().unwrap().pool;
+        match owned::IndexedHistory::first(raw, key, pool, check) {
+            Err(error) if budget::exhausted(&error, &self.name) => Ok(None),
+            candidate => candidate,
+        }
+    }
+
+    fn admit_indexed(&mut self, raw: Batch, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let accepted = self.accepted_rows(raw.num_rows())?;
+        let key = self.packed_key.expect("indexed bounded Int64");
+        let state = self.stream.as_mut().unwrap();
+        let index = state.indexed.as_mut().unwrap();
+        match index.append(&raw, key, &state.pool, check) {
+            Ok(true) => {
+                state.accepted = accepted;
+                state.capture = None;
+                Ok(())
+            }
+            Ok(false) => self.escape_indexed(raw, check, None),
+            Err(error) if budget::exhausted(&error, &self.name) => {
+                self.escape_indexed(raw, check, Some(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn escape_indexed(
+        &mut self,
+        raw: Batch,
+        check: &dyn Fn() -> Result<()>,
+        index_budget_error: Option<crate::CalcFlowError>,
+    ) -> Result<()> {
+        if let Some(array) = self.singleton_column(&raw)? {
+            let value = array.is_valid(0).then(|| array.value(0));
+            return self.admit_singleton(value, raw.metadata(), check);
+        }
+        index_budget_error.map_or_else(|| self.admit_arrow(raw, check), Err)
     }
 
     fn singleton_column<'a>(&mut self, raw: &'a Batch) -> Result<Option<&'a Int64Array>> {
@@ -386,6 +485,7 @@ impl DistinctOperator {
         let state = self.stream.as_mut().unwrap();
         state.history = candidate.history;
         state.packed = None;
+        state.indexed = None;
         state.accepted = accepted;
         state.capture = None;
         Ok(())
@@ -417,17 +517,25 @@ struct HistoryAppend {
 }
 
 impl StreamState {
+    // A packed escape freezes the indexed prefix until the next Arrow append.
+    fn complete_index(&self) -> Option<&owned::IndexedHistory> {
+        self.indexed.as_deref().filter(|_| self.packed.is_none())
+    }
+
     fn prepare_history_append(
         &self,
         schema: &SchemaRef,
         copy: owned::OwnedBatch,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<HistoryAppend> {
-        let tail = self
-            .packed
-            .as_ref()
-            .map(|packed| packed.materialize(schema, &self.pool, check))
-            .transpose()?;
+        let tail = if let Some(indexed) = &self.indexed {
+            Some(indexed.history(self.packed.as_ref(), schema, &self.pool, check)?)
+        } else {
+            self.packed
+                .as_ref()
+                .map(|packed| packed.materialize(schema, &self.pool, check))
+                .transpose()?
+        };
         let capacity = owned::add(self.history.len(), 1 + usize::from(tail.is_some()))?;
         let reservation = history_candidate_lease(self, capacity)?;
         let mut history = Vec::with_capacity(capacity);

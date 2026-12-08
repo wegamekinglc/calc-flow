@@ -3,8 +3,8 @@
 `TableExpr.distinct(columns, spec=...)` and the explicit SQL macros
 `CF_DISTINCT_BOUNDED(alias, max_rows, max_bytes)` and
 `CF_DISTINCT_WINDOW(alias, time_column, start_micros, end_micros, max_rows, max_bytes)`
-declare one final, unordered relation. They share the Rust operator and DataFusion
-DISTINCT implementation. Ordinary SQL `SELECT DISTINCT` keeps its per-batch behavior.
+declare one final, unordered relation. They use the same native DISTINCT operator.
+Ordinary SQL `SELECT DISTINCT` keeps its per-batch behavior.
 
 Use `DistinctSpec.bounded_source(StateBudget(...))` for a source with an authoritative
 fixed finite cut. Streaming validates its descriptor before opening the source or
@@ -53,6 +53,17 @@ With one configured Tokio worker, bounded-source single-row `Int64` keys can
 accumulate in scalar buffers. The operator materializes those buffers as
 independent Arrow buffers at capture, finalization, or when it joins the packed
 suffix to earlier Arrow history.
+
+Bounded-source DISTINCT on a single `Int64` key can also store low-cardinality
+history as one byte per accepted row plus a dictionary of up to 128 non-null
+keys and a NULL marker. It considers this representation when the first
+batch has one Arrow record with at least 256 rows and at most
+85 distinct values in its first 256 rows. A result held entirely in the
+dictionary can emit its keys directly at EOF. When a batch exceeds dictionary
+capacity, the operator continues with owned Arrow history or the existing
+packed single-row path. Checkpoint capture expands the full history in input
+order, including repeated keys.
+
 `max_bytes` limits the node's **owned participating peak**: its declarations,
 retained history, replacement candidates, tracked query workspace, prepared output,
 IPC scratch and live checkpoint captures. Reservations precede those allocations.

@@ -286,6 +286,393 @@ async fn test_singleton_distinct_packs_duplicate_history_before_checkpoint() {
     );
 }
 
+#[tokio::test]
+async fn test_repeated_int64_batches_use_an_index_without_losing_checkpoint_rows() {
+    use crate::{
+        CancellationToken, DistinctOperator, DistinctSpec, EdgeCollector, Epoch, JsonMap,
+        OperatorMetadata, StateBudget, StreamJobContext, StreamOperator, StreamOperatorContext,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ignored", DataType::Boolean, false),
+        Field::new("key", DataType::Int64, true),
+    ]));
+    let operator = || {
+        DistinctOperator::new(
+            "indexed",
+            schema.clone(),
+            vec!["key".into()],
+            DistinctSpec::bounded_source(StateBudget::new(513, 128 << 20).unwrap()),
+        )
+        .unwrap()
+    };
+    let job = StreamJobContext::new(1, "indexed", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "indexed", None);
+    let mut op = operator();
+    let mut output = EdgeCollector::new(op.output_ports().to_vec());
+
+    let first = (0..256)
+        .map(|row| [None, Some(i64::MIN), Some(-1), Some(i64::MAX)][row % 4])
+        .collect::<Vec<_>>();
+    let second = (0..256)
+        .map(|row| [Some(i64::MAX), Some(7), None, Some(i64::MIN)][row % 4])
+        .collect::<Vec<_>>();
+    let latest =
+        BatchMetadata::new("tail", 3, JsonMap::from([("version".into(), 2.into())])).unwrap();
+
+    TARGET_ALLOCATIONS.with(|n| n.set(0));
+    for (values, metadata) in [
+        (first.as_slice(), BatchMetadata::default()),
+        (second.as_slice(), BatchMetadata::default()),
+        (&[][..], latest.clone()),
+    ] {
+        let raw = singleton_fixture_batch(&schema, values, metadata);
+        let source_column = Arc::downgrade(raw.table_payload().unwrap().batches()[0].column(1));
+        op.process_data("input", raw, &context, &mut output)
+            .await
+            .unwrap();
+        assert!(source_column.upgrade().is_none());
+    }
+    let ingress_targets = TARGET_ALLOCATIONS.with(Cell::get);
+    assert!(output.drain("output").is_empty());
+    let history = first.into_iter().chain(second).collect::<Vec<_>>();
+    let snapshot = op.checkpoint(Epoch::INITIAL).unwrap();
+    assert_singleton_checkpoint(&snapshot, &history, &latest);
+
+    let mut resumed = operator();
+    resumed.restore(&snapshot).unwrap();
+    resumed
+        .process_data(
+            "input",
+            singleton_fixture_batch(&schema, &[Some(11)], BatchMetadata::default()),
+            &context,
+            &mut output,
+        )
+        .await
+        .unwrap();
+    let rejected = resumed
+        .process_data(
+            "input",
+            singleton_fixture_batch(&schema, &[Some(11)], BatchMetadata::default()),
+            &context,
+            &mut output,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rejected,
+        crate::CalcFlowError::OperatorReason {
+            reason_code: crate::StreamingFailureReason::StateBudgetExceeded,
+            ..
+        }
+    ));
+    assert_singleton_result(
+        &mut resumed,
+        &context,
+        &mut output,
+        &[
+            None,
+            Some(i64::MIN),
+            Some(-1),
+            Some(7),
+            Some(11),
+            Some(i64::MAX),
+        ],
+    )
+    .await;
+
+    let small_output =
+        StreamOperatorContext::new(&job, "indexed", None).with_output_budget(crate::EdgeBudget {
+            max_rows: 4,
+            ..crate::EdgeBudget::default()
+        });
+    assert!(op.on_end(&small_output, &mut output).await.is_err());
+    assert!(output.drain("output").is_empty());
+    let after_rejection = op.checkpoint(Epoch::INITIAL).unwrap();
+    assert_eq!(after_rejection.segments, snapshot.segments);
+
+    TARGET_ALLOCATIONS.with(|n| n.set(0));
+    assert_singleton_result(
+        &mut op,
+        &context,
+        &mut output,
+        &[None, Some(i64::MIN), Some(-1), Some(7), Some(i64::MAX)],
+    )
+    .await;
+    let final_targets = TARGET_ALLOCATIONS.with(Cell::get);
+    op.on_end(&context, &mut output).await.unwrap();
+    assert!(output.drain("output").is_empty());
+    assert_eq!(
+        (ingress_targets, final_targets),
+        (0, 0),
+        "repeated Int64 keys still allocate Arrow normalization targets at ingress or EOF"
+    );
+}
+
+#[tokio::test]
+async fn test_indexed_distinct_rolls_back_growth_and_preserves_history_on_escape() {
+    use crate::{
+        CalcFlowError, CancellationToken, DistinctOperator, DistinctSpec, EdgeCollector, Epoch,
+        JsonMap, OperatorMetadata, StateBudget, StreamJobContext, StreamOperator,
+        StreamOperatorContext, StreamingFailureReason,
+    };
+
+    const MAX_BYTES: u64 = 128 << 20;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ignored", DataType::Boolean, false),
+        Field::new("key", DataType::Int64, true),
+    ]));
+    let mut op = DistinctOperator::new(
+        "indexed",
+        schema.clone(),
+        vec!["key".into()],
+        DistinctSpec::bounded_source(StateBudget::new(768, MAX_BYTES).unwrap()),
+    )
+    .unwrap();
+    let job = StreamJobContext::new(1, "indexed", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "indexed", None);
+    let mut output = EdgeCollector::new(op.output_ports().to_vec());
+    let prefix = vec![Some(-1); 256];
+    let metadata = BatchMetadata::default();
+    op.process_data(
+        "input",
+        singleton_fixture_batch(&schema, &prefix, metadata.clone()),
+        &context,
+        &mut output,
+    )
+    .await
+    .unwrap();
+
+    let original_charge = u64::try_from(op.pool.reserved()).unwrap();
+    op.pool.set_limit(Some(original_charge + 511)).unwrap();
+    let growth = singleton_fixture_batch(&schema, &[Some(-1)], metadata.clone());
+    assert!(matches!(
+        op.process_data("input", growth.clone(), &context, &mut output)
+            .await,
+        Err(CalcFlowError::OperatorReason {
+            reason_code: StreamingFailureReason::StateBudgetExceeded,
+            ..
+        })
+    ));
+    assert_eq!(op.stream.as_ref().unwrap().accepted, prefix.len());
+    assert_eq!(u64::try_from(op.pool.reserved()).unwrap(), original_charge);
+
+    op.pool.set_limit(Some(original_charge + 512)).unwrap();
+    op.process_data("input", growth, &context, &mut output)
+        .await
+        .unwrap();
+    op.pool.set_limit(Some(MAX_BYTES)).unwrap();
+
+    let checks = Cell::new(0);
+    let cancel_mid_batch = || {
+        let checked = checks.get();
+        checks.set(checked + 1);
+        if checked > 0 {
+            return Err(CalcFlowError::Cancelled {
+                run_id: "indexed".into(),
+            });
+        }
+        Ok(())
+    };
+    let raw = vec![None, Some(1)]
+        .into_iter()
+        .cycle()
+        .take(257)
+        .collect::<Vec<_>>();
+    let raw = singleton_fixture_batch(&schema, &raw, metadata.clone());
+    let state = op.stream.as_mut().unwrap();
+    let index = state.indexed.as_mut().unwrap();
+    assert!(matches!(
+        index.append(&raw, 1, &state.pool, &cancel_mid_batch),
+        Err(CalcFlowError::Cancelled { .. })
+    ));
+    let prefix = vec![Some(-1); 257];
+    let snapshot = op.checkpoint(Epoch::INITIAL).unwrap();
+    assert_singleton_checkpoint(&snapshot, &prefix, &metadata);
+
+    let escape = (0..128).map(Some).collect::<Vec<_>>();
+    let raw = singleton_fixture_batch(&schema, &escape, metadata.clone());
+    op.process_data("input", raw, &context, &mut output)
+        .await
+        .unwrap();
+    assert!(op.stream.as_ref().unwrap().indexed.is_none());
+    let history = prefix
+        .into_iter()
+        .chain(escape.iter().copied())
+        .collect::<Vec<_>>();
+    let snapshot = op.checkpoint(Epoch::INITIAL).unwrap();
+    assert_singleton_checkpoint(&snapshot, &history, &metadata);
+
+    let expected = std::iter::once(Some(-1)).chain(escape).collect::<Vec<_>>();
+    assert_singleton_result(&mut op, &context, &mut output, &expected).await;
+}
+
+#[tokio::test]
+async fn test_indexed_distinct_escape_preserves_singleton_byte_admission() {
+    use crate::{
+        CancellationToken, DistinctOperator, DistinctSpec, EdgeCollector, Epoch, JsonMap,
+        OperatorMetadata, StateBudget, StreamJobContext, StreamOperator, StreamOperatorContext,
+    };
+
+    const HIGH_BUDGET: u64 = 128 << 20;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ignored", DataType::Boolean, false),
+        Field::new("key", DataType::Int64, true),
+    ]));
+    let operator = |budget| {
+        DistinctOperator::new(
+            "escape",
+            schema.clone(),
+            vec!["key".into()],
+            DistinctSpec::bounded_source(StateBudget::new(385, budget).unwrap()),
+        )
+        .unwrap()
+    };
+    let job = StreamJobContext::new(1, "escape", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "escape", None);
+    let metadata = BatchMetadata::default();
+    let mut prefix = vec![Some(0); 256];
+    prefix.extend((1..128).map(Some));
+    prefix.push(Some(0));
+    let first = singleton_fixture_batch(&schema, &prefix, metadata.clone());
+    let singleton = singleton_fixture_batch(&schema, &[Some(128)], metadata.clone());
+
+    let mut probe = operator(HIGH_BUDGET);
+    let mut output = EdgeCollector::new(probe.output_ports().to_vec());
+    let key = probe.packed_key.take();
+    probe
+        .process_data("input", first.clone(), &context, &mut output)
+        .await
+        .unwrap();
+    probe.packed_key = key;
+    let first_peak = probe.pool.take_peak();
+    probe
+        .process_data("input", singleton.clone(), &context, &mut output)
+        .await
+        .unwrap();
+    let exact = probe.pool.take_peak();
+    assert!(probe.stream.as_ref().unwrap().packed.is_some());
+    assert!(first_peak < exact);
+    drop(probe);
+    let exact = u64::try_from(exact).unwrap();
+
+    let mut legacy = operator(exact);
+    let mut indexed = operator(exact);
+    let key = legacy.packed_key.take();
+    legacy
+        .process_data("input", first.clone(), &context, &mut output)
+        .await
+        .unwrap();
+    legacy.packed_key = key;
+    indexed
+        .process_data("input", first, &context, &mut output)
+        .await
+        .unwrap();
+    assert!(indexed.stream.as_ref().unwrap().indexed.is_some());
+
+    legacy
+        .process_data("input", singleton.clone(), &context, &mut output)
+        .await
+        .unwrap();
+    assert!(legacy.stream.as_ref().unwrap().packed.is_some());
+    let admitted = indexed
+        .process_data("input", singleton, &context, &mut output)
+        .await;
+    assert!(output.drain("output").is_empty());
+
+    prefix.push(Some(128));
+    let expected = (0..=128).map(Some).collect::<Vec<_>>();
+    legacy.pool.set_limit(Some(HIGH_BUDGET)).unwrap();
+    legacy.pool.take_peak();
+    let snapshot = legacy.checkpoint(Epoch::INITIAL).unwrap();
+    assert_singleton_checkpoint(&snapshot, &prefix, &metadata);
+    assert_singleton_result(&mut legacy, &context, &mut output, &expected).await;
+    let legacy_final_peak = u64::try_from(legacy.pool.take_peak()).unwrap();
+
+    assert!(
+        admitted.is_ok(),
+        "indexed history rejected a legacy singleton at its inclusive {exact}-byte budget: {admitted:?}"
+    );
+    let state = indexed.stream.as_ref().unwrap();
+    assert!(state.indexed.is_some() && state.packed.is_some());
+    indexed.pool.set_limit(Some(legacy_final_peak)).unwrap();
+    let snapshot = indexed.checkpoint(Epoch::INITIAL).unwrap();
+    assert_singleton_checkpoint(&snapshot, &prefix, &metadata);
+    assert_singleton_result(&mut indexed, &context, &mut output, &expected).await;
+}
+
+#[tokio::test]
+async fn test_indexed_distinct_merges_a_packed_suffix_before_arrow_admission() {
+    use crate::{
+        CancellationToken, DistinctOperator, DistinctSpec, EdgeCollector, Epoch, JsonMap,
+        OperatorMetadata, StateBudget, StreamJobContext, StreamOperator, StreamOperatorContext,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ignored", DataType::Boolean, false),
+        Field::new("key", DataType::Int64, true),
+    ]));
+    let mut op = DistinctOperator::new(
+        "escape",
+        schema.clone(),
+        vec!["key".into()],
+        DistinctSpec::bounded_source(StateBudget::new(400, 128 << 20).unwrap()),
+    )
+    .unwrap();
+    let job = StreamJobContext::new(1, "escape", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "escape", None);
+    let mut output = EdgeCollector::new(op.output_ports().to_vec());
+
+    let mut history = vec![Some(0); 256];
+    history.extend((1..128).map(Some));
+    let prefix = singleton_fixture_batch(&schema, &history, BatchMetadata::default());
+    op.process_data("input", prefix, &context, &mut output)
+        .await
+        .unwrap();
+
+    let metadata = |sequence: u64, stage: i64| {
+        BatchMetadata::new(
+            "escape",
+            sequence,
+            JsonMap::from([("stage".into(), stage.into())]),
+        )
+        .unwrap()
+    };
+    for (value, sequence) in [(Some(128), 1), (None, 2)] {
+        let packed = singleton_fixture_batch(&schema, &[value], metadata(sequence, 1_i64));
+        op.process_data("input", packed, &context, &mut output)
+            .await
+            .unwrap();
+        history.push(value);
+    }
+    let state = op.stream.as_ref().unwrap();
+    assert!(state.indexed.is_some() && state.packed.is_some());
+    let before = op.checkpoint(Epoch::INITIAL).unwrap();
+    assert_eq!(
+        assert_singleton_checkpoint(&before, &history, &metadata(2, 1_i64)),
+        1
+    );
+
+    let values = [Some(129), None];
+    let incoming = singleton_fixture_batch(&schema, &values, metadata(3, 2_i64));
+    op.process_data("input", incoming, &context, &mut output)
+        .await
+        .unwrap();
+    history.extend(values);
+    let state = op.stream.as_ref().unwrap();
+    assert!(state.indexed.is_none() && state.packed.is_none());
+    let after = op.checkpoint(Epoch::INITIAL).unwrap();
+    assert_eq!(
+        assert_singleton_checkpoint(&after, &history, &metadata(3, 2_i64)),
+        2
+    );
+
+    let expected = std::iter::once(None)
+        .chain((0..=129).map(Some))
+        .collect::<Vec<_>>();
+    assert_singleton_result(&mut op, &context, &mut output, &expected).await;
+}
+
 async fn assert_singleton_result(
     op: &mut crate::DistinctOperator,
     context: &crate::StreamOperatorContext<'_>,
