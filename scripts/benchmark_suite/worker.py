@@ -110,6 +110,10 @@ def _create_case(case: dict, root: Path):
             from benchmarks.sparse_changelog import SparseChangelogCase
 
             factory = SparseChangelogCase
+        case "sql-snapshot-charge":
+            from benchmarks.engine_sql_snapshot_charge import SqlSnapshotChargeCase
+
+            factory = SqlSnapshotChargeCase
         case "join-asof-acceptance":
             from benchmarks.join_asof_acceptance import AcceptanceEngineCase
 
