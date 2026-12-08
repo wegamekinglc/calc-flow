@@ -21,6 +21,7 @@ pub struct StreamJobContext {
     deadline_clock: Option<watch::Receiver<DateTime<Utc>>>,
     cancellation: CancellationToken,
     checkpointing: bool,
+    window_key_sharding: bool,
     checkpoint_budget: crate::state::v4::V4InflightBudget,
     static_inputs: Arc<BTreeMap<String, Batch>>,
     native_statics: Option<Arc<crate::array::NativeScope>>,
@@ -109,6 +110,7 @@ impl StreamJobContext {
             deadline_clock: None,
             cancellation,
             checkpointing: true,
+            window_key_sharding: false,
             checkpoint_budget: crate::state::v4::V4InflightBudget::default(),
             static_inputs: Arc::new(BTreeMap::new()),
             native_statics: None,
@@ -259,6 +261,15 @@ impl StreamJobContext {
     pub(crate) const fn with_checkpointing(mut self, checkpointing: bool) -> Self {
         self.checkpointing = checkpointing;
         self
+    }
+
+    pub(crate) const fn with_window_key_sharding(mut self, window_key_sharding: bool) -> Self {
+        self.window_key_sharding = window_key_sharding;
+        self
+    }
+
+    pub(crate) const fn window_key_sharding(&self) -> bool {
+        self.window_key_sharding
     }
 
     pub(crate) fn with_checkpoint_inflight_limit(mut self, limit: u64) -> Self {

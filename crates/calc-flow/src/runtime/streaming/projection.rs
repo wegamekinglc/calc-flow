@@ -887,7 +887,7 @@ fn preflight_failure_fields(
         );
     }
     if let CalcFlowError::InvalidArgument { field, message } = error {
-        return invalid_argument_failure_fields(field, message);
+        return preflight_invalid_argument_failure_fields(field, message);
     }
     if let CalcFlowError::OperatorReason { node_id, .. } = error {
         return operator_failure_fields(
@@ -957,6 +957,35 @@ fn distinct_source_failure<'a>(field: &'a str, message: &str) -> Option<(&'a str
         _ => return None,
     };
     Some((source, detail))
+}
+
+fn preflight_invalid_argument_failure_fields(
+    field: &str,
+    message: &str,
+) -> (
+    StreamingErrorCategory,
+    String,
+    Option<ComponentKind>,
+    Option<String>,
+) {
+    if field == "window_key_sharding"
+        && matches!(
+            message,
+            "requires disabled checkpoints"
+                | "requires one source, one sink, and disabled checkpoints"
+                | "requires exactly one Window"
+                | "requires one ordinary sink and a linear Window path with optional identity ingress and exact terminal projection"
+                | "requires tumbling Window with one Utf8 group and one Float64 SUM"
+        )
+    {
+        return (
+            StreamingErrorCategory::Validation,
+            format!("{field}: {message}"),
+            Some(ComponentKind::Job),
+            None,
+        );
+    }
+    invalid_argument_failure_fields(field, message)
 }
 
 fn invalid_argument_failure_fields(

@@ -468,6 +468,7 @@ pub(crate) struct ValidatedOrdinarySink {
 pub(crate) struct ValidatedContinuousJob {
     pub(crate) context: StreamJobContext,
     pub(crate) plan: StreamRuntimePlanParts,
+    pub(crate) morsel_worker_limit: Option<usize>,
     pub(crate) sources: BTreeMap<String, SourceBinding>,
     pub(crate) sinks: BTreeMap<String, Vec<ValidatedOrdinarySink>>,
     pub(crate) progress: PreparedStreamJob,
@@ -496,10 +497,8 @@ pub(crate) fn preflight_job(spec: ContinuousJobSpec) -> Result<ValidatedContinuo
         delivery_mode,
         static_inputs,
     } = spec;
-    let plan = plan.into_runtime_parts(edge_budget)?;
-    validate_runtime_id(&plan.name, "plan.name")?;
-    validate_context_fingerprint(&context, &plan)?;
-    validate_runtime_topology(&plan)?;
+    let mut plan = plan.into_runtime_parts(edge_budget)?;
+    let window_partitioning = validate_job_plan(&plan, &context, &sinks)?;
     let (validated_sources, progress) = validate_sources(&plan, sources)?;
     asof::validate_progress(&plan, &progress)?;
     {
@@ -511,10 +510,12 @@ pub(crate) fn preflight_job(spec: ContinuousJobSpec) -> Result<ValidatedContinuo
     validate_state_owner_ids(&plan, &validated_sinks)?;
     let delivery_proofs =
         validate_delivery_requirements(&plan, &validated_sources, &validated_sinks)?;
+    let morsel_worker_limit = window_partitioning.and_then(|window| window.activate(&mut plan));
 
     Ok(ValidatedContinuousJob {
         context,
         plan,
+        morsel_worker_limit,
         sources: validated_sources,
         sinks: validated_sinks,
         progress,
@@ -522,6 +523,21 @@ pub(crate) fn preflight_job(spec: ContinuousJobSpec) -> Result<ValidatedContinuo
         delivery_proofs,
         static_inputs,
     })
+}
+
+fn validate_job_plan(
+    plan: &StreamRuntimePlanParts,
+    context: &StreamJobContext,
+    sinks: &[NamedSinkBinding],
+) -> Result<Option<crate::operator::PreparedWindowPartitioning>> {
+    validate_runtime_id(&plan.name, "plan.name")?;
+    validate_context_fingerprint(context, plan)?;
+    validate_runtime_topology(plan)?;
+    crate::operator::configure_window_partitioning(
+        plan,
+        context,
+        matches!(sinks, [sink] if sink.binding.is_ordinary()),
+    )
 }
 
 fn validate_state_owner_ids(
@@ -1380,6 +1396,83 @@ mod tests {
             delivery_mode: M2DeliveryMode::ProcessLocalOrdered,
             static_inputs: crate::static_input::PreparedStaticInputs::default(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_window_sharding_selects_private_physical_operator_only_when_requested() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use datafusion::arrow::datatypes::TimeUnit;
+
+        use crate::{
+            AggregateFunction, WindowAggregateOperator, WindowSpec,
+            continuous::window_sharding_tests::WINDOW_SHARD_WORK, pipeline::CompiledStreamOperator,
+        };
+
+        let build_spec = |enable_sharding| {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+                Field::new("entity", DataType::Utf8, true),
+                Field::new("value", DataType::Float64, true),
+            ]));
+            let window_spec = WindowSpec::tumbling("ts", Duration::from_micros(10))
+                .unwrap()
+                .group_by(["entity"])
+                .unwrap()
+                .aggregate(AggregateFunction::Sum, "value", "total")
+                .unwrap();
+            let plan = PipelineBuilder::new("window-preflight")
+                .unwrap()
+                .add_node(
+                    "window",
+                    WindowAggregateOperator::new("window", schema, window_spec).unwrap(),
+                )
+                .unwrap()
+                .compile_stream(
+                    &UdfRegistry::new().snapshot(),
+                    &StreamRequirements::default(),
+                )
+                .unwrap();
+            let opened = Arc::new(AtomicBool::new(false));
+            let sources = vec![named_source(
+                plan.source_binding_ids()[0],
+                SourceCapabilities {
+                    replayable: false,
+                    max_batch_rows: 1,
+                    max_batch_bytes: 1,
+                },
+                &opened,
+            )];
+            let sinks = vec![named_sink(plan.sink_binding_ids()[0], "sink", &opened)];
+            let mut spec = preflight_spec(plan, sources, sinks);
+            spec.context = spec
+                .context
+                .with_checkpointing(false)
+                .with_window_key_sharding(enable_sharding);
+            spec
+        };
+
+        let serial = preflight_job(build_spec(false)).unwrap();
+        assert!(matches!(
+            serial.plan.nodes[0].operator,
+            CompiledStreamOperator::Window(_)
+        ));
+        assert_eq!(serial.morsel_worker_limit, None);
+
+        let work = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+        let parallel = WINDOW_SHARD_WORK
+            .scope(work, async { preflight_job(build_spec(true)).unwrap() })
+            .await;
+        assert!(matches!(
+            parallel.plan.nodes[0].operator,
+            CompiledStreamOperator::External(_)
+        ));
+        assert_eq!(parallel.morsel_worker_limit, Some(4));
+        assert_eq!(parallel.plan.fingerprint, serial.plan.fingerprint);
+        assert_eq!(
+            parallel.plan.nodes[0].operator_id,
+            serial.plan.nodes[0].operator_id
+        );
     }
 
     fn preflight_error(spec: ContinuousJobSpec) -> CalcFlowError {

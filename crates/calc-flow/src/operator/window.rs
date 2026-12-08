@@ -44,6 +44,9 @@ use crate::runtime::streaming::morsel_pool::{
     ManagedMorsel, MorselCost, MorselLease, execute_managed,
 };
 
+mod partitioned;
+pub(crate) use partitioned::{PreparedWindowPartitioning, configure_window_partitioning};
+
 /// Maximum number of concrete hopping-window assignments for one input row.
 pub const MAX_WINDOW_OVERLAP: u64 = 1_024;
 
@@ -1414,6 +1417,11 @@ impl WindowAggregateOperator {
     /// Finds or creates the batch scratch slot for one assignment in the
     /// columnar fast path, seeding its accumulator columns from live state.
     /// Only keys new to state are charged, at creation.
+    #[expect(
+        clippy::inline_always,
+        reason = "the sharded caller otherwise forces an outlined call per serial input row"
+    )]
+    #[inline(always)]
     fn slot_index_columnar(
         &self,
         scratch: &mut BatchScratch<'_>,

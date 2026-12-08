@@ -88,6 +88,7 @@ pub(crate) use stream::{
     LateMetricDelta, LateMetricSink, PreparedLateMetrics, accumulate_late_metrics,
 };
 pub(crate) use window::WINDOW_STATE_LAYOUT_VERSION;
+pub(crate) use window::{PreparedWindowPartitioning, configure_window_partitioning};
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
