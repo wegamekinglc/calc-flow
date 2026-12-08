@@ -34,8 +34,7 @@ def _batch_and_oracle(case: dict) -> tuple[pa.Table, pa.Table, tuple[pa.Table, .
             opening * history_repeats,
             changed,
             missing,
-            history_repeats,
-            epoch * update_repeats,
+            (history_repeats, epoch * update_repeats),
         )
         for epoch in range(case["updates"] + 1)
     )
@@ -56,7 +55,8 @@ def _input(ids, values, missing, arrow_type, repeats: int) -> pa.Table:
     )
 
 
-def _snapshot(keys, opening, changed, missing, history: int, updates: int) -> pa.Table:
+def _snapshot(keys, opening, changed, missing, counts: tuple[int, int]) -> pa.Table:
+    history, updates = counts
     touched = len(changed)
     totals = opening.copy()
     totals[:touched] += changed * updates
