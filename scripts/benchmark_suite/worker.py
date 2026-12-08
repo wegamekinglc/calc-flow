@@ -125,6 +125,12 @@ def _create_case(case: dict, root: Path):
 
 def _diagnostic_factory(family: str):
     match family:
+        case "window-managed-sharding":
+            from benchmarks.engine_window_managed_sharding import (
+                ManagedWindowShardingCase,
+            )
+
+            return ManagedWindowShardingCase
         case "order-topk":
             from benchmarks.engine_order_topk import OrderTopKCase
 

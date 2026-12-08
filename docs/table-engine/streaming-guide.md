@@ -1338,8 +1338,8 @@ exact extrema, retirement, atomic rejection, and checkpoint details.
 
 ### Opt in to Window key sharding
 
-An explicit runner with checkpoints disabled can opt in to four-way Window
-key sharding. The graph must connect one source to a tumbling Window with one
+An explicit runner can opt in to four-way Window key sharding. The graph
+must connect one source to a tumbling Window with one
 Utf8 group key and one Float64 SUM, then to one ordinary sink. The source may
 use the identity projection inserted by symbolic lowering. An exact column
 projection may sit between the Window and the sink.
@@ -1354,8 +1354,8 @@ runner = cf.StreamingRunner(
 )
 ```
 
-Rust callers use `StreamingRunner::without_checkpoints(...)?` followed by
-`.with_window_key_sharding()?`. The runner uses a dedicated pool of four
+Rust callers add `.with_window_key_sharding()?` to their runner. The runner
+uses a dedicated pool of four
 native workers when it has the CPU and memory capacity and receives a single
 Arrow record batch of at least 262,144 rows. The keys must be null-free and
 every complete 512-row key block must match the first. Every lane must receive
@@ -1363,6 +1363,14 @@ data, and the busiest lane may own up to half the rows. The first nonempty
 batch that cannot use this path selects serial execution for the rest of the
 job. The Window orders closed rows by start, end, and encoded group key and
 assigns one output sequence for the job.
+
+Managed runners can use the same option with configured checkpoint storage.
+Each sharded cut writes the Window's live rows in the existing checkpoint
+format. When live state would exceed the sharded encoder's worker limit, the
+runner switches to serial execution and keeps the pending checkpoint changes.
+A switch with no live windows clears the prior snapshot inventory. An existing
+checkpoint that exceeds the sharded restore workspace is restored through the
+serial path. The setting does not change the project document.
 
 ## Sink contract
 

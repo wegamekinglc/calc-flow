@@ -1294,11 +1294,9 @@ def _runner_checkpoints(
     return checkpoints
 
 
-def _validate_window_key_sharding(enabled: bool, checkpointing: bool | None) -> None:
+def _validate_window_key_sharding(enabled: bool) -> None:
     if type(enabled) is not bool:
         raise TypeError("window_key_sharding must be a bool")
-    if enabled and checkpointing is not False:
-        raise ValueError("window_key_sharding requires disabled checkpoints")
 
 
 class StreamingRunner:
@@ -1308,8 +1306,8 @@ class StreamingRunner:
     require managed checkpoint storage and disabled jobs require
     ``checkpoints=None``. Mode is fixed for the job's lifetime.
 
-    Set ``window_key_sharding=True`` on a checkpoint-disabled runner for a
-    supported keyed tumbling Window. Qualifying batches use four lanes.
+    Set ``window_key_sharding=True`` for a supported keyed tumbling Window.
+    Qualifying batches use four lanes and share the serial Window checkpoint format.
     """
 
     __slots__ = ("_inner", "__weakref__")
@@ -1367,9 +1365,7 @@ class StreamingRunner:
         if not isinstance(sinks, Mapping):
             raise TypeError("sinks must be a mapping of sink bindings")
         selected_config = _resolved_config(config, True)
-        _validate_window_key_sharding(
-            window_key_sharding, selected_config.checkpointing
-        )
+        _validate_window_key_sharding(window_key_sharding)
         native_config = selected_config._native()
         checkpoints = _runner_checkpoints(
             checkpoints, directory, selected_config.checkpointing

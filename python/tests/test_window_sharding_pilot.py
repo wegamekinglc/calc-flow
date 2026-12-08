@@ -70,21 +70,10 @@ class _Sink:
         self.events.append("sink.close")
 
 
-def test_window_sharding_pilot_rejects_managed_checkpoints(tmp_path: Path) -> None:
-    plan = PipelineBuilder("sharding").expression("select", "v = a").compile_stream()
-    with pytest.raises(
-        ValueError, match="window_key_sharding requires disabled checkpoints"
-    ):
-        StreamingRunner(
-            plan,
-            {},
-            {},
-            ManagedCheckpointRuntime(tmp_path),
-            window_key_sharding=True,
-        )
-
-
-def test_window_sharding_pilot_rejects_topology_before_connector_callbacks() -> None:
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_window_sharding_pilot_rejects_topology_before_connector_callbacks(
+    tmp_path: Path, checkpointing: bool
+) -> None:
     plan = PipelineBuilder("unsupported").expression("select", "v = a").compile_stream()
     events: list[str] = []
     (binding,) = plan.source_binding_ids
@@ -93,7 +82,8 @@ def test_window_sharding_pilot_rejects_topology_before_connector_callbacks() -> 
         plan,
         {binding: SourceBinding(_Source(pa.table({"a": [1]}), events))},
         {output: [SinkBinding.ordinary("sink", _Sink(events))]},
-        config=StreamRuntimeConfig(checkpointing=False),
+        checkpoints=ManagedCheckpointRuntime(tmp_path) if checkpointing else None,
+        config=StreamRuntimeConfig(checkpointing=checkpointing),
         window_key_sharding=True,
     )
     with pytest.raises(StreamingRuntimeError, match="requires exactly one Window"):
