@@ -4271,7 +4271,7 @@ async fn run_operator_entry_inner(
 
 struct EntryTransportLayout {
     pipeline: bool,
-    chain: Option<expression_chain::ExpressionChain>,
+    chain: Option<ExpressionChain>,
     layout: BTreeMap<String, operator_fusion::FusionProof>,
     channels: RuntimeChannels,
 }
@@ -4290,12 +4290,12 @@ async fn prepare_entry_transport(
         tokio::select! {
             biased;
             () = core.launch_cancel.cancelled() => return Err(EntryFailure::Cancelled),
-            chain = expression_chain::ExpressionChain::prepare(plan, context, restores) => chain,
+            chain = ExpressionChain::prepare(plan, context, restores) => chain,
         }
     } else {
         None
     };
-    let direct_chain = matches!(&chain, Some(expression_chain::ExpressionChain::Direct(_)));
+    let direct_chain = matches!(&chain, Some(ExpressionChain::Direct(_)));
     let layout = if pipeline || direct_chain {
         BTreeMap::new()
     } else {
@@ -4370,7 +4370,7 @@ async fn prepare_entry_nodes(
     binding_id: Option<String>,
     pipeline: bool,
     layout: BTreeMap<String, operator_fusion::FusionProof>,
-    chain: Option<expression_chain::ExpressionChain>,
+    chain: Option<ExpressionChain>,
     registration: &mut OperatorRegistration<'_>,
 ) -> Result<BTreeMap<String, super::SharedInlinePipeline>, EntryFailure> {
     if pipeline {
