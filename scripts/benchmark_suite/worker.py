@@ -125,6 +125,10 @@ def _create_case(case: dict, root: Path):
 
 def _diagnostic_factory(family: str):
     match family:
+        case "grouped-avg":
+            from benchmarks.engine_grouped_avg import GroupedAverageCase
+
+            return GroupedAverageCase
         case "window-managed-sharding":
             from benchmarks.engine_window_managed_sharding import (
                 ManagedWindowShardingCase,
@@ -139,18 +143,18 @@ def _diagnostic_factory(family: str):
             from benchmarks.engine_rolling_paged import RollingPagedCase
 
             return RollingPagedCase
-        case "engine-diagnostic":
-            from benchmarks.performance_diagnostics import EngineDiagnosticCase
+        case "engine-diagnostic" | "sql-diagnostic" | "native-diagnostic":
+            from benchmarks.performance_diagnostics import (
+                EngineDiagnosticCase,
+                NativeDiagnosticCase,
+                SqlDiagnosticCase,
+            )
 
-            return EngineDiagnosticCase
-        case "sql-diagnostic":
-            from benchmarks.performance_diagnostics import SqlDiagnosticCase
-
-            return SqlDiagnosticCase
-        case "native-diagnostic":
-            from benchmarks.performance_diagnostics import NativeDiagnosticCase
-
-            return NativeDiagnosticCase
+            return {
+                "engine-diagnostic": EngineDiagnosticCase,
+                "sql-diagnostic": SqlDiagnosticCase,
+                "native-diagnostic": NativeDiagnosticCase,
+            }[family]
         case _:
             raise ValueError("unsupported benchmark family")
 
