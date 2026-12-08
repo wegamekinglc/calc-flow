@@ -256,6 +256,7 @@ impl DistinctOperator {
         let state = self.stream.as_mut().unwrap();
         state.history = candidate.history;
         state.packed = None;
+        state.indexed = None;
         state.accepted = candidate.control.accepted_rows;
         state.closed = candidate.control.closed;
         state.watermark = candidate.control.last_watermark;

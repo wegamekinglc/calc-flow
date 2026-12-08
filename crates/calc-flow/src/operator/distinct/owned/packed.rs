@@ -20,24 +20,37 @@ pub(in crate::operator::distinct) struct PackedTail {
     metadata: PackedMetadata,
 }
 
-struct PackedMetadata {
-    envelope: BatchMetadata,
+pub(super) struct PackedMetadata {
+    pub(super) envelope: BatchMetadata,
     _lease: MemoryReservation,
 }
 
 impl PackedMetadata {
-    fn capture(raw: &BatchMetadata, pool: &Arc<dyn MemoryPool>) -> Result<Self> {
+    pub(super) fn capture(raw: &BatchMetadata, pool: &Arc<dyn MemoryPool>) -> Result<Self> {
         let lease = reserve_copy_metadata(raw, pool)?;
         Ok(Self {
             envelope: copy_metadata(raw)?,
             _lease: lease,
         })
     }
-    fn replacement(&self, raw: &BatchMetadata, pool: &Arc<dyn MemoryPool>) -> Result<Option<Self>> {
+    pub(super) fn replacement(
+        &self,
+        raw: &BatchMetadata,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<Self>> {
         let reuse = self.envelope.source() == raw.source()
             && self.envelope.attributes().is_empty()
             && raw.attributes().is_empty();
         (!reuse).then(|| Self::capture(raw, pool)).transpose()
+    }
+
+    #[inline]
+    pub(super) fn install(&mut self, replacement: Option<Self>, raw: &BatchMetadata) {
+        if let Some(replacement) = replacement {
+            *self = replacement;
+        } else {
+            self.envelope = self.envelope.with_sequence(raw.sequence());
+        }
     }
 }
 
@@ -75,13 +88,13 @@ impl PackedTail {
             self.rows = rows;
             self.rows_lease = lease;
         }
-        if let Some(replacement) = replacement_metadata {
-            self.metadata = replacement;
-        } else {
-            self.metadata.envelope = self.metadata.envelope.with_sequence(metadata.sequence());
-        }
+        self.metadata.install(replacement_metadata, metadata);
         self.rows.push(value);
         Ok(())
+    }
+
+    pub(super) fn history_parts(&self) -> (&[Option<i64>], &BatchMetadata) {
+        (&self.rows, &self.metadata.envelope)
     }
 
     pub(in crate::operator::distinct) fn materialize(
@@ -131,7 +144,11 @@ impl PackedTail {
     }
 }
 
-fn materialization_bound(schema: &SchemaRef, len: usize, has_null: bool) -> Result<usize> {
+pub(super) fn materialization_bound(
+    schema: &SchemaRef,
+    len: usize,
+    has_null: bool,
+) -> Result<usize> {
     let schema_bytes = super::column_schema_bound(std::iter::once(Ok(schema.field(0))))?;
     let descriptors = add(
         schema_bytes,

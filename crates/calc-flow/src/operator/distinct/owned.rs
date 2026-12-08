@@ -18,7 +18,9 @@ use datafusion::{
 };
 use std::{collections::BTreeSet, sync::Arc};
 
+mod indexed;
 mod packed;
+pub(super) use indexed::{INDEX_PROBE_ROWS, IndexedHistory};
 pub(super) use packed::PackedTail;
 
 #[cfg(test)]
