@@ -11,12 +11,56 @@ use datafusion::arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use std::{collections::HashMap, convert::AsRef};
+use std::{collections::HashMap, convert::AsRef, ops::Range};
+
+// Each partial run adds a temporary sliced Arrow array per projected column.
+const MIN_CONCAT_RUN_ROWS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static INDEXED_OUTPUT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 enum SideLayout<'a> {
     Unused,
     Complete(Vec<&'a RecordBatch>),
+    Ranges(Vec<RunRange<'a>>),
     Indexed { has_unmatched: bool },
+}
+
+struct RunRange<'a> {
+    record: &'a RecordBatch,
+    rows: Range<usize>,
+}
+
+fn has_minimum_run_span(first: &RowLocator, last: &RowLocator) -> bool {
+    last.run == first.run
+        && (last.row as usize).checked_sub(first.row as usize) == Some(MIN_CONCAT_RUN_ROWS - 1)
+}
+
+fn can_concat_ranges(rows: &[RowLocator]) -> bool {
+    let [first, .., last] = rows else {
+        return false;
+    };
+    let Some(tail) = rows.len().checked_sub(MIN_CONCAT_RUN_ROWS) else {
+        return false;
+    };
+    first.run < last.run && has_minimum_run_span(&rows[tail], last)
+}
+
+fn contiguous_ordinals(first: &RowLocator, rest: &[RowLocator]) -> Option<Range<usize>> {
+    let start = first.row as usize;
+    let mut end = start + 1;
+    for next in rest {
+        if next.run > first.run {
+            break;
+        }
+        if next.run < first.run || next.row as usize != end {
+            return None;
+        }
+        end += 1;
+    }
+    Some(start..end)
 }
 
 pub(in crate::operator::asof) struct OutputPlan<'a> {
@@ -35,6 +79,7 @@ enum SideSources<'a> {
     AllNull,
     CompleteRecord(&'a RecordBatch),
     CompleteRuns(Vec<&'a RecordBatch>),
+    Ranges(Vec<RunRange<'a>>),
     Take {
         record: &'a RecordBatch,
         indices: UInt32Array,
@@ -101,6 +146,7 @@ impl<'a> SideLayout<'a> {
         match self {
             Self::Unused => SideSources::AllNull,
             Self::Complete(records) => SideSources::CompleteRuns(records),
+            Self::Ranges(ranges) => SideSources::Ranges(ranges),
             Self::Indexed { has_unmatched } => {
                 state.indexed_sources(side, locators, validity.filter(|_| has_unmatched))
             }
@@ -152,6 +198,8 @@ impl ColumnarState {
         locators: &[RowLocator],
         nulls: Option<&BooleanBuffer>,
     ) -> SideSources<'_> {
+        #[cfg(test)]
+        INDEXED_OUTPUT_ROWS.set(INDEXED_OUTPUT_ROWS.get() + locators.len());
         let mut by_run = HashMap::new();
         let mut runs = Vec::new();
         for (index, locator) in locators.iter().copied().enumerate() {
@@ -197,15 +245,27 @@ impl ColumnarState {
         }
     }
 
+    fn complete_run_payload(
+        &self,
+        side: usize,
+        first: &RowLocator,
+        previous: Option<u64>,
+    ) -> Option<&RecordBatch> {
+        if first.row != 0
+            || first.run < self.first_fresh_run
+            || previous.is_some_and(|run| run >= first.run)
+        {
+            return None;
+        }
+        self.run(side, first.run).payload_record()
+    }
+
     // Only forward whole payloads. A small output must not pin a larger source array.
     fn complete_runs(&self, side: usize, mut rows: &[RowLocator]) -> Option<Vec<&RecordBatch>> {
         let mut records = Vec::new();
         let mut previous = None;
         while let Some(first) = rows.first() {
-            if first.run < self.first_fresh_run || previous.is_some_and(|run| run >= first.run) {
-                return None;
-            }
-            let record = self.run(side, first.run).payload_record()?;
+            let record = self.complete_run_payload(side, first, previous)?;
             let (selected, rest) = rows.split_at_checked(record.num_rows())?;
             if !selected
                 .iter()
@@ -221,6 +281,34 @@ impl ColumnarState {
             rows = rest;
         }
         (!records.is_empty()).then_some(records)
+    }
+
+    fn contiguous_run_ranges(
+        &self,
+        side: usize,
+        mut rows: &[RowLocator],
+    ) -> Option<Vec<RunRange<'_>>> {
+        if !can_concat_ranges(rows) {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        while let Some((first, rest)) = rows.split_first() {
+            if !has_minimum_run_span(first, rows.get(MIN_CONCAT_RUN_ROWS - 1)?) {
+                return None;
+            }
+            let selected = contiguous_ordinals(first, rest)?;
+            let record = self.run(side, first.run).payload_record()?;
+            if selected.end > record.num_rows() {
+                return None;
+            }
+            let count = selected.end - selected.start;
+            ranges.push(RunRange {
+                record,
+                rows: selected,
+            });
+            rows = &rows[count..];
+        }
+        Some(ranges)
     }
 
     fn materialize_side(
@@ -242,6 +330,20 @@ impl ColumnarState {
                     .iter()
                     .map(|record| record.column(column).as_ref())
                     .collect::<Vec<_>>();
+                return concat(&arrays).map_err(|error| arrow_error(&error));
+            }
+            SideSources::Ranges(ranges) => {
+                // Concatenating multiple slices copies the selected spans into owned buffers.
+                let slices = ranges
+                    .iter()
+                    .map(|range| {
+                        range
+                            .record
+                            .column(column)
+                            .slice(range.rows.start, range.rows.len())
+                    })
+                    .collect::<Vec<_>>();
+                let arrays = slices.iter().map(AsRef::as_ref).collect::<Vec<_>>();
                 return concat(&arrays).map_err(|error| arrow_error(&error));
             }
             SideSources::Take { record, indices } => {

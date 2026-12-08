@@ -9,9 +9,9 @@ mod legacy {
     use async_trait::async_trait;
     use calc_flow::{
         AsofJoinSide, AsofStateLimits, Batch, BatchMetadata, CancellationToken, EventTime,
-        IngressProgress, IngressProgressSnapshot, IngressState, JsonMap, StreamAsofJoinOperator,
-        StreamAsofJoinSpec, StreamCollector, StreamJobContext, StreamOperator,
-        StreamOperatorContext,
+        IngressProgress, IngressProgressSnapshot, IngressState, JsonMap, OperatorMetadata,
+        StreamAsofJoinOperator, StreamAsofJoinSpec, StreamCollector, StreamJobContext,
+        StreamOperator, StreamOperatorContext,
     };
     use datafusion::arrow::{
         array::{Array, Int64Array, TimestampMicrosecondArray},
@@ -22,6 +22,7 @@ mod legacy {
     use std::{
         collections::BTreeMap,
         io::{self, Write},
+        ops::Range,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -30,6 +31,55 @@ mod legacy {
     const KEYS: usize = 64;
     const LARGE_BATCH: usize = 64_000;
     const TICK_BATCH: usize = 1_024;
+    const RANGE_RUN_ROWS: usize = 4_096;
+    const RANGE_ROWS: usize = 2 * RANGE_RUN_ROWS;
+    const RANGE_CUTS: [usize; 3] = [17, RANGE_ROWS - 23, RANGE_ROWS];
+    const LATE_SWAP: usize = 8_158;
+    const SPARSE_STRIDE: usize = 32;
+
+    #[derive(Clone, Copy)]
+    enum RangeCase {
+        Ordered,
+        Fragmented,
+        LateFragmented,
+        OneHitPerRun,
+    }
+
+    impl RangeCase {
+        const ALL: [Self; 4] = [
+            Self::Ordered,
+            Self::Fragmented,
+            Self::LateFragmented,
+            Self::OneHitPerRun,
+        ];
+
+        const fn name(self) -> &'static str {
+            match self {
+                Self::Ordered => "ordered",
+                Self::Fragmented => "fragmented",
+                Self::LateFragmented => "late-fragmented",
+                Self::OneHitPerRun => "one-hit-per-run",
+            }
+        }
+
+        fn output_rows(self, times: Range<usize>) -> impl Iterator<Item = usize> + Clone {
+            times.filter(move |&time| {
+                !matches!(self, Self::OneHitPerRun)
+                    || time == RANGE_ROWS - 1
+                    || (time < RANGE_ROWS - SPARSE_STRIDE && time % SPARSE_STRIDE == 1)
+            })
+        }
+
+        const fn source_index(self, index: usize) -> usize {
+            if matches!(self, Self::Fragmented)
+                || matches!(self, Self::LateFragmented) && (index & !1) == LATE_SWAP
+            {
+                index ^ 1
+            } else {
+                index
+            }
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum Case {
@@ -118,31 +168,41 @@ mod legacy {
 
     fn input_batch(start: usize, len: usize, reversed: bool) -> Batch {
         let index = |offset: usize| start + if reversed { len - 1 - offset } else { offset };
-        let record = RecordBatch::try_new(
+        Batch::table(
+            vec![input_record((0..len).map(index), KEYS)],
+            BatchMetadata::default(),
+        )
+        .unwrap()
+    }
+
+    fn input_record(
+        indices: impl Iterator<Item = usize> + Clone,
+        time_stride: usize,
+    ) -> RecordBatch {
+        RecordBatch::try_new(
             schema(),
             vec![
                 Arc::new(Int64Array::from_iter_values(
-                    (0..len).map(|offset| row_number(index(offset) % KEYS)),
+                    indices.clone().map(|index| row_number(index % KEYS)),
                 )),
                 Arc::new(Int64Array::from_iter_values(
-                    (0..len).map(|offset| row_number(index(offset) % 7)),
+                    indices.clone().map(|index| row_number(index % 7)),
                 )),
                 Arc::new(
                     TimestampMicrosecondArray::from_iter_values(
-                        (0..len).map(|offset| row_number(index(offset) / KEYS)),
+                        indices.clone().map(|index| row_number(index / time_stride)),
                     )
                     .with_timezone("UTC"),
                 ),
                 Arc::new(Int64Array::from_iter_values(
-                    (0..len).map(|offset| row_number(index(offset))),
+                    indices.clone().map(row_number),
                 )),
                 Arc::new(Int64Array::from_iter_values(
-                    (0..len).map(|offset| row_number(index(offset) * 3)),
+                    indices.map(|index| row_number(index * 3)),
                 )),
             ],
         )
-        .unwrap();
-        Batch::table(vec![record], BatchMetadata::default()).unwrap()
+        .unwrap()
     }
 
     fn prepared_batches(case: Case) -> Vec<(Batch, i64)> {
@@ -317,6 +377,178 @@ mod legacy {
         })
     }
 
+    fn range_batch(indices: impl Iterator<Item = usize> + Clone) -> Batch {
+        Batch::table(vec![input_record(indices, 1)], BatchMetadata::default()).unwrap()
+    }
+
+    fn range_inputs(case: RangeCase) -> [Vec<Batch>; 2] {
+        if matches!(case, RangeCase::OneHitPerRun) {
+            let hits = case.output_rows(0..RANGE_ROWS);
+            return [
+                vec![range_batch(hits.clone())],
+                hits.map(|time| range_batch(time - 1..=time)).collect(),
+            ];
+        }
+        let runs = (0..RANGE_ROWS)
+            .step_by(RANGE_RUN_ROWS)
+            .map(|start| {
+                range_batch((start..start + RANGE_RUN_ROWS).map(|index| case.source_index(index)))
+            })
+            .collect::<Vec<_>>();
+        [runs.clone(), runs]
+    }
+
+    fn range_geometry(case: RangeCase, inputs: &[Vec<Batch>; 2]) -> Value {
+        let timed = RANGE_CUTS[0]..RANGE_CUTS[1];
+        let count = case.output_rows(timed.clone()).count();
+        let geometry = inputs.each_ref().map(|batches| {
+            let mut locators = BTreeMap::new();
+            for (run, batch) in batches.iter().enumerate() {
+                let [record] = batch.table_payload().unwrap().batches() else {
+                    panic!("expected one physical record per ASOF data message");
+                };
+                let times = record
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                for (row, time) in times.values().iter().copied().enumerate() {
+                    assert!(locators.insert(time, (run, row)).is_none());
+                }
+            }
+            let selected = case
+                .output_rows(timed.clone())
+                .map(|time| locators[&row_number(time)])
+                .collect::<Vec<_>>();
+            let (runs, shortest) = selected
+                .chunk_by(|first, next| first.0 == next.0)
+                .fold((0, count), |(runs, shortest), span| {
+                    (runs + 1, shortest.min(span.len()))
+                });
+            let prefix = 1 + selected
+                .windows(2)
+                .take_while(|pair| {
+                    pair[0].0 < pair[1].0 || pair[0].0 == pair[1].0 && pair[0].1 + 1 == pair[1].1
+                })
+                .count();
+            (runs, shortest, prefix)
+        });
+        let min_partial = RANGE_CUTS[1] - RANGE_RUN_ROWS;
+        let expected = match case {
+            RangeCase::Ordered => [(2, min_partial, count); 2],
+            RangeCase::Fragmented => [(2, min_partial, 1); 2],
+            RangeCase::LateFragmented => [(2, min_partial, LATE_SWAP - RANGE_CUTS[0]); 2],
+            RangeCase::OneHitPerRun => [(1, count, count), (count, 1, count)],
+        };
+        assert_eq!(geometry, expected);
+        json!({"left": geometry[0], "right": geometry[1]})
+    }
+
+    fn range_sample(
+        runtime: &tokio::runtime::Runtime,
+        case: RangeCase,
+        inputs: &[Vec<Batch>; 2],
+    ) -> Value {
+        let job = StreamJobContext::new(
+            1,
+            "asof-run-ranges",
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        );
+        let input = StreamOperatorContext::new(&job, "asof", None);
+        let mut operator = operator(Case::AdmitSettle);
+        let mut collector = Collector::default();
+        runtime.block_on(async {
+            for (side, batches) in [("right", &inputs[1]), ("left", &inputs[0])] {
+                for batch in batches {
+                    operator
+                        .process_data(side, batch.clone(), &input, &mut collector)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        assert!(collector.output.is_empty());
+        let schema = operator.output_ports()[0].schema().unwrap().clone();
+        let mut start = 0;
+        let mut settlement = None;
+        for (index, end) in RANGE_CUTS.into_iter().enumerate() {
+            let frontier = row_number(end);
+            let context = progress(&job, frontier);
+            let mut advance = || {
+                runtime
+                    .block_on(operator.on_watermark(
+                        EventTime::from_micros(frontier),
+                        &context,
+                        &mut collector,
+                    ))
+                    .unwrap();
+            };
+            if index == 1 {
+                let started = Instant::now();
+                let allocation = allocation_counter::measure(advance);
+                settlement = Some((started.elapsed().as_secs_f64(), allocation));
+            } else {
+                advance();
+            }
+
+            assert_eq!(collector.output.len(), index + 1);
+            let input = input_record(case.output_rows(start..end), 1);
+            let columns = input
+                .columns()
+                .iter()
+                .chain(input.columns())
+                .cloned()
+                .collect();
+            let expected = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            assert_eq!(
+                collector.output[index].table_payload().unwrap().batches(),
+                &[expected]
+            );
+            start = end;
+        }
+        let status = operator.status();
+        let rows = case.output_rows(0..RANGE_ROWS).count();
+        let right_rows = inputs[1].iter().map(Batch::num_rows).sum::<usize>();
+        assert_eq!(status.emitted_left_rows, u64::try_from(rows).unwrap());
+        assert_eq!(status.matched_rows, u64::try_from(rows).unwrap());
+        assert_eq!(
+            status.evicted_right_rows + status.retained_right_rows,
+            u64::try_from(right_rows).unwrap()
+        );
+        let (seconds, allocation) = settlement.unwrap();
+        json!({
+            "seconds": seconds,
+            "output_rows": rows,
+            "right_input_rows": right_rows,
+            "settlement_rows": case.output_rows(RANGE_CUTS[0]..RANGE_CUTS[1]).count(),
+            "allocation_total_bytes": allocation.bytes_total,
+            "allocation_peak_bytes": allocation.bytes_max,
+            "allocation_count": allocation.count_total,
+            "evicted_right_rows": status.evicted_right_rows,
+            "retained_right_rows": status.retained_right_rows,
+            "validated_all_rows": true,
+        })
+    }
+
+    fn range_report(runtime: &tokio::runtime::Runtime, samples: usize) -> Value {
+        let cases = RangeCase::ALL.map(|case| {
+            let batches = range_inputs(case);
+            let geometry = range_geometry(case, &batches);
+            let oracle = range_sample(runtime, case, &batches);
+            let samples = (0..samples)
+                .map(|_| range_sample(runtime, case, &batches))
+                .collect::<Vec<_>>();
+            json!({"name": case.name(), "rows": case.output_rows(0..RANGE_ROWS).count(),
+                "timed_locators": geometry, "oracle": oracle, "samples": samples})
+        });
+        json!({"schema": "calc-flow.asof-run-ranges.v2", "scope": "second-watermark-settlement",
+            "run_rows": RANGE_RUN_ROWS, "watermark_cuts": RANGE_CUTS,
+            "timed_locator_metrics": ["run_count", "minimum_rows_per_run", "contiguous_prefix_rows"],
+            "late_swap": [LATE_SWAP, LATE_SWAP + 1], "cases": cases})
+    }
+
     pub(super) fn main() {
         let args = std::env::args().collect::<Vec<_>>(); // nosemgrep: args
         if args
@@ -330,6 +562,20 @@ mod legacy {
             .enable_all()
             .build()
             .unwrap();
+        if args.iter().any(|arg| arg == "--partial-run-ranges") {
+            let samples = args
+                .iter()
+                .position(|arg| arg == "--samples")
+                .map_or(20, |index| {
+                    args.get(index + 1)
+                        .expect("--samples needs a count")
+                        .parse()
+                        .unwrap()
+                });
+            let report = range_report(&runtime, if check { 0 } else { samples });
+            write_report(&args, &report);
+            return;
+        }
         let cases = Case::ALL
             .into_iter()
             .map(|case| {
@@ -346,7 +592,11 @@ mod legacy {
             })
             .collect::<Vec<_>>();
         let report = json!({"schema":"calc-flow.asof-e2e.v1","scope":"operator-admission-settlement","cases":cases});
-        let bytes = serde_json::to_vec_pretty(&report).unwrap();
+        write_report(&args, &report);
+    }
+
+    fn write_report(args: &[String], report: &Value) {
+        let bytes = serde_json::to_vec_pretty(report).unwrap();
         if let Some(index) = args.iter().position(|arg| arg == "--output") {
             let path = std::path::Path::new(args.get(index + 1).expect("--output needs a path"));
             if let Some(parent) = path.parent() {
