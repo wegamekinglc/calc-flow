@@ -38,13 +38,21 @@ fn rows(records: &[RecordBatch]) -> Vec<Vec<ScalarValue>> {
     rows
 }
 
-async fn plan_for(runtime: &DataFusionRuntime, batch: &Batch) -> IncrementalSql {
-    let query = crate::expression::parse_select_query(SQL).unwrap();
+async fn plan_for(runtime: &DataFusionRuntime, batch: &Batch, sql: &str) -> IncrementalSql {
+    let query = crate::expression::parse_select_query(sql).unwrap();
     let schema = batch.table_payload().unwrap().schema().clone();
     IncrementalSql::plan(runtime, &query, "events", schema, "keyed-state")
         .await
         .unwrap()
         .unwrap()
+}
+
+fn snapshot_charge(plan: &IncrementalSql) -> usize {
+    let state = plan.keyed_state.as_ref().unwrap();
+    let slots = (0..state.group_count()).collect::<Vec<_>>();
+    let charge = state.output_charge(None).unwrap();
+    assert_eq!(charge, state.output_charge(Some(&slots)).unwrap());
+    charge
 }
 
 fn context() -> StreamJobContext {
@@ -73,6 +81,74 @@ async fn oracle(runtime: &DataFusionRuntime, history: &[RecordBatch]) -> Vec<Vec
 }
 
 #[tokio::test]
+async fn test_full_fixed_grouped_snapshot_charge_needs_no_slot_allocation() {
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let names = (1..CHUNK_ROWS)
+        .map(|index| format!("group-{index}"))
+        .collect::<Vec<_>>();
+    let keys = std::iter::once(None)
+        .chain(names.iter().map(|key| Some(key.as_str())))
+        .collect::<Vec<_>>();
+    let values = (0..CHUNK_ROWS)
+        .map(|index| (index % 7 != 0).then(|| i64::try_from(index).unwrap()))
+        .collect::<Vec<_>>();
+    let first = input(&keys, &values);
+    let mut plan = plan_for(&runtime, &first, SQL).await;
+    let job = context();
+    let context = StreamOperatorContext::new(&job, "keyed-state", None);
+    let transaction = plan.update(&first, &context, "keyed-state").await.unwrap();
+    let state = plan.keyed_state.as_ref().unwrap();
+    let slots = (0..CHUNK_ROWS).collect::<Vec<_>>();
+    assert_eq!(state.group_count(), CHUNK_ROWS);
+    let expected = state.output_charge(Some(&slots)).unwrap();
+
+    let transaction = transaction.keyed_state.as_ref().unwrap();
+    let allocations = allocation_counter::measure(|| {
+        assert_eq!(transaction.output_charge().unwrap(), expected);
+    });
+    assert_eq!(allocations.count_total, 0, "full charge: {allocations:?}");
+}
+
+#[tokio::test]
+async fn test_full_grouped_snapshot_charge_includes_variable_scalar_bytes() {
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let record = RecordBatch::try_from_iter([
+        (
+            "key",
+            Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef,
+        ),
+        (
+            "label",
+            Arc::new(StringArray::from(vec![
+                Some("variable-length minimum"),
+                None,
+            ])),
+        ),
+    ])
+    .unwrap();
+    let first = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+    let mut plan = plan_for(
+        &runtime,
+        &first,
+        "SELECT key, MIN(label) AS lo, COUNT(*) AS rows FROM events GROUP BY key",
+    )
+    .await;
+    let job = context();
+    let context = StreamOperatorContext::new(&job, "keyed-state", None);
+    let transaction = plan.update(&first, &context, "keyed-state").await.unwrap();
+    let expected = snapshot_charge(&plan);
+    assert_eq!(
+        transaction
+            .keyed_state
+            .as_ref()
+            .unwrap()
+            .output_charge()
+            .unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
 async fn test_keyed_mixed_aggregates_match_prefix_rollback_and_restore() {
     let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
     let first = input(
@@ -88,20 +164,25 @@ async fn test_keyed_mixed_aggregates_match_prefix_rollback_and_restore() {
         BatchMetadata::default(),
     )
     .unwrap();
-    let mut plan = plan_for(&runtime, &first).await;
+    let mut plan = plan_for(&runtime, &first, SQL).await;
     assert!(plan.keyed_state.is_some());
     assert!(plan.groups.is_empty());
     assert!(plan.index.is_empty());
     let job = context();
     let context = StreamOperatorContext::new(&job, "keyed-state", None);
     let mut history = first.table_payload().unwrap().batches().to_vec();
+    assert_eq!(snapshot_charge(&plan), 0);
     let transaction = plan.update(&first, &context, "keyed-state").await.unwrap();
     assert_eq!(rows(&transaction.records), oracle(&runtime, &history).await);
     plan.commit(transaction);
+    let first_charge = snapshot_charge(&plan);
     let before = plan.export_native_state("keyed-state", || Ok(())).unwrap();
 
     let discarded = plan.update(&second, &context, "keyed-state").await.unwrap();
+    let grown_charge = snapshot_charge(&plan);
+    assert!(grown_charge > first_charge);
     drop(discarded);
+    assert_eq!(snapshot_charge(&plan), first_charge);
     let after = plan.export_native_state("keyed-state", || Ok(())).unwrap();
     assert_eq!(before.records(), after.records());
 
@@ -109,8 +190,9 @@ async fn test_keyed_mixed_aggregates_match_prefix_rollback_and_restore() {
     let transaction = plan.update(&second, &context, "keyed-state").await.unwrap();
     assert_eq!(rows(&transaction.records), oracle(&runtime, &history).await);
     plan.commit(transaction);
+    assert_eq!(snapshot_charge(&plan), grown_charge);
     let exported = plan.export_native_state("keyed-state", || Ok(())).unwrap();
-    let mut restored = plan_for(&runtime, &first)
+    let mut restored = plan_for(&runtime, &first, SQL)
         .await
         .import_native_state(
             exported.records(),
@@ -120,6 +202,7 @@ async fn test_keyed_mixed_aggregates_match_prefix_rollback_and_restore() {
             "keyed-state",
         )
         .unwrap();
+    assert_eq!(snapshot_charge(&restored), grown_charge);
     let reexported = restored
         .export_native_state("keyed-state", || Ok(()))
         .unwrap();

@@ -19,6 +19,8 @@ mod changelog;
 #[cfg(test)]
 pub(super) type StateSnapshot = (Vec<ScalarValue>, Vec<Vec<ScalarValue>>, Vec<ScalarValue>);
 
+const OUTPUT_SCALAR_OVERHEAD: usize = 64;
+
 pub(super) struct KeyedState {
     state: Arc<Mutex<State>>,
     reservation: MemoryReservation,
@@ -315,7 +317,7 @@ impl KeyedState {
     }
 
     pub(super) fn output_charge(&self, slots: Option<&[usize]>) -> Result<usize> {
-        self.lock().output_charge(slots)
+        self.lock().snapshot_output_charge(slots)
     }
 
     pub(super) fn history_counts(
@@ -762,7 +764,7 @@ impl Transaction {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .output_charge(None)
+            .snapshot_output_charge(None)
     }
 
     #[cfg(test)]
@@ -1153,6 +1155,20 @@ impl AggregateState {
         })
     }
 
+    fn fixed_output_row_charge(aggregates: &[Self]) -> Option<usize> {
+        aggregates
+            .iter()
+            .flat_map(|aggregate| {
+                aggregate
+                    .states
+                    .iter()
+                    .chain(std::iter::once(&aggregate.result))
+            })
+            .try_fold(0usize, |width, column| {
+                width.checked_add(column.fixed_output_charge()?)
+            })
+    }
+
     fn grow(&mut self, groups: usize) {
         for column in &mut self.states {
             column.grow(groups);
@@ -1181,6 +1197,31 @@ impl StateColumn {
 
     fn grow(&mut self, groups: usize) {
         self.values.resize(groups, self.null.clone());
+    }
+
+    fn fixed_output_charge(&self) -> Option<usize> {
+        // These ScalarValue variants charge only their inline size for present values and nulls.
+        matches!(
+            &self.null,
+            ScalarValue::Null
+                | ScalarValue::Boolean(_)
+                | ScalarValue::Int8(_)
+                | ScalarValue::Int16(_)
+                | ScalarValue::Int32(_)
+                | ScalarValue::Int64(_)
+                | ScalarValue::UInt8(_)
+                | ScalarValue::UInt16(_)
+                | ScalarValue::UInt32(_)
+                | ScalarValue::UInt64(_)
+                | ScalarValue::Float16(_)
+                | ScalarValue::Float32(_)
+                | ScalarValue::Float64(_)
+                | ScalarValue::Decimal32(..)
+                | ScalarValue::Decimal64(..)
+                | ScalarValue::Decimal128(..)
+                | ScalarValue::Decimal256(..)
+        )
+        .then_some(size_of::<ScalarValue>() + OUTPUT_SCALAR_OVERHEAD)
     }
 
     fn export_value(&self, group: GroupId) -> ExportValue {
@@ -1366,6 +1407,23 @@ impl State {
         Ok(records)
     }
 
+    fn snapshot_output_charge(&self, slots: Option<&[usize]>) -> Result<usize> {
+        if slots.is_none()
+            && let Some(keys) = &self.keys
+            && keys.len() == self.groups
+            && let Some(row_charge) = AggregateState::fixed_output_row_charge(&self.aggregates)
+        {
+            return self
+                .groups
+                .checked_mul(row_charge)
+                .and_then(|bytes| keys.full_output_charge().checked_add(bytes))
+                .ok_or_else(|| df_error("keyed aggregate", "output charge overflowed"));
+        }
+        self.output_charge(slots)
+    }
+
+    // Keep per-value accounting separate from the full-snapshot fast-path selection.
+    #[inline(never)]
     fn output_charge(&self, slots: Option<&[usize]>) -> Result<usize> {
         let count = slots.map_or(self.groups, <[usize]>::len);
         let groups = (0..count)
@@ -1386,7 +1444,7 @@ impl State {
             values.try_fold(total, |total, value| {
                 total
                     .checked_add(value.size())
-                    .and_then(|total| total.checked_add(64))
+                    .and_then(|total| total.checked_add(OUTPUT_SCALAR_OVERHEAD))
                     .ok_or_else(|| df_error("keyed aggregate", "output charge overflowed"))
             })
         })
