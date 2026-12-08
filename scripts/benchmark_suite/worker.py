@@ -135,6 +135,10 @@ def _diagnostic_factory(family: str):
             from benchmarks.engine_order_topk import OrderTopKCase
 
             return OrderTopKCase
+        case "rolling-paged":
+            from benchmarks.engine_rolling_paged import RollingPagedCase
+
+            return RollingPagedCase
         case "engine-diagnostic":
             from benchmarks.performance_diagnostics import EngineDiagnosticCase
 

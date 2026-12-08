@@ -362,6 +362,80 @@ fn test_recurrent_full_ticks_borrow_each_contiguous_page_once() {
 }
 
 #[test]
+fn test_checkpointed_full_ticks_reuse_writable_pages_after_frozen_cut() {
+    use datafusion::arrow::array::Float64Array;
+
+    let mut table = StateTable::with_checkpointing(true);
+    let history = table.add_numeric_rows_column("mean", 3);
+    let order = [b"a", b"b"].map(|key| entity(&mut table, key));
+    table.begin().unwrap();
+    for id in order {
+        table.push_numeric_rows(history, id, Some(1.0)).unwrap();
+    }
+    table.commit().unwrap();
+    let mut reference = table.clone();
+    let previous_pages = order.map(|id| table.ring_page_id(history, id).unwrap());
+    let cut = table.freeze(1).unwrap();
+    let input = [Some(2.0), None, Some(4.0), Some(2.0), Some(7.0), Some(0.0)];
+    let values = Float64Array::from(input.to_vec());
+    let locals = [0, 1, 0, 1, 0, 1];
+
+    table.begin().unwrap();
+    let rejected =
+        table.write_numeric_full_tick(history, &order, &locals, &values, false, |row, _| {
+            if row == 4 {
+                return Err(super::internal("reject recurrent output"));
+            }
+            Ok(())
+        });
+    assert!(
+        rejected
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("reject recurrent output")),
+        "checkpointed full ticks must reach the recurrent output callback: {rejected:?}"
+    );
+    table.rollback().unwrap();
+    assert!(table.first_dirty_slots(KeyGroupId(0)).is_empty());
+    for (id, page) in order.into_iter().zip(previous_pages) {
+        assert_eq!(table.ring_page_id(history, id).unwrap(), page);
+        assert_eq!(table.f64_history(history, id).unwrap(), vec![Some(1.0)]);
+    }
+
+    reference.begin().unwrap();
+    table.begin().unwrap();
+    super::core::RECURRENT_PAGE_BORROWS.set(0);
+    assert!(
+        table
+            .write_numeric_full_tick(history, &order, &locals, &values, false, |row, stats| {
+                let id = order[locals[row]];
+                reference.push_numeric_rows(history, id, input[row])?;
+                let scalar = &reference.numeric_accumulators(history, id)?[0];
+                assert_eq!(stats[0].valid_count, scalar.valid_count);
+                assert_eq!(stats[0].mean().to_bits(), scalar.mean().to_bits());
+                Ok(())
+            })
+            .unwrap()
+    );
+    reference.commit().unwrap();
+    table.commit().unwrap();
+    assert_eq!(super::core::RECURRENT_PAGE_BORROWS.get(), order.len());
+    for (id, frozen_page) in order.into_iter().zip(previous_pages) {
+        let page = table.ring_page_id(history, id).unwrap();
+        assert_eq!(page.slot, frozen_page.slot);
+        assert_eq!(page.generation, frozen_page.generation + 1);
+        assert_eq!(cut.ring_history(history, id).unwrap(), vec![Some(1.0)]);
+        assert_eq!(
+            table.f64_history(history, id).unwrap(),
+            reference.f64_history(history, id).unwrap()
+        );
+    }
+    table.settle_freeze(1, cut.complete()).unwrap();
+    let next = table.freeze(2).unwrap();
+    assert_eq!(next.captured_pages(), order.len());
+    table.settle_freeze(2, next.complete()).unwrap();
+}
+
+#[test]
 fn test_recurrent_tick_error_rolls_back_and_retries_restored_windows() {
     use datafusion::arrow::array::Float64Array;
 
