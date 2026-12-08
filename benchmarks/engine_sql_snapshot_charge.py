@@ -11,6 +11,16 @@ import pyarrow as pa
 
 import calc_flow as cf
 
+FIXED_QUERY = (
+    "SELECT key, SUM(value) AS total, AVG(value) AS mean, "
+    "MIN(value) AS lo, MAX(value) AS hi FROM input GROUP BY key"
+)
+VARIABLE_QUERY = (
+    "SELECT key, SUM(value) AS total, AVG(value) AS mean, "
+    "MIN(value) AS lo, MAX(value) AS hi, MIN(label) AS label_min "
+    "FROM input GROUP BY key"
+)
+
 
 class SqlSnapshotChargeCase:
     """Verify every full Arrow snapshot following fixed-size update batches."""
@@ -31,11 +41,7 @@ class SqlSnapshotChargeCase:
             update["label"] = pa.repeat("a", touched)
         self.bootstrap, self.update = pa.table(inputs), pa.table(update)
         source = cf.table_input("events", schema=self.bootstrap.schema)
-        suffix = ", MIN(label) AS label_min" if variable else ""
-        self.query = source.sql(
-            "SELECT key, SUM(value) AS total, AVG(value) AS mean, "
-            f"MIN(value) AS lo, MAX(value) AS hi{suffix} FROM input GROUP BY key"
-        )
+        self.query = source.sql(VARIABLE_QUERY if variable else FIXED_QUERY)
         self.config = cf.StreamRuntimeConfig(
             checkpointing=False,
             sql_compact_state_budget=cf.StateBudget(groups, 512 << 20),
