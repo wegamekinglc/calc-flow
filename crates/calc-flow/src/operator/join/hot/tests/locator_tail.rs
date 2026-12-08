@@ -144,11 +144,11 @@ fn verify_wire(
 fn verify_matches(
     operator: &StreamJoinOperator,
     input: &RecordBatch,
-    messages: Vec<crate::StreamMessage>,
+    messages: &[crate::StreamMessage],
 ) {
     let schema = operator.output_ports()[0].schema().unwrap();
     let mut batches = Vec::new();
-    for message in &messages {
+    for message in messages {
         batches.extend_from_slice(
             message
                 .as_data()
@@ -231,7 +231,7 @@ async fn watermark_reclaims_global_expiration_without_copying_live_rows() {
     );
     for mut owner in [original, restored_before, restored_after] {
         let matches = feed(&mut owner, &job, "right", live.clone()).await;
-        verify_matches(&owner, &live, matches);
+        verify_matches(&owner, &live, &matches);
     }
     assert_eq!(
         copied,
