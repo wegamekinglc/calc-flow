@@ -19,6 +19,7 @@ use checkpoint_task::{
     source_cuts_are_terminal,
 };
 use checkpoint_task::{LiveCheckpointTaskInputs, run_live_checkpoint_task};
+use expression_chain::ExpressionChain;
 use supervision::{SupervisionHome, SupervisorLoan};
 #[cfg(test)]
 mod entity_work_tests;
@@ -4235,11 +4236,7 @@ async fn run_operator_entry_inner(
     .await
     {
         Ok(pipelines) => pipelines,
-        Err(failure) => {
-            supervisor.cancel();
-            let _ = supervisor.join_all().await;
-            return Err(failure);
-        }
+        Err(failure) => return fail_registered_entry(&mut supervisor, failure).await,
     };
     if !restores.is_empty() {
         return fail_registered_entry(
@@ -4384,7 +4381,6 @@ async fn prepare_entry_nodes(
         ))
         .await;
     }
-    use expression_chain::ExpressionChain;
     match chain {
         Some(ExpressionChain::Direct(stages)) => {
             ExpressionChain::register(stages, nodes, registration)?;
