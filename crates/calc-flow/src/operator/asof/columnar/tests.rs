@@ -1395,6 +1395,188 @@ fn test_eviction_preserves_equality_then_retires_payload_before_identity() {
 }
 
 #[test]
+fn test_unchanged_singleton_columns_skip_the_next_eviction_sweep() {
+    let declaration = spec(5, 8_192, 16 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let mut state = state(&declaration, &pool);
+    let rows = (0..4_096)
+        .map(|key| (key, 100, 0, Some("right")))
+        .collect::<Vec<_>>();
+    admit(&mut state, 1, &record(&rows)).unwrap();
+    let progress = |watermark| super::Progress {
+        left_watermark: Some(watermark),
+        right_watermark: Some(watermark),
+        ..super::Progress::default()
+    };
+    let visits = &super::state::PREFIX_BUCKET_VISITS;
+    visits.set([0; 2]);
+    assert_eq!(state.evict(progress(1)), super::EvictionSummary::default());
+    assert_eq!(visits.replace([0; 2]), [4_096; 2]);
+    let bytes = state.persistent_bytes();
+    let saved = state.capture(16 << 20).unwrap();
+
+    assert_eq!(state.evict(progress(2)), super::EvictionSummary::default());
+    assert_eq!(state.state_rows(), rows.len());
+    assert_eq!(state.right_payload_rows(), rows.len());
+    assert_eq!(state.persistent_bytes(), bytes);
+    assert_eq!(state.capture(16 << 20).unwrap(), saved);
+    assert_eq!(visits.replace([0; 2]), [0; 2]);
+}
+
+#[test]
+fn test_right_expiry_proofs_follow_left_only_keys_and_right_admission() {
+    let declaration = spec(5, 32, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut state = state(&declaration, &pool);
+    admit(
+        &mut state,
+        1,
+        &record(&[(1, 100, 0, None), (2, 200, 0, None)]),
+    )
+    .unwrap();
+    let progress = |left, right| super::Progress {
+        left_watermark: Some(left),
+        right_watermark: Some(right),
+        ..super::Progress::default()
+    };
+    assert_eq!(
+        state.evict(progress(1, 1)),
+        super::EvictionSummary::default()
+    );
+    admit(&mut state, 0, &record(&[(3, 3, 0, None)])).unwrap();
+    let visits = &super::state::PREFIX_BUCKET_VISITS;
+    visits.set([0; 2]);
+    assert_eq!(
+        state.evict(progress(500, 2)),
+        super::EvictionSummary::default()
+    );
+    assert_eq!(visits.replace([0; 2]), [0; 2]);
+
+    admit(&mut state, 1, &record(&[(4, 3, 0, None)])).unwrap();
+    let evicted = state.evict(progress(500, 4));
+    assert_eq!((evicted.identities, evicted.payloads), (1, 0));
+    let output = select(&state, Some(4), false, 1);
+    assert_eq!((output.len(), output.matched()), (1, 0));
+    state.commit(&output).unwrap();
+    let evicted = state.evict(progress(500, 4));
+    assert_eq!((evicted.identities, evicted.payloads), (0, 3));
+    assert_eq!((state.state_rows(), state.identity_only_rows()), (2, 2));
+}
+
+#[test]
+fn test_right_expiry_proves_singleton_axes_independently() {
+    let declaration = spec(9, 32, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut state = state(&declaration, &pool);
+    let right = [(1, 3, 0, None), (1, 4, 0, None), (2, 10, 0, None)];
+    admit(&mut state, 1, &record(&right)).unwrap();
+    let progress = |left_watermark, right| super::Progress {
+        left_watermark,
+        right_watermark: Some(right),
+        ..super::Progress::default()
+    };
+    assert_eq!(state.evict(progress(Some(1), 5)).identities, 2);
+    assert_eq!(
+        state.evict(progress(Some(2), 6)),
+        super::EvictionSummary::default()
+    );
+    let visits = &super::state::PREFIX_BUCKET_VISITS;
+    visits.set([0; 2]);
+    assert_eq!(
+        state.evict(progress(Some(3), 7)),
+        super::EvictionSummary::default()
+    );
+    assert_eq!(visits.replace([0; 2]), [0, 2]);
+    assert_eq!(
+        state.evict(progress(None, 8)),
+        super::EvictionSummary::default()
+    );
+    assert_eq!(visits.replace([0; 2]), [0; 2]);
+    assert_eq!(state.right_payload_rows(), 3);
+}
+
+#[test]
+fn test_right_expiry_proof_preserves_wide_tolerance_and_end() {
+    let tolerance = 9_007_199_254_740_991;
+    let declaration = spec(tolerance, 32, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut state = state(&declaration, &pool);
+    let first = i64::MAX - i64::try_from(tolerance).unwrap();
+    admit(
+        &mut state,
+        1,
+        &record(&[(1, first, 0, None), (2, first + 1, 0, None)]),
+    )
+    .unwrap();
+    let progress = |left, right| super::Progress {
+        left_watermark: Some(left),
+        right_watermark: Some(right),
+        ..super::Progress::default()
+    };
+    assert_eq!(
+        state.evict(progress(i64::MAX - 1, first)),
+        super::EvictionSummary::default()
+    );
+    let visits = &super::state::PREFIX_BUCKET_VISITS;
+    visits.set([0; 2]);
+    assert_eq!(
+        state.evict(progress(i64::MAX, first)),
+        super::EvictionSummary::default()
+    );
+    assert_eq!(visits.replace([0; 2]), [0; 2]);
+    let evicted = state.evict(progress(i64::MAX, first + 1));
+    assert_eq!((evicted.identities, evicted.payloads), (1, 0));
+    assert_eq!(visits.replace([0; 2]), [2, 0]);
+    let evicted = state.evict(super::Progress {
+        left_ended: true,
+        right_ended: true,
+        ..super::Progress::default()
+    });
+    assert_eq!((evicted.identities, evicted.payloads), (1, 2));
+    assert_eq!(state.persistent_bytes(), 0);
+}
+
+#[test]
+fn test_right_expiry_proof_is_invalidated_by_restored_spare_capacity() {
+    let declaration = spec(5, 32, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut source = state(&declaration, &pool);
+    admit(&mut source, 1, &record(&[(1, 100, 0, None)])).unwrap();
+    admit(&mut source, 0, &record(&[(2, 100, 0, None)])).unwrap();
+    let progress = super::Progress {
+        left_watermark: Some(1),
+        right_watermark: Some(1),
+        ..super::Progress::default()
+    };
+    assert_eq!(source.evict(progress), super::EvictionSummary::default());
+    let mut capacities = source.index_capacities();
+    let spare = size_of::<super::RowLocator>();
+    capacities.right_payloads[1] = spare as u64;
+    capacities.right_identities[1] = spare as u64;
+    source.restore_index_capacities(&capacities).unwrap();
+    let saved = source.capture(1 << 20).unwrap();
+    let restored = ColumnarState::restore(
+        "asof-columnar-test",
+        &declaration,
+        &[input_schema(), input_schema()],
+        &pool,
+        &saved,
+    )
+    .unwrap();
+    let visits = &super::state::PREFIX_BUCKET_VISITS;
+    for mut state in [source, restored] {
+        let prior_bytes = state.persistent_bytes();
+        assert_eq!(state.capture(1 << 20).unwrap(), saved);
+        visits.set([0; 2]);
+        assert_eq!(state.evict(progress), super::EvictionSummary::default());
+        assert_eq!(visits.replace([0; 2]), [2; 2]);
+        assert_eq!(state.persistent_bytes(), prior_bytes - 2 * spare);
+        assert_eq!(state.evict(progress), super::EvictionSummary::default());
+        assert_eq!(visits.replace([0; 2]), [0; 2]);
+    }
+}
+
+#[test]
 fn right_only_watermark_expires_complete_identity_runs_without_scattering() {
     let declaration = spec(0, 256, 1 << 20);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
