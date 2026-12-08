@@ -339,47 +339,7 @@ async fn test_repeated_int64_batches_use_an_index_without_losing_checkpoint_rows
     let snapshot = op.checkpoint(Epoch::INITIAL).unwrap();
     assert_singleton_checkpoint(&snapshot, &history, &latest);
 
-    let mut resumed = operator();
-    resumed.restore(&snapshot).unwrap();
-    resumed
-        .process_data(
-            "input",
-            singleton_fixture_batch(&schema, &[Some(11)], BatchMetadata::default()),
-            &context,
-            &mut output,
-        )
-        .await
-        .unwrap();
-    let rejected = resumed
-        .process_data(
-            "input",
-            singleton_fixture_batch(&schema, &[Some(11)], BatchMetadata::default()),
-            &context,
-            &mut output,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        rejected,
-        crate::CalcFlowError::OperatorReason {
-            reason_code: crate::StreamingFailureReason::StateBudgetExceeded,
-            ..
-        }
-    ));
-    assert_singleton_result(
-        &mut resumed,
-        &context,
-        &mut output,
-        &[
-            None,
-            Some(i64::MIN),
-            Some(-1),
-            Some(7),
-            Some(11),
-            Some(i64::MAX),
-        ],
-    )
-    .await;
+    assert_indexed_resume(operator(), &schema, &context, &mut output, &snapshot).await;
 
     let small_output =
         StreamOperatorContext::new(&job, "indexed", None).with_output_budget(crate::EdgeBudget {
@@ -407,6 +367,57 @@ async fn test_repeated_int64_batches_use_an_index_without_losing_checkpoint_rows
         (0, 0),
         "repeated Int64 keys still allocate Arrow normalization targets at ingress or EOF"
     );
+}
+
+async fn assert_indexed_resume(
+    mut resumed: crate::DistinctOperator,
+    schema: &SchemaRef,
+    context: &crate::StreamOperatorContext<'_>,
+    output: &mut crate::EdgeCollector,
+    snapshot: &crate::OperatorStateSnapshot,
+) {
+    use crate::StreamOperator;
+
+    resumed.restore(snapshot).unwrap();
+    resumed
+        .process_data(
+            "input",
+            singleton_fixture_batch(schema, &[Some(11)], BatchMetadata::default()),
+            context,
+            output,
+        )
+        .await
+        .unwrap();
+    let rejected = resumed
+        .process_data(
+            "input",
+            singleton_fixture_batch(schema, &[Some(11)], BatchMetadata::default()),
+            context,
+            output,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rejected,
+        crate::CalcFlowError::OperatorReason {
+            reason_code: crate::StreamingFailureReason::StateBudgetExceeded,
+            ..
+        }
+    ));
+    assert_singleton_result(
+        &mut resumed,
+        context,
+        output,
+        &[
+            None,
+            Some(i64::MIN),
+            Some(-1),
+            Some(7),
+            Some(11),
+            Some(i64::MAX),
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]
