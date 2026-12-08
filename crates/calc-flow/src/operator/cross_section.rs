@@ -50,6 +50,11 @@ use super::{
 mod columnar;
 mod late;
 
+#[cfg(test)]
+thread_local! {
+    static GROUP_FINALITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Semantic configuration version of the first cross-section release.
 pub const CROSS_SECTION_CONFIGURATION_VERSION: u32 = 1;
 /// Durable state-layout version of the first cross-section release.
@@ -1395,12 +1400,33 @@ impl CrossSectionOperator {
     /// Removes and returns every group whose finality coordinate closes at
     /// or before `watermark` (SCE-00 D7; equality closes).
     fn take_closing_groups(&mut self, watermark: i64, node_id: &str) -> Result<Groups> {
+        let mut groups = self.state.groups.keys();
+        let Some(first) = groups.next() else {
+            return Ok(Groups::new());
+        };
         let mut closing_keys = Vec::new();
-        for group in self.state.groups.keys() {
+        if self.compiled.group_closing(first, node_id)? <= watermark {
+            closing_keys.push(first.clone());
+        } else if groups.clone().next_back().is_none_or(|last| {
+            // Valid endpoints bound every finality coordinate. A tail error
+            // requires the ordered scan to report the first invalid group.
+            self.compiled.group_closing(last, node_id).is_ok()
+        }) {
+            return Ok(Groups::new());
+        }
+        for group in groups {
             if self.compiled.group_closing(group, node_id)? <= watermark {
                 closing_keys.push(group.clone());
             }
         }
+        self.remove_closing_groups(closing_keys, node_id)
+    }
+
+    fn remove_closing_groups(
+        &mut self,
+        closing_keys: Vec<GroupKey>,
+        node_id: &str,
+    ) -> Result<Groups> {
         let closing_charge =
             closing_keys
                 .iter()
@@ -2269,6 +2295,9 @@ impl CompiledCrossSectionSpec {
     /// Finality coordinate of one group: `t + L` for exact groups and
     /// `bucket_end + L` for bucketed groups; equality closes (SCE-00 D7).
     fn group_closing(&self, group: &GroupKey, node_id: &str) -> Result<i64> {
+        #[cfg(test)]
+        GROUP_FINALITY_PROBES.set(GROUP_FINALITY_PROBES.get() + 1);
+
         let end = match self.grouping {
             CrossSectionGroupingSpec::ExactTime => group.base,
             CrossSectionGroupingSpec::FixedBucket { width_micros } => group
@@ -3980,6 +4009,7 @@ fn format_error(error: &serde_json::Error) -> CalcFlowError {
 mod tests {
     use datafusion::arrow::array::{Array, Float64Array, TimestampMicrosecondArray, UInt64Array};
 
+    mod frontier;
     mod late;
 
     fn mean_input_record() -> RecordBatch {
