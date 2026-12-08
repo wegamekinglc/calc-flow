@@ -89,12 +89,10 @@ where
         let Some(values) = record
             .column_by_name(column)
             .and_then(|array| array.as_any().downcast_ref::<PrimitiveArray<T>>())
+            .filter(|values| values.null_count() == 0)
         else {
             return Ok(None);
         };
-        if values.null_count() != 0 {
-            return Ok(None);
-        }
         for (row, value) in values.values().iter().copied().enumerate() {
             owned::check_row(row, check)?;
             if last.is_some_and(|previous| value <= previous) {
