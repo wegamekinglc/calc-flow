@@ -492,11 +492,7 @@ async fn sample(fixture: &Fixture, check: bool) -> Value {
     })
 }
 
-pub(super) fn run(arguments: &[String]) {
-    let wall = Instant::now();
-    let [name, options @ ..] = arguments else {
-        panic!("usage: --locator-expiration CASE [--samples N | --check]");
-    };
+fn sample_options(options: &[String]) -> (usize, bool) {
     let (samples, check) = match options {
         [] => (1, false),
         [flag] if flag == "--check" => (1, true),
@@ -504,14 +500,27 @@ pub(super) fn run(arguments: &[String]) {
         _ => panic!("usage: --locator-expiration CASE [--samples N | --check]"),
     };
     assert!((1..=20).contains(&samples));
-    let fixture = match name.as_str() {
+    (samples, check)
+}
+
+fn fixture_for(name: &str) -> Fixture {
+    match name {
         "threshold" => threshold(0),
         "below-threshold" => threshold(BELOW_THRESHOLD_SHIFT),
         "whole-side" => whole_side(),
         "admit-ordered" => admission(false),
         "admit-unordered" => admission(true),
         _ => panic!("unknown locator expiration case {name:?}"),
+    }
+}
+
+pub(super) fn run(arguments: &[String]) {
+    let wall = Instant::now();
+    let [name, options @ ..] = arguments else {
+        panic!("usage: --locator-expiration CASE [--samples N | --check]");
     };
+    let (samples, check) = sample_options(options);
+    let fixture = fixture_for(name);
     let mut records = vec![
         first_record(&fixture.resident),
         first_record(&fixture.probe),
