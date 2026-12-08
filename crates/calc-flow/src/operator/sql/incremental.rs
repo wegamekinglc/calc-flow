@@ -3984,7 +3984,8 @@ fn aggregate_argument_supported(
             (global && data_type.is_integer())
                 || matches!(
                     data_type,
-                    DataType::Int64
+                    DataType::Int32
+                        | DataType::Int64
                         | DataType::UInt64
                         | DataType::Float32
                         | DataType::Float64

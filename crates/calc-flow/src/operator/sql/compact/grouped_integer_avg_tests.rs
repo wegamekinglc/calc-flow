@@ -1,10 +1,141 @@
 use super::*;
-use datafusion::arrow::array::UInt64Array;
+use datafusion::arrow::array::{Int32Array, UInt64Array};
 
 type IntegerPart = Vec<(Option<i64>, Option<i128>)>;
 const AVG_QUERY: &str = "SELECT key, AVG(value) AS mean FROM events GROUP BY key";
 const STATE_QUERY: &str = "SELECT key, COUNT(value) AS valid, SUM(CAST(value AS DOUBLE)) AS total FROM events GROUP BY key";
 const INTEGER_LARGE: i128 = 1 << 54;
+
+#[tokio::test]
+async fn test_grouped_int32_average_warm_suffix_processes_only_new_rows() {
+    const HISTORY_ROWS: usize = 65_536;
+    const GROUPS: usize = 64;
+    const UPDATES: u64 = 4;
+    let dtype = DataType::Int32;
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "grouped_int32_average", None);
+    let mut operator = operator_query(&dtype, AVG_QUERY);
+    let opening: IntegerPart = (0..GROUPS)
+        .map(|index| {
+            let key = (index != 0).then(|| i64::try_from(index).unwrap());
+            let value = match index % 4 {
+                0 => Some(i128::from(i32::MAX)),
+                1 => Some(i128::from(i32::MIN)),
+                2 => None,
+                _ => Some(17),
+            };
+            (key, value)
+        })
+        .collect();
+    let update: IntegerPart = opening[..16]
+        .iter()
+        .map(|(key, value)| (*key, value.map(|_| -3)))
+        .collect::<Vec<_>>()
+        .repeat(4);
+    assert_eq!(update.len(), GROUPS);
+    let mut prefix = vec![opening.repeat(HISTORY_ROWS / GROUPS)];
+    let first = process(&mut operator, average_input(&dtype, &prefix, 0), &context).await;
+    assert_eq!(rows(&first).len(), GROUPS);
+    average_oracle(&first, &dtype, &prefix, 0).await;
+    for sequence in 1..=UPDATES {
+        let input = average_input(&dtype, std::slice::from_ref(&update), sequence);
+        let actual = process(&mut operator, input, &context).await;
+        prefix.push(update.clone());
+        average_oracle(&actual, &dtype, &prefix, sequence).await;
+    }
+    assert_eq!(
+        operator.incremental_work,
+        (HISTORY_ROWS + usize::try_from(UPDATES).unwrap() * GROUPS, 1),
+        "each suffix batch must update its own rows without rescanning the warm prefix"
+    );
+    let snapshot = average_capture(&mut operator, &dtype, &prefix, UPDATES).await;
+    drop(operator);
+    let mut restored = operator_query(&dtype, AVG_QUERY);
+    StreamOperator::restore(&mut restored, &snapshot).unwrap();
+    same_snapshot(&snapshot, &restored.checkpoint(Epoch::INITIAL).unwrap());
+    let sequence = UPDATES + 1;
+    let input = average_input(&dtype, std::slice::from_ref(&update), sequence);
+    let actual = process(&mut restored, input, &context).await;
+    prefix.push(update);
+    average_oracle(&actual, &dtype, &prefix, sequence).await;
+    assert_eq!(restored.incremental_work, (GROUPS, 0));
+}
+
+#[tokio::test]
+async fn test_grouped_int32_average_resumes_retained_lineage() {
+    let dtype = DataType::Int32;
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "grouped_int32_average", None);
+    let first = vec![(Some(1), Some(-8)), (None, None)];
+    let mut legacy = operator_query(&dtype, AVG_QUERY);
+    // Reproduce admission in a release that retained grouped Int32 AVG input.
+    legacy.incremental_checked = true;
+    let input = average_input(&dtype, std::slice::from_ref(&first), 0);
+    let initial = process(&mut legacy, input, &context).await;
+    average_oracle(&initial, &dtype, std::slice::from_ref(&first), 0).await;
+    let snapshot = legacy.checkpoint(Epoch::INITIAL).unwrap();
+    assert_eq!(snapshot.inline_metadata["state_layout"], json!(4));
+    assert!(snapshot.segments.contains_key("input-retained"));
+    drop(legacy);
+
+    let mut restored = operator_query(&dtype, AVG_QUERY);
+    StreamOperator::restore(&mut restored, &snapshot).unwrap();
+    let next = vec![(Some(1), Some(2)), (Some(2), Some(4))];
+    let input = average_input(&dtype, std::slice::from_ref(&next), 1);
+    let actual = process(&mut restored, input, &context).await;
+    average_oracle(&actual, &dtype, &[first, next], 1).await;
+    assert_eq!(restored.incremental_work, (4, 1));
+    let checkpoint = restored.checkpoint(Epoch::INITIAL).unwrap();
+    assert_eq!(checkpoint.inline_metadata["state_layout"], json!(4));
+    assert!(checkpoint.segments.contains_key("input-retained"));
+}
+
+#[tokio::test]
+async fn test_grouped_int32_average_unproved_shapes_remain_retained() {
+    let dtype = DataType::Int32;
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "grouped_int32_average", None);
+    let parts = [vec![
+        (Some(2), Some(-6)),
+        (Some(2), Some(-6)),
+        (Some(2), Some(3)),
+        (Some(1), None),
+    ]];
+    for (query, target_partitions) in [
+        (
+            "SELECT key, AVG(DISTINCT value) AS mean FROM events GROUP BY key",
+            1,
+        ),
+        (
+            "SELECT key, AVG(value) FILTER (WHERE ABS(key) > 1) AS mean FROM events GROUP BY key",
+            1,
+        ),
+        (AVG_QUERY, 4),
+    ] {
+        let mut operator = operator_query(&dtype, query);
+        operator.set_stream_resources(
+            DataFusionConfig {
+                target_partitions,
+                ..DataFusionConfig::default()
+            },
+            UdfRegistrySnapshot::default(),
+            vec![],
+        );
+        let actual = process(&mut operator, average_input(&dtype, &parts, 0), &context).await;
+        let expected = average_expected(query, &dtype, &parts, 0).await;
+        assert_eq!(
+            actual.table_payload().unwrap().schema(),
+            expected.table_payload().unwrap().schema()
+        );
+        assert_eq!(rows(&actual), rows(&expected));
+        assert_eq!(actual.metadata(), expected.metadata());
+        assert!(
+            operator.incremental.is_none()
+                && operator.compact.is_none()
+                && operator.retained.is_some()
+        );
+    }
+}
 
 #[tokio::test]
 async fn test_grouped_integer_mixed_sum_average_count_prefix_restore() {
@@ -69,6 +200,11 @@ pub(super) fn average_input(dtype: &DataType, parts: &[IntegerPart], sequence: u
         .iter()
         .map(|part| {
             let values: ArrayRef = match dtype {
+                DataType::Int32 => Arc::new(Int32Array::from(
+                    part.iter()
+                        .map(|row| row.1.map(|value| i32::try_from(value).unwrap()))
+                        .collect::<Vec<_>>(),
+                )),
                 DataType::Int64 => Arc::new(Int64Array::from(
                     part.iter()
                         .map(|row| row.1.map(|value| i64::try_from(value).unwrap()))

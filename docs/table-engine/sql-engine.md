@@ -105,6 +105,11 @@ operate on the current batch. For a cumulative aggregate, final
 
 **Cumulative snapshot.** Eligible aggregates update compact state using only
 new input rows. The emitted table still contains every visible group.
+With the default DataFusion configuration, eligible grouped `AVG` queries
+over Arrow `Int32` columns use compact state and produce nullable `Float64`.
+A nonempty retained `Int32` AVG lineage resumes in retained mode. Rolling back
+a newly compact `Int32` AVG lineage to a release predating this support requires
+replay.
 Unsupported aggregate shapes can use retained-history execution, which
 runs the query again over accepted input. The output includes earlier groups
 even if they were untouched in the current batch. If a downstream append
