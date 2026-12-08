@@ -866,7 +866,7 @@ impl PartitionedWindow {
             records
                 .iter()
                 .flat_map(RecordBatch::columns)
-                .map(|column| column.get_buffer_memory_size())
+                .map(Array::get_buffer_memory_size)
                 .fold(0, usize::saturating_add)
         } else {
             batch.estimated_bytes()?
