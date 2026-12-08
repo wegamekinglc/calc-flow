@@ -14,7 +14,10 @@ from scripts.toolkit import command_output, fingerprint_json, sha256_file, write
 
 TARGET = "stream_join_perf"
 BENCH = Path(f"crates/calc-flow/benches/{TARGET}.rs")
-SUPPORT = Path("crates/calc-flow/benches/support/native_join_components.rs")
+SUPPORT_FILES = (
+    Path("crates/calc-flow/benches/support/native_join_components.rs"),
+    Path("crates/calc-flow/benches/support/join_locator_expiration.rs"),
+)
 SCHEMA = "calc-flow.common-rust-harness.v1"
 
 
@@ -40,12 +43,15 @@ def _declaration(original: str, measured: str) -> dict | None:
 
 
 def _support_files() -> dict[str, str]:
-    if not (ROOT / SUPPORT).exists():
-        return {}
-    tracked = command_output(["git", "ls-files", "--", str(SUPPORT)], cwd=ROOT)
-    if tracked != SUPPORT.as_posix():
-        raise ValueError("common Rust harness support must belong to its revision")
-    return {SUPPORT.as_posix(): sha256_file(ROOT / SUPPORT)}
+    files = {}
+    for path in SUPPORT_FILES:
+        if not (ROOT / path).exists():
+            continue
+        tracked = command_output(["git", "ls-files", "--", str(path)], cwd=ROOT)
+        if tracked != path.as_posix():
+            raise ValueError("common Rust harness support must belong to its revision")
+        files[path.as_posix()] = sha256_file(ROOT / path)
+    return files
 
 
 @contextmanager

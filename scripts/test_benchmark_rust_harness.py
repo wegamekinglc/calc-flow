@@ -84,17 +84,27 @@ class CommonJoinHarnessTests(unittest.TestCase):
         self.assertEqual(declaration["candidate_sha256"], measured)
 
     def test_common_join_copies_and_attests_its_component_support(self):
-        support = Path("crates/calc-flow/benches/support/native_join_components.rs")
+        supports = {
+            Path(
+                "crates/calc-flow/benches/support/native_join_components.rs"
+            ): b"component implementation",
+            Path(
+                "crates/calc-flow/benches/support/join_locator_expiration.rs"
+            ): b"locator implementation",
+        }
         with TemporaryDirectory() as raw:
             root = Path(raw)
             baseline, candidate = root / "baseline", root / "candidate"
             original = b"old harness"
-            measured = b"mod native_join_components;"
+            measured = b"mod native_join_components; mod join_locator_expiration;"
             product_sha = checkout(baseline, original)
             checkout(candidate, measured)
-            (candidate / support).parent.mkdir(parents=True)
-            (candidate / support).write_bytes(b"reviewed component implementation")
-            command_output(["git", "add", str(support)], cwd=candidate)
+            for support, contents in supports.items():
+                (candidate / support).parent.mkdir(parents=True, exist_ok=True)
+                (candidate / support).write_bytes(contents)
+            command_output(
+                ["git", "add", *(str(path) for path in supports)], cwd=candidate
+            )
             command_output(
                 [
                     "git",
@@ -112,12 +122,9 @@ class CommonJoinHarnessTests(unittest.TestCase):
             output = root / "output"
             with patch("scripts.benchmark_suite.rust_harness.ROOT", candidate):
                 with common_join_harness(baseline, output, TARGET) as mirror:
-                    self.assertTrue((mirror / support).is_file())
-                    self.assertEqual(
-                        (mirror / support).read_bytes(),
-                        (candidate / support).read_bytes(),
-                    )
-                    self.assertFalse((baseline / support).exists())
+                    for support, contents in supports.items():
+                        self.assertEqual((mirror / support).read_bytes(), contents)
+                        self.assertFalse((baseline / support).exists())
                 identity = {
                     "git_sha": product_sha,
                     "workload_identity": {BENCH.as_posix(): digest(original)},
@@ -129,15 +136,17 @@ class CommonJoinHarnessTests(unittest.TestCase):
                     fingerprint_json(
                         {
                             BENCH.as_posix(): digest(measured),
-                            support.as_posix(): digest(
-                                (candidate / support).read_bytes()
-                            ),
+                            **{
+                                path.as_posix(): digest(contents)
+                                for path, contents in supports.items()
+                            },
                         }
                     ),
                 )
                 evidence = output / f"build-{TARGET}.harness.json"
                 invalid = json.loads(evidence.read_text())
-                invalid["support_files"][support.as_posix()] = "0" * 64
+                locator = "crates/calc-flow/benches/support/join_locator_expiration.rs"
+                invalid["support_files"][locator] = "0" * 64
                 evidence.write_text(json.dumps(invalid))
                 with self.assertRaisesRegex(ValueError, "attestation"):
                     with_measured_harness(identity, output)
