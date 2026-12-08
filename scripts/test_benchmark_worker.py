@@ -111,7 +111,9 @@ class BenchmarkWorkerTests(unittest.TestCase):
 
     def test_diagnostic_case_finishes_its_owned_job_before_close(self):
         diagnostics = ModuleType("benchmarks.performance_diagnostics")
+        diagnostics.EngineDiagnosticCase = Mock()
         diagnostics.NativeDiagnosticCase = Mock()
+        diagnostics.SqlDiagnosticCase = Mock()
         active = diagnostics.NativeDiagnosticCase.return_value
         active.sample.return_value = {"seconds": 1.0}
         active.finish.return_value = {"state": "completed", "after_status": {}}
@@ -125,6 +127,11 @@ class BenchmarkWorkerTests(unittest.TestCase):
             response, prepared = dispatch({"operation": "finish"}, active, self.root)
         self.assertEqual(response, active.finish.return_value)
         self.assertIsNone(prepared)
+        diagnostics.NativeDiagnosticCase.assert_called_once_with(
+            {"family": "native-diagnostic"}, self.root
+        )
+        diagnostics.EngineDiagnosticCase.assert_not_called()
+        diagnostics.SqlDiagnosticCase.assert_not_called()
         active.finish.assert_called_once_with()
         active.close.assert_called_once_with()
 

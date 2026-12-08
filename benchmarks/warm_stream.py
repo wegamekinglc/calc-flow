@@ -885,9 +885,9 @@ def _calc_flow_code_objects() -> tuple[CodeType, ...]:
 
 
 def _native_method_matcher(
-    native_type: type, name: str
+    native_type: type, *names: str
 ) -> Callable[[object, object], bool]:
-    """Match a call to one native method, bound or through its descriptor."""
+    """Match a named native method, bound or through its descriptor."""
 
     def matches(callable_: object, arg0: object) -> bool:
         if isinstance(callable_, MethodDescriptorType):
@@ -896,7 +896,7 @@ def _native_method_matcher(
             owner = callable_.__self__
         else:
             return False
-        return callable_.__name__ == name and isinstance(owner, native_type)
+        return callable_.__name__ in names and isinstance(owner, native_type)
 
     return matches
 
@@ -1106,9 +1106,8 @@ class WarmSessionScenario:
         if native_type is None:
             self._probe_note = "calc_flow._native exposes no _StreamSession"
         else:
-            probe = _NativeCallProbe(
-                _calc_flow_code_objects(), _native_method_matcher(native_type, "push")
-            )
+            matches = _native_method_matcher(native_type, "push", "_push_table")
+            probe = _NativeCallProbe(_calc_flow_code_objects(), matches)
             failure = probe.install()
             if failure is None:
                 self._probe = probe

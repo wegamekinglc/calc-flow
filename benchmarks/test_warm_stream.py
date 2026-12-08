@@ -306,6 +306,15 @@ def test_native_call_probe_splits_samples_at_the_matching_native_call() -> None:
     assert overhead is not None and 0 <= overhead < 1e-3
 
 
+def test_native_method_matcher_accepts_alternate_names_for_the_same_owner() -> None:
+    native: collections.deque = collections.deque()
+    matches = _native_method_matcher(collections.deque, "append", "appendleft")
+    assert matches(native.append, None)
+    assert matches(collections.deque.appendleft, native)
+    assert not matches(native.pop, None)
+    assert not matches([].append, None)
+
+
 def test_native_call_probe_reports_an_occupied_monitoring_tool() -> None:
     tool = sys.monitoring.PROFILER_ID
     sys.monitoring.use_tool_id(tool, "occupied")

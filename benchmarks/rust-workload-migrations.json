@@ -2,6 +2,97 @@
   "schema": "calc-flow.rust-workload-migrations.v1",
   "migrations": [
     {
+      "target": "core",
+      "baseline_sha256": "f1188db4f665772afc6a6678d53c4d2ea7e4a45f7f9d1659b329b1c9c75f0789",
+      "candidate_sha256": "ac8269b8b0a79cf1e6fdd5e2f55cca240f1d83c5740221b78cffa7c90e1462cc",
+      "reason": "The explicit CrossSection frontier probe has its own command-line mode. The default Criterion registration, clocks and data fixtures retain their definitions.",
+      "reference": "PR #826 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "core",
+      "baseline_sha256": "8465fa7b62e4d66c34224967a5d479257218c94f11594234c42d5ea8d57e11e5",
+      "candidate_sha256": "ac8269b8b0a79cf1e6fdd5e2f55cca240f1d83c5740221b78cffa7c90e1462cc",
+      "reason": "The warm Rows20 mean control also admits a verified typed serial execution with zero general calls, parallel calls or fallback counters. The parallel path still requires real lanes. The dispatch assertions run after timing. The 132,075 input rows, outputs, full oracle, timing boundary, and lane counts retain their existing definitions. Formerly aborted samples have no timing result. The explicit CrossSection frontier probe has its own command-line mode. The default Criterion registration, clocks and data fixtures retain their definitions.",
+      "reference": "Rust core failure in complete suite 45218290186. Current main db584afd.; PR #826 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "core",
+      "baseline_sha256": "5886be98a0ecc09f7812b3175ba9896f9e5845c748b8e9eb8a7927cc3bff4897",
+      "candidate_sha256": "ac8269b8b0a79cf1e6fdd5e2f55cca240f1d83c5740221b78cffa7c90e1462cc",
+      "reason": "The warm Rows20 mean control also admits a verified typed serial execution with zero general calls, parallel calls or fallback counters. The parallel path still requires real lanes. The dispatch assertions run after timing. The 132,075 input rows, outputs, full oracle, timing boundary, and lane counts retain their existing definitions. Formerly aborted samples have no timing result. The explicit CrossSection frontier probe has its own command-line mode. The default Criterion registration, clocks and data fixtures retain their definitions.",
+      "reference": "Rust core failure in complete suite 45218290186. November 14 release, including the previously registered additions to core.; PR #826 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "core",
+      "baseline_sha256": "1977e38423122a9a4be36d56317cd905d64dd2fb95e37005e05669f436d47c98",
+      "candidate_sha256": "ac8269b8b0a79cf1e6fdd5e2f55cca240f1d83c5740221b78cffa7c90e1462cc",
+      "reason": "The warm Rows20 mean control also admits a verified typed serial execution with zero general calls, parallel calls or fallback counters. The parallel path still requires real lanes. The dispatch assertions run after timing. The 132,075 input rows, outputs, full oracle, timing boundary, and lane counts retain their existing definitions. Formerly aborted samples have no timing result. The explicit CrossSection frontier probe has its own command-line mode. The default Criterion registration, clocks and data fixtures retain their definitions.",
+      "reference": "Rust core failure in complete suite 45218290186. Published dependency evidence 61a81f20, including the previously registered additions to core.; PR #826 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_asof_e2e",
+      "baseline_sha256": "e5d1b4793a4fcf1277482812c1637e7b6723cc7503e6cc806b9dc1734910d8bd",
+      "candidate_sha256": "2ffcdfab20515b2b0afa3cec43ce8302f603dc5b6144e6739d052b6b65047dcc",
+      "reason": "Range assembly has its own command-line mode. The scheduled cases keep their input rows, output oracle and clocks.",
+      "reference": "PR #814 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_asof_e2e",
+      "baseline_sha256": "cffcc8d393f0fa6ad86da3c78eb61db7ac4a0e72b727dbf1a734c1d2ff8d12d4",
+      "candidate_sha256": "2ffcdfab20515b2b0afa3cec43ce8302f603dc5b6144e6739d052b6b65047dcc",
+      "reason": "Keep the four maintained legacy cases behind the default entry point; add a feature-only compiled fixture and actual ASOF dispatch replay with an explicit System allocator. The common acceptance overlay applies the same helper and instrumentation to both pinned products. Range assembly has its own command-line mode. The scheduled cases keep their input rows, output oracle and clocks.",
+      "reference": "Issue #406 / PR #407; .codex/artifacts/specs/issue406-performance-acceptance.md; PR #814 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_asof_eviction",
+      "baseline_sha256": "b2da25a22233c8f66b295b321bb4e730b3cf6c4ef66f490413408fd6354fd1f1",
+      "candidate_sha256": "fd6c41f9dbd376de1d9e6a67331805b8f34bc3793d3e9988b4fe2638e061a738",
+      "reason": "The prefix-search workloads have their own command-line mode. The scheduled cases keep one historical row per key, the original number of watermarks and the eviction-only timing boundary.",
+      "reference": "PR #816 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "f3044f27f03c84aa68a3d5a7d1d68984027369b2c7d56583685d0ee312f66865",
+      "candidate_sha256": "c8ac089ae2cd0f4cd209519b32c75bdb76208eab50f162eed2e2eb386d969548",
+      "reason": "Locator expiration runs only in its explicit command-line mode. Both products run the same reviewed common harness and support modules. The scheduled handlers and dirty capture retain their fixtures and clocks.",
+      "reference": "PR #823 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "2533de442d20cc252c0fbef406777d6d080ae901fb1a5e247078d807a771213b",
+      "candidate_sha256": "c8ac089ae2cd0f4cd209519b32c75bdb76208eab50f162eed2e2eb386d969548",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes. Locator expiration runs only in its explicit command-line mode. Both products run the same reviewed common harness and support modules. The scheduled handlers and dirty capture retain their fixtures and clocks.",
+      "reference": "DAL-607 / 61a81f20 to 68dcffd2; PR #823 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "0aa67fed5b67f03fb84fbf688749a2263edd253d160ab8d01d06bec332a5fb95",
+      "candidate_sha256": "c8ac089ae2cd0f4cd209519b32c75bdb76208eab50f162eed2e2eb386d969548",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes. Locator expiration runs only in its explicit command-line mode. Both products run the same reviewed common harness and support modules. The scheduled handlers and dirty capture retain their fixtures and clocks.",
+      "reference": "DAL-607 / calc-flow-python-v2026.11.14 to 68dcffd2; PR #823 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "bacd89af25eba826a41de1046f53e9f00f78738b832aff005cd22d191e4ff7f6",
+      "candidate_sha256": "c8ac089ae2cd0f4cd209519b32c75bdb76208eab50f162eed2e2eb386d969548",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes. Locator expiration runs only in its explicit command-line mode. Both products run the same reviewed common harness and support modules. The scheduled handlers and dirty capture retain their fixtures and clocks.",
+      "reference": "DAL-607 / ec402c59 to 68dcffd2; PR #823 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "6d8d90fbf5afbdd74e8fe7f1ea89b5fe8f403fbbcf2e8e426edbc6c0c6bea7da",
+      "candidate_sha256": "c8ac089ae2cd0f4cd209519b32c75bdb76208eab50f162eed2e2eb386d969548",
+      "reason": "Both products run the four handlers and initial dirty capture with their existing fixtures and clocks. The six retired segmented checkpoint cases retain their historical identities. The common harness expresses the same 300-second and 60-second join bounds in minutes. Locator expiration runs only in its explicit command-line mode. Both products run the same reviewed common harness and support modules. The scheduled handlers and dirty capture retain their fixtures and clocks.",
+      "reference": "DAL-607 / dcb74d45 to 68dcffd2; PR #823 / Complete benchmark suite 48036634603"
+    },
+    {
+      "target": "stream_join_perf",
+      "baseline_sha256": "b379815c0fe8b28fc8131681c538a43881498741cb167c1c31c60492d1a9b4a0",
+      "candidate_sha256": "c8ac089ae2cd0f4cd209519b32c75bdb76208eab50f162eed2e2eb386d969548",
+      "reason": "The common harness expresses the same 300-second and 60-second join bounds in minutes. All five cases retain their fixtures, oracles and timing boundaries. Locator expiration runs only in its explicit command-line mode. Both products run the same reviewed common harness and support modules. The scheduled handlers and dirty capture retain their fixtures and clocks.",
+      "reference": "DAL-607 / calc-flow-python-v2026.12.1 to 68dcffd2; PR #823 / Complete benchmark suite 48036634603"
+    },
+    {
       "target": "stream_join_perf",
       "baseline_sha256": "2533de442d20cc252c0fbef406777d6d080ae901fb1a5e247078d807a771213b",
       "candidate_sha256": "f3044f27f03c84aa68a3d5a7d1d68984027369b2c7d56583685d0ee312f66865",
