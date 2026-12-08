@@ -2190,14 +2190,7 @@ impl StreamOperator for WindowAggregateOperator {
     }
 
     fn restore(&mut self, snapshot: &crate::OperatorStateSnapshot) -> Result<()> {
-        if snapshot.inline_metadata.is_empty() && snapshot.segments.is_empty() {
-            return self.reset();
-        }
-        let metadata = parse_snapshot_metadata(snapshot)?;
-        let inventory =
-            validate_snapshot_metadata(&metadata, &self.spec, &self.compiled, snapshot)?;
-        let decoded = self.decode_snapshot_segments(snapshot, &metadata)?;
-        self.install_restored_state(metadata, inventory, snapshot.segments.clone(), decoded)
+        self.restore_snapshot(snapshot, Self::decode_snapshot_segments)
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -2207,6 +2200,25 @@ impl StreamOperator for WindowAggregateOperator {
 }
 
 impl WindowAggregateOperator {
+    fn restore_snapshot(
+        &mut self,
+        snapshot: &crate::OperatorStateSnapshot,
+        decode: impl FnOnce(
+            &Self,
+            &crate::OperatorStateSnapshot,
+            &WindowSnapshotMetadata,
+        ) -> Result<BTreeMap<WindowKey, AccumulatorRow>>,
+    ) -> Result<()> {
+        if snapshot.inline_metadata.is_empty() && snapshot.segments.is_empty() {
+            return self.reset();
+        }
+        let metadata = parse_snapshot_metadata(snapshot)?;
+        let inventory =
+            validate_snapshot_metadata(&metadata, &self.spec, &self.compiled, snapshot)?;
+        let decoded = decode(self, snapshot, &metadata)?;
+        self.install_restored_state(metadata, inventory, snapshot.segments.clone(), decoded)
+    }
+
     fn prepare_snapshot_segments(&self, epoch: crate::Epoch) -> Result<PreparedSnapshotSegments> {
         let mut descriptors = Vec::with_capacity(self.state.prepared_segments.len());
         let mut segments = BTreeMap::new();
@@ -2365,24 +2377,31 @@ impl WindowAggregateOperator {
         } = update;
         debug_assert_eq!(accumulators.len(), created.len());
         if checkpointing {
-            self.state.checkpoint_marks.reserve(accumulators.len());
-            for (key, created) in accumulators.keys().zip(created) {
-                if let Some(mark) = self.state.checkpoint_marks.get_mut(key) {
-                    // A persisted close re-opened by a lagging context
-                    // watermark is live again: it owes its latest value.
-                    mark.closed_group_values = None;
-                    continue;
-                }
-                self.state.checkpoint_marks.insert(
-                    key.clone(),
-                    CheckpointMark {
-                        created,
-                        closed_group_values: None,
-                    },
-                );
-            }
+            self.mark_checkpoint_updates(&accumulators, &created);
         }
         merge_accumulators(&mut self.state.accumulators, accumulators);
+    }
+
+    fn mark_checkpoint_updates(
+        &mut self,
+        accumulators: &BTreeMap<WindowKey, AccumulatorRow>,
+        created: &[bool],
+    ) {
+        self.state.checkpoint_marks.reserve(accumulators.len());
+        for (key, &created) in accumulators.keys().zip(created) {
+            if let Some(mark) = self.state.checkpoint_marks.get_mut(key) {
+                // A persisted close re-opened by a lagging watermark owes its latest value.
+                mark.closed_group_values = None;
+                continue;
+            }
+            self.state.checkpoint_marks.insert(
+                key.clone(),
+                CheckpointMark {
+                    created,
+                    closed_group_values: None,
+                },
+            );
+        }
     }
 
     fn decode_snapshot_segments(

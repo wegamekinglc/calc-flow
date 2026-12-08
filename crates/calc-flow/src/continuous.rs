@@ -1174,11 +1174,11 @@ impl StreamingRunner {
     /// An exact terminal projection is also supported. Eligible large batches
     /// use four lanes when the runner has sufficient CPU and memory capacity.
     /// An ineligible nonempty batch selects serial execution for the rest of
-    /// the job.
+    /// the job. Managed runners preserve the ordinary Window checkpoint
+    /// format and may resume it with serial or sharded execution.
     ///
     /// # Errors
-    /// Returns a validation error for managed checkpoint storage. Start
-    /// rejects incompatible graph topology before opening connectors.
+    /// Start rejects incompatible graph topology before opening connectors.
     ///
     /// ```no_run
     /// # use std::collections::BTreeMap;
@@ -1190,12 +1190,6 @@ impl StreamingRunner {
     /// ```
     #[must_use = "the returned runner carries the Window pilot selection"]
     pub fn with_window_key_sharding(mut self) -> Result<Self> {
-        if self.config.checkpointing {
-            return Err(safe_error(CalcFlowError::InvalidArgument {
-                field: "window_key_sharding".into(),
-                message: "requires disabled checkpoints".into(),
-            }));
-        }
         self.window_key_sharding = true;
         Ok(self)
     }

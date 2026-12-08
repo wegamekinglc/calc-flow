@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -17,11 +18,12 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::{
-    AggregateFunction, Batch, BatchMetadata, ComponentKind, Cursor, EventTime, JobOutcome,
-    JobState, JobStatus, JsonMap, NativeWatermarkCapability, PipelineBuilder, ReplayPositioning,
-    Result, SinkBinding, SourceBinding, SourceBoundedness, SourceCapabilities,
-    SourceDeliveryCapability, SourceEvent, SourceSchema, StateBudget, StreamRequirements,
-    StreamSink, StreamSource, StreamingRunner, TerminalCause, UdfRegistry, WindowAggregateOperator,
+    AggregateFunction, Batch, BatchMetadata, ComponentKind, Cursor, Epoch, EventTime, JobOutcome,
+    JobState, JobStatus, JsonMap, ManagedCheckpointRuntime, NativeWatermarkCapability,
+    PipelineBuilder, ReplayPositioning, Result, SinkBinding, SourceBinding, SourceBoundedness,
+    SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema, StateBudget,
+    StreamRequirements, StreamRuntimeConfig, StreamSink, StreamSource, StreamingJob,
+    StreamingRunner, TerminalCause, UdfRegistry, WatermarkPolicy, WindowAggregateOperator,
     WindowSpec,
 };
 
@@ -33,6 +35,7 @@ tokio::task_local! {
 
 const KEYS: usize = 64;
 const PILOT_ROWS: usize = 262_144;
+const MANAGED_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct WindowRouteProbe {
@@ -182,25 +185,7 @@ async fn run_window_with_pilot(
     worker_rows: Option<Arc<[AtomicUsize; 4]>>,
     pilot: bool,
 ) -> (JobOutcome, JobStatus, Vec<Delivery>) {
-    let spec = WindowSpec::tumbling("ts", Duration::from_micros(10))
-        .unwrap()
-        .group_by(["entity"])
-        .unwrap()
-        .aggregate(AggregateFunction::Sum, "value", "total")
-        .unwrap();
-    let mut window = WindowAggregateOperator::new("window", schema(), spec).unwrap();
-    window
-        .set_state_budget(StateBudget::new(max_state_rows, 1 << 20).unwrap())
-        .unwrap();
-    let plan = PipelineBuilder::new("window-sharding")
-        .unwrap()
-        .add_node("window", window)
-        .unwrap()
-        .compile_stream(
-            &UdfRegistry::new().snapshot(),
-            &StreamRequirements::default(),
-        )
-        .unwrap();
+    let plan = window_plan(max_state_rows);
     let source_id = plan.source_binding_ids()[0].to_owned();
     let output_id = plan.sink_binding_ids()[0].to_owned();
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -240,6 +225,28 @@ async fn run_window_with_pilot(
     (outcome, job.status(), deliveries)
 }
 
+fn window_plan(max_state_rows: u64) -> crate::StreamExecutionPlan {
+    let spec = WindowSpec::tumbling("ts", Duration::from_micros(10))
+        .unwrap()
+        .group_by(["entity"])
+        .unwrap()
+        .aggregate(AggregateFunction::Sum, "value", "total")
+        .unwrap();
+    let mut window = WindowAggregateOperator::new("window", schema(), spec).unwrap();
+    window
+        .set_state_budget(StateBudget::new(max_state_rows, 1 << 20).unwrap())
+        .unwrap();
+    PipelineBuilder::new("window-sharding")
+        .unwrap()
+        .add_node("window", window)
+        .unwrap()
+        .compile_stream(
+            &UdfRegistry::new().snapshot(),
+            &StreamRequirements::default(),
+        )
+        .unwrap()
+}
+
 fn groups(time: i64) -> RecordBatch {
     record((0..KEYS).map(|key| (Some(time), key, Some(1.0))))
 }
@@ -262,6 +269,235 @@ fn pilot_record(start: i64, end: i64, fragmented: bool) -> RecordBatch {
         ],
     )
     .unwrap()
+}
+
+struct ManagedSource {
+    remaining: VecDeque<SourceEvent>,
+    cut: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl StreamSource for ManagedSource {
+    fn boundedness(&self) -> SourceBoundedness {
+        SourceBoundedness::Bounded
+    }
+
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            replay_positioning: ReplayPositioning::ExactPauseReportAndSeek,
+            delivery: SourceDeliveryCapability::Lossless,
+            max_batch_rows: PILOT_ROWS,
+            max_batch_bytes: 32 << 20,
+            schema: SourceSchema::Exact(schema()),
+            native_watermarks: NativeWatermarkCapability::NeverEmits,
+        }
+    }
+
+    async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
+        if let Some(cursor) = cursor {
+            let offset = u64::from_be_bytes(cursor.order().try_into().unwrap());
+            drop(self.remaining.drain(..usize::try_from(offset).unwrap()));
+        }
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<Option<SourceEvent>> {
+        if let Some(event) = self.remaining.pop_front() {
+            return Ok(Some(event));
+        }
+        if let Some(cut) = &self.cut {
+            cut.notify_one();
+            return std::future::pending().await;
+        }
+        Ok(None)
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn start_managed_window(
+    root: &Path,
+    events: &[SourceEvent],
+    cut: Option<Arc<Notify>>,
+    work: Option<Arc<[AtomicUsize; 4]>>,
+    output: Arc<Mutex<Vec<Delivery>>>,
+) -> StreamingJob {
+    let plan = window_plan(3 * KEYS as u64);
+    let source_id = plan.source_binding_ids()[0].to_owned();
+    let output_id = plan.sink_binding_ids()[0].to_owned();
+    let source = SourceBinding::new(ManagedSource {
+        remaining: events.iter().cloned().collect(),
+        cut,
+    })
+    .with_watermark_policy(WatermarkPolicy::BoundedOutOfOrderness {
+        event_time_column: "ts".into(),
+        max_out_of_orderness: Duration::from_micros(1),
+        emit_interval: Duration::ZERO,
+        idle_timeout: None,
+    });
+    let sink = Sink {
+        output,
+        first_delivery: Arc::new(Notify::new()),
+    };
+    let runner = StreamingRunner::new(
+        plan,
+        BTreeMap::from([(source_id, source)]),
+        BTreeMap::from([(
+            output_id,
+            vec![SinkBinding::ordinary("sink", sink).unwrap()],
+        )]),
+        ManagedCheckpointRuntime::new(root).unwrap(),
+    )
+    .unwrap()
+    .with_runtime_config(StreamRuntimeConfig {
+        checkpoint_interval: Duration::from_hours(1),
+        ..StreamRuntimeConfig::default()
+    })
+    .unwrap();
+    let start = async {
+        match work {
+            Some(work) => {
+                WINDOW_SHARD_WORK
+                    .scope(work, runner.with_window_key_sharding().unwrap().start())
+                    .await
+            }
+            None => runner.start().await,
+        }
+    };
+    tokio::time::timeout(MANAGED_TIMEOUT, start)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn commit_window_cut(job: &StreamingJob, cut: &Notify, expected_epoch: Epoch) {
+    tokio::time::timeout(MANAGED_TIMEOUT, cut.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(MANAGED_TIMEOUT, job.trigger_checkpoint())
+            .await
+            .unwrap()
+            .unwrap(),
+        expected_epoch,
+    );
+    let cancelled = tokio::time::timeout(MANAGED_TIMEOUT, job.cancel())
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(cancelled.completed_epoch, Some(expected_epoch));
+}
+
+async fn assert_canonical_window_cut(root: &Path, epoch: Epoch, offset: u64) {
+    let path = root
+        .join("manifests/lineage/manifests")
+        .join(format!("epoch-{}.json", epoch.as_u64()));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+    assert_eq!(manifest["format_version"], 4);
+    assert_eq!(manifest["operators"].as_object().unwrap().len(), 1);
+    let window = &manifest["operators"]["window"];
+    assert_eq!(window["kind"], "opaque");
+    assert_eq!(window["inline_metadata"]["state_layout_version"], 2);
+    let source = manifest["sources"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(source["next_sequence"], offset);
+}
+
+fn compensated_pilot_record(after_cut: bool) -> RecordBatch {
+    let (start, end) = if after_cut { (11, 21) } else { (1, 11) };
+    let reference = pilot_record(start, end, false);
+    let values = (0..PILOT_ROWS).map(|row| match (after_cut, row) {
+        (false, row) if (PILOT_ROWS / 2..PILOT_ROWS / 2 + KEYS).contains(&row) => 1e16,
+        (false, row) if row >= PILOT_ROWS / 2 + KEYS => 1.0,
+        (true, row) if row < KEYS => -1e16,
+        (true, row) if row < PILOT_ROWS / 2 => 0.0,
+        _ => 1.0,
+    });
+    let mut columns = reference.columns().to_vec();
+    columns[2] = Arc::new(Float64Array::from_iter_values(values));
+    RecordBatch::try_new(reference.schema(), columns).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_managed_window_sharding_restores_canonical_cut() {
+    let fragmented = record([(Some(31), 0, Some(1.0)), (Some(31), 1, Some(2.0))]);
+    let mut columns = fragmented.columns().to_vec();
+    columns[1] = Arc::new(StringArray::from(vec![None, Some("K001")]));
+    let events = [
+        data(1, vec![compensated_pilot_record(false)]),
+        data(2, vec![compensated_pilot_record(true)]),
+        data(
+            3,
+            vec![RecordBatch::try_new(fragmented.schema(), columns).unwrap()],
+        ),
+        data(4, vec![groups(32)]),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let work = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    let cut = Arc::new(Notify::new());
+    let first = start_managed_window(
+        directory.path(),
+        &events[..1],
+        Some(cut.clone()),
+        Some(work.clone()),
+        output.clone(),
+    )
+    .await;
+    commit_window_cut(&first, &cut, Epoch::INITIAL).await;
+    drop(first);
+    assert!(work.iter().all(|lane| lane.load(Ordering::SeqCst) > 0));
+    assert_canonical_window_cut(directory.path(), Epoch::INITIAL, 1).await;
+
+    let work = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    let cut = Arc::new(Notify::new());
+    let resumed = start_managed_window(
+        directory.path(),
+        &events[..3],
+        Some(cut.clone()),
+        Some(work.clone()),
+        output.clone(),
+    )
+    .await;
+    let second_epoch = Epoch::INITIAL.next().unwrap();
+    commit_window_cut(&resumed, &cut, second_epoch).await;
+    drop(resumed);
+    assert!(work.iter().all(|lane| lane.load(Ordering::SeqCst) > 0));
+    assert_canonical_window_cut(directory.path(), second_epoch, 3).await;
+
+    let tail = start_managed_window(directory.path(), &events, None, None, output.clone()).await;
+    assert_eq!(
+        tokio::time::timeout(MANAGED_TIMEOUT, tail.wait())
+            .await
+            .unwrap()
+            .state,
+        JobState::Completed
+    );
+    let reference_root = tempfile::tempdir().unwrap();
+    let reference_output = Arc::new(Mutex::new(Vec::new()));
+    let reference = start_managed_window(
+        reference_root.path(),
+        &events,
+        None,
+        None,
+        reference_output.clone(),
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(MANAGED_TIMEOUT, reference.wait())
+            .await
+            .unwrap()
+            .state,
+        JobState::Completed
+    );
+    assert_eq!(*output.lock(), *reference_output.lock());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

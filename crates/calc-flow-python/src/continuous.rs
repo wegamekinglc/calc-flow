@@ -1362,14 +1362,8 @@ fn runner_start_config(
     plan: &PyStreamExecutionPlan,
     config: &Bound<'_, PyDict>,
     has_storage: bool,
-    window_key_sharding: bool,
 ) -> PyResult<calc_flow::StreamRuntimeConfig> {
     let config = runtime_config(config)?;
-    if window_key_sharding && config.checkpointing {
-        return Err(PyValueError::new_err(
-            "window_key_sharding requires disabled checkpoints",
-        ));
-    }
     if config.checkpointing != has_storage {
         return Err(PyValueError::new_err(
             "checkpointing must match the presence of managed checkpoint storage",
@@ -1449,8 +1443,7 @@ impl PyContinuousStreamingRunner {
         let project_overrides = config
             .get_item("benchmark_project_overrides")?
             .is_some_and(|value| value.extract::<bool>().unwrap_or(false));
-        let config =
-            runner_start_config(&plan, config, checkpoints.is_some(), window_key_sharding)?;
+        let config = runner_start_config(&plan, config, checkpoints.is_some())?;
         let awaits = Arc::new(PythonAwaitRegistry::new());
         let context = Arc::new(Mutex::new(None));
         let ownership = Arc::new(ConnectorOwnership::new());

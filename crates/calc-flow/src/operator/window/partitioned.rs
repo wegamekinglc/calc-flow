@@ -6,8 +6,8 @@ use futures::future::join_all;
 use super::{
     AccumulatorRow, AggregateFunction, Array, BTreeMap, Batch, BatchScratch, CalcFlowError,
     DataType, EventTime, EventTimeColumn, InputBatchUpdate, ManagedMorsel, MorselCost, MorselLease,
-    PreparedInputMetrics, RecordBatch, RecordColumns, Result, ScalarValue, SlotColumn,
-    StreamOperatorContext, StringArray, WindowAggregateOperator, WindowGeometry,
+    PendingEncodingKind, PreparedInputMetrics, RecordBatch, RecordColumns, Result, ScalarValue,
+    SlotColumn, StreamOperatorContext, StringArray, WindowAggregateOperator, WindowGeometry,
     WindowInputContext, WindowKey, WindowSlot, WindowState, WindowStateUsage,
     accumulate_late_metrics, checkpoint_mismatch, downcast_array, execute_managed, internal_error,
     invalid_argument, kernels, latest_window_start, logical_length, merge_accumulators,
@@ -23,6 +23,8 @@ use crate::{
 
 #[cfg(test)]
 use crate::continuous::window_sharding_tests::WindowRouteProbe;
+
+mod checkpoint;
 
 const LANES: usize = 4;
 const PILOT_MIN_ROWS: usize = 262_144;
@@ -158,14 +160,17 @@ impl WindowPartitionRequest {
         one_ordinary_sink: bool,
     ) -> Result<usize> {
         let field = self.field();
-        if context.checkpointing() || plan.source_routes.len() != 1 || plan.sink_routes.len() != 1 {
+        if context.checkpointing() && !self.pilot {
             return Err(invalid_argument(
                 field,
-                "requires one source, one sink, and disabled checkpoints",
+                "forced benchmark sharding requires disabled checkpoints",
             ));
         }
+        if plan.source_routes.len() != 1 || plan.sink_routes.len() != 1 {
+            return Err(invalid_argument(field, "requires one source and one sink"));
+        }
         let index = window_index(plan, field)?;
-        if self.pilot && (!one_ordinary_sink || !pilot_topology(plan, index)) {
+        if self.pilot && !pilot_topology(plan, index, one_ordinary_sink) {
             return Err(invalid_argument(
                 field,
                 "requires one ordinary sink and a linear Window path with optional identity ingress and exact terminal projection",
@@ -235,8 +240,8 @@ fn window_index(plan: &StreamRuntimePlanParts, field: &str) -> Result<usize> {
     Ok(index)
 }
 
-fn pilot_topology(plan: &StreamRuntimePlanParts, index: usize) -> bool {
-    if !plan.static_input_ids.is_empty() {
+fn pilot_topology(plan: &StreamRuntimePlanParts, index: usize, one_ordinary_sink: bool) -> bool {
+    if !one_ordinary_sink || !plan.static_input_ids.is_empty() {
         return false;
     }
     let (Some(source), Some(sink)) = (
@@ -335,8 +340,6 @@ impl OperatorMetadata for WindowKeySharding {
     }
 }
 
-const CHECKPOINTS_UNSUPPORTED: &str = "key-sharded Window requires disabled checkpoints";
-
 #[async_trait]
 impl StreamOperator for WindowKeySharding {
     async fn on_ingress_progress_with_output(
@@ -424,18 +427,33 @@ impl StreamOperator for WindowKeySharding {
         context: &StreamOperatorContext<'_>,
     ) -> Result<()> {
         context.check_cancelled()?;
-        if context.job().checkpointing() {
-            return Err(checkpoint_mismatch(CHECKPOINTS_UNSUPPORTED));
+        if !context.job().checkpointing() {
+            return Ok(());
         }
+        self.prepare_managed_checkpoint(context).await
+    }
+
+    fn checkpoint(&mut self, epoch: Epoch) -> Result<OperatorStateSnapshot> {
+        if matches!(self.mode, WindowShardMode::Sharded(_))
+            && !self.serial.state.replace_retained_on_checkpoint
+        {
+            return Err(checkpoint_mismatch("managed Window base was not prepared"));
+        }
+        self.serial.checkpoint(epoch)
+    }
+
+    fn restore(&mut self, snapshot: &OperatorStateSnapshot) -> Result<()> {
+        self.serial.restore(snapshot)?;
+        self.mode = WindowShardMode::Probe;
         Ok(())
     }
 
-    fn checkpoint(&mut self, _epoch: Epoch) -> Result<OperatorStateSnapshot> {
-        Err(checkpoint_mismatch(CHECKPOINTS_UNSUPPORTED))
-    }
-
-    fn restore(&mut self, _snapshot: &OperatorStateSnapshot) -> Result<()> {
-        Err(checkpoint_mismatch(CHECKPOINTS_UNSUPPORTED))
+    async fn restore_async(
+        &mut self,
+        snapshot: &OperatorStateSnapshot,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<()> {
+        self.restore_managed(snapshot, context).await
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -488,8 +506,11 @@ impl WindowKeySharding {
         };
         // Establish the input geometry on borrowed arrays before creating replicas.
         if matches!(self.mode, WindowShardMode::Probe) {
-            self.mode =
-                WindowShardMode::Sharded(PartitionedWindow::new(&self.serial, &self.request));
+            let mut lanes = PartitionedWindow::new(&self.serial, &self.request);
+            if !self.serial.state.accumulators.is_empty() {
+                lanes.restore_reference_map(mem::take(&mut self.serial.state.accumulators));
+            }
+            self.mode = WindowShardMode::Sharded(lanes);
         }
         let WindowShardMode::Sharded(lanes) = &self.mode else {
             unreachable!("serial Window skips sharded preparation");
@@ -506,7 +527,10 @@ impl WindowKeySharding {
             unreachable!("only Window lanes prepare sharded candidates");
         };
         let usage = lanes.usage(&updates);
-        if !self.serial.state_budget.allows(usage.rows, usage.bytes) {
+        let checkpointing = context.job().checkpointing();
+        if !self.serial.state_budget.allows(usage.rows, usage.bytes)
+            || (checkpointing && !checkpoint::workspace_fits(usage, context))
+        {
             return Ok(false);
         }
         let combined = updates
@@ -527,6 +551,9 @@ impl WindowKeySharding {
             metrics.max_lateness_micros,
             metrics.null_event_time_rows,
         )?;
+        if checkpointing {
+            mark_shard_checkpoint_updates(&mut self.serial, &updates);
+        }
         lanes.install(updates);
         self.serial.install_context_identity(context);
         self.serial.state.metrics = totals;
@@ -542,11 +569,7 @@ impl WindowKeySharding {
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
         if self.request.pilot {
-            if let WindowShardMode::Sharded(mut lanes) =
-                mem::replace(&mut self.mode, WindowShardMode::Serial)
-            {
-                self.serial.state.accumulators = lanes.take_committed_for_serial();
-            }
+            self.demote(context.job().checkpointing());
             return self
                 .serial
                 .process_data(ingress, batch, context, output)
@@ -562,6 +585,24 @@ impl WindowKeySharding {
             .await;
         lanes.restore_reference_map(mem::take(&mut self.serial.state.accumulators));
         result
+    }
+
+    fn demote(&mut self, checkpointing: bool) {
+        if let WindowShardMode::Sharded(mut lanes) =
+            mem::replace(&mut self.mode, WindowShardMode::Serial)
+        {
+            self.serial.state.accumulators = lanes.take_committed_for_serial();
+            if checkpointing && self.serial.state.accumulators.is_empty() {
+                self.serial
+                    .finish_pending_encoding(PendingEncodingKind::Base, None);
+            }
+        }
+    }
+}
+
+fn mark_shard_checkpoint_updates(serial: &mut WindowAggregateOperator, updates: &Updates) {
+    for update in updates.iter().flatten() {
+        serial.mark_checkpoint_updates(&update.accumulators, &update.created);
     }
 }
 
@@ -670,6 +711,9 @@ impl PartitionedWindow {
         match serial.emit_closed(closed, context, output).await {
             Ok(removed) => {
                 self.release_closed(&removed);
+                if context.job().checkpointing() {
+                    serial.mark_closed(removed);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -1389,6 +1433,200 @@ mod tests {
     fn job() -> StreamJobContext {
         StreamJobContext::new(0, "window", JsonMap::new(), None, CancellationToken::new())
             .with_checkpointing(false)
+    }
+
+    fn managed_job(bytes: usize) -> StreamJobContext {
+        use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+        let mut owner = JobMorselOwner::new(1, 4, Arc::default());
+        owner.cap_bytes_before_start(bytes);
+        StreamJobContext::new(
+            1,
+            "0".repeat(64),
+            JsonMap::new(),
+            None,
+            CancellationToken::new(),
+        )
+        .with_morsel_owner(owner)
+    }
+
+    async fn managed_snapshot(
+        operator: &mut dyn StreamOperator,
+        context: &StreamOperatorContext<'_>,
+        epoch: Epoch,
+    ) -> OperatorStateSnapshot {
+        operator.prepare_checkpoint_async(context).await.unwrap();
+        operator.checkpoint(epoch).unwrap()
+    }
+
+    async fn managed_output(
+        operator: &mut dyn StreamOperator,
+        context: &StreamOperatorContext<'_>,
+    ) -> Vec<Batch> {
+        let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+        operator.on_end(context, &mut output).await.unwrap();
+        output
+            .drain("output")
+            .into_iter()
+            .map(|message| message.into_data().unwrap())
+            .collect()
+    }
+
+    fn assert_managed_output(actual: &[Batch], expected: &[Batch]) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert_eq!(actual.metadata(), expected.metadata());
+            assert_eq!(
+                actual.table_payload().unwrap().batches(),
+                expected.table_payload().unwrap().batches(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_managed_window_declines_shards_without_checkpoint_workspace() {
+        let (mut operator, record) = window_and_record(true);
+        let job = managed_job(8 << 10);
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let input = batch(record);
+        let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+        let mut serial = operator.serial.replica();
+        let lanes = PartitionedWindow::new(&operator.serial, &operator.request);
+        let lane = lanes.route(Some("one"));
+        operator.mode = WindowShardMode::Sharded(lanes);
+        let mut update = array::from_fn(|_| None);
+        update[lane] = Some(
+            operator
+                .serial
+                .prepare_input_batch(&input, &context)
+                .unwrap(),
+        );
+        if !operator.commit_candidate(update, &context).unwrap() {
+            operator
+                .replay_input("input", input.clone(), &context, &mut output)
+                .await
+                .unwrap();
+        }
+        serial
+            .process_data("input", input, &context, &mut output)
+            .await
+            .unwrap();
+        let actual = managed_snapshot(&mut operator, &context, Epoch::INITIAL).await;
+        let expected = managed_snapshot(&mut serial, &context, Epoch::INITIAL).await;
+        assert!(
+            actual.segments == expected.segments,
+            "actual segments {:?} differ from ordinary segments {:?}",
+            actual.segments.keys().collect::<Vec<_>>(),
+            expected.segments.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(actual.inline_metadata, expected.inline_metadata);
+        assert!(matches!(operator.mode, WindowShardMode::Serial));
+    }
+
+    #[tokio::test]
+    async fn test_managed_window_demotion_keeps_existing_base_and_serial_delta() {
+        let (mut operator, record) = window_and_record(false);
+        let job = managed_job(80 << 10);
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+        let input = batch(record.clone());
+        operator
+            .process_data("input", input, &context, &mut output)
+            .await
+            .unwrap();
+        let before = managed_snapshot(&mut operator, &context, Epoch::INITIAL).await;
+        assert!(matches!(operator.mode, WindowShardMode::Sharded(_)));
+        let (base, bytes) = before.segments.first_key_value().unwrap();
+        assert!(base.starts_with("base-"));
+
+        operator.request.pilot = true;
+        let rows = 128;
+        let suffix = RecordBatch::try_new(
+            record.schema(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from_value(1, rows)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|row| format!("key-{row:04}-{}", "x".repeat(96))),
+                )),
+                Arc::new(Float64Array::from_value(1.0, rows)),
+            ],
+        )
+        .unwrap();
+        operator
+            .process_data("input", batch(suffix), &context, &mut output)
+            .await
+            .unwrap();
+        assert!(matches!(operator.mode, WindowShardMode::Serial));
+        let after = managed_snapshot(&mut operator, &context, Epoch::INITIAL.next().unwrap()).await;
+        assert!(
+            after.segments.get(base) == Some(bytes),
+            "demotion must retain the previous base"
+        );
+        assert!(
+            after
+                .segments
+                .keys()
+                .any(|segment| segment.starts_with("delta-"))
+        );
+        let mut restored = operator.serial.replica();
+        restored.restore(&after).unwrap();
+        let expected = managed_output(&mut operator, &context).await;
+        assert_eq!(expected[0].num_rows(), rows + 1);
+        assert_managed_output(&managed_output(&mut restored, &context).await, &expected);
+    }
+
+    #[tokio::test]
+    async fn test_managed_window_restores_existing_opaque_cut_over_shard_workspace() {
+        let (mut operator, record) = window_and_record(true);
+        let job = managed_job(8 << 10);
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut serial = operator.serial.replica();
+        let mut output = EdgeCollector::new(serial.output_ports().to_vec());
+        serial
+            .process_data("input", batch(record), &context, &mut output)
+            .await
+            .unwrap();
+        let before = managed_snapshot(&mut serial, &context, Epoch::INITIAL).await;
+        assert!(!before.segments.is_empty());
+        operator.restore_async(&before, &context).await.unwrap();
+        assert!(matches!(operator.mode, WindowShardMode::Serial));
+        assert_managed_output(
+            &managed_output(&mut operator, &context).await,
+            &managed_output(&mut serial, &context).await,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_managed_window_empty_demotion_replaces_old_inventory() {
+        let (mut operator, record) = window_and_record(false);
+        let job = managed_job(80 << 10);
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+        operator
+            .process_data("input", batch(record.clone()), &context, &mut output)
+            .await
+            .unwrap();
+        let before = managed_snapshot(&mut operator, &context, Epoch::INITIAL).await;
+        assert!(!before.segments.is_empty());
+        assert!(matches!(operator.mode, WindowShardMode::Sharded(_)));
+        let watermark = EventTime::from_micros(10);
+        operator
+            .on_watermark(watermark, &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output.drain("output").len(), 1);
+
+        operator.request.pilot = true;
+        let late = StreamOperatorContext::new(&job, "window", Some(watermark));
+        operator
+            .process_data("input", batch(record), &late, &mut output)
+            .await
+            .unwrap();
+        assert!(matches!(operator.mode, WindowShardMode::Serial));
+        let after = managed_snapshot(&mut operator, &late, Epoch::INITIAL.next().unwrap()).await;
+        assert!(after.segments.is_empty());
+        let mut restored = operator.serial.replica();
+        restored.restore(&after).unwrap();
+        assert!(managed_output(&mut restored, &late).await.is_empty());
     }
 
     #[tokio::test]
