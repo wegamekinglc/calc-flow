@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-08: Reclaim expired global streaming Join locators from the end
+  of their index, avoiding explicit shifts of retained entries at the
+  compaction threshold. Managed checkpoints keep their established
+  locator representation and restore behavior.
+
 - 2026-12-06: Add dedicated [SQL engine](docs/table-engine/sql-engine.md) and
   [streaming engine](docs/table-engine/streaming-engine.md) guides. Put table
   architecture, compilation, lifecycle APIs, stream projects, connector

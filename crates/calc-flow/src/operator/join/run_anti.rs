@@ -368,11 +368,9 @@ impl RunState {
     ) -> Result<EvictionPlan> {
         let retained = &self.sides[side.index()];
         let mut plan = EvictionPlan::empty(cut);
-        let expired =
-            &retained.expiration[retained.expiration_head..retained.expiration_head + cut];
-        for (i, block) in expired.chunks(MORSEL_ROWS).enumerate() {
+        for (i, block) in retained.expiring(cut).rchunks(MORSEL_ROWS).enumerate() {
             yield_between_blocks(i, context).await?;
-            plan.count(block);
+            plan.count(block.iter().rev());
         }
         plan.finish(retained, &mut || context.check_cancelled())
     }
@@ -385,16 +383,16 @@ impl RunState {
         emit: Option<&mut dyn StreamCollector>,
     ) -> Result<(u64, u64)> {
         let side = &self.sides[JoinSide::Left.index()];
-        let entries = &side.expiration[side.expiration_head..side.expiration_head + cut];
         let mut progress = ClosedOutput {
             count: 0,
             sequence: self.next_output,
             emit,
         };
-        for (i, block) in entries.chunks(MORSEL_ROWS).enumerate() {
+        for (i, block) in side.expiring(cut).rchunks(MORSEL_ROWS).enumerate() {
             yield_between_blocks(i, context).await?;
             let rows = block
                 .iter()
+                .rev()
                 .copied()
                 .map(|entry| closed_payload(side, entry));
             let mut chunks = LeftChunks::new(rows, output, |ordinal| {
