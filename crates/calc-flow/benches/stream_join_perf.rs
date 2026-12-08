@@ -27,6 +27,9 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use sha2::{Digest, Sha256};
 
+#[path = "support/join_locator_expiration.rs"]
+mod join_locator_expiration;
+
 #[path = "support/native_join_components.rs"]
 #[cfg(feature = "benchmark-internals")]
 mod native_join_components;
@@ -484,6 +487,8 @@ fn main() {
         run_matched(&arguments);
     } else if arguments.first().map(String::as_str) == Some("--native-component") {
         run_native_component(&arguments);
+    } else if arguments.first().map(String::as_str) == Some("--locator-expiration") {
+        join_locator_expiration::run(&arguments[1..]);
     } else {
         benches();
         Criterion::default().configure_from_args().final_summary();

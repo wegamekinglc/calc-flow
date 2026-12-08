@@ -87,6 +87,40 @@ async fn test_anti_strict_closure_eof_then_new_left_probe() {
     assert_eq!(op.status().left.retained_rows, 0);
 }
 
+#[tokio::test]
+async fn test_anti_partial_closure_keeps_chronological_morsel_boundaries() {
+    let morsel_rows = i64::try_from(crate::operator::keyed::MORSEL_ROWS).unwrap();
+    let cut = morsel_rows + 17;
+    let mut op = anti();
+    let job = job().with_checkpointing(false);
+    let mut output = EdgeCollector::new(op.output_ports().to_vec());
+    op.process_data(
+        "left",
+        left_batch((0..cut + 4).rev().collect()),
+        &StreamOperatorContext::new(&job, "match", None),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    assert!(drain_times(&mut output).is_empty());
+    let progress = progress_context(
+        &job,
+        (IngressState::Active, None),
+        (IngressState::Active, Some(cut + 2)),
+    );
+    op.on_ingress_progress_with_output("right", &progress, &mut output)
+        .await
+        .unwrap();
+    assert_eq!(
+        drain_times(&mut output),
+        [
+            (0, (0..morsel_rows).collect::<Vec<_>>()),
+            (1, (morsel_rows..cut).collect())
+        ],
+    );
+    assert_eq!(op.status().left.retained_rows, 4);
+}
+
 struct Interrupt {
     accepted: Vec<u64>,
     cancel: Option<CancellationToken>,

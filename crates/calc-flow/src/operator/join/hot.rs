@@ -129,6 +129,7 @@ impl HotProjection {
 
 #[cfg(test)]
 mod tests {
+    mod locator_tail;
     mod projected_gather;
 
     use super::*;

@@ -38,6 +38,7 @@ const ROW_COLUMN_BYTES: usize =
 #[cfg(test)]
 thread_local! {
     pub(super) static IDENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static GLOBAL_LOCATOR_COPY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MERGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -565,17 +566,29 @@ fn deferred_locator_bytes(rows: usize) -> Option<usize> {
 }
 
 /// Reclaim a mostly expired locator array while keeping small watermark advances cheap.
-fn compact_locator_prefix(entries: &mut Vec<LocatorEntry>, head: &mut usize) -> usize {
+fn compact_locator_prefix(
+    entries: &mut Vec<LocatorEntry>,
+    head: &mut usize,
+    #[cfg(test)] global: bool,
+) -> usize {
     let active = entries.len() - *head;
-    if *head < 64 || active > *head / 3 {
+    if !should_reclaim_locators(*head, active) {
         return 0;
     }
     let old_capacity = entries.capacity();
+    #[cfg(test)]
+    if global {
+        GLOBAL_LOCATOR_COPY_ROWS.set(GLOBAL_LOCATOR_COPY_ROWS.get() + active);
+    }
     entries.copy_within(*head.., 0);
     entries.truncate(active);
     entries.shrink_to_fit();
     *head = 0;
     (old_capacity - entries.capacity()) * size_of::<LocatorEntry>()
+}
+
+fn should_reclaim_locators(expired: usize, active: usize) -> bool {
+    expired >= 64 && active <= expired / 3
 }
 
 #[derive(Clone)]
@@ -598,6 +611,7 @@ impl Bucket {
 struct Side {
     runs: BTreeMap<RunId, LiveRun>,
     buckets: BTreeMap<GroupId, Bucket>,
+    // The chronological head occupies the suffix so expiry can truncate it.
     expiration: Vec<LocatorEntry>,
     expiration_head: usize,
     rows: usize,
@@ -620,6 +634,27 @@ impl Side {
 
     fn expiration_charge(&self) -> usize {
         self.expiration.capacity() * size_of::<LocatorEntry>()
+    }
+
+    fn live_expiration(&self) -> &[LocatorEntry] {
+        &self.expiration[..self.expiration.len() - self.expiration_head]
+    }
+
+    /// Returns the expiring rows in newest-first storage order.
+    fn expiring(&self, cut: usize) -> &[LocatorEntry] {
+        let live = self.live_expiration();
+        &live[live.len() - cut..]
+    }
+
+    fn reclaim_expiration(&mut self) {
+        let active = self.expiration.len() - self.expiration_head;
+        if should_reclaim_locators(self.expiration_head, active) {
+            let old_charge = self.expiration_charge();
+            self.expiration.truncate(active);
+            self.expiration.shrink_to_fit();
+            self.expiration_head = 0;
+            self.bytes -= old_charge - self.expiration_charge();
+        }
     }
 }
 
@@ -679,10 +714,7 @@ impl SideUpdate {
                 )
             })
             .collect::<Vec<_>>();
-        let expiration = merge(
-            &side.expiration[side.expiration_head..],
-            &expiration_entries,
-        );
+        let expiration = merge_expiration(side.live_expiration(), &expiration_entries);
         let new_owner_bytes = buckets.iter().try_fold(run_bytes, |total, (_, bucket)| {
             total.checked_add(bucket.charge())
         });
@@ -1054,9 +1086,8 @@ struct EvictionPlan {
 
 impl EvictionPlan {
     fn new(side: &Side, cut: usize) -> Result<Self> {
-        let expired = &side.expiration[side.expiration_head..side.expiration_head + cut];
         let mut plan = Self::empty(cut);
-        plan.count(expired);
+        plan.count(side.expiring(cut).iter().rev());
         plan.finish(side, &mut || Ok(()))
     }
 
@@ -1069,7 +1100,7 @@ impl EvictionPlan {
         }
     }
 
-    fn count(&mut self, expired: &[LocatorEntry]) {
+    fn count<'a>(&mut self, expired: impl IntoIterator<Item = &'a LocatorEntry>) {
         for entry in expired {
             *self.run_cuts.entry(entry.locator.run).or_default() += 1;
             *self.group_cuts.entry(entry.group).or_default() += 1;
@@ -1208,11 +1239,12 @@ impl RunState {
         extension_micros: u64,
         opposite_watermark: EventTime,
     ) -> usize {
-        let state = &self.sides[side.index()];
-        state.expiration[state.expiration_head..].partition_point(|entry| {
-            i128::from(entry.time.as_micros()) + i128::from(extension_micros)
-                < i128::from(opposite_watermark.as_micros())
-        })
+        let live = self.sides[side.index()].live_expiration();
+        live.len()
+            - live.partition_point(|entry| {
+                i128::from(entry.time.as_micros()) + i128::from(extension_micros)
+                    >= i128::from(opposite_watermark.as_micros())
+            })
     }
 
     pub(super) fn bytes(&self, side: JoinSide) -> usize {
@@ -1297,7 +1329,7 @@ impl RunState {
 
     pub(super) fn evict_end(&mut self, side: JoinSide) -> Result<Eviction> {
         let state = &self.sides[side.index()];
-        let cut = state.expiration.len() - state.expiration_head;
+        let cut = state.live_expiration().len();
         let plan = EvictionPlan::new(state, cut)?;
         Ok(self.apply_eviction(side, plan))
     }
@@ -1344,7 +1376,12 @@ impl RunState {
             if bucket.head == bucket.entries.len() {
                 side.buckets.remove(&group);
             } else {
-                side.bytes -= compact_locator_prefix(&mut bucket.entries, &mut bucket.head);
+                side.bytes -= compact_locator_prefix(
+                    &mut bucket.entries,
+                    &mut bucket.head,
+                    #[cfg(test)]
+                    false,
+                );
             }
         }
         side.expiration_head += plan.cut;
@@ -1357,7 +1394,7 @@ impl RunState {
             side.expiration_head = 0;
             side.bytes = 0;
         } else if cut > 0 {
-            side.bytes -= compact_locator_prefix(&mut side.expiration, &mut side.expiration_head);
+            side.reclaim_expiration();
         }
         if cut > 0 {
             self.dirty.runs[index].extend(affected);
@@ -2175,15 +2212,17 @@ fn validate_snapshot(snapshot: &RunStateSnapshot) -> Result<()> {
             }
         }
         if side.expiration_head > side.expiration.len()
-            || side.expiration[side.expiration_head..]
+            || side
+                .live_expiration()
                 .windows(2)
-                .any(|pair| pair[0].identity() >= pair[1].identity())
+                .any(|pair| pair[0].identity() <= pair[1].identity())
         {
             return Err(run_error(
                 "restored expiration locators are not strictly ordered",
             ));
         }
-        let expiration = side.expiration[side.expiration_head..]
+        let expiration = side
+            .live_expiration()
             .iter()
             .map(LocatorEntry::index_owner)
             .collect::<BTreeSet<_>>();
@@ -2205,6 +2244,42 @@ fn validate_snapshot(snapshot: &RunStateSnapshot) -> Result<()> {
         return Err(run_error("restored run-ID frontier regressed"));
     }
     Ok(())
+}
+
+fn merge_expiration(previous: &[LocatorEntry], incoming: &[LocatorEntry]) -> Vec<LocatorEntry> {
+    #[cfg(test)]
+    MERGE_VISITS.with(|count| count.set(count.get() + previous.len() + incoming.len()));
+    let Some(latest) = incoming.last() else {
+        return previous.to_vec();
+    };
+    let mut merged = Vec::with_capacity(previous.len() + incoming.len());
+    if previous
+        .first()
+        .is_none_or(|old| old.identity() <= incoming[0].identity())
+    {
+        merged.extend(incoming.iter().rev().copied());
+        merged.extend_from_slice(previous);
+        return merged;
+    }
+
+    let split = previous.partition_point(|old| old.identity() > latest.identity());
+    let (prefix, mut older) = previous.split_at(split);
+    let mut newer = incoming;
+    merged.extend_from_slice(prefix);
+    while let (Some((old, old_tail)), Some((new, new_tail))) =
+        (older.split_first(), newer.split_last())
+    {
+        if old.identity() > new.identity() {
+            merged.push(*old);
+            older = old_tail;
+        } else {
+            merged.push(*new);
+            newer = new_tail;
+        }
+    }
+    merged.extend_from_slice(older);
+    merged.extend(newer.iter().rev().copied());
+    merged
 }
 
 fn merge(left: &[LocatorEntry], right: &[LocatorEntry]) -> Vec<LocatorEntry> {
