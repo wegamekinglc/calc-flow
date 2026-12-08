@@ -54,19 +54,18 @@ impl CsvCodec {
     }
 
     fn resolve_schema(&self, bytes: &[u8], schema: &[ArrowFieldSpec]) -> Result<SchemaRef> {
-        let inferred = self.infer_schema(bytes)?;
         if schema.is_empty() {
-            return Ok(inferred);
+            return self.infer_schema(bytes, None);
         }
         let expected = schema_from_spec(schema)?;
         if self.header {
-            // The header row names the columns, so an explicit schema
-            // must agree with it; headerless payloads map positionally.
-            let fields_agree = expected.fields().len() == inferred.fields().len()
+            // A zero-row sample reads the header without inferring data types.
+            let header = self.infer_schema(bytes, Some(0))?;
+            let fields_agree = expected.fields().len() == header.fields().len()
                 && expected
                     .fields()
                     .iter()
-                    .zip(inferred.fields())
+                    .zip(header.fields())
                     .all(|(left, right)| left.name() == right.name());
             if !fields_agree {
                 return Err(codec_error(
@@ -76,13 +75,16 @@ impl CsvCodec {
                 ));
             }
         }
+        // Arrow checks UTF-8 after removing CSV delimiters from decoded records.
+        std::str::from_utf8(bytes)
+            .map_err(|_| codec_error(&self.identity, "decode", "payload is not valid UTF-8"))?;
         Ok(expected)
     }
 
-    fn infer_schema(&self, bytes: &[u8]) -> Result<SchemaRef> {
+    fn infer_schema(&self, bytes: &[u8], max_records: Option<usize>) -> Result<SchemaRef> {
         let format = CsvFormat::default().with_header(self.header);
         let (inferred, _) = format
-            .infer_schema(bytes, None)
+            .infer_schema(bytes, max_records)
             .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
         Ok(SchemaRef::from(inferred))
     }
@@ -134,5 +136,102 @@ impl FormatEncoder for CsvCodec {
                 .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
         }
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{Int64Array, StringArray};
+
+    use super::*;
+
+    #[test]
+    fn explicit_header_mismatch_precedes_malformed_data_rows() {
+        let codec = CsvCodec::new("1", true).unwrap();
+        let schema = [ArrowFieldSpec {
+            name: "expected".into(),
+            data_type: "int64".into(),
+            nullable: true,
+        }];
+        let error = codec
+            .decode(
+                b"other\n1,2\n",
+                &DecodeBounds::new(10, 1024).unwrap(),
+                &schema,
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("payload columns do not match the explicit schema"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn explicit_csv_preserves_quoted_headers_and_positional_fields() {
+        let schema = [
+            ArrowFieldSpec {
+                name: "label,column".into(),
+                data_type: "string".into(),
+                nullable: false,
+            },
+            ArrowFieldSpec {
+                name: "value".into(),
+                data_type: "int64".into(),
+                nullable: true,
+            },
+        ];
+        let inputs: [(bool, &[u8]); 2] = [
+            (
+                true,
+                b"\xef\xbb\xbf\"label,column\",value\r\n\"a,b\",-1\r\nc,\r\n",
+            ),
+            (false, b"\"a,b\",-1\r\nc,\r\n"),
+        ];
+        for (header, bytes) in inputs {
+            let batch = CsvCodec::new("1", header)
+                .unwrap()
+                .decode(bytes, &DecodeBounds::new(10, 4096).unwrap(), &schema)
+                .unwrap();
+            let record = &batch.table_payload().unwrap().batches()[0];
+            assert_eq!(record.schema(), schema_from_spec(&schema).unwrap());
+            assert_eq!(
+                record
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap(),
+                &StringArray::from(vec!["a,b", "c"])
+            );
+            assert_eq!(
+                record
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap(),
+                &Int64Array::from(vec![Some(-1), None])
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_csv_rejects_invalid_utf8() {
+        let schema = [ArrowFieldSpec {
+            name: "value".into(),
+            data_type: "string".into(),
+            nullable: true,
+        }];
+        let bounds = DecodeBounds::new(10, 4096).unwrap();
+        for (header, bytes) in [(true, &b"value\n\xff\n"[..]), (false, &b"\xff\n"[..])] {
+            let error = CsvCodec::new("1", header)
+                .unwrap()
+                .decode(bytes, &bounds, &schema)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("payload is not valid UTF-8"),
+                "{error}"
+            );
+        }
     }
 }
