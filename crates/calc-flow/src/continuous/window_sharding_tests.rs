@@ -413,16 +413,26 @@ async fn assert_canonical_window_cut(root: &Path, epoch: Epoch, offset: u64) {
 fn compensated_pilot_record(after_cut: bool) -> RecordBatch {
     let (start, end) = if after_cut { (11, 21) } else { (1, 11) };
     let reference = pilot_record(start, end, false);
-    let values = (0..PILOT_ROWS).map(|row| match (after_cut, row) {
-        (false, row) if (PILOT_ROWS / 2..PILOT_ROWS / 2 + KEYS).contains(&row) => 1e16,
-        (false, row) if row >= PILOT_ROWS / 2 + KEYS => 1.0,
-        (true, row) if row < KEYS => -1e16,
-        (true, row) if row < PILOT_ROWS / 2 => 0.0,
-        _ => 1.0,
-    });
+    let values = (0..PILOT_ROWS).map(|row| compensated_pilot_value(row, after_cut));
     let mut columns = reference.columns().to_vec();
     columns[2] = Arc::new(Float64Array::from_iter_values(values));
     RecordBatch::try_new(reference.schema(), columns).unwrap()
+}
+
+fn compensated_pilot_value(row: usize, after_cut: bool) -> f64 {
+    if after_cut {
+        if row < KEYS {
+            -1e16
+        } else if row < PILOT_ROWS / 2 {
+            0.0
+        } else {
+            1.0
+        }
+    } else if (PILOT_ROWS / 2..PILOT_ROWS / 2 + KEYS).contains(&row) {
+        1e16
+    } else {
+        1.0
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
