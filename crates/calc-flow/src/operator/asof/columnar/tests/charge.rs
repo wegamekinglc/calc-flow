@@ -183,7 +183,7 @@ fn partial_output_text_bytes(state: &ColumnarState, selection: &Selection) -> us
 #[test]
 fn test_asof_partial_runs_charge_and_materialize_without_per_row_indices() {
     use super::super::materialize::INDEXED_OUTPUT_ROWS;
-    use crate::Batch;
+    use crate::{Batch, BatchMetadata};
     use datafusion::execution::memory_pool::MemoryConsumer;
 
     let declaration = spec(0, 8_192, 1 << 24);
@@ -271,7 +271,7 @@ fn test_asof_partial_runs_charge_and_materialize_without_per_row_indices() {
     assert_eq!(output, expected);
     let visible_bytes =
         2 * (3 * rows.len() * 8 + (rows.len() + 1) * 4 + rows.len().div_ceil(8)) + physical_bytes;
-    let batch = Batch::table(vec![output], Default::default()).unwrap();
+    let batch = Batch::table(vec![output], BatchMetadata::default()).unwrap();
     assert_eq!(batch.estimated_bytes().unwrap(), visible_bytes);
 
     assert!(

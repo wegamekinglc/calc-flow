@@ -433,15 +433,18 @@ mod legacy {
                 .count();
             (runs, shortest, prefix)
         });
+        assert_eq!(geometry, expected_range_geometry(case, count));
+        json!({"left": geometry[0], "right": geometry[1]})
+    }
+
+    fn expected_range_geometry(case: RangeCase, count: usize) -> [(usize, usize, usize); 2] {
         let min_partial = RANGE_CUTS[1] - RANGE_RUN_ROWS;
-        let expected = match case {
+        match case {
             RangeCase::Ordered => [(2, min_partial, count); 2],
             RangeCase::Fragmented => [(2, min_partial, 1); 2],
             RangeCase::LateFragmented => [(2, min_partial, LATE_SWAP - RANGE_CUTS[0]); 2],
             RangeCase::OneHitPerRun => [(1, count, count), (count, 1, count)],
-        };
-        assert_eq!(geometry, expected);
-        json!({"left": geometry[0], "right": geometry[1]})
+        }
     }
 
     fn range_sample(

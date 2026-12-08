@@ -130,7 +130,9 @@ impl ColumnarState {
                 .try_fold(charge, add_charge)
         })?;
         // Arrow concat reserves its values buffer before validating narrow offsets.
-        Ok((charge <= i32::MAX as usize).then_some((charge, SideLayout::Ranges(ranges))))
+        Ok(i32::try_from(charge)
+            .is_ok()
+            .then_some((charge, SideLayout::Ranges(ranges))))
     }
 
     #[cfg(test)]
