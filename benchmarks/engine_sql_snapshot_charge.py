@@ -47,17 +47,17 @@ class SqlSnapshotChargeCase:
             sql_compact_state_budget=cf.StateBudget(groups, 512 << 20),
         )
         self.expected = tuple(
-            self._snapshot(inputs, keys, values, missing, touched, epoch)
+            self._snapshot(inputs, values, missing, touched, epoch)
             for epoch in range(updates + 1)
         )
         self.loop = asyncio.new_event_loop()
 
     @staticmethod
-    def _snapshot(inputs, keys, values, missing, touched, epoch) -> pa.Table:
+    def _snapshot(inputs, values, missing, touched, epoch) -> pa.Table:
         totals = values.copy()
         totals[:touched] *= epoch + 1
         output = {
-            "key": keys,
+            "key": inputs["key"],
             "total": pa.array(totals, mask=missing),
             "mean": pa.array(values.astype(np.float64), mask=missing),
             "lo": inputs["value"],
