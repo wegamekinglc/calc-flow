@@ -90,9 +90,14 @@ def _create_case(case: dict, root: Path):
         case "warm":
             factory = WarmCase
         case "engines":
-            from benchmarks.engine_comparison import EngineCase
+            if case.get("fixture") == "distinct-history":
+                from benchmarks.engine_distinct_history import DistinctHistoryCase
 
-            factory = EngineCase
+                factory = DistinctHistoryCase
+            else:
+                from benchmarks.engine_comparison import EngineCase
+
+                factory = EngineCase
         case "cross-section-order":
             from benchmarks.engine_cross_section import CrossSectionOrderCase
 

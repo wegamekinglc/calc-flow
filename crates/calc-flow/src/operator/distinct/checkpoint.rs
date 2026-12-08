@@ -119,13 +119,7 @@ impl DistinctOperator {
             self.descriptor_bound()?,
             "checkpoint control/identity",
         )?;
-        let history = owned::combine(
-            &state.history,
-            self.output[0].schema().unwrap(),
-            &self.columns,
-            &pool,
-            check,
-        )?;
+        let history = self.combine_history(state, check)?;
         let data = encode_data(&history.batch, &pool, check)?;
         let meta = encode_metadata(&history.batch, &pool, check)?;
         let control = self.encode_control(
@@ -258,8 +252,10 @@ impl DistinctOperator {
         Ok((control, scratch))
     }
     fn install_restore(&mut self, candidate: RestoreCandidate) {
+        self.single_worker = None;
         let state = self.stream.as_mut().unwrap();
         state.history = candidate.history;
+        state.packed = None;
         state.accepted = candidate.control.accepted_rows;
         state.closed = candidate.control.closed;
         state.watermark = candidate.control.last_watermark;

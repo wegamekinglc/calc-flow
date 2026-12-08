@@ -3,7 +3,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::SchemaRef,
+    arrow::{
+        array::{Array, Int64Array},
+        datatypes::{DataType, SchemaRef},
+    },
     execution::memory_pool::{MemoryPool, UnboundedMemoryPool},
 };
 
@@ -33,6 +36,8 @@ pub struct DistinctOperator {
     spec: DistinctSpec,
     input: [Port; 1],
     output: [Port; 1],
+    packed_key: Option<usize>,
+    single_worker: Option<bool>,
     stream: Option<StreamState>,
     config: DataFusionConfig,
     pool: Arc<OwnedStatePool>,
@@ -40,8 +45,9 @@ pub struct DistinctOperator {
 }
 
 struct StreamState {
-    pool: Arc<OwnedStatePool>,
+    pool: Arc<dyn MemoryPool>,
     history: Vec<Arc<owned::OwnedBatch>>,
+    packed: Option<owned::PackedTail>,
     accepted: usize,
     closed: bool,
     watermark: Option<EventTime>,
@@ -114,10 +120,13 @@ impl DistinctOperator {
         drop(spec);
         let spec = fresh_spec;
         let output = owned::projected_schema(&schema, &columns)?;
+        let packed_key = packed_key_index(&schema, &output, &columns, spec.history())?;
         Ok(Self {
             name: name.into(),
             columns,
             spec,
+            packed_key,
+            single_worker: None,
             stream: None,
             config: DataFusionConfig::default(),
             pool,
@@ -240,13 +249,13 @@ impl DistinctOperator {
 
     fn ensure_stream(&mut self) -> Result<()> {
         if self.stream.is_none() {
-            let pool = self.pool.clone();
-            let erased: Arc<dyn MemoryPool> = pool.clone();
-            let control = owned::reserve(&erased, 4096 + self.metric_storage(), "stream control")
+            let pool: Arc<dyn MemoryPool> = self.pool.clone();
+            let control = owned::reserve(&pool, 4096 + self.metric_storage(), "stream control")
                 .map_err(|e| qualify(&self.name, e))?;
             self.stream = Some(StreamState {
                 pool,
                 history: vec![],
+                packed: None,
                 accepted: 0,
                 closed: false,
                 watermark: None,
@@ -275,6 +284,7 @@ impl DistinctOperator {
         let state = self.stream.as_mut().unwrap();
         state.closed = true;
         state.history = Vec::new();
+        state.packed = None;
         state.capture = None;
         Ok(())
     }
@@ -288,21 +298,33 @@ impl DistinctOperator {
         if state.closed {
             return Ok(None);
         }
-        let pool: Arc<dyn MemoryPool> = state.pool.clone();
-        let combined = owned::combine(
-            &state.history,
-            self.output[0].schema().unwrap(),
-            &self.columns,
-            &pool,
-            &|| context.check_cancelled(),
-        )?;
-        Ok(Some((combined, pool)))
+        let combined = self.combine_history(state, &|| context.check_cancelled())?;
+        Ok(Some((combined, state.pool.clone())))
     }
-    fn accepted_rows(&self, raw: &Batch, context: &StreamOperatorContext<'_>) -> Result<usize> {
+    fn combine_history(
+        &self,
+        state: &StreamState,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<owned::OwnedBatch> {
+        let schema = self.output[0].schema().unwrap();
+        let Some(packed) = &state.packed else {
+            return owned::combine(&state.history, schema, &self.columns, &state.pool, check);
+        };
+        let tail = packed.materialize(schema, &state.pool, check)?;
+        if state.history.is_empty() {
+            return Ok(tail);
+        }
+        owned::combine_with_tail(
+            &state.history,
+            Some(&tail),
+            schema,
+            &self.columns,
+            &state.pool,
+            check,
+        )
+    }
+    fn accepted_rows(&self, rows: usize) -> Result<usize> {
         let old = self.stream.as_ref().map_or(0, |s| s.accepted);
-        let rows = owned::count(raw, Some(self.spec.history()), &|| {
-            context.check_cancelled()
-        })?;
         let accepted = owned::add(old, rows)?;
         if accepted as u64 > self.spec.state_budget().max_rows() {
             return Err(invalid(
@@ -317,28 +339,121 @@ impl DistinctOperator {
         Ok(accepted)
     }
     fn admit_data(&mut self, raw: Batch, context: &StreamOperatorContext<'_>) -> Result<()> {
-        let accepted = self.accepted_rows(&raw, context)?;
+        let check = || context.check_cancelled();
+        if let Some(array) = self.singleton_column(&raw)? {
+            let value = array.is_valid(0).then(|| array.value(0));
+            return self.admit_singleton(value, raw.metadata(), &check);
+        }
+        self.admit_arrow(raw, &check)
+    }
+
+    fn singleton_column<'a>(&mut self, raw: &'a Batch) -> Result<Option<&'a Int64Array>> {
+        let Some(key) = self.packed_key else {
+            return Ok(None);
+        };
+        if self.single_worker == Some(false) || raw.num_rows() != 1 {
+            return Ok(None);
+        }
+        let [record] = raw.table_payload()?.batches() else {
+            return Ok(None);
+        };
+        let Some(array) = record.column(key).as_any().downcast_ref::<Int64Array>() else {
+            return Ok(None);
+        };
+        // Resolve the worker count when the first compatible record arrives.
+        let single_worker = self.single_worker.get_or_insert_with(|| {
+            tokio::runtime::Handle::try_current()
+                .is_ok_and(|handle| handle.metrics().num_workers() == 1)
+        });
+        Ok((*single_worker).then_some(array))
+    }
+
+    fn admit_arrow(&mut self, raw: Batch, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let accepted = self.accepted_rows(owned::count(&raw, Some(self.spec.history()), check)?)?;
         self.ensure_stream()?;
         let state = self.stream.as_ref().unwrap();
-        let pool: Arc<dyn MemoryPool> = state.pool.clone();
         let copy = owned::normalize(
             &raw,
             &self.columns,
-            &pool,
+            &state.pool,
             Some(self.spec.history()),
-            &|| context.check_cancelled(),
+            check,
         )?;
         drop(raw);
-        let _candidate = history_candidate_lease(state, &pool)?;
-        let mut history = Vec::with_capacity(state.history.len() + 1);
-        history.extend(state.history.iter().cloned());
-        history.push(Arc::new(copy));
-        context.check_cancelled()?;
+        let candidate =
+            state.prepare_history_append(self.output[0].schema().unwrap(), copy, check)?;
+        check()?;
         let state = self.stream.as_mut().unwrap();
-        state.history = history;
+        state.history = candidate.history;
+        state.packed = None;
         state.accepted = accepted;
         state.capture = None;
         Ok(())
+    }
+
+    fn admit_singleton(
+        &mut self,
+        value: Option<i64>,
+        metadata: &BatchMetadata,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let accepted = self.accepted_rows(1)?;
+        self.ensure_stream()?;
+        let state = self.stream.as_mut().unwrap();
+        if let Some(packed) = &mut state.packed {
+            packed.push(value, metadata, &state.pool, check)?;
+        } else {
+            state.packed = Some(owned::PackedTail::new(value, metadata, &state.pool, check)?);
+        }
+        state.accepted = accepted;
+        state.capture = None;
+        Ok(())
+    }
+}
+
+struct HistoryAppend {
+    history: Vec<Arc<owned::OwnedBatch>>,
+    _reservation: datafusion::execution::memory_pool::MemoryReservation,
+}
+
+impl StreamState {
+    fn prepare_history_append(
+        &self,
+        schema: &SchemaRef,
+        copy: owned::OwnedBatch,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<HistoryAppend> {
+        let tail = self
+            .packed
+            .as_ref()
+            .map(|packed| packed.materialize(schema, &self.pool, check))
+            .transpose()?;
+        let capacity = owned::add(self.history.len(), 1 + usize::from(tail.is_some()))?;
+        let reservation = history_candidate_lease(self, capacity)?;
+        let mut history = Vec::with_capacity(capacity);
+        history.extend(self.history.iter().cloned());
+        history.extend(tail.map(Arc::new));
+        history.push(Arc::new(copy));
+        Ok(HistoryAppend {
+            history,
+            _reservation: reservation,
+        })
+    }
+}
+
+fn packed_key_index(
+    input: &SchemaRef,
+    output: &SchemaRef,
+    columns: &[String],
+    history: &DistinctHistory,
+) -> Result<Option<usize>> {
+    match (history, columns) {
+        (DistinctHistory::BoundedSource, [key])
+            if output.field(0).data_type() == &DataType::Int64 =>
+        {
+            input.index_of(key).map(Some).map_err(owned::error)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -438,6 +553,7 @@ impl StreamOperator for DistinctOperator {
     }
     fn reset(&mut self) -> Result<()> {
         self.stream = None;
+        self.single_worker = None;
         Ok(())
     }
     async fn prepare_checkpoint_async(
@@ -523,10 +639,8 @@ fn validate_window_type(schema: &SchemaRef, spec: &DistinctSpec) -> Result<()> {
     }
     Ok(())
 }
-pub(in crate::operator) fn window_time_type(
-    dtype: &datafusion::arrow::datatypes::DataType,
-) -> bool {
-    use datafusion::arrow::datatypes::{DataType, TimeUnit};
+pub(in crate::operator) fn window_time_type(dtype: &DataType) -> bool {
+    use datafusion::arrow::datatypes::TimeUnit;
     matches!(dtype, DataType::Timestamp(TimeUnit::Millisecond, None))
         || matches!(dtype,DataType::Timestamp(TimeUnit::Microsecond,tz) if tz.as_deref().is_none_or(|tz|tz=="UTC"))
 }
@@ -546,12 +660,12 @@ fn validate_final(batch: &Batch, budget: crate::EdgeBudget) -> Result<()> {
 }
 fn history_candidate_lease(
     state: &StreamState,
-    pool: &Arc<dyn MemoryPool>,
+    capacity: usize,
 ) -> Result<datafusion::execution::memory_pool::MemoryReservation> {
     let history = state
         .history
         .iter()
         .try_fold(0, |n, h| owned::add(n, h.charge()))?;
-    let bound = owned::add(owned::mul(state.history.len() + 1, 64)?, history)?;
-    owned::reserve(pool, bound, "candidate history")
+    let bound = owned::add(owned::mul(capacity, 64)?, history)?;
+    owned::reserve(&state.pool, bound, "candidate history")
 }

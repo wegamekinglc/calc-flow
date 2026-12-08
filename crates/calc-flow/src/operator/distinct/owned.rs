@@ -18,8 +18,14 @@ use datafusion::{
 };
 use std::{collections::BTreeSet, sync::Arc};
 
+mod packed;
+pub(super) use packed::PackedTail;
+
 #[cfg(test)]
 mod tests;
+
+const RECORD_DESCRIPTOR_BYTES: usize = 256;
+const COLUMN_DESCRIPTOR_BYTES: usize = 256;
 
 pub(in crate::operator) struct OwnedBatch {
     pub(in crate::operator) batch: Batch,
@@ -39,16 +45,28 @@ pub(in crate::operator) fn combine(
     pool: &Arc<dyn MemoryPool>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<OwnedBatch> {
+    combine_with_tail(history, None, schema, columns, pool, check)
+}
+
+pub(super) fn combine_with_tail(
+    history: &[Arc<OwnedBatch>],
+    tail: Option<&OwnedBatch>,
+    schema: &SchemaRef,
+    columns: &[String],
+    pool: &Arc<dyn MemoryPool>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<OwnedBatch> {
+    let history = history.iter().map(Arc::as_ref).chain(tail);
+    let latest = history.clone().next_back().map(|h| h.batch.metadata());
     let lease = reserve(
         pool,
-        combined_bound(history, columns.len())?,
+        combined_bound(history.clone(), columns.len(), latest.is_none())?,
         "combined query input",
     )?;
-    let metadata = combined_metadata(history, pool)?;
+    let metadata = reserve_combined_metadata(latest, pool)?;
     let records = combined_records(history, schema, check)?;
-    let borrowed = history.last().map(|h| h.batch.metadata());
-    let batch = Batch::table(records, borrowed.cloned().unwrap_or_default())?;
-    if history.is_empty() {
+    let batch = Batch::table(records, latest.cloned().unwrap_or_default())?;
+    if latest.is_none() {
         return normalize(&batch, columns, pool, None, check);
     }
     Ok(OwnedBatch {
@@ -57,36 +75,36 @@ pub(in crate::operator) fn combine(
         metadata_lease: metadata,
     })
 }
-fn combined_bound(history: &[Arc<OwnedBatch>], columns: usize) -> Result<usize> {
-    let empty = if history.is_empty() {
-        mul(columns, 512)?
-    } else {
-        0
-    };
-    history
-        .iter()
-        .try_fold(add(4096, empty)?, |n, h| add(n, h.charge()))
+fn combined_bound<'a>(
+    mut history: impl Iterator<Item = &'a OwnedBatch>,
+    columns: usize,
+    empty: bool,
+) -> Result<usize> {
+    let empty_records = if empty { mul(columns, 512)? } else { 0 };
+    history.try_fold(add(4096, empty_records)?, |n, h| add(n, h.charge()))
 }
-fn combined_metadata(
-    history: &[Arc<OwnedBatch>],
+
+fn reserve_combined_metadata(
+    latest: Option<&BatchMetadata>,
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<MemoryReservation> {
-    match history.last() {
-        Some(h) => super::super::sql::metadata::reserve_with(
-            h.batch.metadata(),
+    match latest {
+        Some(value) => super::super::sql::metadata::reserve_with(
+            value,
             "distinct combined metadata",
             reserve(pool, 0, "combined metadata")?,
         ),
         None => reserve(pool, 4096, "combined metadata"),
     }
 }
-fn combined_records(
-    history: &[Arc<OwnedBatch>],
+
+fn combined_records<'a>(
+    history: impl Iterator<Item = &'a OwnedBatch> + Clone,
     schema: &SchemaRef,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<RecordBatch>> {
     let count = history
-        .iter()
+        .clone()
         .try_fold(0, |n, h| add(n, h.batch.table_payload()?.batches().len()))?;
     let mut records = Vec::with_capacity(count.max(1));
     for h in history {
@@ -158,24 +176,32 @@ fn normalization_leases(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<(MemoryReservation, MemoryReservation)> {
     let table = raw.table_payload()?;
+    let fields = columns
+        .iter()
+        .map(|name| table.schema().field_with_name(name).map_err(error));
     let bound = table
         .batches()
         .iter()
-        .try_fold(column_schema_bound(table.schema(), columns)?, |n, r| {
+        .try_fold(column_schema_bound(fields)?, |n, r| {
             add(n, record_bound(r, columns, domain, check)?)
         })?;
     let data = reserve(pool, bound, "normalization/schema")?;
-    let metadata = super::super::sql::metadata::reserve_with(
-        raw.metadata(),
-        "distinct copy_visible_v2 metadata",
-        MemoryConsumer::new("distinct.metadata").register(pool),
-    )?;
+    let metadata = reserve_copy_metadata(raw.metadata(), pool)?;
     Ok((data, metadata))
 }
-fn column_schema_bound(schema: &SchemaRef, columns: &[String]) -> Result<usize> {
-    columns.iter().try_fold(4096, |n, name| {
-        let field = schema.field_with_name(name).map_err(error)?;
-        add(n, add(512, mul(field.name().len(), 2)?)?)
+fn reserve_copy_metadata(
+    raw: &BatchMetadata,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<MemoryReservation> {
+    super::super::sql::metadata::reserve_with(
+        raw,
+        "distinct copy_visible_v2 metadata",
+        MemoryConsumer::new("distinct.metadata").register(pool),
+    )
+}
+fn column_schema_bound<'a>(mut fields: impl Iterator<Item = Result<&'a Field>>) -> Result<usize> {
+    fields.try_fold(4096, |n, field| {
+        add(n, add(512, mul(field?.name().len(), 2)?)?)
     })
 }
 fn record_bound(
@@ -185,15 +211,17 @@ fn record_bound(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
     let n = count_record(record, domain, check)?;
-    columns.iter().try_fold(256, |bound, name| {
-        let array = record
-            .column_by_name(name)
-            .ok_or_else(|| error("missing key"))?;
-        add(
-            bound,
-            column_bound(array, n, &|row| member(record, row, domain), check)?,
-        )
-    })
+    columns
+        .iter()
+        .try_fold(RECORD_DESCRIPTOR_BYTES, |bound, name| {
+            let array = record
+                .column_by_name(name)
+                .ok_or_else(|| error("missing key"))?;
+            add(
+                bound,
+                column_bound(array, n, &|row| member(record, row, domain), check)?,
+            )
+        })
 }
 fn copy_table(
     raw: &Batch,
@@ -210,12 +238,10 @@ fn copy_table(
         .iter()
         .map(|r| copy_record(r, &schema, columns, domain, check))
         .collect::<Result<Vec<_>>>()?;
-    let metadata = BatchMetadata::new(
-        raw.metadata().source().to_owned(),
-        raw.metadata().sequence(),
-        raw.metadata().attributes().clone(),
-    )?;
-    Batch::table(records, metadata)
+    Batch::table(records, copy_metadata(raw.metadata())?)
+}
+fn copy_metadata(raw: &BatchMetadata) -> Result<BatchMetadata> {
+    BatchMetadata::new(raw.source(), raw.sequence(), raw.attributes().clone())
 }
 fn copy_record(
     record: &RecordBatch,
@@ -253,10 +279,10 @@ fn column_bound(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
     let parts = [
-        256,
+        COLUMN_DESCRIPTOR_BYTES,
         align(value_bytes(array, n, selected, check)?)?,
         offset_bytes(array.data_type(), n)?,
-        null_bytes(array, n)?,
+        null_bytes(n, array.null_count() > 0)?,
     ];
     parts.into_iter().try_fold(0, add)
 }
@@ -294,8 +320,8 @@ fn offset_bytes(dtype: &DataType, n: usize) -> Result<usize> {
     };
     align(mul(add(n, 1)?, width)?)
 }
-fn null_bytes(array: &ArrayRef, n: usize) -> Result<usize> {
-    if array.null_count() > 0 {
+fn null_bytes(n: usize, has_null: bool) -> Result<usize> {
+    if has_null {
         align(n.div_ceil(8))
     } else {
         Ok(0)
