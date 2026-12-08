@@ -46,19 +46,28 @@ impl Mode {
 struct Case {
     keys: usize,
     mode: Mode,
+    history: usize,
+    ticks: usize,
+    include_admission: bool,
 }
 
 impl Case {
-    fn config(self) -> Value {
-        json!({"keys":self.keys,"mode":self.mode.name(),"ticks":self.ticks()})
+    const fn new(keys: usize, mode: Mode) -> Self {
+        Self {
+            keys,
+            mode,
+            history: 1,
+            ticks: if matches!(mode, Mode::All) { 1 } else { TICKS },
+            include_admission: false,
+        }
     }
 
-    const fn ticks(self) -> usize {
-        if matches!(self.mode, Mode::All) {
-            1
-        } else {
-            TICKS
-        }
+    fn config(self) -> Value {
+        json!({"keys":self.keys,"mode":self.mode.name(),"ticks":self.ticks})
+    }
+
+    const fn right_rows(self) -> usize {
+        self.keys * self.history
     }
 
     fn frontiers(self, tick: usize) -> (i64, i64) {
@@ -82,16 +91,27 @@ impl Case {
         number(key + if self.mode == Mode::None { 1024 } else { 0 })
     }
 
+    fn history_time(self, row: usize) -> i64 {
+        self.right_time(row % self.keys) + number(row / self.keys * (self.keys + TICKS))
+    }
+
+    fn latest_right_time(self, key: usize) -> i64 {
+        self.history_time(key + self.keys * (self.history - 1))
+    }
+
     fn probe_time(self, key: usize) -> i64 {
+        if self.history > 1 {
+            return self.latest_right_time(key);
+        }
         match self.mode {
             Mode::None => self.right_time(key),
             Mode::All => number(self.keys + key),
-            Mode::Held | Mode::Removed => number(key.max(TICKS)),
+            Mode::Held | Mode::Removed => number(key.max(self.ticks)),
         }
     }
 
     fn matched(self, key: usize) -> bool {
-        self.mode == Mode::None || self.mode != Mode::All && key >= TICKS
+        self.history > 1 || self.mode == Mode::None || self.mode != Mode::All && key >= self.ticks
     }
 }
 
@@ -132,30 +152,27 @@ fn operator() -> StreamAsofJoinOperator {
     StreamAsofJoinOperator::new("asof", schema(), schema(), spec).unwrap()
 }
 
-fn batch(case: Case, keys: impl Iterator<Item = usize>, left: bool) -> Batch {
-    let keys = keys.collect::<Vec<_>>();
+fn batch(case: Case, rows: impl Iterator<Item = usize>, left: bool) -> Batch {
+    let rows = rows.collect::<Vec<_>>();
+    let keys = || rows.iter().map(|row| row % case.keys);
     let record = RecordBatch::try_new(
         schema(),
         vec![
-            Arc::new(Int64Array::from_iter_values(
-                keys.iter().copied().map(number),
-            )),
+            Arc::new(Int64Array::from_iter_values(keys().map(number))),
             Arc::new(
-                TimestampMicrosecondArray::from_iter_values(keys.iter().map(|&key| {
+                TimestampMicrosecondArray::from_iter_values(rows.iter().map(|&row| {
                     if left {
-                        case.probe_time(key)
+                        case.probe_time(row)
                     } else {
-                        case.right_time(key)
+                        case.history_time(row)
                     }
                 }))
                 .with_timezone("UTC"),
             ),
-            Arc::new(Int64Array::from_iter_values(
-                keys.iter().copied().map(number),
-            )),
+            Arc::new(Int64Array::from_iter_values(keys().map(number))),
             Arc::new(
-                keys.iter()
-                    .map(|&key| {
+                keys()
+                    .map(|key| {
                         if left {
                             Some(number(key) * 7)
                         } else {
@@ -209,7 +226,7 @@ fn validate_status(
     previous_bytes: u64,
 ) -> Value {
     let evicted = case.evicted(tick) as u64;
-    let retained = case.keys as u64 - evicted;
+    let retained = case.right_rows() as u64 - evicted;
     let held = if case.mode == Mode::Held { evicted } else { 0 };
     let (left, right) = case.frontiers(tick);
     assert_eq!(status.retained_right_rows, retained);
@@ -221,7 +238,7 @@ fn validate_status(
     assert_eq!(status.matched_rows, 0);
     assert_eq!(status.unmatched_rows, 0);
     assert_eq!(status.left.accepted_rows, 0);
-    assert_eq!(status.right.accepted_rows, case.keys as u64);
+    assert_eq!(status.right.accepted_rows, case.right_rows() as u64);
     assert_eq!(
         status.left.watermark_micros,
         Some(EventTime::from_micros(left))
@@ -239,7 +256,7 @@ fn validate_status(
     if case.mode == Mode::None {
         assert_eq!(status.state_bytes, previous_bytes);
     }
-    json!({"retained_right_rows":retained,"identity_only_rows":held,"state_rows":retained+held,"evicted_right_rows":evicted,"left_watermark":left,"right_watermark":right,"output_watermark":left.min(right)-1,"pending_left_rows":0,"emitted_left_rows":0,"matched_rows":0,"unmatched_rows":0,"right_accepted_rows":case.keys,"left_accepted_rows":0,"state_bytes":status.state_bytes})
+    json!({"retained_right_rows":retained,"identity_only_rows":held,"state_rows":retained+held,"evicted_right_rows":evicted,"left_watermark":left,"right_watermark":right,"output_watermark":left.min(right)-1,"pending_left_rows":0,"emitted_left_rows":0,"matched_rows":0,"unmatched_rows":0,"right_accepted_rows":case.right_rows(),"left_accepted_rows":0,"state_bytes":status.state_bytes})
 }
 
 fn probe_output_schema() -> Schema {
@@ -299,7 +316,7 @@ fn validate_probe_row(case: Case, record: &RecordBatch, row: usize, offset: usiz
     assert_eq!(integer(7).is_valid(row), matched && offset % 17 != 0);
     if matched {
         assert_eq!(integer(4).value(row), key);
-        assert_eq!(right_time.value(row), case.right_time(offset));
+        assert_eq!(right_time.value(row), case.latest_right_time(offset));
         assert_eq!(integer(6).value(row), key);
         if offset % 17 != 0 {
             assert_eq!(integer(7).value(row), key * 3);
@@ -361,19 +378,21 @@ fn sample(
     let input = StreamOperatorContext::new(&job, "asof", None);
     let mut op = operator();
     let mut output = Collector::default();
+    let admission = case.include_admission.then(Instant::now);
     runtime
         .block_on(op.process_data("right", input_batch.clone(), &input, &mut output))
         .unwrap();
+    let admission_seconds = admission.map_or(0.0, |started| started.elapsed().as_secs_f64());
     let before_state_bytes = op.status().state_bytes;
     assert!(before_state_bytes > 0);
-    let contexts = (1..=case.ticks())
+    let contexts = (1..=case.ticks)
         .map(|tick| {
             let (left, right) = case.frontiers(tick);
             progress(&job, left, right)
         })
         .collect::<Vec<_>>();
-    let mut tick_seconds = Vec::with_capacity(case.ticks());
-    let mut statuses = Vec::with_capacity(case.ticks());
+    let mut tick_seconds = Vec::with_capacity(case.ticks);
+    let mut statuses = Vec::with_capacity(case.ticks);
     let mut previous_bytes = before_state_bytes;
     for (tick, context) in contexts.iter().enumerate() {
         let (left, right) = case.frontiers(tick + 1);
@@ -405,7 +424,7 @@ fn sample(
         checkpoint_digest.update(segment.bytes());
         checkpoint_bytes += segment.bytes().len();
     }
-    let mut result = json!({"seconds":tick_seconds.iter().sum::<f64>(),"tick_seconds":tick_seconds,"statuses":statuses,"before_state_bytes":before_state_bytes,"output_rows":0,"checkpoint_bytes":checkpoint_bytes,"checkpoint_state_bytes":status.state_bytes,"checkpoint_sha256":hex::encode(checkpoint_digest.finalize()),"validated_status":true,"validated_recovery":recover});
+    let mut result = json!({"seconds":admission_seconds+tick_seconds.iter().sum::<f64>(),"tick_seconds":tick_seconds,"statuses":statuses,"before_state_bytes":before_state_bytes,"output_rows":0,"checkpoint_bytes":checkpoint_bytes,"checkpoint_state_bytes":status.state_bytes,"checkpoint_sha256":hex::encode(checkpoint_digest.finalize()),"validated_status":true,"validated_recovery":recover});
     if recover {
         let mut restored = operator();
         restored.restore(&snapshot).unwrap();
@@ -452,6 +471,62 @@ fn sample(
     result
 }
 
+fn run_case(runtime: &tokio::runtime::Runtime, name: &str, case: Case, samples: usize) -> Value {
+    let input = batch(case, 0..case.right_rows(), false);
+    let oracle = sample(runtime, case, &input, true);
+    let observations = (0..samples)
+        .map(|_| sample(runtime, case, &input, false))
+        .collect::<Vec<_>>();
+    json!({"name":name,"config":case.config(),"oracle":oracle,"samples":observations})
+}
+
+fn prefix_cases() -> [(&'static str, Case); 5] {
+    let singleton = Case::new(4096, Mode::None);
+    [
+        (
+            "singleton_one_tick",
+            Case {
+                ticks: 1,
+                ..singleton
+            },
+        ),
+        (
+            "singleton_two_ticks",
+            Case {
+                ticks: 2,
+                ..singleton
+            },
+        ),
+        ("singleton_32_ticks", singleton),
+        (
+            "sparse_long_history",
+            Case {
+                history: 64,
+                ..Case::new(512, Mode::Held)
+            },
+        ),
+        (
+            "admit_and_one_tick",
+            Case {
+                ticks: 1,
+                include_admission: true,
+                ..singleton
+            },
+        ),
+    ]
+}
+
+fn default_cases(runtime: &tokio::runtime::Runtime, samples: usize) -> Vec<Value> {
+    let mut cases = Vec::new();
+    for keys in [4096, 65536] {
+        for mode in [Mode::Held, Mode::Removed, Mode::None, Mode::All] {
+            let name = format!("{}_{keys}", mode.name());
+            cases.push(run_case(runtime, &name, Case::new(keys, mode), samples));
+        }
+    }
+    cases
+}
+
 fn main() {
     let args = std::env::args_os().collect::<Vec<_>>(); // nosemgrep: args-os
     let check = args.iter().any(|arg| arg == "--check" || arg == "--test");
@@ -470,22 +545,15 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let mut cases = Vec::new();
-    for keys in [4096, 65536] {
-        for mode in [Mode::Held, Mode::Removed, Mode::None, Mode::All] {
-            let case = Case { keys, mode };
-            let input = batch(case, 0..keys, false);
-            let oracle = sample(&runtime, case, &input, true);
-            let observations = if check {
-                Vec::new()
-            } else {
-                (0..samples)
-                    .map(|_| sample(&runtime, case, &input, false))
-                    .collect::<Vec<_>>()
-            };
-            cases.push(json!({"name":format!("{}_{keys}",mode.name()),"config":case.config(),"oracle":oracle,"samples":observations}));
-        }
-    }
+    let samples = if check { 0 } else { samples };
+    let cases = if args.iter().any(|arg| arg == "--focused-prefix-search") {
+        prefix_cases()
+            .into_iter()
+            .map(|(name, case)| run_case(&runtime, name, case, samples))
+            .collect()
+    } else {
+        default_cases(&runtime, samples)
+    };
     let report = json!({"schema":"calc-flow.asof-eviction.v1","scope":"operator-watermark-eviction","cases":cases});
     let bytes = serde_json::to_vec_pretty(&report).unwrap();
     if let Some(index) = args.iter().position(|arg| arg == "--output") {

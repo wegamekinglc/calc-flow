@@ -1472,7 +1472,7 @@ impl ColumnarState {
             i128::from(self.left_runs[&locator.run].time(locator))
         });
         let threshold = future.min(pending);
-        let tolerance = i128::from(self.spec.tolerance_micros());
+        let tolerance = self.spec.tolerance_micros();
         let identity_bound = if progress.right_ended {
             i128::MAX
         } else {
@@ -1487,8 +1487,10 @@ impl ColumnarState {
         }
         if !self.right_runs.is_empty()
             && self.right_by_key.iter().all(|bucket| {
-                self.column_before(&bucket.payloads, threshold.saturating_sub(tolerance))
-                    && self.column_before(&bucket.identities, identity_bound)
+                self.column_before(
+                    &bucket.payloads,
+                    threshold.saturating_sub(i128::from(tolerance)),
+                ) && self.column_before(&bucket.identities, identity_bound)
             })
         {
             return self.retire_right_runs();
@@ -1499,7 +1501,7 @@ impl ColumnarState {
     fn retire_right_prefixes(
         &mut self,
         threshold: i128,
-        tolerance: i128,
+        tolerance: u64,
         identity_bound: i128,
     ) -> EvictionSummary {
         let mut summary = EvictionSummary::default();
@@ -1531,17 +1533,10 @@ impl ColumnarState {
             self.index_bytes = self.index_bytes - before + after;
         }
         for bucket in &mut self.right_by_key {
-            let expired = bucket.payloads.rows().partition_point(|locator| {
-                i128::from(self.right_runs[&locator.run].time(*locator)) + tolerance < threshold
-            });
-            let dominated = bucket
-                .payloads
-                .rows()
-                .partition_point(|locator| {
-                    i128::from(self.right_runs[&locator.run].time(*locator)) <= threshold
-                })
-                .saturating_sub(1);
-            let payload_count = expired.max(dominated);
+            let payload_count =
+                payload_prefix_len(bucket.payloads.rows(), threshold, tolerance, |locator| {
+                    self.right_runs[&locator.run].time(locator)
+                });
             for &locator in &bucket.payloads.rows()[..payload_count] {
                 retire_from_run(
                     &mut self.right_runs,
@@ -1874,6 +1869,27 @@ impl ColumnarState {
     }
 }
 
+fn payload_prefix_len(
+    rows: &[RowLocator],
+    threshold: i128,
+    tolerance: u64,
+    time: impl Fn(RowLocator) -> i64,
+) -> usize {
+    let tolerance = i128::from(tolerance);
+    match rows {
+        [] => 0,
+        [only] => usize::from(i128::from(time(*only)) + tolerance < threshold),
+        _ => {
+            let visible = rows.partition_point(|locator| i128::from(time(*locator)) <= threshold);
+            let Some(last) = visible.checked_sub(1) else {
+                return 0;
+            };
+            // Domination leaves the last visible row, which also expires last.
+            last + usize::from(i128::from(time(rows[last])) + tolerance < threshold)
+        }
+    }
+}
+
 fn retire_from_run(
     runs: &mut BTreeMap<u64, Run>,
     run_bytes: &mut usize,
@@ -1920,4 +1936,74 @@ fn replace_projected_column(
     total
         .checked_sub(column.capacity_bytes())?
         .checked_add(projected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Run, payload_prefix_len};
+    use std::cell::Cell;
+
+    fn reference_prefix(times: &[i64], threshold: i128, tolerance: u64) -> usize {
+        let expired = times
+            .iter()
+            .filter(|&&time| i128::from(time) + i128::from(tolerance) < threshold)
+            .count();
+        let visible = times
+            .iter()
+            .filter(|&&time| i128::from(time) <= threshold)
+            .count();
+        expired.max(visible.saturating_sub(1))
+    }
+
+    fn measure_prefix(times: &[i64], threshold: i128, tolerance: u64) -> usize {
+        let reads = Cell::new(0);
+        let rows = Run::fresh_locators(0, times.len());
+        let prefix = payload_prefix_len(&rows, threshold, tolerance, |locator| {
+            reads.set(reads.get() + 1);
+            times[locator.row as usize]
+        });
+        assert_eq!(prefix, reference_prefix(times, threshold, tolerance));
+        reads.get()
+    }
+
+    #[test]
+    fn test_payload_prefix_preserves_timestamp_boundaries() {
+        for times in [
+            &[][..],
+            &[0],
+            &[7, 7, 7],
+            &[i64::MIN, i64::MIN, 0, 0, i64::MAX],
+        ] {
+            for tolerance in [0, 7, u64::MAX] {
+                for threshold in [
+                    i128::MIN,
+                    i128::from(i64::MIN),
+                    -1,
+                    0,
+                    6,
+                    7,
+                    8,
+                    14,
+                    15,
+                    i128::from(i64::MAX),
+                    i128::MAX,
+                ] {
+                    measure_prefix(times, threshold, tolerance);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_payload_prefix_bounds_reads_for_long_history() {
+        let times = (0..128).collect::<Vec<_>>();
+        let reads = measure_prefix(&times, 64, 17);
+        assert!(reads <= 9, "128-row prefix read {reads} timestamps");
+    }
+
+    #[test]
+    fn test_payload_prefix_reads_singleton_once() {
+        assert_eq!(measure_prefix(&[7], 14, 7), 1);
+        assert_eq!(measure_prefix(&[7], 15, 7), 1);
+    }
 }
