@@ -48,7 +48,11 @@ Supported keys are Boolean, signed/unsigned integers, strings/large strings, dat
 and microsecond timestamps (naive or UTC). NULL tuples group together. Result order
 is unspecified. Float, dictionary and nested keys are outside this version.
 
-`copy_visible_v2` copies visible scalar values into independent Arrow buffers.
+`copy_visible_v2` copies visible scalar values into node-owned storage.
+With one configured Tokio worker, bounded-source single-row `Int64` keys can
+accumulate in scalar buffers. The operator materializes those buffers as
+independent Arrow buffers at capture, finalization, or when it joins the packed
+suffix to earlier Arrow history.
 `max_bytes` limits the node's **owned participating peak**: its declarations,
 retained history, replacement candidates, tracked query workspace, prepared output,
 IPC scratch and live checkpoint captures. Reservations precede those allocations.
