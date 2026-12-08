@@ -531,11 +531,56 @@ impl TaskSupervisor {
         {
             self.ready_pair_spawns += usize::from(group.proof.is_some());
         }
+        self.spawn_group_driver(&ids, launched, |started| group.run(started));
+        ids
+    }
+
+    pub(crate) fn spawn_direct_group<R, F, Fut>(
+        &mut self,
+        members: Vec<PreparedLogicalTask>,
+        drive: F,
+    ) where
+        R: Send + 'static,
+        F: FnOnce(Vec<TaskId>) -> Fut + Send + 'static,
+        Fut: Future<Output = (Vec<Result<()>>, R)> + Send + 'static,
+    {
+        let ids: Vec<_> = members.iter().map(PreparedLogicalTask::task_id).collect();
+        let launched = members
+            .iter()
+            .map(|member| Arc::clone(&member.reservation.launched))
+            .collect();
+        let lane_ids = ids.clone();
+        self.spawn_group_driver(&ids, launched, move |started| async move {
+            let (results, retained) = if started {
+                let (results, retained) = drive(lane_ids).await;
+                (results, Some(retained))
+            } else {
+                ((0..members.len()).map(|_| Ok(())).collect(), None)
+            };
+            debug_assert_eq!(results.len(), members.len());
+            let mut settled = Vec::with_capacity(members.len());
+            for (member, result) in members.into_iter().zip(results) {
+                settled.push(member.task.run(started, std::future::ready(result)).await);
+            }
+            drop(retained);
+            settled
+        });
+    }
+
+    fn spawn_group_driver<F, Fut>(
+        &mut self,
+        ids: &[TaskId],
+        launched: Vec<Arc<AtomicBool>>,
+        drive: F,
+    ) where
+        F: FnOnce(bool) -> Fut + Send + 'static,
+        Fut: Future<Output = Vec<TaskId>> + Send + 'static,
+    {
         let (start_tx, start_rx) = oneshot::channel();
         let abort_handle = self
             .tasks
-            .spawn(async move { group.run(start_rx.await.is_ok()).await });
-        self.stable_ids.insert(abort_handle.id(), ids.clone());
+            .spawn(async move { drive(start_rx.await.is_ok()).await });
+        self.stable_ids.insert(abort_handle.id(), ids.to_vec());
         for committed in launched {
             committed.store(true, Ordering::SeqCst);
         }
@@ -544,7 +589,6 @@ impl TaskSupervisor {
         start_tx
             .send(())
             .expect("the newly registered group still owns its start gate");
-        ids
     }
 
     pub(crate) fn cancel(&self) {

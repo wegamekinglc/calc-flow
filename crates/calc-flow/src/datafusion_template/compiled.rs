@@ -73,6 +73,10 @@ impl CompiledExpression {
         }
     }
 
+    pub(crate) const fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
     pub(crate) async fn evaluate(
         &self,
         input: &Batch,

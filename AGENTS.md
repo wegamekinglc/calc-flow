@@ -173,8 +173,12 @@ dashes span the full column width, including cell spaces.
   per-output delivery proof, and deterministic metrics. Admitted single-source
   Rolling, Expression, and native array-sequence chains run inline in the source
   task without checkpoint or restore, retaining logical task identities and
-  bounded sink backpressure; other graphs keep separate operator tasks. Control construction,
-  task/coordinator/supervisor internals, and reaper ownership remain
+  bounded sink backpressure. Eligible managed jobs can drive three to eight
+  prepared computed Expression nodes in one operator task with the original
+  logical checkpoint participants. This path requires one Tokio worker, a source
+  declaring at most 64 rows per batch, Generated watermarks with zero emission
+  interval, and one ordinary sink. Control construction, task/coordinator/supervisor
+  internals, and reaper ownership remain
   crate-private. The crate-root `StreamSession` instead drives an admitted
   plan (one dynamic input; rolling, expression, union, and native array-sequence
   nodes) synchronously

@@ -1,4 +1,5 @@
 mod asof_tests;
+mod expression_chain_tests;
 mod restore_bases_tests;
 mod rolling_opaque_upgrade;
 mod sql_recovery_tests;

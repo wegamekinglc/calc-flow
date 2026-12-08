@@ -78,6 +78,12 @@ impl SyncExpressionOperator {
         }
     }
 
+    pub(crate) fn has_exact_computed_schema(&self) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(|program| Some(program.schema()) == self.inner.output_ports[0].schema())
+    }
+
     pub(crate) fn stream_runtime_initialized(&self) -> bool {
         self.inner.stream_runtime_initialized()
     }
@@ -400,6 +406,13 @@ impl ExpressionOperator {
             Some(compiled) => prepare_sync_expression(self, None, Some(compiled), context).await,
             None => Ok(PreparedExpression::Async(self)),
         }
+    }
+
+    pub(crate) fn can_prepare_computed_chain_stage(&self) -> bool {
+        self.column_projection.is_none()
+            && !self.has_stream_udfs()
+            && self.input_ports[0].schema().is_some()
+            && self.output_ports[0].schema().is_some()
     }
 
     fn prepared_column_projection(

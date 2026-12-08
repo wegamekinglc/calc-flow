@@ -4,6 +4,7 @@ pub(in crate::runtime::streaming) mod checkpoint_v4;
 mod checkpoint_v4_metadata;
 mod checkpoint_v4_retention;
 pub(in crate::runtime::streaming) mod checkpoint_v4_selection;
+mod expression_chain;
 mod join_terminal;
 mod native_sequences;
 pub(super) mod operator_fusion;
@@ -65,14 +66,15 @@ use super::{
         ValidatedContinuousJob, ValidatedOrdinarySink, preflight_job,
     },
     local_edge::{
-        LocalEdgeOwner, OperatorEdgeReceiver, OperatorEdgeSender, local_edge, session_edge,
+        LocalEdgeOwner, OperatorEdgeReceiver, OperatorEdgeSender, direct_expression_edge,
+        local_edge, session_edge,
     },
     metrics::{M2MetricsSnapshot, MetricsRecorder, MetricsTimer, sink_metric_id},
     morsel_pool::JobMorselOwner,
     operator_task::{
         OperatorCheckpointAck, OperatorCheckpointCommand, OperatorCheckpointPort, OperatorIngress,
         OperatorProgress, OperatorProgressSnapshot, OperatorRestoreState, OperatorTaskInputs,
-        OperatorTerminalPort, prepare_operator_task_group,
+        OperatorTerminalPort, PreparedExpressions, prepare_operator_task_group,
     },
     progress::{
         DurableProgressRestore, DurableSourceCut, LiveProgressCoordinator, LiveProgressEvidence,
@@ -2465,10 +2467,12 @@ async fn run_job_driver(
     let operator_checkpoint = checkpoint_channels
         .as_ref()
         .map(|channels| channels.operator.clone());
-    let direct_progress = can_use_direct_source_progress(
+    let transport = select_operator_entry_transport(
         &prepared_progress,
         durable_progress.as_ref(),
         checkpoint.as_ref(),
+        &sources,
+        &sinks,
     );
     let entry = run_operator_entry(
         plan,
@@ -2477,7 +2481,7 @@ async fn run_job_driver(
         &cancellation,
         operator_restores,
         operator_checkpoint,
-        direct_progress,
+        transport,
     )
     .await;
     let mut runtime = match entry {
@@ -3966,7 +3970,7 @@ fn create_runtime_channels(
     plan: &StreamRuntimePlanParts,
     metrics: &MetricsRecorder,
 ) -> crate::Result<OperatorEndpoints> {
-    let channels = create_runtime_edges(plan, &BTreeMap::new(), metrics)?;
+    let channels = create_runtime_edges(plan, &BTreeMap::new(), false, metrics)?;
     Ok((channels.senders, channels.receivers))
 }
 
@@ -3979,6 +3983,7 @@ struct RuntimeChannels {
 fn create_runtime_edges(
     plan: &StreamRuntimePlanParts,
     layout: &BTreeMap<String, operator_fusion::FusionProof>,
+    expression_chain: bool,
     metrics: &MetricsRecorder,
 ) -> crate::Result<RuntimeChannels> {
     let local_edges: BTreeMap<_, _> = layout
@@ -3991,22 +3996,25 @@ fn create_runtime_edges(
         local_owners: BTreeMap::new(),
     };
     for (edge_id, edge) in &plan.edges {
-        let (sender, receiver) = if let Some(head) = local_edges.get(edge_id.as_str()) {
-            let (sender, receiver, owner) = local_edge(edge_id.clone(), edge.budget, metrics)?;
-            channels
-                .local_owners
-                .entry((*head).clone())
-                .or_default()
-                .push(owner);
-            (
-                OperatorEdgeSender::Local(sender),
-                OperatorEdgeReceiver::Local(receiver),
-            )
-        } else {
-            let (sender, receiver) =
-                edge_channel_with_metrics(edge_id.clone(), edge.budget, metrics)?;
-            (sender.into(), receiver.into())
-        };
+        let (sender, receiver) =
+            if expression_chain && edge.kind == crate::pipeline::RuntimeEdgeKind::Internal {
+                direct_expression_edge(edge_id.clone(), edge.budget, metrics)?
+            } else if let Some(head) = local_edges.get(edge_id.as_str()) {
+                let (sender, receiver, owner) = local_edge(edge_id.clone(), edge.budget, metrics)?;
+                channels
+                    .local_owners
+                    .entry((*head).clone())
+                    .or_default()
+                    .push(owner);
+                (
+                    OperatorEdgeSender::Local(sender),
+                    OperatorEdgeReceiver::Local(receiver),
+                )
+            } else {
+                let (sender, receiver) =
+                    edge_channel_with_metrics(edge_id.clone(), edge.budget, metrics)?;
+                (sender.into(), receiver.into())
+            };
         channels.senders.insert(edge_id.clone(), sender);
         channels.receivers.insert(edge_id.clone(), receiver);
     }
@@ -4118,6 +4126,20 @@ pub(super) fn take_node_outputs(
         .collect()
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OperatorEntryTransport {
+    Tasks,
+    Inline,
+    ExpressionChain,
+}
+
+#[cfg(test)]
+impl From<bool> for OperatorEntryTransport {
+    fn from(inline: bool) -> Self {
+        if inline { Self::Inline } else { Self::Tasks }
+    }
+}
+
 fn run_operator_entry(
     plan: StreamRuntimePlanParts,
     context: &super::StreamJobContext,
@@ -4125,7 +4147,7 @@ fn run_operator_entry(
     cancellation: &CancellationToken,
     restores: BTreeMap<String, OperatorRestoreState>,
     checkpoint: Option<OperatorCheckpointRegistration>,
-    direct_progress: bool,
+    transport: impl Into<OperatorEntryTransport>,
 ) -> impl Future<Output = Result<RegisteredRuntime, EntryFailure>> + Send {
     Box::pin(run_operator_entry_inner(
         plan,
@@ -4134,7 +4156,7 @@ fn run_operator_entry(
         cancellation,
         restores,
         checkpoint,
-        direct_progress,
+        transport.into(),
     ))
 }
 
@@ -4145,7 +4167,7 @@ async fn run_operator_entry_inner(
     cancellation: &CancellationToken,
     mut restores: BTreeMap<String, OperatorRestoreState>,
     checkpoint: Option<OperatorCheckpointRegistration>,
-    direct_progress: bool,
+    transport: OperatorEntryTransport,
 ) -> Result<RegisteredRuntime, EntryFailure> {
     let supervisor = TaskSupervisor::new_with_terminal_arbiter(
         cancellation.clone(),
@@ -4163,22 +4185,25 @@ async fn run_operator_entry_inner(
     let (entry_tx, _) = watch::channel(false);
     let (data_tx, _) = watch::channel(false);
     let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
-    let pipeline = direct_progress && inline_admission(&plan, &restores, checkpoint.as_ref());
-    let layout = if pipeline {
-        BTreeMap::new()
-    } else {
-        operator_fusion::plan_fusion(&plan)
-    };
-    let RuntimeChannels {
-        mut senders,
-        mut receivers,
-        mut local_owners,
-    } = if pipeline {
-        create_inline_runtime_edges(&plan, &core.metrics)
-    } else {
-        create_runtime_edges(&plan, &layout, &core.metrics)
-    }
-    .map_err(preflight_entry_failure)?;
+    let EntryTransportLayout {
+        pipeline,
+        chain,
+        layout,
+        channels:
+            RuntimeChannels {
+                mut senders,
+                mut receivers,
+                mut local_owners,
+            },
+    } = prepare_entry_transport(
+        &plan,
+        context,
+        core,
+        &restores,
+        checkpoint.as_ref(),
+        transport,
+    )
+    .await?;
     let node_count = if pipeline { 0 } else { plan.nodes.len() };
     let native_entries = native_sequences::entry_nodes(&plan, &restores, context);
     let registration = &mut OperatorRegistration {
@@ -4204,6 +4229,7 @@ async fn run_operator_entry_inner(
         source_routes.keys().next().cloned(),
         pipeline,
         layout,
+        chain,
         registration,
     ))
     .await
@@ -4244,6 +4270,52 @@ async fn run_operator_entry_inner(
         inline_pipelines,
     )
     .await
+}
+
+struct EntryTransportLayout {
+    pipeline: bool,
+    chain: Option<expression_chain::ExpressionChain>,
+    layout: BTreeMap<String, operator_fusion::FusionProof>,
+    channels: RuntimeChannels,
+}
+
+async fn prepare_entry_transport(
+    plan: &StreamRuntimePlanParts,
+    context: &super::StreamJobContext,
+    core: &JobCore,
+    restores: &BTreeMap<String, OperatorRestoreState>,
+    checkpoint: Option<&OperatorCheckpointRegistration>,
+    transport: OperatorEntryTransport,
+) -> Result<EntryTransportLayout, EntryFailure> {
+    let pipeline =
+        transport == OperatorEntryTransport::Inline && inline_admission(plan, restores, checkpoint);
+    let chain = if transport == OperatorEntryTransport::ExpressionChain {
+        tokio::select! {
+            biased;
+            () = core.launch_cancel.cancelled() => return Err(EntryFailure::Cancelled),
+            chain = expression_chain::ExpressionChain::prepare(plan, context, restores) => chain,
+        }
+    } else {
+        None
+    };
+    let direct_chain = matches!(&chain, Some(expression_chain::ExpressionChain::Direct(_)));
+    let layout = if pipeline || direct_chain {
+        BTreeMap::new()
+    } else {
+        operator_fusion::plan_fusion(plan)
+    };
+    let channels = if pipeline {
+        create_inline_runtime_edges(plan, &core.metrics)
+    } else {
+        create_runtime_edges(plan, &layout, direct_chain, &core.metrics)
+    }
+    .map_err(preflight_entry_failure)?;
+    Ok(EntryTransportLayout {
+        pipeline,
+        chain,
+        layout,
+        channels,
+    })
 }
 
 async fn finish_registered_entry(
@@ -4301,6 +4373,7 @@ async fn prepare_entry_nodes(
     binding_id: Option<String>,
     pipeline: bool,
     layout: BTreeMap<String, operator_fusion::FusionProof>,
+    chain: Option<expression_chain::ExpressionChain>,
     registration: &mut OperatorRegistration<'_>,
 ) -> Result<BTreeMap<String, super::SharedInlinePipeline>, EntryFailure> {
     if pipeline {
@@ -4311,7 +4384,16 @@ async fn prepare_entry_nodes(
         ))
         .await;
     }
-    register_operator_nodes(nodes, layout, registration)?;
+    use expression_chain::ExpressionChain;
+    match chain {
+        Some(ExpressionChain::Direct(stages)) => {
+            ExpressionChain::register(stages, nodes, registration)?;
+        }
+        Some(ExpressionChain::Fallback(prepared)) => {
+            register_operator_nodes(nodes, layout, registration, prepared)?;
+        }
+        None => register_operator_nodes(nodes, layout, registration, BTreeMap::new())?,
+    }
     Ok(BTreeMap::new())
 }
 
@@ -4319,6 +4401,7 @@ fn register_operator_nodes(
     nodes: Vec<RuntimeStreamNode>,
     mut layout: BTreeMap<String, operator_fusion::FusionProof>,
     registration: &mut OperatorRegistration<'_>,
+    mut prepared_expressions: PreparedExpressions,
 ) -> Result<(), EntryFailure> {
     let mut prepared = BTreeMap::new();
     let mut original_order = Vec::new();
@@ -4367,7 +4450,8 @@ fn register_operator_nodes(
             .remove(&node_id)
             .unwrap_or_default();
         groups.push(
-            prepare_operator_task_group(members, proof, owners).map_err(preflight_entry_failure)?,
+            prepare_operator_task_group(members, proof, owners, &mut prepared_expressions)
+                .map_err(preflight_entry_failure)?,
         );
     }
     if !prepared.is_empty() || !layout.is_empty() || !registration.local_owners.is_empty() {
@@ -4682,6 +4766,44 @@ fn opened_connector_bindings(
         })
         .collect();
     (sources, sinks)
+}
+
+fn select_operator_entry_transport(
+    prepared: &super::progress::PreparedStreamJob,
+    durable_progress: Option<&DurableProgressRestore>,
+    checkpoint: Option<&OpenedCheckpointRuntime>,
+    sources: &BTreeMap<String, SourceBinding>,
+    sinks: &BTreeMap<String, Vec<ValidatedOrdinarySink>>,
+) -> OperatorEntryTransport {
+    if can_use_direct_source_progress(prepared, durable_progress, checkpoint) {
+        OperatorEntryTransport::Inline
+    } else if checkpoint.is_some_and(|runtime| runtime.managed)
+        && sinks.len() == 1
+        && sinks.values().all(|bindings| bindings.len() == 1)
+        && admits_small_generated_expression_source(prepared, sources)
+    {
+        OperatorEntryTransport::ExpressionChain
+    } else {
+        OperatorEntryTransport::Tasks
+    }
+}
+
+fn admits_small_generated_expression_source(
+    prepared: &super::progress::PreparedStreamJob,
+    sources: &BTreeMap<String, SourceBinding>,
+) -> bool {
+    const MAX_CHAIN_BATCH_ROWS: usize = 64;
+    let [binding] = prepared.bindings.as_ref() else {
+        return false;
+    };
+    binding.normalized_watermark.generates_per_batch()
+        && tokio::runtime::Handle::try_current()
+            .is_ok_and(|handle| handle.metrics().num_workers() == 1)
+        && sources
+            .get(binding.identity.as_str())
+            .is_some_and(|source| {
+                source.sampled_capabilities().max_batch_rows <= MAX_CHAIN_BATCH_ROWS
+            })
 }
 
 fn can_use_direct_source_progress(

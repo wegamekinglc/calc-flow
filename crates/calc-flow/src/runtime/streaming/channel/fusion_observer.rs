@@ -20,16 +20,25 @@ pub(crate) struct Observer(SharedCounts);
 impl Observer {
     pub(crate) fn start() -> Self {
         let counts = Arc::new(Mutex::new(BTreeMap::new()));
-        ACTIVE.with(|active| {
-            assert!(active.borrow().is_none());
-            *active.borrow_mut() = Some(counts.clone());
-        });
+        activate(&counts);
         Self(counts)
+    }
+
+    pub(crate) fn on_thread_start(&self) -> impl Fn() + Send + Sync + 'static + use<> {
+        let counts = Arc::clone(&self.0);
+        move || activate(&counts)
     }
 
     pub(crate) fn snapshot(&self) -> BTreeMap<String, Counts> {
         self.0.lock().clone()
     }
+}
+
+fn activate(counts: &SharedCounts) {
+    ACTIVE.with(|active| {
+        assert!(active.borrow().is_none());
+        *active.borrow_mut() = Some(Arc::clone(counts));
+    });
 }
 
 impl Drop for Observer {
