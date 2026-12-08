@@ -1931,7 +1931,7 @@ impl StateTable {
         RECURRENT_PAGE_BORROWS.set(RECURRENT_PAGE_BORROWS.get() + 1);
         (
             page.id.slot,
-            Arc::get_mut(&mut page.value).expect("checkpoint-off ring page is writable"),
+            Arc::get_mut(&mut page.value).expect("first touch made the ring page writable"),
         )
     }
 
@@ -2061,7 +2061,7 @@ impl StateTable {
         nan_as_value: bool,
         mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
     ) -> Result<bool> {
-        if self.checkpointing || order.is_empty() || values.len() < locals.len() {
+        if order.is_empty() || values.len() < locals.len() {
             return Ok(false);
         }
         let Some((first, rest)) = locals.split_at_checked(order.len()) else {
@@ -2074,6 +2074,8 @@ impl StateTable {
         {
             return Ok(false);
         }
+        // First touch marks each page dirty and copies any frozen page before
+        // later ticks borrow its writable replacement directly.
         self.write_numeric_first_tick(column, order, values, nan_as_value, &mut emit)?;
         self.write_numeric_recurrent_ticks(
             column,
