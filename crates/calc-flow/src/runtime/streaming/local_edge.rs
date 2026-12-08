@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use super::{
     ChannelMetrics, EdgeReceiver, EdgeSender, EnvelopeCost, StreamMessage,
     edge_queue::{Dequeue, EdgeQueueCore, reject_oversize},
-    metrics::MetricsRecorder,
+    metrics::{EdgeMetricsHandle, EdgeTraffic, MetricsRecorder},
 };
 use crate::{
     CalcFlowError, EdgeBudget, Result,
@@ -215,16 +215,94 @@ impl SessionEdgeReceiver {
     }
 }
 
+pub(crate) struct DirectEdgeSender {
+    edge: String,
+    budget: EdgeBudget,
+    metrics: EdgeMetricsHandle,
+    pending: Option<(StreamMessage, EnvelopeCost)>,
+    trailing_control: Option<(StreamMessage, EnvelopeCost)>,
+}
+
+pub(super) fn direct_expression_edge(
+    edge: String,
+    budget: EdgeBudget,
+    metrics: &MetricsRecorder,
+) -> Result<(OperatorEdgeSender, OperatorEdgeReceiver)> {
+    EdgeBudget::new(budget.max_rows, budget.max_bytes)?;
+    let metrics = metrics.edge(&edge)?;
+    Ok((
+        OperatorEdgeSender::Direct(Box::new(DirectEdgeSender {
+            edge: edge.clone(),
+            budget,
+            metrics,
+            pending: None,
+            trailing_control: None,
+        })),
+        OperatorEdgeReceiver::Direct(edge.into_boxed_str()),
+    ))
+}
+
+impl DirectEdgeSender {
+    pub(super) fn handoff(&mut self, message: StreamMessage, cost: EnvelopeCost) -> Result<()> {
+        let slot = if self.pending.is_none() {
+            &mut self.pending
+        } else if self.can_follow_frontier(&message) {
+            &mut self.trailing_control
+        } else {
+            return Err(CalcFlowError::Internal {
+                message: format!("direct edge {:?} already holds an emission", self.edge),
+            });
+        };
+        reject_oversize(&self.edge, self.budget, &cost)?;
+        self.metrics
+            .record_enqueue(EdgeTraffic::of_message(&message, cost)?, None)?;
+        *slot = Some((message, cost));
+        Ok(())
+    }
+
+    fn can_follow_frontier(&self, message: &StreamMessage) -> bool {
+        // A restored frontier can precede Idle or EOF in the same handoff.
+        self.pending
+            .as_ref()
+            .is_some_and(|(first, _)| first.as_watermark().is_some())
+            && self.trailing_control.is_none()
+            && (message.is_idle() || message.is_end_of_input())
+    }
+
+    pub(super) fn take(&mut self) -> Result<Option<(StreamMessage, EnvelopeCost)>> {
+        let Some((message, cost)) = &self.pending else {
+            return Ok(None);
+        };
+        self.metrics
+            .record_dequeue(EdgeTraffic::of_message(message, *cost)?)?;
+        Ok(std::mem::replace(
+            &mut self.pending,
+            self.trailing_control.take(),
+        ))
+    }
+}
+
+impl Drop for DirectEdgeSender {
+    fn drop(&mut self) {
+        for (_, cost) in self.pending.iter().chain(self.trailing_control.iter()) {
+            self.metrics.record_drop(*cost);
+        }
+    }
+}
+
 pub(crate) enum OperatorEdgeSender {
     Physical(EdgeSender),
     Local(LocalEdgeSender),
     Session(SessionEdgeSender),
+    // The lane owns its handoff slots without growing ordinary edge handles.
+    Direct(Box<DirectEdgeSender>),
 }
 
 pub(crate) enum OperatorEdgeReceiver {
     Physical(EdgeReceiver),
     Local(LocalEdgeReceiver),
     Session(SessionEdgeReceiver),
+    Direct(Box<str>),
 }
 
 impl From<EdgeSender> for OperatorEdgeSender {
@@ -245,6 +323,7 @@ impl OperatorEdgeSender {
             Self::Physical(sender) => sender.edge(),
             Self::Local(sender) => &sender.0.core.edge,
             Self::Session(sender) => &sender.queue.edge,
+            Self::Direct(sender) => &sender.edge,
         }
     }
 
@@ -253,6 +332,7 @@ impl OperatorEdgeSender {
             Self::Physical(sender) => sender.budget(),
             Self::Local(sender) => sender.0.core.budget,
             Self::Session(sender) => sender.queue.budget,
+            Self::Direct(sender) => sender.budget,
         }
     }
 
@@ -265,6 +345,7 @@ impl OperatorEdgeSender {
                 queue_depth: sender.queue.queue.lock().len(),
                 ..ChannelMetrics::default()
             },
+            Self::Direct(_) => ChannelMetrics::default(),
         }
     }
 
@@ -273,6 +354,7 @@ impl OperatorEdgeSender {
             Self::Physical(sender) => sender.validate_message(message),
             Self::Local(sender) => sender.0.core.message_cost(message).map(|_| ()),
             Self::Session(sender) => sender.validate_message(message),
+            Self::Direct(_) => self.validate_cost(&EnvelopeCost::of_message(message)?),
         }
     }
 
@@ -314,6 +396,10 @@ impl OperatorEdgeSender {
             Self::Physical(sender) => sender.send_observed(message, observation).await,
             Self::Local(sender) => sender.send_observed(message, observation).await,
             Self::Session(sender) => sender.push(message),
+            Self::Direct(sender) => {
+                let cost = EnvelopeCost::of_message(&message)?;
+                sender.handoff(message, cost)
+            }
         }
     }
 
@@ -326,6 +412,9 @@ impl OperatorEdgeSender {
             }),
             Self::Session(_) => Err(CalcFlowError::Internal {
                 message: format!("session edge {edge:?} cannot be a runtime source boundary"),
+            }),
+            Self::Direct(_) => Err(CalcFlowError::Internal {
+                message: format!("direct edge {edge:?} cannot be a runtime source boundary"),
             }),
         }
     }
@@ -346,6 +435,7 @@ impl OperatorEdgeReceiver {
             Self::Physical(receiver) => receiver.edge(),
             Self::Local(receiver) => &receiver.0.core.edge,
             Self::Session(receiver) => &receiver.0.edge,
+            Self::Direct(edge) => edge,
         }
     }
 
@@ -357,6 +447,7 @@ impl OperatorEdgeReceiver {
                 queue_depth: receiver.0.queue.lock().len(),
                 ..ChannelMetrics::default()
             },
+            Self::Direct(_) => ChannelMetrics::default(),
         }
     }
 
@@ -366,6 +457,9 @@ impl OperatorEdgeReceiver {
             Self::Physical(receiver) => receiver.recv().await,
             Self::Local(receiver) => receiver.recv().await,
             Self::Session(receiver) => Ok(receiver.try_recv()),
+            Self::Direct(edge) => Err(CalcFlowError::Internal {
+                message: format!("direct edge {edge:?} requires an owner-local handoff"),
+            }),
         }
     }
 
@@ -373,7 +467,7 @@ impl OperatorEdgeReceiver {
     pub(crate) fn try_recv(&mut self) -> Result<Option<StreamMessage>> {
         match self {
             Self::Session(receiver) => Ok(receiver.try_recv()),
-            Self::Physical(_) | Self::Local(_) => Err(CalcFlowError::Internal {
+            Self::Physical(_) | Self::Local(_) | Self::Direct(_) => Err(CalcFlowError::Internal {
                 message: format!("edge {:?} is not a session edge", self.edge()),
             }),
         }
@@ -382,7 +476,7 @@ impl OperatorEdgeReceiver {
     pub(crate) fn try_recv_envelope(&mut self) -> Result<Option<SessionEnvelope>> {
         match self {
             Self::Session(receiver) => Ok(receiver.try_recv_envelope()),
-            Self::Physical(_) | Self::Local(_) => Err(CalcFlowError::Internal {
+            Self::Physical(_) | Self::Local(_) | Self::Direct(_) => Err(CalcFlowError::Internal {
                 message: format!("edge {:?} is not a session edge", self.edge()),
             }),
         }
@@ -396,6 +490,7 @@ impl OperatorEdgeReceiver {
                 receiver.0.producer.wake();
             }
             Self::Session(receiver) => receiver.0.queue.lock().clear(),
+            Self::Direct(_) => {}
         }
     }
 
@@ -412,6 +507,9 @@ impl OperatorEdgeReceiver {
             Self::Session(_) => Err(CalcFlowError::Internal {
                 message: format!("session edge {edge:?} cannot be a runtime sink boundary"),
             }),
+            Self::Direct(_) => Err(CalcFlowError::Internal {
+                message: format!("direct edge {edge:?} cannot be a runtime sink boundary"),
+            }),
         }
     }
 }
@@ -423,5 +521,60 @@ impl std::fmt::Debug for OperatorEdgeReceiver {
             .field("edge", &self.edge())
             .field("queue", &self.metrics())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::{array::Int64Array, record_batch::RecordBatch};
+
+    use super::*;
+
+    #[test]
+    fn test_direct_pending_handoff_accounts_only_acceptance_and_releases_on_drop() {
+        let budget = EdgeBudget::new(2, 64).unwrap();
+        let metrics = MetricsRecorder::new([("interior".into(), budget)], [], [], []);
+        let (OperatorEdgeSender::Direct(mut sender), _) =
+            direct_expression_edge("interior".into(), budget, &metrics).unwrap()
+        else {
+            panic!("expected a direct edge");
+        };
+        let record = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(Int64Array::from(vec![1_i64, 2])) as _,
+        )])
+        .unwrap();
+        let message = StreamMessage::data(
+            crate::Batch::table(vec![record], crate::BatchMetadata::default()).unwrap(),
+        );
+        let cost = EnvelopeCost::of_message(&message).unwrap();
+
+        sender.handoff(message, cost).unwrap();
+        let pending = metrics.snapshot().edges.remove("interior").unwrap();
+        assert_eq!(
+            (
+                pending.input_batches,
+                pending.input_rows,
+                pending.output_batches,
+                pending.channel.queue_depth,
+                pending.channel.charged_rows,
+                pending.channel.charged_bytes,
+            ),
+            (1, 2, 0, 1, 2, 16)
+        );
+
+        drop(sender);
+        let abandoned = metrics.snapshot().edges.remove("interior").unwrap();
+        assert_eq!(
+            (
+                abandoned.input_batches,
+                abandoned.output_batches,
+                abandoned.channel.queue_depth,
+                abandoned.channel.charged_rows,
+                abandoned.channel.charged_bytes,
+            ),
+            (1, 0, 0, 0, 0)
+        );
+        assert!(!abandoned.drop_invariant_violated);
     }
 }

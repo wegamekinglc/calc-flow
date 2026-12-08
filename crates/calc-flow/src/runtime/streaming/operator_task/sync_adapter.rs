@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{OperatorTaskInputs, control, send_emission};
+use super::{EnvelopeCost, OperatorEdgeSender, OperatorTaskInputs, control, send_emission};
 use crate::{
     EventTime, IngressProgressSnapshot, Result, StreamMessage,
     operator::{
@@ -38,16 +38,7 @@ pub(super) async fn prepare(inputs: &mut OperatorTaskInputs) -> Result<()> {
             let prepared = operator
                 .prepare_sync(&PrepareContext::new(inputs.context.job()))
                 .await?;
-            match prepared {
-                PreparedExpression::Async(operator) => {
-                    inputs.operator = CompiledStreamOperator::Expression(operator);
-                }
-                PreparedExpression::Sync(operator) => {
-                    inputs.operator = CompiledStreamOperator::SyncExpression(Box::new(
-                        make_sync_node(inputs, operator),
-                    ));
-                }
-            }
+            install_prepared_expression(inputs, prepared);
         }
         CompiledStreamOperator::NativeSequence(operator) => {
             inputs.operator = CompiledStreamOperator::SyncArraySequence(Box::new(make_sync_node(
@@ -69,6 +60,26 @@ pub(super) async fn prepare(inputs: &mut OperatorTaskInputs) -> Result<()> {
         _ => unreachable!("sync preparation only accepts Expression, NativeSequence or Rolling"),
     }
     Ok(())
+}
+
+pub(super) fn install_prepared_expression(
+    inputs: &mut OperatorTaskInputs,
+    prepared: PreparedExpression,
+) {
+    match prepared {
+        PreparedExpression::Async(operator) => {
+            inputs.operator = CompiledStreamOperator::Expression(operator);
+        }
+        PreparedExpression::Sync(operator) => install_expression(inputs, operator),
+    }
+}
+
+pub(super) fn install_expression(
+    inputs: &mut OperatorTaskInputs,
+    expression: SyncExpressionOperator,
+) {
+    inputs.operator =
+        CompiledStreamOperator::SyncExpression(Box::new(make_sync_node(inputs, expression)));
 }
 
 fn make_sync_node<O: SyncStreamOperator>(
@@ -119,6 +130,107 @@ fn data_callback(
         node_mut(&mut inputs.operator).emitter_mut().clear();
     }
     result
+}
+
+pub(super) fn data_direct(
+    inputs: &mut OperatorTaskInputs,
+    batch: crate::Batch,
+    cost: EnvelopeCost,
+    watermark: Option<EventTime>,
+) -> Result<()> {
+    inputs.metrics.record_input(cost)?;
+    inputs.progress.record_input()?;
+    let timer = inputs.metrics.timer();
+    let result = data_callback(inputs, batch, watermark, None).and_then(|()| flush_direct(inputs));
+    inputs
+        .progress
+        .observe_datafusion_runtime(inputs.operator.datafusion_runtime_initialized());
+    result?;
+    inputs
+        .metrics
+        .record_data_completion(&timer, &inputs.progress.snapshot())
+}
+
+pub(super) fn watermark_direct(
+    inputs: &mut OperatorTaskInputs,
+    transition: control::ProgressTransition,
+    output_frontier: &mut Option<EventTime>,
+) -> Result<()> {
+    inputs
+        .progress
+        .observe_datafusion_runtime(inputs.operator.datafusion_runtime_initialized());
+    apply_direct_watermarks(inputs, transition.emissions, transition.previous_watermark)?;
+    let frontier = control::advancing_output_frontier(
+        &inputs.operator,
+        true,
+        transition.aggregate_input_frontier,
+        &transition.ingress_progress,
+        *output_frontier,
+    )?;
+    if let Some(frontier) = frontier {
+        let message = StreamMessage::watermark(frontier);
+        let cost = EnvelopeCost::of_message(&message)?;
+        accept_direct(inputs, message, cost)?;
+        *output_frontier = Some(frontier);
+    }
+    Ok(())
+}
+
+fn apply_direct_watermarks(
+    inputs: &mut OperatorTaskInputs,
+    emissions: Vec<ProgressEmissionKind>,
+    mut previous: Option<EventTime>,
+) -> Result<()> {
+    for emission in emissions {
+        if let ProgressEmissionKind::Watermark(watermark) = emission {
+            let timer = inputs.metrics.timer();
+            let mut node = node_mut(&mut inputs.operator);
+            node.context_mut().set_input_watermark(previous);
+            node.on_watermark(watermark)?;
+            flush_direct(inputs)?;
+            inputs.metrics.record_watermark(&timer)?;
+            previous = Some(watermark);
+        }
+    }
+    Ok(())
+}
+
+fn flush_direct(inputs: &mut OperatorTaskInputs) -> Result<()> {
+    while let Some(emission) = node_mut(&mut inputs.operator).emitter_mut().pop() {
+        accept_direct(inputs, emission.message, emission.cost)?;
+        inputs.metrics.record_output(emission.cost)?;
+        inputs.progress.record_output()?;
+    }
+    Ok(())
+}
+
+fn accept_direct(
+    inputs: &mut OperatorTaskInputs,
+    message: StreamMessage,
+    cost: EnvelopeCost,
+) -> Result<()> {
+    let job = inputs.context.job();
+    if job.cancellation().is_cancelled() {
+        return Err(crate::CalcFlowError::Cancelled {
+            run_id: job.job_id().to_string(),
+        });
+    }
+    direct_sender(inputs).handoff(message, cost)
+}
+
+pub(super) fn direct_sender(
+    inputs: &mut OperatorTaskInputs,
+) -> &mut super::super::local_edge::DirectEdgeSender {
+    let CompiledStreamOperator::SyncExpression(node) = &mut inputs.operator else {
+        unreachable!("the direct chain only installs prepared expressions");
+    };
+    match node.emitter_mut().outputs_mut() {
+        [output] => match output.senders.as_mut_slice() {
+            [OperatorEdgeSender::Direct(sender)] => sender,
+            _ => unreachable!("the direct chain proved a single direct route"),
+        },
+        _ => unreachable!("the direct chain proved a single output"),
+    }
 }
 
 pub(super) async fn progress(
@@ -310,7 +422,7 @@ pub(super) fn data_session(
         .as_data()
         .expect("session data message carries a batch")
         .clone();
-    let cost = crate::runtime::streaming::EnvelopeCost::of_message(message)?;
+    let cost = EnvelopeCost::of_message(message)?;
     inputs.metrics.record_input(cost)?;
     inputs.progress.record_input()?;
     let timer = inputs.metrics.timer();
@@ -493,7 +605,7 @@ fn flush_session(inputs: &mut OperatorTaskInputs) -> Result<()> {
 }
 
 fn forward_control_session(inputs: &mut OperatorTaskInputs, message: &StreamMessage) -> Result<()> {
-    let cost = crate::runtime::streaming::EnvelopeCost::of_message(message)?;
+    let cost = EnvelopeCost::of_message(message)?;
     for output in node_mut(&mut inputs.operator).emitter_mut().outputs_mut() {
         if !control::forwards_control(output.late, message) {
             continue;

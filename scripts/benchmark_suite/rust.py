@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 import tomllib
 from pathlib import Path
@@ -231,10 +232,55 @@ def sql_rows(path: Path, *, side: str) -> dict:
     }
 
 
+def expression_chain_rows(path: Path) -> dict:
+    report = read_json(path)
+    cases = report["cases"]
+    if (
+        report["schema"] != "calc-flow.expression-chain.v1"
+        or report["scope"] != "managed-ready-to-last-arrow"
+        or report["tokio_workers"] != 1
+        or report["check_only"] is not False
+        or [case["batch_rows"] for case in cases] != [64, 4096]
+    ):
+        raise ValueError("invalid managed expression benchmark contract")
+    return {
+        f"stream_expression_chain/{case['batch_rows']}_rows_1t": _expression_chain_row(
+            case, report["scope"]
+        )
+        for case in cases
+    }
+
+
+def _expression_chain_row(case: dict, scope: str) -> dict:
+    samples = [observation["seconds"] for observation in case["samples"]]
+    if (
+        len(samples) != 20
+        or not all(math.isfinite(seconds) and seconds > 0 for seconds in samples)
+        or case["verified_ordered_arrow"] is not True
+        or case["input_rows"] != 262_144
+    ):
+        raise ValueError("invalid managed expression observation")
+    return {
+        "samples": samples,
+        "rows": case["input_rows"],
+        "scope": scope,
+        "metadata": {"oracle": case["oracle_sha256"], "recovery": case["recovery"]},
+    }
+
+
 async def run_binary(
     target: str, binary: Path, source: Path, output: Path, side: str
 ) -> dict:
     environment = {**child_environment(), "CRITERION_HOME": str(output / "criterion")}
+    if target == "stream_expression_chain":
+        path = output / "expression-chain.json"
+        await command(
+            [str(binary), "--samples", "20", "--output", str(path)],
+            cwd=source,
+            log=output / "run.log",
+            env={**environment, "TOKIO_WORKER_THREADS": "1"},
+        )
+        return expression_chain_rows(path)
     if target == "stream_asof_eviction":
         path = output / "asof-eviction.json"
         await command(

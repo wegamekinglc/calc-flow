@@ -45,6 +45,9 @@ pub(crate) const MAX_SQL_RESULT_BYTES: usize = 1 << 30;
 #[path = "datafusion_join.rs"]
 pub(crate) mod datafusion_join;
 #[cfg(test)]
+#[path = "datafusion_expression_prepare_observer.rs"]
+pub(crate) mod expression_prepare_observer;
+#[cfg(test)]
 #[path = "datafusion_owned.rs"]
 pub(crate) mod owned;
 
@@ -679,6 +682,8 @@ impl DataFusionRuntime {
         node_id: &str,
     ) -> Result<Option<Arc<CompiledExpression>>> {
         self.ensure_open()?;
+        #[cfg(test)]
+        expression_prepare_observer::record(node_id);
         let input = Batch::table(
             vec![RecordBatch::new_empty(input)],
             BatchMetadata::default(),

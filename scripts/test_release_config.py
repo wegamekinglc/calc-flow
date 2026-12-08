@@ -832,6 +832,7 @@ class ReleaseConfigTests(unittest.TestCase):
                 "stream_asof_perf",
                 "stream_asof_e2e",
                 "stream_asof_eviction",
+                "stream_expression_chain",
                 "stream_sql_aggregate",
                 "stream_window_groups",
                 "stream_join_materialization",

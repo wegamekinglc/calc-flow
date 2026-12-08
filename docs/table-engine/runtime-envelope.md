@@ -520,12 +520,19 @@ simultaneous failures still retain their stable task-ID ordering.
 ## Operator tasks and barrier alignment
 
 For an admitted single-source chain of Rolling, Expression, or native array
-sequence nodes without checkpoints or restore, the source task instead owns and
-drains one inline pipeline over session edges after each input event. There is
-no independent operator driver; logical task reservations still identify morsel
-workers and failure origins, physical sink emission provides backpressure, and
-pipeline completion releases the reservations. Other graphs retain the operator
-task model below.
+sequence nodes without checkpoints or restore, the source task drives an inline
+pipeline over session edges after each input event. Logical task reservations
+identify morsel workers and failure origins, and sink emission provides
+backpressure through a bounded edge. Pipeline completion releases the reservations.
+
+A managed checkpoint job can use one operator driver for three to eight prepared
+computed Expression nodes with exact connecting schemas. This path requires one
+Tokio worker, one source advertising at most 64 rows per batch, a Generated
+watermark policy with a zero emission interval, and one ordinary sink. The driver
+passes batches directly between logical operators and sends progress and barriers
+in the same order. The source and sink use bounded physical edges. Each logical
+operator retains its task identity, metrics, and place in checkpoint alignment
+and v4 recovery.
 
 One logical operator task owns each compiled stream operator. It selects ready
 ingresses without weakening per-ingress FIFO, validates data emissions before
@@ -1164,12 +1171,12 @@ The runner can pair adjacent Native rolling and exact column-only projection
 nodes in one physical Tokio driver. Eligibility requires one connecting edge,
 an exact input schema and an internally proven column-projection output,
 no extra ingress or rolling fan-out, and no declared or selected UDF. An
-explicit output schema must match the proof; an omitted output schema keeps
-its original port contract and project fingerprint. Arithmetic and filter
-projections keep separate drivers. Pairing retains both logical task IDs,
-ports, bounded channels,
-entry acknowledgements and checkpoint/terminal participants; public task
-counts continue to describe logical tasks.
+explicit output schema must match the proof. An omitted output schema preserves
+the declared port contract and project fingerprint. Computed expressions and
+filters can use the [managed single-worker chain](#operator-tasks-and-barrier-alignment)
+when they meet its admission conditions. Pairing retains both logical task IDs,
+ports, bounded channels, entry acknowledgements and checkpoint/terminal
+participants. Public task counts describe logical tasks.
 If one paired member settles before its companion, both logical registrations
 remain counted until the shared driver is joined. Terminal convergence clears
 the registrations.

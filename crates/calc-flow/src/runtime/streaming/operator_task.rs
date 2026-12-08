@@ -28,7 +28,7 @@ use super::{
     },
     supervisor::{
         PreparedLogicalTask, PreparedTaskGroup, RetainedTaskResult, TaskFailureSignal, TaskId,
-        contain_task_panic,
+        TaskSupervisor, contain_task_panic,
     },
 };
 use crate::{
@@ -36,7 +36,8 @@ use crate::{
     IngressProgressSnapshot, IngressState, ManifestIngressState, OperatorIngressManifestEntry,
     Port, Result, StreamCollector, StreamOperatorContext,
     operator::{
-        LateMetricDelta, LateMetricSink, PreparedLateMetrics, accumulate_late_metrics,
+        LateMetricDelta, LateMetricSink, PreparedExpression, PreparedLateMetrics,
+        accumulate_late_metrics,
         rolling_metrics::{
             RollingCallback, RollingCallbackGuard, RollingMetricsRecorder, RollingMetricsStore,
             RollingStage, RollingWork,
@@ -47,14 +48,11 @@ use crate::{
 };
 
 #[cfg(test)]
-use super::{
-    EdgeReceiver, EdgeSender,
-    metrics::MetricsRecorder,
-    supervisor::{PreparedPair, TaskSupervisor},
-};
+use super::{EdgeReceiver, EdgeSender, metrics::MetricsRecorder, supervisor::PreparedPair};
 
 pub(in crate::runtime::streaming) mod caller_driven;
 mod control;
+mod direct_expression;
 mod ingress_admission;
 pub(in crate::runtime::streaming) mod join_checkpoint_credit;
 mod sync_adapter;
@@ -472,7 +470,7 @@ pub(crate) fn spawn_operator_task(
 ) -> TaskId {
     let task_name = format!("operator:{}", inputs.node_id);
     supervisor.spawn_with_failure_signal(task_name, move |failure_signal| {
-        run_retained_operator_task(inputs, failure_signal, OperatorCooperation::Disabled)
+        run_retained_operator_task(inputs, failure_signal, OperatorCooperation::Disabled, None)
     })
 }
 
@@ -546,16 +544,19 @@ fn prepare_pair(
     let second_name = format!("operator:{}", second.node_id);
     supervisor.prepare_pair_with_failure_signals(
         &first_name,
-        move |signal| run_retained_operator_task(first, signal, cooperation),
+        move |signal| run_retained_operator_task(first, signal, cooperation, None),
         &second_name,
-        move |signal| run_retained_operator_task(second, signal, cooperation),
+        move |signal| run_retained_operator_task(second, signal, cooperation, None),
     )
 }
 
-pub(crate) fn prepare_operator_task_group(
+pub(super) type PreparedExpressions = BTreeMap<String, Box<PreparedExpression>>;
+
+pub(super) fn prepare_operator_task_group(
     members: Vec<(OperatorTaskInputs, PreparedLogicalTask)>,
     proof: Option<super::runner::operator_fusion::FusionProof>,
     local_edges: Vec<LocalEdgeOwner>,
+    prepared_expressions: &mut PreparedExpressions,
 ) -> Result<PreparedTaskGroup> {
     let readiness = proof.is_some();
     let ids: Vec<_> = members
@@ -580,11 +581,16 @@ pub(crate) fn prepare_operator_task_group(
     let members = members
         .into_iter()
         .map(|(inputs, token)| {
-            token.bind(move |signal| run_retained_operator_task(inputs, signal, cooperation))
+            let prepared = prepared_expressions.remove(&inputs.node_id);
+            token.bind(move |signal| {
+                run_retained_operator_task(inputs, signal, cooperation, prepared)
+            })
         })
         .collect();
     Ok(PreparedTaskGroup::new(members, local_edges, proof))
 }
+
+pub(super) use direct_expression::register as register_direct_expression_chain;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OperatorCooperation {
@@ -628,13 +634,14 @@ async fn run_operator_task_with_cooperation(
     task_id: TaskId,
     cooperation: OperatorCooperation,
 ) -> Result<()> {
-    run_operator_task_body(&mut inputs, task_id, cooperation, None).await
+    run_operator_task_body(&mut inputs, task_id, cooperation, None, None).await
 }
 
 async fn run_retained_operator_task(
     inputs: OperatorTaskInputs,
     failure_signal: TaskFailureSignal,
     cooperation: OperatorCooperation,
+    prepared: Option<Box<PreparedExpression>>,
 ) -> RetainedTaskResult<Option<RetainedOperatorInputs>> {
     let task_id = failure_signal.task_id();
     let mut retained = RetainedOperatorInputs::new(inputs);
@@ -644,6 +651,7 @@ async fn run_retained_operator_task(
             &mut retained,
             &failure_signal,
             cooperation,
+            prepared,
         )),
     )
     .await
@@ -677,10 +685,18 @@ async fn run_retained_body(
     retained: &mut RetainedOperatorInputs,
     failure_signal: &TaskFailureSignal,
     cooperation: OperatorCooperation,
+    prepared: Option<Box<PreparedExpression>>,
 ) -> Result<()> {
     let task_id = failure_signal.task_id();
     if let Some(inputs) = &mut retained.inputs {
-        return run_operator_task_body(inputs, task_id, cooperation, Some(failure_signal)).await;
+        return run_operator_task_body(
+            inputs,
+            task_id,
+            cooperation,
+            Some(failure_signal),
+            prepared,
+        )
+        .await;
     }
     let frame = retained.frame.as_mut().expect("owned entry frame");
     if !wait_for_task_gate(
@@ -771,6 +787,7 @@ async fn run_operator_task_body(
     task_id: TaskId,
     cooperation: OperatorCooperation,
     failure_signal: Option<&TaskFailureSignal>,
+    prepared: Option<Box<PreparedExpression>>,
 ) -> Result<()> {
     if !wait_for_task_gate(
         &mut inputs.entry_gate,
@@ -782,7 +799,7 @@ async fn run_operator_task_body(
     {
         return Ok(());
     }
-    let Some(input_progress) = reset_and_acknowledge(inputs, task_id).await? else {
+    let Some(input_progress) = reset_and_acknowledge(inputs, task_id, prepared).await? else {
         return Ok(());
     };
     run_after_operator_entry(inputs, input_progress, task_id, cooperation, failure_signal).await
@@ -820,17 +837,24 @@ async fn run_after_operator_entry(
 async fn reset_and_acknowledge(
     inputs: &mut OperatorTaskInputs,
     task_id: TaskId,
+    prepared: Option<Box<PreparedExpression>>,
 ) -> Result<Option<OperatorInputProgress>> {
-    let preparation_result = prepare_operator_for_entry(inputs, task_id).await;
+    let preparation_result = prepare_operator_for_entry(inputs, task_id, prepared).await;
     acknowledge_entry(inputs, preparation_result)
 }
 
 async fn prepare_operator_for_entry(
     inputs: &mut OperatorTaskInputs,
     task_id: TaskId,
+    prepared: Option<Box<PreparedExpression>>,
 ) -> Result<OperatorInputProgress> {
     reset_operator(inputs, task_id).await?;
-    sync_adapter::prepare(inputs).await?;
+    if let Some(prepared) = prepared {
+        inputs.context.job().check_cancelled()?;
+        sync_adapter::install_prepared_expression(inputs, *prepared);
+    } else {
+        sync_adapter::prepare(inputs).await?;
+    }
     match &mut inputs.restore {
         Some(restore) => {
             if restore.snapshot.is_rolling_pages() {
@@ -1333,6 +1357,14 @@ async fn finish_sync_operator(
     input_progress: &OperatorInputProgress,
     completed_epoch: Option<Epoch>,
 ) -> Result<()> {
+    finish_sync_outputs(inputs, input_progress).await?;
+    complete_terminal_checkpoint(inputs, input_progress, completed_epoch).await
+}
+
+async fn finish_sync_outputs(
+    inputs: &mut OperatorTaskInputs,
+    input_progress: &OperatorInputProgress,
+) -> Result<()> {
     inputs.progress.record_on_end()?;
     let callback = inputs
         .progress
@@ -1351,7 +1383,7 @@ async fn finish_sync_operator(
     result?;
     sync_adapter::forward_control(inputs, StreamMessage::end_of_input()).await?;
     inputs.progress.mark_ended();
-    complete_terminal_checkpoint(inputs, input_progress, completed_epoch).await
+    Ok(())
 }
 
 async fn complete_terminal_checkpoint(
