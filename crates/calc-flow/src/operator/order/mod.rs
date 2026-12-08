@@ -22,6 +22,7 @@ mod spec;
 #[cfg(test)]
 mod tests;
 mod work;
+use sequence::SequenceFrontier;
 pub(crate) use spec::validate_fetch;
 pub(in crate::operator) use spec::{SequenceColumnsSchema, SortBudgetSchema, SortLatePolicySchema};
 pub use spec::{SortHistory, SortKey, SortSpec, SortTies, SortWindow};
@@ -47,6 +48,7 @@ struct StreamState {
     history: Vec<Arc<owned::OwnedBatch>>,
     history_lease: Option<MemoryReservation>,
     accepted: usize,
+    sequence_frontier: SequenceFrontier,
     closed: bool,
     watermark: Option<EventTime>,
     _control: MemoryReservation,
@@ -193,6 +195,7 @@ impl BoundedOrderOperator {
                 history: vec![],
                 history_lease: None,
                 accepted: 0,
+                sequence_frontier: SequenceFrontier::for_stream(self),
                 closed: false,
                 watermark: None,
                 _control: control,
@@ -264,12 +267,16 @@ impl BoundedOrderOperator {
         let state = self.stream.as_ref().unwrap();
         let pool: Arc<dyn MemoryPool> = state.pool.clone();
         let (history, candidate_lease) = self.copy_candidate(raw, state, &pool, context)?;
-        self.validate_candidate(&history, &pool, &|| context.check_cancelled())?;
+        let sequence_frontier =
+            self.validate_candidate(&history, state.sequence_frontier, &pool, &|| {
+                context.check_cancelled()
+            })?;
         context.check_cancelled()?;
         let state = self.stream.as_mut().unwrap();
         state.history = history;
         state.history_lease = Some(candidate_lease);
         state.accepted = accepted;
+        state.sequence_frontier = sequence_frontier;
         state.capture = None;
         Ok(())
     }

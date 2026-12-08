@@ -163,6 +163,242 @@ async fn restore_peak(limit: u64, success: bool) -> u64 {
     peak
 }
 
+#[tokio::test]
+async fn test_order_streaming_monotone_sequence_avoids_historical_sorts() {
+    let mut op = sequenced_operator(8 << 20);
+    let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "order", None);
+    let mut output = EdgeCollector::new(op.output_ports().to_vec());
+    let before = sequence::SEQUENCE_SORTS.get();
+
+    for (scores, sequences) in [([3, 1], [i64::MIN, -1]), ([1, 2], [0, i64::MAX])] {
+        op.process_data(
+            "input",
+            sequenced_raw(&op, &[(scores.as_slice(), sequences.as_slice())]),
+            &context,
+            &mut output,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(output.drain("output").is_empty());
+    op.on_end(&context, &mut output).await.unwrap();
+    let emitted = output.drain("output");
+    assert_eq!(emitted.len(), 1);
+    let table = emitted[0].as_data().unwrap().table_payload().unwrap();
+    assert_eq!(table.batches().len(), 1);
+    let record = &table.batches()[0];
+    assert_eq!(record.num_rows(), 1);
+    assert_eq!(
+        record
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        1
+    );
+    assert_eq!(
+        record
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        -1
+    );
+    assert_eq!(sequence::SEQUENCE_SORTS.get() - before, 0);
+}
+
+fn sequenced_operator(limit: u64) -> BoundedOrderOperator {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("seq", DataType::Int64, false),
+    ]));
+    let spec = SortSpec::bounded_source(crate::StateBudget::new(32, limit).unwrap()).unwrap();
+    sequenced_order(schema, spec)
+}
+
+fn sequenced_order(schema: SchemaRef, spec: SortSpec) -> BoundedOrderOperator {
+    let by = vec![
+        SortKey::new(
+            "x",
+            crate::SortDirection::Ascending,
+            crate::NullPlacement::Last,
+        )
+        .unwrap(),
+    ];
+    BoundedOrderOperator::new(
+        "order",
+        schema,
+        by,
+        Some(1),
+        spec.with_sequence_by(vec!["seq".into()]).unwrap(),
+    )
+    .unwrap()
+}
+
+fn sequenced_raw(op: &BoundedOrderOperator, rows: &[(&[i64], &[i64])]) -> Batch {
+    let schema = op.input[0].schema().unwrap();
+    let records = rows
+        .iter()
+        .map(|(scores, sequences)| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(scores.iter().copied())),
+                    Arc::new(Int64Array::from_iter_values(sequences.iter().copied())),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    Batch::table(records, crate::BatchMetadata::default()).unwrap()
+}
+
+#[test]
+fn test_order_streaming_sequence_commits_proof_only_with_the_envelope() {
+    let mut op = sequenced_operator(8 << 20);
+    let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "order", None);
+    op.admit_data(sequenced_raw(&op, &[(&[1], &[10])]), &context)
+        .unwrap();
+    let before = op.checkpoint(crate::Epoch::INITIAL).unwrap();
+    let sorts = sequence::SEQUENCE_SORTS.get();
+
+    let duplicate = sequenced_raw(&op, &[(&[50], &[12]), (&[60], &[10])]);
+    let error = op.admit_data(duplicate, &context).unwrap_err();
+    assert!(error.to_string().contains("sequence tuple must be unique"));
+    assert_eq!(sequence::SEQUENCE_SORTS.get(), sorts + 1);
+    let after = op.checkpoint(crate::Epoch::INITIAL).unwrap();
+    assert_eq!(after.inline_metadata, before.inline_metadata);
+    assert_eq!(after.segments, before.segments);
+
+    for (seq, expected_sorts) in [(11, 1), (9, 2), (13, 3)] {
+        op.admit_data(sequenced_raw(&op, &[(&[2], &[seq])]), &context)
+            .unwrap();
+        assert_eq!(sequence::SEQUENCE_SORTS.get(), sorts + expected_sorts);
+    }
+    assert_eq!(op.stream.as_ref().unwrap().accepted, 4);
+}
+
+#[test]
+fn test_order_streaming_monotone_sequence_preserves_exact_legacy_workspace() {
+    let (peak, accepted, result) = stream_sequence_peak(8 << 20, false);
+    result.unwrap();
+    assert_eq!(accepted, 4);
+    for limit in [8 << 20, peak, peak - 1] {
+        let automatic = stream_sequence_peak(limit, false);
+        let legacy = stream_sequence_peak(limit, true);
+        assert_eq!(automatic, legacy);
+        if limit >= peak {
+            assert_eq!(automatic, (peak, 4, Ok(())));
+        } else {
+            assert_eq!(automatic.1, 2);
+            assert!(automatic.2.unwrap_err().contains(&format!(
+                "sequence validation workspace required={peak} bytes limit={limit}",
+            )));
+        }
+    }
+}
+
+fn stream_sequence_peak(
+    limit: u64,
+    force_legacy: bool,
+) -> (u64, usize, std::result::Result<(), String>) {
+    let mut op = sequenced_operator(limit);
+    let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "order", None);
+    op.ensure_stream().unwrap();
+    if force_legacy {
+        op.stream.as_mut().unwrap().sequence_frontier = SequenceFrontier::Disabled;
+    }
+    op.admit_data(sequenced_raw(&op, &[(&[1, 2], &[9, 10])]), &context)
+        .unwrap();
+    let result = op
+        .admit_data(sequenced_raw(&op, &[(&[2, 3], &[11, 12])]), &context)
+        .map_err(|error| error.to_string());
+    (
+        u64::try_from(op.pool.take_peak()).unwrap(),
+        op.stream.as_ref().unwrap().accepted,
+        result,
+    )
+}
+
+#[test]
+fn test_order_streaming_unsigned_frontier_uses_only_window_members() {
+    use datafusion::arrow::array::{TimestampMicrosecondArray, UInt64Array};
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("seq", DataType::UInt64, false),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+    ]));
+    let window =
+        SortWindow::new("ts", EventTime::from_micros(10), EventTime::from_micros(20)).unwrap();
+    let spec =
+        SortSpec::closed_window(window, crate::StateBudget::new(32, 8 << 20).unwrap()).unwrap();
+    let mut op = sequenced_order(schema.clone(), spec);
+    let record = |seq: Vec<u64>, ts: Vec<Option<i64>>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1; seq.len()])),
+                Arc::new(UInt64Array::from(seq)),
+                Arc::new(TimestampMicrosecondArray::from(ts)),
+            ],
+        )
+        .unwrap()
+    };
+    let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "order", None);
+    let sorts = sequence::SEQUENCE_SORTS.get();
+    let unsigned = 1_u64 << 63;
+    let first = record(vec![u64::MAX, unsigned, 0], vec![Some(9), Some(10), None]);
+    let empty = record(vec![0], vec![Some(20)]);
+    let last = record(vec![u64::MAX - 1, u64::MAX], vec![Some(16), Some(19)]);
+    for records in [vec![first], vec![empty.clone()], vec![empty, last]] {
+        let input = Batch::table(records, crate::BatchMetadata::default()).unwrap();
+        op.admit_data(input, &context).unwrap();
+    }
+    assert_eq!(sequence::SEQUENCE_SORTS.get(), sorts);
+    assert_eq!(op.stream.as_ref().unwrap().accepted, 3);
+    let duplicate = record(vec![unsigned], vec![Some(18)]);
+    let input = Batch::table(vec![duplicate], crate::BatchMetadata::default()).unwrap();
+    assert!(
+        op.admit_data(input, &context)
+            .unwrap_err()
+            .to_string()
+            .contains("sequence tuple must be unique")
+    );
+    assert_eq!(op.stream.as_ref().unwrap().accepted, 3);
+}
+
+#[test]
+fn test_order_streaming_restore_discards_a_stale_sequence_frontier() {
+    let mut source = sequenced_operator(8 << 20);
+    let mut target = sequenced_operator(8 << 20);
+    let job = StreamJobContext::new(1, "order", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "order", None);
+    source
+        .admit_data(sequenced_raw(&source, &[(&[9], &[100])]), &context)
+        .unwrap();
+    let snapshot = source.checkpoint(crate::Epoch::INITIAL).unwrap();
+    target
+        .admit_data(sequenced_raw(&target, &[(&[2], &[1])]), &context)
+        .unwrap();
+    StreamOperator::restore(&mut target, &snapshot).unwrap();
+    let error = target
+        .admit_data(sequenced_raw(&target, &[(&[7], &[100])]), &context)
+        .unwrap_err();
+    assert!(error.to_string().contains("sequence tuple must be unique"));
+    assert_eq!(target.stream.as_ref().unwrap().accepted, 1);
+    let restored = target.checkpoint(crate::Epoch::INITIAL).unwrap();
+    assert_eq!(restored.inline_metadata, snapshot.inline_metadata);
+    assert_eq!(restored.segments, snapshot.segments);
+}
+
 #[test]
 fn test_order_sequence_workspace_exact_boundary() {
     let peak = sequence_peak(8 << 20, true);

@@ -18,7 +18,7 @@ SCHEMA = pa.schema(
 
 
 def _fixture(
-    rows: int, offset: int, fetch: int | None, *, reverse: bool
+    rows: int, offset: int, fetch: int | None, *, reverse: bool, swap_last: bool
 ) -> tuple[pa.Table, pa.Table]:
     sequence = np.arange(rows, dtype=np.uint64)
     score = (
@@ -29,6 +29,9 @@ def _fixture(
         )
     )
     order = sequence[::-1] if reverse else sequence
+    if swap_last:
+        order = sequence.copy()
+        order[-2:] = sequence[-2:][::-1]
     table = pa.Table.from_arrays((score, pa.array(order)), schema=SCHEMA)
     indices = pc.sort_indices(
         table,
@@ -44,17 +47,20 @@ class OrderTopKCase:
     def __init__(self, case: dict, _root: Path) -> None:
         rows, offset, fetch = case["rows"], case["offset"], case["fetch"]
         self.table, self.expected = _fixture(
-            rows, offset, fetch, reverse=case.get("reverse", False)
+            rows,
+            offset,
+            fetch,
+            reverse=case.get("reverse", False),
+            swap_last=case.get("swap_last", False),
         )
         self.stream = case["backend"].startswith("calc-flow-stream")
         source = cf.table_input("events", schema=SCHEMA)
+        sequence_by = ("sequence",) if case.get("sequence_by") else ()
         spec = cf.SortSpec.bounded_source(
-            cf.StateBudget(rows, 256 << 20), offset=offset
+            cf.StateBudget(rows, 256 << 20), offset=offset, sequence_by=sequence_by
         )
-        keys = (
-            cf.SortKey("score", descending=True, nulls="last"),
-            cf.SortKey("sequence"),
-        )
+        score_key = cf.SortKey("score", descending=True, nulls="last")
+        keys = (score_key,) if sequence_by else (score_key, cf.SortKey("sequence"))
         self.output = (
             source.sort(keys, spec=spec)
             if fetch is None
@@ -63,7 +69,10 @@ class OrderTopKCase:
         self.program = cf.Program("bounded-order", mode="batch")
         self.program = self.program.with_input(source).output("output", self.output)
         self.binding = cf.SourceBinding.from_arrow(
-            self.table, budget=cf.EdgeBudget(max_rows=131_072, max_bytes=16 << 20)
+            self.table,
+            budget=cf.EdgeBudget(
+                max_rows=case.get("source_batch_rows", 131_072), max_bytes=16 << 20
+            ),
         )
         self.config = cf.StreamRuntimeConfig(checkpointing=False)
         self.loop = asyncio.new_event_loop()

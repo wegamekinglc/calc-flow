@@ -1,5 +1,5 @@
 use super::super::sql::{ipc, metadata};
-use super::{BoundedOrderOperator, SortSpec, owned};
+use super::{BoundedOrderOperator, SequenceFrontier, SortSpec, owned};
 use crate::{
     Batch, CalcFlowError, DataFusionConfig, EventTime, JsonMap, OperatorMetadata,
     OperatorStateSnapshot, Result, StateSegment,
@@ -271,6 +271,8 @@ impl BoundedOrderOperator {
         state.history = candidate.history;
         state.history_lease = candidate.history_lease;
         state.accepted = candidate.control.accepted_rows;
+        // The checkpoint contains no arrival-order proof.
+        state.sequence_frontier = SequenceFrontier::Disabled;
         state.closed = candidate.control.closed;
         state.watermark = candidate.control.last_watermark;
         state.capture = Some(candidate.capture);
