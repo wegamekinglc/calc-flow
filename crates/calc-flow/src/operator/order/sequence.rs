@@ -6,7 +6,7 @@ use datafusion::{
         compute::{
             LexicographicalComparator, SortColumn, SortOptions, concat_batches, lexsort_to_indices,
         },
-        datatypes::{ArrowPrimitiveType, DataType, Int64Type, SchemaRef, UInt64Type},
+        datatypes::{ArrowPrimitiveType, DataType, Field, Int64Type, SchemaRef, UInt64Type},
     },
     execution::memory_pool::{MemoryPool, MemoryReservation},
 };
@@ -43,10 +43,7 @@ impl SequenceFrontier {
         {
             return Self::Disabled;
         }
-        match schema
-            .field_with_name(column)
-            .map(|field| field.data_type())
-        {
+        match schema.field_with_name(column).map(Field::data_type) {
             Ok(DataType::Int64) => Self::Signed(None),
             Ok(DataType::UInt64) => Self::Unsigned(None),
             _ => Self::Disabled,
