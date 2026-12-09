@@ -16,12 +16,12 @@ use super::super::{
         TableFreeze, TableLineage, TableSnapshot,
     },
     layout7::validate_numeric,
+    pages::PageId,
 };
 use super::{
-    MAX_INDEX_BYTES, PageEntry, PageHandles, PartitionIndex, RollingPartition,
+    MAX_INDEX_BYTES, PageEntry, PageHandles, PageIdentities, PartitionIndex, RollingPartition,
     collect_page_objects, decode_page_record, decode_ring_shape, page_id, page_location,
-    parse_metadata, partition_index, partition_root_object, persist_page_handles, persist_roots,
-    slot_allocator, snapshot_from_lineage,
+    parse_metadata, partition_index, partition_root_object, slot_allocator, snapshot_from_lineage,
 };
 use crate::{
     EventTime, JsonMap, OperatorStateSnapshot, Result, StateSegment,
@@ -32,13 +32,15 @@ use crate::{
             V4Handle, V4InflightBudget, V4Manifest, V4Store, format_error,
             manifest::PartitionV4,
             mismatch,
-            native::{V4ObjectStore, metadata_fingerprint},
+            native::{RollingPageStore, metadata_fingerprint},
         },
     },
 };
 
+mod pack;
 mod record;
 
+pub(super) use pack::is_packed_page;
 use record::read_rolling_record;
 
 #[derive(Clone, Debug, Default)]
@@ -146,6 +148,12 @@ impl RollingPagesCapture {
             .reservation_bytes()
             .checked_add(pending_bytes.unwrap_or(usize::MAX))
             .and_then(|bytes| bytes.checked_add(index_bytes?))
+            // The packed Arrow row carries two numeric groups as metadata and one value list.
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    freeze.captured_pages().min(pack::MAX_PAGES) * pack::PAGE_METADATA_BYTES,
+                )
+            })
             .and_then(|bytes| bytes.checked_mul(3))
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| mismatch("Rolling checkpoint reservation size overflowed".into()))
@@ -153,7 +161,7 @@ impl RollingPagesCapture {
 
     pub(crate) async fn persist(
         &self,
-        store: &mut impl V4ObjectStore,
+        store: &mut impl RollingPageStore,
         owner: &str,
         epoch: u64,
         progress: BTreeMap<String, OperatorIngressManifestEntry>,
@@ -163,17 +171,22 @@ impl RollingPagesCapture {
         let state_fingerprint = metadata_fingerprint(&self.metadata)?;
         let previous = Arc::clone(&self.previous.0);
         let owner_for_encoding = owner.to_owned();
-        let (lineage, objects, identities) = tokio::task::spawn_blocking(move || {
-            collect_page_objects(frozen, &previous, &owner_for_encoding)
+        let (lineage, objects, identities, packed) = tokio::task::spawn_blocking(move || {
+            let (lineage, objects, identities) =
+                collect_page_objects(frozen, &previous, &owner_for_encoding);
+            let (objects, packed) =
+                pack::pack_objects(objects, &identities, &owner_for_encoding, epoch)?;
+            Ok::<_, crate::CalcFlowError>((lineage, objects, identities, packed))
         })
         .await
-        .map_err(|error| format_error(format!("Rolling page worker failed: {error}")))?;
-        let handles =
-            persist_page_handles(store, epoch, objects, &identities, &self.previous.0).await?;
-        let pending = self.persist_pending(store, owner, epoch).await?;
+        .map_err(|error| format_error(format!("Rolling page worker failed: {error}")))??;
+        let (handles, pending) = self
+            .persist_pages(store, owner, epoch, objects, &identities, &packed)
+            .await?;
         let (root, live_handles) = self
             .persist_partition(store, owner, epoch, &lineage, &handles, pending)
             .await?;
+        store.commit_pages().await?;
         let epoch_state = OperatorV4::Table {
             state_fingerprint,
             progress,
@@ -209,7 +222,7 @@ impl RollingPagesCapture {
 
     async fn persist_partition(
         &self,
-        store: &mut impl V4ObjectStore,
+        store: &mut impl RollingPageStore,
         owner: &str,
         epoch: u64,
         lineage: &TableLineage,
@@ -221,34 +234,45 @@ impl RollingPagesCapture {
             .partitions
             .get(&group)
             .ok_or_else(|| mismatch("Rolling checkpoint is missing group 0".into()))?;
-        let mut index = partition_index(group, partition, handles, epoch)?;
+        let index = partition_index(
+            group,
+            partition,
+            handles,
+            epoch,
+            Some(RollingPartition {
+                metadata: self.metadata.clone(),
+                pending,
+            }),
+        )?;
         let live_handles = index
             .pages
             .iter()
             .map(|entry| (page_id(entry), entry.handle.clone()))
             .collect::<PageHandles>();
-        index.rolling = Some(RollingPartition {
-            metadata: self.metadata.clone(),
-            pending,
-        });
         let root = partition_root_object(group, index, epoch, owner)?;
-        let roots = persist_roots(store, epoch, vec![root]).await?;
+        let roots = store.stage_pages(epoch, vec![root]).await?;
+        let [root] = roots.as_slice() else {
+            return Err(mismatch("Rolling cut requires one partition root".into()));
+        };
         store.record_carried(
             live_handles
                 .iter()
                 .filter(|&(id, handle)| self.previous.0.get(id) == Some(handle))
                 .count(),
         );
-        Ok((roots[&group].clone(), live_handles))
+        Ok((root.clone(), live_handles))
     }
 
-    async fn persist_pending(
+    async fn persist_pages(
         &self,
-        store: &mut impl V4ObjectStore,
+        store: &mut impl RollingPageStore,
         owner: &str,
         epoch: u64,
-    ) -> Result<Vec<V4Handle>> {
-        let objects = self.pending.iter().enumerate().map(|(index, record)| {
+        mut objects: Vec<NewObject>,
+        identities: &PageIdentities,
+        packed: &[PageId],
+    ) -> Result<(PageHandles, Vec<V4Handle>)> {
+        objects.extend(self.pending.iter().enumerate().map(|(index, record)| {
             let schema = record.schema();
             NewObject {
                 kind: ObjectKind::Page,
@@ -265,9 +289,24 @@ impl RollingPagesCapture {
                     metadata: schema.metadata().clone(),
                 }),
             }
-        });
-        let encoded = store.write_objects(epoch, objects.collect()).await?;
-        Ok(encoded.into_iter().map(|object| object.handle).collect())
+        }));
+        let mut handles = (*self.previous.0).clone();
+        let mut pending = Vec::with_capacity(self.pending.len());
+        for handle in store.stage_pages(epoch, objects).await? {
+            match handle.object_id.as_str() {
+                pack::PACK_ID => handles.extend(packed.iter().map(|&id| (id, handle.clone()))),
+                id if id.starts_with("pending/") => pending.push(handle),
+                _ => {
+                    let key = (handle.owner.clone(), handle.object_id.clone());
+                    let id = identities.get(&key).copied().ok_or_else(|| {
+                        mismatch("persisted Rolling page identity is unknown".into())
+                    })?;
+                    handles.insert(id, handle);
+                }
+            }
+        }
+        pending.sort_by(|a, b| a.object_id.cmp(&b.object_id));
+        Ok((handles, pending))
     }
 }
 
@@ -295,7 +334,7 @@ pub(crate) fn load_rolling_pages(
     let epoch = manifest.epoch;
     let (root_receipt, bytes, index) = read_rolling_root(store, root, owner, epoch, budget)?;
     let rolling = validate_loaded_partition(&index, state_fingerprint, progress, manifest, owner)?;
-    let segments_receipt = budget.reserve(rolling_restore_bytes(&index, rolling, max_window)?)?;
+    let segments_receipt = budget.reserve(rolling_restore_bytes(&index, max_window)?)?;
     let mut segments = BTreeMap::from([(
         ROLLING_PARTITION_SEGMENT.to_owned(),
         StateSegment::new(bytes).with_owner(Arc::new((root_receipt, segments_receipt))),
@@ -356,28 +395,34 @@ fn validate_root_handle(root: &PartitionV4, owner: &str, epoch: u64) -> Result<(
     Ok(())
 }
 
-fn rolling_restore_bytes(
-    index: &PartitionIndex,
-    rolling: &RollingPartition,
-    max_window: usize,
-) -> Result<u64> {
-    let pending_bytes = rolling.pending.iter().map(|handle| handle.byte_len);
-    let page_bytes = index.pages.iter().map(|entry| entry.byte_len);
+fn rolling_restore_bytes(index: &PartitionIndex, max_window: usize) -> Result<u64> {
     let page_count = index
         .pages
         .iter()
         .filter(|entry| entry.kind == "ring")
         .count();
-    let decoded = max_window
-        .checked_mul(size_of::<RingValue>() + size_of::<u64>())
-        .and_then(|bytes| bytes.checked_mul(page_count))
-        .and_then(|bytes| u64::try_from(bytes).ok())
+    let samples = max_window
+        .checked_mul(page_count)
+        .and_then(|samples| u64::try_from(samples).ok())
         .ok_or_else(|| mismatch("Rolling restore capacity overflowed".into()))?;
-    pending_bytes
-        .chain(page_bytes)
-        .try_fold(decoded, |total, length| {
+    // The final slots and mutation stamps coexist with the contiguous Float64
+    // history and its validity bitmap during layout-7 validation.
+    let validation = samples
+        .checked_mul(size_of::<f64>() as u64)
+        .and_then(|bytes| bytes.checked_next_multiple_of(64))
+        .and_then(|bytes| bytes.checked_add(samples.div_ceil(8).next_multiple_of(64)))
+        .ok_or_else(|| mismatch("Rolling restore capacity overflowed".into()))?;
+    let decoded = samples
+        .checked_mul((size_of::<RingValue>() + size_of::<u64>()) as u64)
+        .and_then(|bytes| bytes.checked_add(validation))
+        .ok_or_else(|| mismatch("Rolling restore capacity overflowed".into()))?;
+    let mut seen = BTreeSet::new();
+    index
+        .object_handles()
+        .filter(|handle| seen.insert(handle.relative_path.as_str()))
+        .try_fold(decoded, |total, handle| {
             total
-                .checked_add(restore_bytes(length)?)
+                .checked_add(restore_bytes(handle.byte_len)?)
                 .ok_or_else(|| mismatch("Rolling restore length overflowed".into()))
         })
 }
@@ -390,9 +435,17 @@ fn read_rolling_segments(
     segments: &mut BTreeMap<String, StateSegment>,
 ) -> Result<()> {
     for entry in &index.pages {
-        let bytes =
-            store.read_typed_object(&entry.handle, ObjectKind::Page, entry.page_id.generation)?;
-        segments.insert(entry.handle.object_id.clone(), StateSegment::new(bytes));
+        let key = pack::segment_key(&entry.handle);
+        let generation = if is_packed_page(entry) {
+            if segments.contains_key(&key) {
+                continue;
+            }
+            entry.handle.epoch
+        } else {
+            entry.page_id.generation
+        };
+        let bytes = store.read_typed_object(&entry.handle, ObjectKind::Page, generation)?;
+        segments.insert(key, StateSegment::new(bytes));
     }
     for handle in &rolling.pending {
         let bytes = store.read_typed_object(handle, ObjectKind::Page, epoch)?;
@@ -460,6 +513,7 @@ fn validate_page_handles(
             ));
         }
     }
+    pack::pack_handles(index)?;
     validate_pending_handles(&rolling.pending, owner, epoch)
 }
 
@@ -509,9 +563,11 @@ fn validate_snapshot_partition<'a>(
         .rolling
         .as_ref()
         .ok_or_else(|| mismatch("Rolling partition representation is absent".into()))?;
-    if index.key_group != 0
-        || snapshot.segments.len() != index.pages.len() + rolling.pending.len() + 1
-    {
+    let segments = index
+        .object_handles()
+        .map(pack::segment_key)
+        .collect::<BTreeSet<_>>();
+    if index.key_group != 0 || snapshot.segments.len() != segments.len() + 1 {
         return Err(mismatch(
             "Rolling page inventory differs from the snapshot".into(),
         ));
@@ -575,8 +631,18 @@ fn decode_lineage(
         return Err(mismatch("Rolling partition has no metadata page".into()));
     };
     let (metadata_page, entity_count) = decode_rolling_metadata(snapshot, metadata)?;
-    let (pages, retained_bytes) =
-        decode_entity_pages(snapshot, remaining, metadata_page, entity_count, window)?;
+    let packs = pack::pack_handles(index)?
+        .into_iter()
+        .map(|(epoch, handle)| Ok((epoch, pack::PagePack::read(snapshot, handle)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let (pages, retained_bytes) = decode_entity_pages(
+        snapshot,
+        remaining,
+        &packs,
+        metadata_page,
+        entity_count,
+        window,
+    )?;
     let group = KeyGroupId(0);
     Ok(TableLineage {
         epoch,
@@ -594,6 +660,7 @@ fn decode_lineage(
 fn decode_entity_pages(
     snapshot: &OperatorStateSnapshot,
     entries: &[PageEntry],
+    packs: &BTreeMap<u64, pack::PagePack>,
     metadata_page: PageRef,
     entity_count: usize,
     window: usize,
@@ -606,6 +673,7 @@ fn decode_entity_pages(
         let page = decode_entity_page(
             snapshot,
             entry,
+            packs,
             &mut keyed_pages,
             &mut ring_rows,
             entity_count,
@@ -629,12 +697,17 @@ fn decode_entity_pages(
 fn decode_entity_page(
     snapshot: &OperatorStateSnapshot,
     entry: &PageEntry,
+    packs: &BTreeMap<u64, pack::PagePack>,
     keyed_pages: &mut BTreeSet<usize>,
     ring_rows: &mut BTreeSet<usize>,
     entity_count: usize,
     window: usize,
 ) -> Result<PageRef> {
-    let record = read_rolling_record(segment_bytes(snapshot, &entry.handle.object_id)?)?;
+    let record = if is_packed_page(entry) {
+        packs[&entry.handle.epoch].page(entry)?
+    } else {
+        read_rolling_record(segment_bytes(snapshot, &entry.handle.object_id)?)?
+    };
     match (entry.kind.as_str(), entry.column.as_str()) {
         ("keyed", "0") => validate_keyed_page(&record, keyed_pages, entity_count)?,
         ("ring", "0") => validate_ring_page(&record, ring_rows, entity_count, window)?,
@@ -768,6 +841,190 @@ mod tests {
         PartitionIndex, RecordBatch, Schema, StateSegment, decode_lineage,
     };
     use std::{collections::BTreeMap, sync::Arc};
+
+    #[async_trait::async_trait]
+    impl super::RollingPageStore for super::V4Store {
+        async fn stage_pages(
+            &mut self,
+            epoch: u64,
+            objects: Vec<super::NewObject>,
+        ) -> crate::Result<Vec<super::V4Handle>> {
+            Ok(self
+                .write_objects(epoch, objects)
+                .await?
+                .into_iter()
+                .map(|object| object.handle)
+                .collect())
+        }
+
+        async fn commit_pages(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn record_carried(&mut self, count: usize) {
+            Self::record_carried(self, count);
+        }
+    }
+
+    const FULL_WINDOW: usize = 50_000;
+
+    fn full_ring_schema() -> super::StateTable {
+        let mut table = super::StateTable::with_checkpointing(true);
+        table.add_keyed_column("transition_count", crate::state::table::ValueKind::UInt64);
+        table.add_numeric_rows_column("numeric", FULL_WINDOW);
+        table
+    }
+
+    async fn persist_full_ring_cut(
+        store: &mut super::V4Store,
+        hot: &mut super::StateTable,
+    ) -> super::V4Manifest {
+        use super::{
+            RollingPageHandles, RollingPageSettlement, RollingPagesCapture, V4InflightBudget,
+            V4Manifest,
+        };
+        let mut manifest = V4Manifest::from_bytes(include_bytes!(
+            "../../../../tests/fixtures/checkpoint-v4/manifest-v4.json"
+        ))
+        .unwrap();
+        let epoch = manifest.epoch;
+        let metadata = serde_json::from_value(serde_json::json!({
+            "operator_id": "rolling",
+            "pipeline_fingerprint": manifest.pipeline_fingerprint,
+            "epoch": epoch,
+            "ended": false,
+            "last_input_watermark": 127,
+        }))
+        .unwrap();
+        let progress = manifest.operators["rolling"].progress().clone();
+        let settlement = RollingPageSettlement::default();
+        let capture = RollingPagesCapture::new(
+            hot.freeze(epoch).unwrap(),
+            Vec::new(),
+            metadata,
+            RollingPageHandles::default(),
+            settlement.clone(),
+            V4InflightBudget::default().reserve(0).unwrap(),
+        )
+        .unwrap();
+        let (operator, published) = capture
+            .persist(store, "rolling", epoch, progress, None)
+            .await
+            .unwrap();
+        published.publish();
+        settlement.settle(hot, epoch).unwrap();
+        manifest.operators.insert("rolling".into(), operator);
+        manifest
+    }
+
+    #[tokio::test]
+    async fn native_rolling_full_rings_share_pack_with_bounded_restore() {
+        use super::{
+            ObjectKind, V4InflightBudget, V4Store, is_packed_page, load_rolling_pages,
+            restore_rolling_pages,
+        };
+        use crate::state::table::EntityKey;
+
+        let mut hot = full_ring_schema();
+        let keys = [EntityKey::new(b"a".to_vec()), EntityKey::new(b"b".to_vec())];
+        hot.begin().unwrap();
+        for (key, offset) in keys.iter().zip([0, 50]) {
+            let entity = hot.resolve_or_append(key.clone()).unwrap();
+            for index in 0..50_003 {
+                let value = (index % 13 != 0).then(|| f64::from(index + offset));
+                hot.push_numeric_rows(0, entity, value).unwrap();
+            }
+            hot.set_u64(0, entity, 50_003).unwrap();
+        }
+        hot.commit().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(directory.path().join("lineage"));
+        let manifest = persist_full_ring_cut(&mut store, &mut hot).await;
+        let epoch = manifest.epoch;
+        let root = &manifest.operators["rolling"].partitions().unwrap()[0].root;
+        let index_bytes = store
+            .read_typed_object(root, ObjectKind::PartitionIndex, epoch)
+            .unwrap();
+        let index = PartitionIndex::from_bytes(&index_bytes, epoch).unwrap();
+        let packed = index
+            .pages
+            .iter()
+            .filter(|entry| is_packed_page(entry))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            packed.len(),
+            3,
+            "two full rings and the keyed page share a pack"
+        );
+        let pack = &packed[0].handle;
+        assert!(packed.iter().all(|entry| &entry.handle == pack));
+        assert!((800_000..900_000).contains(&pack.byte_len));
+
+        let physical_bytes = root.byte_len + index.pages[0].byte_len + pack.byte_len;
+        let samples = 2 * FULL_WINDOW as u64;
+        let old_limit = 3 * physical_bytes
+            + samples * (size_of::<super::RingValue>() + size_of::<u64>()) as u64;
+        // Round the contiguous Float64 values and its validity to Arrow's 64-byte buffers.
+        let exact_limit = old_limit + 800_000 + 12_544;
+        eprintln!(
+            "shared pack: {} bytes, old reservation: {old_limit}, revised: {exact_limit}",
+            pack.byte_len
+        );
+        for limit in [old_limit, exact_limit - 1] {
+            let before = store.stats().recovery_hashes;
+            let budget = V4InflightBudget::new(limit);
+            let error = load_rolling_pages(&mut store, &manifest, "rolling", FULL_WINDOW, &budget)
+                .unwrap_err();
+            assert!(error.to_string().contains("in-flight reservation"));
+            assert_eq!(
+                store.stats().recovery_hashes - before,
+                1,
+                "only the root is read before refusing the reservation"
+            );
+            assert!(
+                budget.reserve(limit).is_ok(),
+                "a rejected restore releases its reservation"
+            );
+        }
+        let budget = V4InflightBudget::new(exact_limit);
+        let before = store.stats().recovery_hashes;
+        let restored =
+            load_rolling_pages(&mut store, &manifest, "rolling", FULL_WINDOW, &budget).unwrap();
+        assert_eq!(
+            restored.segments.len(),
+            3,
+            "root, metadata and one physical pack"
+        );
+        assert_eq!(store.stats().recovery_hashes - before, 3);
+        assert!(budget.reserve(1).is_err());
+        let mut cold = full_ring_schema();
+        let (_, pending) =
+            restore_rolling_pages(&mut cold, &restored, "rolling", epoch, &Schema::empty())
+                .unwrap();
+        assert!(pending.is_empty());
+        drop(restored);
+        assert!(budget.reserve(exact_limit).is_ok());
+        for key in keys {
+            let hot_id = hot.resolve_or_append(key.clone()).unwrap();
+            let cold_id = cold.resolve_or_append(key).unwrap();
+            assert_eq!(
+                cold.f64_history(0, cold_id).unwrap(),
+                hot.f64_history(0, hot_id).unwrap()
+            );
+            for value in [Some(-0.0), None, Some(123.25)] {
+                for (table, id) in [(&mut hot, hot_id), (&mut cold, cold_id)] {
+                    table.begin().unwrap();
+                    table.push_numeric_rows(0, id, value).unwrap();
+                    table.commit().unwrap();
+                }
+                assert_eq!(
+                    cold.numeric_mean(0, cold_id).unwrap().map(f64::to_bits),
+                    hot.numeric_mean(0, hot_id).unwrap().map(f64::to_bits)
+                );
+            }
+        }
+    }
 
     fn metadata_index() -> PartitionIndex {
         let mut index = PartitionIndex::from_bytes(

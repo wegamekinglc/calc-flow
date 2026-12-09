@@ -18,7 +18,9 @@ use crate::state::v4::{
     V4Handle, V4InflightBudget, V4Manifest, V4OpaqueAdapter, V4Store,
     compact_sql::load_compact_sql_pages,
     encode_object, encode_opaque, manifest_fingerprint,
-    native::{ManagedOperatorCapture, V4ObjectStore, load_native, persist_native},
+    native::{
+        ManagedOperatorCapture, RollingPageStore, V4ObjectStore, load_native, persist_native,
+    },
 };
 use crate::state::{
     OperatorManifestEntry, PublishedRollingPages, SinkManifestEntry, SourceManifestEntry,
@@ -192,6 +194,41 @@ impl V4ObjectStore for ManagedNativeStore<'_> {
 
     fn read_object(&mut self, handle: &V4Handle) -> Result<ObjectPayload> {
         self.store.read_object(handle)
+    }
+}
+
+struct ManagedRollingStore<'a> {
+    store: &'a mut V4Store,
+    job: &'a StreamJobContext,
+    staged: Vec<EncodedObject>,
+}
+
+#[async_trait::async_trait]
+impl RollingPageStore for ManagedRollingStore<'_> {
+    async fn stage_pages(&mut self, epoch: u64, objects: Vec<NewObject>) -> Result<Vec<V4Handle>> {
+        let encoded = encode_new_objects(
+            self.job,
+            "native-v4-objects",
+            objects,
+            self.store.root().to_owned(),
+            epoch,
+        )
+        .await?;
+        let handles = encoded.iter().map(|object| object.handle.clone()).collect();
+        self.staged.extend(encoded);
+        Ok(handles)
+    }
+
+    async fn commit_pages(&mut self) -> Result<()> {
+        // The root index can be encoded from staged handles before any object reaches disk.
+        self.store
+            .write_encoded_objects(std::mem::take(&mut self.staged))
+            .await?;
+        Ok(())
+    }
+
+    fn record_carried(&mut self, count: usize) {
+        self.store.record_carried(count);
     }
 }
 
@@ -455,7 +492,11 @@ async fn persist_operators(
                 .await?
             }
             Some(ManagedOperatorCapture::Rolling(capture)) => {
-                let mut managed = ManagedNativeStore::new(store, job);
+                let mut managed = ManagedRollingStore {
+                    store,
+                    job,
+                    staged: Vec::new(),
+                };
                 let (operator, pages) = capture
                     .persist(&mut managed, node_id, epoch, progress, output_frontier)
                     .await?;

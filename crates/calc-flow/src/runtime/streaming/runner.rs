@@ -85,7 +85,8 @@ use super::{
     projection::{JobStatus, StatusProjection},
     sink_task::{
         SinkCheckpointAck, SinkCheckpointCommand, SinkCheckpointPort, SinkEpochOwner,
-        SinkFailurePhase, SinkFinalizeAck, SinkProgress, SinkTaskInputs, spawn_sink_task,
+        SinkFailurePhase, SinkFinalizeAck, SinkProgress, SinkTaskInputs, is_ordinary_sink_output,
+        spawn_sink_task,
     },
     source_task::{
         SourceBinding, SourceProgress, SourceProgressSnapshot,
@@ -3860,6 +3861,23 @@ impl OperatorCheckpointRegistration {
     }
 }
 
+struct SinkCheckpointCommands {
+    all: BTreeMap<String, mpsc::Sender<SinkCheckpointCommand>>,
+    periodic: BTreeMap<String, mpsc::Sender<SinkCheckpointCommand>>,
+}
+
+impl SinkCheckpointCommands {
+    fn for_epoch(&self, terminal: bool) -> &BTreeMap<String, mpsc::Sender<SinkCheckpointCommand>> {
+        if terminal { &self.all } else { &self.periodic }
+    }
+
+    fn ordinary_outputs(&self) -> impl Iterator<Item = &String> {
+        self.all
+            .keys()
+            .filter(|id| !self.periodic.contains_key(*id))
+    }
+}
+
 struct LiveCheckpointChannels {
     operator: OperatorCheckpointRegistration,
     operator_acks: mpsc::Receiver<OperatorCheckpointAck>,
@@ -3871,7 +3889,7 @@ struct LiveCheckpointChannels {
     sink_finalizations: mpsc::Receiver<SinkFinalizeAck>,
     sink_terminal_ready_sender: mpsc::Sender<String>,
     sink_terminal_ready: mpsc::Receiver<String>,
-    sink_commands: BTreeMap<String, mpsc::Sender<SinkCheckpointCommand>>,
+    sink_commands: SinkCheckpointCommands,
     sink_command_receivers: BTreeMap<String, mpsc::Receiver<SinkCheckpointCommand>>,
 }
 
@@ -3903,11 +3921,19 @@ impl LiveCheckpointChannels {
             operator_commands.insert(operator_id.clone(), sender);
             operator_command_receivers.insert(operator_id, receiver);
         }
-        let mut sink_commands = BTreeMap::new();
+        let mut sink_commands = SinkCheckpointCommands {
+            all: BTreeMap::new(),
+            periodic: BTreeMap::new(),
+        };
         let mut sink_command_receivers = BTreeMap::new();
-        for output_id in sinks.keys() {
+        for (output_id, bindings) in sinks {
             let (sender, receiver) = mpsc::channel(capacity);
-            sink_commands.insert(output_id.clone(), sender);
+            if !is_ordinary_sink_output(bindings) {
+                sink_commands
+                    .periodic
+                    .insert(output_id.clone(), sender.clone());
+            }
+            sink_commands.all.insert(output_id.clone(), sender);
             sink_command_receivers.insert(output_id.clone(), receiver);
         }
         Self {

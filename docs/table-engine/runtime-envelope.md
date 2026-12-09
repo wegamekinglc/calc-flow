@@ -620,7 +620,10 @@ fails. Natural completion and graceful shutdown drain the accepted prefix;
 explicit cancellation makes no drain promise. A checkpointed at-least-once
 output may use ordinary sinks: the manifest records `Ordinary` with no
 pre-commit metadata, and restart does not call a transactional recovery hook.
-This preserves the allowed replay-and-duplicate boundary. Transactional and
+On a nonterminal barrier, an output composed entirely of ordinary sinks can
+continue draining its bounded edge once it acknowledges the cut. The
+coordinator records its completion after manifest durability. Writes after
+the cut may replay from the prior manifest after a failure. Transactional and
 unbounded epoch-idempotent sinks instead begin the epoch, pre-commit bounded
 canonical metadata after the barrier, and commit only after the manifest is
 durable.
@@ -656,16 +659,19 @@ Managed Rolling can persist native StateTable pages for two Float64 row-window
 means over the same input column with the error late policy. The node's
 partition index identifies the state pages, operator progress metadata, and
 pending rows at the cut. An unchanged finalized StateTable page keeps its
-immutable handle across epochs. Each cut writes its pending Arrow objects and
-partition index. Retention follows all page handles to the epochs that wrote
+immutable handle across epochs. Rolling can share one packed object among the
+changed counter and ring pages in a cut. Each cut writes its changed state,
+pending Arrow objects, and partition index before publishing the manifest.
+Retention follows all page handles to the epochs that wrote
 them. Rolling's pending rows retain their original watermark finality after
 recovery. The managed Runner selects the page reader from the Table manifest
 entry and the prepared Rolling node.
 
 A compatible opaque Rolling checkpoint remains readable. The first native cut
 after that restore publishes a complete page inventory, which becomes the base
-for later cuts. Once a native Rolling cut becomes durable, restart of the
-lineage requires a binary that supports the Rolling page representation.
+for later cuts. The current reader supports individual and packed Rolling
+pages. Restart from a cut containing packed pages requires a binary with pack
+support.
 
 `SourceHistoryContext` archives each regular file directly as an immutable v4
 object and returns a public `SourceHistorySegmentHandle`.
@@ -753,9 +759,10 @@ Sink checkpoint lifecycle calls and checkpoint-channel waits have the configured
 checkpoint timeout; connector open has a private 30-second bound and a separate
 35-second bound for any native open settlement. Recovery has a private
 ten-minute bound, and close has a five-second bound. Cancellation interrupts
-pending pre-commit. After a sink acknowledges pre-commit, it waits for the
-coordinator's Abort, Preserve, or ManifestDurable decision despite cancellation;
-an absent command requires recovery before restart. Kafka's synchronous
+pending pre-commit. A prepared output with a transactional or epoch-idempotent
+sink waits for the coordinator's Abort, Preserve, or ManifestDurable decision
+despite cancellation. Terminal settlement uses this command exchange for all
+outputs. An absent command requires recovery before restart. Kafka's synchronous
 transaction calls run through a per-producer asynchronous FIFO queue; only
 active calls use blocking workers, leaving Tokio executor threads free. Queued
 calls remain ordered after the outer wait expires: a later pre-publication

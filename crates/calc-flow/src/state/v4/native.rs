@@ -37,6 +37,13 @@ pub(crate) trait V4ObjectStore: Send {
 }
 
 #[async_trait::async_trait]
+pub(crate) trait RollingPageStore: Send {
+    async fn stage_pages(&mut self, epoch: u64, objects: Vec<NewObject>) -> Result<Vec<V4Handle>>;
+    async fn commit_pages(&mut self) -> Result<()>;
+    fn record_carried(&mut self, count: usize);
+}
+
+#[async_trait::async_trait]
 impl V4ObjectStore for V4Store {
     async fn write_objects(
         &mut self,

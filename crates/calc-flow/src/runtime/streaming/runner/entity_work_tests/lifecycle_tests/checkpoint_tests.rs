@@ -272,6 +272,15 @@ async fn populated_managed_shared_dual_sma_checkpoint_persists_native_pages() {
         handles.len() > ENTITIES,
         "populated rolling checkpoint must include entity rings and state-table metadata"
     );
+    let physical = handles
+        .iter()
+        .map(|handle| &handle.relative_path)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        physical.len(),
+        2,
+        "numeric pages should share one object beside metadata"
+    );
     for handle in &handles {
         assert_eq!(handle.owner, "paged_means");
         store.read_object(handle).unwrap();
