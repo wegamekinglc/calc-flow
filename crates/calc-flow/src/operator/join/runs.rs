@@ -29,6 +29,8 @@ use std::{
     sync::Arc,
 };
 
+mod projected;
+
 const OUTPUT_CHUNK_ROWS: usize = 64_000;
 const RUN_OWNER_BYTES: usize = size_of::<Run>() + size_of::<LiveRun>() + 64;
 const BUCKET_OWNER_BYTES: usize = size_of::<Bucket>() + 64;
@@ -375,12 +377,12 @@ struct Run {
 
 impl Run {
     fn new(id: RunId, incoming: &Incoming) -> Result<Option<Arc<Self>>> {
+        if incoming.retain.true_count() == 0 {
+            return Ok(None);
+        }
         let selected = (0..incoming.len())
             .filter(|&row| incoming.retained(row))
             .collect::<Vec<_>>();
-        if selected.is_empty() {
-            return Ok(None);
-        }
         let columns = if selected.len() == incoming.len() {
             incoming.payload.columns().to_vec()
         } else {
@@ -658,6 +660,34 @@ impl Side {
     }
 }
 
+struct BucketLookup<'a> {
+    buckets: &'a BTreeMap<GroupId, Bucket>,
+    dense: Vec<Option<&'a Bucket>>,
+}
+
+impl<'a> BucketLookup<'a> {
+    fn new(buckets: &'a BTreeMap<GroupId, Bucket>, visits: usize) -> Self {
+        let mut dense = Vec::new();
+        if let Some((last, _)) = buckets.last_key_value()
+            && last.index() < visits.min(MORSEL_ROWS)
+        {
+            dense.resize(last.index() + 1, None);
+            for (&group, bucket) in buckets {
+                dense[group.index()] = Some(bucket);
+            }
+        }
+        Self { buckets, dense }
+    }
+
+    fn get(&self, group: GroupId) -> Option<&'a Bucket> {
+        if self.dense.is_empty() {
+            self.buckets.get(&group)
+        } else {
+            self.dense.get(group.index()).copied().flatten()
+        }
+    }
+}
+
 struct SideUpdate {
     runs: Vec<Arc<Run>>,
     buckets: Vec<(GroupId, Bucket)>,
@@ -666,10 +696,39 @@ struct SideUpdate {
     bytes: usize,
 }
 
+fn incoming_locators(
+    runs: &[Arc<Run>],
+    rows: usize,
+) -> (
+    impl Iterator<Item = (GroupId, Vec<LocatorEntry>)>,
+    Vec<LocatorEntry>,
+) {
+    let dense_limit = rows.min(MORSEL_ROWS);
+    let mut dense = Vec::<Vec<LocatorEntry>>::new();
+    let mut sparse = BTreeMap::<GroupId, Vec<LocatorEntry>>::new();
+    let mut expiration = Vec::with_capacity(rows);
+    for entry in runs.iter().flat_map(|run| run.entries()) {
+        let index = entry.group.index();
+        if index < dense_limit {
+            if index >= dense.len() {
+                dense.resize_with(index + 1, Vec::new);
+            }
+            dense[index].push(entry);
+        } else {
+            sparse.entry(entry.group).or_default().push(entry);
+        }
+        expiration.push(entry);
+    }
+    let grouped = dense
+        .into_iter()
+        .filter(|entries| !entries.is_empty())
+        .map(|entries| (entries[0].group, entries))
+        .chain(sparse);
+    (grouped, expiration)
+}
+
 impl SideUpdate {
     fn prepare(side: &Side, runs: Vec<Arc<Run>>, limits: JoinStateLimits) -> Result<Self> {
-        let mut grouped = BTreeMap::<GroupId, Vec<LocatorEntry>>::new();
-        let mut expiration_entries = Vec::new();
         let mut rows = side.rows;
         let mut run_bytes = 0usize;
         for run in &runs {
@@ -679,28 +738,22 @@ impl SideUpdate {
             run_bytes = run_bytes
                 .checked_add(run.bytes)
                 .ok_or_else(|| run_error("state run charge overflowed"))?;
-            for entry in run.entries() {
-                grouped.entry(entry.group).or_default().push(entry);
-                expiration_entries.push(entry);
-            }
         }
+        let (grouped, mut expiration_entries) = incoming_locators(&runs, rows - side.rows);
         if expiration_entries
             .windows(2)
             .any(|pair| pair[0].identity() >= pair[1].identity())
         {
             expiration_entries.sort_unstable_by_key(|entry| entry.identity());
         }
-        for entries in grouped.values_mut() {
-            if entries
-                .windows(2)
-                .any(|pair| pair[0].identity() >= pair[1].identity())
-            {
-                entries.sort_unstable_by_key(|entry| entry.identity());
-            }
-        }
         let buckets = grouped
-            .into_iter()
-            .map(|(group, entries)| {
+            .map(|(group, mut entries)| {
+                if entries
+                    .windows(2)
+                    .any(|pair| pair[0].identity() >= pair[1].identity())
+                {
+                    entries.sort_unstable_by_key(|entry| entry.identity());
+                }
                 let merged = side.buckets.get(&group).map_or_else(
                     || merge(&[], &entries),
                     |bucket| merge(bucket.active(), &entries),
@@ -714,7 +767,7 @@ impl SideUpdate {
                 )
             })
             .collect::<Vec<_>>();
-        let expiration = merge_expiration(side.live_expiration(), &expiration_entries);
+        let expiration = merge_expiration(side.live_expiration(), expiration_entries);
         let new_owner_bytes = buckets.iter().try_fold(run_bytes, |total, (_, bucket)| {
             total.checked_add(bucket.charge())
         });
@@ -916,20 +969,22 @@ struct RunPayloads<'a> {
 
 impl<'a> RunPayloads<'a> {
     fn payload(&mut self, locator: RowLocator) -> PayloadRef<'a> {
-        let record = if let Some((id, record)) = self.last
-            && id == locator.run
+        PayloadRef::Record(self.record(locator.run), usize::from(locator.row))
+    }
+
+    fn record(&mut self, run: RunId) -> &'a RecordBatch {
+        if let Some((id, record)) = self.last
+            && id == run
         {
-            record
-        } else {
-            let record = *self.by_id.entry(locator.run).or_insert_with(|| {
-                #[cfg(test)]
-                RUN_LOOKUPS.with(|count| count.set(count.get() + 1));
-                &self.side.runs[&locator.run].run.payload
-            });
-            self.last = Some((locator.run, record));
-            record
-        };
-        PayloadRef::Record(record, usize::from(locator.row))
+            return record;
+        }
+        let record = *self.by_id.entry(run).or_insert_with(|| {
+            #[cfg(test)]
+            RUN_LOOKUPS.with(|count| count.set(count.get() + 1));
+            &self.side.runs[&run].run.payload
+        });
+        self.last = Some((run, record));
+        record
     }
 }
 
@@ -1619,8 +1674,12 @@ impl RunState {
         check()?;
         let opposite_index = opposite(incoming_side).index();
         let opposite = &self.sides[opposite_index];
-        let mut cursors = ProbeCursors::default();
         let mut probe = Probe::default();
+        if opposite.buckets.is_empty() {
+            return self.check_match_limit(matches.count).map(|()| probe);
+        }
+        let buckets = BucketLookup::new(&opposite.buckets, incoming.len());
+        let mut cursors = ProbeCursors::default();
         let room = usize::try_from(self.limits.max_matches_per_input_batch())
             .unwrap_or(usize::MAX)
             .saturating_sub(matches.count);
@@ -1631,9 +1690,15 @@ impl RunState {
                 incoming_side == JoinSide::Left,
                 incoming.times[row],
             );
-            let Some(bucket) = opposite.buckets.get(&group) else {
+            let Some(bucket) = buckets.get(group) else {
                 continue;
             };
+            if !EXISTENCE && let [match_row] = bucket.active() {
+                if (range.0..=range.1).contains(&match_row.time) {
+                    probe.push(row, 0..1)?;
+                }
+                continue;
+            }
             let found = cursors.window(group, incoming.len(), bucket, range);
             if matches.record_window::<EXISTENCE>(
                 &mut probe,
@@ -1971,6 +2036,13 @@ impl Prepared {
         payloads: &mut RunPayloads<'_>,
         range: std::ops::Range<usize>,
     ) -> Result<RecordBatch> {
+        if let Some(product) = output.product
+            && let Some(columns) =
+                self.gather_projected(product, output.left_width, payloads, &range)
+        {
+            return RecordBatch::try_new(Arc::clone(output.schema), columns)
+                .map_err(|error| operator_error(name, &format!("run output failed: {error}")));
+        }
         let schema = output.schema;
         let projection = output.projection;
         let left_width = output.left_width;
@@ -2246,9 +2318,18 @@ fn validate_snapshot(snapshot: &RunStateSnapshot) -> Result<()> {
     Ok(())
 }
 
-fn merge_expiration(previous: &[LocatorEntry], incoming: &[LocatorEntry]) -> Vec<LocatorEntry> {
+fn merge_expiration(
+    previous: &[LocatorEntry],
+    mut incoming: Vec<LocatorEntry>,
+) -> Vec<LocatorEntry> {
     #[cfg(test)]
     MERGE_VISITS.with(|count| count.set(count.get() + previous.len() + incoming.len()));
+    if previous.is_empty() {
+        // The input has exact row capacity, matching the charged merged buffer.
+        // Store newest first so existing expiration only has to truncate its tail.
+        incoming.reverse();
+        return incoming;
+    }
     let Some(latest) = incoming.last() else {
         return previous.to_vec();
     };
@@ -2264,7 +2345,7 @@ fn merge_expiration(previous: &[LocatorEntry], incoming: &[LocatorEntry]) -> Vec
 
     let split = previous.partition_point(|old| old.identity() > latest.identity());
     let (prefix, mut older) = previous.split_at(split);
-    let mut newer = incoming;
+    let mut newer = incoming.as_slice();
     merged.extend_from_slice(prefix);
     while let (Some((old, old_tail)), Some((new, new_tail))) =
         (older.split_first(), newer.split_last())

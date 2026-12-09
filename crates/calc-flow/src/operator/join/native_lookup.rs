@@ -690,11 +690,9 @@ pub(super) fn time_range(
     } else {
         (bounds.after_micros, bounds.before_micros)
     };
-    let minimum = (i128::from(time.as_micros()) - i128::from(before)).max(i128::from(i64::MIN));
-    let maximum = (i128::from(time.as_micros()) + i128::from(after)).min(i128::from(i64::MAX));
     (
-        EventTime::from_micros(i64::try_from(minimum).expect("minimum clamped to EventTime")),
-        EventTime::from_micros(i64::try_from(maximum).expect("maximum clamped to EventTime")),
+        EventTime::from_micros(time.as_micros().saturating_sub_unsigned(before)),
+        EventTime::from_micros(time.as_micros().saturating_add_unsigned(after)),
     )
 }
 

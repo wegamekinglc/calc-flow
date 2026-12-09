@@ -4819,6 +4819,7 @@ struct RestoreSchema<'a> {
 
 #[cfg(test)]
 mod admission_charge;
+#[cfg(test)]
 mod admission_flat;
 pub(crate) mod admission_masks;
 mod admitted;
@@ -5229,8 +5230,11 @@ impl StreamJoinOperator {
                 .stage(&self.name, "prepare_batch", batch.num_rows());
         let plan = self.begin_batch(ingress, batch)?;
         let mut bundle = self.admission_bundle(&plan, batch)?;
-        let charges = self
-            .admit_batch_records(ingress, batch, &plan, context, &mut bundle)
+        let mut charges = Some(Vec::new());
+        for record in batch.table_payload()?.batches() {
+            append_admission_charges(&mut charges, record)?;
+        }
+        self.admit_batch_records(ingress, batch, &plan, context, &mut bundle)
             .await?;
         bundle.finish(&self.name)?;
         let matches = self
@@ -5248,16 +5252,14 @@ impl StreamJoinOperator {
         plan: &SidePlan,
         context: &StreamOperatorContext<'_>,
         bundle: &mut AdmissionBundle,
-    ) -> Result<Option<Vec<u64>>> {
-        let mut charges: Option<Vec<u64>> = Some(Vec::new());
+    ) -> Result<()> {
         let mut source_row_base = 0_usize;
         for record in batch.table_payload()?.batches() {
-            append_admission_charges(&mut charges, record)?;
             self.admit_record(record, plan, ingress, context, bundle, source_row_base)
                 .await?;
             source_row_base += record.num_rows();
         }
-        Ok(charges)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -7553,6 +7555,7 @@ fn admitted_charge_cache(charges: Option<Vec<u64>>, rows: &dyn AdmittedRows) -> 
     })
 }
 
+#[cfg(test)]
 fn append_admission_charges(charges: &mut Option<Vec<u64>>, record: &RecordBatch) -> Result<()> {
     let current =
         admission_flat::flat_row_charges(record, STREAM_JOIN_STATE_ROW_OVERHEAD_BYTES_V1)?;
