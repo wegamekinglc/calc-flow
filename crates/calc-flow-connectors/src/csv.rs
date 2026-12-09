@@ -9,6 +9,7 @@
 use std::io::Cursor;
 
 use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use arrow_csv::reader::Format as CsvFormat;
 use arrow_csv::{ReaderBuilder, WriterBuilder};
 use calc_flow::{
@@ -88,19 +89,13 @@ impl CsvCodec {
             .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
         Ok(SchemaRef::from(inferred))
     }
-}
 
-impl FormatDecoder for CsvCodec {
-    fn identity(&self) -> FormatIdentity {
-        self.identity.clone()
-    }
-
-    fn decode(
+    pub(crate) fn decode_records(
         &self,
         bytes: &[u8],
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
-    ) -> Result<Batch> {
+    ) -> Result<Vec<RecordBatch>> {
         let arrow_schema = self.resolve_schema(bytes, schema)?;
         let batch_rows = usize::try_from(bounds.max_rows).unwrap_or(usize::MAX);
         let mut reader = ReaderBuilder::new(arrow_schema)
@@ -116,6 +111,22 @@ impl FormatDecoder for CsvCodec {
         {
             batches.push(batch);
         }
+        Ok(batches)
+    }
+}
+
+impl FormatDecoder for CsvCodec {
+    fn identity(&self) -> FormatIdentity {
+        self.identity.clone()
+    }
+
+    fn decode(
+        &self,
+        bytes: &[u8],
+        bounds: &DecodeBounds,
+        schema: &[ArrowFieldSpec],
+    ) -> Result<Batch> {
+        let batches = self.decode_records(bytes, bounds, schema)?;
         bounded_table_batch(&self.identity, batches, bounds, IDENTITY, 0)
     }
 }
