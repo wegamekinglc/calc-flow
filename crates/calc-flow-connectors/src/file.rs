@@ -5,7 +5,7 @@
 //! emits bounded immutable batches through the registered format codecs.
 //! Replay cursors carry the file identity plus the consumed row offset;
 //! newline JSON advances per bounded chunk, while CSV and Parquet emit
-//! one bounded batch per file so checkpoint cuts always land on file
+//! one bounded batch per nonempty file so checkpoint cuts always land on file
 //! boundaries. Discovery fails closed on symlinks, subdirectories,
 //! unexpected extensions, path traversal, and files above the configured
 //! byte ceiling.
@@ -24,7 +24,7 @@ use serde_json::Value;
 mod frozen;
 pub use frozen::FrozenFileSource;
 
-use crate::arrow_schema::{codec_connector_identity, schema_from_spec};
+use crate::arrow_schema::{bounded_table_batch, codec_connector_identity, schema_from_spec};
 use crate::csv::CsvCodec;
 use crate::json_lines::JsonLinesCodec;
 use crate::options::{bool_option, required_str, u64_option};
@@ -333,20 +333,27 @@ impl FileSource {
         .map(FileBytes::Local)
     }
 
-    async fn decode_current_file(&self, path: &Path) -> Result<Batch> {
+    async fn decode_current_file(&self, path: &Path) -> Result<Option<Batch>> {
         let bytes = self.read_file(path).await?;
         let bounds = self.config.bounds()?;
-        match &self.config.format {
+        let (identity, batches) = match &self.config.format {
             FileFormat::Csv { header } => {
                 let codec = CsvCodec::new(crate::csv::IDENTITY_VERSION, *header)?;
-                codec.decode(bytes.bytes(), &bounds, &self.config.schema)
+                let batches = codec.decode_records(bytes.bytes(), &bounds, &self.config.schema)?;
+                (codec.identity(), batches)
             }
             FileFormat::Parquet => {
                 let codec = crate::parquet::ParquetCodec::new(crate::parquet::IDENTITY_VERSION)?;
-                codec.decode(bytes.bytes(), &bounds, &self.config.schema)
+                let batches = codec.decode_records(bytes.bytes(), &bounds, &self.config.schema)?;
+                (codec.identity(), batches)
             }
             FileFormat::JsonLines => unreachable!("json advances through the line cache"),
+        };
+        // The codec has checked the schema even when there were no records.
+        if batches.is_empty() {
+            return Ok(None);
         }
+        bounded_table_batch(&identity, batches, &bounds, &identity.name, 0).map(Some)
     }
 
     async fn next_csv_or_parquet(&mut self) -> Result<Option<SourceEvent>> {
@@ -354,21 +361,20 @@ impl FileSource {
             let Some(path) = self.files.get(self.file_index).cloned() else {
                 return Ok(None);
             };
-            let batch = self.decode_current_file(&path).await?;
-            let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-            if rows <= self.row_offset {
-                // Replaying past a checkpointed file boundary: the cursor
-                // already covers this file, so it stays consumed.
-                self.file_index += 1;
-                self.row_offset = 0;
-                continue;
+            if let Some(batch) = self.decode_current_file(&path).await? {
+                let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
+                if rows > self.row_offset {
+                    let cursor = self.cursor_for(self.file_index, rows)?;
+                    self.file_index += 1;
+                    self.row_offset = 0;
+                    self.sequence += 1;
+                    let batch = batch.with_metadata(relabel(&path, self.sequence)?);
+                    return Ok(Some(SourceEvent::Data { batch, cursor }));
+                }
             }
-            let cursor = self.cursor_for(self.file_index, rows)?;
+            // Skip zero-row files and files already covered by the cursor.
             self.file_index += 1;
             self.row_offset = 0;
-            self.sequence += 1;
-            let batch = batch.with_metadata(relabel(&path, self.sequence)?);
-            return Ok(Some(SourceEvent::Data { batch, cursor }));
         }
     }
 
