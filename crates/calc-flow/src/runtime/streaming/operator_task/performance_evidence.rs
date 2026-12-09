@@ -1438,14 +1438,19 @@ impl RunnerCutoff {
     }
 }
 
-async fn runner_arm(
+struct RunnerArmState {
+    root: tempfile::TempDir,
+    cutoff_tx: watch::Sender<Option<Instant>>,
+    sink: RunnerSink,
+    job: crate::StreamingJob,
+}
+
+async fn start_runner_arm(
     workload: Workload,
     checkpointing: bool,
-    cutoff: RunnerCutoff,
     checkpoint_ms: u64,
     minimum_epochs: usize,
-) -> Value {
-    assert!(checkpoint_ms > 0);
+) -> RunnerArmState {
     let root = tempfile::tempdir().unwrap();
     let (cutoff_tx, cutoff_rx) = watch::channel(None);
     let sink = RunnerSink::new(workload.entities, cutoff_rx.clone());
@@ -1486,6 +1491,28 @@ async fn runner_arm(
     .with_runtime_config(config)
     .unwrap();
     let job = runner.start().await.unwrap();
+    RunnerArmState {
+        root,
+        cutoff_tx,
+        sink,
+        job,
+    }
+}
+
+async fn runner_arm(
+    workload: Workload,
+    checkpointing: bool,
+    cutoff: RunnerCutoff,
+    checkpoint_ms: u64,
+    minimum_epochs: usize,
+) -> Value {
+    assert!(checkpoint_ms > 0);
+    let RunnerArmState {
+        root,
+        cutoff_tx,
+        sink,
+        job,
+    } = start_runner_arm(workload, checkpointing, checkpoint_ms, minimum_epochs).await;
     let (cutoff, duration) = cutoff
         .wait(&cutoff_tx, || {
             sink.progress().delivered_by_cutoff > 0

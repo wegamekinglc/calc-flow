@@ -236,24 +236,14 @@ fn paged_mean_plan() -> StreamExecutionPlan {
         .unwrap()
 }
 
-#[tokio::test]
-async fn populated_managed_shared_dual_sma_checkpoint_persists_native_pages() {
+async fn assert_paged_native_checkpoint(
+    root: &Path,
+    job: &crate::runtime::streaming::runner::ContinuousJob,
+    epoch: Epoch,
+) {
     use crate::state::v4::{OperatorV4, V4Manifest, V4Store, native::native_partition_handles};
 
-    let directory = tempfile::tempdir().unwrap();
-    let f = fixture_with_plan(true, paged_mean_plan());
-    let mut runner = ContinuousRunner::new();
-    let job = runner
-        .start_checkpointed(f.spec, checkpoint(directory.path()))
-        .await
-        .unwrap();
-    f.start.notify_one();
-    wait_until(|| rows(&f.records) == TOTAL).await;
-    let epoch = tokio::time::timeout(Duration::from_secs(10), job.trigger_checkpoint())
-        .await
-        .unwrap()
-        .unwrap();
-    let lineage = directory.path().join("manifests/lineage");
+    let lineage = root.join("manifests/lineage");
     let path = lineage.join(format!("manifests/epoch-{}.json", epoch.as_u64()));
     let manifest = V4Manifest::from_bytes(&tokio::fs::read(path).await.unwrap()).unwrap();
     assert_eq!(manifest.epoch(), epoch);
@@ -314,6 +304,24 @@ async fn populated_managed_shared_dual_sma_checkpoint_persists_native_pages() {
         native_partition_handles(&mut store, repeated, unchanged_epoch.as_u64()).unwrap(),
         handles
     );
+}
+
+#[tokio::test]
+async fn populated_managed_shared_dual_sma_checkpoint_persists_native_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let f = fixture_with_plan(true, paged_mean_plan());
+    let mut runner = ContinuousRunner::new();
+    let job = runner
+        .start_checkpointed(f.spec, checkpoint(directory.path()))
+        .await
+        .unwrap();
+    f.start.notify_one();
+    wait_until(|| rows(&f.records) == TOTAL).await;
+    let epoch = tokio::time::timeout(Duration::from_secs(10), job.trigger_checkpoint())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_paged_native_checkpoint(directory.path(), &job, epoch).await;
     assert_eq!(job.cancel().await.state, ContinuousJobState::Cancelled);
     drop(job);
     runner.shutdown().await.unwrap();

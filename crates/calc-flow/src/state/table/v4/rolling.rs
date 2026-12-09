@@ -840,6 +840,7 @@ mod tests {
         ArrowPayload, DataType, Field, JsonMap, ObjectPayload, OperatorStateSnapshot,
         PartitionIndex, RecordBatch, Schema, StateSegment, decode_lineage,
     };
+    use crate::state::table::EntityKey;
     use std::{collections::BTreeMap, sync::Arc};
 
     #[async_trait::async_trait]
@@ -873,6 +874,22 @@ mod tests {
         table.add_keyed_column("transition_count", crate::state::table::ValueKind::UInt64);
         table.add_numeric_rows_column("numeric", FULL_WINDOW);
         table
+    }
+
+    fn populated_full_rings() -> (super::StateTable, [EntityKey; 2]) {
+        let mut hot = full_ring_schema();
+        let keys = [EntityKey::new(b"a".to_vec()), EntityKey::new(b"b".to_vec())];
+        hot.begin().unwrap();
+        for (key, offset) in keys.iter().zip([0, 50]) {
+            let entity = hot.resolve_or_append(key.clone()).unwrap();
+            for index in 0..50_003 {
+                let value = (index % 13 != 0).then(|| f64::from(index + offset));
+                hot.push_numeric_rows(0, entity, value).unwrap();
+            }
+            hot.set_u64(0, entity, 50_003).unwrap();
+        }
+        hot.commit().unwrap();
+        (hot, keys)
     }
 
     async fn persist_full_ring_cut(
@@ -923,20 +940,8 @@ mod tests {
             ObjectKind, V4InflightBudget, V4Store, is_packed_page, load_rolling_pages,
             restore_rolling_pages,
         };
-        use crate::state::table::EntityKey;
 
-        let mut hot = full_ring_schema();
-        let keys = [EntityKey::new(b"a".to_vec()), EntityKey::new(b"b".to_vec())];
-        hot.begin().unwrap();
-        for (key, offset) in keys.iter().zip([0, 50]) {
-            let entity = hot.resolve_or_append(key.clone()).unwrap();
-            for index in 0..50_003 {
-                let value = (index % 13 != 0).then(|| f64::from(index + offset));
-                hot.push_numeric_rows(0, entity, value).unwrap();
-            }
-            hot.set_u64(0, entity, 50_003).unwrap();
-        }
-        hot.commit().unwrap();
+        let (mut hot, keys) = populated_full_rings();
 
         let directory = tempfile::tempdir().unwrap();
         let mut store = V4Store::new(directory.path().join("lineage"));

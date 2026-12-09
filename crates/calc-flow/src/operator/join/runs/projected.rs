@@ -36,6 +36,64 @@ impl<'a> Operands<'a> {
     }
 }
 
+struct ProjectedColumns {
+    sequence: Vec<u64>,
+    right_sequence: Option<Vec<u64>>,
+    values: Vec<f64>,
+}
+
+impl ProjectedColumns {
+    fn new(capacity: usize, include_right_sequence: bool) -> Self {
+        Self {
+            sequence: Vec::with_capacity(capacity),
+            right_sequence: include_right_sequence.then(|| Vec::with_capacity(capacity)),
+            values: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn push<const LEFT: bool>(&mut self, id: u64, other_id: u64, price: f64, other_price: f64) {
+        self.sequence.push(if LEFT { id } else { other_id });
+        if let Some(right_sequence) = &mut self.right_sequence {
+            right_sequence.push(if LEFT { other_id } else { id });
+        }
+        #[expect(
+            clippy::if_same_then_else,
+            reason = "keep the logical operand order used by the general float product"
+        )]
+        self.values.push(if LEFT {
+            price * other_price
+        } else {
+            other_price * price
+        });
+    }
+
+    fn into_columns(self) -> Vec<ArrayRef> {
+        let mut columns = vec![Arc::new(UInt64Array::from(self.sequence)) as ArrayRef];
+        if let Some(right_sequence) = self.right_sequence {
+            columns.push(Arc::new(UInt64Array::from(right_sequence)));
+        }
+        columns.push(Arc::new(Float64Array::from(self.values)));
+        columns
+    }
+}
+
+fn read_retained<'a>(
+    last: &mut Option<(RunId, Operands<'a>)>,
+    retained: &mut RunPayloads<'a>,
+    run: RunId,
+    sequence: Option<usize>,
+    price: usize,
+) -> Option<Operands<'a>> {
+    if let Some((cached_run, operands)) = *last
+        && cached_run == run
+    {
+        return Some(operands);
+    }
+    let operands = Operands::read(retained.record(run), sequence, price)?;
+    *last = Some((run, operands));
+    Some(operands)
+}
+
 impl Prepared {
     /// Gather owned primitive output directly from ordered probe windows.
     /// Nulls and pairs of NaNs use the general gather and multiplication kernel.
@@ -71,11 +129,7 @@ impl Prepared {
         let buckets =
             BucketLookup::new(&retained.side.buckets, self.incoming.len().min(range.len()));
         let mut last: Option<(RunId, Operands<'_>)> = None;
-        let mut sequence = Vec::with_capacity(range.len());
-        let mut right_sequence = projection
-            .right_sequence
-            .map(|_| Vec::with_capacity(range.len()));
-        let mut values = Vec::with_capacity(range.len());
+        let mut columns = ProjectedColumns::new(range.len(), projection.right_sequence.is_some());
         for (position, window) in self.probe.windows(range.clone()) {
             let (id, price) = incoming.at(position);
             let bucket = buckets
@@ -84,39 +138,20 @@ impl Prepared {
             let entries = &bucket.active()[window];
             for entry in entries {
                 let locator = entry.locator;
-                let operands = match last {
-                    Some((run, operands)) if run == locator.run => operands,
-                    _ => {
-                        let record = retained.record(locator.run);
-                        let operands = Operands::read(record, retained_sequence, retained_price)?;
-                        last = Some((locator.run, operands));
-                        operands
-                    }
-                };
+                let operands = read_retained(
+                    &mut last,
+                    retained,
+                    locator.run,
+                    retained_sequence,
+                    retained_price,
+                )?;
                 let (other_id, other_price) = operands.at(usize::from(locator.row));
                 if price.is_nan() && other_price.is_nan() {
                     return None;
                 }
-                sequence.push(if LEFT { id } else { other_id });
-                if let Some(right_sequence) = &mut right_sequence {
-                    right_sequence.push(if LEFT { other_id } else { id });
-                }
-                #[expect(
-                    clippy::if_same_then_else,
-                    reason = "keep the logical operand order used by the general float product"
-                )]
-                values.push(if LEFT {
-                    price * other_price
-                } else {
-                    other_price * price
-                });
+                columns.push::<LEFT>(id, other_id, price, other_price);
             }
         }
-        let mut columns = vec![Arc::new(UInt64Array::from(sequence)) as ArrayRef];
-        if let Some(right_sequence) = right_sequence {
-            columns.push(Arc::new(UInt64Array::from(right_sequence)));
-        }
-        columns.push(Arc::new(Float64Array::from(values)));
-        Some(columns)
+        Some(columns.into_columns())
     }
 }

@@ -481,7 +481,7 @@ fn test_packed_float_scalar_compare_and_where_keep_bits_at_block_boundaries() {
     let bits = padded.slice(1, source.len());
     let condition = ArrayView::from_boolean(&bits, None).unwrap();
     let bytes = size_of_val(source.as_slice()) + size_of::<usize>();
-    let too_small = execution.clone().with_max_allocation_bytes(bytes - 1);
+    let too_small = execution.with_max_allocation_bytes(bytes - 1);
     assert_error_field(
         where_(condition, values, zero, &too_small),
         "outputs.output.bytes",
