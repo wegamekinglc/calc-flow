@@ -675,6 +675,10 @@ async fn begin_checkpoint_epoch(
     Ok(())
 }
 
+pub(super) fn is_ordinary_sink_output(sinks: &[ValidatedOrdinarySink]) -> bool {
+    sinks.iter().all(|sink| sink.binding.is_ordinary())
+}
+
 async fn process_checkpoint_barrier(
     inputs: &mut SinkTaskInputs,
     message: &StreamMessage,
@@ -744,6 +748,11 @@ async fn process_checkpoint_barrier(
             };
         }
         return checkpoint_send_failure(inputs, "ack", &sent);
+    }
+    if is_ordinary_sink_output(&inputs.sinks) {
+        // Ordinary outputs have no prepared connector work. The coordinator
+        // settles this barrier after publication while the sink keeps draining.
+        return begin_next_checkpoint(inputs, epoch, task_id).await;
     }
     // Once the acknowledgement is sent, only the coordinator can establish
     // whether this prepared transaction is abortable or must be preserved.
@@ -2744,6 +2753,67 @@ mod tests {
             .expect("full finalization channel must time out");
         assert!(log.lock().contains(&"tx:commit:1".into()));
         assert!(!log.lock().iter().any(|entry| entry.contains(":abort:")));
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_sink_drains_after_a_barrier_and_waits_for_terminal_durability() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let (ack_tx, mut ack_rx) = mpsc::channel(1);
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (finalize_tx, mut finalize_rx) = mpsc::channel(1);
+        let (ready_tx, mut ready_rx) = mpsc::channel(1);
+        let epoch = crate::Epoch::INITIAL;
+        let terminal = epoch.next().unwrap();
+        let mut harness = harness_with_checkpoint(
+            vec![validated_sink("ordinary", &log, None, false, None, &closes)],
+            Some(SinkCheckpointPort {
+                initial_epoch: epoch,
+                acks: ack_tx,
+                commands: command_rx,
+                finalizations: finalize_tx,
+                terminal_ready: Some(ready_tx),
+                transaction: None,
+            }),
+        );
+        harness.data.send(true).unwrap();
+        for message in [
+            StreamMessage::data(batch(0)),
+            StreamMessage::barrier(epoch),
+            StreamMessage::data(batch(1)),
+            StreamMessage::end_of_input(),
+        ] {
+            harness.sender.send(message).await.unwrap();
+        }
+        let ack = ack_rx.recv().await.unwrap();
+        assert_eq!(ack.epoch, epoch);
+        assert_eq!(
+            ack.sinks["ordinary"].delivery,
+            SinkDeliveryManifest::Ordinary
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), ready_rx.recv())
+                .await
+                .expect("ordinary output must drain while the periodic manifest is pending")
+                .as_deref(),
+            Some("output")
+        );
+        assert_eq!(&*log.lock(), &["ordinary:0", "ordinary:1"]);
+        assert!(finalize_rx.try_recv().is_err());
+
+        command_tx
+            .send(SinkCheckpointCommand::Terminal(terminal))
+            .await
+            .unwrap();
+        assert_eq!(ack_rx.recv().await.unwrap().epoch, terminal);
+        assert!(finalize_rx.try_recv().is_err());
+        command_tx
+            .send(SinkCheckpointCommand::TerminalManifestDurable(terminal))
+            .await
+            .unwrap();
+        assert_eq!(finalize_rx.recv().await.unwrap().epoch, terminal);
+        assert!(harness.supervisor.join_all().await.errors.is_empty());
         assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
 

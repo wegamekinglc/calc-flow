@@ -438,6 +438,73 @@ fn test_where_selects_nullable_branches_with_numeric_promotion_and_scalar_broadc
 }
 
 #[test]
+fn test_packed_float_scalar_compare_and_where_keep_bits_at_block_boundaries() {
+    let execution = ArrayExecutionOptions::default();
+    let pattern = [-0.0_f64, f64::NEG_INFINITY, 0.0, f64::INFINITY, f64::NAN];
+    let source: Vec<_> = (0..4099).map(|i| pattern[i % pattern.len()]).collect();
+    let values = ArrayView::from_float(FloatView::from_f64(&source));
+    let zero = ArrayView::scalar_f64(Some(-0.0));
+    let reference: Vec<_> = source
+        .iter()
+        .map(|&value| {
+            let normalized = if value == 0.0 { 0.0 } else { value };
+            normalized.total_cmp(&0.0)
+        })
+        .collect();
+
+    for (left, right, scalar_first) in [(values, zero, false), (zero, values, true)] {
+        let comparison = greater_equal(left, right, &execution).unwrap();
+        let bits: Vec<_> = comparison
+            .as_arrow()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap()
+            .values()
+            .iter()
+            .collect();
+        let expected: Vec<_> = reference
+            .iter()
+            .map(|ordering| {
+                if scalar_first {
+                    !ordering.is_gt()
+                } else {
+                    !ordering.is_lt()
+                }
+            })
+            .collect();
+        assert_eq!(bits, expected);
+    }
+
+    let padded: BooleanBuffer = std::iter::once(false)
+        .chain(reference.iter().map(|ordering| !ordering.is_lt()))
+        .collect();
+    let bits = padded.slice(1, source.len());
+    let condition = ArrayView::from_boolean(&bits, None).unwrap();
+    let bytes = size_of_val(source.as_slice()) + size_of::<usize>();
+    let too_small = execution.with_max_allocation_bytes(bytes - 1);
+    assert_error_field(
+        where_(condition, values, zero, &too_small),
+        "outputs.output.bytes",
+    );
+    let exact = execution.with_max_allocation_bytes(bytes);
+    for (if_true, if_false, scalar_on_true) in [(values, zero, false), (zero, values, true)] {
+        let result = where_(condition, if_true, if_false, &exact).unwrap();
+        let expected: Vec<_> = source
+            .iter()
+            .zip(&bits)
+            .map(|(&value, bit)| Some(if bit == scalar_on_true { -0.0 } else { value }))
+            .collect();
+        assert_f64(&result, &expected);
+    }
+    assert!(
+        source
+            .iter()
+            .zip(pattern.into_iter().cycle())
+            .all(|(&actual, expected)| actual.to_bits() == expected.to_bits())
+    );
+}
+
+#[test]
 fn test_where_checks_unselected_branches_shape_dtype_and_complete_peak_budget() {
     let execution = ArrayExecutionOptions::default();
     let condition = ArrayView::scalar_boolean(Some(true));

@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::{Write, stderr},
     mem::size_of,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -1437,14 +1438,19 @@ impl RunnerCutoff {
     }
 }
 
-async fn runner_arm(
+struct RunnerArmState {
+    root: tempfile::TempDir,
+    cutoff_tx: watch::Sender<Option<Instant>>,
+    sink: RunnerSink,
+    job: crate::StreamingJob,
+}
+
+async fn start_runner_arm(
     workload: Workload,
     checkpointing: bool,
-    cutoff: RunnerCutoff,
     checkpoint_ms: u64,
     minimum_epochs: usize,
-) -> Value {
-    assert!(checkpoint_ms > 0);
+) -> RunnerArmState {
     let root = tempfile::tempdir().unwrap();
     let (cutoff_tx, cutoff_rx) = watch::channel(None);
     let sink = RunnerSink::new(workload.entities, cutoff_rx.clone());
@@ -1485,6 +1491,28 @@ async fn runner_arm(
     .with_runtime_config(config)
     .unwrap();
     let job = runner.start().await.unwrap();
+    RunnerArmState {
+        root,
+        cutoff_tx,
+        sink,
+        job,
+    }
+}
+
+async fn runner_arm(
+    workload: Workload,
+    checkpointing: bool,
+    cutoff: RunnerCutoff,
+    checkpoint_ms: u64,
+    minimum_epochs: usize,
+) -> Value {
+    assert!(checkpoint_ms > 0);
+    let RunnerArmState {
+        root,
+        cutoff_tx,
+        sink,
+        job,
+    } = start_runner_arm(workload, checkpointing, checkpoint_ms, minimum_epochs).await;
     let (cutoff, duration) = cutoff
         .wait(&cutoff_tx, || {
             sink.progress().delivered_by_cutoff > 0
@@ -1495,6 +1523,20 @@ async fn runner_arm(
         job.status_with_checkpoint_metrics_for_test();
     let cutoff_observation_lag_seconds = cutoff.elapsed().as_secs_f64();
     let sink_rows_at_cutoff = sink.progress().delivered_by_cutoff;
+    let cutoff_metrics = checkpoint_metrics_evidence(&checkpoint_metrics_at_cutoff);
+    if checkpointing {
+        let snapshot = json!({
+            "checkpoint_interval_ms": checkpoint_ms,
+            "seconds": duration.as_secs_f64(),
+            "minimum_epochs": minimum_epochs,
+            "sink_rows_at_cutoff": sink_rows_at_cutoff,
+            "cutoff_observation_lag_seconds": cutoff_observation_lag_seconds,
+            "checkpoint": status_at_cutoff.checkpoint,
+            "metrics": cutoff_metrics,
+        });
+        let line = format!("checkpoint runner cutoff {snapshot}\n");
+        let _ = stderr().lock().write_all(line.as_bytes());
+    }
     assert!(sink_rows_at_cutoff > 0);
     let (completed_nonterminal_epochs, retained_nonterminal_epochs, manifest_validation_seconds) =
         completed_epochs_at_cutoff(
@@ -1537,7 +1579,7 @@ async fn runner_arm(
         "cutoff_observation_lag_seconds": cutoff_observation_lag_seconds,
         "cancel_seconds": cancel_seconds,
         "status_at_cutoff": status_at_cutoff,
-        "checkpoint_metrics_at_cutoff": checkpoint_metrics_evidence(&checkpoint_metrics_at_cutoff),
+        "checkpoint_metrics_at_cutoff": cutoff_metrics,
         "status_after_cancel": status_after_cancel,
         "cleanup_completed": true,
     })

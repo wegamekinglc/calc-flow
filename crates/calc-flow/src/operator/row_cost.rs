@@ -95,6 +95,7 @@ fn add_offset_charges<O: OffsetSizeTrait>(
 }
 
 impl Offsets<'_> {
+    #[cfg(test)]
     pub(crate) fn add_charges(&self, rows: &mut [usize]) -> Result<()> {
         self.add_charges_checked(rows, &mut || Ok(()))
     }

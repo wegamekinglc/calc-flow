@@ -244,7 +244,7 @@ pub(super) async fn run_live_checkpoint_task(
     let participants = ParticipantSet {
         sources: checkpoint.identity.source_ids.clone(),
         operators: checkpoint.identity.operator_ids.clone(),
-        sinks: channels.sink_commands.keys().cloned().collect(),
+        sinks: channels.sink_commands.all.keys().cloned().collect(),
     };
     let expected_operators = participants.operators.clone();
     let expected_sinks = participants.sinks.clone();
@@ -488,7 +488,7 @@ pub(super) async fn run_live_checkpoint_task(
         && assembly.finalized_sink_outputs.is_empty()
         && let Some(epoch) = assembly.epoch
     {
-        notify_sink_abort(&channels.sink_commands, epoch).await;
+        notify_sink_abort(channels.sink_commands.for_epoch(assembly.terminal), epoch).await;
     }
     let sink_commit_incomplete =
         assembly.manifest_durable() && assembly.finalized_sink_outputs != expected_sinks;
@@ -628,7 +628,7 @@ async fn handle_checkpoint_event(
     job: &StreamJobContext,
     live_progress: &LiveProgressCoordinator,
     sources: &BTreeMap<String, SourceProgress>,
-    sink_commands: &BTreeMap<String, mpsc::Sender<SinkCheckpointCommand>>,
+    sink_commands: &SinkCheckpointCommands,
     operator_commands: &BTreeMap<String, mpsc::Sender<OperatorCheckpointCommand>>,
     cancellation: &CancellationToken,
     metrics: &MetricsRecorder,
@@ -663,7 +663,7 @@ async fn handle_checkpoint_event(
                 let durable = live_progress
                     .terminal_checkpoint_cut(epoch, &cuts, cancellation)
                     .await?;
-                notify_terminal_checkpoint(operator_commands, sink_commands, epoch).await?;
+                notify_terminal_checkpoint(operator_commands, &sink_commands.all, epoch).await?;
                 durable
             } else {
                 let mut durable_cuts =
@@ -689,7 +689,7 @@ async fn handle_checkpoint_event(
                         .await
                     {
                         Ok(durable) => {
-                            notify_terminal_checkpoint(operator_commands, sink_commands, epoch)
+                            notify_terminal_checkpoint(operator_commands, &sink_commands.all, epoch)
                                 .await
                                 .map(|()| durable)
                         }
@@ -864,7 +864,7 @@ struct CheckpointPublication<'a> {
 async fn publish_epoch_manifest(
     publication: CheckpointPublication<'_>,
     coordinator: &CheckpointCoordinatorHandle,
-    sink_commands: &BTreeMap<String, mpsc::Sender<SinkCheckpointCommand>>,
+    sink_commands: &SinkCheckpointCommands,
     cancellation: &CancellationToken,
     metrics: &MetricsRecorder,
     assembly: &mut EpochManifestAssembly,
@@ -877,13 +877,14 @@ async fn publish_epoch_manifest(
         .advance(epoch, CheckpointPhase::SinksPrecommitted);
     assembly.advance_metrics(metrics, CheckpointPhase::SinksPrecommitted)?;
     build_epoch_manifest(checkpoint, assembly, epoch)?;
+    let active_commands = sink_commands.for_epoch(assembly.terminal);
     let sizes = match persist_v4_epoch(checkpoint, job, assembly, epoch, cancellation).await {
         Ok(Some(sizes)) => sizes,
         Ok(None) => return Ok(()),
         Err(error @ CalcFlowError::RecoveryRequired { .. }) => {
             assembly.manifest_installed_unknown = true;
             checkpoint.status.installed_unknown(epoch);
-            notify_sink_preserve(sink_commands, epoch).await?;
+            notify_sink_preserve(active_commands, epoch).await?;
             return if cancellation.is_cancelled() {
                 Ok(())
             } else {
@@ -900,7 +901,7 @@ async fn publish_epoch_manifest(
     assembly.advance_metrics(metrics, CheckpointPhase::ManifestDurable)?;
     settle_durable_manifest(
         coordinator,
-        sink_commands,
+        active_commands,
         DurableSettlementRequest {
             epoch,
             terminal: assembly.terminal,
@@ -911,6 +912,20 @@ async fn publish_epoch_manifest(
         },
     )
     .await?;
+    if !assembly.terminal {
+        for output_id in sink_commands.ordinary_outputs() {
+            accept_sink_finalization(
+                SinkFinalizeAck {
+                    output_id: output_id.clone(),
+                    epoch,
+                },
+                coordinator,
+                assembly,
+                &checkpoint.status,
+            )
+            .await?;
+        }
+    }
     metrics.record_checkpoint_manifest(sizes.state_bytes, sizes.manifest_bytes)
 }
 

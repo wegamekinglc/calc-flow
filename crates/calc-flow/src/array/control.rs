@@ -1,7 +1,9 @@
 use crate::Result;
 
+pub(super) const CHECK_INTERVAL: usize = 4096;
+
 pub(super) fn checkpoint(index: usize, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-    if index.is_multiple_of(4096) {
+    if index.is_multiple_of(CHECK_INTERVAL) {
         check()
     } else {
         Ok(())

@@ -16,35 +16,8 @@ fn input(record: RecordBatch) -> Batch {
     Batch::table(vec![record], BatchMetadata::default()).unwrap()
 }
 
-async fn assert_operand_gathers(
-    mut operator: StreamJoinOperator,
-    left: RecordBatch,
-    right: RecordBatch,
-    operands: usize,
-) {
-    let job = job();
-    let context = hot_context(&job);
-    let mut collector = EdgeCollector::new(operator.output_ports().to_vec());
-    operator
-        .process_data("right", input(right), &context, &mut collector)
-        .await
-        .unwrap();
-    reset_join_work();
-    operator
-        .process_data("left", input(left), &context, &mut collector)
-        .await
-        .unwrap();
-    let messages = collector.drain("output");
-    assert_eq!(messages.len(), 1);
-    let work = join_work();
-    assert_eq!(
-        work.output_column_takes + work.output_column_interleaves,
-        operands
-    );
-}
-
 #[tokio::test]
-async fn test_static_product_uses_contiguous_inputs_and_owns_delivered_sequences() {
+async fn test_static_product_owns_delivered_sequences_without_operand_gathers() {
     use crate::operator::join::output_gather::COORDINATE_READS;
 
     let (left, right) = large_static_inputs(70, 4);
@@ -88,7 +61,7 @@ async fn test_static_product_uses_contiguous_inputs_and_owns_delivered_sequences
             sequence.data_ptr()
         );
     }
-    assert_eq!((reads, takes), (64, 8));
+    assert_eq!((reads, takes), (0, 0));
 }
 
 #[test]
@@ -121,15 +94,70 @@ fn test_contiguous_product_borrows_operands_and_detaches_sliced_nullable_sequenc
 }
 
 #[tokio::test]
-async fn test_equi_gathers_only_its_three_operands() {
-    let (left, right) = static_inputs();
-    assert_operand_gathers(static_operator(true), left, right, 3).await;
-}
-
-#[tokio::test]
-async fn test_band_gathers_only_its_four_operands() {
-    let record = band_history([2.0, 3.0]);
-    assert_operand_gathers(band_operator(true), record.clone(), record, 4).await;
+async fn test_band_gathers_ordered_fanout_from_multiple_runs_into_owned_columns() {
+    let record = |start: u64, prices: [f64; 2]| {
+        let record = band_history(prices);
+        let mut columns = record.columns().to_vec();
+        columns[0] = Arc::new(TimestampMicrosecondArray::from(vec![0, 0]).with_timezone("UTC"));
+        columns[1] = Arc::new(UInt64Array::from(vec![start, start + 1]));
+        RecordBatch::try_new(record.schema(), columns).unwrap()
+    };
+    for (retained, incoming) in [("left", "right"), ("right", "left")] {
+        let mut operator = band_operator(true);
+        let job = job();
+        let context = hot_progress_context(&job, -1, EdgeBudget::new(3, 72).unwrap());
+        let mut collector = EdgeCollector::new(operator.output_ports().to_vec());
+        for batch in [record(10, [2.0, 3.0]), record(20, [5.0, 7.0])].map(input) {
+            operator
+                .process_data(retained, batch, &context, &mut collector)
+                .await
+                .unwrap();
+        }
+        reset_join_work();
+        operator
+            .process_data(
+                incoming,
+                input(record(1, [11.0, 13.0])),
+                &context,
+                &mut collector,
+            )
+            .await
+            .unwrap();
+        let work = join_work();
+        assert_eq!(work.output_column_takes + work.output_column_interleaves, 0);
+        let messages = collector.drain("output");
+        let mut actual = Vec::new();
+        for (sequence, message) in messages.iter().enumerate() {
+            let batch = message.as_data().unwrap();
+            assert_eq!(batch.metadata().sequence(), sequence as u64);
+            assert_eq!(batch.estimated_bytes().unwrap(), batch.num_rows() * 24);
+            assert!(batch.num_rows() <= 3);
+            for record in batch.table_payload().unwrap().batches() {
+                let left = record.column(0).as_primitive::<UInt64Type>();
+                let right = record.column(1).as_primitive::<UInt64Type>();
+                let products = record.column(2).as_primitive::<Float64Type>();
+                actual.extend(
+                    left.values()
+                        .iter()
+                        .zip(right.values())
+                        .zip(products.values())
+                        .map(|((&left, &right), &value)| (left, right, value)),
+                );
+            }
+        }
+        let mut expected = Vec::new();
+        for (sequence, price) in [(1, 11.0), (2, 13.0)] {
+            for (other, factor) in [(10, 2.0), (11, 3.0), (20, 5.0), (21, 7.0)] {
+                let (left, right) = if incoming == "left" {
+                    (sequence, other)
+                } else {
+                    (other, sequence)
+                };
+                expected.push((left, right, price * factor));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
 }
 
 #[tokio::test]

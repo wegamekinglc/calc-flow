@@ -572,6 +572,59 @@ fn boolean_output(
     Ok(result)
 }
 
+// Shape validation has proved the non-scalar operand is contiguous whenever
+// it already holds every output position.
+fn packed_scalar_f64<'a>(
+    left: ArrayView<'a>,
+    right: ArrayView<'a>,
+    shape: Shape,
+) -> Option<(&'a [f64], ArrayView<'a>, bool)> {
+    let (scalar, vector, scalar_on_left) = if left.is_scalar() {
+        (left, right, true)
+    } else {
+        (right, left, false)
+    };
+    if !scalar.is_scalar() || vector.len() != shape.len {
+        return None;
+    }
+    Some((vector.packed_f64()?, scalar, scalar_on_left))
+}
+
+fn compare_packed_f64(
+    values: &[f64],
+    shape: Shape,
+    execution: &ArrayExecutionOptions,
+    check: &mut dyn FnMut() -> Result<()>,
+    mut predicate: impl FnMut(f64) -> bool,
+) -> Result<NativeArray> {
+    check()?;
+    validate_output(ArrayDType::Boolean, shape, false, execution)?;
+    let (groups, tail) = values.as_chunks::<8>();
+    let mut mask = Vec::with_capacity(shape.len.div_ceil(8));
+    for block in groups.chunks(control::CHECK_INTERVAL / 8) {
+        check()?;
+        mask.extend(block.iter().map(|group| {
+            group.iter().enumerate().fold(0, |byte, (bit, &value)| {
+                byte | (u8::from(predicate(value)) << bit)
+            })
+        }));
+    }
+    if !tail.is_empty() {
+        control::checkpoint(groups.len() * 8, check)?;
+        mask.push(tail.iter().enumerate().fold(0, |byte, (bit, &value)| {
+            byte | (u8::from(predicate(value)) << bit)
+        }));
+    }
+    control::finish(
+        NativeArray::from_boolean(
+            BooleanBuffer::new(Buffer::from_vec(mask), 0, shape.len),
+            shape.owned(),
+            None,
+        ),
+        check,
+    )
+}
+
 fn compare(
     left: ArrayView<'_>,
     right: ArrayView<'_>,
@@ -588,6 +641,21 @@ fn compare(
     };
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
     let nullable = left.has_nulls() || right.has_nulls();
+    if dtype == ArrayDType::Float64
+        && !nullable
+        && let Some((values, scalar, scalar_on_left)) = packed_scalar_f64(left, right, shape)
+    {
+        let scalar = normalize_float(scalar.number64(0).expect("non-null comparison scalar"));
+        return if scalar_on_left {
+            compare_packed_f64(values, shape, execution, check, |value| {
+                compare_f64(scalar, normalize_float(value))
+            })
+        } else {
+            compare_packed_f64(values, shape, execution, check, |value| {
+                compare_f64(normalize_float(value), scalar)
+            })
+        };
+    }
     let left = BroadcastView::new(left, shape);
     let right = BroadcastView::new(right, shape);
     match dtype {
@@ -823,6 +891,32 @@ pub fn where_(
     where_checked(condition, if_true, if_false, execution, &mut || Ok(()))
 }
 
+fn where_packed_f64(
+    condition: &BooleanBuffer,
+    (values, scalar, scalar_on_true): (&[f64], ArrayView<'_>, bool),
+    shape: Shape,
+    execution: &ArrayExecutionOptions,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<NativeArray> {
+    check()?;
+    validate_output(ArrayDType::Float64, shape, false, execution)?;
+    let mut result = Vec::with_capacity(shape.len);
+    let mut bits = condition.iter();
+    let mut scalar_value = None;
+    for block in values.chunks(control::CHECK_INTERVAL) {
+        check()?;
+        result.extend(block.iter().zip(bits.by_ref()).map(|(value, bit)| {
+            if bit == scalar_on_true {
+                *scalar_value
+                    .get_or_insert_with(|| scalar.number64(0).expect("non-null selection scalar"))
+            } else {
+                *value
+            }
+        }));
+    }
+    control::finish(NativeArray::from_f64(result, shape.owned(), None), check)
+}
+
 pub(super) fn where_checked(
     condition: ArrayView<'_>,
     if_true: ArrayView<'_>,
@@ -831,6 +925,15 @@ pub(super) fn where_checked(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
     let (dtype, shape, nullable) = selection_layout(condition, if_true, if_false)?;
+    if dtype == ArrayDType::Float64
+        && !nullable
+        && !condition.has_nulls()
+        && condition.len() == shape.len
+        && let Some(bits) = condition.packed_boolean()
+        && let Some(operands) = packed_scalar_f64(if_true, if_false, shape)
+    {
+        return where_packed_f64(bits, operands, shape, execution, check);
+    }
     let condition = BroadcastView::new(condition, shape);
     let if_true = BroadcastView::new(if_true, shape);
     let if_false = BroadcastView::new(if_false, shape);

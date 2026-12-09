@@ -5,7 +5,10 @@ use std::{
 };
 
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, UInt64Array},
+    array::{
+        Array, ArrayBuilder, ArrayRef, BinaryArray, BooleanArray, Float64Array, Float64Builder,
+        Int64Array, UInt64Array,
+    },
     datatypes::{DataType, Field, Metadata},
     ipc::reader::FileReader,
     record_batch::RecordBatch,
@@ -163,11 +166,8 @@ impl PartitionIndex {
         if page.handle.epoch > epoch {
             return Err(mismatch("page handle epoch or length mismatch".into()));
         }
-        let object_id = format!(
-            "{}/{}/{}",
-            page.page_id.key_group, page.page_id.slot, page.page_id.generation
-        );
-        if page.handle.object_id != object_id {
+        let packed = self.rolling.is_some() && self.key_group == 0 && rolling::is_packed_page(page);
+        if !packed && page.handle.object_id != page.object_id() {
             return Err(mismatch("page identity differs from handle".into()));
         }
         page.handle.validate(epoch)?;
@@ -180,6 +180,13 @@ impl PartitionIndex {
             return Err(mismatch("page generation metadata regressed".into()));
         }
         Ok(())
+    }
+}
+
+impl PageEntry {
+    fn object_id(&self) -> String {
+        let id = self.page_id;
+        format!("{}/{}/{}", id.key_group, id.slot, id.generation)
     }
 }
 
@@ -350,7 +357,7 @@ fn build_root_objects(
     let mut live = BTreeMap::new();
     let mut root_objects = Vec::new();
     for (group, partition) in &lineage.partitions {
-        let index = partition_index(*group, partition, handles, epoch)?;
+        let index = partition_index(*group, partition, handles, epoch, None)?;
         live.extend(
             index
                 .pages
@@ -367,6 +374,7 @@ fn partition_index(
     partition: &super::core::PartitionLineage,
     handles: &PageHandles,
     epoch: u64,
+    rolling: Option<RollingPartition>,
 ) -> Result<PartitionIndex> {
     let mut entries = Vec::new();
     for page in partition.pages.values() {
@@ -383,7 +391,7 @@ fn partition_index(
         pages: entries,
         next_generations: partition.allocator.next_generations.clone(),
         free_slots: partition.allocator.free_slots.iter().copied().collect(),
-        rolling: None,
+        rolling,
     };
     index.validate(epoch)?;
     Ok(index)
@@ -542,10 +550,9 @@ fn next_partition_slot(next_generations: &BTreeMap<u32, u64>) -> Result<u32> {
 
 type OrderedEntity = (u32, super::core::KeyGroupId, usize, super::EntityKey);
 
-struct Layout7Row {
+struct Layout7Row<'a> {
     counter: u64,
-    values: Vec<super::core::RingValue>,
-    capacity: usize,
+    ring: &'a super::core::Ring,
     numeric: Vec<NumericAccumulator>,
 }
 
@@ -616,22 +623,23 @@ impl<'a> Layout7Pages<'a> {
         Ok(*counter)
     }
 
-    fn row(&self, row: usize) -> Result<Layout7Row> {
-        let counter = self.counter(row)?;
-        let ring = self
-            .rings
+    fn ring(&self, row: usize) -> Result<&super::core::RingPage> {
+        self.rings
             .get(&row)
-            .ok_or_else(|| mismatch("layout-7 ring is absent".into()))?;
-        let values = ring.ring.history();
-        let capacity = ring.ring.capacity();
+            .copied()
+            .ok_or_else(|| mismatch("layout-7 ring is absent".into()))
+    }
+
+    fn row(&self, row: usize) -> Result<Layout7Row<'_>> {
+        let counter = self.counter(row)?;
+        let ring = self.ring(row)?;
         let numeric = ring
             .numeric
             .clone()
             .ok_or_else(|| mismatch("numeric group is absent".into()))?;
         Ok(Layout7Row {
             counter,
-            values,
-            capacity,
+            ring: &ring.ring,
             numeric,
         })
     }
@@ -650,11 +658,19 @@ fn layout7_snapshots(
         .iter()
         .map(|(group, partition)| (*group, Layout7Pages::new(partition)))
         .collect::<BTreeMap<_, _>>();
-    let mut counters = Vec::new();
-    let mut values = Vec::new();
-    let mut offsets = vec![0];
-    let mut capacities = Vec::new();
-    let mut numeric = Vec::new();
+    let value_count = ordered
+        .iter()
+        .try_fold(0_usize, |total, (_, group, row, _)| {
+            total
+                .checked_add(pages[group].ring(*row)?.ring.len)
+                .ok_or_else(|| mismatch("layout-7 ring values overflowed".into()))
+        })?;
+    let mut counters = Vec::with_capacity(ordered.len());
+    let mut values = Float64Builder::with_capacity(value_count);
+    let mut offsets = Vec::with_capacity(ordered.len() + 1);
+    offsets.push(0);
+    let mut capacities = Vec::with_capacity(ordered.len());
+    let mut numeric = Vec::with_capacity(ordered.len());
     for (_, group, row, _) in ordered {
         let row = pages[group].row(*row)?;
         if row.numeric.len() != schema.numeric_windows.len() {
@@ -665,9 +681,15 @@ fn layout7_snapshots(
             )));
         }
         counters.push(row.counter);
-        values.extend(row.values);
+        for offset in 0..row.ring.len {
+            let super::core::RingValue::Float64(value) = row.ring.slots[row.ring.position(offset)]
+            else {
+                return Err(mismatch("layout-7 ring is not Float64".into()));
+            };
+            values.append_option(value);
+        }
         offsets.push(values.len());
-        capacities.push(row.capacity);
+        capacities.push(row.ring.capacity());
         numeric.push(row.numeric);
     }
     let keyed = vec![KeyedSnapshot {
@@ -679,7 +701,7 @@ fn layout7_snapshots(
         name: schema.numeric_name,
         kind: super::RingKind::Float64,
         retention: schema.retention,
-        values: ring_array(super::RingKind::Float64, &values),
+        values: Arc::new(values.finish()),
         offsets,
         capacities,
         numeric: Some(numeric),
@@ -1074,11 +1096,10 @@ fn decode_ring_state(
     record: &RecordBatch,
     kind: super::RingKind,
 ) -> Result<(super::core::Ring, Option<Vec<NumericAccumulator>>)> {
-    let values = decode_ring_values(record, kind)?;
     let schema = record.schema();
     let metadata = schema.metadata();
-    let ring = decode_ring_metadata(metadata, kind, values.len())?;
-    let ring = populate_ring(ring, values);
+    let mut ring = decode_ring_metadata(metadata, kind, record.num_rows())?;
+    decode_ring_values(record, kind, &mut ring)?;
     let numeric = decode_numeric_groups(metadata)?;
     Ok((ring, numeric))
 }
@@ -1108,61 +1129,59 @@ fn decode_ring_shape(metadata: &Metadata) -> Result<(usize, usize, usize)> {
 }
 
 fn populate_ring(
-    mut ring: super::core::Ring,
-    values: Vec<super::core::RingValue>,
-) -> super::core::Ring {
-    for (offset, value) in values.into_iter().enumerate() {
+    ring: &mut super::core::Ring,
+    values: impl Iterator<Item = super::core::RingValue>,
+) {
+    for (offset, value) in values.enumerate() {
         let position = ring.position(offset);
         ring.slots[position] = value;
     }
-    ring
 }
 
 fn decode_ring_values(
     record: &RecordBatch,
     kind: super::RingKind,
-) -> Result<Vec<super::core::RingValue>> {
+    ring: &mut super::core::Ring,
+) -> Result<()> {
+    use super::core::RingValue;
     match kind {
-        super::RingKind::Float64 => decode_f64_ring_values(record),
-        super::RingKind::Int64 => decode_i64_ring_values(record),
-        super::RingKind::UInt64 => decode_u64_ring_values(record),
-        super::RingKind::PairFloat64 => decode_pair_ring_values(record),
+        super::RingKind::Float64 => populate_ring(
+            ring,
+            column::<Float64Array>(record, 0)?
+                .iter()
+                .map(RingValue::Float64),
+        ),
+        super::RingKind::Int64 => populate_ring(
+            ring,
+            column::<Int64Array>(record, 0)?
+                .iter()
+                .map(RingValue::Int64),
+        ),
+        super::RingKind::UInt64 => populate_ring(
+            ring,
+            column::<UInt64Array>(record, 0)?
+                .iter()
+                .map(RingValue::UInt64),
+        ),
+        super::RingKind::PairFloat64 => decode_pair_ring_values(record, ring)?,
     }
+    Ok(())
 }
 
-fn decode_f64_ring_values(record: &RecordBatch) -> Result<Vec<super::core::RingValue>> {
-    Ok(column::<Float64Array>(record, 0)?
-        .iter()
-        .map(super::core::RingValue::Float64)
-        .collect())
-}
-
-fn decode_i64_ring_values(record: &RecordBatch) -> Result<Vec<super::core::RingValue>> {
-    Ok(column::<Int64Array>(record, 0)?
-        .iter()
-        .map(super::core::RingValue::Int64)
-        .collect())
-}
-
-fn decode_u64_ring_values(record: &RecordBatch) -> Result<Vec<super::core::RingValue>> {
-    Ok(column::<UInt64Array>(record, 0)?
-        .iter()
-        .map(super::core::RingValue::UInt64)
-        .collect())
-}
-
-fn decode_pair_ring_values(record: &RecordBatch) -> Result<Vec<super::core::RingValue>> {
+fn decode_pair_ring_values(record: &RecordBatch, ring: &mut super::core::Ring) -> Result<()> {
     let pairs = pair_ring_array(record)?;
     let left = pair_ring_left(pairs)?;
     let right = pair_ring_right(pairs)?;
-    Ok((0..pairs.len())
-        .map(|row| {
+    populate_ring(
+        ring,
+        (0..pairs.len()).map(|row| {
             super::core::RingValue::PairFloat64(
                 (left.is_valid(row) && right.is_valid(row))
                     .then_some((left.value(row), right.value(row))),
             )
-        })
-        .collect())
+        }),
+    );
+    Ok(())
 }
 
 fn pair_ring_array(record: &RecordBatch) -> Result<&datafusion::arrow::array::StructArray> {
