@@ -38,6 +38,8 @@ root and sink identity, as described in [recovery ownership](README.md#recovery-
 
 CSV and Parquet inputs must fit the configured file and batch bounds; JSON
 Lines can advance in bounded row chunks.
+The source skips zero-row CSV and Parquet files after checking compatibility
+with any configured schema, then continues reading the snapshot.
 
 ## Project configuration
 

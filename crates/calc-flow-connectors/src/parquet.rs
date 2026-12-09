@@ -5,6 +5,7 @@
 //! whose row count exceeds the limit — and compares an explicit schema
 //! against the file's stored Arrow schema before any row is emitted.
 
+use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use calc_flow::{
     ArrowFieldSpec, Batch, DecodeBounds, FormatDecoder, FormatEncoder, FormatIdentity, Result,
@@ -47,6 +48,26 @@ impl ParquetCodec {
             identity: identity(version)?,
         })
     }
+
+    pub(crate) fn decode_records(
+        &self,
+        bytes: &[u8],
+        bounds: &DecodeBounds,
+        schema: &[ArrowFieldSpec],
+    ) -> Result<Vec<RecordBatch>> {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
+            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
+        verify_stored_schema(&self.identity, builder.schema(), schema)?;
+        verify_row_groups(&self.identity, builder.metadata(), bounds)?;
+        let batch_rows = usize::try_from(bounds.max_rows).unwrap_or(usize::MAX);
+        let reader = builder
+            .with_batch_size(batch_rows.max(1))
+            .build()
+            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
+        reader
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))
+    }
 }
 
 impl FormatDecoder for ParquetCodec {
@@ -60,18 +81,7 @@ impl FormatDecoder for ParquetCodec {
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
     ) -> Result<Batch> {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
-            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
-        verify_stored_schema(&self.identity, builder.schema(), schema)?;
-        verify_row_groups(&self.identity, builder.metadata(), bounds)?;
-        let batch_rows = usize::try_from(bounds.max_rows).unwrap_or(usize::MAX);
-        let reader = builder
-            .with_batch_size(batch_rows.max(1))
-            .build()
-            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
-        let batches: Vec<_> = reader
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
+        let batches = self.decode_records(bytes, bounds, schema)?;
         bounded_table_batch(&self.identity, batches, bounds, IDENTITY, 0)
     }
 }

@@ -2,7 +2,11 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-use calc_flow::{ArrowFieldSpec, Batch, BatchMetadata, Cursor, SourceEvent, StreamSource};
+use calc_flow::{
+    ArrowFieldSpec, Batch, BatchMetadata, Cursor, FormatEncoder, SourceEvent, StreamSource,
+};
+use calc_flow_connectors::csv::CsvCodec;
+use calc_flow_connectors::parquet::ParquetCodec;
 use calc_flow_connectors::{FileSource, FileSourceConfig};
 use datafusion::arrow::{
     array::Int64Array,
@@ -79,7 +83,6 @@ async fn json_cursor_restores_exact_batches_and_metadata() {
 
 #[tokio::test]
 async fn csv_and_parquet_cursors_restore_exact_metadata() {
-    use calc_flow::FormatEncoder;
     let schema = Arc::new(Schema::new(vec![Field::new(
         "value",
         DataType::Int64,
@@ -95,15 +98,9 @@ async fn csv_and_parquet_cursors_restore_exact_metadata() {
             .unwrap();
             let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
             let bytes = if format == "csv" {
-                calc_flow_connectors::csv::CsvCodec::new("1", true)
-                    .unwrap()
-                    .encode(&batch)
-                    .unwrap()
+                CsvCodec::new("1", true).unwrap().encode(&batch).unwrap()
             } else {
-                calc_flow_connectors::parquet::ParquetCodec::new("1")
-                    .unwrap()
-                    .encode(&batch)
-                    .unwrap()
+                ParquetCodec::new("1").unwrap().encode(&batch).unwrap()
             };
             std::fs::write(directory.path().join(format!("{value:02}.{format}")), bytes).unwrap();
         }
@@ -120,6 +117,74 @@ async fn csv_and_parquet_cursors_restore_exact_metadata() {
         assert!(restored.next().await.unwrap().is_none());
         restored.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn test_csv_source_skips_valid_empty_partition() {
+    assert_source_skips_valid_empty_partition(
+        "csv",
+        &CsvCodec::new("1", true).unwrap(),
+        Field::new("wrong", DataType::Int64, false),
+        "payload columns do not match the explicit schema",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_parquet_source_skips_valid_empty_partition() {
+    assert_source_skips_valid_empty_partition(
+        "parquet",
+        &ParquetCodec::new("1").unwrap(),
+        Field::new("value", DataType::Utf8, false),
+        "stored schema does not match the explicit schema",
+    )
+    .await;
+}
+
+async fn assert_source_skips_valid_empty_partition(
+    format: &str,
+    codec: &dyn FormatEncoder,
+    wrong_field: Field,
+    expected_error: &str,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let first = root.join(format!("00.{format}"));
+    let later = format!("01.{format}");
+    let encode = |record| {
+        let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        codec.encode(&batch).unwrap()
+    };
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        false,
+    )]));
+    let expected =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![42]))]).unwrap();
+    std::fs::write(root.join(&later), encode(expected.clone())).unwrap();
+
+    let wrong_schema = Arc::new(Schema::new(vec![wrong_field]));
+    std::fs::write(&first, encode(RecordBatch::new_empty(wrong_schema))).unwrap();
+    let mut reader = source(root, format);
+    reader.open(None).await.unwrap();
+    let error = reader
+        .next()
+        .await
+        .expect_err("wrong empty schema rejected");
+    assert!(error.to_string().contains(expected_error), "{error}");
+    reader.close().await.unwrap();
+
+    std::fs::write(&first, encode(RecordBatch::new_empty(schema.clone()))).unwrap();
+    reader.open(None).await.unwrap();
+    let (batch, cursor) = data(&mut reader).await;
+    let payload = batch.table_payload().unwrap();
+    assert_eq!(payload.schema(), &schema);
+    assert_eq!(payload.batches(), &[expected]);
+    assert_eq!(cursor.payload().get("file"), Some(&json!(later)));
+    assert_eq!(cursor.payload().get("sequence"), Some(&json!(1)));
+    assert!(reader.next().await.unwrap().is_none());
+    reader.close().await.unwrap();
 }
 
 #[tokio::test]
