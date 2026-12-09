@@ -197,6 +197,14 @@ impl<'a> ArrayView<'a> {
         }
     }
 
+    pub(super) const fn packed_boolean(&self) -> Option<&'a BooleanBuffer> {
+        if let Values::Boolean(values, _) = self.values {
+            Some(values)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::array) fn has_nulls(&self) -> bool {
         self.null_count() != 0
     }
