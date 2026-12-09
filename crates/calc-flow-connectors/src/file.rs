@@ -13,11 +13,12 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
     ArrowFieldSpec, Batch, ConnectorError, ConnectorIdentity, ConnectorOperation, Cursor,
-    DecodeBounds, FormatDecoder, Result, SourceCapabilities, SourceEvent, SourceSchema,
-    StreamSource,
+    DecodeBounds, FormatDecoder, FormatIdentity, Result, SourceCapabilities, SourceEvent,
+    SourceSchema, StreamSource,
 };
 use serde_json::Value;
 
@@ -72,6 +73,27 @@ impl FileFormat {
             Self::Csv { .. } => "csv",
             Self::JsonLines => "json",
             Self::Parquet => "parquet",
+        }
+    }
+
+    fn decode_records(
+        &self,
+        bytes: &[u8],
+        bounds: &DecodeBounds,
+        schema: &[ArrowFieldSpec],
+    ) -> Result<(FormatIdentity, Vec<RecordBatch>)> {
+        match self {
+            Self::Csv { header } => {
+                let codec = CsvCodec::new(crate::csv::IDENTITY_VERSION, *header)?;
+                let batches = codec.decode_records(bytes, bounds, schema)?;
+                Ok((codec.identity(), batches))
+            }
+            Self::Parquet => {
+                let codec = crate::parquet::ParquetCodec::new(crate::parquet::IDENTITY_VERSION)?;
+                let batches = codec.decode_records(bytes, bounds, schema)?;
+                Ok((codec.identity(), batches))
+            }
+            Self::JsonLines => unreachable!("json advances through the line cache"),
         }
     }
 }
@@ -248,7 +270,7 @@ impl FileSource {
 
     fn identity() -> ConnectorIdentity {
         codec_connector_identity(
-            &calc_flow::FormatIdentity::new("file", "2.0.0")
+            &FormatIdentity::new("file", "2.0.0")
                 .expect("the file connector identity is non-empty"),
         )
     }
@@ -336,19 +358,10 @@ impl FileSource {
     async fn decode_current_file(&self, path: &Path) -> Result<Option<Batch>> {
         let bytes = self.read_file(path).await?;
         let bounds = self.config.bounds()?;
-        let (identity, batches) = match &self.config.format {
-            FileFormat::Csv { header } => {
-                let codec = CsvCodec::new(crate::csv::IDENTITY_VERSION, *header)?;
-                let batches = codec.decode_records(bytes.bytes(), &bounds, &self.config.schema)?;
-                (codec.identity(), batches)
-            }
-            FileFormat::Parquet => {
-                let codec = crate::parquet::ParquetCodec::new(crate::parquet::IDENTITY_VERSION)?;
-                let batches = codec.decode_records(bytes.bytes(), &bounds, &self.config.schema)?;
-                (codec.identity(), batches)
-            }
-            FileFormat::JsonLines => unreachable!("json advances through the line cache"),
-        };
+        let (identity, batches) =
+            self.config
+                .format
+                .decode_records(bytes.bytes(), &bounds, &self.config.schema)?;
         // The codec has checked the schema even when there were no records.
         if batches.is_empty() {
             return Ok(None);
