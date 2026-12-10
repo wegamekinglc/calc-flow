@@ -1299,6 +1299,27 @@ def _validate_window_key_sharding(enabled: bool) -> None:
         raise TypeError("window_key_sharding must be a bool")
 
 
+@dataclass(frozen=True, slots=True)
+class CheckpointVerificationStats:
+    """Totals for distinct physical checkpoint files, including shared packs."""
+
+    objects: int
+    bytes: int
+    partition_indexes: int
+    pages: int
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointPreflightReport:
+    """The selected runner checkpoint and its verified object totals."""
+
+    report_version: int
+    epoch: int
+    next_epoch: int
+    runtime_config_changed: bool
+    verification: CheckpointVerificationStats
+
+
 class StreamingRunner:
     """One-shot source-driven continuous runner owning all bindings.
 
@@ -1310,7 +1331,7 @@ class StreamingRunner:
     Qualifying batches use four lanes and share the serial Window checkpoint format.
     """
 
-    __slots__ = ("_inner", "__weakref__")
+    __slots__ = ("_inner", "_operation", "__weakref__")
 
     def __init__(
         self,
@@ -1379,9 +1400,46 @@ class StreamingRunner:
             _runner_static_inputs(static_inputs),
             window_key_sharding=window_key_sharding,
         )
+        self._operation = threading.Lock()
+
+    async def preflight_checkpoint_async(
+        self, root: str | os.PathLike[str]
+    ) -> CheckpointPreflightReport:
+        """Check runner identity and object integrity against a stable offline root.
+
+        A managed, unstarted runner is required. Preflight performs no checkpoint
+        writes or connector callbacks. Startup still checks cursor positioning,
+        state decoding, and sink recovery. Concurrent preflight or startup on
+        this runner raises RuntimeError. Cancellation waits for the active read
+        to settle before the runner can be used again.
+        """
+        if not self._operation.acquire(blocking=False):
+            raise RuntimeError("another streaming runner operation is in progress")
+        try:
+            operation = asyncio.ensure_future(
+                self._inner.preflight_checkpoint_async(os.fspath(root))
+            )
+            try:
+                result = await asyncio.shield(operation)
+            except asyncio.CancelledError as cancellation:
+                await _raise_after_cancellation_cleanup(
+                    asyncio.gather(operation, return_exceptions=True), cancellation
+                )
+            version, epoch, next_epoch, changed, objects, size, indexes, pages = result
+            return CheckpointPreflightReport(
+                version,
+                epoch,
+                next_epoch,
+                changed,
+                CheckpointVerificationStats(objects, size, indexes, pages),
+            )
+        finally:
+            self._operation.release()
 
     async def start_async(self) -> StreamingJob:
         """Consume this runner and asynchronously launch one owning job."""
+        if not self._operation.acquire(blocking=False):
+            raise RuntimeError("another streaming runner operation is in progress")
         try:
             try:
                 native = await self._inner.start_async()
@@ -1394,6 +1452,7 @@ class StreamingRunner:
                 )
         finally:
             self._inner._release_roots()
+            self._operation.release()
 
     def start(self) -> StreamingJob:
         """Start outside an event loop using the guarded blocking facade."""

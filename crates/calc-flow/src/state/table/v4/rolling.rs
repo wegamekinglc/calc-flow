@@ -935,6 +935,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_verification_counts_shared_rolling_pack_once() {
+        let (mut hot, _) = populated_full_rings();
+        let directory = tempfile::tempdir().unwrap();
+        let namespace = directory.path().join("manifests");
+        let mut store = super::V4Store::new(namespace.join("lineage"));
+        let mut manifest = persist_full_ring_cut(&mut store, &mut hot).await;
+        manifest.manifest_fingerprint =
+            crate::state::v4::manifest::manifest_fingerprint(&manifest).unwrap();
+        store.publish_manifest(&manifest).unwrap();
+        let epoch = manifest.epoch;
+        let root = &manifest.operators["rolling"].partitions().unwrap()[0].root;
+        let index_bytes = store
+            .read_typed_object(root, super::ObjectKind::PartitionIndex, epoch)
+            .unwrap();
+        let index = PartitionIndex::from_bytes(&index_bytes, epoch).unwrap();
+        let mut packed = index
+            .pages
+            .iter()
+            .filter(|entry| super::is_packed_page(entry));
+        let pack = &packed.next().unwrap().handle;
+        assert_eq!(packed.filter(|entry| &entry.handle == pack).count(), 2);
+
+        let report = crate::verify_checkpoint(directory.path()).unwrap();
+        assert_eq!(
+            report["verification"],
+            serde_json::json!({
+                "objects": 3,
+                "bytes": root.byte_len + index.pages[0].byte_len + pack.byte_len,
+                "partition_indexes": 1,
+                "pages": 2,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn native_rolling_full_rings_share_pack_with_bounded_restore() {
         use super::{
             ObjectKind, V4InflightBudget, V4Store, is_packed_page, load_rolling_pages,

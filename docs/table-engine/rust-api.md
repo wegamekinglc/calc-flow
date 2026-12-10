@@ -1035,7 +1035,8 @@ differ from the saved tuning.
 
 Identity preflight leaves the runner available for startup. It performs
 no connector callbacks, acquires no storage lease, and writes no files.
-Use [object verification](streaming-guide.md#verify-checkpoint-objects)
-to check the persisted bytes. Startup still checks operator restore and
-connector recovery, including whether the source can resume from the saved
-cursor.
+Use `runner.preflight_verified_checkpoint(root).await?` to additionally
+verify the objects reachable from that same selected manifest. Its typed report
+contains the identity plus the [physical object totals](streaming-guide.md#verify-checkpoint-objects).
+Startup still checks operator restore and connector recovery, including whether
+the source can resume from the saved cursor.

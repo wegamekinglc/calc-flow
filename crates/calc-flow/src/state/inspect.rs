@@ -49,8 +49,8 @@ pub(super) fn select_checkpoint(root: &Path) -> Result<(PathBuf, V4Manifest)> {
 pub(crate) fn select_runner_checkpoint(
     root: &Path,
     identity: &PreparedManifestIdentity,
-) -> Result<V4Manifest> {
-    let (_, manifest) = select_checkpoint_with(root, |candidate| {
+) -> Result<(PathBuf, V4Manifest)> {
+    select_checkpoint_with(root, |candidate| {
         identity
             .validate_runner_checkpoint(candidate, candidate.epoch)
             .map_err(|_| CalcFlowError::CheckpointMismatch {
@@ -59,8 +59,7 @@ pub(crate) fn select_runner_checkpoint(
                     candidate.epoch
                 ),
             })
-    })?;
-    Ok(manifest)
+    })
 }
 
 fn select_checkpoint_with(

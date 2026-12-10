@@ -66,7 +66,8 @@ pub use source_history::{
     SourceHistoryBytes, SourceHistoryContext, SourceHistoryLimits, SourceHistorySpec,
 };
 pub use v4::SourceHistorySegmentHandle;
-pub use verify::verify_checkpoint;
+pub(crate) use verify::verify_objects;
+pub use verify::{CheckpointVerificationStats, verify_checkpoint};
 
 /// Bounds the storage for Arrow's shared metadata map excluding string buffers.
 pub(crate) fn arrow_metadata_overhead(entries: usize) -> Option<usize> {

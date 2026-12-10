@@ -93,7 +93,7 @@ pub use continuous::{
     SourceCheckpointGate, SourceDeliveryCapability, SourceEvent, SourceHistoryReplayFactory,
     SourceSchema, SourceStatus, StreamSink, StreamSource, StreamingError, StreamingErrorCategory,
     StreamingFailureReason, StreamingJob, StreamingRunner, StreamingRunnerOptions, TerminalCause,
-    TransactionalStreamSink, WatermarkPolicy,
+    TransactionalStreamSink, VerifiedCheckpointPreflightReport, WatermarkPolicy,
 };
 pub use dataframe::{
     AggregateExpr, ColumnExpr, InputOptions, JoinOutputOrdering, LiteralValue, NamedAggregate,
@@ -152,8 +152,8 @@ pub use runtime::{
     edge_channel,
 };
 pub use state::{
-    CheckpointManifest, CheckpointManifestFields, CursorManifestEntry, LocalStateBackend,
-    MANIFEST_FORMAT_VERSION, MAX_MANIFEST_DOCUMENT_BYTES, ManifestExpectation,
+    CheckpointManifest, CheckpointManifestFields, CheckpointVerificationStats, CursorManifestEntry,
+    LocalStateBackend, MANIFEST_FORMAT_VERSION, MAX_MANIFEST_DOCUMENT_BYTES, ManifestExpectation,
     ManifestIngressState, OperatorIngressManifestEntry, OperatorManifestEntry, RecoveryStatus,
     RetentionClass, SOURCE_HISTORY_FORMAT_VERSION, SinkDeliveryManifest, SinkManifestEntry,
     SourceHistoryBytes, SourceHistoryContext, SourceHistoryLimits, SourceHistoryManifestEntry,
