@@ -16,10 +16,10 @@ use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use calc_flow::{
     ArrowFieldSpec, Batch, CalcFlowError, CompiledProjectSource, ConnectorError, ConnectorIdentity,
-    ConnectorOperation, Cursor, DecodeBounds, FormatDecoder, JsonMap, ProjectSourceBinding, Result,
-    SecretHandle, SecretReference, SecretResolver, SecretResolverKind, SinkRecovery,
-    SourceCapabilities, SourceEvent, SourceSchema, StreamSink, StreamSource,
-    TransactionalStreamSink,
+    ConnectorOperation, Cursor, DecodeBounds, DeliveryGuarantee, FormatDecoder, JsonMap,
+    ProjectSourceBinding, Result, SecretHandle, SecretReference, SecretResolver,
+    SecretResolverKind, SinkRecovery, SourceCapabilities, SourceEvent, SourceSchema, StreamSink,
+    StreamSource, TransactionalStreamSink,
 };
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
@@ -745,7 +745,7 @@ pub struct KafkaSource {
     capabilities: SourceCapabilities,
     config: KafkaSourceConfig,
     decoder: KafkaDecoder,
-    consumer: StreamConsumer,
+    consumer: Arc<StreamConsumer>,
     offsets: BTreeMap<i32, i64>,
     sequence: u64,
     ready_batching: Option<ReadyBatching>,
@@ -805,7 +805,7 @@ impl KafkaSource {
         client.set("group.id", "calc-flow-kafka-source");
         client.set("enable.auto.commit", "false");
         if ready_batching.is_some() {
-            // The start assignment supplies Beginning/End explicitly. An
+            // The start assignment supplies the offsets explicitly. An
             // out-of-range seek must fail rather than silently reset.
             client.set("auto.offset.reset", "error");
             client.set("enable.auto.offset.store", "false");
@@ -823,7 +823,7 @@ impl KafkaSource {
             capabilities: source_capabilities(schema, bounds),
             config,
             decoder,
-            consumer,
+            consumer: Arc::new(consumer),
             offsets: BTreeMap::new(),
             sequence: 0,
             ready_batching,
@@ -856,6 +856,39 @@ impl KafkaSource {
 
     fn cursor_from_offsets(&self) -> Result<Cursor> {
         kafka_cursor(&self.offsets, self.sequence)
+    }
+
+    async fn ready_start_offsets(
+        &self,
+        resume: Option<BTreeMap<i32, i64>>,
+    ) -> Result<BTreeMap<i32, i64>> {
+        let consumer = Arc::clone(&self.consumer);
+        let topic = self.config.topic.clone();
+        let partitions = self.config.partitions.clone();
+        // Watermark lookup is blocking. Keep assignment outside the worker so
+        // cancellation cannot leave a new assignment without matching offsets.
+        tokio::task::spawn_blocking(move || {
+            partitions
+                .into_iter()
+                .map(|partition| {
+                    let (low, high) = consumer
+                        .fetch_watermarks(&topic, partition, Duration::from_secs(5))
+                        .map_err(|error| {
+                            fail("open", &format!("partition {partition} offset lookup failed: {error}"))
+                        })?;
+                    let offset = resume.as_ref().map_or(low, |offsets| offsets[&partition]);
+                    if low < 0 || !(low..=high).contains(&offset) {
+                        return Err(fail(
+                            "open",
+                            &format!("partition {partition} offset {offset} is outside the retained range [{low}, {high}]"),
+                        ));
+                    }
+                    Ok((partition, offset))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|error| fail("open", &format!("partition offset lookup could not complete: {error}")))?
     }
 
     fn refresh_assigned_positions(&mut self) -> Result<()> {
@@ -984,15 +1017,22 @@ impl StreamSource for KafkaSource {
         if cursor.is_none() && self.ready_batching.is_none() {
             return Ok(());
         }
-        let (resume, sequence) = cursor
+        let restoring = cursor.is_some();
+        let (mut resume, sequence) = cursor
             .as_ref()
             .map(|cursor| self.state_from_cursor(cursor))
             .transpose()?
             .unwrap_or_default();
-        self.assign_partitions(cursor.map(|_| &resume))
+        let resolve_offsets = self.ready_batching.is_some() && self.config.partitions.len() > 1;
+        if resolve_offsets {
+            resume = self
+                .ready_start_offsets(restoring.then_some(resume))
+                .await?;
+        }
+        self.assign_partitions((restoring || resolve_offsets).then_some(&resume))
             .map_err(|error| fail("open", &error.to_string()))?;
         if let Some(batching) = &mut self.ready_batching {
-            batching.reset(&resume, sequence);
+            batching.reset(resume, sequence);
         } else {
             self.offsets = resume;
             self.sequence = sequence;
@@ -2239,6 +2279,22 @@ impl ConnectorSourceFactory for KafkaSourceFactory {
         if settings.ready_batching.is_some() && !may_coalesce {
             return Err(ready_batch::option_error(
                 "requires row-local append expressions and disabled watermarks",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_source_delivery(
+        &self,
+        options: &JsonMap,
+        requested: DeliveryGuarantee,
+    ) -> Result<()> {
+        if requested == DeliveryGuarantee::ExactlyOnce
+            && message_limit(options)? > 1
+            && KafkaSourceConfig::parse_options(options)?.partitions.len() > 1
+        {
+            return Err(ready_batch::option_error(
+                "multi-partition batching supports at most at-least-once delivery",
             ));
         }
         Ok(())

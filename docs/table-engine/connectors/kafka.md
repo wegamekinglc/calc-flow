@@ -75,7 +75,9 @@ Kafka sources emit one batch per message by default. To opt in, set
 compiled stream project. Omit it or set it to `1` for single-message polling.
 The opt-in requires all of the following:
 
-- One explicitly assigned non-negative partition in `options.partitions`.
+- A nonempty list of explicitly assigned non-negative partitions in
+  `options.partitions`. With multiple partitions, reachable outputs may
+  request at most at-least-once delivery.
 - Matching nonempty exact Arrow field lists in `options.schema` and the
   source binding's `schema`.
 - The `earliest` offset reset policy, which is the default. A run restored
@@ -103,12 +105,19 @@ decoded row count, including zero-row records. This shape also applies to
 groups of one. With the default limit, the attributes are `topic`,
 `partition`, and `offset`.
 
-The cursor advances to the last admitted message's offset plus one, and its
-sequence advances once per admitted message. A deferred record or fatal poll
-or decode error stays behind the cursor. The source emits any valid prefix
-before surfacing the failure. Recovery seeks to the saved offset, including
-after cancellation, and fails if Kafka reports the offset is out of range.
-Without a saved cursor, the source starts from the earliest retained offset.
+Messages stay in offset order within each partition. Interleaving between
+partitions depends on availability and can change on replay. The cursor
+records the next offset for every assigned partition, including idle ones,
+and advances its sequence once per admitted message. A deferred record or
+fatal poll or decode error leaves that partition's cursor at its last admitted
+position. The source emits any valid prefix before surfacing the failure.
+Recovery seeks to each saved offset, including after cancellation, and fails
+if an offset is outside its partition's retained range. Without a saved
+cursor, each partition starts at its earliest retained offset.
+
+Changing `max_messages_per_batch` or the partition list changes the project
+fingerprint. Enable batching or change the assignment using a new checkpoint
+lineage and replay the required input.
 `KafkaSourceConfig::from_options` and standalone Rust factory open methods
 accept limits up to one. Use a compiled project binding for higher limits.
 

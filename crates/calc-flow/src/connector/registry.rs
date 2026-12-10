@@ -49,6 +49,19 @@ pub trait ConnectorSourceFactory: Send + Sync {
         self.validate(&binding.options)
     }
 
+    /// Validates a reachable project's requested delivery for the source options.
+    ///
+    /// # Errors
+    /// Returns a configuration error when the source mode cannot support the
+    /// requested delivery guarantee.
+    fn validate_source_delivery(
+        &self,
+        _options: &JsonMap,
+        _requested: crate::DeliveryGuarantee,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Derives source capability axes for the validated option set.
     ///
     /// # Errors

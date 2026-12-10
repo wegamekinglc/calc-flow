@@ -144,6 +144,12 @@ fn kafka_ready_batch_project_preflight() {
     let compile = |project| compile_ready_batch_project(project, &registry);
     let project = ready_batch_project();
     compile(project.clone()).expect("exact row-local project opts in without a broker");
+    let mut multipartition = project.clone();
+    multipartition["sources"][0]["options"]["partitions"] = json!([1, 0]);
+    compile(multipartition.clone()).expect("multiple fixed partitions can opt in");
+    multipartition["sinks"][0]["delivery"] = json!("exactly_once");
+    let error = compile(multipartition).unwrap_err().to_string();
+    assert!(error.contains("at-least-once"), "{error}");
 
     for (path, value, detail) in [
         ("/sources/0/watermark", Value::Null, "disabled watermarks"),
@@ -163,11 +169,7 @@ fn kafka_ready_batch_project_preflight() {
             json!([{"name": "a", "data_type": "int32", "nullable": false}]),
             "source binding schema",
         ),
-        (
-            "/sources/0/options/partitions",
-            json!([0, 1]),
-            "one partition",
-        ),
+        ("/sources/0/options/partitions", json!([]), "one partition"),
         (
             "/sources/0/options/partitions",
             json!([-1]),
@@ -817,6 +819,79 @@ async fn next_kafka_data(source: &mut dyn StreamSource) -> calc_flow::Result<(Ba
     })
     .await
     .expect("Kafka fixture has ready records")
+}
+
+#[tokio::test]
+async fn kafka_ready_batch_restores_idle_partition_after_cancelled_poll() {
+    use rdkafka::config::ClientConfig;
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+
+    let cluster = MockCluster::new(1).unwrap();
+    let topic = "multi-ready";
+    cluster.create_topic(topic, 2, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    let produce = |partition, payload| {
+        producer.send(
+            FutureRecord::<(), _>::to(topic)
+                .partition(partition)
+                .payload(payload),
+            Duration::from_secs(5),
+        )
+    };
+    let mut project = fixed_ready_batch_project(&brokers, topic);
+    project["sources"][0]["options"]["partitions"] = json!([0, 1]);
+    let mut source = capture_compiled_kafka_source(project.clone()).await;
+    source.open(None).await.unwrap();
+    produce(0, r#"{"a":10}"#).await.unwrap();
+    let (_, cut) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(cut.payload()["offsets"], json!({"0": 1, "1": 0}));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), source.next())
+            .await
+            .is_err()
+    );
+    drop(source);
+
+    produce(1, r#"{"a":20}"#).await.unwrap();
+    let mut source = capture_compiled_kafka_source(project).await;
+    source.open(Some(cut)).await.unwrap();
+    let (batch, cursor) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(
+        batch.metadata().attributes()["messages"],
+        json!([[1, 0, 1]])
+    );
+    assert_eq!(cursor.payload()["offsets"], json!({"0": 1, "1": 1}));
+    assert_eq!(cursor.payload()["sequence"], 2);
+    produce(0, "private poison payload").await.unwrap();
+    for _ in 0..2 {
+        let error = next_kafka_data(source.as_mut())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("partition 0 offset 1"), "{error}");
+        assert!(!error.contains("private poison payload"), "{error}");
+        source.open(Some(cursor.clone())).await.unwrap();
+    }
+
+    let outside_log = Cursor::unbound(
+        2_u64.to_be_bytes().to_vec(),
+        BTreeMap::from([
+            ("offsets".into(), json!({"0": 1, "1": 9999})),
+            ("sequence".into(), json!(2)),
+        ]),
+    )
+    .unwrap();
+    let error = source
+        .open(Some(outside_log))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("partition 1 offset 9999"), "{error}");
 }
 
 #[tokio::test]
