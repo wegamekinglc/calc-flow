@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import shutil
 import struct
 from dataclasses import FrozenInstanceError
@@ -852,6 +853,14 @@ async def _checkpoint_pending(
 def test_preflight_verifies_window_state_before_resuming_same_runner(
     tmp_path: Path,
 ) -> None:
+    if os.name == "nt":
+        # Managed object paths can exceed MAX_PATH under pytest's temporary root.
+        absolute = str(tmp_path.resolve())
+        if absolute.startswith("\\\\"):
+            tmp_path = Path("\\\\?\\UNC\\" + absolute[2:])
+        else:
+            tmp_path = Path("\\\\?\\" + absolute)
+
     async def exercise() -> None:
         events = _split_events("irregular")
         opened: list[int] = []
