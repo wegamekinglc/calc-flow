@@ -4104,13 +4104,30 @@ fn float_row_distinct_count_expires_nulls_duplicates_and_both_zero_signs() {
 }
 
 #[test]
+fn float_row_argmax_reuses_capacity_at_the_window_boundary() {
+    const WINDOW: usize = 256;
+    let mut state = FloatRowsExtrema::new(WINDOW, true);
+    for position in 0..256 {
+        state.advance(position, Some(1.0));
+    }
+    let full_window_bytes = state.heap_bytes();
+    for position in 256..1024 {
+        state.advance(position, Some(1.0));
+        assert_eq!(state.age(), Some(255));
+        assert_eq!(state.valid_count(), 256);
+    }
+    assert_eq!(state.heap_bytes(), full_window_bytes);
+}
+
+#[test]
 fn incremental_scan_memory_estimate_covers_allocated_capacity() {
     let mut extrema = IncrementalScanState::new(ScanKind::Argmax, 64, 1).unwrap();
     extrema.advance_float(0, Some(1.0));
+    extrema.advance_float(1, None);
     let IncrementalScanState::Extrema { state, .. } = &extrema else {
         unreachable!()
     };
-    let extrema_minimum = state.recent_valid.capacity() * size_of::<bool>()
+    let extrema_minimum = state.missing.capacity() * size_of::<u64>()
         + state.candidates.capacity() * size_of::<(u64, f64)>();
     assert!(extrema.estimated_bytes() >= extrema_minimum);
 

@@ -893,7 +893,7 @@ fn retained_aux_group_work(state: &TypedWindowState) -> Option<usize> {
     match state {
         TypedWindowState::Count(state) => Some(state.samples.len()),
         TypedWindowState::ValueExtrema(state) => Some(state.values.len()),
-        TypedWindowState::FloatRowsExtrema(state) => Some(state.recent_valid.len()),
+        TypedWindowState::FloatRowsExtrema(state) => Some(state.retained_rows),
         TypedWindowState::FloatRowsUnique(state) => Some(state.recent.len()),
         TypedWindowState::Scan(state) => Some(state.recent.len()),
         TypedWindowState::ValueScan(state) => Some(state.values.len()),
