@@ -803,6 +803,13 @@ fn validate_project_delivery(
             if let Ok(factory) = connectors.resolve_source(&identity)
                 && let Ok(capabilities) = factory.capabilities(&source.options)
             {
+                if let Err(error) = factory.validate_source_delivery(&source.options, requested) {
+                    issues.push(issue(
+                        format!("sinks[{sink_index}].delivery"),
+                        "unsupported_delivery",
+                        format!("sources[{source_index}]: {error}"),
+                    ));
+                }
                 participants.push(DeliveryParticipant {
                     path: format!("sources[{source_index}]"),
                     role: ParticipantRole::Source,

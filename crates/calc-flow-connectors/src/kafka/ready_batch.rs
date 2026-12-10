@@ -1,4 +1,4 @@
-//! Ready-only admission for the opt-in single-partition Kafka project source.
+//! Ready-only admission for an explicitly assigned Kafka project source.
 
 use std::collections::BTreeMap;
 use std::pin::pin;
@@ -49,12 +49,11 @@ type PolledRecord = std::result::Result<DecodedRecord, ConnectorError>;
 
 pub(super) struct ReadyBatching {
     limit: usize,
-    partition: i32,
     schema: SchemaRef,
     max_ingress_bytes: usize,
     // Only emitted records advance these values. The consumer can be one
     // record ahead while a decoded record waits for the next group.
-    next_offset: Option<i64>,
+    next_offsets: BTreeMap<i32, i64>,
     sequence: u64,
     pending: Option<DecodedRecord>,
     failure: Option<ConnectorError>,
@@ -62,14 +61,11 @@ pub(super) struct ReadyBatching {
 
 impl ReadyBatching {
     pub(super) fn new(config: &KafkaSourceConfig, options: &JsonMap, limit: usize) -> Result<Self> {
-        let [partition] = config.partitions.as_slice() else {
+        if !options.contains_key("partitions")
+            || config.partitions.iter().any(|partition| *partition < 0)
+        {
             return Err(option_error(
-                "requires exactly one partition in options.partitions",
-            ));
-        };
-        if *partition < 0 || !options.contains_key("partitions") {
-            return Err(option_error(
-                "requires one explicitly assigned non-negative partition",
+                "requires explicitly assigned non-negative partitions",
             ));
         }
         if config.schema.is_empty() {
@@ -80,10 +76,9 @@ impl ReadyBatching {
         }
         Ok(Self {
             limit,
-            partition: *partition,
             schema: schema_from_spec(&config.schema)?,
             max_ingress_bytes: usize::MAX,
-            next_offset: None,
+            next_offsets: BTreeMap::new(),
             sequence: 0,
             pending: None,
             failure: None,
@@ -108,8 +103,8 @@ impl ReadyBatching {
         self.max_ingress_bytes = max_bytes;
     }
 
-    pub(super) fn reset(&mut self, offsets: &BTreeMap<i32, i64>, sequence: u64) {
-        self.next_offset = offsets.get(&self.partition).copied();
+    pub(super) fn reset(&mut self, offsets: BTreeMap<i32, i64>, sequence: u64) {
+        self.next_offsets = offsets;
         self.sequence = sequence;
         self.pending = None;
         self.failure = None;
@@ -125,8 +120,7 @@ impl ReadyBatching {
             return Err(error.clone().into());
         }
         let schema = Arc::clone(&self.schema);
-        let partition = self.partition;
-        let decode = |received| decode_polled(received, decoder, config, &schema, partition);
+        let decode = |received| decode_polled(received, decoder, config, &schema);
         let first = if let Some(record) = self.pending.take() {
             Ok(record)
         } else {
@@ -156,12 +150,13 @@ impl ReadyBatching {
         mut ready: impl FnMut() -> Option<PolledRecord>,
     ) -> Result<SourceEvent> {
         let mut group = ReadyGroup::default();
-        let mut next_offset = self.next_offset;
+        let mut next_offsets = self.next_offsets.clone();
         let mut sequence = self.sequence;
         loop {
-            let (record, next_sequence) = match candidate
-                .and_then(|record| self.validate_candidate(record, next_offset, sequence, config))
-            {
+            let (record, next_sequence) = match candidate.and_then(|record| {
+                let next_offset = next_offsets.get(&record.partition).copied();
+                self.validate_candidate(record, next_offset, sequence, config)
+            }) {
                 Ok(valid) => valid,
                 Err(error) => {
                     self.failure = Some(error.clone());
@@ -171,12 +166,13 @@ impl ReadyBatching {
                     break;
                 }
             };
+            let partition = record.partition;
             let record_end = record.next_offset;
             if let Some(deferred) = group.try_append(record, config, self.max_ingress_bytes) {
                 self.pending = Some(deferred);
                 break;
             }
-            next_offset = Some(record_end);
+            next_offsets.insert(partition, record_end);
             sequence = next_sequence;
             if group.records.len() == self.limit {
                 break;
@@ -189,13 +185,12 @@ impl ReadyBatching {
 
         // Construct the complete event before publishing the new cursor state.
         // Any materialization failure keeps the whole group behind that cut.
-        let next_offset = next_offset.expect("the first valid record fits an empty group");
         let event = group
-            .into_event(&config.topic, self.partition, next_offset, sequence)
+            .into_event(&config.topic, &next_offsets, sequence)
             .map_err(|_| connector_failure("poll", "could not assemble admitted Kafka records"));
         match event {
             Ok(event) => {
-                self.next_offset = Some(next_offset);
+                self.next_offsets = next_offsets;
                 self.sequence = sequence;
                 Ok(event)
             }
@@ -216,13 +211,12 @@ impl ReadyBatching {
         if record.ingress_bytes > self.max_ingress_bytes {
             return Err(record_error(
                 &config.topic,
-                self.partition,
+                record.partition,
                 record.offset,
                 "decoded table exceeds the project ingress byte limit",
             ));
         }
-        let next_sequence =
-            record.validate_position(next_offset, sequence, config, self.partition)?;
+        let next_sequence = record.validate_position(next_offset, sequence, config)?;
         Ok((record, next_sequence))
     }
 }
@@ -232,18 +226,16 @@ fn decode_polled(
     decoder: &KafkaDecoder,
     config: &KafkaSourceConfig,
     schema: &SchemaRef,
-    partition: i32,
 ) -> Option<PolledRecord> {
     match received {
-        Ok(message) => Some(DecodedRecord::decode(
-            &message, decoder, config, schema, partition,
-        )),
+        Ok(message) => Some(DecodedRecord::decode(&message, decoder, config, schema)),
         Err(error) if is_transient_transport_error(&error) => None,
         Err(error) => Some(Err(connector_failure("poll", &error.to_string()))),
     }
 }
 
 struct DecodedRecord {
+    partition: i32,
     offset: i64,
     next_offset: i64,
     rows: u64,
@@ -258,11 +250,11 @@ impl DecodedRecord {
         decoder: &KafkaDecoder,
         config: &KafkaSourceConfig,
         schema: &SchemaRef,
-        partition: i32,
     ) -> PolledRecord {
+        let partition = message.partition();
         let offset = message.offset();
         let invalid = |detail| record_error(&config.topic, partition, offset, detail);
-        if message.topic() != config.topic || message.partition() != partition {
+        if message.topic() != config.topic || config.partitions.binary_search(&partition).is_err() {
             return Err(invalid("received a record outside the frozen assignment"));
         }
         let batch = decoder
@@ -291,6 +283,7 @@ impl DecodedRecord {
             .estimated_bytes()
             .map_err(|_| invalid("decoded table ingress byte size could not be measured"))?;
         Ok(Self {
+            partition,
             offset,
             next_offset,
             rows,
@@ -305,9 +298,8 @@ impl DecodedRecord {
         next_offset: Option<i64>,
         sequence: u64,
         config: &KafkaSourceConfig,
-        partition: i32,
     ) -> std::result::Result<u64, ConnectorError> {
-        let invalid = |detail| record_error(&config.topic, partition, self.offset, detail);
+        let invalid = |detail| record_error(&config.topic, self.partition, self.offset, detail);
         if next_offset.is_some_and(|next| self.offset < next) {
             return Err(invalid("record is behind the admitted offset"));
         }
@@ -376,14 +368,13 @@ impl ReadyGroup {
     fn into_event(
         self,
         topic: &str,
-        partition: i32,
-        next_offset: i64,
+        next_offsets: &BTreeMap<i32, i64>,
         sequence: u64,
     ) -> Result<SourceEvent> {
         let mut coordinates = Vec::with_capacity(self.records.len());
         let mut batches = Vec::new();
         for record in self.records {
-            coordinates.push(json!([partition, record.offset, record.rows]));
+            coordinates.push(json!([record.partition, record.offset, record.rows]));
             batches.extend_from_slice(record.batch.table_payload()?.batches());
         }
         let metadata = BatchMetadata::new(
@@ -395,7 +386,7 @@ impl ReadyGroup {
             ]),
         )?;
         let batch = Batch::table(batches, metadata)?;
-        let cursor = kafka_cursor(&BTreeMap::from([(partition, next_offset)]), sequence)?;
+        let cursor = kafka_cursor(next_offsets, sequence)?;
         Ok(SourceEvent::Data { batch, cursor })
     }
 }
@@ -516,9 +507,56 @@ mod tests {
     }
 
     #[test]
+    fn ready_batch_advances_only_admitted_partitions_across_deferral_and_poison() {
+        let (mut config, mut batching) = source();
+        config.partitions = vec![3, 4, 5];
+        config.max_batch_rows = 3;
+        batching.limit = 3;
+        batching.reset(BTreeMap::from([(3, 5), (4, 12), (5, 9)]), 20);
+
+        let first = record(&config, 5, vec![50, 51]);
+        let mut other = Some(DecodedRecord {
+            partition: 4,
+            ..record(&config, 12, vec![120, 121])
+        });
+        let (_, cut) = data(
+            batching
+                .collect(&config, Ok(first), || other.take().map(Ok))
+                .unwrap(),
+        );
+        assert_eq!(cut.payload()["offsets"], json!({"3": 6, "4": 12, "5": 9}));
+        assert_eq!(cut.payload()["sequence"], 21);
+
+        let deferred = batching.pending.take().unwrap();
+        let mut ready = [
+            Ok(record(&config, 6, vec![60])),
+            Err(record_error(&config.topic, 4, 13, "poison")),
+        ]
+        .into_iter();
+        let (batch, cut) = data(
+            batching
+                .collect(&config, Ok(deferred), || ready.next())
+                .unwrap(),
+        );
+        assert_eq!(
+            batch.metadata().attributes()["messages"],
+            json!([[4, 12, 2], [3, 6, 1]])
+        );
+        assert_eq!(cut.payload()["offsets"], json!({"3": 7, "4": 13, "5": 9}));
+        assert_eq!(cut.payload()["sequence"], 23);
+        assert!(
+            batching
+                .failure
+                .unwrap()
+                .detail
+                .contains("partition 4 offset 13")
+        );
+    }
+
+    #[test]
     fn ready_batch_defers_failure_behind_the_valid_prefix() {
         let (config, mut batching) = source();
-        batching.reset(&BTreeMap::from([(3, 5)]), 18);
+        batching.reset(BTreeMap::from([(3, 5)]), 18);
         let first = record(&config, 5, vec![50]);
         let mut poison = Some(record_error(&config.topic, 3, 6, "poison"));
         let (_, cursor) = data(
