@@ -1935,9 +1935,23 @@ cleanup. Inspect the stopped root to record the epoch you actually exported.
 Graceful shutdown can publish a terminal cut, which exercises completed-job
 recovery.
 
-Verify the exported root before using it with the candidate binary. Rust
-callers can check the target Runner's saved plan and binding identities with
-[checkpoint identity preflight](rust-api.md#runner-checkpoint-identity-preflight).
+With an unstarted Python `StreamingRunner` configured for the candidate plan
+and managed storage, check the exported v4 runner root before starting it.
+
+```python
+report = await runner.preflight_checkpoint_async("orders-backup")
+print(report.epoch, report.next_epoch, report.verification.bytes)
+```
+
+Preflight checks retained manifest identities and verifies the files reachable
+from the same selected epoch. The immutable report has `report_version=1`,
+`runtime_config_changed`, and counts of distinct objects, bytes, partition
+indexes, and physical pages. A shared Rolling pack counts as one page file.
+Keep the root offline and stable during preflight. The check leaves the
+runner available for startup, which still validates source positioning,
+operator decoding, and sink recovery. Rust callers can use
+[`preflight_verified_checkpoint`](rust-api.md#runner-checkpoint-identity-preflight).
+
 Keep a verified copy for rollback and use a separate copy for each attempted start.
 Keep the project's plan and participant identities stable, and give the
 explicit Runner the new checkpoint directory. Isolate every connector that

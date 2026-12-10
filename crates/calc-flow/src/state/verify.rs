@@ -50,16 +50,16 @@ pub fn verify_checkpoint(root: impl AsRef<Path>) -> Result<Value> {
 
 type CreateObject<'a> = dyn FnMut(&V4Handle) -> Result<File> + 'a;
 
-pub(super) fn verify_objects<'output>(
+pub(crate) fn verify_objects<'output>(
     namespace: &Path,
     manifest: &V4Manifest,
     output: Option<&'output mut CreateObject<'output>>,
-) -> Result<VerificationStats> {
+) -> Result<CheckpointVerificationStats> {
     ObjectVerifier {
         namespace,
         epoch: manifest.epoch,
         seen: BTreeMap::new(),
-        stats: VerificationStats::default(),
+        stats: CheckpointVerificationStats::default(),
         output,
     }
     .verify(manifest)
@@ -71,24 +71,29 @@ enum Encoding {
     Native(ObjectKind),
 }
 
-#[derive(Default, Serialize)]
-pub(super) struct VerificationStats {
-    objects: usize,
-    bytes: u64,
-    partition_indexes: usize,
-    pages: usize,
+/// Integrity totals for the distinct physical files referenced by a v4 checkpoint.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CheckpointVerificationStats {
+    /// Total verified objects, including native indexes and pages.
+    pub objects: usize,
+    /// Total verified bytes, including native object headers.
+    pub bytes: u64,
+    /// Number of verified native partition indexes.
+    pub partition_indexes: usize,
+    /// Number of verified physical page objects, counting a shared pack once.
+    pub pages: usize,
 }
 
 struct ObjectVerifier<'source, 'output> {
     namespace: &'source Path,
     epoch: u64,
     seen: BTreeMap<String, (V4Handle, Encoding)>,
-    stats: VerificationStats,
+    stats: CheckpointVerificationStats,
     output: Option<&'output mut CreateObject<'output>>,
 }
 
 impl ObjectVerifier<'_, '_> {
-    fn verify(mut self, manifest: &V4Manifest) -> Result<VerificationStats> {
+    fn verify(mut self, manifest: &V4Manifest) -> Result<CheckpointVerificationStats> {
         for (owner, source) in &manifest.sources {
             if let Some(history) = &source.history {
                 self.verify_raw(owner, &history.segments)?;

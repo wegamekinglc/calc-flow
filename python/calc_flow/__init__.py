@@ -63,6 +63,8 @@ from calc_flow.pipeline import (
 )
 from calc_flow.runtime import (
     BoundedOutOfOrderness,
+    CheckpointPreflightReport,
+    CheckpointVerificationStats,
     Cursor,
     Data,
     DisabledWatermarks,
@@ -271,7 +273,9 @@ __all__ = [
     "CalcFlowError",
     "CancelledError",
     "CheckpointError",
+    "CheckpointPreflightReport",
     "CheckpointPublicationUnknownError",
+    "CheckpointVerificationStats",
     "CompileError",
     "ConfigError",
     "Cursor",

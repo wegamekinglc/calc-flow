@@ -6,15 +6,23 @@ import asyncio
 import hashlib
 import json
 import math
+import os
+import shutil
 import struct
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
 
 from calc_flow import (
     Batch,
+    CheckpointError,
+    CheckpointPreflightReport,
+    CheckpointVerificationStats,
+    ConfigError,
     Cursor,
     Data,
     Idle,
@@ -840,6 +848,164 @@ async def _checkpoint_pending(
     finally:
         assert (await job.cancel_async()).state == "cancelled"
     return sinks
+
+
+def test_preflight_verifies_window_state_before_resuming_same_runner(
+    tmp_path: Path,
+) -> None:
+    if os.name == "nt":
+        # Managed object paths can exceed MAX_PATH under pytest's temporary root.
+        absolute = str(tmp_path.resolve())
+        if absolute.startswith("\\\\"):
+            tmp_path = Path("\\\\?\\UNC\\" + absolute[2:])
+        else:
+            tmp_path = Path("\\\\?\\" + absolute)
+
+    async def exercise() -> None:
+        events = _split_events("irregular")
+        opened: list[int] = []
+        plan = _compile("symbolic")
+        root = tmp_path / "running"
+        sinks = await _checkpoint_pending(plan, events, root, opened, pause_at=2)
+        backup = tmp_path / "offline"
+        shutil.copytree(root, backup)
+        _, manifest = _manifest(backup)
+        (handle,) = [
+            block
+            for entry in manifest["operators"].values()
+            for block in entry.get("blocks", ())
+        ]
+        block_path = backup / "manifests" / handle["relative_path"]
+        block = block_path.read_bytes()
+        before = {
+            path: path.read_bytes() for path in backup.rglob("*") if path.is_file()
+        }
+        target = _runner(
+            _compile("symbolic"), _ScriptedSource(events, opened=opened), sinks, backup
+        )
+
+        report = await target.preflight_checkpoint_async(backup)
+        assert report == CheckpointPreflightReport(
+            1, 1, 2, False, CheckpointVerificationStats(1, len(block), 0, 0)
+        )
+        with pytest.raises(FrozenInstanceError):
+            report.epoch = 9
+        with pytest.raises(FrozenInstanceError):
+            report.verification.bytes = 0
+        assert {
+            path: path.read_bytes() for path in backup.rglob("*") if path.is_file()
+        } == before
+
+        block_path.write_bytes(bytes([block[0] ^ 1]) + block[1:])
+        with pytest.raises(CheckpointError, match="checksum differs"):
+            await target.preflight_checkpoint_async(backup)
+        block_path.write_bytes(block)
+        assert opened == [0]
+        assert all(not sink.tables for sink in sinks.values())
+
+        job = await target.start_async()
+        try:
+            assert (await asyncio.wait_for(job.wait_async(), timeout=30)).state == (
+                "completed"
+            )
+        finally:
+            if job.status()["state"] == "running":
+                await job.cancel_async()
+        assert opened == [0, 2]
+        expected, _ = await _complete(_compile("native"), events, tmp_path / "oracle")
+        _assert_tables_equal(
+            pa.concat_tables(next(iter(sinks.values())).tables), expected
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("manifest_bytes", "error", "message"),
+    [
+        (b"{", ConfigError, "invalid checkpoint manifest for epoch 2"),
+        (b'{"format_version":99}', ConfigError, "version 99 is unsupported"),
+    ],
+)
+def test_preflight_rejects_invalid_latest_manifest_without_fallback(
+    tmp_path: Path, manifest_bytes: bytes, error: type[Exception], message: str
+) -> None:
+    async def exercise() -> None:
+        events = _split_events("irregular")
+        opened: list[int] = []
+        sinks = await _checkpoint_pending(
+            _compile("symbolic"), events, tmp_path, opened, pause_at=2
+        )
+        manifest, _ = _manifest(tmp_path)
+        manifest.with_name("epoch-2.json").write_bytes(manifest_bytes)
+        target = _runner(
+            _compile("symbolic"),
+            _ScriptedSource(events, opened=opened),
+            sinks,
+            tmp_path,
+        )
+        with pytest.raises(error, match=message):
+            await target.preflight_checkpoint_async(tmp_path)
+        assert opened == [0]
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_preflight_retains_runner_until_operation_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def exercise() -> None:
+        events = _split_events("irregular")
+        opened: list[int] = []
+        sinks = await _checkpoint_pending(
+            _compile("symbolic"), events, tmp_path, opened, pause_at=2
+        )
+        target = _runner(
+            _compile("symbolic"),
+            _ScriptedSource(events, opened=opened),
+            sinks,
+            tmp_path,
+        )
+        native = target._inner
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def paused_check(root: str):
+            entered.set()
+            await release.wait()
+            return await native.preflight_checkpoint_async(root)
+
+        monkeypatch.setattr(
+            target,
+            "_inner",
+            SimpleNamespace(preflight_checkpoint_async=paused_check),
+        )
+        observer = asyncio.create_task(target.preflight_checkpoint_async(tmp_path))
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        try:
+            observer.cancel()
+            await asyncio.sleep(0)
+            assert not observer.done()
+            with pytest.raises(RuntimeError, match="operation is in progress"):
+                await target.start_async()
+            assert opened == [0]
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(observer, timeout=30)
+        monkeypatch.setattr(target, "_inner", native)
+        assert (await target.preflight_checkpoint_async(tmp_path)).epoch == 1
+        job = await target.start_async()
+        try:
+            assert (await asyncio.wait_for(job.wait_async(), timeout=30)).state == (
+                "completed"
+            )
+        finally:
+            if job.status()["state"] == "running":
+                await job.cancel_async()
+        assert opened == [0, 2]
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("hopping", [False, True], ids=["tumbling", "hopping"])

@@ -163,7 +163,10 @@ use crate::{
             SourceEvent as InternalSourceEvent, StreamSource as InternalStreamSource,
         },
     },
-    state::{PreparedManifestIdentity, select_runner_checkpoint},
+    state::{
+        CheckpointVerificationStats, PreparedManifestIdentity, select_runner_checkpoint,
+        v4::V4Manifest, verify_objects,
+    },
 };
 
 pub use crate::operator::rolling_metrics::{RollingCallbackMetrics, RollingMetrics};
@@ -1011,6 +1014,15 @@ pub struct CheckpointPreflightReport {
     pub runtime_config_changed: bool,
 }
 
+/// Runner identity and object integrity for the same selected v4 checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedCheckpointPreflightReport {
+    /// Selected checkpoint identity and the expected next epoch.
+    pub identity: CheckpointPreflightReport,
+    /// Verified physical objects referenced by that checkpoint.
+    pub verification: CheckpointVerificationStats,
+}
+
 /// Unstarted one-shot continuous runtime owner.
 pub struct StreamingRunner {
     plan: StreamExecutionPlan,
@@ -1220,6 +1232,46 @@ impl StreamingRunner {
         &self,
         root: impl AsRef<Path>,
     ) -> impl Future<Output = Result<CheckpointPreflightReport>> + Send + '_ {
+        self.preflight_checkpoint_with(root, |identity, _, _| Ok(identity))
+    }
+
+    /// Checks runner identity and verifies every object of the selected checkpoint.
+    ///
+    /// Pass a stable, offline v4 runner root. The method opens no connectors,
+    /// takes no storage lease, and writes no files. It checks object integrity
+    /// without decoding operator state or seeking sources. The runner remains
+    /// available for normal startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same identity errors as [`Self::preflight_checkpoint`] and
+    /// rejects missing, unreadable, or corrupt objects in the selected checkpoint.
+    ///
+    /// ```no_run
+    /// # use calc_flow::{Result, StreamingRunner};
+    /// # async fn check(runner: &StreamingRunner) -> Result<()> {
+    /// let report = runner.preflight_verified_checkpoint("orders-backup").await?;
+    /// println!("verified {} bytes", report.verification.bytes);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn preflight_verified_checkpoint(
+        &self,
+        root: impl AsRef<Path>,
+    ) -> impl Future<Output = Result<VerifiedCheckpointPreflightReport>> + Send + '_ {
+        self.preflight_checkpoint_with(root, |identity, namespace, manifest| {
+            Ok(VerifiedCheckpointPreflightReport {
+                identity,
+                verification: verify_objects(namespace, manifest, None)?,
+            })
+        })
+    }
+
+    fn preflight_checkpoint_with<T: Send + 'static>(
+        &self,
+        root: impl AsRef<Path>,
+        finish: impl FnOnce(CheckpointPreflightReport, &Path, &V4Manifest) -> Result<T> + Send + 'static,
+    ) -> impl Future<Output = Result<T>> + Send + '_ {
         let root = root.as_ref().to_path_buf();
         let identity = self.preflight_checkpoint_identity();
         let static_digests = self.preflight_static_digests();
@@ -1227,17 +1279,18 @@ impl StreamingRunner {
             let mut identity = identity?;
             identity.static_inputs = static_digests.await?;
             tokio::task::spawn_blocking(move || {
-                let manifest = select_runner_checkpoint(&root, &identity)?;
-                Ok(CheckpointPreflightReport {
+                let (namespace, manifest) = select_runner_checkpoint(&root, &identity)?;
+                let report = CheckpointPreflightReport {
                     epoch: manifest.epoch(),
                     next_epoch: manifest.next_runner_epoch()?,
                     runtime_config_changed: manifest.runtime_config_hash
                         != identity.runtime_config_hash,
-                })
+                };
+                finish(report, &namespace, &manifest)
             })
             .await
             .map_err(|_| CalcFlowError::Internal {
-                message: "checkpoint identity inspection could not complete".into(),
+                message: "checkpoint preflight could not complete".into(),
             })?
         }
     }

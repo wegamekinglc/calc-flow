@@ -813,6 +813,17 @@ impl PyContinuousStreamingRunner {
     }
 }
 
+struct PreflightRunner {
+    state: Arc<RunnerStartState>,
+    runner: Option<calc_flow::StreamingRunner>,
+}
+
+impl Drop for PreflightRunner {
+    fn drop(&mut self) {
+        *self.state.runner.lock() = self.runner.take();
+    }
+}
+
 impl PyManagedCheckpointRuntime {
     pub(crate) fn take(&self) -> PyResult<calc_flow::ManagedCheckpointRuntime> {
         self.inner.lock().take().ok_or_else(|| {
@@ -1473,6 +1484,45 @@ impl PyContinuousStreamingRunner {
                 cleanup: tokio::sync::Mutex::new(None),
                 handoff: StartResultHandoff::new(),
             }),
+        })
+    }
+
+    fn preflight_checkpoint_async<'py>(
+        &self,
+        py: Python<'py>,
+        root: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let runner = state.runner.lock().take().ok_or_else(|| {
+                PyRuntimeError::new_err("streaming runner is busy or has already been consumed")
+            })?;
+            let owner = PreflightRunner {
+                state,
+                runner: Some(runner),
+            };
+            let report = owner
+                .runner
+                .as_ref()
+                .expect("preflight owns the unstarted runner")
+                .preflight_verified_checkpoint(root)
+                .await
+                .map_err(|error| match error {
+                    calc_flow::CalcFlowError::Streaming(_) => streaming_py_err(error),
+                    _ => crate::error::to_py_err(error),
+                })?;
+            let identity = report.identity;
+            let verification = report.verification;
+            Ok((
+                1_u8,
+                identity.epoch.as_u64(),
+                identity.next_epoch.as_u64(),
+                identity.runtime_config_changed,
+                verification.objects,
+                verification.bytes,
+                verification.partition_indexes,
+                verification.pages,
+            ))
         })
     }
 
