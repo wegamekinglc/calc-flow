@@ -185,14 +185,13 @@ fn scan_cost(output: &super::super::CompiledRollingOutput, scope: usize) -> Resu
 }
 fn incremental_scan(kind: ScanKind, window: u64, scope: usize) -> Result<Option<u64>> {
     let window = usize::try_from(window).unwrap_or(usize::MAX);
-    let count = scope.min(window.saturating_add(1));
+    let count = scope.min(window);
     match kind {
         ScanKind::Argmax | ScanKind::Argmin => {
-            total([growing::<bool>(count), growing::<(u64, f64)>(count)]).map(Some)
+            // The full window expires its oldest row before either queue grows.
+            total([growing::<u64>(count), growing::<(u64, f64)>(count)]).map(Some)
         }
-        ScanKind::UniqueCount => {
-            total([growing::<u64>(scope.min(window)), bytes::hash_table(scope)]).map(Some)
-        }
+        ScanKind::UniqueCount => total([growing::<u64>(count), bytes::hash_table(scope)]).map(Some),
         _ => Ok(None),
     }
 }
