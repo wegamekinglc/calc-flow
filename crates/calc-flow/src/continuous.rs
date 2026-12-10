@@ -1244,7 +1244,7 @@ impl StreamingRunner {
     ///
     /// # Errors
     ///
-    /// Returns the same identity errors as [Self::preflight_checkpoint] and
+    /// Returns the same identity errors as [`Self::preflight_checkpoint`] and
     /// rejects missing, unreadable, or corrupt objects in the selected checkpoint.
     ///
     /// ```no_run
