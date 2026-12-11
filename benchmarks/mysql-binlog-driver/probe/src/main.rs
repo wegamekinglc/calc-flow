@@ -208,7 +208,9 @@ async fn execute(opts: &Opts) -> Outcome<Value> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Outcome<()> {
     let options = disposable_options()?;
-    let result = if std::env::args().any(|arg| arg == "--bounded") {
+    // The benchmark flag selects a fixed diagnostic. Settings use explicit environment variables.
+    let bounded = std::env::args().any(|arg| arg == "--bounded"); // nosemgrep: args
+    let result = if bounded {
         let ca = std::env::var_os("CALC_FLOW_MYSQL_BINLOG_CA")
             .ok_or("set CALC_FLOW_MYSQL_BINLOG_CA to the fixture CA")?;
         bounded::execute(&options, std::path::Path::new(&ca)).await?

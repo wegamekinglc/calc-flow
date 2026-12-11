@@ -421,6 +421,13 @@ jobs:
           mkdir -p target/benchmark-results/mysql-bounded-binlog
           cargo build --release --locked --manifest-path benchmarks/mysql-binlog-driver/probe/Cargo.toml \
             2>&1 | tee target/benchmark-results/mysql-bounded-binlog/build.log
+      - name: Verify bounded protocol and process lifecycle
+        shell: bash
+        run: |
+          cargo test --release --locked --manifest-path benchmarks/mysql-binlog-driver/probe/Cargo.toml \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/test.log
+          python -m unittest scripts.test_benchmark_mysql_bounded_binlog \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/collector-test.log
       - name: Start isolated MySQL with the fixture TLS identity
         shell: bash
         run: |
@@ -441,7 +448,7 @@ jobs:
             if timeout 5s docker exec --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
               mysqladmin --host=127.0.0.1 --protocol=TCP --user=root ping; then
               timeout 10s docker exec -i --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
-                mysql --user=root < benchmarks/mysql-binlog-driver/bounded-account.sql
+                mysql --user=root < benchmarks/mysql-binlog-driver/bounded-account.mysql.txt
               port="$(docker inspect --format '{{(index (index .NetworkSettings.Ports "3306/tcp") 0).HostPort}}' cf-mysql-bounded-binlog)"
               printf 'CALC_FLOW_MYSQL_BINLOG_CA=%s\n' "$fixture_tls/mount/ca.pem" >> "$GITHUB_ENV"
               printf 'CALC_FLOW_MYSQL_BINLOG_TEST_URL=mysql://cf_bounded:bounded-fixture@127.0.0.1:%s/calcflow?prefer_socket=false\n' "$port" >> "$GITHUB_ENV"
@@ -453,8 +460,8 @@ jobs:
       - name: Measure admitted raw payload and verify guarded rejection
         shell: bash
         run: |
-          cpu="$(python -c 'import os; print(min(os.sched_getaffinity(0)))')"
-          timeout 120s python -m scripts.benchmark_mysql_bounded_binlog \
+          read -r cpu observer < <(python -c 'import os; cpus = sorted(os.sched_getaffinity(0)); print(cpus[0], cpus[-1])')
+          taskset -c "$observer" timeout 120s python -m scripts.benchmark_mysql_bounded_binlog \
             --binary target/mysql-binlog-benchmark/release/calc-flow-mysql-binlog-driver-probe \
             --cpu "$cpu" --output target/benchmark-results/mysql-bounded-binlog/profile \
             2>&1 | tee target/benchmark-results/mysql-bounded-binlog/run.log

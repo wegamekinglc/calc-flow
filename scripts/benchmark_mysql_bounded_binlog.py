@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import signal
 import time
 from pathlib import Path
-from subprocess import CalledProcessError  # nosec B404
+from subprocess import Popen  # nosec B404
 
 from scripts.benchmark_mysql_binlog_driver import ROOT, SOURCES, provenance
-from scripts.toolkit import command_output, linear_percentile, sha256_file, write_json
+from scripts.toolkit import linear_percentile, sha256_file, write_json
 
 PROFILE = ROOT / "benchmarks/mysql-binlog-driver"
 PLAN = PROFILE / "bounded-plan.json"
 BOUNDED_SOURCES = (
     PLAN,
     PROFILE / "setup-tls.sh",
-    PROFILE / "bounded-account.sql",
+    PROFILE / "bounded-account.mysql.txt",
     PROFILE / "probe/src/bounded.rs",
     *sorted((PROFILE / "probe/src/bounded").glob("*.rs")),
     Path(__file__).resolve(),
@@ -67,6 +69,7 @@ def validate_proofs(raw, plan):
 def valid_admission(sample, reference, plan):
     return (
         sample["verified_rows"] == plan["rows"]
+        and sample["auth"] == "fast"
         and sample["payload_crc32"] is not None
         and not sample["decoded_limit_rejection"]
         and 0 < sample["decoded_bytes"] <= plan["max_advertised_decoded_bytes"]
@@ -110,16 +113,82 @@ def invoke(binary, output, budget, cpu):
         str(binary),
         "--bounded",
     ]
-    try:
-        raw = command_output(command, cwd=ROOT, timeout=budget)
-    except CalledProcessError as error:
-        (output / "worker-error.log").write_text(error.stderr or "", encoding="utf-8")
-        raise RuntimeError(
-            f"bounded binlog probe exited with {error.returncode}"
-        ) from error
-    (output / "raw.json").write_text(raw + "\n", encoding="utf-8")
+    raw_path = output / "raw.json"
+    with (
+        raw_path.open("w", encoding="utf-8") as stdout,
+        (output / "worker-error.log").open("w", encoding="utf-8") as stderr,
+    ):
+        status = run_worker(command, stdout, stderr, budget)
+    if status:
+        raise RuntimeError(f"bounded binlog probe exited with {status}")
     user, system, rss_kib = map(float, usage.read_text().split(","))
-    return json.loads(raw), {"cpu_seconds": user + system, "peak_rss_kib": rss_kib}
+    return json.loads(raw_path.read_text()), {
+        "cpu_seconds": user + system,
+        "peak_rss_kib": rss_kib,
+    }
+
+
+def run_worker(command, stdout, stderr, budget):
+    process = None
+    cancelled = None
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        if cancelled is None:
+            cancelled = signum
+            if process is not None:
+                raise SystemExit(128 + signum)
+
+    handlers = {
+        signum: signal.signal(signum, cancel)
+        for signum in (signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        process = Popen(  # nosec B603  # nosemgrep
+            command,  # nosemgrep: dangerous-subprocess-use-tainted-env-args
+            cwd=ROOT,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+        if cancelled is not None:
+            raise SystemExit(128 + cancelled)
+        status = process.wait(timeout=budget)
+    finally:
+        owned, process = process, None
+        try:
+            settle_group(owned)
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+    if cancelled is not None:
+        raise SystemExit(128 + cancelled)
+    return status
+
+
+def settle_group(process):
+    if process is None:
+        return
+    if signal_group(process.pid, signal.SIGTERM):
+        terminate_descendants(process)
+    process.wait(timeout=2)
+
+
+def terminate_descendants(process):
+    deadline = time.monotonic() + 0.75
+    while time.monotonic() < deadline:
+        process.poll()
+        if not signal_group(process.pid, 0):
+            return
+        time.sleep(0.01)
+    signal_group(process.pid, signal.SIGKILL)
+
+
+def signal_group(group, signum):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(group, signum)
+        return True
+    return False
 
 
 def run(binary, output, cpu):

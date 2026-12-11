@@ -239,6 +239,12 @@ async fn sample(
     reject: bool,
 ) -> Outcome<Value> {
     let (observed, elapsed, auth) = measure(opts, tls, &fixture.start).await?;
+    if !reject {
+        require(
+            auth == "fast",
+            "admitted benchmark replay must use cached fast authentication",
+        )?;
+    }
     require(
         observed.over_limit == reject,
         "raw probe did not apply the declared decode budget",

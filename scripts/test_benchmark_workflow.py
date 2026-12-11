@@ -155,7 +155,12 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "--require-secure-transport=ON",
             "--publish 127.0.0.1::3306",
             "CALC_FLOW_MYSQL_BINLOG_CA",
-            "bounded-account.sql",
+            "bounded-account.mysql.txt",
+            "cargo test --release --locked --manifest-path "
+            "benchmarks/mysql-binlog-driver/probe/Cargo.toml",
+            "python -m unittest scripts.test_benchmark_mysql_bounded_binlog",
+            "read -r cpu observer < <(",
+            'taskset -c "$observer" timeout',
             f"timeout {plan['outer_wall_clock_budget_seconds']}s "
             "python -m scripts.benchmark_mysql_bounded_binlog",
             "path: target/benchmark-results/mysql-bounded-binlog",
@@ -164,6 +169,18 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             self.assertIn(marker, job)
         self.assertEqual(plan["samples"], 10)
         self.assertIsNone(plan["baseline"])
+
+    def test_bounded_mysql_binlog_fixture_grants_only_the_probe_table(self):
+        fixture = ROOT / "benchmarks/mysql-binlog-driver/bounded-account.mysql.txt"
+        self.assertTrue(fixture.is_file())
+        statements = fixture.read_text(encoding="utf-8").upper()
+        self.assertIn(
+            "GRANT CREATE, DROP, INSERT, SELECT ON "
+            "CALCFLOW.CALC_FLOW_BOUNDED_BINLOG_PROBE",
+            statements,
+        )
+        self.assertNotIn("GRANT ALL", statements)
+        self.assertNotIn("PROCESS ON", statements)
 
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
