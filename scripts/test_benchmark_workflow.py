@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 import unittest
@@ -101,6 +102,38 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertLess(
             recovery.index("trap stop_monitor EXIT"),
             recovery.index("sudo fallocate"),
+        )
+
+    def test_mysql_binlog_driver_resolves_service_port_in_measurement_step(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n",
+            workflow.split("  mysql-binlog-driver:\n", 1)[1],
+            maxsplit=1,
+        )[0]
+        definition, steps = job.split("    steps:\n", 1)
+        port = "${{ job.services.mysql.ports['3306'] }}"
+        self.assertIn("          - 3306/tcp\n", definition)
+        self.assertNotIn("job.services.", definition)
+        measurement = steps.split(
+            "- name: Verify commit semantics and measure absolute driver timings", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertRegex(
+            measurement,
+            r"(?m)^        env:\n          CALC_FLOW_MYSQL_BINLOG_TEST_URL:"
+            rf" mysql://[^\n]+@127\.0\.0\.1:{re.escape(port)}/",
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['outer_wall_clock_budget_seconds']}s "
+            "python -m scripts.benchmark_mysql_binlog_driver",
+            measurement,
         )
 
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
