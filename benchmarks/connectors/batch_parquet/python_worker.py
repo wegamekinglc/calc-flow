@@ -37,9 +37,11 @@ async def write(input_path: str, target: str, start: int, stop: int) -> dict:
     program = cf.Program(
         "batch-parquet-benchmark", mode="batch", outputs={"selected": selected}
     )
-    describe_source = (
-        cf.io.csv_source if Path(input_path).suffix == ".csv" else cf.io.parquet_source
-    )
+    describe_source = {
+        ".csv": cf.io.csv_source,
+        ".ndjson": cf.io.ndjson_source,
+        ".parquet": cf.io.parquet_source,
+    }[Path(input_path).suffix]
     receipt = await program.write_async(
         {
             "orders": describe_source(

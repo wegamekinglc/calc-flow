@@ -12,7 +12,8 @@ use calc_flow::{
 };
 
 use crate::{
-    batch_csv, batch_parquet, file_connector_descriptor, file_connector_identity, options,
+    batch_csv, batch_ndjson, batch_parquet, file_connector_descriptor, file_connector_identity,
+    options,
 };
 
 pub(crate) const DEFAULT_BATCH_ROWS: usize = 8192;
@@ -23,6 +24,7 @@ pub(crate) const MAX_BYTE_LIMIT: usize = 1024 * 1024 * 1024;
 #[derive(Clone, Copy)]
 pub(crate) enum FileFormat {
     Csv,
+    Ndjson,
     Parquet,
 }
 
@@ -34,24 +36,35 @@ impl FileFormat {
             .map(|format| (format.name.as_str(), format.version.as_str()))
         {
             Some(("csv", "1")) => Ok(Self::Csv),
+            Some(("json", "1")) => Ok(Self::Ndjson),
             Some(("parquet", "1")) => Ok(Self::Parquet),
             _ => Err(invalid(
                 "format",
-                "finite file sources require csv/1 or parquet/1",
+                "finite file sources require csv/1, json/1, or parquet/1",
             )),
         }
     }
 
-    fn extension(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             Self::Csv => "csv",
+            Self::Ndjson => "json",
             Self::Parquet => "parquet",
+        }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Csv => &["csv"],
+            Self::Ndjson => &["jsonl", "ndjson"],
+            Self::Parquet => &["parquet"],
         }
     }
 
     pub(crate) fn domain(self) -> &'static [u8] {
         match self {
             Self::Csv => b"calc-flow/batch-csv/input-snapshot/v1",
+            Self::Ndjson => b"calc-flow/batch-ndjson/input-snapshot/v1",
             Self::Parquet => b"calc-flow/batch-parquet/input-snapshot/v1",
         }
     }
@@ -63,11 +76,9 @@ impl FileBatchSourceFactory {
     pub(crate) fn new() -> Self {
         let mut descriptor = file_connector_descriptor();
         descriptor.kind = ConnectorKind::Source;
-        descriptor.formats = [FileFormat::Csv, FileFormat::Parquet]
+        descriptor.formats = [FileFormat::Csv, FileFormat::Ndjson, FileFormat::Parquet]
             .into_iter()
-            .map(|format| {
-                FormatIdentity::new(format.extension(), "1").expect("fixed format identity")
-            })
+            .map(|format| FormatIdentity::new(format.name(), "1").expect("fixed format identity"))
             .collect();
         descriptor.config_schema = JsonMap::from([
             ("path".into(), "string".into()),
@@ -88,6 +99,7 @@ impl FiniteSourceFactory for FileBatchSourceFactory {
     fn validate(&self, binding: &ProjectSourceBinding) -> Result<()> {
         match FileFormat::parse(binding)? {
             FileFormat::Csv => batch_csv::validate(binding),
+            FileFormat::Ndjson => batch_ndjson::validate(binding),
             FileFormat::Parquet => batch_parquet::validate(binding),
         }
     }
@@ -99,6 +111,7 @@ impl FiniteSourceFactory for FileBatchSourceFactory {
     ) -> Result<OpenedFiniteSource> {
         match FileFormat::parse(binding)? {
             FileFormat::Csv => batch_csv::open(binding).await,
+            FileFormat::Ndjson => batch_ndjson::open(binding).await,
             FileFormat::Parquet => batch_parquet::open(binding).await,
         }
     }
@@ -193,7 +206,7 @@ impl FileStamp {
 
 pub(crate) fn snapshot_paths(
     path: &Path,
-    extension: &str,
+    format: FileFormat,
 ) -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
     let metadata = std::fs::symlink_metadata(path)?;
     let root = std::fs::canonicalize(path)?;
@@ -205,16 +218,16 @@ pub(crate) fn snapshot_paths(
             "input must be a regular file or directory",
         ));
     }
-    let files = directory_files(&root, extension)?;
+    let files = directory_files(&root, format)?;
     Ok((root, files))
 }
 
-fn directory_files(root: &Path, extension: &str) -> std::io::Result<Vec<PathBuf>> {
+fn directory_files(root: &Path, format: FileFormat) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let file = entry.path();
-        validate_directory_entry(&file, entry.file_type()?.is_file(), extension)?;
+        validate_directory_entry(&file, entry.file_type()?.is_file(), format)?;
         files.push(file);
         if files.len() > 4096 {
             return Err(std::io::Error::other(
@@ -226,18 +239,21 @@ fn directory_files(root: &Path, extension: &str) -> std::io::Result<Vec<PathBuf>
     Ok(files)
 }
 
-fn validate_directory_entry(file: &Path, regular: bool, extension: &str) -> std::io::Result<()> {
+fn validate_directory_entry(file: &Path, regular: bool, format: FileFormat) -> std::io::Result<()> {
     if !regular {
         return Err(std::io::Error::other(
             "input directory entries must be regular files",
         ));
     }
-    if !file
-        .extension()
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(extension))
-    {
+    if !file.extension().is_some_and(|suffix| {
+        format
+            .extensions()
+            .iter()
+            .any(|accepted| suffix.eq_ignore_ascii_case(accepted))
+    }) {
         return Err(std::io::Error::other(format!(
-            "input directory contains a non-{extension} file"
+            "input directory contains a file outside the {} format",
+            format.name()
         )));
     }
     Ok(())
@@ -246,8 +262,7 @@ fn validate_directory_entry(file: &Path, regular: bool, extension: &str) -> std:
 pub(crate) fn source_identity(binding: &ProjectSourceBinding) -> Result<(PathBuf, String)> {
     let format = FileFormat::parse(binding)?;
     let path = binding_path(&binding.options)?;
-    let (root, paths) =
-        snapshot_paths(&path, format.extension()).map_err(|error| failure("open", error))?;
+    let (root, paths) = snapshot_paths(&path, format).map_err(|error| failure("open", error))?;
     let stamps = paths
         .iter()
         .map(|path| FileStamp::at(path).map_err(|error| failure("open", error)))

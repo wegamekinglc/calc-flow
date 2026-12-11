@@ -63,6 +63,8 @@ mod batch_csv;
 #[cfg(feature = "file")]
 mod batch_file;
 #[cfg(feature = "file")]
+mod batch_ndjson;
+#[cfg(feature = "file")]
 mod batch_parquet;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;

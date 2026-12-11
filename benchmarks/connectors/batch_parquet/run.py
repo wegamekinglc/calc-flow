@@ -132,6 +132,34 @@ def csv_expected(path: Path) -> list[tuple[int, float]]:
         ]
 
 
+def ndjson_fixture(path: Path) -> None:
+    """Generate wide JSON records with escaped and multibyte string content."""
+    payload = "x" * (PAYLOAD_BYTES - 6) + ',"\n文'
+    with path.open("w", encoding="utf-8", newline="\n") as output:
+        for row in range(ROWS):
+            quantity = row % 4
+            record = {
+                "id": row,
+                "quantity": None if quantity == 2 else quantity,
+                "price": row / 4,
+                "payload": payload,
+            }
+            output.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+            output.write("\n")
+
+
+def ndjson_expected(path: Path) -> list[tuple[int, float]]:
+    with path.open(encoding="utf-8") as source:
+        records = (json.loads(line) for line in source)
+        return [
+            (row["id"], row["price"])
+            for row in records
+            if START <= row["id"] < STOP
+            and row["quantity"] is not None
+            and row["quantity"] > 2
+        ]
+
+
 def expected_rows() -> list[tuple[int, float]]:
     return [(row, row / 4) for row in range(START, STOP) if row % 4 == 3]
 
@@ -497,11 +525,15 @@ def new_report(measurement, native, python_identity, source_path, binary_hash):
                 if python_identity is None
                 else "absolute Python public API, no version comparison"
             ),
-            "verification": (
-                "Python CSV oracle and independent PyArrow schema and row readback"
-                if input_format == "csv"
-                else "independent PyArrow schema and ordered row readback"
-            ),
+            "verification": {
+                "parquet": "independent PyArrow schema and ordered row readback",
+                "csv": (
+                    "Python CSV oracle and independent PyArrow schema and row readback"
+                ),
+                "ndjson": (
+                    "Python JSON oracle and independent PyArrow schema and row readback"
+                ),
+            }[input_format],
         },
         "environment": {
             "host": platform.uname()._asdict(),
@@ -542,12 +574,17 @@ def verify_identity(measurement, package, native, source, report):
 
 
 def prepare_fixture(measurement: Measurement) -> None:
-    if measurement.input_path.suffix == ".csv":
-        csv_fixture(measurement.input_path)
-        if csv_expected(measurement.input_path) != measurement.expected:
-            raise ValueError("independent CSV oracle differs from fixture formula")
-    else:
-        fixture(measurement.input_path)
+    input_format = measurement.input_path.suffix[1:]
+    generate, oracle = {
+        "parquet": (fixture, None),
+        "csv": (csv_fixture, csv_expected),
+        "ndjson": (ndjson_fixture, ndjson_expected),
+    }[input_format]
+    generate(measurement.input_path)
+    if oracle is not None and oracle(measurement.input_path) != measurement.expected:
+        raise ValueError(
+            f"independent {input_format} oracle differs from fixture formula"
+        )
 
 
 def run(
@@ -598,7 +635,9 @@ def main() -> None:
         "--python", type=Path, help="measure the installed Python public API"
     )
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--input-format", choices=("parquet", "csv"), default="parquet")
+    parser.add_argument(
+        "--input-format", choices=("parquet", "csv", "ndjson"), default="parquet"
+    )
     parser.add_argument("--cpus", default=str(min(os.sched_getaffinity(0))))
     args = parser.parse_args()
     run(

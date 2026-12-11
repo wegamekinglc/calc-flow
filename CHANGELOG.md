@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Bind newline-delimited JSON files to batch programs. The Rust
+  scanner validates the declared fields in each bounded line and sends only
+  projected values to Arrow conversion. Collect Arrow tables from NDJSON
+  or publish them to Parquet. See
+  [Batch NDJSON](docs/table-engine/connectors/file.md#batch-ndjson).
+
 - 2026-12-12: Bind local CSV sources to batch programs. The Rust reader keeps
   complete CSV records together across bounded chunks and converts only the
   columns used by the query. Collect Arrow tables or publish a Parquet

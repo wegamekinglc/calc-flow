@@ -193,8 +193,8 @@ struct ParquetTable {
 
 impl ParquetTable {
     fn open(options: SourceOptions) -> Result<(Self, String)> {
-        let (root, paths) =
-            snapshot_paths(&options.path, "parquet").map_err(|error| failure("open", error))?;
+        let (root, paths) = snapshot_paths(&options.path, FileFormat::Parquet)
+            .map_err(|error| failure("open", error))?;
         let mut files = Vec::with_capacity(paths.len());
         let mut metadata_bytes = 0usize;
         for path in paths {

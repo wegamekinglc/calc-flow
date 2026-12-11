@@ -12,7 +12,16 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
-file = ["dep:csv-core", "dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
+file = [
+    "dep:csv-core",
+    "dep:datafusion",
+    "dep:futures-util",
+    "dep:parquet",
+    "dep:serde",
+    "dep:sha2",
+    "dep:tempfile",
+    "serde_json/raw_value",
+]
 kafka = [
     "dep:hex",
     "dep:prost",
