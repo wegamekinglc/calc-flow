@@ -56,5 +56,9 @@ and observer CPU 24.
 | Worker CPU           | 0.01 s            |
 | Worker peak RSS      | 66.27 MiB         |
 
+The report identifies the measured checkout `4f5821f4` and its executable
+hash. The retained MySQL text fixture keeps the original measured bytes and
+SHA-256.
+
 [Raw process samples and provenance](evidence/native-release.json) ·
-[SQL fixture](evidence/fixture.sql) · [Independent SQL results](evidence/oracle.tsv)
+[SQL fixture](evidence/fixture.mysql.txt) · [Independent SQL results](evidence/oracle.tsv)

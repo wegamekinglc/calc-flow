@@ -534,6 +534,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn('--cpus "$MYSQL_ENGINE_CPU"', connector)
         self.assertIn("benchmark-batch-mysql-${{ github.run_id }}", connector)
         self.assertIn("target/mysql-benchmark/**/*.tsv", connector)
+        self.assertIn("target/mysql-benchmark/**/*.mysql.txt", connector)
 
     def test_batch_parquet_profiles_are_measured_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

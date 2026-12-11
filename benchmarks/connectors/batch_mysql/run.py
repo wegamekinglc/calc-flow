@@ -20,35 +20,39 @@ BUDGET_SECONDS = 600
 SAMPLES = 10
 ROWS = 16_384
 PAYLOAD_BYTES = 896
-TABLE = "calc_flow_mysql_finite_benchmark"
 SCHEMA = pa.schema(
     [
         pa.field("id", pa.uint64(), nullable=False),
         pa.field("price", pa.float64(), nullable=False),
     ]
 )
-CREATE_SQL = f"""
-CREATE TABLE {TABLE} (
+CREATE_SQL = """
+CREATE TABLE calc_flow_mysql_finite_benchmark (
     id BIGINT UNSIGNED PRIMARY KEY,
     quantity BIGINT NULL,
     price DOUBLE NOT NULL,
     payload VARCHAR(1024) NOT NULL
 ) ENGINE=InnoDB
 """
-INSERT_SQL = f"""
-SET SESSION cte_max_recursion_depth = {ROWS};
-INSERT INTO {TABLE} (id, quantity, price, payload)
+INSERT_SQL = """
+SET SESSION cte_max_recursion_depth = 16384;
+INSERT INTO calc_flow_mysql_finite_benchmark (id, quantity, price, payload)
 WITH RECURSIVE fixture (id) AS (
-    SELECT 0 UNION ALL SELECT id + 1 FROM fixture WHERE id + 1 < {ROWS}
+    SELECT 0 UNION ALL SELECT id + 1 FROM fixture WHERE id + 1 < 16384
 )
 SELECT id, IF(MOD(id, 4) = 2, NULL, MOD(id, 4)), id / 4.0,
-       REPEAT('x', {PAYLOAD_BYTES})
+       REPEAT('x', 896)
 FROM fixture
 """
-ORACLE_SQL = f"""
-SELECT id, price FROM {TABLE}
+ORACLE_SQL = """
+SELECT id, price FROM calc_flow_mysql_finite_benchmark
 WHERE id >= 8192 AND id < 12288 AND quantity > 2 ORDER BY id
 """
+FIXTURE_SIZES_SQL = """
+SELECT COUNT(*), SUM(OCTET_LENGTH(payload)) FROM calc_flow_mysql_finite_benchmark
+"""
+DROP_SQL = "DROP TABLE calc_flow_mysql_finite_benchmark"
+FIXTURE_FILENAME = "fixture.mysql.txt"
 SOURCE_PATHS = (
     "Cargo.lock",
     "crates/calc-flow-connectors/Cargo.toml",
@@ -108,9 +112,7 @@ class MySqlCli:
 
 
 def independent_oracle(client: MySqlCli, output: Path, deadline: float) -> pa.Table:
-    sizes = client.execute(
-        f"SELECT COUNT(*), SUM(OCTET_LENGTH(payload)) FROM {TABLE}", deadline
-    )
+    sizes = client.execute(FIXTURE_SIZES_SQL, deadline)
     if sizes != f"{ROWS}\t{ROWS * PAYLOAD_BYTES}":
         raise ValueError(
             "MySQL fixture differs from the declared row and payload sizes"
@@ -229,6 +231,14 @@ def verify_identity(binary: Path, environment: dict) -> None:
         raise ValueError("MySQL benchmark sources changed during the run")
 
 
+def record_fixture(path: Path) -> None:
+    with path.open("w", encoding="utf-8") as artifact:
+        artifact.write(CREATE_SQL)
+        artifact.write(";\n")
+        artifact.write(INSERT_SQL)
+        artifact.write(";\n")
+
+
 def measure(
     client: MySqlCli,
     binary: Path,
@@ -242,14 +252,14 @@ def measure(
     report["mysql_client"] = command_output(
         (client.argv[0], "--version"), timeout=remaining(work_deadline)
     )
-    (output / "fixture.sql").write_text(
-        CREATE_SQL + ";\n" + INSERT_SQL + ";\n", encoding="utf-8"
-    )
+    fixture = output / FIXTURE_FILENAME
+    record_fixture(fixture)
+    # CREATE fails for an existing table. Cleanup only owns a successful creation.
     client.execute(CREATE_SQL, work_deadline)
     try:
         client.execute(INSERT_SQL, work_deadline)
         expected = independent_oracle(client, output, work_deadline)
-        report["fixture_sha256"] = sha256_file(output / "fixture.sql")
+        report["fixture_sha256"] = sha256_file(fixture)
         report["oracle_sha256"] = sha256_file(output / "oracle.tsv")
         report["warmup"] = sample(
             binary, cpus, output / "warmup", expected, work_deadline
@@ -270,7 +280,7 @@ def measure(
             )
         }
     finally:
-        client.execute(f"DROP TABLE {TABLE}", deadline)
+        client.execute(DROP_SQL, deadline)
 
 
 def main() -> None:

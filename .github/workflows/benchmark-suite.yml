@@ -611,7 +611,7 @@ jobs:
             target/mysql-benchmark/**/*.json
             target/mysql-benchmark/**/*.log
             target/mysql-benchmark/**/*.csv
-            target/mysql-benchmark/**/*.sql
+            target/mysql-benchmark/**/*.mysql.txt
             target/mysql-benchmark/**/*.tsv
             target/mysql-benchmark/**/*.arrow
           if-no-files-found: error

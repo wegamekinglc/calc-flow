@@ -73,10 +73,10 @@ fn write_arrow(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The only argument is a fresh result file in the observer's output directory.
-    let output = std::env::args_os()
+    let output = std::env::args_os() // nosemgrep
         .nth(1)
         .map(PathBuf::from)
-        .ok_or("missing result path")?; // nosemgrep
+        .ok_or("missing result path")?;
     let started = Instant::now();
     let batch = collect().await?;
     let elapsed = started.elapsed().as_secs_f64();
