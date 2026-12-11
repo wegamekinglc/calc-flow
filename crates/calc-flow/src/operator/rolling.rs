@@ -4434,14 +4434,16 @@ fn compute_output_value(
     })
 }
 
+/// Track only missing positions for the valid count so fully valid windows
+/// do not allocate or update a separate validity ring.
 #[derive(Clone, Debug)]
 struct FloatRowsExtrema {
     window: usize,
     descending: bool,
     position: u64,
-    recent_valid: VecDeque<bool>,
+    retained_rows: usize,
+    missing: VecDeque<u64>,
     candidates: VecDeque<(u64, f64)>,
-    valid_count: u64,
 }
 
 impl FloatRowsExtrema {
@@ -4450,17 +4452,30 @@ impl FloatRowsExtrema {
             window,
             descending,
             position: 0,
-            recent_valid: VecDeque::new(),
+            retained_rows: 0,
+            missing: VecDeque::new(),
             candidates: VecDeque::new(),
-            valid_count: 0,
         }
     }
 
     fn advance(&mut self, index: u64, sample: Option<f64>) {
         self.position = index;
-        self.recent_valid.push_back(sample.is_some());
+        if self.retained_rows == self.window {
+            let leaving = index - u64::try_from(self.window).unwrap_or(u64::MAX);
+            if self.missing.front() == Some(&leaving) {
+                self.missing.pop_front();
+            }
+            if self
+                .candidates
+                .front()
+                .is_some_and(|(position, _)| *position == leaving)
+            {
+                self.candidates.pop_front();
+            }
+        } else {
+            self.retained_rows += 1;
+        }
         if let Some(sample) = sample {
-            self.valid_count += 1;
             while self.candidates.back().is_some_and(|(_, previous)| {
                 if self.descending {
                     *previous < sample
@@ -4471,19 +4486,8 @@ impl FloatRowsExtrema {
                 self.candidates.pop_back();
             }
             self.candidates.push_back((index, sample));
-        }
-        if self.recent_valid.len() > self.window {
-            if self.recent_valid.pop_front() == Some(true) {
-                self.valid_count -= 1;
-            }
-            let leaving = index - u64::try_from(self.window).unwrap_or(u64::MAX);
-            if self
-                .candidates
-                .front()
-                .is_some_and(|(position, _)| *position == leaving)
-            {
-                self.candidates.pop_front();
-            }
+        } else {
+            self.missing.push_back(index);
         }
     }
 
@@ -4493,10 +4497,14 @@ impl FloatRowsExtrema {
             .map(|(position, _)| self.position - position)
     }
 
+    fn valid_count(&self) -> u64 {
+        u64::try_from(self.retained_rows - self.missing.len()).expect("allocated rows fit u64")
+    }
+
     fn heap_bytes(&self) -> usize {
-        self.recent_valid
+        self.missing
             .capacity()
-            .saturating_mul(size_of::<bool>())
+            .saturating_mul(size_of::<u64>())
             .saturating_add(
                 self.candidates
                     .capacity()
@@ -4639,7 +4647,7 @@ impl IncrementalScanState {
         match self {
             Self::Extrema { state, min_periods } => {
                 state.advance(u64::try_from(index).ok()?, sample);
-                if state.valid_count < *min_periods {
+                if state.valid_count() < *min_periods {
                     None
                 } else {
                     state.age()

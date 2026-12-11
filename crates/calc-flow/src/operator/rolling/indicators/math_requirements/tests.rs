@@ -25,7 +25,7 @@ fn operator() -> RollingOperator {
             {"kind":"rsi","primitive_version":1,"input":"price","output":"rsi","period":2},
             {"kind":"lag","primitive_version":1,"input":"label","output":"lag","periods":1},
             {"kind":"min","primitive_version":1,"input":"label","output":"minimum","frame":{"kind":"rows","size":128},"min_periods":1},
-            {"kind":"argmax","primitive_version":1,"input":"price","output":"argmax","frame":{"kind":"rows","size":128},"min_periods":1},
+            {"kind":"argmax","primitive_version":1,"input":"price","output":"argmax","frame":{"kind":"rows","size":257},"min_periods":1},
             {"kind":"unique_count","primitive_version":1,"input":"price","output":"unique_price","frame":{"kind":"rows","size":128},"min_periods":1},
             {"kind":"unique_count","primitive_version":1,"input":"label","output":"unique_label","frame":{"kind":"duration","micros":128},"min_periods":1}
         ],
@@ -86,8 +86,11 @@ fn state(
 #[test]
 fn math_quote_covers_real_cells_with_scans_strings_and_old_histories() {
     let operator = operator();
-    for (entities, prior_count, count) in [(1, 0, 129), (1, 17, 65), (17, 17, 129)] {
-        let closing = rows(prior_count, count, entities);
+    for (entities, prior_count, count) in [(1, 0, 129), (1, 17, 65), (17, 17, 129), (1, 0, 514)] {
+        let mut closing = rows(prior_count, count, entities);
+        if count == 514 {
+            check_argmax_scan_quote(&operator.compiled, &mut closing);
+        }
         let prior = rows(0, prior_count, entities);
         let source = state(&operator, &closing, &prior);
         let mut quote = 0;
@@ -129,6 +132,36 @@ fn math_quote_covers_real_cells_with_scans_strings_and_old_histories() {
         );
         assert_eq!(source.buffer.len(), closing.len());
     }
+}
+
+fn check_argmax_scan_quote(compiled: &CompiledRollingSpec, closing: &mut [BufferedRow]) {
+    const WINDOW: usize = 257;
+    let output = compiled
+        .outputs
+        .iter()
+        .find(|output| {
+            matches!(output.evaluation, CompiledEvaluation::Scan(scan) if scan.kind == ScanKind::Argmax)
+        })
+        .unwrap();
+    for (index, row) in closing.iter_mut().enumerate() {
+        row.values[output.input_index] = ScalarValue::Float64((index >= WINDOW).then_some(1.0));
+    }
+    let (quote, _) = scan_cost(output, closing.len()).unwrap();
+    let observed = allocation_counter::measure(|| {
+        let mut scan = IncrementalScanState::new(ScanKind::Argmax, WINDOW, 1).unwrap();
+        for (index, row) in closing.iter().enumerate() {
+            let result = scan.advance(index, &row.values[output.input_index]);
+            let expected = index
+                .checked_sub(WINDOW)
+                .map(|age| u64::try_from(age).unwrap());
+            assert_eq!(result, ScalarValue::UInt64(expected));
+        }
+    });
+    assert!(
+        observed.bytes_max <= quote,
+        "argmax queue peak={}, quote={quote}",
+        observed.bytes_max
+    );
 }
 
 #[test]
