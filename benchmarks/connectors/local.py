@@ -176,6 +176,24 @@ def emit_parquet(root):
     sys.stdout.flush()
 
 
+def wait_for_risingwave_ports():
+    # single_node fixes its internal ports even when the SQL listener is dynamic.
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            for port in (5688, 5690, 5691, 6660):
+                with socket.socket() as listener:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    listener.bind(("127.0.0.1", port))
+            return
+        except OSError as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"RisingWave internal port {port} unavailable: {error}"
+                ) from error
+            time.sleep(0.25)
+
+
 def risingwave_adapter(binary, scenario, endpoint, rows):
     import psycopg
 
@@ -409,6 +427,8 @@ def run(args, output, engines, scenario, versions, budgets):
                 directory = output / engine
                 directory.mkdir()
                 try:
+                    if engine == "risingwave":
+                        wait_for_risingwave_ports()
                     with contextlib.ExitStack() as stack:
                         endpoint = stack.enter_context(
                             endpoint_for(args, fixture_path, directory, parquet)
