@@ -75,3 +75,15 @@ The paired verified-drain changes were −0.02% and +5.65%, with intervals of
 [Raw samples](evidence/native-python-release.json) ·
 [Installed Python package and native module hashes](evidence/native-python-release-source-sha256.json) ·
 [Measurement host CPU data](evidence/native-python-release-host-cpu.json)
+
+## Complexity-gate follow-up
+
+A second optimized run used the same native extension with the revised Python
+helpers overlaid. All 40 workers verified the same 4,096 rows per run with
+exactly-once delivery. Median verified drain was 297.98 ms for explicit
+projects and 304.98 ms for logical bindings. The paired intervals were
+[−7.34%, +17.18%] and [−15.08%, +14.12%], so the latency verdict remains
+inconclusive at the 5% regression threshold.
+
+[Raw follow-up samples](evidence/complexity-followup-release.json) ·
+[Follow-up Python package and native module hashes](evidence/complexity-followup-source-sha256.json)

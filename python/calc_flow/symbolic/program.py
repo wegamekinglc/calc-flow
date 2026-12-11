@@ -1066,11 +1066,8 @@ class Program:
                     self,
                     selected_runtime,
                     selected_mode,
-                    sources,
-                    sinks,
-                    checkpoint_directory,
-                    allowed_lateness_micros,
-                    late_policy,
+                    (sources, sinks),
+                    (checkpoint_directory, allowed_lateness_micros, late_policy),
                 )
             )
         if checkpoint_directory is not None:
@@ -1090,12 +1087,14 @@ def _connector_project_document(
     program: Program,
     runtime: Runtime,
     mode: CompileMode,
-    sources: Mapping[str, ParquetSource | NativeStreamSource] | None,
-    sinks: Mapping[str, ParquetSink | NativeStreamSink] | None,
-    checkpoint_directory: str | os.PathLike[str] | None,
-    allowed_lateness_micros: int,
-    late_policy: LatePolicy,
+    connectors: tuple[
+        Mapping[str, ParquetSource | NativeStreamSource] | None,
+        Mapping[str, ParquetSink | NativeStreamSink] | None,
+    ],
+    stream_options: tuple[str | os.PathLike[str] | None, int, LatePolicy],
 ) -> dict[str, Any]:
+    sources, sinks = connectors
+    checkpoint_directory, allowed_lateness_micros, late_policy = stream_options
     if mode == "stream":
         if sources is None or sinks is None or checkpoint_directory is None:
             raise ValueError(
@@ -1107,11 +1106,12 @@ def _connector_project_document(
         return _stream_connector_document(
             program,
             runtime,
-            cast("Mapping[str, NativeStreamSource]", sources),
-            cast("Mapping[str, NativeStreamSink]", sinks),
+            (
+                cast("Mapping[str, NativeStreamSource]", sources),
+                cast("Mapping[str, NativeStreamSink]", sinks),
+            ),
             checkpoint_directory,
-            allowed_lateness_micros=allowed_lateness_micros,
-            late_policy=late_policy,
+            (allowed_lateness_micros, late_policy),
         )
     if checkpoint_directory is not None:
         raise ValueError("checkpoint_directory requires stream connector bindings")

@@ -61,13 +61,12 @@ def _json_mapping(value: Mapping[str, Any], label: str) -> dict[str, Any]:
 
 
 def _definition(
-    name: str,
-    version: str,
-    provider: str,
+    connector: tuple[str, str, str],
     format: tuple[str, str] | None,
     options: Mapping[str, Any] | None,
     secrets: Mapping[str, Mapping[str, str]] | None,
 ) -> dict[str, Any]:
+    name, version, provider = connector
     result = {
         "connector": {
             "name": _nonempty(name, "name"),
@@ -89,7 +88,7 @@ def _definition(
     return result
 
 
-def stream_source(
+def stream_source(  # noqa: PLR0913 — preserve independent source declaration fields
     name: str,
     version: str,
     /,
@@ -108,7 +107,7 @@ def stream_source(
     """
     from calc_flow.pipeline import _canonical
 
-    result = _definition(name, version, provider, format, options, secrets)
+    result = _definition((name, version, provider), format, options, secrets)
     result["watermark"] = (
         {"policy": "disabled"}
         if watermark is None
@@ -117,7 +116,7 @@ def stream_source(
     return NativeStreamSource(_canonical(result))
 
 
-def stream_sink(
+def stream_sink(  # noqa: PLR0913 — preserve independent sink declaration fields
     name: str,
     version: str,
     /,
@@ -131,7 +130,7 @@ def stream_sink(
     """Declare a registered stream sink and its requested delivery."""
     from calc_flow.pipeline import DeliveryGuarantee, _canonical
 
-    result = _definition(name, version, provider, format, options, secrets)
+    result = _definition((name, version, provider), format, options, secrets)
     result["delivery"] = DeliveryGuarantee(delivery).value
     return NativeStreamSink(_canonical(result))
 
@@ -162,12 +161,9 @@ def _source_entries(
 def _stream_connector_document(
     program: Program,
     runtime: Runtime,
-    sources: Mapping[str, NativeStreamSource],
-    sinks: Mapping[str, NativeStreamSink],
+    connectors: tuple[Mapping[str, NativeStreamSource], Mapping[str, NativeStreamSink]],
     checkpoint_directory: str | os.PathLike[str],
-    *,
-    allowed_lateness_micros: int = 0,
-    late_policy: LatePolicy = "error",
+    lateness: tuple[int, LatePolicy] = (0, "error"),
 ) -> dict[str, Any]:
     from calc_flow.compute import _check_input_names
     from calc_flow.symbolic.expr import TableExpr
@@ -175,6 +171,8 @@ def _stream_connector_document(
     from calc_flow.symbolic.lower.bindings import _BatchBindings
     from calc_flow.symbolic.program import _node_name
 
+    sources, sinks = connectors
+    allowed_lateness_micros, late_policy = lateness
     path = os.fspath(checkpoint_directory)
     if not isinstance(path, str) or not path:
         raise ValueError("checkpoint_directory must be a nonempty text path")
@@ -219,7 +217,7 @@ def _compile_connector_job(
 
     return runtime.compile_stream_project(
         _canonical(
-            _stream_connector_document(program, runtime, sources, sinks, directory)
+            _stream_connector_document(program, runtime, (sources, sinks), directory)
         )
     )
 

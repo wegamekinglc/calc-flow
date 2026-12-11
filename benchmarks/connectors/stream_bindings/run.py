@@ -161,12 +161,12 @@ def readback(target: Path) -> list[Path]:
 
 async def _first_publication(
     process: asyncio.subprocess.Process,
-    target: Path,
     run: Path,
     arm: str,
     started: float,
     deadline: float,
 ) -> float:
+    target = run / "published" / "selected"
     first = None
     while time.monotonic() < deadline:
         if first is None and next(target.glob("epoch=*/part-*.parquet"), None):
@@ -210,7 +210,6 @@ async def _invoke_worker(
         try:
             first = await _first_publication(
                 process,
-                run / "published" / "selected",
                 run,
                 arm,
                 start,
