@@ -121,6 +121,74 @@ jobs:
           scripts.test_verify_symbolic_milestone_perf
           scripts.test_write_criterion_provenance
 
+  kafka-ready:
+    name: Kafka ready-message batching
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      kafka:
+        image: mirror.gcr.io/apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare broker topic and independent client
+        shell: bash
+        env:
+          KAFKA_BENCH_CONTAINER: ${{ job.services.kafka.id }}
+        run: |
+          mkdir -p target/kafka-ready-benchmark
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
+          KAFKA_BENCH_TOPIC="cf-kafka-ready-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for retry in {1..15}; do
+            if timeout 10s docker exec "$KAFKA_BENCH_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:9092 --create --if-not-exists \
+              --topic "$KAFKA_BENCH_TOPIC" --partitions 2 --replication-factor 1; then
+              printf 'KAFKA_BENCH_TOPIC=%s\n' "$KAFKA_BENCH_TOPIC" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Build optimized Kafka ready-message worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-ready-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --features kafka \
+            --example kafka_ready_benchmark \
+            2>&1 | tee target/kafka-ready-benchmark/build.log
+      - name: Compare ready batches with independent Kafka readback
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer" python -m benchmarks.connectors.kafka_ready.run \
+            --binary target/kafka-ready-build/release/examples/kafka_ready_benchmark \
+            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_BENCH_TOPIC" \
+            --cpu "$engine" --output target/kafka-ready-benchmark/profile \
+            2>&1 | tee target/kafka-ready-benchmark/run.log
+      - name: Retain raw Kafka ready-message measurements
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-ready-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/kafka-ready-benchmark/**/*.json
+            target/kafka-ready-benchmark/**/*.log
+            target/kafka-ready-benchmark/**/*.csv
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: Release benchmark wheel (${{ matrix.side }})
     needs: prepare
@@ -388,6 +456,58 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  stream-parquet-parts:
+    name: Streaming Parquet part grouping
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare locked observer
+        run: |
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+      - name: Build worker and compare committed output
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          mkdir -p target/stream-part-evidence
+          cargo build --release --locked -p calc-flow-connectors \
+            --example stream_parquet_parts_benchmark 2>&1 | tee target/stream-part-evidence/build.log
+          mapfile -t cpus < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep="\n")')
+          taskset -c "${cpus[1]}" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.stream_parquet_parts.run \
+            --binary target/release/examples/stream_parquet_parts_benchmark \
+            --output target/stream-part-evidence/profile \
+            --engine-cpu "${cpus[0]}" 2>&1 | tee target/stream-part-evidence/run.log
+          {
+            echo '### Streaming Parquet part grouping'
+            echo '```json'
+            cat target/stream-part-evidence/run.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain verified results and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-stream-parquet-parts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/stream-part-evidence/**/*.json
+            target/stream-part-evidence/**/*.csv
+            target/stream-part-evidence/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
   summary:
     name: Complete benchmark tables and regression gate
     if: always()
@@ -426,73 +546,5 @@ jobs:
         with:
           name: benchmark-complete-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/benchmark-summary
-          if-no-files-found: error
-          retention-days: 30
-
-  kafka-ready:
-    name: Kafka ready-message batching
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    services:
-      kafka:
-        image: mirror.gcr.io/apache/kafka:3.9.0
-        ports:
-          - 9092:9092
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.head }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version-file: .python-version
-      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-      - name: Prepare broker topic and independent client
-        shell: bash
-        env:
-          KAFKA_BENCH_CONTAINER: ${{ job.services.kafka.id }}
-        run: |
-          mkdir -p target/kafka-ready-benchmark
-          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
-          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
-          KAFKA_BENCH_TOPIC="cf-kafka-ready-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          for retry in {1..15}; do
-            if timeout 10s docker exec "$KAFKA_BENCH_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
-              --bootstrap-server localhost:9092 --create --if-not-exists \
-              --topic "$KAFKA_BENCH_TOPIC" --partitions 2 --replication-factor 1; then
-              printf 'KAFKA_BENCH_TOPIC=%s\n' "$KAFKA_BENCH_TOPIC" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            sleep 2
-          done
-          exit 1
-      - name: Build optimized Kafka ready-message worker
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: target/kafka-ready-build
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          cargo build --release --locked -p calc-flow-connectors --features kafka \
-            --example kafka_ready_benchmark \
-            2>&1 | tee target/kafka-ready-benchmark/build.log
-      - name: Compare ready batches with independent Kafka readback
-        shell: bash
-        run: |
-          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
-          taskset -c "$observer" python -m benchmarks.connectors.kafka_ready.run \
-            --binary target/kafka-ready-build/release/examples/kafka_ready_benchmark \
-            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_BENCH_TOPIC" \
-            --cpu "$engine" --output target/kafka-ready-benchmark/profile \
-            2>&1 | tee target/kafka-ready-benchmark/run.log
-      - name: Retain raw Kafka ready-message measurements
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: benchmark-kafka-ready-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            target/kafka-ready-benchmark/**/*.json
-            target/kafka-ready-benchmark/**/*.log
-            target/kafka-ready-benchmark/**/*.csv
           if-no-files-found: error
           retention-days: 30

@@ -10,22 +10,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
-    def test_kafka_ready_batching_is_scheduled(self):
-        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
-            encoding="utf-8"
-        )
-        job = workflow.split("  kafka-ready:\n", 1)[1]
-        for text in (
-            "needs: prepare",
-            "ref: ${{ needs.prepare.outputs.head }}",
-            "apache/kafka:3.9.0",
-            "--partitions 2",
-            "kafka_ready_benchmark",
-            "benchmarks.connectors.kafka_ready.run",
-            "if: always()",
-        ):
-            self.assertIn(text, job)
-
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"
@@ -211,6 +195,22 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "  sql-datafusion-matrix:\n", 1
         )[0]
         self.assertIn("--warmups 2", paired)
+
+    def test_kafka_ready_batching_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  kafka-ready:\n", 1)[1]
+        for text in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "apache/kafka:3.9.0",
+            "--partitions 2",
+            "kafka_ready_benchmark",
+            "benchmarks.connectors.kafka_ready.run",
+            "if: always()",
+        ):
+            self.assertIn(text, job)
 
     def test_complete_suite_runs_twice_daily_outside_regular_ci(self):
         linux = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
@@ -398,6 +398,19 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             [line.strip() for line in schedule.splitlines() if "cron:" in line],
             ['- cron: "0 22 * * *"', '- cron: "0 10 * * *"'],
         )
+
+    def test_scheduled_stream_parquet_parts_preserves_external_evidence(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = suite.split("  stream-parquet-parts:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("needs.prepare.outputs.head", job)
+        self.assertIn("--example stream_parquet_parts_benchmark", job)
+        self.assertIn("-m benchmarks.connectors.stream_parquet_parts.run", job)
+        self.assertIn("if: always()", job)
+        self.assertIn("benchmark-stream-parquet-parts-", job)
+        self.assertIn("target/stream-part-evidence/**/*.json", job)
 
     def test_final_tables_and_artifacts_are_emitted_on_failure(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
