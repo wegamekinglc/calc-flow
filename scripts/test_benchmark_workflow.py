@@ -10,6 +10,22 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_kafka_ready_batching_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  kafka-ready:\n", 1)[1]
+        for text in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "apache/kafka:3.9.0",
+            "--partitions 2",
+            "kafka_ready_benchmark",
+            "benchmarks.connectors.kafka_ready.run",
+            "if: always()",
+        ):
+            self.assertIn(text, job)
+
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"
