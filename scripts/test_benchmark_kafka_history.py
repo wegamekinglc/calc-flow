@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,8 +27,10 @@ class KafkaHistoryBenchmarkTests(unittest.TestCase):
         ):
             process = popen.return_value.__enter__.return_value
             process.pid = 451
-            process.communicate.side_effect = subprocess.TimeoutExpired(["worker"], 15)
-            with self.assertRaises(subprocess.TimeoutExpired):
+            process.communicate.side_effect = run.subprocess.TimeoutExpired(
+                ["worker"], 15
+            )
+            with self.assertRaises(run.subprocess.TimeoutExpired):
                 run.run_one(
                     ["taskset", "-c", "0", "worker"], Path(directory) / "sample", []
                 )
