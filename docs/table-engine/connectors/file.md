@@ -7,6 +7,44 @@ and write Parquet output through an atomic epoch sink.
 
 Identity: `calc-flow-connectors/file/2.0.0`.
 
+## Batch Parquet
+
+A batch `Program` can bind a local Parquet file or a directory of Parquet
+files by logical input name. Declare the exact input Arrow schema with
+`table_input`. Use `cf.io.parquet_source(path)` for the input and
+`cf.io.parquet_sink(path)` for an output. The finite plan supports a single
+table source and one table output with a chain of row-local filters and
+projections. It reads selected columns and can skip row groups using
+supported integer comparisons. The input is read in file and row-group
+order by one reader. `max_batch_bytes` also caps the scan's retained
+metadata and the uncompressed size of each projected row group. If a
+selected group exceeds that bound, increase the limit or rewrite the
+input with smaller row groups. The sink writes in Rust and returns a
+receipt with the output name, row count, size, and content digest.
+
+Use `program.collect_async(sources)` to receive the named Arrow table, or
+`program.write_async(sources, sinks, operation_id=...)` to publish directly.
+The target parent must exist, and publication creates the file only if it is
+available for that operation. Persist the operation ID before starting a
+write that must be checked after restart. The exported project's
+`Runtime.compile_batch_project(...)` plan exposes
+`await plan.verify_async(operation_id)` to read the already published
+receipt. A retry with changed inputs or plan is a conflict. Batch project
+targets use `best_effort` as their delivery setting and report publish
+completion through the receipt. The writer checks the run deadline before
+publication. An already-started blocking file read can finish after a
+cancelled call returns. A process exit before publication can leave a
+`.calc-flow-parquet-*` staging file next to the target. Remove that file
+after confirming the owning process has stopped.
+
+Run [batch_parquet.py](../../../examples/batch_parquet.py) with the default
+wheel. The example checks collected rows, the exported project's
+publication receipt, and the published file independently.
+
+```bash
+uv run --no-sync python examples/batch_parquet.py
+```
+
 ## Python example
 
 Run [15_file_source.py](../../../examples/15_file_source.py) for both source

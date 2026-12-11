@@ -51,6 +51,10 @@ collects a named output from a reusable `Program`. It uses top-level `await`
 in the running IPython event loop. The synchronous script counterpart is
 [01_datafusion_pipeline.py](01_datafusion_pipeline.py).
 
+[batch_parquet.py](batch_parquet.py) uses the default wheel to read, filter,
+collect, and publish a local Parquet file through a finite project. See the
+[batch file guide](../docs/table-engine/connectors/file.md#batch-parquet).
+
 ## Prepare and run
 
 From a checkout with `calc-flow-python` built and installed, run one program:

@@ -1006,3 +1006,179 @@ fn test_side_output_connector_projects_propagate_late_origin() {
         }
     }
 }
+
+#[test]
+fn batch_connector_rejects_inline_data_for_the_same_input() {
+    let mut value = serde_json::to_value(stream_project(true)).unwrap();
+    value["runtime"] = serde_json::json!({"mode": "batch", "options": {}});
+    value["sources"][0]["watermark"] = serde_json::Value::Null;
+    value["sources"][0]["schema"] = serde_json::json!([
+        {"name": "a", "data_type": "int64", "nullable": false}
+    ]);
+    value["sinks"] = serde_json::json!([]);
+    value["data_sources"] = serde_json::json!([{
+        "id": "inline",
+        "input": "input",
+        "format": "inline_json",
+        "data": [{"a": 1}]
+    }]);
+    let project: ProjectSpec = serde_json::from_value(value).unwrap();
+    let report = calc_flow::validate_project(
+        &project,
+        &ProviderRegistry::default(),
+        &UdfRegistry::new().snapshot(),
+    );
+
+    assert!(!report.valid);
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(report.issues[0].path, "sources[0].binding");
+    assert_eq!(report.issues[0].code, "duplicate_input");
+}
+
+fn finite_project() -> ProjectSpec {
+    let mut value = serde_json::to_value(stream_project(true)).unwrap();
+    value["runtime"] = serde_json::json!({"mode": "batch", "options": {}});
+    value["graph"]["nodes"][0]["operator"] = serde_json::json!({
+        "kind": "expression", "select": ["a"], "filter": "a > 1"
+    });
+    value["graph"]["nodes"][0]["input_ports"] = serde_json::json!([{
+        "name": "input",
+        "kind": "table",
+        "required": true,
+        "schema": [{"name": "a", "data_type": "int64", "nullable": false}]
+    }]);
+    value["sources"][0]["watermark"] = serde_json::Value::Null;
+    value["sources"][0]["schema"] = serde_json::json!([
+        {"name": "a", "data_type": "int64", "nullable": false}
+    ]);
+    value["sinks"] = serde_json::json!([]);
+    serde_json::from_value(value).unwrap()
+}
+
+#[async_trait]
+impl calc_flow::FiniteSourceFactory for CountingSourceFactory {
+    fn descriptor(&self) -> &ConnectorDescriptor {
+        &self.descriptor
+    }
+
+    fn validate(&self, _binding: &calc_flow::ProjectSourceBinding) -> Result<()> {
+        Ok(())
+    }
+
+    async fn open(
+        &self,
+        _binding: &calc_flow::ProjectSourceBinding,
+        _secrets: &dyn SecretResolver,
+    ) -> Result<calc_flow::OpenedFiniteSource> {
+        use datafusion::{
+            arrow::{
+                array::Int64Array,
+                datatypes::{DataType, Field, Schema},
+                record_batch::RecordBatch,
+            },
+            datasource::MemTable,
+        };
+
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        Ok(calc_flow::OpenedFiniteSource {
+            provider: Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+            snapshot: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn batch_connector_compilation_is_offline_and_each_run_opens_its_own_source() {
+    let project = finite_project();
+    let providers = ProviderRegistry::default();
+    let udfs = UdfRegistry::new().snapshot();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let descriptor = source_descriptor();
+    let identity = descriptor.identity.clone();
+    let factory = Arc::new(CountingSourceFactory {
+        descriptor: descriptor.clone(),
+        opens: Arc::clone(&opens),
+    });
+    let mut connectors = ConnectorRegistry::new();
+    connectors
+        .register_connector(descriptor, ConnectorFactories::source_only(factory.clone()))
+        .unwrap();
+    let before_finite_registration = connectors.snapshot();
+    let report = calc_flow::validate_batch_connector_project(
+        &project,
+        &providers,
+        &udfs,
+        &before_finite_registration,
+    );
+    assert!(!report.valid);
+    assert_eq!(report.issues[0].path, "sources[0].connector");
+    connectors.register_finite_source(factory.clone()).unwrap();
+    assert!(connectors.register_finite_source(factory).is_err());
+    assert!(
+        before_finite_registration
+            .resolve_finite_source(&identity)
+            .is_err()
+    );
+
+    let snapshot = connectors.snapshot();
+    assert_eq!(snapshot.finite_identities(), [identity]);
+    let report =
+        calc_flow::validate_batch_connector_project(&project, &providers, &udfs, &snapshot);
+    assert!(report.valid, "{:?}", report.issues);
+    assert!(calc_flow::compile_project(&project, &providers, &udfs).is_err());
+    let plan =
+        calc_flow::compile_batch_connector_project(&project, &providers, &udfs, &snapshot).unwrap();
+    let reloaded = calc_flow::import_project_json(
+        calc_flow::export_project_json(&project).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let reloaded_plan =
+        calc_flow::compile_batch_connector_project(&reloaded, &providers, &udfs, &snapshot)
+            .unwrap();
+    assert_eq!(report.fingerprint.as_deref(), Some(plan.fingerprint()));
+    assert_eq!(reloaded_plan.fingerprint(), plan.fingerprint());
+    assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+    for _ in 0..2 {
+        let output = plan
+            .collect(calc_flow::ExecutionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(output.num_rows(), 1);
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn batch_connector_reports_path_for_schema_mismatches_and_stream_options() {
+    let mut project = finite_project();
+    let providers = ProviderRegistry::default();
+    let udfs = UdfRegistry::new().snapshot();
+    let registry = ConnectorRegistry::new().snapshot();
+    project.sources[0].schema[0].nullable = true;
+    let report =
+        calc_flow::validate_batch_connector_project(&project, &providers, &udfs, &registry);
+    assert!(!report.valid);
+    assert_eq!(report.issues[0].path, "sources[0].schema");
+    assert_eq!(report.issues[0].code, "schema_mismatch");
+
+    project.sources[0].watermark = Some(calc_flow::ProjectWatermarkPolicy::Disabled);
+    project.sinks = stream_project(true).sinks;
+    let report =
+        calc_flow::validate_batch_connector_project(&project, &providers, &udfs, &registry);
+    assert!(!report.valid);
+    assert_eq!(
+        report
+            .issues
+            .iter()
+            .map(|issue| issue.path.as_str())
+            .collect::<Vec<_>>(),
+        ["sources[0].watermark", "sinks[0].delivery"],
+    );
+}

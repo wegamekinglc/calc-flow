@@ -113,6 +113,12 @@ directories. To connect a native transport, follow the path below.
 
 ## Read and write through connectors
 
+For a finite local query, [batch_parquet.py](../examples/batch_parquet.py)
+binds a Parquet source to a batch `Program`, collects an Arrow table and uses
+its exported project to publish Parquet from Rust. The
+[file guide](table-engine/connectors/file.md#batch-parquet) covers the
+publication and restart contract.
+
 Start with [15_file_source.py](../examples/15_file_source.py): read CSV, JSON
 Lines, and Parquet, compose order totals with `pipe` and Python operators,
 filter rows, then write and verify Parquet results. No external service is
