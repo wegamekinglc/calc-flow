@@ -205,3 +205,7 @@ required-features = ["websocket"]
 [[example]]
 name = "native_ndjson_poc"
 required-features = ["websocket"]
+
+[[example]]
+name = "stream_parquet_parts_benchmark"
+required-features = ["file"]

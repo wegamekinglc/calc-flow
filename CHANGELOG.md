@@ -9,6 +9,10 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Add opt-in row and byte targets for streaming Parquet file
+  parts. The file sink groups adjacent batches in the same checkpoint epoch,
+  preserving the order and the publication contract.
+
 - 2026-12-12: Add opt-in multi-row prepared inserts to the ordinary PostgreSQL
   append sink. Each write still commits in one transaction.
 
