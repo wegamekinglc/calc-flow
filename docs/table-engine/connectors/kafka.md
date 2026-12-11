@@ -204,9 +204,10 @@ the binding order. Supported scalar mappings are Avro `boolean` to Arrow
 `bool`, `int` to `int32` or `int64`, `long` to `int64`,
 `float` to `float32`, `double` to `float64`, and `string` to `string`.
 A two-branch union containing `null` requires a nullable Arrow field.
-Both union orders are supported. The decoder consumes and discards extra
-admitted scalar fields, including Avro `bytes`. A missing projected field
-requires an explicit typed reader default in `schema_registry.defaults`.
+Both union orders are supported. Primitive names may be strings or objects
+such as `{"type": "long"}`, including inside a union. The decoder consumes
+and discards extra admitted scalar fields, including Avro `bytes`.
+A missing projected field requires an explicit typed reader default in `schema_registry.defaults`.
 Writer defaults only describe writer fields. Each string reader default
 is limited to 1,024 bytes.
 

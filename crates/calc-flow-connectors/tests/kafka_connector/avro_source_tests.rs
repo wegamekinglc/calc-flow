@@ -72,7 +72,10 @@ async fn reply(mut socket: TcpStream, status: &str, response: &Value) {
 fn schema(extra: bool) -> Value {
     let mut fields = vec![json!({"name":"a","type":"long"})];
     if extra {
-        fields.insert(0, json!({"name":"extra","type":"string","default":""}));
+        fields.insert(
+            0,
+            json!({"name":"extra","type":{"type":"string"},"default":""}),
+        );
     }
     json!({"schema": json!({"type":"record","name":"orders.Event","fields":fields}).to_string()})
 }

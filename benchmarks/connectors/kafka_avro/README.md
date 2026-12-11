@@ -56,3 +56,23 @@ Confluent framing. JSON uses the standard Python serializer's default
 separators. Kafka protocol and transport overhead are outside this count.
 
 [Raw observations and provenance](evidence/redpanda-v25.3.8-release.json)
+
+## Review rerun
+
+The same 20-pair profile ran against the release build of `a4cacf2c`. The
+fixture and verified output hashes match the first run. The acquisition
+took 29.93 seconds and the incremental build took 8.52 seconds. All 40
+measured workers delivered and verified 1,024 rows each.
+
+| Median                       | Fixed-schema JSON | Confluent Avro |
+|-----------------------------|------------------:|---------------:|
+| First visible output        |         542.72 ms |      546.33 ms |
+| Verified drain              |         605.76 ms |      610.19 ms |
+| Worker CPU                  |             40 ms |          40 ms |
+| Peak worker RSS             |         54.45 MiB |      55.73 MiB |
+
+The two paired median changes in verified drain were −0.41% and −0.29%,
+with intervals of [−13.76%, +17.75%] and [−0.60%, +1.89%]. The paired
+latency result was inconclusive.
+
+[Raw review rerun and provenance](evidence/redpanda-v25.3.8-release-reviewed.json)

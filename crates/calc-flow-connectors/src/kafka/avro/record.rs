@@ -221,18 +221,10 @@ struct WireType {
 
 impl WireType {
     fn parse(kind: &Value) -> DecodeResult<Self> {
-        let (name, null_branch) = match kind {
-            Value::String(name) => (name.as_str(), None),
-            Value::Array(branches) => match branches.as_slice() {
-                [Value::String(left), Value::String(right)] if left == "null" => {
-                    (right.as_str(), Some(0))
-                }
-                [Value::String(left), Value::String(right)] if right == "null" => {
-                    (left.as_str(), Some(1))
-                }
-                _ => return Err("expected a two-branch nullable union"),
-            },
-            _ => return Err("expected a flat Avro primitive or nullable union"),
+        let (name, null_branch) = if let Some(branches) = kind.as_array() {
+            nullable_union(branches)?
+        } else {
+            (scalar_name(kind)?, None)
         };
         Ok(Self {
             primitive: Primitive::avro(name)?,
@@ -257,6 +249,33 @@ impl WireType {
             }
         }
         self.primitive.read(wire)
+    }
+}
+
+fn scalar_name(declaration: &Value) -> DecodeResult<&str> {
+    if let Some(name) = declaration.as_str() {
+        return Ok(name);
+    }
+    let object = declaration
+        .as_object()
+        .ok_or("expected a flat Avro primitive")?;
+    if object.contains_key("logicalType") {
+        return Err("Avro logical types are unsupported");
+    }
+    object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("expected a named Avro primitive")
+}
+
+fn nullable_union(branches: &[Value]) -> DecodeResult<(&str, Option<i64>)> {
+    let [first, second] = branches else {
+        return Err("expected a two-branch nullable union");
+    };
+    match (scalar_name(first)?, scalar_name(second)?) {
+        ("null", primitive) => Ok((primitive, Some(0))),
+        (primitive, "null") => Ok((primitive, Some(1))),
+        _ => Err("expected a two-branch nullable union"),
     }
 }
 
@@ -505,6 +524,63 @@ mod tests {
             50
         );
         assert_eq!(first.schema(), second.schema());
+    }
+
+    #[test]
+    fn standard_object_form_primitives_decode_as_their_string_forms() {
+        let reader = reader();
+        for (union, trailing, expected) in [
+            (
+                r#"[{"type":"null"},{"type":"string"}]"#,
+                &[2, 2, b'v'][..],
+                Some("v"),
+            ),
+            (r#"["string",{"type":"null"}]"#, &[2][..], None),
+            (
+                r#"["null",{"type":"string","doc":"plain text"}]"#,
+                &[2, 2, b'v'][..],
+                Some("v"),
+            ),
+        ] {
+            let writer = reader.compile(
+                "Event",
+                &format!(r#"{{"type":"record","name":"Event","fields":[{{"name":"id","type":{{"type":"long"}}}},{{"name":"text","type":{union}}}]}}"#),
+            ).unwrap();
+            let wire = [&[84][..], trailing].concat();
+            let decoded = reader.decode(&writer, &wire, 4096).unwrap();
+            let text = decoded
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let id = decoded
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(text.iter().next().unwrap(), expected);
+            assert_eq!(id.value(0), 42);
+        }
+    }
+
+    #[test]
+    fn object_form_rejects_logical_container_and_reference_types() {
+        let reader = reader();
+        for field_type in [
+            r#"{"type":"string","logicalType":"uuid"}"#,
+            r#"["null",{"type":"string","logicalType":"uuid"}]"#,
+            r#"[{"type":"null","logicalType":null},"string"]"#,
+            r#"{"type":"array","items":"string"}"#,
+            r#"{"type":"record","name":"Child","fields":[]}"#,
+            r#"{"type":"events.Named"}"#,
+            r#"{"type":{"type":"string"}}"#,
+        ] {
+            let result = reader.compile(
+                "Event",
+                &format!(r#"{{"type":"record","name":"Event","fields":[{{"name":"id","type":"long"}},{{"name":"text","type":{field_type}}}]}}"#),
+            );
+            assert!(result.is_err(), "{field_type}");
+        }
     }
 
     #[test]

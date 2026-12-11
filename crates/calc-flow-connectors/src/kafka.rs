@@ -2512,13 +2512,16 @@ impl KafkaSourceFactory {
 
     fn project_settings(binding: &ProjectSourceBinding) -> Result<KafkaSourceSettings> {
         let settings = Self::parse_source_options(&binding.options)?;
-        if let Some(batching) = &settings.ready_batching {
-            batching.validate_binding(binding)?;
-        } else if let Some(avro) = &settings.avro {
+        if let Some(avro) = &settings.avro {
             avro.validate_binding(binding)?;
-        } else if let Some(schema) = &settings.fixed_json_schema {
-            Self::validate_fixed_json_binding(schema, binding)?;
+            return Ok(settings);
         }
+        avro::reject_non_avro_secret(binding.secrets.contains_key(avro::SECRET_SLOT))?;
+        match (&settings.ready_batching, &settings.fixed_json_schema) {
+            (Some(batching), _) => batching.validate_binding(binding),
+            (None, Some(schema)) => Self::validate_fixed_json_binding(schema, binding),
+            (None, None) => Ok(()),
+        }?;
         Ok(settings)
     }
 
@@ -2648,9 +2651,9 @@ pub struct KafkaSinkFactory {
 impl KafkaSinkFactory {
     /// Creates the factory.
     pub fn new() -> Self {
-        Self {
-            descriptor: kafka_connector_descriptor(),
-        }
+        let mut descriptor = kafka_connector_descriptor();
+        descriptor.secret_slots.remove(avro::SECRET_SLOT);
+        Self { descriptor }
     }
 }
 

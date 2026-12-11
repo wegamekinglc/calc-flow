@@ -91,6 +91,13 @@ impl Settings {
     }
 
     pub(super) fn validate_binding(&self, binding: &ProjectSourceBinding) -> Result<()> {
+        if binding.format.is_some() {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "format".into(),
+                message: "Avro source must omit the binding format and select options.format"
+                    .into(),
+            });
+        }
         if binding.schema.is_empty() || schema_from_spec(&binding.schema)? != *self.schema() {
             return Err(invalid(
                 "Avro options.schema must match the source binding schema",
@@ -176,7 +183,11 @@ fn registry_headers(auth: RegistryAuth, secrets: &dyn SecretResolver) -> Result<
 
 pub(super) fn reject_secret(secrets: &dyn SecretResolver) -> Result<()> {
     let reference = SecretReference::new(SecretResolverKind::Registered, SECRET_SLOT)?;
-    if secrets.has_reference(&reference) == Some(true) {
+    reject_non_avro_secret(secrets.has_reference(&reference) == Some(true))
+}
+
+pub(super) fn reject_non_avro_secret(present: bool) -> Result<()> {
+    if present {
         return Err(invalid(
             "bearer token is only allowed on Avro sources with bearer authentication",
         ));
