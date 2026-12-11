@@ -159,5 +159,37 @@ recorded by an older version fails closed because its payload cannot be
 authenticated. Reconcile that epoch against the target table and durable
 checkpoint before resuming; do not remove the ledger row to force a replay.
 
+### Ordinary append statement size
+
+Ordinary append defaults to one parameterized INSERT per row. To group
+nearby rows into one prepared INSERT, set an explicit statement size:
+
+```json
+{
+  "options": {
+    "table": "orders_out",
+    "mode": "append",
+    "pipeline": "orders",
+    "output": "warehouse",
+    "append_statement_rows": 256
+  }
+}
+```
+
+`append_statement_rows` accepts integers from 1 through 1,024. The sink
+also caps each statement at 65,535 parameters and uses an 8 MiB budget
+for the estimated buffer of converted values. A row that exceeds the budget
+uses a single-row statement. All statements for one `write(Batch)` share
+one transaction, so failure in a later statement rolls back the entire
+batch and preserves prior successful writes.
+
+Use grouping only if the destination accepts one statement for multiple
+rows. Statement-level triggers, transition tables, defaults based on
+`statement_timestamp()`, and other statement-scoped behavior observe
+different boundaries. Grouping is available in append mode.
+
+See the [benchmark report](../../../benchmarks/connectors/postgres_append/README.md)
+for the paired native connector comparison.
+
 See the [connector overview](README.md) for shared delivery, secret,
 and recovery rules.
