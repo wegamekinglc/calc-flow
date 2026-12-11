@@ -822,6 +822,94 @@ async fn next_kafka_data(source: &mut dyn StreamSource) -> calc_flow::Result<(Ba
 }
 
 #[tokio::test]
+async fn kafka_ordinary_rejects_an_expired_single_partition_cursor() {
+    let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+    let topic = "ordinary-invalid-offset";
+    cluster.create_topic(topic, 1, 1).unwrap();
+    for policy in ["earliest", "latest"] {
+        let mut options = source_options();
+        options.insert(
+            "bootstrap_servers".into(),
+            json!(cluster.bootstrap_servers()),
+        );
+        options.insert("topic".into(), json!(topic));
+        options.insert("partitions".into(), json!([0]));
+        options.insert("auto_offset_reset".into(), json!(policy));
+        let config = KafkaSourceConfig::from_options(&options).unwrap();
+        let mut source = calc_flow_connectors::kafka::KafkaSource::new(config).unwrap();
+        let stale = Cursor::unbound(
+            1_u64.to_be_bytes().to_vec(),
+            BTreeMap::from([
+                ("offsets".into(), json!({"0": 50})),
+                ("sequence".into(), json!(1)),
+            ]),
+        )
+        .unwrap();
+        source.open(Some(stale)).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match source.next().await {
+                    Err(error) => break error,
+                    Ok(Some(SourceEvent::Idle)) => {}
+                    result => panic!("unexpected delivery after a stale cursor: {result:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{policy} must reject the stale restored cursor"));
+        assert!(
+            error.to_string().to_lowercase().contains("offset"),
+            "{error}"
+        );
+        source.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn kafka_ordinary_retries_an_initial_offset_lookup_timeout() {
+    use rdkafka::config::ClientConfig;
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+
+    let cluster = MockCluster::new(1).unwrap();
+    let topic = "ordinary-slow-offsets";
+    cluster.create_topic(topic, 2, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    producer
+        .send(
+            FutureRecord::<(), _>::to(topic)
+                .partition(0)
+                .payload(r#"{"a":10}"#),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    cluster
+        .broker_round_trip_time(1, Duration::from_secs(6))
+        .unwrap();
+    let mut project = fixed_ready_batch_project(&brokers, topic);
+    let options = &mut project["sources"][0]["options"];
+    options["partitions"] = json!([0, 1]);
+    options["max_messages_per_batch"] = json!(1);
+    let mut source = capture_compiled_kafka_source(project).await;
+    source.open(None).await.unwrap();
+
+    let delayed = tokio::time::Instant::now() + Duration::from_millis(5_750);
+    while tokio::time::Instant::now() < delayed {
+        assert!(matches!(source.next().await, Ok(Some(SourceEvent::Idle))));
+    }
+    cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
+    let (_, cursor) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(cursor.payload()["offsets"], json!({"0": 1, "1": 0}));
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn kafka_ordinary_preserves_idle_assigned_partition() {
     use rdkafka::config::ClientConfig;
     use rdkafka::mocking::MockCluster;

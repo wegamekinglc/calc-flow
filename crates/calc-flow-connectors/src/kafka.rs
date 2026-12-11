@@ -495,15 +495,6 @@ pub enum KafkaOffsetReset {
     Latest,
 }
 
-impl KafkaOffsetReset {
-    fn librdkafka_value(self) -> &'static str {
-        match self {
-            Self::Earliest => "earliest",
-            Self::Latest => "latest",
-        }
-    }
-}
-
 impl KafkaSourceConfig {
     /// Parses the source configuration for single-message polling.
     ///
@@ -1063,16 +1054,11 @@ fn kafka_source_consumer(
     let mut client = kafka_client_config(&config.bootstrap_servers, &config.security, password)?;
     client.set("group.id", "calc-flow-kafka-source");
     client.set("enable.auto.commit", "false");
+    // Initial assignment chooses Beginning, End, or an explicit offset.
+    // An out-of-range seek from a saved cursor must always fail.
+    client.set("auto.offset.reset", "error");
     if explicit_offsets {
-        // The start assignment supplies the offsets explicitly. An
-        // out-of-range seek must fail rather than silently reset.
-        client.set("auto.offset.reset", "error");
         client.set("enable.auto.offset.store", "false");
-    } else {
-        client.set(
-            "auto.offset.reset",
-            config.auto_offset_reset.librdkafka_value(),
-        );
     }
     client.set("enable.partition.eof", "false");
     client
@@ -1095,7 +1081,7 @@ fn fetch_partition_offsets(
         let result = consumer.fetch_watermarks(&config.topic, partition, Duration::from_secs(5));
         let (low, high) = match result {
             Ok(bounds) => bounds,
-            Err(error) if tolerate_unavailable && is_transient_transport_error(&error) => {
+            Err(error) if tolerate_unavailable && retryable_offset_lookup(&error) => {
                 return Ok(None);
             }
             Err(error) => {
@@ -1174,6 +1160,21 @@ fn is_transient_transport_error(error: &rdkafka::error::KafkaError) -> bool {
                 | rdkafka::types::RDKafkaErrorCode::AllBrokersDown,
         )
     )
+}
+
+fn retryable_offset_lookup(error: &rdkafka::error::KafkaError) -> bool {
+    use rdkafka::types::RDKafkaErrorCode;
+
+    is_transient_transport_error(error)
+        || matches!(
+            error.rdkafka_error_code(),
+            Some(
+                RDKafkaErrorCode::OperationTimedOut
+                    | RDKafkaErrorCode::RequestTimedOut
+                    | RDKafkaErrorCode::LeaderNotAvailable
+                    | RDKafkaErrorCode::NotLeaderForPartition
+            )
+        )
 }
 
 fn source_capabilities(schema: SourceSchema, bounds: DecodeBounds) -> SourceCapabilities {
@@ -2641,6 +2642,24 @@ pub fn register_kafka_connectors_with_decoders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_offset_lookup_retries_temporary_broker_errors() {
+        use rdkafka::error::KafkaError;
+        use rdkafka::types::RDKafkaErrorCode;
+
+        for code in [
+            RDKafkaErrorCode::OperationTimedOut,
+            RDKafkaErrorCode::RequestTimedOut,
+            RDKafkaErrorCode::LeaderNotAvailable,
+            RDKafkaErrorCode::NotLeaderForPartition,
+        ] {
+            assert!(retryable_offset_lookup(&KafkaError::MetadataFetch(code)));
+        }
+        assert!(!retryable_offset_lookup(&KafkaError::MetadataFetch(
+            RDKafkaErrorCode::UnknownPartition
+        )));
+    }
 
     #[tokio::test]
     async fn producer_lifecycle_call_runs_off_the_async_worker() {

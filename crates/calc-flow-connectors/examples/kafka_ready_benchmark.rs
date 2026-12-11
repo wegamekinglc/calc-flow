@@ -138,7 +138,14 @@ fn encode_rows(batch: &Batch) -> Result<String> {
     Ok(text)
 }
 
-fn project(root: &Path, broker: &str, topic: &str, messages: usize) -> BenchResult<ProjectSpec> {
+fn project(
+    root: &Path,
+    broker: &str,
+    topic: &str,
+    messages: usize,
+    partition_count: u64,
+) -> BenchResult<ProjectSpec> {
+    let partitions: Vec<_> = (0..partition_count).collect();
     let schema = json!([
         {"name": "partition_id", "data_type": "int64", "nullable": false},
         {"name": "record_id", "data_type": "int64", "nullable": false}
@@ -162,7 +169,7 @@ fn project(root: &Path, broker: &str, topic: &str, messages: usize) -> BenchResu
             "format": {"name": "json", "version": "1"},
             "watermark": {"policy": "disabled"},
             "options": {
-                "bootstrap_servers": broker, "topic": topic, "partitions": [0, 1],
+                "bootstrap_servers": broker, "topic": topic, "partitions": partitions,
                 "auto_offset_reset": "earliest", "format": "json",
                 "fixed_json_schema": true, "schema": schema,
                 "max_messages_per_batch": messages, "max_batch_rows": 128
@@ -196,9 +203,10 @@ fn compile(
     broker: &str,
     topic: &str,
     messages: usize,
+    partition_count: u64,
 ) -> BenchResult<StreamingRunner> {
     let registry = benchmark_registry(root)?;
-    let document = project(root, broker, topic, messages)?;
+    let document = project(root, broker, topic, messages, partition_count)?;
     let plan = compile_stream_project(
         &document,
         &ProviderRegistry::default(),
@@ -215,14 +223,14 @@ fn compile(
     )?)
 }
 
-async fn observe(job: &StreamingJob) -> BenchResult<()> {
+async fn observe(job: &StreamingJob, expected_rows: u64) -> BenchResult<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let status = job.status();
         if status
             .sinks
             .values()
-            .any(|sink| sink.delivered_rows >= 2 * ROWS_PER_PARTITION)
+            .any(|sink| sink.delivered_rows >= expected_rows)
         {
             return Ok(());
         }
@@ -235,10 +243,10 @@ async fn observe(job: &StreamingJob) -> BenchResult<()> {
     }
 }
 
-async fn measure(runner: StreamingRunner) -> BenchResult<()> {
+async fn measure(runner: StreamingRunner, expected_rows: u64) -> BenchResult<()> {
     let started = Instant::now();
     let job = runner.start().await?;
-    let observed = observe(&job).await;
+    let observed = observe(&job, expected_rows).await;
     let outcome = job.shutdown().await;
     if let Err(error) = observed {
         return Err(format!("{error}; terminal outcome: {outcome:?}").into());
@@ -272,14 +280,20 @@ async fn main() -> BenchResult<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep
     let [broker, topic, root, arm] = arguments.as_slice() else {
         return Err(
-            "usage: kafka_ready_benchmark BROKER TOPIC ROOT baseline|candidate|ordinary".into(),
+            "usage: kafka_ready_benchmark BROKER TOPIC ROOT baseline|candidate|ordinary|single"
+                .into(),
         );
     };
-    let messages = match arm.as_str() {
-        "ordinary" => 1,
-        "baseline" => 2,
-        "candidate" => 32,
-        _ => return Err("expected baseline, candidate, or ordinary".into()),
+    let (messages, partitions) = match arm.as_str() {
+        "single" => (1, 1),
+        "ordinary" => (1, 2),
+        "baseline" => (2, 2),
+        "candidate" => (32, 2),
+        _ => return Err("expected baseline, candidate, ordinary, or single".into()),
     };
-    measure(compile(Path::new(root), broker, topic, messages)?).await
+    measure(
+        compile(Path::new(root), broker, topic, messages, partitions)?,
+        ROWS_PER_PARTITION * partitions,
+    )
+    .await
 }

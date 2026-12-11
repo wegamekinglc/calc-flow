@@ -435,7 +435,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [paired, ordinary]
+        include:
+          - profile: paired
+            partitions: 2
+          - profile: ordinary
+            partitions: 2
+          - profile: single
+            partitions: 1
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -455,6 +461,7 @@ jobs:
         shell: bash
         env:
           KAFKA_BENCH_CONTAINER: ${{ job.services.kafka.id }}
+          KAFKA_BENCH_PARTITIONS: ${{ matrix.partitions }}
         run: |
           mkdir -p target/kafka-ready-benchmark
           timeout 2m sudo apt-get update -q -o Acquire::Retries=3
@@ -463,7 +470,7 @@ jobs:
           for retry in {1..15}; do
             if timeout 10s docker exec "$KAFKA_BENCH_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
               --bootstrap-server localhost:9092 --create --if-not-exists \
-              --topic "$KAFKA_BENCH_TOPIC" --partitions 2 --replication-factor 1; then
+              --topic "$KAFKA_BENCH_TOPIC" --partitions "$KAFKA_BENCH_PARTITIONS" --replication-factor 1; then
               printf 'KAFKA_BENCH_TOPIC=%s\n' "$KAFKA_BENCH_TOPIC" >> "$GITHUB_ENV"
               exit 0
             fi
