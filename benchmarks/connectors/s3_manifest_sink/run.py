@@ -185,7 +185,9 @@ def check_lost_reply(workload: Workload, observer: PublicationProbe) -> dict:
     requests = observer.take_reads()
     puts = conditional_puts(requests)
     if len(puts) != 1 or not puts[0]["lost_response"]:
-        raise ValueError("the publisher issued a second PUT after the lost manifest response")
+        raise ValueError(
+            "the publisher issued a second PUT after the lost manifest response"
+        )
     return {"readback": after_overwrite, "publication_requests": requests}
 
 
