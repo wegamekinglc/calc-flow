@@ -19,7 +19,7 @@ import clickhouse
 import external
 
 ASSETS = Path(__file__).resolve().parent
-PARQUET_NAME = "input.parquet"
+PARQUET_ROWS = 8192
 COLUMNS = "id BIGINT, ts BIGINT, price DOUBLE PRECISION, symbol TEXT, pad TEXT"
 
 
@@ -68,14 +68,17 @@ def parquet_fixture(fixture_path, directory):
 
     directory.mkdir()
     table = pyarrow.json.read_json(fixture_path)
-    path = directory / PARQUET_NAME
-    pyarrow.parquet.write_table(table, path, compression="snappy")
-    return path
+    for index, offset in enumerate(range(0, table.num_rows, PARQUET_ROWS)):
+        path = directory / f"input-{index:05}.parquet"
+        pyarrow.parquet.write_table(
+            table.slice(offset, PARQUET_ROWS), path, compression="snappy"
+        )
+    return directory
 
 
 def arroyo_adapter(binary, scenario, endpoint, rows):
     if scenario.startswith("file-"):
-        root = str(Path(endpoint).parent).replace("'", "''")
+        root = endpoint.replace("'", "''")
         options = (
             "connector = 'filesystem', type = 'source', format = 'parquet', "
             f"path = '{root}'"
@@ -194,6 +197,24 @@ def wait_for_risingwave_ports():
             time.sleep(0.25)
 
 
+def wait_for_compute(connection):
+    import psycopg
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            (count,) = connection.execute(
+                "SELECT count(*) FROM rw_catalog.rw_worker_nodes "
+                "WHERE is_streaming AND state = 'RUNNING'"
+            ).fetchone()
+            if count:
+                return
+        except psycopg.Error:
+            pass
+        time.sleep(0.1)
+    raise RuntimeError("RisingWave streaming worker did not become ready")
+
+
 def risingwave_adapter(binary, scenario, endpoint, rows):
     import psycopg
 
@@ -245,8 +266,9 @@ def risingwave_adapter(binary, scenario, endpoint, rows):
                     f"RisingWave exited with status {process.returncode}"
                 )
 
-            root = str(Path(endpoint).parent).replace("'", "''")
+            root = endpoint.replace("'", "''")
             with connection:
+                wait_for_compute(connection)
                 connection.execute("SET streaming_parallelism = 1")
                 kind = "TABLE" if scenario == "file-source" else "SOURCE"
                 connection.execute(f"""
@@ -398,7 +420,9 @@ def run(args, output, engines, scenario, versions, budgets):
     }
     artifacts = {"fixture.ndjson": fixture_path}
     if parquet:
-        artifacts[PARQUET_NAME] = parquet
+        artifacts.update(
+            {path.name: path for path in sorted(parquet.glob("*.parquet"))}
+        )
     artifacts.update({engine: Path(path) for engine, path in paths.items()})
     if server_binary:
         artifacts["clickhouse"] = Path(server_binary)

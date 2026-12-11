@@ -120,8 +120,8 @@ both engines. Each run starts a new loopback fixture. WebSocket sends one JSON
 record per text frame after the handshake, with compression disabled. These
 ingress scenarios have no historical replay and use an ID-only observation sink.
 
-The file fixture converts the same rows to one Snappy Parquet file. Calc Flow
-and Arroyo read that file through their native connectors. RisingWave reads
+The file fixture converts the same rows to shared Snappy Parquet parts of at most
+8,192 rows. Calc Flow and Arroyo read these parts through their native connectors. RisingWave reads
 through the opt-in POSIX file connector. Its file-source observation reads a
 Hummock-backed table over SQL after the full input is visible. The file-sink
 case projects the ID to a fresh local directory through each native file sink.
