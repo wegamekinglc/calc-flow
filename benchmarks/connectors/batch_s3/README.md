@@ -42,3 +42,30 @@ taskset -c 8 python -m benchmarks.connectors.batch_s3.run \
   --binary target/release/examples/batch_s3_benchmark \
   --service /path/to/rustfs --cpu 4 --output target/batch-s3-results
 ```
+
+## Local optimized result
+
+The loopback run used RustFS 1.0.0, Rust 1.95, CPython 3.13.18, and PyArrow
+24.0.0 on Linux x86-64. The worker used CPU 22 and the observer used CPU 24.
+PyArrow independently verified 2,621,440 ordered rows across all 40
+measured processes. The run took 56.82 seconds, including setup and
+verification. The optimized worker was built in 7m 55s outside measurement.
+
+| Median               | Full scan   | Projected scan |
+|----------------------|-------------|----------------|
+| First visible        | 1,951.09 ms | 651.37 ms      |
+| Verified drain       | 1,954.83 ms | 654.06 ms      |
+| Verified rows/second | 33,525      | 100,199        |
+| S3 response bytes    | 50,926,006  | 279,232        |
+| Worker CPU time      | 180 ms      | 20 ms          |
+| Worker peak RSS      | 74.78 MiB   | 64.78 MiB      |
+
+Paired verified-drain changes were −65.02% and −67.06%, with intervals
+[−73.21%, −62.22%] and [−68.94%, −61.42%]. Projection reduced the measured
+S3 response payload by 99.45%. The observer confirmed that every request
+used the original version ID after the key was overwritten.
+
+[Raw paired observations and HTTP traces](evidence/local-release.json) ·
+[Source hashes](evidence/source-sha256.json) ·
+[Project fixture](evidence/project.json) ·
+[Host topology](evidence/host-cpu.json)
