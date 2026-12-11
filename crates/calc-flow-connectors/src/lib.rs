@@ -363,6 +363,19 @@ pub fn register_format_codecs(registry: &mut ConnectorRegistry) -> Result<()> {
 pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
     #[cfg(feature = "s3")]
     batch_s3::preflight_registration(registry)?;
+    register_file_stream(registry)?;
+    registry.register_finite_source(Arc::new(batch_parquet::ParquetSourceFactory::new()))?;
+    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))?;
+    #[cfg(feature = "s3")]
+    {
+        batch_s3::register_stream(registry)?;
+        registry.register_finite_source(Arc::new(batch_s3::S3ParquetSourceFactory::new()))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "file")]
+fn register_file_stream(registry: &mut ConnectorRegistry) -> Result<()> {
     register_format_codecs(registry)?;
     registry.register_format(FormatDescriptor {
         identity: FormatIdentity::new(parquet::IDENTITY, parquet::IDENTITY_VERSION)?,
@@ -373,15 +386,7 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
             Arc::new(FileSourceFactory::new()),
             Arc::new(FileSinkFactory::new()),
         ),
-    )?;
-    registry.register_finite_source(Arc::new(batch_parquet::ParquetSourceFactory::new()))?;
-    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))?;
-    #[cfg(feature = "s3")]
-    {
-        batch_s3::register_stream(registry)?;
-        registry.register_finite_source(Arc::new(batch_s3::S3ParquetSourceFactory::new()))?;
-    }
-    Ok(())
+    )
 }
 
 /// Resolves the file source factory through one captured snapshot.
