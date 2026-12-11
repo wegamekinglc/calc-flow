@@ -166,14 +166,14 @@ async fn compare_calcflow() {
         jobs.push(start_shard(worker, &topic, &root.join(worker.to_string()), &output).await);
     }
     loop {
-        let statuses: Vec<_> = jobs.iter().map(|job| job.status()).collect();
+        let statuses: Vec<_> = jobs.iter().map(StreamingJob::status).collect();
         let epochs: Vec<_> = statuses
             .iter()
             .map(|status| {
                 status
                     .checkpoint
                     .last_completed_epoch
-                    .map(|epoch| epoch.as_u64())
+                    .map(calc_flow::Epoch::as_u64)
             })
             .collect();
         let rows: Vec<_> = statuses

@@ -8,7 +8,7 @@ struct DeliveryCounter(Arc<std::sync::atomic::AtomicU64>);
 impl rdkafka::ClientContext for DeliveryCounter {}
 impl rdkafka::producer::ProducerContext for DeliveryCounter {
     type DeliveryOpaque = ();
-    fn delivery(&self, report: &rdkafka::producer::DeliveryResult<'_>, _: ()) {
+    fn delivery(&self, report: &rdkafka::producer::DeliveryResult<'_>, (): ()) {
         report.as_ref().unwrap();
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -95,7 +95,7 @@ fn enqueue(
     use rdkafka::error::{KafkaError, RDKafkaErrorCode};
     use rdkafka::producer::BaseRecord;
     let mut record = BaseRecord::<(), _>::to(topic)
-        .partition(partition as i32)
+        .partition(i32::try_from(partition).expect("benchmark partition fits i32"))
         .payload(payload);
     loop {
         match producer.send(record) {
@@ -109,9 +109,13 @@ fn enqueue(
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "fractional producer pacing uses a floating-point rate, not an ID or offset comparison"
+)]
 fn pace_offset(pace: Option<f64>, offset: usize, first: usize, start: std::time::Instant) {
     if let Some(rate) = pace
-        && offset % 256 == 0
+        && offset.is_multiple_of(256)
     {
         let due = Duration::from_secs_f64((offset - first) as f64 * PARTITIONS as f64 / rate);
         if let Some(wait) = due.checked_sub(start.elapsed()) {

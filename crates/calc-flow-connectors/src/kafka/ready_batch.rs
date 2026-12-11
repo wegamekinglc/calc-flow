@@ -368,18 +368,14 @@ impl ReadyBatching {
         next_offsets: BTreeMap<i32, i64>,
         sequence: u64,
     ) -> Result<SourceEvent> {
-        match event {
-            Ok(event) => {
-                self.next_offsets = next_offsets;
-                self.sequence = sequence;
-                Ok(event)
-            }
-            Err(_) => {
-                let error = connector_failure("poll", "could not assemble admitted Kafka records");
-                self.failure = Some(error.clone());
-                Err(error.into())
-            }
-        }
+        let Ok(event) = event else {
+            let error = connector_failure("poll", "could not assemble admitted Kafka records");
+            self.failure = Some(error.clone());
+            return Err(error.into());
+        };
+        self.next_offsets = next_offsets;
+        self.sequence = sequence;
+        Ok(event)
     }
 
     fn validate_candidate(
@@ -574,7 +570,7 @@ fn group_event(
         sequence,
         BTreeMap::from([
             ("topic".into(), json!(topic)),
-            ("messages".into(), json!(coordinates)),
+            ("messages".into(), serde_json::Value::Array(coordinates)),
         ]),
     )?;
     let batch = Batch::table(batches, metadata)?;

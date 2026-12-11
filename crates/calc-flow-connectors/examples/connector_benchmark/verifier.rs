@@ -31,7 +31,8 @@ fn count_payload(payload: &[u8], bitmap: &[AtomicU64], max: usize) -> (u64, u64)
             continue;
         }
         let id = parse_id(row);
-        let id = id.checked_sub(100_000_000_000).unwrap() as usize;
+        let id = usize::try_from(id.checked_sub(100_000_000_000).unwrap())
+            .expect("benchmark ID fits bitmap index");
         assert!(id < max);
         let bit = 1 << (id % 64);
         if bitmap[id / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
@@ -73,8 +74,12 @@ pub(super) fn run(args: &[String]) {
                     .create()
                     .unwrap();
                 let mut list = TopicPartitionList::new();
-                list.add_partition_offset(topic, partition as i32, Offset::Offset(0))
-                    .unwrap();
+                list.add_partition_offset(
+                    topic,
+                    i32::try_from(partition).expect("benchmark partition fits i32"),
+                    Offset::Offset(0),
+                )
+                .unwrap();
                 consumer.assign(&list).unwrap();
                 let mut polled = 0;
                 loop {

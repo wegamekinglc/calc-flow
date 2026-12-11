@@ -462,10 +462,12 @@ async fn unreachable_broker_surfaces_as_idleness() {
     reason = "one gated broker flow verifies commit, recovery, and foreign-target rejection"
 )]
 fn kafka_roundtrip_and_transactional_exactly_once() {
+    use rdkafka::admin::{NewTopic, TopicReplication};
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+
     if !containers_enabled() {
         return;
     }
-    use rdkafka::admin::{NewTopic, TopicReplication};
 
     let bootstrap_servers = bootstrap();
     let run = tempfile::tempdir().expect("unique test run");
@@ -655,8 +657,6 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
             .expect_err("another target cannot reuse a committed ledger marker");
         assert!(error.to_string().contains("target topic"), "{error}");
         foreign_sink.close().await.expect("foreign producer closes");
-
-        use rdkafka::consumer::{BaseConsumer, Consumer};
 
         let reader: BaseConsumer = rdkafka::ClientConfig::new()
             .set("bootstrap.servers", config.bootstrap_servers)
