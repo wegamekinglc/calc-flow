@@ -12,7 +12,7 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
-s3 = ["file", "dep:object_store", "dep:reqwest", "dep:serde", "dep:url", "parquet?/async"]
+s3 = ["file", "dep:object_store", "dep:quick-xml", "dep:reqwest", "dep:serde", "dep:url", "parquet?/async"]
 file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
 kafka = [
     "dep:hex",
@@ -75,6 +75,7 @@ async-trait.workspace = true
 datafusion = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 object_store = { version = "=0.14.2", default-features = false, features = ["aws"], optional = true }
+quick-xml = { version = "=0.41.0", default-features = false, features = ["serialize"], optional = true }
 url = { version = "=2.5.9", optional = true }
 hex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

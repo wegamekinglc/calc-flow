@@ -157,7 +157,25 @@ pub(super) struct Operation {
     pub(super) task: JoinHandle<Result<Option<Object>>>,
 }
 
+impl Drop for Operation {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
+}
+
+pub(super) struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 impl Operation {
+    pub(super) fn cancel_on_drop(&self) -> CancelOnDrop {
+        CancelOnDrop(self.cancelled.clone())
+    }
+
     pub(super) fn start(
         store: Storage,
         completion: CompletionClient,
@@ -251,4 +269,25 @@ async fn finish(
 
 pub(super) fn join_error() -> calc_flow::CalcFlowError {
     failure("write", "owned S3 multipart operation did not finish")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_dropping_upload_signals_cancellation_without_aborting_cleanup() {
+        let cancelled = CancellationToken::new();
+        let worker_token = cancelled.clone();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let (report, observed) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            resume.await.unwrap();
+            report.send(worker_token.is_cancelled()).unwrap();
+            Ok(None)
+        });
+        drop(Operation { cancelled, task });
+        release.send(()).unwrap();
+        assert!(observed.await.unwrap(), "dropped upload was not cancelled");
+    }
 }

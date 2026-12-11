@@ -15,11 +15,16 @@ response. It checks that the worker resolves the ambiguity with a pinned
 read. The fixture then replaces the latest part version and verifies that
 the manifest still reads the original bytes. A separate case fails the
 second part upload and checks that the sink aborts its own upload ID while
-an unrelated upload to that key remains readable.
+an unrelated upload to that key remains readable. Further preflights drop
+the pending write while the final UploadPart reply is held and race a
+competing PUT between the missing HEAD and signed Complete. They check that
+the dropped write aborts its owned upload ID and that a different winner's
+version remains current without an epoch manifest. An identical winner is
+pinned after an already-settled abort returns `NoSuchUpload`.
 
 Following [PR #837](https://github.com/wegamekinglc/calc-flow/pull/837), the
 profile uses one untimed warmup per arm and two rounds of ten adjacent AB/BA
-pairs. The 600-second budget includes both failure preflights, fixture setup,
+pairs. The 600-second budget includes all preflights, fixture setup,
 warmups, matched runs, independent readback and cleanup. The release build
 runs separately. Reported completion times include manifest publication and
 the independent verified drain.
@@ -68,3 +73,44 @@ key was still queryable after the abort.
 [Separate upload owner](evidence/failed-upload-other-owner.xml) ·
 [Source hashes](evidence/source-sha256.json) ·
 [Host topology](evidence/host-cpu.json)
+
+
+## Local result after cancellation and race fixes
+
+The same profile measured `d13ad7aa83c97cdcfd46d2d9c1475a6310e44824` in
+13.15 seconds after the integration tests finished. The optimized build took
+18.54 seconds separately. The worker, observer and RustFS used the same CPU
+assignments and versions as above.
+
+| Median                   | Direct PUT  | Multipart   |
+|--------------------------|-------------|-------------|
+| First publication        | 84.39 ms    | 256.12 ms   |
+| Verified drain           | 124.87 ms   | 296.75 ms   |
+| PUT request payload      | 6,293,546 B | 6,293,551 B |
+| Worker CPU time          | 20 ms       | 20 ms       |
+| Worker peak RSS          | 40.81 MiB   | 40.84 MiB   |
+
+Multipart increased paired verified-drain time by 142.45% and 146.83% across
+the two rounds, with intervals of [95.64%, 161.38%] and [120.94%, 170.15%].
+Both arms published identical Parquet payloads in all twenty pairs. Independent
+PyArrow verification read 240 rows and 251,722,000 encoded bytes across the
+40 measured workers.
+
+RustFS returned HTTP 412 to the signed completion in both race preflights.
+The conflicting object remained current at the winning version and its epoch
+manifest stayed absent. With an identical winner, a bounded `NoSuchUpload`
+response confirmed cleanup and the manifest pinned that winner's version.
+Cancelling the pending write produced an abort for its own upload ID before
+the sink closed. The trace shows no Complete or epoch manifest.
+
+[Isolated raw paired observations and HTTP traces](evidence/reviewed-release.json) ·
+[Compiler and worker identity](evidence/reviewed-build.json) ·
+[Source hashes](evidence/reviewed-source-sha256.json) ·
+[Host topology](evidence/reviewed-host-cpu.json) ·
+[Identical winner's manifest](evidence/reviewed-race-identical-manifest.json) ·
+[Pre-commit evidence](evidence/reviewed-race-identical-pre-commit.json) ·
+[Project](evidence/reviewed-race-identical-project.json)
+
+An earlier run of the same binary overlapped with integration test requests
+to the same RustFS instance. The results above use the isolated run.
+[Overlapped run](evidence/reviewed-overlapped-release.json)

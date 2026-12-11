@@ -1,15 +1,16 @@
 use std::{borrow::Cow, io};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use object_store::{
-    client::{HttpError, HttpErrorKind, HttpRequest, HttpResponse},
+    client::{HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpResponseBody},
     path::Path,
 };
 use reqwest::{
-    Method,
+    Method, StatusCode,
     header::{AUTHORIZATION, IF_NONE_MATCH},
 };
+use serde::Deserialize;
 use url::form_urlencoded;
 
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
@@ -29,7 +30,7 @@ impl CompletionScope {
     }
 
     pub(super) fn check(&self, request: &HttpRequest) -> Result<(), HttpError> {
-        let upload = control_query(request, "uploadId");
+        let upload = control_query(request, &Method::POST, "uploadId");
         let target = Path::from_url_path(request.uri().path());
         if upload.as_deref() != Some(self.upload_id.as_str())
             || !target.is_ok_and(|path| path.as_ref() == self.path)
@@ -57,8 +58,8 @@ fn signed_create_precondition(request: &HttpRequest) -> bool {
         && signed.is_some_and(|headers| headers.split(';').any(|name| name == "if-none-match"))
 }
 
-fn control_query<'a>(request: &'a HttpRequest, key: &str) -> Option<Cow<'a, str>> {
-    if request.method() != Method::POST {
+fn control_query<'a>(request: &'a HttpRequest, method: &Method, key: &str) -> Option<Cow<'a, str>> {
+    if request.method() != method {
         return None;
     }
     let mut pairs = form_urlencoded::parse(request.uri().query()?.as_bytes());
@@ -67,7 +68,8 @@ fn control_query<'a>(request: &'a HttpRequest, key: &str) -> Option<Cow<'a, str>
 }
 
 pub(super) fn has_xml_response(request: &HttpRequest) -> bool {
-    control_query(request, "uploads").is_some() || control_query(request, "uploadId").is_some()
+    control_query(request, &Method::POST, "uploads").is_some()
+        || control_query(request, &Method::POST, "uploadId").is_some()
 }
 
 pub(super) async fn bound_xml(response: HttpResponse) -> Result<HttpResponse, HttpError> {
@@ -75,6 +77,54 @@ pub(super) async fn bound_xml(response: HttpResponse) -> Result<HttpResponse, Ht
         return Ok(response);
     }
     let (parts, body) = response.into_parts();
+    Ok(HttpResponse::from_parts(
+        parts,
+        collect_control(body).await?.into(),
+    ))
+}
+
+pub(super) fn is_abort(request: &HttpRequest) -> bool {
+    control_query(request, &Method::DELETE, "uploadId").is_some_and(|id| !id.is_empty())
+}
+
+pub(super) async fn settled_abort(response: HttpResponse) -> Result<HttpResponse, HttpError> {
+    let (parts, body) = response.into_parts();
+    let body = collect_control(body).await?;
+    if no_such_upload(&body) {
+        // The service explicitly confirms that this upload ID is gone.
+        // Report cleanup success without treating any other 404 as settled.
+        let mut settled = HttpResponse::new(Bytes::new().into());
+        *settled.status_mut() = StatusCode::NO_CONTENT;
+        Ok(settled)
+    } else {
+        Ok(HttpResponse::from_parts(parts, Bytes::new().into()))
+    }
+}
+
+#[derive(Deserialize)]
+struct AbortError {
+    #[serde(rename = "Code")]
+    code: String,
+}
+
+fn no_such_upload(bytes: &[u8]) -> bool {
+    let mut reader = quick_xml::Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Decl(_) | quick_xml::events::Event::Comment(_)) => {}
+            Ok(quick_xml::events::Event::Start(root)) if root.local_name().as_ref() == b"Error" => {
+                break;
+            }
+            _ => return false,
+        }
+    }
+    let mut deserializer = quick_xml::de::Deserializer::from_reader(bytes);
+    AbortError::deserialize(&mut deserializer)
+        .is_ok_and(|error| error.code == "NoSuchUpload" && deserializer.is_empty())
+}
+
+async fn collect_control(body: HttpResponseBody) -> Result<Bytes, HttpError> {
     let mut stream = body.bytes_stream();
     let mut output = BytesMut::new();
     while let Some(chunk) = stream.next().await {
@@ -86,7 +136,7 @@ pub(super) async fn bound_xml(response: HttpResponse) -> Result<HttpResponse, Ht
         }
         output.extend_from_slice(&chunk);
     }
-    Ok(HttpResponse::from_parts(parts, output.freeze().into()))
+    Ok(output.freeze())
 }
 
 fn protocol_error(message: &'static str) -> HttpError {
@@ -138,6 +188,21 @@ mod tests {
                 .check(&request(Method::DELETE, target, signed))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_only_the_s3_error_code_proves_a_missing_upload() {
+        assert!(no_such_upload(br#"<?xml version="1.0"?><Error><Code>NoSuchUpload</Code><Message>gone</Message></Error>"#));
+        for body in [
+            b"" as &[u8],
+            b"<Error><Code>NoSuchBucket</Code></Error>",
+            b"<Other><Code>NoSuchUpload</Code></Other>",
+            b"<Error><Message><![CDATA[<Code>NoSuchUpload</Code>]]></Message></Error>",
+            b"<Error><Code>NoSuchBucket</Code><Code>NoSuchUpload</Code></Error>",
+            b"<Error><Code>NoSuchUpload</Code></Error><Other/>",
+        ] {
+            assert!(!no_such_upload(body));
+        }
     }
 
     #[tokio::test]

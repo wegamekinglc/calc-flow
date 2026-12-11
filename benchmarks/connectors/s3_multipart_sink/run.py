@@ -25,12 +25,20 @@ from benchmarks.connectors.batch_s3.run import (
     save,
     source_manifest,
 )
-from benchmarks.connectors.s3_manifest_sink.probe import (
-    PublicationProbe,
-    publication_proxy,
-)
+from benchmarks.connectors.s3_manifest_sink.probe import PublicationProbe
 from benchmarks.connectors.s3_manifest_sink.run import Workload, invoke, project
 from benchmarks.connectors.s3_manifest_sink.verify import header
+from benchmarks.connectors.s3_multipart_sink.regressions import (
+    ReviewProbe,
+    cancelled_write,
+    change_bytes,
+    expect_missing,
+    prove_conflict,
+    prove_winner,
+    race_payload,
+    reject_staging,
+    review_proxy,
+)
 from scripts.benchmark_suite.statistics import paired_round
 from scripts.toolkit import sha256_file
 
@@ -40,6 +48,7 @@ SOURCES = (
     "benchmarks/connectors/s3_manifest_sink/run.py",
     "benchmarks/connectors/s3_manifest_sink/verify.py",
     "benchmarks/connectors/s3_multipart_sink/run.py",
+    "benchmarks/connectors/s3_multipart_sink/regressions.py",
 )
 PART_BYTES = 5 * 1024 * 1024
 
@@ -267,11 +276,73 @@ def summarize(rounds: list[list[dict]]) -> dict:
     }
 
 
-def measure(workload: Workload, observer: PublicationProbe, report: dict) -> None:
+def competing_epoch(
+    workload: Workload,
+    observer: ReviewProbe,
+    payload: Path,
+    *,
+    identical: bool,
+) -> dict:
+    name = "race-identical" if identical else "race-conflict"
+    case = prepare(workload, observer, name, "multipart")
+    observer.race_bytes = payload
+    observer.preset_abort = identical
+    if identical:
+        invoke(workload, case, "publish-large", case / "ready")
+        verification = verify(workload, case)
+        if verification["part"]["object"]["version_id"] != observer.winner["version"]:
+            raise ValueError("manifest did not pin the independently created winner")
+    else:
+        reject_staging(workload, case)
+        expect_missing(f"{workload.bucket}/{name}/epochs/{1:020}/manifest.json")
+        verification = None
+    events = observer.take_reads()
+    prove_conflict(events)
+    if identical:
+        prove_absence_response(events)
+    prove_winner(case, observer.winner)
+    return {
+        "winner": observer.winner.copy(),
+        "requests": events,
+        "manifest": verification,
+    }
+
+
+def prove_absence_response(events: list[dict]) -> None:
+    missing = [
+        event
+        for event in events
+        if event["method"] == "DELETE" and event["status"] == 404
+    ]
+    if len(missing) != 1 or not missing[0]["upload_id"]:
+        raise ValueError("did not verify an already-settled owned abort")
+
+
+def negative_preflights(
+    workload: Workload, observer: ReviewProbe, completed: dict
+) -> dict:
+    original = race_payload(workload, completed["part"])
+    changed = change_bytes(original)
+    conflict = competing_epoch(workload, observer, changed, identical=False)
+    identical = competing_epoch(workload, observer, original, identical=True)
+    original.unlink()
+    changed.unlink()
+    dropped = cancelled_write(
+        workload, observer, prepare(workload, observer, "dropped-write", "multipart")
+    )
+    return {
+        "conflicting_completion": conflict,
+        "identical_winner": identical,
+        "dropped_write": dropped,
+    }
+
+
+def measure(workload: Workload, observer: ReviewProbe, report: dict) -> None:
     observer.max_put_bytes = 8 * 1024 * 1024
     completed = lost_completion(workload, observer)
     report["lost_completion"] = completed
     report["owned_abort"] = test_owned_abort(workload, observer, completed)
+    report["negative_preflights"] = negative_preflights(workload, observer, completed)
     report["warmup"] = {
         arm: sample(workload, observer, arm, f"warmup-{arm}") for arm in ARMS
     }
@@ -322,7 +393,7 @@ def run(binary: Path, service: Path, cpu: str, output: Path) -> None:
         request("PUT", bucket)
         request("PUT", f"{bucket}?versioning", "--data-binary", VERSIONING)
         workload = Workload(binary, cpu, output, bucket, started + BUDGET)
-        with publication_proxy(checked_endpoint()) as observer:
+        with review_proxy(checked_endpoint()) as observer:
             measure(workload, observer, report)
         if (
             source_manifest(*SOURCES) != manifest

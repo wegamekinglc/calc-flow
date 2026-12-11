@@ -373,13 +373,10 @@ impl Sink {
                 .as_ref()
                 .expect("opt-in completion client")
                 .clone();
-            self.uploading = Some(multipart::Operation::start(
-                self.store.clone(),
-                completion,
-                config,
-                key,
-                bytes,
-            ));
+            let upload =
+                multipart::Operation::start(self.store.clone(), completion, config, key, bytes);
+            let _cancel_on_drop = upload.cancel_on_drop();
+            self.uploading = Some(upload);
             return self
                 .finish_upload()
                 .await?

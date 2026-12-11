@@ -72,7 +72,12 @@ impl HttpService for PinnedHttp {
 impl PinnedHttp {
     async fn mutate(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
         let xml = multipart::has_xml_response(&request);
-        let response = self.client.call(request).await.map(status_or_body)?;
+        let abort = multipart::is_abort(&request);
+        let response = self.client.call(request).await?;
+        if abort && response.status() == reqwest::StatusCode::NOT_FOUND {
+            return multipart::settled_abort(response).await;
+        }
+        let response = status_or_body(response);
         if xml {
             multipart::bound_xml(response).await
         } else {

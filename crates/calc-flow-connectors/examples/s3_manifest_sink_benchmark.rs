@@ -145,8 +145,44 @@ async fn publish_large_and_signal(
     Ok(())
 }
 
+async fn wait_for_marker(path: &Path) -> BenchResult<()> {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn drop_write_and_wait(
+    sink: &mut dyn TransactionalStreamSink,
+    ready: &Path,
+) -> BenchResult<()> {
+    sink.begin_epoch(Epoch::INITIAL).await?;
+    let batch = large_batch()?;
+    let mut write = Box::pin(sink.write(&batch));
+    let held = ready.with_file_name("hold-part");
+    tokio::select! {
+        result = &mut write => {
+            result?;
+            return Err("write settled before the response was released".into());
+        }
+        result = wait_for_marker(&held) => result?,
+    }
+    drop(write);
+    std::fs::write(ready, b"dropped\n")?;
+    wait_for_marker(&ready.with_file_name("cleanup")).await?;
+    sink.close().await.map_err(Into::into)
+}
+
 async fn run(arm: &str, project: &Path, evidence: &Path, ready: &Path) -> BenchResult<()> {
     let mut sink = sink(project).await?;
+    if arm == "drop-write" {
+        return drop_write_and_wait(sink.as_mut(), ready).await;
+    }
     if arm == "publish-large" {
         return publish_large_and_signal(sink.as_mut(), evidence, ready).await;
     }
@@ -164,7 +200,7 @@ async fn main() -> BenchResult<()> {
     // These arguments select the benchmark arm, fixture, and evidence paths.
     let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args
     let [arm, project, evidence, ready] = arguments.as_slice() else {
-        return Err("usage: s3_manifest_sink_benchmark <prepare|rebuild|recover|publish-large> <binding> <evidence> <ready>".into());
+        return Err("usage: s3_manifest_sink_benchmark <prepare|rebuild|recover|publish-large|drop-write> <binding> <evidence> <ready>".into());
     };
     run(arm, project.as_ref(), evidence.as_ref(), ready.as_ref()).await
 }
