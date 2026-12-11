@@ -325,6 +325,8 @@ CREATE {} input_data ({}) WITH (
     )
     if scenario == "clickhouse-sink":
         destination = os.environ["CONNECTOR_CLICKHOUSE_URL"]
+        # The DDL template is fixed and psycopg quotes the ClickHouse URL as a literal.
+        # nosemgrep: sqlalchemy-execute-raw-query
         connection.execute(
             sql.SQL("""
 CREATE SINK observed AS SELECT id FROM input_data WITH (
@@ -387,7 +389,9 @@ def endpoint_for(args, fixture_path, directory, parquet):
     ready = directory / "endpoint"
     with (
         (directory / "fixture.log").open("w") as log,
-        subprocess.Popen(
+        # Resolved taskset launches the fixed fixture service with argv and no shell.
+        # nosemgrep: dangerous-subprocess-use-audit
+        subprocess.Popen(  # nosec B603
             [
                 external.executable("taskset"),
                 "-c",
