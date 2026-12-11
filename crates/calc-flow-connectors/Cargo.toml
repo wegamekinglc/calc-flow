@@ -42,6 +42,8 @@ websocket = [
 ]
 postgresql = [
     "dep:chrono",
+    "dep:datafusion",
+    "dep:futures-util",
     "dep:hex",
     "dep:postgres-types",
     "dep:pgwire-replication",
