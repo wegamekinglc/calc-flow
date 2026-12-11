@@ -342,6 +342,8 @@ CREATE SINK observed AS SELECT id FROM input_data WITH (
     if scenario == "file-sink":
         destination = Path("committed").resolve()
         destination.mkdir()
+        # The DDL template is fixed and psycopg quotes the output path as a literal.
+        # nosemgrep: sqlalchemy-execute-raw-query
         connection.execute(
             sql.SQL("""
 CREATE SINK observed AS SELECT id FROM input_data WITH (
