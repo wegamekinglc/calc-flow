@@ -43,6 +43,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 type BenchmarkResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn arguments() -> BenchmarkResult<(String, Endpoint, usize)> {
+    // Arguments select a local fixture and expected row count.
+    // nosemgrep: args
     let mut arguments = std::env::args().skip(1);
     let scenario = arguments.next().ok_or("missing scenario")?;
     let endpoint = Endpoint(arguments.next().ok_or("missing endpoint or file path")?);

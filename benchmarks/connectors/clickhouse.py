@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import http.client
 import socket
-import subprocess
+
+# Local fixture process management uses argv and the launcher contract.
+import subprocess  # nosec B404
 import sys
 import time
 from urllib.parse import urlsplit
@@ -73,7 +75,9 @@ def server(binary, directory, cpus):
     ]
     with (
         (directory / "clickhouse.log").open("w") as log,
-        subprocess.Popen(command, cwd=directory, stdout=log, stderr=log) as process,
+        # Resolved taskset and the operator-selected ClickHouse binary run as argv.
+        # nosemgrep: dangerous-subprocess-use-audit
+        subprocess.Popen(command, cwd=directory, stdout=log, stderr=log) as process,  # nosec B603
     ):
         try:
             deadline = time.monotonic() + 20

@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import socket
-import subprocess
+
+# Local fixture process management uses argv and the launcher contract.
+import subprocess  # nosec B404
 import sys
 from pathlib import Path
 
@@ -160,8 +162,15 @@ def verify_versions(parser, env, engines):
     }
     actual = {}
     for name, command in versions.items():
-        actual[name] = subprocess.check_output(
-            command, env=env, text=True, timeout=20
+        # The operator-selected engine executable receives only --version.
+        # nosemgrep: dangerous-subprocess-use-audit
+        actual[name] = subprocess.check_output(  # nosec B603
+            # Version probes use resolved paths and the local benchmark environment.
+            # nosemgrep: dangerous-subprocess-use-tainted-env-args
+            command,
+            env=env,
+            text=True,
+            timeout=20,
         ).strip()
         if MATRIX["versions"][name] not in actual[name]:
             parser.error(f"{name} version mismatch: {actual[name]}")
@@ -196,7 +205,9 @@ def run_kafka(parser, args, output, engines):
     for key in required:
         env[key] = str(Path(env[key]).resolve())
     actual = verify_versions(parser, env, engines)
-    revision = subprocess.check_output(
+    # Resolved Git runs a fixed rev-parse command in the checkout.
+    # nosemgrep: dangerous-subprocess-use-audit
+    revision = subprocess.check_output(  # nosec B603
         [executable("git"), "-C", str(ASSETS), "rev-parse", "HEAD"], text=True
     ).strip()
     with Path(env["CALC_FLOW_BENCH_BIN"]).open("rb") as binary:
@@ -214,7 +225,9 @@ def run_kafka(parser, args, output, engines):
         )
         + "\n"
     )
-    return subprocess.run(
+    # Resolved Bash runs the checked-in Kafka fixture script.
+    # nosemgrep: dangerous-subprocess-use-audit
+    return subprocess.run(  # nosec B603
         [executable("bash"), str(ASSETS / "kafka.sh")], env=env, check=False
     ).returncode
 

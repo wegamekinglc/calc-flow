@@ -8,7 +8,9 @@ import json
 import os
 import shutil
 import signal
-import subprocess
+
+# Local fixture process management uses argv and the launcher contract.
+import subprocess  # nosec B404
 import time
 from pathlib import Path
 
@@ -57,7 +59,9 @@ def group_exists(process):
 
 @contextlib.contextmanager
 def process_group(command, **options):
-    with subprocess.Popen(command, start_new_session=True, **options) as process:
+    # Commands come from trusted local adapter config or built-in argv lists.
+    # nosemgrep: dangerous-subprocess-use-audit
+    with subprocess.Popen(command, start_new_session=True, **options) as process:  # nosec B603
         try:
             yield process
         finally:

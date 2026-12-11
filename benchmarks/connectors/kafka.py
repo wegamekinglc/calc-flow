@@ -3,7 +3,9 @@ import json
 import os
 import re
 import signal
-import subprocess
+
+# Local fixture process management uses argv and the launcher contract.
+import subprocess  # nosec B404
 import threading
 import time
 import traceback
@@ -33,8 +35,17 @@ DAEMON = int(os.environ.get("DAEMON_PID") or 0)
 def start(stack, name, command, env=None):
     handle = stack.enter_context((START / f"kafka-final-{name}.log").open("w"))
     print(name, command, flush=True)
-    return subprocess.Popen(
-        command, stdout=handle, stderr=handle, env=env, cwd=ROOT, start_new_session=True
+    # Only benchmark-built argv lists reach this local lifecycle helper.
+    # nosemgrep: dangerous-subprocess-use-audit
+    return subprocess.Popen(  # nosec B603
+        # The launch environment is built from the local benchmark configuration.
+        # nosemgrep: dangerous-subprocess-use-tainted-env-args
+        command,
+        stdout=handle,
+        stderr=handle,
+        env=env,
+        cwd=ROOT,
+        start_new_session=True,
     )
 
 
@@ -248,6 +259,8 @@ def configure_rw(proc, topic, output, errors):
                 time.sleep(0.25)
             else:
                 with connection:
+                    # The timeout is a fixture integer rendered through psycopg Literal.
+                    # nosemgrep: sqlalchemy-execute-raw-query
                     connection.execute(
                         sql.SQL("SET statement_timeout = {}").format(
                             sql.Literal(f"{DEADLINE}s")

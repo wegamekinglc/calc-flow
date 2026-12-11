@@ -23,6 +23,8 @@ fn env_num(name: &str) -> usize {
 }
 
 fn main() {
+    // Arguments select benchmark modes and fixture endpoints, without an auth check.
+    // nosemgrep: args
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("produce") => producer::run(),

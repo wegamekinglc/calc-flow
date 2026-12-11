@@ -10,7 +10,9 @@ import json
 import os
 import signal
 import socket
-import subprocess
+
+# Local fixture process management uses argv and the launcher contract.
+import subprocess  # nosec B404
 import sys
 import time
 from pathlib import Path
@@ -102,11 +104,12 @@ def arroyo_query(scenario, endpoint, destination):
             "connector = 'filesystem', format = 'parquet', type = 'sink', "
             f"path = {target}, 'rolling_policy.interval' = INTERVAL '1 second'"
         )
+    # Arroyo options and sink values use SQL literals with escaped quotes.
     return f"""
 CREATE TABLE input_data ({COLUMNS}) WITH ({options});
 CREATE TABLE observed (id BIGINT) WITH ({sink});
 INSERT INTO observed SELECT id FROM input_data;
-"""
+"""  # nosec B608
 
 
 def arroyo_adapter(binary, scenario, endpoint, rows):
@@ -118,7 +121,9 @@ def arroyo_adapter(binary, scenario, endpoint, rows):
     query.write_text(arroyo_query(scenario, endpoint, destination))
     with (
         Path("arroyo.stdout.log").open("w+") as log,
-        subprocess.Popen(
+        # The operator-provided Arroyo binary receives a generated fixture SQL file.
+        # nosemgrep: dangerous-subprocess-use-audit
+        subprocess.Popen(  # nosec B603
             [
                 binary,
                 "-c",
@@ -249,7 +254,9 @@ def risingwave_adapter(binary, scenario, endpoint, rows):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    with subprocess.Popen(
+    # The operator-provided RisingWave binary receives loopback fixture options.
+    # nosemgrep: dangerous-subprocess-use-audit
+    with subprocess.Popen(  # nosec B603
         [
             binary,
             "single_node",
@@ -307,6 +314,8 @@ def observe_risingwave(connection, scenario, endpoint, rows):
     wait_for_compute(connection)
     connection.execute("SET streaming_parallelism = 1")
     kind = "TABLE" if scenario == "file-source" else "SOURCE"
+    # DDL grammar is fixed and the fixture path is a psycopg Literal.
+    # nosemgrep: sqlalchemy-execute-raw-query
     connection.execute(
         sql.SQL("""
 CREATE {} input_data ({}) WITH (
@@ -421,15 +430,23 @@ def engine_paths(engines, scenario):
 
 def verify_engine_versions(paths, versions):
     for engine in paths.keys() - {"calcflow"}:
-        version = subprocess.check_output(
-            [paths[engine], "--version"], text=True, timeout=10
+        # The resolved engine selected by the operator receives only --version.
+        # nosemgrep: dangerous-subprocess-use-audit
+        version = subprocess.check_output(  # nosec B603
+            # The binary path is resolved from the explicit benchmark configuration.
+            # nosemgrep: dangerous-subprocess-use-tainted-env-args
+            [paths[engine], "--version"],
+            text=True,
+            timeout=10,
         ).strip()
         if versions[engine] not in version:
             raise ValueError(f"{engine} version mismatch: {version}")
 
 
 def record_configuration(output, args, fixture_path, parquet, paths, server_binary):
-    revision = subprocess.check_output(
+    # Resolved Git runs a fixed rev-parse command in the checkout.
+    # nosemgrep: dangerous-subprocess-use-audit
+    revision = subprocess.check_output(  # nosec B603
         [external.executable("git"), "-C", str(ASSETS), "rev-parse", "HEAD"], text=True
     ).strip()
     configuration = {
@@ -618,7 +635,9 @@ if __name__ == "__main__":
         binary, scenario, endpoint, rows = arguments
         sys.exit(risingwave_adapter(binary, scenario, endpoint, int(rows)))
     elif action == "calcflow":
-        subprocess.run(arguments, check=True)
+        # The internal adapter passes the resolved binary and fixture values as argv.
+        # nosemgrep: dangerous-subprocess-use-audit
+        subprocess.run(arguments, check=True)  # nosec B603
         if arguments[1] == "clickhouse-sink":
             clickhouse.observe(
                 os.environ["CONNECTOR_CLICKHOUSE_URL"], int(arguments[3])

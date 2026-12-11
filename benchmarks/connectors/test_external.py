@@ -2,7 +2,9 @@
 
 import contextlib
 import os
-import subprocess
+
+# Local fixture process management uses argv and the launcher contract.
+import subprocess  # nosec B404
 import sys
 import tempfile
 import time
