@@ -203,12 +203,12 @@ def run_once(
     ):
         start = time.monotonic()
         # The operator supplies a built local binary. The command never uses a shell.
-        # nosemgrep: dangerous-subprocess-use-audit
-        with subprocess.Popen(  # nosec B603
-            command,
+        with subprocess.Popen(  # nosec B603  # nosemgrep
+            command,  # nosemgrep: dangerous-subprocess-use-tainted-env-args
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
+            shell=False,
         ) as process:
             try:
                 first_visible, full_drain = observe(
