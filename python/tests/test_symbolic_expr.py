@@ -141,6 +141,7 @@ def test_public_surface_is_the_frozen_export_list() -> None:
         "changelog_sql",
         "sql",
         "snapshot_sql",
+        "aligned_snapshot_sql",
         "table",
         "table_input",
         "ts",
