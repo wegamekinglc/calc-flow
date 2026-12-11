@@ -11,6 +11,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_postgres_append_runs_with_service_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  postgres-append:\n", suite)
+        job = suite.split("  postgres-append:\n", 1)[1]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("image: postgres:16", job)
+        self.assertIn("--health-cmd pg_isready", job)
+        self.assertIn("--example postgres_append_benchmark", job)
+        self.assertIn("-m benchmarks.connectors.postgres_append.run", job)
+        self.assertIn("--psql", job)
+        self.assertIn("if: always()", job)
+        for suffix in ("json", "log", "csv"):
+            self.assertIn(f"target/postgres-append-benchmark/**/*.{suffix}", job)
+        summary = suite.split("  summary:\n", 1)[1].split("  postgres-append:\n", 1)[0]
+        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
+
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"
@@ -223,6 +243,22 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "  sql-datafusion-matrix:\n", 1
         )[0]
         self.assertIn("--warmups 2", paired)
+
+    def test_kafka_ready_batching_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  kafka-ready:\n", 1)[1]
+        for text in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "apache/kafka:3.9.0",
+            "--partitions 2",
+            "kafka_ready_benchmark",
+            "benchmarks.connectors.kafka_ready.run",
+            "if: always()",
+        ):
+            self.assertIn(text, job)
 
     def test_complete_suite_runs_twice_daily_outside_regular_ci(self):
         linux = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
