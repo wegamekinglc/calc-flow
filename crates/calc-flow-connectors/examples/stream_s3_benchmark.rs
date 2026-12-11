@@ -147,7 +147,8 @@ async fn run(arm: &str, project: PathBuf, output: PathBuf) -> BenchResult<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> BenchResult<()> {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    // These arguments select the benchmark arm, fixture, and evidence paths.
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args
     let [arm, project, output] = arguments.as_slice() else {
         return Err("usage: stream_s3_benchmark <prepare|linear|seek> <project> <output>".into());
     };
