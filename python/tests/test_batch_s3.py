@@ -83,7 +83,7 @@ def test_batch_s3_keeps_pinned_version_after_overwrite() -> None:
     not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
     reason="requires the connector-s3 build",
 )
-def test_runtime_capabilities_include_finite_s3_and_stream_metadata() -> None:
+def test_runtime_capabilities_include_finite_s3() -> None:
     available = cf.Runtime().capabilities().connectors
     (s3,) = [item for item in available if item.name == "s3"]
     assert (s3.provider, s3.version, s3.kind) == (
@@ -97,13 +97,24 @@ def test_runtime_capabilities_include_finite_s3_and_stream_metadata() -> None:
     assert s3.capabilities.replay == "replayable_exact"
     assert s3.options_schema["version_id"] == "string"
 
-    (file,) = [item for item in available if item.name == "file"]
+
+def test_runtime_capabilities_include_file_metadata() -> None:
+    (file,) = [
+        item for item in cf.Runtime().capabilities().connectors if item.name == "file"
+    ]
     assert file.kind == "both" and file.finite_read and file.finite_write
     assert file.capabilities.replay == "replayable_exact"
     assert "json" in file.formats
+
+
+def test_runtime_capabilities_include_http_metadata_when_enabled() -> None:
+    available = cf.Runtime().capabilities().connectors
     for stream in (item for item in available if item.name == "http"):
-        assert stream.kind == "source"
-        assert not stream.finite_read and not stream.finite_write
+        assert (stream.kind, stream.finite_read, stream.finite_write) == (
+            "source",
+            False,
+            False,
+        )
         assert stream.capabilities.polling
         assert stream.capabilities.delivery == "best_effort"
 
