@@ -45,6 +45,7 @@ def measure(directory, specification, env, rows, cpus, timeout):
     peak = 0
     cpu = 0.0
     status = "incomplete"
+    reason = None
     prefix = ["taskset", "-c", cpus]
     with (directory / "prepare.log").open("w") as prepare_log:
         if specification.get("prepare"):
@@ -111,8 +112,16 @@ def measure(directory, specification, env, rows, cpus, timeout):
                     if exit_code is not None:
                         if exit_code == 0 and count == rows:
                             status = "passed"
+                        elif exit_code:
+                            status = "failed"
+                            reason = f"adapter exited with status {exit_code}"
+                        else:
+                            reason = (
+                                "adapter exited before all expected IDs were visible"
+                            )
                         break
                     if elapsed >= timeout:
+                        reason = f"observation timed out after {timeout} seconds"
                         break
                     time.sleep(0.05)
             finally:
@@ -128,6 +137,7 @@ def measure(directory, specification, env, rows, cpus, timeout):
                     process.wait(5)
     return {
         "status": status,
+        "reason": reason,
         "verified_unique": count,
         "first_visible_seconds": first,
         "drain_seconds": finished,
@@ -188,14 +198,22 @@ def run(args, output, engines, scenario):
 def write_results(output, results):
     (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     lines = [
-        "| Engine | Status | Unique ID/s | First visible (s) | Drain (s) |",
-        "| --- | --- | ---: | ---: | ---: |",
+        "| Engine | Status | Unique ID/s | First visible (s) | Drain (s) |"
+        " CPU (s) | RSS (MiB) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for result in results:
         data = [
             result.get(field)
-            for field in ("rows_s", "first_visible_seconds", "drain_seconds")
+            for field in (
+                "rows_s",
+                "first_visible_seconds",
+                "drain_seconds",
+                "process_cpu_seconds_sampled",
+            )
         ]
+        peak = result.get("engine_peak_rss_bytes")
+        data.append(peak / 2**20 if peak is not None else None)
         cells = " | ".join(
             f"{value:.2f}" if value is not None else "—" for value in data
         )
