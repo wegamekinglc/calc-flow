@@ -5,6 +5,16 @@
 # When this file exists, the "Ignored files" settings on the Codacy UI do not
 # apply and every exclusion must live here.
 engines:
+  SQLint:
+    # These fixtures use connector DDL from the named engines. The live
+    # connector smoke runs parse and execute them with the native engines.
+    exclude_paths:
+      - "benchmarks/connectors/kafka-steady-arroyo.sql"
+      - "benchmarks/connectors/kafka-steady-risingwave.sql"
+  tsqllint:
+    # Arroyo connector DDL does not use SQL Server session directives.
+    exclude_paths:
+      - "benchmarks/connectors/kafka-steady-arroyo.sql"
   bandit:
     # Pytest assertions are test oracles, not production authorization checks.
     exclude_paths:

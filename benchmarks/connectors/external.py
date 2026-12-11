@@ -63,16 +63,7 @@ def process_group(command, **options):
                 process.wait(5)
 
 
-def measure(directory, specification, env, rows, cpus, timeout):
-    seen = bytearray(rows)
-    count = 0
-    first = None
-    finished = None
-    peak = 0
-    cpu = 0.0
-    status = "incomplete"
-    reason = None
-    prefix = ["taskset", "-c", cpus]
+def prepare(directory, specification, env, prefix, timeout):
     with (directory / "prepare.log").open("w") as prepare_log:
         if specification.get("prepare"):
             command = prefix + specification["prepare"]
@@ -88,6 +79,110 @@ def measure(directory, specification, env, rows, cpus, timeout):
                     raise ValueError("prepare exited with a remaining process group")
                 if exit_code:
                     raise subprocess.CalledProcessError(exit_code, command)
+
+
+def complete_lines(observer, exited):
+    while True:
+        offset = observer.tell()
+        line = observer.readline()
+        if line.endswith("\n"):
+            yield line
+            continue
+        if line and exited:
+            raise ValueError("adapter output ends with an incomplete ID record")
+        observer.seek(offset)
+        return
+
+
+class AcceptedIds:
+    def __init__(self, rows, started):
+        self.seen = bytearray(rows)
+        self.started = started
+        self.count = 0
+        self.first = None
+        self.finished = None
+
+    def accept(self, line):
+        row_id = json.loads(line)["id"]
+        if type(row_id) is not int or not FIRST_ID <= row_id < FIRST_ID + len(
+            self.seen
+        ):
+            raise ValueError(f"unexpected ID {row_id!r}")
+        index = row_id - FIRST_ID
+        if self.seen[index]:
+            raise ValueError(f"duplicate ID {row_id}")
+        self.seen[index] = 1
+        self.count += 1
+        if self.count == 1 or self.count == len(self.seen):
+            verified_at = time.monotonic() - self.started
+            if self.count == 1:
+                self.first = verified_at
+            if self.count == len(self.seen):
+                self.finished = verified_at
+
+
+def exit_result(exit_code, count, rows):
+    if exit_code:
+        return "failed", f"adapter exited with status {exit_code}"
+    if count == rows:
+        return "passed", None
+    return "incomplete", "adapter exited before all expected IDs were visible"
+
+
+def sample_usage(tracked, writer, started):
+    try:
+        cpu, rss = usage(tracked)
+    except psutil.NoSuchProcess:
+        return 0.0, 0
+    writer.writerow((time.monotonic() - started, cpu, rss))
+    return cpu, rss
+
+
+def observe(process, observer, writer, rows, started, timeout):
+    accepted = AcceptedIds(rows, started)
+    tracked = psutil.Process(process.pid)
+    peak = 0
+    cpu = 0.0
+    while True:
+        exit_code = process.poll()
+        if exit_code is not None and group_exists(process):
+            status, reason = "failed", "adapter exited with a remaining process group"
+            break
+        if exit_code is None:
+            used_cpu, rss = sample_usage(tracked, writer, started)
+            cpu, peak = max(cpu, used_cpu), max(peak, rss)
+        for line in complete_lines(observer, exit_code is not None):
+            accepted.accept(line)
+        if exit_code is not None:
+            status, reason = exit_result(exit_code, accepted.count, rows)
+            break
+        if time.monotonic() - started >= timeout:
+            status, reason = (
+                "incomplete",
+                f"observation timed out after {timeout} seconds",
+            )
+            break
+        time.sleep(POLL_INTERVAL_SECONDS)
+    return observation_result(accepted, status, reason, cpu, peak)
+
+
+def observation_result(accepted, status, reason, cpu, peak):
+    return {
+        "status": status,
+        "reason": reason,
+        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
+        "verified_unique": accepted.count,
+        "first_visible_seconds": accepted.first,
+        "drain_seconds": accepted.finished,
+        "rows_s": accepted.count / accepted.finished if status == "passed" else None,
+        "process_cpu_seconds_sampled": cpu,
+        "engine_peak_rss_bytes": peak,
+    }
+
+
+def measure(directory, specification, env, rows, cpus, timeout):
+    prefix = ["taskset", "-c", cpus]
+    prepare(directory, specification, env, prefix, timeout)
     with (
         (directory / "ids.ndjson").open("w+") as ids,
         (directory / "engine.log").open("w") as log,
@@ -106,71 +201,32 @@ def measure(directory, specification, env, rows, cpus, timeout):
             ) as process,
             (directory / "ids.ndjson").open() as observer,
         ):
-            tracked = psutil.Process(process.pid)
-            while True:
-                exit_code = process.poll()
-                if exit_code is not None and group_exists(process):
-                    status = "failed"
-                    reason = "adapter exited with a remaining process group"
-                    break
-                if exit_code is None:
-                    try:
-                        usage_cpu, rss = usage(tracked)
-                        cpu, peak = max(cpu, usage_cpu), max(peak, rss)
-                        writer.writerow((time.monotonic() - started, usage_cpu, rss))
-                    except psutil.NoSuchProcess:
-                        pass
-                while True:
-                    offset = observer.tell()
-                    line = observer.readline()
-                    if not line.endswith("\n"):
-                        if line and exit_code is not None:
-                            raise ValueError(
-                                "adapter output ends with an incomplete ID record"
-                            )
-                        observer.seek(offset)
-                        break
-                    row_id = json.loads(line)["id"]
-                    if (
-                        type(row_id) is not int
-                        or not FIRST_ID <= row_id < FIRST_ID + rows
-                    ):
-                        raise ValueError(f"unexpected ID {row_id!r}")
-                    index = row_id - FIRST_ID
-                    if seen[index]:
-                        raise ValueError(f"duplicate ID {row_id}")
-                    seen[index] = 1
-                    count += 1
-                    if count == 1 or count == rows:
-                        verified_at = time.monotonic() - started
-                        if count == 1:
-                            first = verified_at
-                        if count == rows:
-                            finished = verified_at
-                if exit_code is not None:
-                    if exit_code == 0 and count == rows:
-                        status = "passed"
-                    elif exit_code:
-                        status = "failed"
-                        reason = f"adapter exited with status {exit_code}"
-                    else:
-                        reason = "adapter exited before all expected IDs were visible"
-                    break
-                if time.monotonic() - started >= timeout:
-                    reason = f"observation timed out after {timeout} seconds"
-                    break
-                time.sleep(POLL_INTERVAL_SECONDS)
-    return {
-        "status": status,
-        "reason": reason,
-        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
-        "verified_unique": count,
-        "first_visible_seconds": first,
-        "drain_seconds": finished,
-        "rows_s": rows / finished if status == "passed" else None,
-        "process_cpu_seconds_sampled": cpu,
-        "engine_peak_rss_bytes": peak,
+            return observe(process, observer, writer, rows, started, timeout)
+
+
+def run_adapter(args, directory, spec, fixture_path):
+    directory.mkdir()
+    env = dict(
+        os.environ,
+        CONNECTOR_FIXTURE=str(fixture_path),
+        CONNECTOR_ROWS=str(args.rows),
+        CONNECTOR_WORKDIR=str(directory),
+    )
+    details = {
+        key: spec[key]
+        for key in (
+            "version",
+            "encoding",
+            "durability",
+            "delivery",
+            "resource_boundary",
+        )
     }
+    try:
+        result = measure(directory, spec, env, args.rows, args.engine_cpu, args.timeout)
+    except (ValueError, KeyError, subprocess.SubprocessError, OSError) as error:
+        result = {"status": "failed", "reason": str(error)}
+    return {**result, **details}
 
 
 def run(args, output, engines, scenario):
@@ -183,39 +239,12 @@ def run(args, output, engines, scenario):
     results = []
     for engine in engines:
         spec = specs.get(engine)
-        if not scenario[engine] or spec is None:
-            result = {
-                "status": "blocked" if scenario[engine] else "unsupported",
-                "reason": scenario["blocker"]
-                if scenario[engine]
-                else "No matching connector",
-            }
+        if not scenario[engine]:
+            result = {"status": "unsupported", "reason": "No matching connector"}
+        elif spec is None:
+            result = {"status": "blocked", "reason": scenario["blocker"]}
         else:
-            directory = output / engine
-            directory.mkdir()
-            env = dict(
-                os.environ,
-                CONNECTOR_FIXTURE=str(fixture_path),
-                CONNECTOR_ROWS=str(args.rows),
-                CONNECTOR_WORKDIR=str(directory),
-            )
-            details = {
-                key: spec[key]
-                for key in (
-                    "version",
-                    "encoding",
-                    "durability",
-                    "delivery",
-                    "resource_boundary",
-                )
-            }
-            try:
-                result = measure(
-                    directory, spec, env, args.rows, args.engine_cpu, args.timeout
-                )
-            except (ValueError, KeyError, subprocess.SubprocessError, OSError) as error:
-                result = {"status": "failed", "reason": str(error)}
-            result.update(details)
+            result = run_adapter(args, output / engine, spec, fixture_path)
         results.append(dict(result, scenario=args.scenario, engine=engine))
         write_results(output, results)
     return exit_status(results)

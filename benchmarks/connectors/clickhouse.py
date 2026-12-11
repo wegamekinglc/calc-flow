@@ -16,13 +16,10 @@ VERSION = "26.8.61.11"
 def query(endpoint, sql):
     target = urlsplit(endpoint)
     if (
-        target.scheme != "http"
-        or target.hostname != "127.0.0.1"
-        or target.port is None
-        or target.username is not None
-        or target.path != "/"
-        or target.query
-        or target.fragment
+        target.port is None
+        or target.netloc != f"127.0.0.1:{target.port}"
+        or (target.scheme, target.path, target.query, target.fragment)
+        != ("http", "/", "", "")
     ):
         raise ValueError("ClickHouse observer requires an HTTP loopback endpoint")
     with contextlib.closing(
