@@ -269,7 +269,11 @@ def worker(workload: Workload, output: Path) -> Iterator[subprocess.Popen[bytes]
     with (
         (output / "worker.log").open("w", encoding="utf-8") as log,
         subprocess.Popen(  # noqa: S603  # nosec B603  # nosemgrep
-            argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
+            argv,  # nosemgrep
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=env,
         ) as process,
     ):
         try:

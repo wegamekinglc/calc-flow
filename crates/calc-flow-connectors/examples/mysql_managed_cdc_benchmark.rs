@@ -342,7 +342,7 @@ async fn run(root: &Path) -> BenchmarkResult<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> BenchmarkResult<()> {
     // The observer supplies only a fresh result directory on the command line.
-    let root = std::env::args_os() // nosemgrep: args
+    let root = std::env::args_os() // nosemgrep
         .nth(1)
         .map(PathBuf::from)
         .ok_or("missing MySQL CDC benchmark output directory")?;

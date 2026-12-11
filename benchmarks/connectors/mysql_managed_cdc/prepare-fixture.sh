@@ -32,7 +32,7 @@ timeout 180s docker run --detach --name "$container" --publish 127.0.0.1::3306 \
   --binlog-row-image=FULL --binlog-row-metadata=FULL --binlog-transaction-compression=ON \
   --ssl-ca=/cf/tls/ca.pem --ssl-cert=/cf/tls/server.pem --ssl-key=/cf/tls/server.key
 
-for attempt in {1..45}; do
+for _ in {1..45}; do
     if timeout 5s docker exec --env MYSQL_PWD=managed-admin-fixture "$container" \
         mysqladmin --host=127.0.0.1 --protocol=TCP --user=root ping; then
         timeout 10s docker exec -i --env MYSQL_PWD=managed-admin-fixture "$container" \
