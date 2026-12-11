@@ -61,6 +61,22 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("if: always()", recovery)
         self.assertNotIn("--benchmark-disable", recovery)
 
+    def test_parquet_replay_is_isolated_and_retains_exact_observations(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = suite.split("  parquet-replay:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("--release --locked -p calc-flow-connectors", job)
+        self.assertIn('taskset -c "$PARQUET_OBSERVER_CPU"', job)
+        self.assertIn('--cpu "$PARQUET_WORKER_CPU"', job)
+        self.assertIn("benchmark-parquet-replay-${{ github.run_id }}", job)
+        self.assertIn("target/parquet-replay/**/*.json", job)
+        self.assertIn("target/parquet-replay/**/*.csv", job)
+        self.assertIn("target/parquet-replay/**/*.log", job)
+
     def test_report_operator_shard_installs_finance_in_schedule_and_recovery(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
@@ -383,6 +399,19 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             ['- cron: "0 22 * * *"', '- cron: "0 10 * * *"'],
         )
 
+    def test_scheduled_stream_parquet_parts_preserves_external_evidence(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = suite.split("  stream-parquet-parts:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("needs.prepare.outputs.head", job)
+        self.assertIn("--example stream_parquet_parts_benchmark", job)
+        self.assertIn("-m benchmarks.connectors.stream_parquet_parts.run", job)
+        self.assertIn("if: always()", job)
+        self.assertIn("benchmark-stream-parquet-parts-", job)
+        self.assertIn("target/stream-part-evidence/**/*.json", job)
+
     def test_final_tables_and_artifacts_are_emitted_on_failure(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
@@ -519,22 +548,6 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         )
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
-
-    def test_parquet_replay_is_isolated_and_retains_exact_observations(self):
-        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
-            encoding="utf-8"
-        )
-        job = suite.split("  parquet-replay:\n", 1)[1].split("  summary:\n", 1)[0]
-        self.assertIn("needs: prepare", job)
-        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
-        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
-        self.assertIn("--release --locked -p calc-flow-connectors", job)
-        self.assertIn('taskset -c "$PARQUET_OBSERVER_CPU"', job)
-        self.assertIn('--cpu "$PARQUET_WORKER_CPU"', job)
-        self.assertIn("benchmark-parquet-replay-${{ github.run_id }}", job)
-        self.assertIn("target/parquet-replay/**/*.json", job)
-        self.assertIn("target/parquet-replay/**/*.csv", job)
-        self.assertIn("target/parquet-replay/**/*.log", job)
 
     def test_large_shard_budgets_cover_complete_measurements(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

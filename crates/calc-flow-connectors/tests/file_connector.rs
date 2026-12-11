@@ -1543,3 +1543,89 @@ async fn test_file_recovery_rejects_evidence_identity_mismatch_without_mutation(
         }
     }
 }
+
+#[tokio::test]
+async fn transactional_file_sink_groups_small_batches_per_epoch() {
+    let root = tempfile::tempdir().unwrap();
+    let options = BTreeMap::from([
+        ("path".to_owned(), json!(root.path())),
+        ("output".to_owned(), json!("out")),
+        ("target_part_rows".to_owned(), json!(4)),
+    ]);
+    let factory = calc_flow_connectors::FileSinkFactory::new();
+    let mut sink = factory
+        .open_transactional(&options, &NoSecrets)
+        .await
+        .unwrap()
+        .unwrap();
+    sink.open().await.unwrap();
+    sink.begin_epoch(Epoch::INITIAL).await.unwrap();
+    sink.write(&sample_batch(1)).await.unwrap();
+    sink.write(&sample_batch(2)).await.unwrap();
+    sink.write(&sample_batch(2)).await.unwrap();
+
+    let evidence = sink.pre_commit(Epoch::INITIAL).await.unwrap();
+    assert_eq!(evidence["rows"], json!(5));
+    assert_eq!(
+        evidence["parts"],
+        json!(["part-0000.parquet", "part-0001.parquet"])
+    );
+    assert!(!root.path().join("out/epoch=1").exists());
+    sink.commit(Epoch::INITIAL, &evidence).await.unwrap();
+
+    let values = flattened_part_values(&root.path().join("out/epoch=1"), &evidence["parts"]);
+    assert_eq!(values, [1, 1, 2, 1, 2]);
+
+    let next = Epoch::INITIAL.next().unwrap();
+    sink.begin_epoch(next).await.unwrap();
+    sink.write(&sample_batch(2)).await.unwrap();
+    sink.write(&sample_batch(1)).await.unwrap();
+    let prepared = sink.pre_commit(next).await.unwrap();
+    assert_eq!(prepared["rows"], json!(3));
+    assert_eq!(prepared["parts"], json!(["part-0000.parquet"]));
+    assert!(!root.path().join("out/epoch=2").exists());
+
+    let recovery = calc_flow::SinkRecovery::from_parts(
+        next,
+        true,
+        calc_flow::SinkDelivery::Transactional,
+        prepared.clone(),
+    );
+    drop(sink);
+    let mut restored = factory
+        .open_transactional(&options, &NoSecrets)
+        .await
+        .unwrap()
+        .unwrap();
+    restored.open().await.unwrap();
+    restored.recover(&recovery).await.unwrap();
+    let values = flattened_part_values(&root.path().join("out/epoch=2"), &prepared["parts"]);
+    assert_eq!(values, [1, 2, 1]);
+}
+
+fn flattened_part_values(directory: &Path, parts: &Value) -> Vec<i64> {
+    use datafusion::arrow::array::Int64Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    parts
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|part| {
+            let file = std::fs::File::open(directory.join(part.as_str().unwrap())).unwrap();
+            ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .build()
+                .unwrap()
+                .flat_map(|batch| {
+                    batch
+                        .unwrap()
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec()
+                })
+        })
+        .collect()
+}

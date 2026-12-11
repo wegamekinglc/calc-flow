@@ -107,6 +107,12 @@ no run has restored them for 24 hours since. Preview a cleanup with
 | Rust             | Every `[[bench]]` target in the core crate          | Core, allocation, state/window, Join/ASOF, SQL/DataFusion |
 | Lifecycle        | Isolated checkpoint/recovery benchmark              | Minimum 20 rounds for evidence validation                 |
 
+The scheduled connector jobs also verify external publication. The
+[streaming Parquet part benchmark](../benchmarks/connectors/stream_parquet_parts/README.md)
+compares one part per message with grouped writes in the same checkpoint
+epoch. It records paired, independently verified publication results and
+retains the raw evidence alongside the scheduled workflow report.
+
 Each Python scale includes nine streaming operator examples, four selected
 `Program.execute` cases, and six compiled Batch expression parity cases. The
 paired declarations cover native and SQL projection, cumulative average, and

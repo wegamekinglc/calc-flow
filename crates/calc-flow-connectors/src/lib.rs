@@ -175,6 +175,8 @@ fn file_connector_descriptor() -> ConnectorDescriptor {
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
             ("max_batch_bytes".to_string(), serde_json::json!("u64")),
             ("max_file_bytes".to_string(), serde_json::json!("u64")),
+            ("target_part_rows".to_string(), serde_json::json!("u64")),
+            ("target_part_bytes".to_string(), serde_json::json!("u64")),
             // Sink-side option naming the output directory under `path`.
             ("output".to_string(), serde_json::json!("string")),
         ]),
@@ -302,7 +304,7 @@ impl ConnectorSinkFactory for FileSinkFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        FileSinkConfig::from_options(options).map(drop)
+        TransactionalParquetSink::validate_options(options)
     }
 
     async fn open(
@@ -310,8 +312,10 @@ impl ConnectorSinkFactory for FileSinkFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSink>> {
-        let config = FileSinkConfig::from_options(options)?;
-        Ok(Box::new(OrdinaryParquetSink::new(config, Epoch::INITIAL)?))
+        Ok(Box::new(OrdinaryParquetSink {
+            inner: TransactionalParquetSink::from_options(options)?,
+            epoch: Epoch::INITIAL,
+        }))
     }
 
     async fn open_transactional(
@@ -319,8 +323,9 @@ impl ConnectorSinkFactory for FileSinkFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Option<Box<dyn TransactionalStreamSink>>> {
-        let config = FileSinkConfig::from_options(options)?;
-        Ok(Some(Box::new(TransactionalParquetSink::new(config)?)))
+        Ok(Some(Box::new(TransactionalParquetSink::from_options(
+            options,
+        )?)))
     }
 }
 
