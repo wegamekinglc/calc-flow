@@ -5,7 +5,7 @@ use std::path::Path;
 
 use arrow::ipc::writer::FileWriter;
 use calc_flow::{Result, SecretHandle, SecretReference, SecretResolver, SourceEvent, StreamSource};
-use calc_flow_connectors::clickhouse::{ClickHouseSource, ClickHouseSourceConfig};
+use calc_flow_connectors::clickhouse::ClickHouseSource;
 use serde_json::{Value, json};
 
 type WorkerResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -40,7 +40,8 @@ fn source_options(format: &str, table: &str) -> Value {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> WorkerResult<()> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    // These arguments select a benchmark format, fixture table, and output path.
+    let args = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args
     let [format, table, output] = args.as_slice() else {
         return Err("expected <read-format> <table> <output-directory>".into());
     };
@@ -48,11 +49,9 @@ async fn main() -> WorkerResult<()> {
 }
 
 async fn run(format: &str, table: &str, output: &Path) -> WorkerResult<()> {
-    let config = ClickHouseSourceConfig::from_options(&serde_json::from_value(source_options(
-        format, table,
-    ))?)?;
+    let mut source =
+        ClickHouseSource::from_options(&serde_json::from_value(source_options(format, table))?)?;
     let endpoint = LoopbackEndpoint(std::env::var("CALC_FLOW_CLICKHOUSE_ARROW_BENCH_URL")?);
-    let mut source = ClickHouseSource::new(config)?;
     source.open_with_secrets(None, &endpoint).await?;
     let (rows, pages) = drain(&mut source, &endpoint, output).await?;
     source.close().await?;

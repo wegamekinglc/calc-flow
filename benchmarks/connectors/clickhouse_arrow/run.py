@@ -212,8 +212,13 @@ def run_worker(
     ):
         started = time.monotonic()
         timeout = min(started + PROCESS_SECONDS, measurement.deadline)
-        with subprocess.Popen(  # nosec B603
-            args, env=environment, stdout=stdout, stderr=stderr, start_new_session=True
+        # The observer launches its local worker directly with argv and no shell.
+        with subprocess.Popen(  # nosec B603  # nosemgrep
+            args,  # nosemgrep: dangerous-subprocess-use-tainted-env-args
+            env=environment,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
         ) as process:
             try:
                 return observe(process, path, timeout, started), started

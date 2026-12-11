@@ -25,6 +25,7 @@ use calc_flow::{
     WatermarkSupport,
 };
 use serde_json::Value;
+use tokio::task::{JoinError, JoinHandle};
 
 mod arrow_stream;
 
@@ -97,8 +98,6 @@ pub struct ClickHouseSourceConfig {
     pub table: String,
     /// Source mode: bounded snapshot or tie-breaker polling.
     pub mode: ChSourceMode,
-    /// Data-page response format.
-    pub read_format: ChReadFormat,
     /// Cursor column (event-time or sequence).
     pub cursor_column: String,
     /// Unique tie-breaker column for rows sharing a cursor value.
@@ -128,7 +127,7 @@ pub enum ChSourceMode {
 
 /// `ClickHouse` data-page transport. Cursor metadata always uses `JSONEachRow`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ChReadFormat {
+enum ChReadFormat {
     /// The default row-oriented JSON transport.
     #[default]
     JsonEachRow,
@@ -164,6 +163,8 @@ impl ChReadFormat {
 impl ClickHouseSourceConfig {
     /// Parses the source configuration from connector options.
     ///
+    /// Use [`ClickHouseSource::from_options`] to select the data-page format.
+    ///
     /// # Errors
     ///
     /// Returns [`CalcFlowError::InvalidArgument`] naming the offending
@@ -180,7 +181,7 @@ impl ClickHouseSourceConfig {
         let columns = source_columns(options, &cursor_column, &tie_breaker_column)?;
         let config =
             Self::transport_options(options, table, cursor_column, tie_breaker_column, columns)?;
-        config.output_schema()?;
+        config.output_schema(ChReadFormat::JsonEachRow)?;
         Ok(config)
     }
 
@@ -194,7 +195,6 @@ impl ClickHouseSourceConfig {
         Ok(Self {
             table,
             mode: parse_source_mode(options)?,
-            read_format: ChReadFormat::from_options(options)?,
             cursor_column,
             tie_breaker_column,
             tie_breaker_unique: true,
@@ -212,9 +212,9 @@ impl ClickHouseSourceConfig {
         })
     }
 
-    fn output_schema(&self) -> Result<SchemaRef> {
+    fn output_schema(&self, read_format: ChReadFormat) -> Result<SchemaRef> {
         let schema = crate::arrow_schema::schema_from_spec(&self.columns)?;
-        if self.read_format == ChReadFormat::ArrowStream {
+        if read_format == ChReadFormat::ArrowStream {
             self.validate_arrow_schema(&schema)?;
         }
         Ok(schema)
@@ -319,6 +319,8 @@ fn parse_column_list(options: &JsonMap) -> Result<Vec<ArrowFieldSpec>> {
     Ok(fields)
 }
 
+type DecodeResult = Result<Vec<RecordBatch>>;
+
 struct SourcePage {
     records: Vec<RecordBatch>,
     cursor: (String, String),
@@ -328,6 +330,8 @@ struct SourcePage {
 pub struct ClickHouseSource {
     capabilities: SourceCapabilities,
     config: ClickHouseSourceConfig,
+    read_format: ChReadFormat,
+    pending_decode: Option<JoinHandle<DecodeResult>>,
     client: reqwest::Client,
     /// Snapshot upper bound fixed at open; rows above it stay out.
     upper_bound: Option<(String, String)>,
@@ -342,13 +346,27 @@ pub struct ClickHouseSource {
 }
 
 impl ClickHouseSource {
-    /// Builds the source.
+    /// Builds a source that reads `JSONEachRow` data pages.
     ///
     /// # Errors
     ///
     /// Returns the configuration error.
     pub fn new(config: ClickHouseSourceConfig) -> Result<Self> {
-        let schema = SourceSchema::Exact(config.output_schema()?);
+        Self::build(config, ChReadFormat::JsonEachRow)
+    }
+
+    /// Builds the source from connector options, including an optional data-page format.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration or an incompatible source schema.
+    pub fn from_options(options: &JsonMap) -> Result<Self> {
+        let config = ClickHouseSourceConfig::from_options(options)?;
+        Self::build(config, ChReadFormat::from_options(options)?)
+    }
+
+    fn build(config: ClickHouseSourceConfig, read_format: ChReadFormat) -> Result<Self> {
+        let schema = SourceSchema::Exact(config.output_schema(read_format)?);
         let capabilities = SourceCapabilities {
             replay_positioning: calc_flow::ReplayPositioning::ExactPauseReportAndSeek,
             delivery: calc_flow::SourceDeliveryCapability::Lossless,
@@ -364,6 +382,8 @@ impl ClickHouseSource {
         Ok(Self {
             capabilities,
             config,
+            read_format,
+            pending_decode: None,
             client,
             upper_bound: None,
             cursor_type: None,
@@ -392,6 +412,7 @@ impl ClickHouseSource {
         cursor: Option<Cursor>,
         secrets: &dyn SecretResolver,
     ) -> Result<()> {
+        self.discard_decode().await;
         let url = resolve_clickhouse_url(secrets, "url")?;
         self.endpoint_url = Some(url.clone());
         self.initialize(cursor.as_ref(), &url).await
@@ -413,7 +434,7 @@ impl ClickHouseSource {
 
     async fn open_snapshot(&mut self, url: &str) -> Result<()> {
         let bound = self.query_upper_bound(url).await?;
-        if bound.is_none() && self.config.read_format == ChReadFormat::ArrowStream {
+        if bound.is_none() && self.read_format == ChReadFormat::ArrowStream {
             let (sql, params) = self.build_query(0)?;
             if self.fetch_arrow_page(url, &sql, &params).await?.is_some() {
                 return Err(fail(
@@ -495,7 +516,7 @@ impl ClickHouseSource {
     }
 
     fn validate_server_cursor(&self, data_type: &str) -> Result<()> {
-        if self.config.read_format == ChReadFormat::ArrowStream
+        if self.read_format == ChReadFormat::ArrowStream
             && !matches!(
                 data_type,
                 "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"
@@ -641,7 +662,7 @@ impl ClickHouseSource {
             " ORDER BY {}, {} LIMIT {max_rows} {}",
             self.config.cursor_column,
             self.config.tie_breaker_column,
-            self.config.read_format.query_suffix(),
+            self.read_format.query_suffix(),
         );
         Ok((sql, params))
     }
@@ -661,9 +682,9 @@ impl ClickHouseSource {
         Ok(Some(SourceEvent::Idle))
     }
 
-    async fn fetch_page(&self, url: &str) -> Result<Option<SourcePage>> {
+    async fn fetch_page(&mut self, url: &str) -> Result<Option<SourcePage>> {
         let (sql, params) = self.build_query(self.config.max_batch_rows)?;
-        match self.config.read_format {
+        match self.read_format {
             ChReadFormat::JsonEachRow => {
                 self.decode_json_page(&self.query_rows(url, &sql, &params).await?)
             }
@@ -695,11 +716,12 @@ impl ClickHouseSource {
     }
 
     async fn fetch_arrow_page(
-        &self,
+        &mut self,
         url: &str,
         sql: &str,
         params: &[(String, String)],
     ) -> Result<Option<SourcePage>> {
+        self.discard_decode().await;
         let raw = self.query_body(url, sql, params).await?;
         let SourceSchema::Exact(schema) = &self.capabilities.schema else {
             return Err(fail(
@@ -709,10 +731,9 @@ impl ClickHouseSource {
         };
         let schema = Arc::clone(schema);
         let max_rows = self.capabilities.max_batch_rows;
-        let records =
-            tokio::task::spawn_blocking(move || arrow_stream::decode(raw, &schema, max_rows))
-                .await
-                .map_err(|error| fail("read", &error.to_string()))??;
+        let records = self
+            .decode_response(move || arrow_stream::decode(raw, &schema, max_rows))
+            .await?;
         let Some(last) = records.last() else {
             return Ok(None);
         };
@@ -722,6 +743,30 @@ impl ClickHouseSource {
             &self.config.tie_breaker_column,
         )?;
         Ok(Some(SourcePage { records, cursor }))
+    }
+
+    async fn decode_response(
+        &mut self,
+        decode: impl FnOnce() -> DecodeResult + Send + 'static,
+    ) -> DecodeResult {
+        debug_assert!(self.pending_decode.is_none());
+        self.pending_decode = Some(tokio::task::spawn_blocking(decode));
+        self.wait_for_decode()
+            .await
+            .expect("decode task was registered")
+            .map_err(|error| fail("read", &error.to_string()))?
+    }
+
+    async fn wait_for_decode(&mut self) -> Option<std::result::Result<DecodeResult, JoinError>> {
+        // Keep the handle in the source while waiting so dropping this future
+        // leaves the job available to the next lifecycle call.
+        let result = self.pending_decode.as_mut()?.await;
+        self.pending_decode = None;
+        Some(result)
+    }
+
+    async fn discard_decode(&mut self) {
+        let _ = self.wait_for_decode().await;
     }
 
     fn accept_page(&mut self, page: SourcePage) -> Result<SourceEvent> {
@@ -758,7 +803,7 @@ impl ClickHouseSource {
         .map_err(|error| fail("read", &error.to_string()))?;
         let batch =
             Batch::table(records, metadata).map_err(|error| fail("read", &error.to_string()))?;
-        if self.config.read_format == ChReadFormat::ArrowStream
+        if self.read_format == ChReadFormat::ArrowStream
             && batch.estimated_bytes()? > self.capabilities.max_batch_bytes
         {
             return Err(fail(
@@ -874,6 +919,7 @@ impl StreamSource for ClickHouseSource {
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
+        self.discard_decode().await;
         let url = self.endpoint_url.clone().ok_or_else(|| {
             fail(
                 "open",
@@ -894,6 +940,7 @@ impl StreamSource for ClickHouseSource {
     }
 
     async fn close(&mut self) -> Result<()> {
+        self.discard_decode().await;
         Ok(())
     }
 }
@@ -940,7 +987,10 @@ impl ConnectorSourceFactory for ClickHouseSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        ClickHouseSourceConfig::from_options(options).map(drop)
+        let config = ClickHouseSourceConfig::from_options(options)?;
+        config
+            .output_schema(ChReadFormat::from_options(options)?)
+            .map(drop)
     }
 
     async fn open(
@@ -948,11 +998,9 @@ impl ConnectorSourceFactory for ClickHouseSourceFactory {
         options: &JsonMap,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = ClickHouseSourceConfig::from_options(options)?;
+        let source = ClickHouseSource::from_options(options)?;
         let endpoint_url = resolve_clickhouse_url(secrets, "url")?;
-        Ok(Box::new(
-            ClickHouseSource::new(config)?.with_endpoint(endpoint_url),
-        ))
+        Ok(Box::new(source.with_endpoint(endpoint_url)))
     }
 }
 
@@ -1117,12 +1165,46 @@ mod tests {
                 {"name": "id", "data_type": "uint64", "nullable": false}
             ]),
         );
-        let mut source =
-            ClickHouseSource::new(ClickHouseSourceConfig::from_options(&options).unwrap()).unwrap();
+        let mut source = ClickHouseSource::from_options(&options).unwrap();
         source.cursor_type = Some("Int64".into());
         source.tie_breaker_type = Some("UInt64".into());
         let (sql, _) = source.build_query(source.config.max_batch_rows).unwrap();
         assert!(sql.ends_with("FORMAT ArrowStream"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_arrow_decode_is_settled_by_close_and_reopen() {
+        let mut source = ClickHouseSource::new(config()).unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        {
+            let mut decode = Box::pin(source.decode_response(move || {
+                started.send(()).unwrap();
+                let _ = held.blocking_recv();
+                Ok(Vec::new())
+            }));
+            tokio::select! {
+                result = waiting => result.unwrap(),
+                _ = &mut decode => panic!("decode finished before being released"),
+            }
+        }
+
+        assert_waits_for_decode(source.close()).await;
+        assert_waits_for_decode(source.open(None)).await;
+        release.send(()).unwrap();
+        source.close().await.unwrap();
+        assert_eq!(source.page, 0);
+        assert_eq!(source.sequence, 0);
+        assert!(source.pending_decode.is_none());
+    }
+
+    async fn assert_waits_for_decode(future: impl Future<Output = Result<()>>) {
+        let mut future = std::pin::pin!(future);
+        let pending = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(future.as_mut().poll(context).is_pending())
+        })
+        .await;
+        assert!(pending, "the lifecycle call must wait for the held decoder");
     }
 
     #[tokio::test]
@@ -1136,8 +1218,7 @@ mod tests {
                 {"name": "id", "data_type": "uint64", "nullable": false}
             ]),
         );
-        let mut source =
-            ClickHouseSource::new(ClickHouseSourceConfig::from_options(&options).unwrap()).unwrap();
+        let mut source = ClickHouseSource::from_options(&options).unwrap();
         source.cursor_type = Some("Int64".into());
         source.tie_breaker_type = Some("UInt64".into());
         source.upper_bound = Some(("3".into(), "5".into()));

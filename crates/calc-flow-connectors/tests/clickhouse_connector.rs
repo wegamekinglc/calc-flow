@@ -132,6 +132,38 @@ fn source_config_parses_modes_and_validates_identifiers() {
 }
 
 #[test]
+fn rust_source_configuration_preserves_struct_literal_construction() {
+    use calc_flow::StreamSource as _;
+    use calc_flow_connectors::clickhouse::ClickHouseSource;
+
+    let source = ClickHouseSource::new(ClickHouseSourceConfig {
+        table: "events".into(),
+        mode: ChSourceMode::Snapshot,
+        cursor_column: "updated_at".into(),
+        tie_breaker_column: "id".into(),
+        tie_breaker_unique: true,
+        columns: vec![
+            calc_flow::ArrowFieldSpec {
+                name: "updated_at".into(),
+                data_type: "string".into(),
+                nullable: false,
+            },
+            calc_flow::ArrowFieldSpec {
+                name: "id".into(),
+                data_type: "int64".into(),
+                nullable: false,
+            },
+        ],
+        max_batch_rows: 2,
+        max_batch_bytes: 4096,
+        poll_interval: std::time::Duration::from_millis(500),
+        query_timeout: std::time::Duration::from_secs(30),
+    })
+    .unwrap();
+    assert_eq!(source.capabilities().max_batch_rows, 2);
+}
+
+#[test]
 fn sink_config_parses_identity() {
     let config = ClickHouseSinkConfig::from_options(&sink_options()).expect("parses");
     assert_eq!(config.table, "events_out");
@@ -530,11 +562,9 @@ fn arrow_options(table: &str) -> BTreeMap<String, Value> {
 }
 
 async fn next_arrow_page(
-    source: &mut calc_flow_connectors::clickhouse::ClickHouseSource,
+    source: &mut dyn calc_flow::StreamSource,
 ) -> (calc_flow::Batch, calc_flow::Cursor) {
-    let Some(calc_flow::SourceEvent::Data { batch, cursor }) =
-        source.next_with_secrets(&PassUrl).await.unwrap()
-    else {
+    let Some(calc_flow::SourceEvent::Data { batch, cursor }) = source.next().await.unwrap() else {
         panic!("expected a data page");
     };
     (batch, cursor)
@@ -560,7 +590,8 @@ fn assert_live_arrow_batch(batch: &calc_flow::Batch) {
 #[tokio::test]
 #[ignore = "requires a local ClickHouse service"]
 async fn arrow_snapshot_preserves_schema_nulls_timestamps_and_recovery() {
-    use calc_flow_connectors::clickhouse::ClickHouseSource;
+    use calc_flow::ConnectorSourceFactory as _;
+    use calc_flow_connectors::clickhouse::ClickHouseSourceFactory;
 
     if !containers_enabled() {
         return;
@@ -582,11 +613,11 @@ async fn arrow_snapshot_preserves_schema_nulls_timestamps_and_recovery() {
     )
     .await;
 
-    let config =
-        ClickHouseSourceConfig::from_options(&arrow_options("ch_arrow_source_test")).unwrap();
-    let mut source = ClickHouseSource::new(config.clone()).unwrap();
-    source.open_with_secrets(None, &PassUrl).await.unwrap();
-    let (batch, cursor) = next_arrow_page(&mut source).await;
+    let options = arrow_options("ch_arrow_source_test");
+    let factory = ClickHouseSourceFactory::new();
+    let mut source = factory.open(&options, &PassUrl).await.unwrap();
+    source.open(None).await.unwrap();
+    let (batch, cursor) = next_arrow_page(source.as_mut()).await;
     assert_live_arrow_batch(&batch);
     assert_eq!(cursor.payload()["cursor"], "-2");
     assert_eq!(cursor.payload()["tie_breaker"], "5");
@@ -597,22 +628,13 @@ async fn arrow_snapshot_preserves_schema_nulls_timestamps_and_recovery() {
         "INSERT INTO ch_arrow_source_test VALUES (5, 7, 9, '2026-01-01 00:00:01.000000')",
     )
     .await;
-    let mut restored = ClickHouseSource::new(config).unwrap();
-    restored
-        .open_with_secrets(Some(cursor), &PassUrl)
-        .await
-        .unwrap();
-    let (batch, cursor) = next_arrow_page(&mut restored).await;
+    let mut restored = factory.open(&options, &PassUrl).await.unwrap();
+    restored.open(Some(cursor)).await.unwrap();
+    let (batch, cursor) = next_arrow_page(restored.as_mut()).await;
     assert_eq!(batch.num_rows(), 1);
     assert_eq!(cursor.payload()["tie_breaker"], "2");
     assert_eq!(cursor.order(), 2_u64.to_be_bytes());
-    assert!(
-        restored
-            .next_with_secrets(&PassUrl)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(restored.next().await.unwrap().is_none());
     execute_ch(&client, "DROP TABLE ch_arrow_source_test").await;
 }
 
@@ -647,8 +669,7 @@ async fn arrow_snapshot_enforces_response_bounds_and_rejects_decimal_schema() {
             {"name": "label", "data_type": "string", "nullable": false}
         ]),
     );
-    let config = ClickHouseSourceConfig::from_options(&options).unwrap();
-    let mut source = ClickHouseSource::new(config.clone()).unwrap();
+    let mut source = ClickHouseSource::from_options(&options).unwrap();
     source.open_with_secrets(None, &PassUrl).await.unwrap();
     let error = source.next_with_secrets(&PassUrl).await.err().unwrap();
     assert!(
@@ -656,17 +677,15 @@ async fn arrow_snapshot_enforces_response_bounds_and_rejects_decimal_schema() {
         "{error}"
     );
 
-    let mut bounded = ClickHouseSource::new(ClickHouseSourceConfig {
-        max_batch_bytes: 2048,
-        ..config.clone()
-    })
-    .unwrap();
+    let mut bounded_options = options.clone();
+    bounded_options.insert("max_batch_bytes".into(), json!(2048));
+    let mut bounded = ClickHouseSource::from_options(&bounded_options).unwrap();
     bounded.open_with_secrets(None, &PassUrl).await.unwrap();
     let error = bounded.next_with_secrets(&PassUrl).await.err().unwrap();
     assert!(error.to_string().contains("max_batch_bytes"), "{error}");
 
     execute_ch(&client, "TRUNCATE TABLE ch_arrow_invalid_test").await;
-    let mut empty = ClickHouseSource::new(config).unwrap();
+    let mut empty = ClickHouseSource::from_options(&options).unwrap();
     let error = empty.open_with_secrets(None, &PassUrl).await.unwrap_err();
     assert!(
         error.to_string().contains("exact declared Arrow schema"),

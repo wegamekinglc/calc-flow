@@ -127,7 +127,8 @@ options to receive native Arrow record batches. Omitting `read_format` or
 selecting `"json_each_row"` uses JSONEachRow. Cursor catalog queries and the
 startup upper bound use JSONEachRow for either page format. The ArrowStream
 route requires two non-null integer cursor columns and retains the same
-ordered checkpoint position.
+ordered checkpoint position. In Rust, use `ClickHouseSource::from_options`
+to select the data-page format. `ClickHouseSource::new(config)` uses JSONEachRow.
 
 The result must match the declared field names, order, types, and
 nullability. The ArrowStream profile admits signed and unsigned 8-, 16-,
@@ -141,9 +142,9 @@ types outside the existing project schema vocabulary return a schema error.
 Both the HTTP response and the emitted Arrow batch obey `max_batch_bytes`.
 The IPC decoder checks the cumulative record rows against `max_batch_rows`
 and requires complete, uncompressed V5 stream framing with at most 1 MiB
-of metadata per message. A cancelled request leaves the accepted cursor
-unchanged. An in-progress blocking decode can finish within its admitted
-bounds after cancellation.
+of metadata per message. A cancelled read leaves the accepted cursor
+unchanged. The source retains the blocking decode until it finishes,
+discards its result, and then closes, reopens, or requests the next page.
 
 See the [ClickHouse ArrowStream format](https://clickhouse.com/docs/reference/formats/Arrow/ArrowStream).
 
