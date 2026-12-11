@@ -157,6 +157,33 @@ Project source bindings and Rust callers using `KafkaSourceFactory` can
 select this option. `KafkaSourceConfig::from_options` and direct `KafkaSource`
 constructors use the legacy decoder for `json`. Kafka sinks reject the option.
 
+## Consumer fetch queue tuning
+
+For a high-throughput compiled source, set these fields in the source's
+`options` alongside its bootstrap servers, topic and explicit schema:
+
+```json
+{
+  "format": "json",
+  "fixed_json_schema": true,
+  "max_messages_per_batch": 1024,
+  "fetch.queue.backoff.ms": 50,
+  "queued.max.messages.kbytes": 65536
+}
+```
+
+Ready-message batching still requires explicit partitions, matching schemas,
+disabled watermarks, and a row-local append graph. Fetch queue options are also
+available for ordinary consumers opened through `KafkaSourceFactory`.
+
+`fetch.queue.backoff.ms` accepts 0–300,000 ms. Dropping the backoff can increase
+the fetch request rate and CPU usage. `queued.max.messages.kbytes` accepts
+1–2,097,151 KiB and sets the prefetch queue threshold per consumer. Responses may
+exceed the threshold. Omitting either field leaves its librdkafka default in
+effect (1,000 ms and 65,536 KiB, respectively, with librdkafka 2.12.1).
+Changing project options changes the checkpoint fingerprint. Use a new
+checkpoint lineage when switching an existing project to this configuration.
+
 ## TLS and SASL
 
 Kafka bindings default to `"security_protocol": "plaintext"`. Set it to

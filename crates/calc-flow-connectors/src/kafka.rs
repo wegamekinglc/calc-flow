@@ -47,6 +47,11 @@ pub const IDENTITY_VERSION: &str = "2.0.0";
 /// How long one source poll waits before reporting idleness.
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
 
+// Ranges match the corresponding librdkafka consumer properties.
+const FETCH_QUEUE_OPTIONS: [(&str, u64, u64); 2] = [
+    ("fetch.queue.backoff.ms", 0, 300_000),
+    ("queued.max.messages.kbytes", 1, i32::MAX as u64 / 1024),
+];
 const FIXED_JSON_SCHEMA_OPTION: &str = "fixed_json_schema";
 
 fn connector_identity() -> ConnectorIdentity {
@@ -510,8 +515,8 @@ impl KafkaSourceConfig {
     /// Ready-message batching is configured through a compiled project source
     /// binding, which validates the graph and watermark policy.
     ///
-    /// `fixed_json_schema` is a factory option. Use [`KafkaSourceFactory`]
-    /// or a project source binding to select that decoder.
+    /// Use [`KafkaSourceFactory`] or a project source binding to configure
+    /// `fixed_json_schema` and the consumer fetch-queue options.
     ///
     /// # Errors
     ///
@@ -519,6 +524,15 @@ impl KafkaSourceConfig {
     /// option for a missing or malformed value or a batching limit above one.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
         require_single_message_limit(options)?;
+        if let Some((key, _, _)) = FETCH_QUEUE_OPTIONS
+            .iter()
+            .find(|(key, _, _)| options.contains_key(*key))
+        {
+            return Err(CalcFlowError::InvalidArgument {
+                field: (*key).into(),
+                message: "option requires KafkaSourceFactory or a project source binding".into(),
+            });
+        }
         Self::parse_options(options)
     }
 
@@ -783,6 +797,7 @@ impl KafkaSource {
                 config,
                 fixed_json_schema: None,
                 ready_batching: None,
+                fetch_queue_options: Vec::new(),
             },
             decoders,
             None,
@@ -790,18 +805,19 @@ impl KafkaSource {
     }
 
     fn with_decoders_and_password(
-        KafkaSourceSettings {
-            config,
-            fixed_json_schema,
-            ready_batching,
-        }: KafkaSourceSettings,
+        settings: KafkaSourceSettings,
         decoders: &KafkaDecoderRegistry,
         password: Option<&SecretHandle>,
     ) -> Result<Self> {
+        let mut client = settings.client_config(password)?;
+        let KafkaSourceSettings {
+            config,
+            fixed_json_schema,
+            ready_batching,
+            ..
+        } = settings;
         let bounds = DecodeBounds::new(config.max_batch_rows, config.max_batch_bytes)?;
         let (schema, decoder) = KafkaDecoder::prepare(&config, decoders, fixed_json_schema)?;
-        let mut client =
-            kafka_client_config(&config.bootstrap_servers, &config.security, password)?;
         client.set("group.id", "calc-flow-kafka-source");
         client.set("enable.auto.commit", "false");
         if ready_batching.is_some() {
@@ -1158,6 +1174,14 @@ impl KafkaSinkConfig {
     /// Returns [`CalcFlowError::InvalidArgument`] naming the offending
     /// option for a missing or malformed value.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
+        for (key, _, _) in FETCH_QUEUE_OPTIONS {
+            if options.contains_key(key) {
+                return Err(CalcFlowError::InvalidArgument {
+                    field: key.into(),
+                    message: "option is available for Kafka sources only".into(),
+                });
+            }
+        }
         if options.contains_key(MESSAGE_LIMIT_OPTION) {
             return Err(CalcFlowError::InvalidArgument {
                 field: MESSAGE_LIMIT_OPTION.into(),
@@ -2178,6 +2202,21 @@ struct KafkaSourceSettings {
     config: KafkaSourceConfig,
     fixed_json_schema: Option<SchemaRef>,
     ready_batching: Option<ReadyBatching>,
+    fetch_queue_options: Vec<(&'static str, u64)>,
+}
+
+impl KafkaSourceSettings {
+    fn client_config(&self, password: Option<&SecretHandle>) -> Result<ClientConfig> {
+        let mut client = kafka_client_config(
+            &self.config.bootstrap_servers,
+            &self.config.security,
+            password,
+        )?;
+        for (key, value) in &self.fetch_queue_options {
+            client.set(*key, value.to_string());
+        }
+        Ok(client)
+    }
 }
 
 impl KafkaSourceFactory {
@@ -2226,10 +2265,23 @@ impl KafkaSourceFactory {
         } else {
             None
         };
+        let mut fetch_queue_options = Vec::new();
+        for (key, min, max) in FETCH_QUEUE_OPTIONS {
+            if let Some(value) = u64_option(options, key)? {
+                if !(min..=max).contains(&value) {
+                    return Err(CalcFlowError::InvalidArgument {
+                        field: key.into(),
+                        message: format!("option must be an integer from {min} through {max}"),
+                    });
+                }
+                fetch_queue_options.push((key, value));
+            }
+        }
         Ok(KafkaSourceSettings {
             config,
             fixed_json_schema,
             ready_batching,
+            fetch_queue_options,
         })
     }
 
@@ -2444,6 +2496,11 @@ fn kafka_connector_descriptor() -> ConnectorDescriptor {
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
             ("max_batch_bytes".to_string(), serde_json::json!("u64")),
             (MESSAGE_LIMIT_OPTION.to_string(), serde_json::json!("u64")),
+            ("fetch.queue.backoff.ms".into(), serde_json::json!("u64")),
+            (
+                "queued.max.messages.kbytes".into(),
+                serde_json::json!("u64"),
+            ),
             ("ledger_topic".to_string(), serde_json::json!("string")),
             ("pipeline".to_string(), serde_json::json!("string")),
             ("output".to_string(), serde_json::json!("string")),
@@ -2627,6 +2684,51 @@ mod tests {
                 &NoSecrets,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn kafka_fetch_queue_options_validate_through_source_factory() {
+        let factory = KafkaSourceFactory::new();
+        let mut options = fixed_json_source_options();
+        options.insert("fetch.queue.backoff.ms".into(), Value::from(50));
+        options.insert("queued.max.messages.kbytes".into(), Value::from(65536));
+        calc_flow::validate_connector_options(factory.descriptor(), &options).unwrap();
+        factory.validate(&options).unwrap();
+        let configured = KafkaSourceFactory::parse_source_options(&options)
+            .unwrap()
+            .client_config(None)
+            .unwrap()
+            .create_native_config()
+            .unwrap();
+        let default = KafkaSourceFactory::parse_source_options(&fixed_json_source_options())
+            .unwrap()
+            .client_config(None)
+            .unwrap();
+        assert_eq!(configured.get("fetch.queue.backoff.ms").unwrap(), "50");
+        assert_eq!(
+            configured.get("queued.max.messages.kbytes").unwrap(),
+            "65536"
+        );
+        for (key, _, _) in FETCH_QUEUE_OPTIONS {
+            assert!(
+                default.get(key).is_none(),
+                "{key} should use the native default"
+            );
+        }
+
+        for (key, invalid) in [
+            ("fetch.queue.backoff.ms", Value::from(300_001)),
+            ("queued.max.messages.kbytes", Value::from(0)),
+            ("queued.max.messages.kbytes", Value::from("65536")),
+        ] {
+            let mut invalid_options = options.clone();
+            invalid_options.insert(key.into(), invalid);
+            let error = factory.validate(&invalid_options).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+        let mut sink = sink_options("json");
+        sink.insert("fetch.queue.backoff.ms".into(), Value::from(50));
+        assert!(KafkaSinkFactory::new().validate(&sink).is_err());
     }
 
     #[test]
