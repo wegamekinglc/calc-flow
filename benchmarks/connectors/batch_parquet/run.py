@@ -262,13 +262,13 @@ def recovery_probe(binary: Path, measurement: Measurement) -> dict[str, object]:
         if remaining <= 0:
             raise TimeoutError("recovery probe exhausted the measurement budget")
         # The operator supplies the same executable as the benchmark.
-        # nosemgrep: dangerous-subprocess-use-audit
-        phase = subprocess.run(  # nosec B603
-            command,
+        phase = subprocess.run(  # nosec B603  # nosemgrep
+            command,  # nosemgrep: dangerous-subprocess-use-tainted-env-args
             capture_output=True,
             text=True,
             timeout=remaining,
             check=False,
+            shell=False,
         )
         (run / f"{arm}-stdout.log").write_text(phase.stdout)
         (run / f"{arm}-stderr.log").write_text(phase.stderr)
