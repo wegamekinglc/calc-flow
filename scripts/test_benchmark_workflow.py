@@ -10,6 +10,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_postgres_append_runs_with_service_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  postgres-append:\n", suite)
+        job = suite.split("  postgres-append:\n", 1)[1]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("image: postgres:16", job)
+        self.assertIn("--health-cmd pg_isready", job)
+        self.assertIn("--example postgres_append_benchmark", job)
+        self.assertIn("-m benchmarks.connectors.postgres_append.run", job)
+        self.assertIn("--psql", job)
+        self.assertIn("if: always()", job)
+        for suffix in ("json", "log", "csv"):
+            self.assertIn(f"target/postgres-append-benchmark/**/*.{suffix}", job)
+        summary = suite.split("  summary:\n", 1)[1].split("  postgres-append:\n", 1)[0]
+        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
+
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"

@@ -13,6 +13,9 @@ measurements. Use the current guides for supported behavior.
   parts. The file sink groups adjacent batches in the same checkpoint epoch,
   preserving the order and the publication contract.
 
+- 2026-12-12: Add opt-in multi-row prepared inserts to the ordinary PostgreSQL
+  append sink. Each write still commits in one transaction.
+
 - 2026-12-12: Opt into native ArrowStream pages for ClickHouse snapshots.
   The Rust source validates exact schemas and bounded IPC frames while
   retaining JSONEachRow by default. See

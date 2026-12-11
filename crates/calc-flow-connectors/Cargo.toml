@@ -183,6 +183,10 @@ name = "22_kafka_sink"
 required-features = ["file", "kafka"]
 
 [[example]]
+name = "postgres_append_benchmark"
+required-features = ["postgresql"]
+
+[[example]]
 name = "23_postgresql_sink"
 required-features = ["file", "postgresql"]
 
