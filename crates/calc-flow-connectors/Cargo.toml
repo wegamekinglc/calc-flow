@@ -199,9 +199,13 @@ name = "websocket_orders"
 required-features = ["websocket"]
 
 [[example]]
+name = "kafka_ready_benchmark"
+required-features = ["kafka"]
+
+[[example]]
 name = "native_ndjson_poc"
 required-features = ["websocket"]
 
 [[example]]
-name = "kafka_ready_benchmark"
-required-features = ["kafka"]
+name = "stream_parquet_parts_benchmark"
+required-features = ["file"]
