@@ -62,3 +62,20 @@ SHA-256.
 
 [Raw process samples and provenance](evidence/native-release.json) ·
 [SQL fixture](evidence/fixture.mysql.txt) · [Independent SQL results](evidence/oracle.tsv)
+
+## Snapshot lock-order measurement
+
+The updated finite snapshot opens a read view after acquiring the table
+metadata lock. The same absolute workload ran on checkout `8c051823` with one
+warmup and ten fresh measured workers. It verified all 10,240 rows against
+the original SQL fixture and oracle hashes. The complete local measurement
+took 1.51 seconds on the same MySQL 8.4.13 service and CPU affinity.
+
+| Median               | Updated batch scan |
+|----------------------|--------------------|
+| Verified drain       | 29.53 ms           |
+| Native collection    | 21.81 ms           |
+| Verified rows/second | 34,675             |
+| Worker peak RSS      | 66.53 MiB          |
+
+[Raw samples and exact executable provenance](evidence/native-release-metadata-lock.json)
