@@ -18,28 +18,30 @@
       "calcflow": "local file",
       "risingwave": "posix_fs opt-in",
       "arroyo": "filesystem",
-      "blocker": "Need common Parquet fixture and bounded-file completion adapters. RisingWave release requires frontend.unsafe_enable_local_fs_connector."
+      "blocker": null,
+      "builtin": "local"
     },
     "file-sink": {
       "direction": "sink",
       "calcflow": "local Parquet",
       "risingwave": "filesystem opt-in",
       "arroyo": "filesystem",
-      "blocker": "Need isolated output directories and a verifier gated on checkpoint-visible files for all writers."
+      "blocker": null,
+      "builtin": "local"
     },
     "postgres-cdc": {
       "direction": "source",
       "calcflow": "native logical replication",
       "risingwave": "native CDC",
       "arroyo": "Debezium over Kafka",
-      "blocker": "No local PostgreSQL service with logical replication or Kafka Connect/Debezium in this environment."
+      "blocker": "Isolated PostgreSQL 18.7 with wal_level=logical started, but the RisingWave 3.1.2 binary distribution could not load com.risingwave.java.binding.Binding. Arroyo also needs a Debezium/Kafka bridge."
     },
     "postgres-sink": {
       "direction": "sink",
       "calcflow": "native",
       "risingwave": "native",
       "arroyo": "Kafka Connect bridge",
-      "blocker": "No local PostgreSQL or Kafka Connect destination. A bridge comparison must include its resources and delivery latency."
+      "blocker": "The local RisingWave 3.1.2 JDBC sink cannot load the Java connector binding. Arroyo also needs a Kafka Connect destination with its own measured resources."
     },
     "mysql-cdc": {
       "direction": "source",
@@ -53,7 +55,7 @@
       "calcflow": "native",
       "risingwave": "native",
       "arroyo": "Kafka Connect bridge",
-      "blocker": "No local MySQL or Kafka Connect destination."
+      "blocker": "No isolated MySQL instance or compatible RisingWave JDBC bundle and Arroyo Kafka Connect bridge."
     },
     "clickhouse-source": {
       "direction": "source",
@@ -67,28 +69,31 @@
       "calcflow": "native",
       "risingwave": "native",
       "arroyo": null,
-      "blocker": "No local ClickHouse service. The Calc Flow/RisingWave pair remains eligible."
+      "blocker": null,
+      "builtin": "local"
     },
     "http-poll": {
       "direction": "source",
       "calcflow": "polling HTTP",
       "risingwave": null,
       "arroyo": "polling_http",
-      "blocker": "Need a shared response-envelope and cadence fixture. RisingWave webhook ingress is push-driven."
+      "blocker": null,
+      "builtin": "local"
     },
     "websocket": {
       "direction": "source",
       "calcflow": "native",
       "risingwave": null,
       "arroyo": "native",
-      "blocker": "Need a deterministic peer and an explicit connection-ready gate to avoid frame loss during startup."
+      "blocker": null,
+      "builtin": "local"
     },
     "postgres-snapshot": {
       "direction": "source",
       "calcflow": "repeatable-read snapshot",
       "risingwave": "CDC initial backfill",
       "arroyo": "Debezium snapshot over Kafka",
-      "blocker": "No PostgreSQL service. A finite snapshot comparison needs a shared completion boundary distinct from open-ended CDC."
+      "blocker": "RisingWave CDC initial backfill needs the same Java connector distribution as postgres-cdc. Compare bounded initial rows separately from continuous WAL updates."
     },
     "postgres-poll": {
       "direction": "source",
@@ -102,7 +107,7 @@
       "calcflow": "InnoDB snapshot",
       "risingwave": "CDC initial backfill",
       "arroyo": "Debezium snapshot over Kafka",
-      "blocker": "No MySQL service or shared bounded snapshot adapter."
+      "blocker": "No isolated MySQL instance or bounded backfill adapter. A Calc Flow InnoDB snapshot and initial CDC backfill have different change boundaries."
     },
     "mysql-poll": {
       "direction": "source",

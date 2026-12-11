@@ -120,11 +120,12 @@ def measure(directory, specification, env, rows, cpus, timeout):
                     # Only signal the process group created by this invocation.
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGTERM)
-                    try:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
                         process.wait(5)
-                    except subprocess.TimeoutExpired:
+                    # A wrapper can exit while its child still handles SIGTERM.
+                    with contextlib.suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
-                        process.wait(5)
+                    process.wait(5)
     return {
         "status": status,
         "verified_unique": count,
@@ -180,7 +181,12 @@ def run(args, output, engines, scenario):
                 result = {"status": "failed", "reason": str(error)}
             result.update(details)
         results.append(dict(result, scenario=args.scenario, engine=engine))
-        (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+        write_results(output, results)
+    return exit_status(results)
+
+
+def write_results(output, results):
+    (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     lines = [
         "| Engine | Status | Unique ID/s | First visible (s) | Drain (s) |",
         "| --- | --- | ---: | ---: | ---: |",
@@ -195,6 +201,9 @@ def run(args, output, engines, scenario):
         )
         lines.append(f"| {result['engine']} | {result['status']} | {cells} |")
     (output / "results.md").write_text("\n".join(lines) + "\n")
+
+
+def exit_status(results):
     comparable = [result for result in results if result["status"] != "unsupported"]
     return (
         0

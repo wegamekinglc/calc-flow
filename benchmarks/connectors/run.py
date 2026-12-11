@@ -94,6 +94,27 @@ def main() -> int:
         import external
 
         return external.run(args, output, engines, scenario)
+    if scenario.get("builtin") == "local":
+        if args.window_seconds:
+            parser.error("local source scenarios measure finite drain")
+        import local
+
+        try:
+            budgets = [
+                cpu_mask(mask)
+                for mask in (args.engine_cpu, args.broker_cpu, args.observer_cpu)
+            ]
+            return local.run(
+                args, output, engines, scenario, MATRIX["versions"], budgets
+            )
+        except (
+            KeyError,
+            ValueError,
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as error:
+            parser.error(str(error))
     if scenario["blocker"]:
         results = [
             {

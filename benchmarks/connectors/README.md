@@ -80,7 +80,7 @@ equivalent fixture is reported as blocked. See the
 [Arroyo inventory](https://doc.arroyo.dev/connectors/) and
 [Arroyo Debezium documentation](https://doc.arroyo.dev/connectors/postgres/).
 
-The non-Kafka profiles require deployment-specific adapter commands. Run
+Database profiles outside the built-in ClickHouse sink case require deployment-specific adapter commands. Run
 `run.py <scenario> --output <directory>` for machine-readable blockers,
 or supply `--adapters adapter.json` (finite drain only). The JSON has
 `scenario` and an `engines` object keyed by engine name. For each engine
@@ -95,8 +95,60 @@ output ID, exiting once the destination's declared visibility boundary is
 verified. Diagnostics belong on stderr. Deployments must include resource
 costs of external services or identify them in `resource_boundary`. The
 shared harness measures the adapter process tree and validates projected
-IDs. It has no built-in database provisioning or transport adapters for
-these directions.
+IDs. The external adapter mode also works with the built-in local scenarios when comparing alternative deployments.
+
+## Local HTTP, WebSocket and Parquet
+
+Build the native Calc Flow adapter and use the same runner from the repository
+root. Set the engine binaries as in the Kafka section.
+
+```bash
+cargo build --release --locked -p calc-flow-connectors \
+  --features clickhouse,file,http,websocket --example local_source_benchmark
+export CALC_FLOW_LOCAL_BENCH_BIN="$PWD/target/release/examples/local_source_benchmark"
+python benchmarks/connectors/run.py http-poll --rows 2400 --output target/connector-http
+python benchmarks/connectors/run.py websocket --rows 2400 --output target/connector-ws
+python benchmarks/connectors/run.py file-source --rows 2400 --output target/connector-file-in
+python benchmarks/connectors/run.py file-sink --rows 2400 --output target/connector-file-out
+export CLICKHOUSE_BIN=/path/to/clickhouse
+python benchmarks/connectors/run.py clickhouse-sink --rows 2400 --output target/connector-ch
+```
+
+The input contains the same fixed-width JSON records as the Kafka comparison.
+HTTP returns at most 128 NDJSON rows per poll, with 50 ms requested cadence on
+both engines. Each run starts a new loopback fixture. WebSocket sends one JSON
+record per text frame after the handshake, with compression disabled. These
+ingress scenarios have no historical replay and use an ID-only observation sink.
+
+The file fixture converts the same rows to one Snappy Parquet file. Calc Flow
+and Arroyo read that file through their native connectors. RisingWave reads
+through the opt-in POSIX file connector. Its file-source observation reads a
+Hummock-backed table over SQL after the full input is visible. The file-sink
+case projects the ID to a fresh local directory through each native file sink.
+The verifier reads published Parquet parts and excludes staging paths. Calc Flow
+publishes its ordinary sink epoch on close, Arroyo publishes on checkpoint after
+file rollover, and RisingWave uses its append-only file sink. The comparison
+checks a clean finite drain and does not exercise crash recovery.
+
+The ClickHouse sink case uses one disposable loopback ClickHouse 26.8.61.11
+instance per engine. Both engines read the same Parquet fixture and append the
+projected ID to a fresh MergeTree. Calc Flow uses HTTP JSONEachRow and RisingWave
+uses RowBinary. The observer queries the target after it reaches the expected
+row count. ClickHouse starts before the clock and uses the fixture CPU mask.
+Engine CPU and RSS exclude the database server.
+
+All local profiles run one engine at a time. Run RisingWave profiles serially
+because its single-node mode reserves internal service ports. Fixture generation and server
+startup happen before the clock starts. The clock covers engine startup and
+projected ID visibility through the adapter, including any file publication and
+extraction. First visible can coincide with full drain for batch observers.
+Process-tree CPU and RSS are sampled every 50 ms. Engine resource samples include
+adapter processes but exclude the fixture and the verifier. `--broker-cpu`
+pins the network fixture in these profiles. `--window-seconds` is Kafka-only.
+For a shorter timeout or a different CPU budget, use the same CLI flags as Kafka.
+The output retains `configuration.json` with fixture and binary hashes, engine
+logs, `ids.ndjson`, `usage.csv`, and JSON and Markdown result tables. Missing,
+duplicate and out-of-range IDs fail the run.
 
 ## Recorded validation
 
