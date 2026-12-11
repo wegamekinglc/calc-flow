@@ -271,12 +271,15 @@ async fn measure(runner: StreamingRunner) -> BenchResult<()> {
 async fn main() -> BenchResult<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep
     let [broker, topic, root, arm] = arguments.as_slice() else {
-        return Err("usage: kafka_ready_benchmark BROKER TOPIC ROOT baseline|candidate".into());
+        return Err(
+            "usage: kafka_ready_benchmark BROKER TOPIC ROOT baseline|candidate|ordinary".into(),
+        );
     };
     let messages = match arm.as_str() {
+        "ordinary" => 1,
         "baseline" => 2,
         "candidate" => 32,
-        _ => return Err("expected baseline or candidate".into()),
+        _ => return Err("expected baseline, candidate, or ordinary".into()),
     };
     measure(compile(Path::new(root), broker, topic, messages)?).await
 }

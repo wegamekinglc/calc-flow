@@ -15,9 +15,9 @@ use std::time::Duration;
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use calc_flow::{
-    ArrowFieldSpec, Batch, CalcFlowError, CompiledProjectSource, ConnectorError, ConnectorIdentity,
-    ConnectorOperation, Cursor, DecodeBounds, DeliveryGuarantee, FormatDecoder, JsonMap,
-    ProjectSourceBinding, Result, SecretHandle, SecretReference, SecretResolver,
+    ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, CompiledProjectSource, ConnectorError,
+    ConnectorIdentity, ConnectorOperation, Cursor, DecodeBounds, DeliveryGuarantee, FormatDecoder,
+    JsonMap, ProjectSourceBinding, Result, SecretHandle, SecretReference, SecretResolver,
     SecretResolverKind, SinkRecovery, SourceCapabilities, SourceEvent, SourceSchema, StreamSink,
     StreamSource, TransactionalStreamSink,
 };
@@ -636,7 +636,7 @@ impl KafkaDecoder {
                     usize::try_from(bounds.max_bytes).unwrap_or(usize::MAX),
                 )
                 .map_err(|detail| fail("decode", detail))?;
-                Batch::table(vec![record], calc_flow::BatchMetadata::default())
+                Batch::table(vec![record], BatchMetadata::default())
             }
             Self::Csv(codec) => codec.decode(payload, &bounds, &config.schema),
             Self::Protobuf(codec) => codec.decode(payload, &bounds, &config.schema),
@@ -740,6 +740,20 @@ impl KafkaDecoderRegistry {
     }
 }
 
+type PartitionOffsets = BTreeMap<i32, i64>;
+
+struct PendingOffsetLookup {
+    cancel: calc_flow::CancellationToken,
+    task: tokio::task::JoinHandle<Result<Option<PartitionOffsets>>>,
+}
+
+impl Drop for PendingOffsetLookup {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
 /// The Kafka source over an explicit partition assignment.
 pub struct KafkaSource {
     capabilities: SourceCapabilities,
@@ -749,6 +763,7 @@ pub struct KafkaSource {
     offsets: BTreeMap<i32, i64>,
     sequence: u64,
     ready_batching: Option<ReadyBatching>,
+    pending_offsets: Option<PendingOffsetLookup>,
 }
 
 impl KafkaSource {
@@ -800,25 +815,8 @@ impl KafkaSource {
     ) -> Result<Self> {
         let bounds = DecodeBounds::new(config.max_batch_rows, config.max_batch_bytes)?;
         let (schema, decoder) = KafkaDecoder::prepare(&config, decoders, fixed_json_schema)?;
-        let mut client =
-            kafka_client_config(&config.bootstrap_servers, &config.security, password)?;
-        client.set("group.id", "calc-flow-kafka-source");
-        client.set("enable.auto.commit", "false");
-        if ready_batching.is_some() {
-            // The start assignment supplies the offsets explicitly. An
-            // out-of-range seek must fail rather than silently reset.
-            client.set("auto.offset.reset", "error");
-            client.set("enable.auto.offset.store", "false");
-        } else {
-            client.set(
-                "auto.offset.reset",
-                config.auto_offset_reset.librdkafka_value(),
-            );
-        }
-        client.set("enable.partition.eof", "false");
-        let consumer: StreamConsumer = client
-            .create()
-            .map_err(|error| fail("open", &error.to_string()))?;
+        let explicit_offsets = ready_batching.is_some() || config.partitions.len() > 1;
+        let consumer = kafka_source_consumer(&config, password, explicit_offsets)?;
         let source = Self {
             capabilities: source_capabilities(schema, bounds),
             config,
@@ -827,8 +825,9 @@ impl KafkaSource {
             offsets: BTreeMap::new(),
             sequence: 0,
             ready_batching,
+            pending_offsets: None,
         };
-        if source.ready_batching.is_none() {
+        if !explicit_offsets {
             source
                 .assign_partitions(None)
                 .map_err(|error| fail("open", &format!("partition assignment failed: {error}")))?;
@@ -858,37 +857,68 @@ impl KafkaSource {
         kafka_cursor(&self.offsets, self.sequence)
     }
 
-    async fn ready_start_offsets(
-        &self,
-        resume: Option<BTreeMap<i32, i64>>,
-    ) -> Result<BTreeMap<i32, i64>> {
+    fn start_offset_lookup(
+        &mut self,
+        resume: Option<PartitionOffsets>,
+        tolerate_unavailable: bool,
+    ) {
         let consumer = Arc::clone(&self.consumer);
-        let topic = self.config.topic.clone();
-        let partitions = self.config.partitions.clone();
-        // Watermark lookup is blocking. Keep assignment outside the worker so
-        // cancellation cannot leave a new assignment without matching offsets.
-        tokio::task::spawn_blocking(move || {
-            partitions
-                .into_iter()
-                .map(|partition| {
-                    let (low, high) = consumer
-                        .fetch_watermarks(&topic, partition, Duration::from_secs(5))
-                        .map_err(|error| {
-                            fail("open", &format!("partition {partition} offset lookup failed: {error}"))
-                        })?;
-                    let offset = resume.as_ref().map_or(low, |offsets| offsets[&partition]);
-                    if low < 0 || !(low..=high).contains(&offset) {
-                        return Err(fail(
-                            "open",
-                            &format!("partition {partition} offset {offset} is outside the retained range [{low}, {high}]"),
-                        ));
-                    }
-                    Ok((partition, offset))
-                })
-                .collect()
-        })
-        .await
-        .map_err(|error| fail("open", &format!("partition offset lookup could not complete: {error}")))?
+        let config = self.config.clone();
+        let cancel = calc_flow::CancellationToken::new();
+        let cancelled = cancel.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            fetch_partition_offsets(
+                &consumer,
+                &config,
+                resume.as_ref(),
+                &cancelled,
+                tolerate_unavailable,
+            )
+        });
+        self.pending_offsets = Some(PendingOffsetLookup { cancel, task });
+    }
+
+    async fn finish_offset_lookup(&mut self) -> Result<Option<PartitionOffsets>> {
+        let task = &mut self
+            .pending_offsets
+            .as_mut()
+            .expect("offset lookup started")
+            .task;
+        let result = task.await;
+        self.pending_offsets = None;
+        result.map_err(|error| {
+            fail(
+                "open",
+                &format!("partition offset lookup could not complete: {error}"),
+            )
+        })?
+    }
+
+    async fn poll_initial_offsets(&mut self) -> Result<bool> {
+        if self.pending_offsets.is_none() {
+            self.start_offset_lookup(None, true);
+        }
+        let Ok(result) = tokio::time::timeout(POLL_TIMEOUT, self.finish_offset_lookup()).await
+        else {
+            return Ok(false);
+        };
+        let Some(offsets) = result? else {
+            tokio::time::sleep(POLL_TIMEOUT).await;
+            return Ok(false);
+        };
+        self.assign_partitions(Some(&offsets))
+            .map_err(|error| fail("open", &error.to_string()))?;
+        self.offsets = offsets;
+        Ok(true)
+    }
+
+    async fn settle_pending_offsets(&mut self) {
+        if let Some(pending) = &mut self.pending_offsets {
+            pending.cancel.cancel();
+            pending.task.abort();
+            let _ = (&mut pending.task).await;
+            self.pending_offsets = None;
+        }
     }
 
     fn refresh_assigned_positions(&mut self) -> Result<()> {
@@ -919,6 +949,65 @@ impl KafkaSource {
         }
         self.offsets = offsets;
         Ok(())
+    }
+
+    async fn open_ordinary(&mut self, cursor: Option<Cursor>) -> Result<()> {
+        self.settle_pending_offsets().await;
+        if let Some(cursor) = cursor {
+            let (resume, sequence) = self.state_from_cursor(&cursor)?;
+            self.assign_partitions(Some(&resume))
+                .map_err(|error| fail("open", &error.to_string()))?;
+            self.offsets = resume;
+            self.sequence = sequence;
+        } else if self.config.partitions.len() > 1 {
+            self.consumer
+                .unassign()
+                .map_err(|error| fail("open", &error.to_string()))?;
+            self.offsets.clear();
+            self.sequence = 0;
+        }
+        Ok(())
+    }
+
+    fn ordinary_event(&mut self, message: &rdkafka::message::OwnedMessage) -> Result<SourceEvent> {
+        let partition = message.partition();
+        let offset = message.offset();
+        let payload = message.payload().unwrap_or_default();
+        let batch = self
+            .decoder
+            .decode(payload, &self.config)
+            .map_err(|error| decode_failure(&self.config.topic, partition, offset, error))?;
+        self.advance_ordinary_offset(partition, offset)?;
+        let cursor = self.cursor_from_offsets()?;
+        let batch = batch.with_metadata(self.ordinary_metadata(partition, offset)?);
+        Ok(SourceEvent::Data { batch, cursor })
+    }
+
+    fn advance_ordinary_offset(&mut self, partition: i32, offset: i64) -> Result<()> {
+        let next = offset
+            .checked_add(1)
+            .ok_or_else(|| fail("poll", "Kafka offset exhausted i64"))?;
+        if self.config.partitions.len() == 1 {
+            self.refresh_assigned_positions()?;
+        }
+        self.offsets.insert(partition, next);
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| fail("poll", "Kafka cursor sequence exhausted u64"))?;
+        Ok(())
+    }
+
+    fn ordinary_metadata(&self, partition: i32, offset: i64) -> Result<BatchMetadata> {
+        BatchMetadata::new(
+            "kafka",
+            self.sequence,
+            BTreeMap::from([
+                ("topic".into(), Value::String(self.config.topic.clone())),
+                ("partition".into(), Value::from(partition)),
+                ("offset".into(), Value::from(offset)),
+            ]),
+        )
     }
 
     // Cursor validation intentionally fails each malformed durable field at the
@@ -966,6 +1055,85 @@ impl KafkaSource {
     }
 }
 
+fn kafka_source_consumer(
+    config: &KafkaSourceConfig,
+    password: Option<&SecretHandle>,
+    explicit_offsets: bool,
+) -> Result<StreamConsumer> {
+    let mut client = kafka_client_config(&config.bootstrap_servers, &config.security, password)?;
+    client.set("group.id", "calc-flow-kafka-source");
+    client.set("enable.auto.commit", "false");
+    if explicit_offsets {
+        // The start assignment supplies the offsets explicitly. An
+        // out-of-range seek must fail rather than silently reset.
+        client.set("auto.offset.reset", "error");
+        client.set("enable.auto.offset.store", "false");
+    } else {
+        client.set(
+            "auto.offset.reset",
+            config.auto_offset_reset.librdkafka_value(),
+        );
+    }
+    client.set("enable.partition.eof", "false");
+    client
+        .create()
+        .map_err(|error| fail("open", &error.to_string()))
+}
+
+fn fetch_partition_offsets(
+    consumer: &StreamConsumer,
+    config: &KafkaSourceConfig,
+    resume: Option<&PartitionOffsets>,
+    cancel: &calc_flow::CancellationToken,
+    tolerate_unavailable: bool,
+) -> Result<Option<PartitionOffsets>> {
+    let mut offsets = BTreeMap::new();
+    for &partition in &config.partitions {
+        if cancel.is_cancelled() {
+            return Err(fail("open", "partition offset lookup cancelled"));
+        }
+        let result = consumer.fetch_watermarks(&config.topic, partition, Duration::from_secs(5));
+        let (low, high) = match result {
+            Ok(bounds) => bounds,
+            Err(error) if tolerate_unavailable && is_transient_transport_error(&error) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(fail(
+                    "open",
+                    &format!("partition {partition} offset lookup failed: {error}"),
+                ));
+            }
+        };
+        let offset = checked_start_offset(config.auto_offset_reset, resume, partition, low, high)?;
+        offsets.insert(partition, offset);
+    }
+    Ok(Some(offsets))
+}
+
+fn checked_start_offset(
+    reset: KafkaOffsetReset,
+    resume: Option<&PartitionOffsets>,
+    partition: i32,
+    low: i64,
+    high: i64,
+) -> Result<i64> {
+    let reset = match reset {
+        KafkaOffsetReset::Earliest => low,
+        KafkaOffsetReset::Latest => high,
+    };
+    let offset = resume.map_or(reset, |offsets| offsets[&partition]);
+    if low < 0 || !(low..=high).contains(&offset) {
+        return Err(fail(
+            "open",
+            &format!(
+                "partition {partition} offset {offset} is outside the retained range [{low}, {high}]"
+            ),
+        ));
+    }
+    Ok(offset)
+}
+
 fn kafka_cursor(offsets: &BTreeMap<i32, i64>, sequence: u64) -> Result<Cursor> {
     Cursor::unbound(
         sequence.to_be_bytes().to_vec(),
@@ -982,6 +1150,18 @@ fn kafka_cursor(offsets: &BTreeMap<i32, i64>, sequence: u64) -> Result<Cursor> {
             ("sequence".into(), Value::from(sequence)),
         ]),
     )
+}
+
+async fn poll_ordinary_message(
+    consumer: &StreamConsumer,
+) -> Result<Option<rdkafka::message::OwnedMessage>> {
+    match tokio::time::timeout(POLL_TIMEOUT, consumer.recv()).await {
+        Err(_) => Ok(None),
+        Ok(Ok(message)) => Ok(Some(message.detach())),
+        // Keep the job alive while a broker is down or restarting.
+        Ok(Err(error)) if is_transient_transport_error(&error) => Ok(None),
+        Ok(Err(error)) => Err(fail("poll", &error.to_string())),
+    }
 }
 
 /// Whether a poll error reflects a broker outage rather than a
@@ -1014,8 +1194,8 @@ impl StreamSource for KafkaSource {
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
-        if cursor.is_none() && self.ready_batching.is_none() {
-            return Ok(());
+        if self.ready_batching.is_none() {
+            return self.open_ordinary(cursor).await;
         }
         let restoring = cursor.is_some();
         let (mut resume, sequence) = cursor
@@ -1023,20 +1203,21 @@ impl StreamSource for KafkaSource {
             .map(|cursor| self.state_from_cursor(cursor))
             .transpose()?
             .unwrap_or_default();
-        let resolve_offsets = self.ready_batching.is_some() && self.config.partitions.len() > 1;
+        let resolve_offsets = self.config.partitions.len() > 1;
         if resolve_offsets {
+            self.settle_pending_offsets().await;
+            self.start_offset_lookup(restoring.then_some(resume), false);
             resume = self
-                .ready_start_offsets(restoring.then_some(resume))
-                .await?;
+                .finish_offset_lookup()
+                .await?
+                .ok_or_else(|| fail("open", "Kafka did not resolve partition offsets"))?;
         }
         self.assign_partitions((restoring || resolve_offsets).then_some(&resume))
             .map_err(|error| fail("open", &error.to_string()))?;
-        if let Some(batching) = &mut self.ready_batching {
-            batching.reset(resume, sequence);
-        } else {
-            self.offsets = resume;
-            self.sequence = sequence;
-        }
+        self.ready_batching
+            .as_mut()
+            .expect("ready batching is enabled")
+            .reset(resume, sequence);
         Ok(())
     }
 
@@ -1047,51 +1228,20 @@ impl StreamSource for KafkaSource {
                 .await
                 .map(Some);
         }
-        let message = match tokio::time::timeout(POLL_TIMEOUT, self.consumer.recv()).await {
-            Err(_) => return Ok(Some(SourceEvent::Idle)),
-            Ok(Ok(message)) => message.detach(),
-            Ok(Err(error)) if is_transient_transport_error(&error) => {
-                // A broker that is down or restarting must surface as
-                // idleness so the job outlives the outage; protocol
-                // and decode failures still fail closed.
-                return Ok(Some(SourceEvent::Idle));
-            }
-            Ok(Err(error)) => return Err(fail("poll", &error.to_string())),
+        if self.config.partitions.len() > 1
+            && self.offsets.is_empty()
+            && !self.poll_initial_offsets().await?
+        {
+            return Ok(Some(SourceEvent::Idle));
+        }
+        let Some(message) = poll_ordinary_message(&self.consumer).await? else {
+            return Ok(Some(SourceEvent::Idle));
         };
-        let partition = message.partition();
-        let offset = message.offset();
-        let payload = message.payload().unwrap_or_default();
-        let batch = self
-            .decoder
-            .decode(payload, &self.config)
-            .map_err(|error| decode_failure(&self.config.topic, partition, offset, error))?;
-        let next_offset = offset
-            .checked_add(1)
-            .ok_or_else(|| fail("poll", "Kafka offset exhausted i64"))?;
-        self.refresh_assigned_positions()?;
-        self.offsets.insert(partition, next_offset);
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| fail("poll", "Kafka cursor sequence exhausted u64"))?;
-        let cursor = self.cursor_from_offsets()?;
-        let metadata = calc_flow::BatchMetadata::new(
-            "kafka",
-            self.sequence,
-            BTreeMap::from([
-                (
-                    "topic".to_string(),
-                    Value::String(self.config.topic.clone()),
-                ),
-                ("partition".to_string(), Value::from(partition)),
-                ("offset".to_string(), Value::from(offset)),
-            ]),
-        )?;
-        let batch = batch.with_metadata(metadata);
-        Ok(Some(SourceEvent::Data { batch, cursor }))
+        self.ordinary_event(&message).map(Some)
     }
 
     async fn close(&mut self) -> Result<()> {
+        self.settle_pending_offsets().await;
         Ok(())
     }
 }
@@ -3414,7 +3564,7 @@ mod tests {
             .expect("record batch");
         Batch::table(
             vec![record],
-            calc_flow::BatchMetadata::new("test", 1, BTreeMap::new()).unwrap(),
+            BatchMetadata::new("test", 1, BTreeMap::new()).unwrap(),
         )
         .unwrap()
     }

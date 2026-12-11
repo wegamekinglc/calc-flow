@@ -20,6 +20,8 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "ref: ${{ needs.prepare.outputs.head }}",
             "apache/kafka:3.9.0",
             "--partitions 2",
+            "profile: [paired, ordinary]",
+            '--profile "$KAFKA_BENCH_PROFILE"',
             "kafka_ready_benchmark",
             "benchmarks.connectors.kafka_ready.run",
             "if: always()",

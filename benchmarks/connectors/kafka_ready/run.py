@@ -28,6 +28,7 @@ ROWS = 1024
 ROUNDS = 2
 PAIRS = 10
 BUDGET = 600
+ABSOLUTE_SAMPLES = 10
 
 
 def client_call(command, text=""):
@@ -67,6 +68,7 @@ def seed_fixture(client, values):
             raise ValueError(
                 f"benchmark topic has existing rows in partition {partition}"
             )
+    for partition in range(2):
         expected = values[partition]
         payload = "".join(
             json.dumps(row, separators=(",", ":")) + "\n" for row in expected
@@ -231,11 +233,28 @@ def identities(binary):
     }
 
 
-def collect(run, output, client):
+def collect_profile(run, output, profile, report):
+    if profile == "paired":
+        for arm in ("baseline", "candidate"):
+            measure(run, output / f"warmup-{arm}", arm)
+        samples(run, output, report)
+        return summarize(report["rounds"])
+
+    measure(run, output / "warmup-ordinary", "ordinary")
+    observations = []
+    report["absolute"] = observations
+    for index in range(ABSOLUTE_SAMPLES):
+        observations.append(measure(run, output / f"ordinary-{index}", "ordinary"))
+        write_json(output / "results.json", report)
+    return {"medians": {"ordinary": median_metrics(observations)}}
+
+
+def collect(run, output, client, profile):
     began = time.monotonic()
     output.mkdir(parents=True)
     report = {
         "status": "incomplete",
+        "profile": profile,
         "rounds": [],
         "sha256": identities(run.binary),
         "revision": git_output(Path.cwd(), "rev-parse", "HEAD"),
@@ -247,15 +266,12 @@ def collect(run, output, client):
     }
     try:
         seed_fixture([str(client), "-b", run.broker, "-t", run.topic], run.values)
-        for arm in ("baseline", "candidate"):
-            measure(run, output / f"warmup-{arm}", arm)
-        samples(run, output, report)
+        report["summary"] = collect_profile(run, output, profile, report)
         if (
             identities(run.binary) != report["sha256"]
             or time.monotonic() >= run.deadline
         ):
             raise ValueError("benchmark identities changed or deadline expired")
-        report["summary"] = summarize(report["rounds"])
         report["status"] = "complete"
     finally:
         report["elapsed_seconds"] = time.monotonic() - began
@@ -269,6 +285,7 @@ def main():
         cli.add_argument(flag, type=Path, required=True)
     for flag in ("--broker", "--topic", "--cpu"):
         cli.add_argument(flag, required=True)
+    cli.add_argument("--profile", choices=("paired", "ordinary"), default="paired")
     args = cli.parse_args()
     host, _, port = args.broker.rpartition(":")
     if (
@@ -289,7 +306,7 @@ def main():
         values,
         time.monotonic() + BUDGET,
     )
-    collect(run, args.output.resolve(), args.kcat.resolve(strict=True))
+    collect(run, args.output.resolve(), args.kcat.resolve(strict=True), args.profile)
 
 
 if __name__ == "__main__":
