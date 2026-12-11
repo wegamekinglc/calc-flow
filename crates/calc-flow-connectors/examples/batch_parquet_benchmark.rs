@@ -188,9 +188,10 @@ fn read_chars() -> BenchResult<u64> {
 fn input_format(input: &Path) -> BenchResult<&'static str> {
     match input.extension().and_then(std::ffi::OsStr::to_str) {
         Some("csv") => Ok("csv"),
+        Some("ipc") => Ok("arrow_ipc"),
         Some("ndjson") => Ok("json"),
         Some("parquet") => Ok("parquet"),
-        _ => Err("expected a .csv, .ndjson, or .parquet fixture".into()),
+        _ => Err("expected a .csv, .ipc, .ndjson, or .parquet fixture".into()),
     }
 }
 

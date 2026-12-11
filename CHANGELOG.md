@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Bind local Arrow IPC files to batch programs with `io.ipc_source`.
+  The native scanner bounds the footer, record metadata, and complete record
+  bodies, then decodes projected columns from uncompressed batches. See
+  [Batch Arrow IPC](docs/table-engine/connectors/file.md#batch-arrow-ipc).
+
 - 2026-12-12: Bind newline-delimited JSON files to batch programs. The Rust
   scanner validates the declared fields in each bounded line and sends only
   projected values to Arrow conversion. Collect Arrow tables from NDJSON

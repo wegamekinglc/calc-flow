@@ -13,6 +13,7 @@ repository.workspace = true
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
 file = [
+    "arrow/ipc",
     "dep:csv-core",
     "dep:datafusion",
     "dep:futures-util",

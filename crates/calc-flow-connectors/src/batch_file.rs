@@ -12,8 +12,8 @@ use calc_flow::{
 };
 
 use crate::{
-    batch_csv, batch_ndjson, batch_parquet, file_connector_descriptor, file_connector_identity,
-    options,
+    batch_csv, batch_ipc, batch_ndjson, batch_parquet, file_connector_descriptor,
+    file_connector_identity, options,
 };
 
 pub(crate) const DEFAULT_BATCH_ROWS: usize = 8192;
@@ -23,6 +23,7 @@ pub(crate) const MAX_BYTE_LIMIT: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum FileFormat {
+    ArrowIpc,
     Csv,
     Ndjson,
     Parquet,
@@ -35,18 +36,20 @@ impl FileFormat {
             .as_ref()
             .map(|format| (format.name.as_str(), format.version.as_str()))
         {
+            Some((batch_ipc::IDENTITY, "1")) => Ok(Self::ArrowIpc),
             Some(("csv", "1")) => Ok(Self::Csv),
             Some(("json", "1")) => Ok(Self::Ndjson),
             Some(("parquet", "1")) => Ok(Self::Parquet),
             _ => Err(invalid(
                 "format",
-                "finite file sources require csv/1, json/1, or parquet/1",
+                "finite file sources require arrow_ipc/1, csv/1, json/1, or parquet/1",
             )),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::ArrowIpc => batch_ipc::IDENTITY,
             Self::Csv => "csv",
             Self::Ndjson => "json",
             Self::Parquet => "parquet",
@@ -55,6 +58,7 @@ impl FileFormat {
 
     fn extensions(self) -> &'static [&'static str] {
         match self {
+            Self::ArrowIpc => &["arrow"],
             Self::Csv => &["csv"],
             Self::Ndjson => &["jsonl", "ndjson"],
             Self::Parquet => &["parquet"],
@@ -63,6 +67,7 @@ impl FileFormat {
 
     pub(crate) fn domain(self) -> &'static [u8] {
         match self {
+            Self::ArrowIpc => b"calc-flow/batch-arrow-ipc/input-snapshot/v1",
             Self::Csv => b"calc-flow/batch-csv/input-snapshot/v1",
             Self::Ndjson => b"calc-flow/batch-ndjson/input-snapshot/v1",
             Self::Parquet => b"calc-flow/batch-parquet/input-snapshot/v1",
@@ -76,10 +81,15 @@ impl FileBatchSourceFactory {
     pub(crate) fn new() -> Self {
         let mut descriptor = file_connector_descriptor();
         descriptor.kind = ConnectorKind::Source;
-        descriptor.formats = [FileFormat::Csv, FileFormat::Ndjson, FileFormat::Parquet]
-            .into_iter()
-            .map(|format| FormatIdentity::new(format.name(), "1").expect("fixed format identity"))
-            .collect();
+        descriptor.formats = [
+            FileFormat::ArrowIpc,
+            FileFormat::Csv,
+            FileFormat::Ndjson,
+            FileFormat::Parquet,
+        ]
+        .into_iter()
+        .map(|format| FormatIdentity::new(format.name(), "1").expect("fixed format identity"))
+        .collect();
         descriptor.config_schema = JsonMap::from([
             ("path".into(), "string".into()),
             ("max_batch_rows".into(), "u64".into()),
@@ -98,6 +108,7 @@ impl FiniteSourceFactory for FileBatchSourceFactory {
 
     fn validate(&self, binding: &ProjectSourceBinding) -> Result<()> {
         match FileFormat::parse(binding)? {
+            FileFormat::ArrowIpc => batch_ipc::validate(binding),
             FileFormat::Csv => batch_csv::validate(binding),
             FileFormat::Ndjson => batch_ndjson::validate(binding),
             FileFormat::Parquet => batch_parquet::validate(binding),
@@ -110,6 +121,7 @@ impl FiniteSourceFactory for FileBatchSourceFactory {
         _secrets: &dyn SecretResolver,
     ) -> Result<OpenedFiniteSource> {
         match FileFormat::parse(binding)? {
+            FileFormat::ArrowIpc => batch_ipc::open(binding).await,
             FileFormat::Csv => batch_csv::open(binding).await,
             FileFormat::Ndjson => batch_ndjson::open(binding).await,
             FileFormat::Parquet => batch_parquet::open(binding).await,

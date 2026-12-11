@@ -2,8 +2,9 @@
 
 [Documentation](../../README.md) / [Connectors](README.md) / File
 
-Read finite files or directory snapshots as CSV, JSON Lines, or Parquet,
-and write Parquet output through an atomic epoch sink.
+Bind local Parquet, CSV, NDJSON, and Arrow IPC files to finite batch plans. The
+streaming connector reads CSV, JSON Lines, and Parquet and publishes Parquet
+through an atomic epoch sink.
 
 Identity: `calc-flow-connectors/file/2.0.0`.
 
@@ -108,6 +109,46 @@ ids = program.collect(sources)["ids"]
 Use `Program.write_async` with a `parquet_sink` to publish a target from the
 same NDJSON snapshot. Put the target outside the source directory. The
 Project-v3 source uses `calc-flow-connectors/file/2.0.0` with `json/1`.
+
+## Batch Arrow IPC
+
+Use `cf.io.ipc_source(path)` to bind a local Arrow IPC file or a directory
+of `.arrow` files. A single file may also use the `.ipc` extension. Directory
+entries must be regular files and are scanned in sorted filename order. The
+source uses the `arrow_ipc/1` format reference with
+`calc-flow-connectors/file/2.0.0`.
+
+Declare the exact input schema with `table_input`. The file schema must match
+the Project-v3 Arrow field names, order, types, and nullability without
+additional schema or field metadata. This profile supports uncompressed V5
+Arrow IPC file framing, native byte order, and the flat Project-v3 table
+types. Write those files with `pyarrow.ipc.new_file` and
+`pyarrow.ipc.IpcWriteOptions(compression=None)`. An Arrow IPC stream,
+dictionary layout, or compressed body returns an execution error.
+
+`max_batch_rows` defaults to 8,192 rows and `max_batch_bytes` defaults to
+64 MiB. The scanner checks both against each complete physical record batch
+before decoding, including unselected fields. Write smaller record batches
+or raise the appropriate limit when a batch exceeds it. The file footer and
+individual record metadata also have fixed caps of 8 MiB and 1 MiB,
+respectively. The Rust scanner reads each uncompressed record body into one
+bounded Arrow buffer and constructs arrays only for requested columns.
+An empty physical record batch adds zero rows and scanning continues. A
+schema-only file returns an empty table with the projected declared schema.
+
+```python
+import calc_flow as cf
+
+orders = cf.table_input("orders", schema=[cf.Field("id", "int64")])
+program = cf.Program("orders", mode="batch", outputs={"ids": orders.select("id")})
+sources = {"orders": cf.io.ipc_source("orders.arrow")}
+
+ids = program.collect(sources)["ids"]
+```
+
+Use the same input binding with `Program.write_async` and a `parquet_sink` for
+direct publication with an operation receipt. Keep the output outside the
+input directory so publication leaves the source snapshot unchanged.
 
 ## Python example
 
