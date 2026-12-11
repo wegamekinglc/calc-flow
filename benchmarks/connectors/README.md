@@ -89,7 +89,10 @@ provide `version`, `encoding`, `durability`, `delivery`,
 argument array. Commands run in separate directories in serial order under
 the selected engine CPU mask. They receive `CONNECTOR_FIXTURE` (shared
 NDJSON fixture), `CONNECTOR_ROWS` and `CONNECTOR_WORKDIR`. Prepare may
-load data outside the timer. Run must execute the declared connector
+load data outside the timer. Each adapter phase runs in its own process group.
+Commands must keep their children in that group and finish them before exiting.
+A surviving child fails the phase. Timeouts and exceptions clean up the whole
+group. Run must execute the declared connector
 path and write a newline-delimited `{"id": integer}` for each observed
 output ID, exiting once the destination's declared visibility boundary is
 verified. Diagnostics belong on stderr. Deployments must include resource
@@ -143,13 +146,20 @@ because its single-node mode reserves internal service ports. Fixture generation
 startup happen before the clock starts. The clock covers engine startup and
 projected ID visibility through the adapter, including any file publication and
 extraction. First visible can coincide with full drain for batch observers.
-Process-tree CPU and RSS are sampled every 50 ms. Engine resource samples include
+The observer waits 50 ms between polls, in addition to time spent sampling
+process-tree CPU/RSS and validating records. It records first and last accepted
+ID timestamps with a monotonic clock at validation. A run passes after the
+adapter process group exits and all output records have been checked.
+Engine resource samples include
 adapter processes but exclude the fixture and the verifier. `--broker-cpu`
 pins the network fixture in these profiles. `--window-seconds` is Kafka-only.
 For a shorter timeout or a different CPU budget, use the same CLI flags as Kafka.
 The output retains `configuration.json` with fixture and binary hashes, engine
 logs, `ids.ndjson`, `usage.csv`, and JSON and Markdown result tables. Missing,
 duplicate and out-of-range IDs fail the run.
+
+Run the focused observer regressions with
+`python benchmarks/connectors/test_external.py`.
 
 ## Recorded validation
 
@@ -174,24 +184,25 @@ describe the short full-drain workload.
 
 Serial 24,000-row finite drains on the same WSL2 host use the default CPU
 masks. Each passing run produced every expected ID exactly once. First-visible
-and drain times are observer samples with 50 ms resolution. The fastest
-short runs finish by the first sample, so their CPU/RSS samples and reported
-rates have limited precision. [Raw result records](evidence/local-wsl-results.json)
+and drain time measure when the observer validates the first and last IDs.
+The 50 ms polling interval and time spent processing each poll contribute to
+visibility delay. These short runs include engine start and any publication
+or SQL extraction, and can yield few CPU/RSS samples. [Raw result records](evidence/local-wsl-results.json)
 include the configuration and separate fixture and binary SHA-256 digests.
 
 | Scenario | Engine | First visible (s) | Drain (s) | Unique ID/s | Sampled CPU (s) | Peak RSS (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| http-poll | Calc Flow | 0.05 | 10.74 | 2,235 | 0.26 | 11.66 |
-| http-poll | Arroyo | 0.82 | 10.10 | 2,377 | 0.48 | 207.56 |
-| websocket | Calc Flow | 0.05 | 0.05 | 467,029 | 0.04 | 11.46 |
-| websocket | Arroyo | 0.72 | 0.93 | 25,674 | 0.28 | 197.95 |
-| file-source | Calc Flow | 0.05 | 0.05 | 465,913 | 0.00 | 2.28 |
-| file-source | Arroyo | 0.72 | 0.78 | 30,856 | 0.24 | 215.21 |
-| file-source | RisingWave | 10.70 | 10.70 | 2,244 | 0.92 | 310.24 |
-| file-sink | Calc Flow | 0.15 | 0.15 | 155,531 | 0.31 | 75.73 |
-| file-sink | RisingWave | 5.78 | 5.78 | 4,154 | 1.18 | 312.81 |
-| clickhouse-sink | Calc Flow | 0.36 | 0.36 | 66,941 | 0.06 | 45.69 |
-| clickhouse-sink | RisingWave | 10.83 | 10.83 | 2,216 | 0.46 | 280.47 |
+| http-poll | Calc Flow | 0.05 | 11.04 | 2,174 | 0.23 | 12.89 |
+| http-poll | Arroyo | 0.87 | 10.08 | 2,381 | 0.40 | 221.44 |
+| websocket | Calc Flow | 0.05 | 0.11 | 225,977 | 0.04 | 12.52 |
+| websocket | Arroyo | 0.72 | 0.92 | 26,051 | 0.23 | 214.41 |
+| file-source | Calc Flow | 0.05 | 0.10 | 234,798 | 0.00 | 2.09 |
+| file-source | Arroyo | 0.72 | 0.82 | 29,264 | 0.22 | 229.38 |
+| file-source | RisingWave | 10.87 | 10.92 | 2,198 | 0.93 | 314.45 |
+| file-sink | Calc Flow | 0.15 | 0.20 | 117,169 | 0.31 | 75.94 |
+| file-sink | RisingWave | 5.84 | 5.90 | 4,071 | 1.16 | 318.28 |
+| clickhouse-sink | Calc Flow | 0.31 | 0.36 | 66,284 | 0.06 | 46.34 |
+| clickhouse-sink | RisingWave | 10.91 | 10.96 | 2,189 | 0.44 | 281.07 |
 
 The pinned Arroyo filesystem sink left its output in `__in_progress` after
 the bounded file source and sink tasks finished. The verifier saw no published

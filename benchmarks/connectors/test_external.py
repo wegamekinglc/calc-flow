@@ -35,16 +35,15 @@ class ObserverTests(unittest.TestCase):
 
     def assert_child_stopped(self):
         pid = int((self.directory / "child.pid").read_text())
-        child = psutil.Process(pid) if psutil.pid_exists(pid) else None
         deadline = time.monotonic() + 2
-        while child and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
             try:
-                if child.status() == psutil.STATUS_ZOMBIE:
+                if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
                     return
             except psutil.NoSuchProcess:
                 return
             time.sleep(0.01)
-        self.assertIsNone(child, f"child {pid} is still running")
+        self.fail(f"child {pid} is still running")
 
     def test_rejects_wrapper_exit_with_late_duplicate_writer(self):
         code = (
