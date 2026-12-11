@@ -1,20 +1,39 @@
 """Disposable loopback ClickHouse and a committed-row observer."""
 
+from __future__ import annotations
+
 import contextlib
+import http.client
 import socket
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
-from xml.sax.saxutils import escape
+from urllib.parse import urlsplit
 
 VERSION = "26.8.61.11"
 
 
 def query(endpoint, sql):
-    with urllib.request.urlopen(endpoint, data=sql.encode(), timeout=5) as response:
-        return response.read().decode()
+    target = urlsplit(endpoint)
+    if (
+        target.scheme != "http"
+        or target.hostname != "127.0.0.1"
+        or target.port is None
+        or target.username is not None
+        or target.path != "/"
+        or target.query
+        or target.fragment
+    ):
+        raise ValueError("ClickHouse observer requires an HTTP loopback endpoint")
+    with contextlib.closing(
+        http.client.HTTPConnection("127.0.0.1", target.port, timeout=5)
+    ) as connection:
+        connection.request("POST", "/", body=sql.encode())
+        with connection.getresponse() as response:
+            body = response.read().decode()
+            if response.status != 200:
+                raise RuntimeError(f"ClickHouse HTTP {response.status}: {body}")
+            return body
 
 
 @contextlib.contextmanager
@@ -22,16 +41,15 @@ def server(binary, directory, cpus):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    root = escape(str(directory))
     config = directory / "clickhouse.xml"
     config.write_text(f"""
 <clickhouse>
   <logger><level>warning</level><console>true</console></logger>
   <listen_host>127.0.0.1</listen_host>
   <http_port>{port}</http_port>
-  <path>{root}/store/</path>
-  <tmp_path>{root}/tmp/</tmp_path>
-  <user_files_path>{root}/user_files/</user_files_path>
+  <path>store/</path>
+  <tmp_path>tmp/</tmp_path>
+  <user_files_path>user_files/</user_files_path>
   <background_schedule_pool_size>16</background_schedule_pool_size>
   <max_thread_pool_size>256</max_thread_pool_size>
   <users>
@@ -55,7 +73,7 @@ def server(binary, directory, cpus):
             while process.poll() is None and time.monotonic() < deadline:
                 try:
                     version = query(endpoint, "SELECT version()").strip()
-                except urllib.error.URLError:
+                except OSError:
                     time.sleep(0.1)
                     continue
                 if version != VERSION:

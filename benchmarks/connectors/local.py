@@ -217,6 +217,7 @@ def wait_for_compute(connection):
 
 def risingwave_adapter(binary, scenario, endpoint, rows):
     import psycopg
+    from psycopg import sql
 
     config = Path("risingwave.toml")
     config.write_text(
@@ -266,38 +267,42 @@ def risingwave_adapter(binary, scenario, endpoint, rows):
                     f"RisingWave exited with status {process.returncode}"
                 )
 
-            root = endpoint.replace("'", "''")
             with connection:
                 wait_for_compute(connection)
                 connection.execute("SET streaming_parallelism = 1")
                 kind = "TABLE" if scenario == "file-source" else "SOURCE"
-                connection.execute(f"""
-CREATE {kind} input_data ({COLUMNS}) WITH (
-    connector = 'posix_fs', posix_fs.root = '{root}', match_pattern = '*.parquet'
+                connection.execute(
+                    sql.SQL("""
+CREATE {} input_data ({}) WITH (
+    connector = 'posix_fs', posix_fs.root = {}, match_pattern = '*.parquet'
 ) FORMAT PLAIN ENCODE PARQUET
-""")
+""").format(sql.SQL(kind), sql.SQL(COLUMNS), sql.Literal(endpoint))
+                )
                 if scenario == "clickhouse-sink":
                     destination = os.environ["CONNECTOR_CLICKHOUSE_URL"]
-                    connection.execute(f"""
+                    connection.execute(
+                        sql.SQL("""
 CREATE SINK observed AS SELECT id FROM input_data WITH (
-    connector = 'clickhouse', type = 'append-only', clickhouse.url = '{destination}',
+    connector = 'clickhouse', type = 'append-only', clickhouse.url = {},
     clickhouse.user = 'default', clickhouse.password = '',
     clickhouse.database = 'default', clickhouse.table = 'observed',
     commit_checkpoint_interval = 1
 )
-""")
+""").format(sql.Literal(destination))
+                    )
                     clickhouse.observe(destination, rows)
                     return 0
                 if scenario == "file-sink":
                     destination = Path("committed").resolve()
                     destination.mkdir()
-                    target = str(destination).replace("'", "''")
-                    connection.execute(f"""
+                    connection.execute(
+                        sql.SQL("""
 CREATE SINK observed AS SELECT id FROM input_data WITH (
-    connector = 'fs', type = 'append-only', fs.path = '{target}',
+    connector = 'fs', type = 'append-only', fs.path = {},
     max_row_count = 1
 ) FORMAT PLAIN ENCODE PARQUET (force_append_only = true)
-""")
+""").format(sql.Literal(str(destination)))
+                    )
                     return wait_for_parquet(destination, rows)
                 while True:
                     count = connection.execute(

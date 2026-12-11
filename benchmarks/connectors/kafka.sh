@@ -60,7 +60,7 @@ cluster_id=$(tool kafka-storage.sh random-uuid)
 tool kafka-storage.sh format -t "$cluster_id" -c "$run_dir/server.properties"
 taskset -c "$BROKER_CPU" "$KAFKA_HOME/bin/kafka-server-start.sh" "$run_dir/server.properties" > "$run_dir/broker.log" 2>&1 &
 broker_pid=$!
-for attempt in {1..30}; do
+for _ in {1..30}; do
     if timeout 6s bash -c 'until (echo > /dev/tcp/127.0.0.1/29392) 2>/dev/null; do sleep .25; done'; then
         break
     fi

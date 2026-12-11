@@ -14,6 +14,7 @@ import psutil
 import psycopg
 from confluent_kafka import IsolationLevel, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic, OffsetSpec
+from psycopg import sql
 
 ROOT = Path(os.environ["COMPARE_ROOT"])
 START = Path.cwd()
@@ -42,7 +43,8 @@ def stop(process, gentle=signal.SIGTERM, seconds=30):
         children = psutil.Process(process.pid).children(recursive=True)
     except psutil.NoSuchProcess:
         children = []
-    assert process.pid != DAEMON
+    if process.pid == DAEMON:
+        raise RuntimeError("refusing to stop the workspace daemon")
     if process.poll() is None:
         process.send_signal(signal.SIGCONT)
         process.send_signal(gentle)
@@ -97,8 +99,9 @@ def watermarks(admin, topic, partitions, isolation=IsolationLevel.READ_UNCOMMITT
 
 
 def prefill(admin, topic, total):
+    if total <= 0 or total % 24:
+        raise ValueError("prefill rows must be a positive multiple of 24")
     create_topic(admin, topic, 24)
-    assert total % 24 == 0
     env = dict(
         os.environ,
         PROBE_TOPIC=topic,
@@ -115,7 +118,9 @@ def prefill(admin, topic, total):
             env,
         )
         try:
-            assert proc.wait(515) == 0
+            exit_code = proc.wait(515)
+            if exit_code:
+                raise RuntimeError(f"Kafka prefill exited with status {exit_code}")
         finally:
             if proc.poll() is None:
                 stop(proc)
@@ -123,8 +128,10 @@ def prefill(admin, topic, total):
         r"produce_final,([^,]+),(\d+)",
         (START / f"kafka-final-{topic}-produce.log").read_text(),
     )
-    assert match and int(match[2]) == total, match
-    assert watermarks(admin, topic, 24) == [total // 24] * 24
+    if match is None or int(match[2]) != total:
+        raise RuntimeError(f"Kafka prefill did not report {total} rows")
+    if watermarks(admin, topic, 24) != [total // 24] * 24:
+        raise RuntimeError("Kafka prefill partition watermarks differ from the fixture")
     print(topic, "prefill", match[1], total, flush=True)
 
 
@@ -190,6 +197,8 @@ def make_engine(stack, run, engine, topic, output, engine_stop):
 
 
 def render_sql(engine, topic, output):
+    if not all(re.fullmatch(r"[a-zA-Z0-9_-]+", name) for name in (topic, output)):
+        raise ValueError("invalid Kafka fixture topic")
     return (
         (ASSETS / f"kafka-steady-{engine}.sql")
         .read_text()
@@ -220,7 +229,11 @@ def configure_rw(proc, topic, output, errors):
                 time.sleep(0.25)
             else:
                 with connection:
-                    connection.execute(f"SET statement_timeout = '{DEADLINE}s'")
+                    connection.execute(
+                        sql.SQL("SET statement_timeout = {}").format(
+                            sql.Literal(f"{DEADLINE}s")
+                        )
+                    )
                     connection.execute("SET streaming_parallelism = 4")
                     for statement in render_sql("risingwave", topic, output).split(";"):
                         if statement.strip():
