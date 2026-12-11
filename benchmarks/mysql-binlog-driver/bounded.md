@@ -42,7 +42,8 @@ The pinned Zstandard APIs can check the compressed frame extent and
 constrain the decode window. Meter emitted bytes through the decode loop
 and check the final count before parsing any binlog event.
 
-After that slice, validate each decompressed event length before constructing
+The [bounded expansion profile](bounded-zstd.md) covers that decoder slice
+and verifies exact output from a MySQL fixture. The next step is to validate each decompressed event length before constructing
 its event representation. Bound the table map cache, total decoded bytes,
 row count and event count across a transaction. Publish data and the cursor
 at the admitted XID, and exercise cancellation and reconnect from the last

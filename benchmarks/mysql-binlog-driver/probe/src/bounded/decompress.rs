@@ -1,0 +1,119 @@
+use std::io::{self, Read};
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+pub(super) fn decode(
+    raw: &[u8],
+    declared: u64,
+    max_output: usize,
+    window_log: u32,
+) -> io::Result<Vec<u8>> {
+    let length = admitted_length(declared, max_output)?;
+    validate_frame(raw)?;
+    let mut reader = zstd::stream::read::Decoder::with_buffer(raw)?.single_frame();
+    reader.window_log_max(window_log)?;
+
+    // Allocate only the admitted claim. The one-byte probe distinguishes an
+    // exact frame from a false small claim without growing the output buffer.
+    let mut decoded = vec![0; length];
+    reader.read_exact(&mut decoded).map_err(read_error)?;
+    if reader.read(&mut [0]).map_err(read_error)? != 0 {
+        return Err(invalid("Zstandard output exceeds advertised length"));
+    }
+    Ok(decoded)
+}
+
+fn admitted_length(declared: u64, max_output: usize) -> io::Result<usize> {
+    let length = usize::try_from(declared).map_err(|_| invalid("decoded byte limit exceeded"))?;
+    if length == 0 || length > max_output {
+        return Err(invalid("decoded byte limit exceeded or empty transaction"));
+    }
+    Ok(length)
+}
+
+fn validate_frame(raw: &[u8]) -> io::Result<()> {
+    if !raw.starts_with(&ZSTD_MAGIC) {
+        return Err(invalid("expected one standard Zstandard frame"));
+    }
+    let size = zstd_safe::find_frame_compressed_size(raw)
+        .map_err(|_| invalid("expected a complete Zstandard frame"))?;
+    if size != raw.len() {
+        return Err(invalid("trailing bytes or concatenated Zstandard frames"));
+    }
+    Ok(())
+}
+
+fn read_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        return invalid("Zstandard output is shorter than advertised");
+    }
+    io::Error::new(
+        error.kind(),
+        format!("invalid Zstandard frame or decode window: {error}"),
+    )
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(output: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(output, 3).unwrap()
+    }
+
+    fn diagnostic(raw: &[u8], declared: u64) -> String {
+        decode(raw, declared, 16 * 1024, 21)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn standalone_frame_yields_exactly_its_advertised_bytes() {
+        let expected = b"bounded MySQL transaction image";
+        let raw = encode(expected);
+        let decoded = decode(&raw, expected.len() as u64, 1024, 21).unwrap();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn output_cap_applies_even_when_frame_does_not_declare_content_size() {
+        let raw = encode(&[b'x'; 4096]);
+        assert!(matches!(zstd_safe::get_frame_content_size(&raw), Ok(None)));
+        assert!(
+            decode(&raw, 4096, 1024, 21)
+                .unwrap_err()
+                .to_string()
+                .contains("decoded byte limit")
+        );
+        assert!(diagnostic(&raw, 20).contains("exceeds advertised length"));
+        assert!(diagnostic(&raw, 8192).contains("shorter than advertised"));
+    }
+
+    #[test]
+    fn decoder_caps_window_separately_from_output() {
+        let raw = encode(&[b'x'; 8192]);
+        assert_eq!(decode(&raw, 8192, 16 * 1024, 21).unwrap().len(), 8192);
+        assert!(
+            decode(&raw, 8192, 16 * 1024, 10)
+                .unwrap_err()
+                .to_string()
+                .contains("decode window")
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_trailing_concatenated_and_skippable_frames() {
+        let raw = encode(b"record");
+        assert!(diagnostic(&raw[..raw.len() - 1], 6).contains("complete Zstandard frame"));
+        assert!(diagnostic(&[raw.as_slice(), &[0]].concat(), 6).contains("trailing"));
+        assert!(diagnostic(&[raw.as_slice(), &raw].concat(), 6).contains("trailing"));
+        assert!(
+            diagnostic(&[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0], 6)
+                .contains("standard Zstandard frame")
+        );
+    }
+}
