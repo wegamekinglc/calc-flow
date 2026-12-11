@@ -42,6 +42,8 @@ websocket = [
 ]
 postgresql = [
     "dep:chrono",
+    "dep:datafusion",
+    "dep:futures-util",
     "dep:hex",
     "dep:postgres-types",
     "dep:pgwire-replication",
@@ -207,3 +209,7 @@ required-features = ["websocket"]
 [[example]]
 name = "batch_parquet_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "postgres_batch_benchmark"
+required-features = ["postgresql"]
