@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Collect finite JSON history from Kafka using explicit partition
+  starts and committed broker end positions. The native source rejects
+  unavailable retained data and compacted topics.
+  See [Finite Kafka history](docs/table-engine/connectors/kafka.md#finite-kafka-history).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and

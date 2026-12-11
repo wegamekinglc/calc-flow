@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 import unittest
@@ -102,6 +103,33 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             recovery.index("trap stop_monitor EXIT"),
             recovery.index("sudo fallocate"),
         )
+
+    def test_finite_kafka_benchmark_uses_an_isolated_delete_policy_topic(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  kafka-history:\n", 1)[1], maxsplit=1
+        )[0]
+        definition, steps = job.split("    steps:\n", 1)
+        self.assertNotIn("job.services.", definition)
+        self.assertIn("image: mirror.gcr.io/apache/kafka:3.9.0", definition)
+        self.assertIn("KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}", steps)
+        self.assertIn(
+            "--partitions 2 --replication-factor 1 --config cleanup.policy=delete",
+            steps,
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/connectors/kafka_history/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['wall_clock_budget_seconds']}s "
+            'taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run',
+            steps,
+        )
+        self.assertIn("path: target/benchmark-results/kafka-history", steps)
 
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[

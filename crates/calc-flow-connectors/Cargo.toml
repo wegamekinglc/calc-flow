@@ -14,6 +14,7 @@ default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
 file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
 kafka = [
+    "dep:datafusion",
     "dep:hex",
     "dep:prost",
     "dep:prost-reflect",
@@ -155,6 +156,10 @@ release = false
 [[example]]
 name = "15_file_source"
 required-features = ["file"]
+
+[[example]]
+name = "kafka_history_benchmark"
+required-features = ["kafka"]
 
 [[example]]
 name = "16_kafka_source"

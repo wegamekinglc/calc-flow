@@ -1,0 +1,3 @@
+Created topic cf-finite-kafka-tuned-20261212.
+one-partition: 147.788 ms median, 154.465 ms p95
+two-partitions: 218.987 ms median, 323.612 ms p95
