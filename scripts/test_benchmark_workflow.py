@@ -217,6 +217,25 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(text, job)
 
+    def test_kafka_avro_wire_comparison_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  kafka-avro:\n", 1)[1].split("  build:\n", 1)[0]
+        for text in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "redpandadata/redpanda@sha256:",
+            "--schema-registry-addr 0.0.0.0:19618",
+            "benchmarks/connectors/kafka_avro/requirements.lock",
+            "kafka_ready_benchmark",
+            "benchmarks.connectors.kafka_avro.run",
+            "target/kafka-avro-benchmark/**/*.json",
+            "if: always()",
+            "retention-days: 30",
+        ):
+            self.assertIn(text, job)
+
     def test_complete_suite_runs_twice_daily_outside_regular_ci(self):
         linux = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
         self.assertNotIn("benchmark-smoke:", linux)

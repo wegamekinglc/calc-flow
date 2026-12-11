@@ -42,6 +42,11 @@ On this page:
 - [Local reproduction](#local-reproduction)
 - [Performance-plan diagnostics](#performance-plan-diagnostics)
 
+The scheduled Kafka wire-format profile compares the same compiled streaming
+job over equivalent JSON and Confluent-wire Avro records. An independent
+consumer verifies both broker fixtures, including two registered writer IDs.
+See the [Kafka Avro benchmark](../benchmarks/connectors/kafka_avro/README.md).
+
 ## Feature measurement scope
 
 The complete inventory below belongs to scheduled or explicitly requested broad
