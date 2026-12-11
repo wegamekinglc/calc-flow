@@ -43,3 +43,24 @@ taskset -c 22 python -m benchmarks.connectors.clickhouse_arrow.run \
 The [scheduled suite](../../../.github/workflows/benchmark-suite.yml) collects
 this comparison at 06:00 and 18:00 Asia/Shanghai and retains raw observations
 with source, fixture, and binary provenance for 30 days.
+
+## Local measurement
+
+The benchmark ran on ClickHouse 26.8.61.11 with service CPUs 12–13, engine
+CPU 16, and observer CPU 22. Each measured process returned the exact
+65,533 ordered rows from 16 data pages. The Rust 1.95 optimized binary used
+LTO disabled and 16 codegen units. The initial build took 8m 26s, and the
+incremental build of the measured executable took 7.46 seconds. The full
+collection completed in 13.17 seconds, excluding builds.
+
+| Format      | First page | Verified drain | Worker CPU | Peak RSS  | Page body bytes |
+|-------------|------------|----------------|------------|-----------|-----------------|
+| JSONEachRow | 45.73 ms   | 375.54 ms      | 150 ms     | 18.86 MiB | 12,815,948      |
+| ArrowStream | 33.66 ms   | 196.20 ms      | 20 ms      | 12.38 MiB | 10,504,224      |
+
+The paired verified-drain intervals were −53.00% to −46.43% and −51.31%
+to −41.67%, with an improved verdict. The startup metadata queries
+returned 98 response body bytes in both arms. The raw report records
+measurements, fixture and source hashes, and sampled checkout `f28ca1ae`.
+
+[Raw native measurements](evidence/native-release.json)
