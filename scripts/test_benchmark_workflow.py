@@ -124,32 +124,37 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             recovery.index("sudo fallocate"),
         )
 
-    def test_finite_kafka_benchmark_uses_an_isolated_delete_policy_topic(self):
+    def test_mysql_binlog_driver_resolves_service_port_in_measurement_step(self):
         workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
         job = re.split(
-            r"\n  [\w-]+:\n", workflow.split("  kafka-history:\n", 1)[1], maxsplit=1
+            r"\n  [\w-]+:\n",
+            workflow.split("  mysql-binlog-driver:\n", 1)[1],
+            maxsplit=1,
         )[0]
         definition, steps = job.split("    steps:\n", 1)
+        port = "${{ job.services.mysql.ports['3306'] }}"
+        self.assertIn("          - 3306/tcp\n", definition)
         self.assertNotIn("job.services.", definition)
-        self.assertIn("image: mirror.gcr.io/apache/kafka:3.9.0", definition)
-        self.assertIn("KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}", steps)
-        self.assertIn(
-            "--partitions 2 --replication-factor 1 --config cleanup.policy=delete",
-            steps,
+        measurement = steps.split(
+            "- name: Verify commit semantics and measure absolute driver timings", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertRegex(
+            measurement,
+            r"(?m)^        env:\n          CALC_FLOW_MYSQL_BINLOG_TEST_URL:"
+            rf" mysql://[^\n]+@127\.0\.0\.1:{re.escape(port)}/",
         )
         plan = json.loads(
-            (ROOT / "benchmarks/connectors/kafka_history/plan.json").read_text(
+            (ROOT / "benchmarks/mysql-binlog-driver/plan.json").read_text(
                 encoding="utf-8"
             )
         )
         self.assertIn(
-            f"timeout {plan['wall_clock_budget_seconds']}s "
-            'taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run',
-            steps,
+            f"timeout {plan['outer_wall_clock_budget_seconds']}s "
+            "python -m scripts.benchmark_mysql_binlog_driver",
+            measurement,
         )
-        self.assertIn("path: target/benchmark-results/kafka-history", steps)
 
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
@@ -211,6 +216,33 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             '--output "${{ github.workspace }}/benchmark-results/sql-datafusion/',
             paired,
         )
+
+    def test_finite_kafka_benchmark_uses_an_isolated_delete_policy_topic(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  kafka-history:\n", 1)[1], maxsplit=1
+        )[0]
+        definition, steps = job.split("    steps:\n", 1)
+        self.assertNotIn("job.services.", definition)
+        self.assertIn("image: mirror.gcr.io/apache/kafka:3.9.0", definition)
+        self.assertIn("KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}", steps)
+        self.assertIn(
+            "--partitions 2 --replication-factor 1 --config cleanup.policy=delete",
+            steps,
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/connectors/kafka_history/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['wall_clock_budget_seconds']}s "
+            'taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run',
+            steps,
+        )
+        self.assertIn("path: target/benchmark-results/kafka-history", steps)
 
     def test_paired_sql_datafusion_reports_upload_even_after_failure(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
