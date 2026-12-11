@@ -120,6 +120,33 @@ beyond the last accepted `(cursor, tie_breaker)` pair.
 }
 ```
 
+### ArrowStream snapshot pages
+
+Set `"mode": "snapshot"` and `"read_format": "arrow_stream"` in source
+options to receive native Arrow record batches. Omitting `read_format` or
+selecting `"json_each_row"` uses JSONEachRow. Cursor catalog queries and the
+startup upper bound use JSONEachRow for either page format. The ArrowStream
+route requires two non-null integer cursor columns and retains the same
+ordered checkpoint position.
+
+The result must match the declared field names, order, types, and
+nullability. The ArrowStream profile admits signed and unsigned 8-, 16-,
+32-, and 64-bit integers, `bool`, `float32`, `float64`, `string`, `date32`,
+`timestamp[ms]`, `timestamp[us]`, and `timestamp[us, UTC]` where the server
+emits the corresponding Arrow type. For example, a declared
+`timestamp[us, UTC]` field can read a `DateTime64(6, 'UTC')` column. Use the
+physical column's nullable flag in each declared field. Decimal and nested
+types outside the existing project schema vocabulary return a schema error.
+
+Both the HTTP response and the emitted Arrow batch obey `max_batch_bytes`.
+The IPC decoder checks the cumulative record rows against `max_batch_rows`
+and requires complete, uncompressed V5 stream framing with at most 1 MiB
+of metadata per message. A cancelled request leaves the accepted cursor
+unchanged. An in-progress blocking decode can finish within its admitted
+bounds after cancellation.
+
+See the [ClickHouse ArrowStream format](https://clickhouse.com/docs/reference/formats/Arrow/ArrowStream).
+
 Source and sink bindings require the `url` secret slot. A sink may set
 `"retry_deduplicated": true` with stable `pipeline` and `output` options. It
 then persists the exact insert block and token for retry, but the project must

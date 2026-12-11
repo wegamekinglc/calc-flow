@@ -501,3 +501,176 @@ fn snapshot_reads_and_dedup_sink_commits() {
         sink.close().await.expect("closes");
     });
 }
+
+async fn execute_ch(client: &reqwest::Client, sql: &str) {
+    client
+        .post(query_url())
+        .body(sql.to_string())
+        .send()
+        .await
+        .expect("ClickHouse request")
+        .error_for_status()
+        .expect(sql);
+}
+
+fn arrow_options(table: &str) -> BTreeMap<String, Value> {
+    let mut options = source_options();
+    options.insert("table".into(), json!(table));
+    options.insert("read_format".into(), json!("arrow_stream"));
+    options.insert(
+        "columns".into(),
+        json!([
+            {"name": "updated_at", "data_type": "int64", "nullable": false},
+            {"name": "id", "data_type": "uint64", "nullable": false},
+            {"name": "amount", "data_type": "int32", "nullable": true},
+            {"name": "observed", "data_type": "timestamp[us, UTC]", "nullable": false}
+        ]),
+    );
+    options
+}
+
+async fn next_arrow_page(
+    source: &mut calc_flow_connectors::clickhouse::ClickHouseSource,
+) -> (calc_flow::Batch, calc_flow::Cursor) {
+    let Some(calc_flow::SourceEvent::Data { batch, cursor }) =
+        source.next_with_secrets(&PassUrl).await.unwrap()
+    else {
+        panic!("expected a data page");
+    };
+    (batch, cursor)
+}
+
+fn assert_live_arrow_batch(batch: &calc_flow::Batch) {
+    let record = &batch.table_payload().unwrap().batches()[0];
+    let values = record
+        .column(2)
+        .as_any()
+        .downcast_ref::<arrow::array::Int32Array>()
+        .unwrap();
+    assert_eq!(values.iter().collect::<Vec<_>>(), [None, Some(-5)]);
+    let timestamps = record
+        .column(3)
+        .as_any()
+        .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(timestamps.timezone(), Some("UTC"));
+    assert_eq!(timestamps.value(0), 1_767_225_600_123_456);
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn arrow_snapshot_preserves_schema_nulls_timestamps_and_recovery() {
+    use calc_flow_connectors::clickhouse::ClickHouseSource;
+
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_ch(&client, "DROP TABLE IF EXISTS ch_arrow_source_test").await;
+    execute_ch(
+        &client,
+        "CREATE TABLE ch_arrow_source_test (updated_at Int64, id UInt64, amount Nullable(Int32), \
+         observed DateTime64(6, 'UTC')) ENGINE=Memory",
+    )
+    .await;
+    execute_ch(
+        &client,
+        "INSERT INTO ch_arrow_source_test VALUES \
+        (-2, 3, NULL, '2026-01-01 00:00:00.123456'), \
+        (-2, 5, -5, '2026-01-01 00:00:00.500000'), \
+        (3, 2, 7, '2026-01-01 00:00:00.750000')",
+    )
+    .await;
+
+    let config =
+        ClickHouseSourceConfig::from_options(&arrow_options("ch_arrow_source_test")).unwrap();
+    let mut source = ClickHouseSource::new(config.clone()).unwrap();
+    source.open_with_secrets(None, &PassUrl).await.unwrap();
+    let (batch, cursor) = next_arrow_page(&mut source).await;
+    assert_live_arrow_batch(&batch);
+    assert_eq!(cursor.payload()["cursor"], "-2");
+    assert_eq!(cursor.payload()["tie_breaker"], "5");
+    assert_eq!(cursor.payload()["upper_cursor"], "3");
+
+    execute_ch(
+        &client,
+        "INSERT INTO ch_arrow_source_test VALUES (5, 7, 9, '2026-01-01 00:00:01.000000')",
+    )
+    .await;
+    let mut restored = ClickHouseSource::new(config).unwrap();
+    restored
+        .open_with_secrets(Some(cursor), &PassUrl)
+        .await
+        .unwrap();
+    let (batch, cursor) = next_arrow_page(&mut restored).await;
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(cursor.payload()["tie_breaker"], "2");
+    assert_eq!(cursor.order(), 2_u64.to_be_bytes());
+    assert!(
+        restored
+            .next_with_secrets(&PassUrl)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    execute_ch(&client, "DROP TABLE ch_arrow_source_test").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn arrow_snapshot_enforces_response_bounds_and_rejects_decimal_schema() {
+    use calc_flow_connectors::clickhouse::ClickHouseSource;
+
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_ch(&client, "DROP TABLE IF EXISTS ch_arrow_invalid_test").await;
+    execute_ch(
+        &client,
+        "CREATE TABLE ch_arrow_invalid_test (updated_at Int64, id UInt64, amount Decimal(18, 3), \
+         label String) ENGINE=Memory",
+    )
+    .await;
+    execute_ch(
+        &client,
+        "INSERT INTO ch_arrow_invalid_test SELECT 1, 1, toDecimal64('0.125', 3), repeat('x', 4096)",
+    )
+    .await;
+    let mut options = arrow_options("ch_arrow_invalid_test");
+    options.insert(
+        "columns".into(),
+        json!([
+            {"name": "updated_at", "data_type": "int64", "nullable": false},
+            {"name": "id", "data_type": "uint64", "nullable": false},
+            {"name": "amount", "data_type": "float64", "nullable": false},
+            {"name": "label", "data_type": "string", "nullable": false}
+        ]),
+    );
+    let config = ClickHouseSourceConfig::from_options(&options).unwrap();
+    let mut source = ClickHouseSource::new(config.clone()).unwrap();
+    source.open_with_secrets(None, &PassUrl).await.unwrap();
+    let error = source.next_with_secrets(&PassUrl).await.err().unwrap();
+    assert!(
+        error.to_string().contains("exact declared Arrow schema"),
+        "{error}"
+    );
+
+    let mut bounded = ClickHouseSource::new(ClickHouseSourceConfig {
+        max_batch_bytes: 2048,
+        ..config.clone()
+    })
+    .unwrap();
+    bounded.open_with_secrets(None, &PassUrl).await.unwrap();
+    let error = bounded.next_with_secrets(&PassUrl).await.err().unwrap();
+    assert!(error.to_string().contains("max_batch_bytes"), "{error}");
+
+    execute_ch(&client, "TRUNCATE TABLE ch_arrow_invalid_test").await;
+    let mut empty = ClickHouseSource::new(config).unwrap();
+    let error = empty.open_with_secrets(None, &PassUrl).await.unwrap_err();
+    assert!(
+        error.to_string().contains("exact declared Arrow schema"),
+        "{error}"
+    );
+    execute_ch(&client, "DROP TABLE ch_arrow_invalid_test").await;
+}

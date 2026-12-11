@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Opt into native ArrowStream pages for ClickHouse snapshots.
+  The Rust source validates exact schemas and bounded IPC frames while
+  retaining JSONEachRow by default. See
+  [ArrowStream snapshot pages](docs/table-engine/connectors/clickhouse.md#arrowstream-snapshot-pages).
+
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the
   compaction threshold. Managed checkpoints keep their established

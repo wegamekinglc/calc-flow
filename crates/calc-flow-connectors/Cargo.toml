@@ -23,7 +23,7 @@ kafka = [
     "dep:sha2",
     "fixed-json",
 ]
-clickhouse = ["dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
+clickhouse = ["arrow/ipc", "dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
 http = [
     "dep:reqwest",
     "dep:tracing",
@@ -201,3 +201,7 @@ required-features = ["websocket"]
 [[example]]
 name = "native_ndjson_poc"
 required-features = ["websocket"]
+
+[[example]]
+name = "clickhouse_arrow_benchmark"
+required-features = ["clickhouse"]
