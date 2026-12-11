@@ -64,3 +64,21 @@ returned 98 response body bytes in both arms. The raw report records
 measurements, fixture and source hashes, and sampled checkout `f28ca1ae`.
 
 [Raw native measurements](evidence/native-release.json)
+
+### After review
+
+One repeat used the same fixture, fixed CPUs, binary profile, and 20-pair
+protocol after integrating the Rust configuration and decoder lifecycle fixes.
+Every sample independently verified the same 65,533 rows across 16 pages.
+The sampled checkout was `cb582064`. The incremental optimized build took
+2.03 seconds, and the measurement took 12.00 seconds.
+
+| Format      | First page | Verified drain | Worker CPU | Peak RSS  | Page body bytes |
+|-------------|------------|----------------|------------|-----------|-----------------|
+| JSONEachRow | 41.95 ms   | 341.54 ms      | 135 ms     | 18.86 MiB | 12,815,948      |
+| ArrowStream | 32.66 ms   | 177.73 ms      | 20 ms      | 12.46 MiB | 10,504,224      |
+
+The paired verified-drain intervals were −49.55% to −43.60% and −53.95%
+to −40.26%. Both support the improved verdict.
+
+[Raw post-review measurements](evidence/native-release-reviewed.json)
