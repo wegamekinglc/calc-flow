@@ -135,18 +135,20 @@ def prepare_fixture(port: int, table: str, profile: str) -> tuple[pa.Table, str]
         f"price Float64, payload String{definition}) ENGINE=Memory",
         table=table,
     )
+    # Profile fragments are fixed locally. ClickHouse binds the table and row count.
     checked_query(
         port,
-        "INSERT INTO {table:Identifier} SELECT intDiv(number, 3), number, "
+        "INSERT INTO {table:Identifier} SELECT intDiv(number, 3), number, "  # nosec B608
         "if(number % 5 = 0, NULL, toInt32(number % 37) - 18), "
         f"number / 8, repeat(char(toUInt8(97 + number % 26)), 128){values} "
         "FROM numbers({rows:UInt64})",
         table=table,
         rows=ROWS[profile],
     )
+    # Only the fixed oracle projection varies by profile. The table is bound.
     raw = checked_query(
         port,
-        f"SELECT {observed_columns} FROM {{table:Identifier}} "
+        f"SELECT {observed_columns} FROM {{table:Identifier}} "  # nosec B608
         "ORDER BY seq, id "
         "SETTINGS output_format_json_quote_64bit_integers = 0 "
         "FORMAT JSONCompactEachRow",
