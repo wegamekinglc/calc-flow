@@ -33,7 +33,10 @@ fn unproved_transform(
     !aggregate
         && proof != sql::Proof::RowLocal
         && facts.stream.update == UpdateKind::CompleteSnapshot
-        && declaration.kind != "snapshot_sql"
+        && !matches!(
+            declaration.kind.as_str(),
+            "snapshot_sql" | "aligned_snapshot_sql"
+        )
 }
 
 fn validate_mode(
@@ -85,7 +88,7 @@ pub(super) fn edge(
         return;
     }
     if matches!(target.0, sql::Proof::RowLocal | sql::Proof::Replacement)
-        || target.2 == "snapshot_sql"
+        || matches!(target.2.as_str(), "snapshot_sql" | "aligned_snapshot_sql")
     {
         stream.consumer_interpretation = InputInterpretation::CompleteReplacement;
         stream.reason =

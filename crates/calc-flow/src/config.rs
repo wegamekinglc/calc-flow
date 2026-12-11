@@ -199,6 +199,13 @@ pub enum OperatorSpec {
         #[serde(default)]
         udfs: Vec<UdfReference>,
     },
+    /// Version-aligned complete-relation SQL for stream graphs.
+    AlignedSnapshotSql {
+        query: String,
+        aliases: Vec<String>,
+        #[serde(default)]
+        udfs: Vec<UdfReference>,
+    },
     /// Same-schema multi-input forwarding for stream graphs.
     Union,
     /// Stateful event-time aggregation for stream graphs.
@@ -1493,18 +1500,8 @@ fn project_node_operator(
             references,
             *aggregate_output,
         ),
-        OperatorSpec::SnapshotSql {
-            query,
-            aliases,
-            udfs: references,
-        } => {
-            let expected = aliases.iter().map(String::as_str).collect::<Vec<_>>();
-            let (inputs, outputs) =
-                builtin_ports(inputs, outputs, &expected, &["output"], BatchKind::Table)?;
-            Ok(NodeOperator::SnapshotSql(
-                SnapshotSqlOperator::new(&node.id, query, aliases.clone(), references.clone())?
-                    .with_ports(inputs, outputs.into_iter().next().unwrap())?,
-            ))
+        OperatorSpec::SnapshotSql { .. } | OperatorSpec::AlignedSnapshotSql { .. } => {
+            snapshot_sql_node(node, inputs, outputs)
         }
         OperatorSpec::Union => union_node(node, inputs, &outputs, mode),
         OperatorSpec::BoundedOver { expressions, spec } => {
@@ -1993,6 +1990,7 @@ fn project_requires_datafusion(project: &ProjectSpec) -> bool {
             OperatorSpec::Expression { .. }
                 | OperatorSpec::Sql { .. }
                 | OperatorSpec::SnapshotSql { .. }
+                | OperatorSpec::AlignedSnapshotSql { .. }
                 | OperatorSpec::StreamJoin { .. }
                 | OperatorSpec::StreamAsofJoin { .. }
         )
@@ -2263,20 +2261,52 @@ fn validate_static_input_name(
     }
 }
 
-fn validate_snapshot_sql_declaration(
+fn snapshot_sql_parts(operator: &OperatorSpec) -> Option<(&str, &[String], &[UdfReference])> {
+    match operator {
+        OperatorSpec::SnapshotSql {
+            query,
+            aliases,
+            udfs,
+        }
+        | OperatorSpec::AlignedSnapshotSql {
+            query,
+            aliases,
+            udfs,
+        } => Some((query, aliases, udfs)),
+        _ => None,
+    }
+}
+
+fn snapshot_sql_node(
     node: &NodeSpec,
+    inputs: Vec<Port>,
+    outputs: Vec<Port>,
+) -> Result<NodeOperator> {
+    let (query, aliases, references) =
+        snapshot_sql_parts(&node.operator).expect("snapshot SQL operator");
+    let expected = aliases.iter().map(String::as_str).collect::<Vec<_>>();
+    let (inputs, outputs) =
+        builtin_ports(inputs, outputs, &expected, &["output"], BatchKind::Table)?;
+    let constructor = if matches!(node.operator, OperatorSpec::AlignedSnapshotSql { .. }) {
+        SnapshotSqlOperator::new_aligned
+    } else {
+        SnapshotSqlOperator::new
+    };
+    Ok(NodeOperator::SnapshotSql(
+        constructor(&node.id, query, aliases.to_vec(), references.to_vec())?
+            .with_ports(inputs, outputs.into_iter().next().unwrap())?,
+    ))
+}
+
+fn validate_snapshot_sql_declaration<'a>(
+    node: &'a NodeSpec,
     mode: CompileMode,
     base: &str,
+    registry: &UdfRegistrySnapshot,
     issues: &mut Vec<ValidationIssue>,
-) {
-    let OperatorSpec::SnapshotSql {
-        query,
-        aliases,
-        udfs,
-    } = &node.operator
-    else {
-        return;
-    };
+) -> (Option<Vec<&'a str>>, Option<Vec<&'static str>>) {
+    let (query, aliases, references) =
+        snapshot_sql_parts(&node.operator).expect("snapshot SQL operator");
     if matches!(mode, CompileMode::Batch) {
         issues.push(issue(
             base,
@@ -2284,7 +2314,9 @@ fn validate_snapshot_sql_declaration(
             "snapshot_sql requires stream mode",
         ));
     }
-    if let Err(error) = SnapshotSqlOperator::new(&node.id, query, aliases.clone(), udfs.clone()) {
+    if let Err(error) =
+        SnapshotSqlOperator::new(&node.id, query, aliases.to_vec(), references.to_vec())
+    {
         issues.push(issue(base, "invalid_operator", error.to_string()));
     }
     if node
@@ -2299,6 +2331,7 @@ fn validate_snapshot_sql_declaration(
             "snapshot_sql requires exact schemas",
         ));
     }
+    validate_sql_operator(query, aliases, references, base, registry, issues)
 }
 
 fn validate_operator(
@@ -2342,13 +2375,8 @@ fn validate_operator(
             udfs: references,
             ..
         } => validate_sql_operator(query, aliases, references, &base, udfs, issues),
-        OperatorSpec::SnapshotSql {
-            query,
-            aliases,
-            udfs: references,
-        } => {
-            validate_snapshot_sql_declaration(node, mode, &base, issues);
-            validate_sql_operator(query, aliases, references, &base, udfs, issues)
+        OperatorSpec::SnapshotSql { .. } | OperatorSpec::AlignedSnapshotSql { .. } => {
+            validate_snapshot_sql_declaration(node, mode, &base, udfs, issues)
         }
         OperatorSpec::Union => {
             validate_union_operator(node, index, mode, &base, issues);
@@ -3353,7 +3381,8 @@ fn operator_udfs(operator: &OperatorSpec) -> &[UdfReference] {
     match operator {
         OperatorSpec::Expression { udfs, .. }
         | OperatorSpec::Sql { udfs, .. }
-        | OperatorSpec::SnapshotSql { udfs, .. } => udfs,
+        | OperatorSpec::SnapshotSql { udfs, .. }
+        | OperatorSpec::AlignedSnapshotSql { udfs, .. } => udfs,
         OperatorSpec::Union
         | OperatorSpec::BoundedOver { .. }
         | OperatorSpec::BoundedOrder { .. }

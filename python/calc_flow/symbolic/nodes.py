@@ -355,6 +355,7 @@ _PRIMITIVES: dict[str, PrimitiveSpec] = {
     "union_all": PrimitiveSpec(frozenset(), CMap(())),
     "sql": PrimitiveSpec(frozenset({"query", "aliases", "aggregate_output"}), CMap(())),
     "snapshot_sql": PrimitiveSpec(frozenset({"query", "aliases"}), CMap(())),
+    "aligned_snapshot_sql": PrimitiveSpec(frozenset({"query", "aliases"}), CMap(())),
     "late_output": PrimitiveSpec(
         frozenset({"allowed_lateness_micros", "schema_version", "metrics_version"}),
         CMap(()),
@@ -582,6 +583,7 @@ def build(
     if name in {
         "stream_asof_join",
         "snapshot_sql",
+        "aligned_snapshot_sql",
         "rsi",
         "atr",
         "macd_component",

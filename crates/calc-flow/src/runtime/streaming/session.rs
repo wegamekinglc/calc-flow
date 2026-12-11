@@ -979,6 +979,9 @@ fn node_rejection(operator: &CompiledStreamOperator) -> Option<String> {
         | CompiledStreamOperator::SyncRolling(_)
         | CompiledStreamOperator::Rolling(_)
         | CompiledStreamOperator::Union(_) => return None,
+        CompiledStreamOperator::SnapshotSql(operator) if operator.is_aligned() => {
+            "aligned_snapshot_sql (requires direct replayable sources)"
+        }
         CompiledStreamOperator::Sql(_)
         | CompiledStreamOperator::SnapshotSql(_)
         | CompiledStreamOperator::BoundedOrder(_)

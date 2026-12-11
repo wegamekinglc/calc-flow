@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::aligned::{Alignment, AlignmentControl, MAX_PENDING_CUTS, PendingCut, cut_id};
 use super::{
     Relation, SnapshotSqlOperator, add, backing_bytes, check_rows, engine_error, ipc, metadata,
     state_error,
@@ -26,6 +27,7 @@ pub(crate) struct PreparedSnapshotCapture {
 pub(crate) struct PreparedSnapshotRestore {
     relations: Vec<Option<Arc<Relation>>>,
     capture: PreparedSnapshotCapture,
+    alignment: Option<Alignment>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -65,6 +67,8 @@ struct Control {
     datafusion_version: String,
     identity: Identity,
     aliases: Vec<Option<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alignment: Option<AlignmentControl>,
     relations: Vec<RelationDescriptor>,
 }
 
@@ -87,7 +91,7 @@ impl SnapshotSqlOperator {
                 ("control_sha256".into(), json!(control.sha256())),
             ])
         } else {
-            inline(control)
+            inline(control, self.kind())
         }
     }
 
@@ -100,7 +104,20 @@ impl SnapshotSqlOperator {
                 .ok_or_else(|| state_error("query size overflow"))?,
         )?;
         let bound = self.schema_descriptor_bound(bound)?;
-        self.udf_descriptor_bound(bound)
+        let bound = self.udf_descriptor_bound(bound)?;
+        if let Some(alignment) = &self.alignment {
+            let slots = scaled_size(
+                self.relations.len(),
+                alignment.pending.len(),
+                "aligned checkpoint slot count overflow",
+            )?;
+            add(
+                bound,
+                scaled_size(slots, 256, "aligned checkpoint descriptor size overflow")?,
+            )
+        } else {
+            Ok(bound)
+        }
     }
 
     fn schema_descriptor_bound(&self, mut bound: usize) -> Result<usize> {
@@ -200,7 +217,16 @@ impl SnapshotSqlOperator {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PreparedSnapshotCapture> {
         let identity = self.identity()?;
-        let (aliases, owners) = relation_owners(&self.relations);
+        let (aliases, owners) = if let Some(alignment) = &self.alignment {
+            relation_owners(
+                alignment
+                    .pending
+                    .values()
+                    .flat_map(|pending| &pending.slots),
+            )
+        } else {
+            relation_owners(&self.relations)
+        };
         let (mut segments, relations) = self.encode_relations(&owners, check)?;
         let control = Control {
             initialized: self
@@ -212,6 +238,7 @@ impl SnapshotSqlOperator {
             datafusion_version: datafusion::DATAFUSION_VERSION.into(),
             identity,
             aliases,
+            alignment: self.alignment.as_ref().map(Alignment::control),
             relations,
         };
         let segment = tag_segment(
@@ -292,8 +319,7 @@ impl SnapshotSqlOperator {
         if snapshot.segments.len()
             > add(
                 1,
-                self.relations
-                    .len()
+                self.max_checkpoint_slots()?
                     .checked_mul(2)
                     .ok_or_else(|| state_error("alias count overflow"))?,
             )?
@@ -344,6 +370,16 @@ impl SnapshotSqlOperator {
             .map(|i| i.map(|i| owners[i].clone()))
             .collect::<Vec<_>>();
         self.validate_restored_relations(&relations)?;
+        let alignment = control
+            .alignment
+            .as_ref()
+            .map(|progress| self.restore_alignment(progress, &relations))
+            .transpose()?;
+        let relations = if alignment.is_some() {
+            vec![None; self.relations.len()]
+        } else {
+            relations
+        };
         paid.segments.insert(
             "control".into(),
             paid_segment(
@@ -356,6 +392,7 @@ impl SnapshotSqlOperator {
         Ok(PreparedSnapshotRestore {
             relations,
             capture: PreparedSnapshotCapture { snapshot: paid },
+            alignment,
         })
     }
 
@@ -413,7 +450,7 @@ impl SnapshotSqlOperator {
     }
 
     fn validate_restored_relations(&self, relations: &[Option<Arc<Relation>>]) -> Result<()> {
-        for (port, relation) in self.input_ports().iter().zip(relations) {
+        for (port, relation) in self.input_ports().iter().cycle().zip(relations) {
             if let Some(r) = relation {
                 port.validate(&r.batch, "snapshot_sql restore")?;
                 self.check_latest_input(&r.batch, self.latest_input_budget)?;
@@ -442,7 +479,7 @@ impl SnapshotSqlOperator {
             || (self.single_alias_replacement
                 && control.initialized != control.aliases.first().map(Option::is_some))
             || control.identity != self.identity()?
-            || control.aliases.len() != self.relations.len()
+            || !self.valid_checkpoint_shape(control)?
             || snapshot.inline_metadata != self.checkpoint_inline(&snapshot.segments["control"])
         {
             return Err(state_error(
@@ -450,6 +487,77 @@ impl SnapshotSqlOperator {
             ));
         }
         Ok(())
+    }
+
+    fn max_checkpoint_slots(&self) -> Result<usize> {
+        let versions = if self.is_aligned() {
+            MAX_PENDING_CUTS
+        } else {
+            1
+        };
+        self.relations
+            .len()
+            .checked_mul(versions)
+            .ok_or_else(|| state_error("snapshot_sql checkpoint slot count overflow"))
+    }
+
+    fn valid_checkpoint_shape(&self, control: &Control) -> Result<bool> {
+        let width = self.relations.len();
+        match (&self.alignment, &control.alignment) {
+            (None, None) => Ok(control.aliases.len() == width),
+            (Some(_), Some(alignment)) => Ok(alignment.latest.len() == width
+                && alignment.cuts.len() <= MAX_PENDING_CUTS
+                && width.checked_mul(alignment.cuts.len()) == Some(control.aliases.len())
+                && control.aliases.len() <= self.max_checkpoint_slots()?
+                && alignment.cuts.windows(2).all(|pair| pair[0] < pair[1])
+                && alignment
+                    .cuts
+                    .first()
+                    .is_none_or(|first| alignment.emitted.is_none_or(|emitted| emitted < *first))),
+            _ => Ok(false),
+        }
+    }
+
+    fn restore_alignment(
+        &self,
+        progress: &AlignmentControl,
+        relations: &[Option<Arc<Relation>>],
+    ) -> Result<Alignment> {
+        let mut pending = BTreeMap::new();
+        let mut latest = vec![progress.emitted; self.relations.len()];
+        for (&cut, slots) in progress
+            .cuts
+            .iter()
+            .zip(relations.chunks_exact(self.relations.len()))
+        {
+            if slots.iter().all(Option::is_none) || slots.iter().all(Option::is_some) {
+                return Err(state_error("invalid aligned_snapshot_sql pending cut"));
+            }
+            for (index, relation) in slots.iter().enumerate() {
+                if let Some(relation) = relation {
+                    if cut_id(&relation.batch)? != cut {
+                        return Err(state_error("aligned_snapshot_sql relation cut_id mismatch"));
+                    }
+                    latest[index] = Some(cut);
+                } else if progress.latest[index].is_some_and(|seen| seen >= cut) {
+                    return Err(state_error(
+                        "aligned_snapshot_sql checkpoint skips a pending cut",
+                    ));
+                }
+            }
+            let reservation = PendingCut::reserve(self, slots.len())?;
+            pending.insert(cut, PendingCut::new(slots.to_vec(), reservation));
+        }
+        if latest != progress.latest {
+            return Err(state_error(
+                "aligned_snapshot_sql checkpoint input progress mismatch",
+            ));
+        }
+        Ok(Alignment {
+            latest,
+            emitted: progress.emitted,
+            pending,
+        })
     }
 
     fn validate_relation_references(&self, control: &Control) -> Result<()> {
@@ -514,6 +622,7 @@ impl SnapshotSqlOperator {
 
     pub(crate) fn install_restore(&mut self, prepared: PreparedSnapshotRestore) {
         self.relations = prepared.relations;
+        self.alignment = prepared.alignment;
         self.capture = Some(prepared.capture);
     }
 }
@@ -537,20 +646,20 @@ fn recovery_envelope_bound(snapshot: &OperatorStateSnapshot, mut bound: usize) -
     )
 }
 
-fn relation_owners(
-    relations: &[Option<Arc<Relation>>],
+fn relation_owners<'a>(
+    relations: impl IntoIterator<Item = &'a Option<Arc<Relation>>>,
 ) -> (Vec<Option<usize>>, Vec<Arc<Relation>>) {
     let mut owners = Vec::<Arc<Relation>>::new();
+    let mut indexes = BTreeMap::new();
     let aliases = relations
-        .iter()
-        .map(|r| {
-            r.as_ref().map(|r| {
-                if let Some(i) = owners.iter().position(|old| Arc::ptr_eq(old, r)) {
-                    i
-                } else {
-                    owners.push(r.clone());
-                    owners.len() - 1
-                }
+        .into_iter()
+        .map(|relation| {
+            relation.as_ref().map(|relation| {
+                *indexes.entry(Arc::as_ptr(relation)).or_insert_with(|| {
+                    let index = owners.len();
+                    owners.push(relation.clone());
+                    index
+                })
             })
         })
         .collect();
@@ -591,10 +700,10 @@ fn schema_digest(schema: &SchemaRef) -> String {
     hex::encode(Sha256::digest(bytes.finished_data()))
 }
 
-fn inline(control: &StateSegment) -> JsonMap {
+fn inline(control: &StateSegment, kind: &str) -> JsonMap {
     BTreeMap::from([
-        ("snapshot_sql_layout".into(), json!(1)),
-        ("snapshot_sql_accounting".into(), json!(1)),
+        (format!("{kind}_layout"), json!(1)),
+        (format!("{kind}_accounting"), json!(1)),
         ("control_sha256".into(), json!(control.sha256())),
     ])
 }

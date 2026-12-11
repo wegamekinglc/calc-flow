@@ -83,6 +83,7 @@ _TABLE_BOUNDARIES = frozenset(
         "union_all",
         "sql",
         "snapshot_sql",
+        "aligned_snapshot_sql",
         "late_output",
         "late_rows",
         "attach_columns",
@@ -207,7 +208,12 @@ class _SQLGraph:
             self._append_union_node(output_id, parents, schema)
             self._remember(node, output_id)
             return output_id
-        if node.op.name not in {"aggregate", "sql", "snapshot_sql"}:
+        if node.op.name not in {
+            "aggregate",
+            "sql",
+            "snapshot_sql",
+            "aligned_snapshot_sql",
+        }:
             return self._append_expression(node)
         output_id = self.graph.allocate(f"cf_sql_{node.digest[:24]}")
         self._append_sql(node, output_id)
@@ -432,8 +438,20 @@ class _SQLGraph:
             self._append_sql_union(node, output_id, plan)
             return
         aliases = _cstr_seq(node.attr("aliases"))
-        parents = [self.table(child) for child in node.args]
-        schemas = [self.schemas[child.digest] for child in node.args]
+        aligned = node.op.name == "aligned_snapshot_sql"
+        if aligned:
+            parents = []
+            schemas = [
+                self.analyzer.table(child, "sql.input").schema for child in node.args
+            ]
+            for alias, child in zip(aliases, node.args, strict=True):
+                logical = _cstr(child.attr("name"))
+                self.graph.bindings.inputs.setdefault(logical, set()).add(
+                    (output_id, alias)
+                )
+        else:
+            parents = [self.table(child) for child in node.args]
+            schemas = [self.schemas[child.digest] for child in node.args]
         schema = self.analyzer.table(node, "sql.output").schema
         self.schemas[node.digest] = schema
         operator = {
@@ -455,6 +473,8 @@ class _SQLGraph:
                 "output_ports": [_table_port(schema, "output")],
             }
         )
+        if aligned:
+            return
         self.graph.edges.extend(
             {
                 "source_node": parent,
@@ -524,6 +544,7 @@ class _SQLGraph:
                     "union_all",
                     "sql",
                     "snapshot_sql",
+                    "aligned_snapshot_sql",
                     "attach_columns",
                     "stream_join",
                     "stream_asof_join",
@@ -705,7 +726,7 @@ class _SQLGraph:
                 self._append_expressions(frontiers)
         for name, value in self.graph.program.outputs:
             upstream = self.table(value._node)
-            if value._node.op.name == "snapshot_sql":
+            if value._node.op.name in {"snapshot_sql", "aligned_snapshot_sql"}:
                 self.graph.bindings.outputs[name] = (upstream, "output")
                 continue
             fields = self.schemas[value.digest]
@@ -744,6 +765,7 @@ def lower_sql_program(
             "union_all",
             "sql",
             "snapshot_sql",
+            "aligned_snapshot_sql",
             "late_output",
             "late_rows",
         }

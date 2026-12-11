@@ -187,7 +187,7 @@ def _snapshot_upstreams(graph: dict[str, Any]) -> frozenset[str]:
     pending = [
         node["id"]
         for node in graph["nodes"]
-        if node["operator"]["kind"] == "snapshot_sql"
+        if node["operator"]["kind"] in {"snapshot_sql", "aligned_snapshot_sql"}
     ]
     visited: set[str] = set()
     while pending:
@@ -195,7 +195,11 @@ def _snapshot_upstreams(graph: dict[str, Any]) -> frozenset[str]:
         if node_id in visited:
             continue
         node = nodes[node_id]
-        if node["operator"]["kind"] not in {"expression", "snapshot_sql"}:
+        if node["operator"]["kind"] not in {
+            "expression",
+            "snapshot_sql",
+            "aligned_snapshot_sql",
+        }:
             continue
         visited.add(node_id)
         pending.extend(parents.get(node_id, ()))

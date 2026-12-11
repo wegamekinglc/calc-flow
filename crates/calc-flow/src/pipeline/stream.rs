@@ -1229,10 +1229,12 @@ fn validate_deterministic_udfs(
         .delivery
         .values()
         .any(|guarantee| *guarantee == DeliveryGuarantee::ExactlyOnce);
-    if !exactly_once {
-        return Ok(());
-    }
     for (node_id, node) in nodes {
+        let aligned =
+            matches!(&node.operator, NodeOperator::SnapshotSql(operator) if operator.is_aligned());
+        if !exactly_once && !aligned {
+            continue;
+        }
         for reference in node.operator.udf_references() {
             if reference.kind() != UdfKind::DataFusionScalar {
                 continue;
@@ -1242,9 +1244,14 @@ fn validate_deterministic_udfs(
                 udf.signature().volatility,
                 datafusion::logical_expr::Volatility::Volatile
             ) {
+                let requirement = if aligned {
+                    "aligned_snapshot_sql"
+                } else {
+                    "exactly-once"
+                };
                 return Err(CalcFlowError::Compile {
                     message: format!(
-                        "node {node_id:?} selects volatile UDF {}:{}@{}; exactly-once requires deterministic operators",
+                        "node {node_id:?} selects volatile UDF {}:{}@{}; {requirement} requires deterministic operators",
                         reference.provider(),
                         reference.name(),
                         reference.version()
@@ -1410,6 +1417,14 @@ impl StreamExecutionPlan {
             if self.static_inputs.contains_key(&name) {
                 return Err(CalcFlowError::Compile {
                     message: format!("static input name {name:?} is declared twice"),
+                });
+            }
+            if self.nodes.iter().any(|node| {
+                node.node_id == self.external_inputs[&name].node_id
+                    && matches!(&node.operator, CompiledStreamOperator::SnapshotSql(operator) if operator.is_aligned())
+            }) {
+                return Err(CalcFlowError::Compile {
+                    message: format!("aligned_snapshot_sql input {name:?} requires a replayable source"),
                 });
             }
             self.validate_sequence_static_role(&name)?;
@@ -2578,8 +2593,20 @@ fn validate_snapshot_nodes(
     outputs: &BTreeMap<String, PortEndpoint>,
 ) -> Result<()> {
     for (node_id, node) in &builder.nodes {
-        if !matches!(node.operator, NodeOperator::SnapshotSql(_)) {
+        let NodeOperator::SnapshotSql(operator) = &node.operator else {
             continue;
+        };
+        if operator.is_aligned()
+            && builder
+                .edges
+                .iter()
+                .any(|edge| edge.target.node_id == *node_id)
+        {
+            return Err(CalcFlowError::Compile {
+                message: format!(
+                    "aligned_snapshot_sql node {node_id:?} requires direct source bindings"
+                ),
+            });
         }
         if builder.edges.iter().any(|e| e.source.node_id == *node_id) {
             return Err(CalcFlowError::Compile {

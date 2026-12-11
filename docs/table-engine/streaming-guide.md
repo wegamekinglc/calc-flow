@@ -22,6 +22,7 @@ On this page:
 - [Stock account positions](#stock-account-positions)
 - [Account market values](#account-market-values)
 - [Complete-replacement snapshot SQL](#complete-replacement-snapshot-sql)
+- [Version-aligned snapshot SQL](#version-aligned-snapshot-sql)
 - [Materialized Arrow inputs](#materialized-arrow-inputs)
 - [Route late rows](#route-late-rows)
 - [Stream ownership and SQL boundaries](#stream-ownership-and-sql-boundaries)
@@ -431,6 +432,40 @@ source. MVP delivery requests through `snapshot_sql` reject ExactlyOnce before
 sources open; unrelated outputs keep their existing proofs. See
 [explicit connectors and recovery](#explicit-connectors-and-recovery) and the
 [native state contract](snapshot-sql-native.md).
+
+## Version-aligned snapshot SQL
+
+Use `cf.aligned_snapshot_sql(query, /, **tables)` when a read-only SQL query
+must see the same application version for every alias. Declare each alias
+with a direct `cf.table_input` and an exact Arrow schema. Bind each input
+directly to a lossless, exactly replayable `SourceBinding` in a
+`StreamingRunner`. Rust callers use `SnapshotSqlOperator::new_aligned` and
+Project v3 uses the `aligned_snapshot_sql` operator kind.
+
+Each source emits one complete relation per observed version and sets a
+shared unsigned 64-bit integer `cut_id` in Batch metadata, for example
+`cf.Batch.from_pyarrow(table, {"cut_id": 42})`. An empty table still contributes
+to its cut. IDs must increase strictly on each input and may have gaps when
+all inputs omit the same IDs. A duplicate or regression, an input advancing
+past an observed cut it missed, or EOF that leaves a cut incomplete fails the
+job. Idleness has no effect on alignment.
+
+The operator emits one complete Batch when all aliases have supplied the
+earliest pending cut. Sink batches carry its `cut_id` in metadata. Use
+`ORDER BY` in the query when row ordering matters. Inputs and outputs must fit
+their edge budgets, and outputs connect directly to sinks with at most
+at-least-once delivery.
+
+The operator can hold up to 64 pending cuts. Its default state budget is
+1,000,000 rows and 64 MiB of owned state per node. Override the row and byte
+limits with `StreamRuntimeConfig.sql_snapshot_state_budget`. The row budget
+counts all pending relations and the incoming candidate. The byte budget
+includes Arrow backing, metadata, and held checkpoint segments.
+
+Managed v4 checkpoints save pending relations, per-input progress, and the
+last emitted cut. On restart, each source resumes at its saved cursor and
+must reproduce the same cut IDs and relation contents. Changing from
+`snapshot_sql` to `aligned_snapshot_sql` requires a new checkpoint lineage.
 
 ## Route late rows
 

@@ -782,6 +782,16 @@ fn validate_source(
     named.binding.bind_resume_cursor(&named.binding_id)?;
     let edge = &plan.edges[&route.edge_id];
     let capabilities = named.binding.sample_capabilities_once();
+    if plan.nodes.iter().any(|node| {
+        node.node_id == route.target.node_id
+            && matches!(&node.operator, crate::pipeline::CompiledStreamOperator::SnapshotSql(operator) if operator.is_aligned())
+    }) && (!capabilities.replayable || named.binding.sampled_delivery() == SourceDeliveryCapability::Lossy)
+    {
+        return Err(CalcFlowError::InvalidArgument {
+            field: format!("sources.{}.capabilities", named.binding_id),
+            message: "aligned_snapshot_sql requires a lossless source with exact replay".into(),
+        });
+    }
     validate_source_schema(
         &named.binding_id,
         named.binding.sampled_declared_schema(),

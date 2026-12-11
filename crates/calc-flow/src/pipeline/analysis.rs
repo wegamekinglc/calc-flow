@@ -343,7 +343,7 @@ fn operator_declaration(op: &NodeOperator) -> (&'static str, Option<String>) {
         NodeOperator::Expression(expression) => {
             ("expression", Some(expression.query_text().to_owned()))
         }
-        NodeOperator::SnapshotSql(sql) => ("snapshot_sql", Some(sql.query_text().to_owned())),
+        NodeOperator::SnapshotSql(sql) => (sql.kind(), Some(sql.query_text().to_owned())),
         NodeOperator::Batch(_) => ("batch_only", None),
         _ => (stream_operator_kind(op), None),
     }

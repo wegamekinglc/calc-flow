@@ -21,6 +21,7 @@ _HARD_BOUNDARIES = frozenset(
     {
         "sql",
         "snapshot_sql",
+        "aligned_snapshot_sql",
         "attach_columns",
         "stream_join",
         "stream_asof_join",

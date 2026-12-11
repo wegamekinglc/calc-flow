@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import fields
+from dataclasses import fields, replace
 from typing import Any, Literal
 
 from calc_flow._compat import TypeAliasType, dataclass
@@ -1015,6 +1015,23 @@ def runtime_capabilities(
             key=lambda item: (item.provider, item.name, item.version),
         )
     )
+    snapshot_sql = OperatorCapability(
+        kind="snapshot_sql",
+        version="1",
+        input_ports=(ProviderPort("input", "table", required=True),),
+        output_ports=(ProviderPort("output", "table", required=True),),
+        modes=("stream",),
+        finality="unproven",
+        requires_datafusion=True,
+        stateful=True,
+        microbatch_invariant=False,
+        requires_watermark=False,
+        checkpoint_support="checkpointed_stateful",
+        state_version=1,
+        state_layouts=(1,),
+        deterministic=True,
+        replay_safe=True,
+    )
     return RuntimeCapabilities(
         schema_version=CAPABILITY_SCHEMA_VERSION,
         scope=RuntimeSessionScope(
@@ -1027,6 +1044,7 @@ def runtime_capabilities(
         batch_kinds=("array", "table"),
         portable_arrow_types=PORTABLE_ARROW_TYPES,
         operators=(
+            replace(snapshot_sql, kind="aligned_snapshot_sql"),
             OperatorCapability(
                 kind="bounded_order",
                 version="1",
@@ -1128,23 +1146,7 @@ def runtime_capabilities(
                 deterministic=True,
                 replay_safe=True,
             ),
-            OperatorCapability(
-                kind="snapshot_sql",
-                version="1",
-                input_ports=(ProviderPort("input", "table", required=True),),
-                output_ports=(ProviderPort("output", "table", required=True),),
-                modes=("stream",),
-                finality="unproven",
-                requires_datafusion=True,
-                stateful=True,
-                microbatch_invariant=False,
-                requires_watermark=False,
-                checkpoint_support="checkpointed_stateful",
-                state_version=1,
-                state_layouts=(1,),
-                deterministic=True,
-                replay_safe=True,
-            ),
+            snapshot_sql,
             OperatorCapability(
                 kind="sql",
                 version="1",
