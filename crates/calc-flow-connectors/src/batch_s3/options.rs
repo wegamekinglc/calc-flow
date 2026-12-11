@@ -156,6 +156,18 @@ impl Origin {
         secrets: &dyn SecretResolver,
         session_token: bool,
     ) -> Result<AmazonS3> {
+        let (builder, transport) = self.builder(secrets, session_token)?;
+        builder
+            .with_http_connector(transport)
+            .build()
+            .map_err(|_| failure("open", "could not configure the S3 client"))
+    }
+
+    pub(super) fn builder(
+        &self,
+        secrets: &dyn SecretResolver,
+        session_token: bool,
+    ) -> Result<(AmazonS3Builder, PinnedHttp)> {
         let [access, secret] = REQUIRED_SECRETS;
         let allow_http = self
             .endpoint
@@ -171,7 +183,6 @@ impl Origin {
                 max_retries: 0,
                 ..RetryConfig::default()
             })
-            .with_http_connector(PinnedHttp::new(allow_http)?)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_allow_http(allow_http);
         if session_token {
@@ -180,9 +191,7 @@ impl Origin {
         if let Some(endpoint) = &self.endpoint {
             builder = builder.with_endpoint(endpoint.as_str());
         }
-        builder
-            .build()
-            .map_err(|_| failure("open", "could not configure the S3 client"))
+        Ok((builder, PinnedHttp::new(allow_http)?))
     }
 }
 

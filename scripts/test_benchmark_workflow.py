@@ -579,6 +579,8 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("benchmarks.connectors.s3_manifest_sink.run", job)
         self.assertIn("--example s3_manifest_sink_benchmark", job)
         self.assertIn("--output target/s3-benchmark/manifest-sink", job)
+        self.assertIn("benchmarks.connectors.s3_multipart_sink.run", job)
+        self.assertIn("--output target/s3-benchmark/multipart-sink", job)
         self.assertIn("benchmark-batch-s3-${{ github.run_id }}", job)
         self.assertIn("target/s3-benchmark/**/*.json", job)
 

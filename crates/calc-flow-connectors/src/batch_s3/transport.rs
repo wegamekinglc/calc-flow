@@ -1,3 +1,7 @@
+mod multipart;
+
+pub(super) use multipart::CompletionScope;
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,7 +18,10 @@ use super::failure;
 const TRANSPORT_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
-pub(super) struct PinnedHttp(reqwest::Client);
+pub(super) struct PinnedHttp {
+    client: reqwest::Client,
+    completion: Option<CompletionScope>,
+}
 
 impl PinnedHttp {
     pub(super) fn new(allow_http: bool) -> Result<Self> {
@@ -29,8 +36,16 @@ impl PinnedHttp {
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(5))
             .build()
-            .map(Self)
+            .map(|client| Self {
+                client,
+                completion: None,
+            })
             .map_err(|_| failure("open", "could not configure the S3 HTTP client"))
+    }
+
+    pub(super) fn scoped_completion(mut self, scope: CompletionScope) -> Self {
+        self.completion = Some(scope);
+        self
     }
 }
 
@@ -43,15 +58,35 @@ impl HttpConnector for PinnedHttp {
 #[async_trait]
 impl HttpService for PinnedHttp {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
-        if !request.method().is_safe() {
-            return self.0.call(request).await.map(status_or_body);
+        if let Some(scope) = &self.completion {
+            scope.check(&request)?;
         }
+        if request.method().is_safe() {
+            self.read(request).await
+        } else {
+            self.mutate(request).await
+        }
+    }
+}
+
+impl PinnedHttp {
+    async fn mutate(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        let xml = multipart::has_xml_response(&request);
+        let response = self.client.call(request).await.map(status_or_body)?;
+        if xml {
+            multipart::bound_xml(response).await
+        } else {
+            Ok(response)
+        }
+    }
+
+    async fn read(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
         // The reqwest service returns as soon as headers arrive, so retry
         // only here, before object_store processes the status or body.
-        let response = match self.0.call(request.clone()).await {
+        let response = match self.client.call(request.clone()).await {
             Err(error) if retryable_transport(error.kind()) => {
                 tokio::time::sleep(TRANSPORT_BACKOFF).await;
-                self.0.call(request).await
+                self.client.call(request).await
             }
             response => response,
         }?;

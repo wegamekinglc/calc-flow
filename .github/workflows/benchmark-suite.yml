@@ -479,6 +479,10 @@ jobs:
             --binary target/batch-s3-build/release/examples/s3_manifest_sink_benchmark \
             --service target/s3-service/rustfs --cpu "$worker_cpu" \
             --output target/s3-benchmark/manifest-sink 2>&1 | tee target/s3-benchmark/manifest-sink.log
+          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.s3_multipart_sink.run \
+            --binary target/batch-s3-build/release/examples/s3_manifest_sink_benchmark \
+            --service target/s3-service/rustfs --cpu "$worker_cpu" \
+            --output target/s3-benchmark/multipart-sink 2>&1 | tee target/s3-benchmark/multipart-sink.log
       - name: Summarize matched S3 observations
         run: |
           python - <<'PYTHON'
@@ -490,6 +494,7 @@ jobs:
               "profile": "Version-pinned S3 Parquet projection",
               "stream": "Version-pinned S3 Parquet row-group recovery",
               "manifest-sink": "S3 Parquet epoch manifest recovery",
+              "multipart-sink": "S3 Parquet multipart staging",
           }
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               for profile, name in profiles.items():
@@ -498,13 +503,14 @@ jobs:
                   if result["status"] != "complete":
                       raise ValueError(f"{name} profile is incomplete")
                   summary.write(f"## {name}\n")
-                  summary.write("| Arm | Verified drain | S3 response bytes | Peak RSS |\n")
-                  summary.write("|-----|----------------|-------------------|----------|\n")
+                  summary.write("| Arm | Verified drain | S3 response bytes | S3 PUT bytes | Peak RSS |\n")
+                  summary.write("|-----|----------------|-------------------|--------------|----------|\n")
                   for arm, medians in result["summary"]["medians"].items():
                       drain = medians["verified_drain_seconds"] * 1000
                       s3 = medians.get("s3_response_bytes", medians.get("get_response_bytes", 0))
+                      puts = medians.get("put_request_bytes", 0)
                       rss = medians["worker_peak_rss_bytes"] / 2**20
-                      summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {rss:.2f} MiB |\n")
+                      summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {puts:,.0f} | {rss:.2f} MiB |\n")
                   summary.write("\n")
           PYTHON
       - name: Retain raw S3 benchmark evidence

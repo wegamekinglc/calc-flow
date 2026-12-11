@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -96,6 +97,7 @@ def test_runtime_capabilities_include_finite_s3() -> None:
     assert s3.capabilities.snapshot
     assert s3.capabilities.replay == "replayable_exact"
     assert s3.options_schema["version_id"] == "string"
+    assert s3.options_schema["multipart_threshold_bytes"] == "u64"
 
 
 def test_runtime_capabilities_include_file_metadata() -> None:
@@ -220,3 +222,103 @@ def test_compiled_project_publishes_an_s3_parquet_manifest(tmp_path: Path) -> No
         )
         ids.extend(pq.ParquetFile(downloaded).read()["id"].to_pylist())
     assert ids == list(range(8))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires a versioned S3 fixture and the connector-s3 build",
+)
+def test_compiled_project_opts_into_multipart_staging(tmp_path: Path) -> None:
+    fixture = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+    values = [chr(ord("a") + row) * (1024 * 1024) for row in range(6)]
+    schema = pa.schema([pa.field("payload", pa.string(), nullable=False)])
+    input_file = tmp_path / "input.parquet"
+    pq.write_table(
+        pa.Table.from_arrays([pa.array(values)], schema=schema),
+        input_file,
+        compression=None,
+    )
+    document = _project(fixture)
+    document["runtime"] = {"mode": "stream", "options": {}}
+    document["graph"]["nodes"][0]["operator"]["select"] = ["payload"]
+    document["sources"] = [
+        {
+            "binding": "input",
+            "connector": {
+                "provider": "calc-flow-connectors",
+                "name": "file",
+                "version": "2.0.0",
+            },
+            "format": {"name": "parquet", "version": "1"},
+            "watermark": {"policy": "disabled"},
+            "options": {
+                "path": str(input_file),
+                "format": "parquet",
+                "max_batch_rows": 6,
+                "max_batch_bytes": 16 * 1024 * 1024,
+                "schema": [
+                    {"name": "payload", "data_type": "string", "nullable": False}
+                ],
+            },
+        }
+    ]
+    prefix = f"multipart-smoke/{tmp_path.parent.name}/{tmp_path.name}"
+    document["sinks"] = [
+        {
+            "binding": "output",
+            "connector": {
+                "provider": "calc-flow-connectors",
+                "name": "s3",
+                "version": "1.0.0",
+            },
+            "format": {"name": "parquet", "version": "1"},
+            "options": {
+                "bucket": fixture["bucket"],
+                "endpoint": fixture["endpoint"],
+                "prefix": prefix,
+                "lineage": "multipart-smoke",
+                "multipart_part_bytes": 5 * 1024 * 1024,
+                "multipart_threshold_bytes": 5 * 1024 * 1024 + 1,
+            },
+            "secrets": {
+                "access_key_id": {
+                    "resolver": "environment",
+                    "key": "S3_TEST_ACCESS_KEY_ID",
+                },
+                "secret_access_key": {
+                    "resolver": "environment",
+                    "key": "S3_TEST_SECRET_ACCESS_KEY",
+                },
+            },
+            "delivery": "exactly_once",
+        }
+    ]
+    document["state"] = {"root": str(tmp_path / "state"), "retention": 2}
+    plan = cf.Runtime().compile_stream_project(json.dumps(document))
+
+    async def run() -> None:
+        job = await cf.StreamingRunner(plan).start_async()
+        try:
+            result = await asyncio.wait_for(job.wait_async(), 30)
+            assert result.state == "completed", tuple(
+                error.message for error in result.errors
+            )
+        finally:
+            await job.cancel_async()
+
+    asyncio.run(run())
+    manifest_path = tmp_path / "manifest.json"
+    request(
+        "GET",
+        f"{fixture['bucket']}/{quote(prefix)}/epochs/{1:020}/manifest.json",
+        output=manifest_path,
+    )
+    manifest = json.loads(manifest_path.read_bytes())
+    (part,) = manifest["parts"]
+    assert part["object"]["etag"].endswith('-2"')
+    query = urlencode({"versionId": part["object"]["version_id"]})
+    downloaded = tmp_path / "part.parquet"
+    request(
+        "GET", f"{fixture['bucket']}/{quote(part['key'])}?{query}", output=downloaded
+    )
+    assert pq.ParquetFile(downloaded).read()["payload"].to_pylist() == values

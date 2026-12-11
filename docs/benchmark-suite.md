@@ -209,8 +209,9 @@ the Rust release workflow's existing verifier tests. Neither check is waived
 to make a failed preparation job pass.
 
 The [S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
-[row-group recovery](../benchmarks/connectors/stream_s3/README.md), and
-[transactional output recovery](../benchmarks/connectors/s3_manifest_sink/README.md)
+[row-group recovery](../benchmarks/connectors/stream_s3/README.md),
+[transactional output recovery](../benchmarks/connectors/s3_manifest_sink/README.md),
+and [multipart staging](../benchmarks/connectors/s3_multipart_sink/README.md)
 cases share a daily job against a pinned loopback S3 service. The service
 tests cover overwrite, deletion, and managed checkpoint recovery. An external
 HTTP observer records version IDs, byte ranges, and response sizes. PyArrow

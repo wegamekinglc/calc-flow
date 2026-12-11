@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use super::{super::failure, Config, storage::Object};
 
 const LAYOUT: u8 = 1;
-pub(super) const MAX_MANIFEST_BYTES: usize = 128 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -164,4 +164,23 @@ pub(super) fn part_path(prefix: &Path, epoch: Epoch, index: usize, sha256: &str)
         .join("parts")
         .join(format!("{:020}", epoch.as_u64()))
         .join(format!("{index:04}-{sha256}.parquet"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_manifest_rejects_evidence_above_the_runtime_ceiling() {
+        let manifest = Manifest {
+            format_version: LAYOUT,
+            target: "target".into(),
+            lineage: "x".repeat(64 * 1024),
+            epoch: Epoch::INITIAL,
+            rows: 0,
+            parts: Vec::new(),
+        };
+        let error = manifest.evidence().unwrap_err();
+        assert!(error.to_string().contains("recovery evidence bound"));
+    }
 }
