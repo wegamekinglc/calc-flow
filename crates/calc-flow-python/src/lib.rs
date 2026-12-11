@@ -7,6 +7,7 @@ mod array_ta;
 mod arrow_compat;
 mod arrow_source;
 mod batch;
+mod batch_connector;
 mod config;
 mod connector;
 mod continuous;
@@ -54,6 +55,7 @@ fn register_types(module: &Bound<'_, PyModule>) -> PyResult<()> {
 fn register_runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
     continuous::register(module)?;
     pipeline::register(module)?;
+    module.add_class::<batch_connector::PyBatchConnectorPlan>()?;
     session::register(module)?;
     store::register(module)?;
     stream_results::register(module)?;

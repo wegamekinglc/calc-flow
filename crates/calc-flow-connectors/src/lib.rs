@@ -58,6 +58,8 @@ pub mod parquet;
 #[cfg(all(test, any(feature = "websocket", feature = "postgresql")))]
 mod tls_test_support;
 
+#[cfg(feature = "file")]
+mod batch_parquet;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 #[cfg(feature = "clickhouse")]
@@ -364,7 +366,9 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
             Arc::new(FileSourceFactory::new()),
             Arc::new(FileSinkFactory::new()),
         ),
-    )
+    )?;
+    registry.register_finite_source(Arc::new(batch_parquet::ParquetSourceFactory::new()))?;
+    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))
 }
 
 /// Resolves the file source factory through one captured snapshot.

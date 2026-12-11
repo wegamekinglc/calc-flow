@@ -12,7 +12,7 @@ patch_legacy_pyarrow()
 del patch_legacy_pyarrow
 
 from calc_flow import _native as _native
-from calc_flow import symbolic
+from calc_flow import io, symbolic
 from calc_flow._macd import MacdOutputs as MacdOutputs
 from calc_flow.array import register_jax, register_numpy
 from calc_flow.array_session import ArrayStreamSession
@@ -48,6 +48,7 @@ from calc_flow.errors import (
 from calc_flow.options import DataFusionConfig, RunOptions
 from calc_flow.pipeline import (
     ArrowFieldSpec,
+    BatchConnectorPlan,
     BatchExecutionPlan,
     DeliveryGuarantee,
     ExecutionPlan,
@@ -188,6 +189,7 @@ ProviderContext = _native.ProviderContext
 RunResult = _native.RunResult
 
 __all__ = [
+    "io",
     "AnalyticExpr",
     "OverOrder",
     "OverSpec",
@@ -270,6 +272,7 @@ __all__ = [
     "AnalysisResult",
     "Batch",
     "ArrowFieldSpec",
+    "BatchConnectorPlan",
     "BatchExecutionPlan",
     "BoundedOutOfOrderness",
     "CalcFlowError",

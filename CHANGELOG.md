@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
+  The Rust reader pushes down selected columns and supported row-group
+  predicates. Python can collect Arrow tables or write a Parquet target and
+  verify the publication by operation ID.
+  See [Batch Parquet](docs/table-engine/connectors/file.md#batch-parquet).
+
 - 2026-12-12: Add opt-in row and byte targets for streaming Parquet file
   parts. The file sink groups adjacent batches in the same checkpoint epoch,
   preserving the order and the publication contract.

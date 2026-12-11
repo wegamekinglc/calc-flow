@@ -456,6 +456,141 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  batch-parquet:
+    name: Batch Parquet connector (${{ matrix.profile }})
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [native, python]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare locked observer and record CPU topology
+        shell: bash
+        run: |
+          mkdir -p target/connector-benchmark
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/connector-benchmark/host-cpu.json
+          python - <<'PY'
+          import os
+
+          engine, observer, *_ = sorted(os.sched_getaffinity(0))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"CONNECTOR_ENGINE_CPU={engine}\n")
+              environment.write(f"CONNECTOR_OBSERVER_CPU={observer}\n")
+          PY
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: matrix.profile == 'python'
+        with:
+          name: benchmark-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/releases/candidate
+      - name: Verify and install candidate release wheel
+        if: matrix.profile == 'python'
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ needs.prepare.outputs.head }}
+        run: |
+          cp target/releases/candidate/release.json target/connector-benchmark/release.json
+          wheel="$(target/benchmark-venv/bin/python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from scripts.benchmark_suite.release import load_release
+
+          manifest = load_release(Path("target/releases/candidate/release.json"))
+          if manifest["git_sha"] != os.environ["EXPECTED_HEAD"]:
+              raise ValueError("connector benchmark wheel is not the exact candidate")
+          print(manifest["wheel_path"])
+          PY
+          )"
+          uv pip install --python target/benchmark-venv/bin/python --no-deps "$wheel"
+          target/benchmark-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          from calc_flow import _native
+          from scripts.toolkit import sha256_file
+
+          manifest = json.loads(Path("target/connector-benchmark/release.json").read_text())
+          if sha256_file(Path(_native.__file__)) != manifest["native_sha256"]:
+              raise ValueError("connector benchmark loaded an unexpected native module")
+          PY
+      - name: Build optimized native Parquet worker
+        if: matrix.profile == 'native'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/connector-bench-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors \
+            --example batch_parquet_benchmark 2>&1 | tee target/connector-benchmark/build.log
+      - name: Measure native pushdown against full-scan control
+        if: matrix.profile == 'native'
+        shell: bash
+        run: |
+          taskset -c "$CONNECTOR_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.batch_parquet.run \
+            --binary target/connector-bench-build/release/examples/batch_parquet_benchmark \
+            --output target/connector-benchmark/profile \
+            --cpus "$CONNECTOR_ENGINE_CPU" 2>&1 | tee target/connector-benchmark/run.log
+      - name: Measure publication through installed Python release wheel
+        if: matrix.profile == 'python'
+        shell: bash
+        run: |
+          taskset -c "$CONNECTOR_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.batch_parquet.run \
+            --python target/benchmark-venv/bin/python \
+            --output target/connector-benchmark/profile \
+            --cpus "$CONNECTOR_ENGINE_CPU" 2>&1 | tee target/connector-benchmark/run.log
+      - name: Publish connector profile timings
+        env:
+          CONNECTOR_PROFILE: ${{ matrix.profile }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/connector-benchmark/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("connector benchmark is incomplete")
+          profile = os.environ["CONNECTOR_PROFILE"]
+          medians = result["summary"]["medians"]
+          rows = medians.items() if profile == "native" else [("Python release wheel", medians)]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Batch Parquet connector\n\n")
+              summary.write("| Run | First visible | Verified drain | Peak RSS |\n")
+              summary.write("|-----|---------------|----------------|----------|\n")
+              for label, row in rows:
+                  first_ms = row["first_visible_seconds"] * 1000
+                  drain_ms = row["drain_seconds"] * 1000
+                  rss_mib = row["engine_peak_rss_bytes"] / 2**20
+                  summary.write(f"| {label} | {first_ms:.2f} ms | {drain_ms:.2f} ms | {rss_mib:.2f} MiB |\n")
+          PY
+      - name: Retain raw connector measurements and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-batch-parquet-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/connector-benchmark/**/*.json
+            target/connector-benchmark/**/*.log
+            target/connector-benchmark/**/*.csv
+          if-no-files-found: error
+          retention-days: 30
+
   stream-parquet-parts:
     name: Streaming Parquet part grouping
     needs: prepare
