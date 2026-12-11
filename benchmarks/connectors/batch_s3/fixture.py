@@ -9,6 +9,7 @@ import random
 import re
 import subprocess  # nosec B404
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -127,7 +128,12 @@ def put(path: str, source: Path) -> str:
     return versions[0]
 
 
-def populate(output: Path, *, wide: bool) -> dict[str, str]:
+def populate(
+    output: Path,
+    *,
+    wide: bool,
+    after_original: Callable[[dict[str, str]], None] | None = None,
+) -> dict[str, str]:
     output.mkdir(parents=True, exist_ok=True)
     bucket = f"calc-flow-test-{uuid.uuid4().hex[:16]}"
     key = "parquet/records.parquet"
@@ -139,16 +145,21 @@ def populate(output: Path, *, wide: bool) -> dict[str, str]:
     fixture(original, 0, wide=wide)
     fixture(replacement, 100_000, wide=False)
     version = put(object_path, original)
+    binding = {
+        "endpoint": checked_endpoint(),
+        "bucket": bucket,
+        "key": key,
+        "version_id": version,
+    }
+    if after_original is not None:
+        after_original(binding.copy())
     removed_version = put(object_path, replacement)
     latest = put(object_path, replacement)
     if len({version, removed_version, latest}) != 3:
         raise RuntimeError("overwriting the fixture did not produce distinct versions")
     request("DELETE", f"{object_path}?{urlencode({'versionId': removed_version})}")
     return {
-        "endpoint": checked_endpoint(),
-        "bucket": bucket,
-        "key": key,
-        "version_id": version,
+        **binding,
         "removed_version_id": removed_version,
         "latest_version_id": latest,
     }

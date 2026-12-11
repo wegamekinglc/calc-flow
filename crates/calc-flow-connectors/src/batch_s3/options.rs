@@ -73,14 +73,14 @@ fn validate_options(binding: &ProjectSourceBinding) -> Result<()> {
         .as_ref()
         .is_some_and(|format| format.name == "parquet" && format.version == "1")
     {
-        return Err(invalid("format", "finite S3 bindings require parquet/1"));
+        return Err(invalid("format", "S3 bindings require parquet/1"));
     }
     let fields = &binding.options;
     if let Some(name) = fields
         .keys()
         .find(|name| !OPTIONS.iter().any(|(allowed, _)| name == allowed))
     {
-        return Err(invalid(name, "unsupported finite S3 option"));
+        return Err(invalid(name, "unsupported S3 option"));
     }
     Ok(())
 }
@@ -89,7 +89,7 @@ fn validate_schema(binding: &ProjectSourceBinding) -> Result<()> {
     if binding.schema.is_empty() {
         return Err(invalid(
             "schema",
-            "finite S3 Parquet requires a declared input schema",
+            "S3 Parquet requires a declared input schema",
         ));
     }
     let unique = binding
@@ -116,6 +116,14 @@ impl Locator {
             endpoint,
             region: region(options)?.into(),
         })
+    }
+
+    pub(super) fn origin(&self) -> (&str, &str, Option<&str>) {
+        (
+            &self.bucket,
+            &self.region,
+            self.endpoint.as_ref().map(Url::as_str),
+        )
     }
 
     pub(super) fn client(

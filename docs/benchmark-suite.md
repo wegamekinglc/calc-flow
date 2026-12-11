@@ -208,11 +208,13 @@ be handed to unittest discovery. The preparation inventory also accounts for
 the Rust release workflow's existing verifier tests. Neither check is waived
 to make a failed preparation job pass.
 
-The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
-case runs in a separate daily job against a pinned loopback S3 service. It
-validates overwrite and deletion semantics before measuring. An external
-HTTP observer records version IDs, byte ranges, and response sizes, and
-PyArrow checks each projected result against the original object fixture.
+The [S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
+and [row-group recovery](../benchmarks/connectors/stream_s3/README.md)
+cases share a daily job against a pinned loopback S3 service. The service
+tests cover overwrite, deletion, and managed checkpoint recovery. An external
+HTTP observer records version IDs, byte ranges, and response sizes. PyArrow
+checks the projected IDs and the recovered suffix against the original
+object fixture.
 
 ## Inputs, correctness and timing boundaries
 

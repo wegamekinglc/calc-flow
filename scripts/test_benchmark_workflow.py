@@ -561,7 +561,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
-    def test_batch_s3_runs_live_version_checks_and_retains_raw_ranges(self):
+    def test_s3_runs_live_version_checks_and_retains_both_profiles(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
@@ -570,8 +570,12 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("--require-hashes benchmarks/requirements.lock", job)
         self.assertIn("sha256sum --check", job)
         self.assertIn("--address 127.0.0.1:19354", job)
-        self.assertIn("--test finite_s3", job)
+        self.assertIn("--test finite_s3 --test stream_s3", job)
         self.assertIn("benchmarks.connectors.batch_s3.run", job)
+        self.assertIn("benchmarks.connectors.stream_s3.run", job)
+        self.assertIn("benchmarks.connectors.stream_s3.verify_ranges", job)
+        self.assertIn("--example stream_s3_benchmark", job)
+        self.assertIn("--output target/s3-benchmark/stream", job)
         self.assertIn("benchmark-batch-s3-${{ github.run_id }}", job)
         self.assertIn("target/s3-benchmark/**/*.json", job)
 

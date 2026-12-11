@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
 
+import pyarrow.parquet as pq
 import pytest
 
 import calc_flow as cf
 
 
-@pytest.mark.skipif(
-    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
-    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
-)
-def test_batch_s3_keeps_pinned_version_after_overwrite() -> None:
-    binding = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
-    document = {
+def _project(binding: dict[str, str]) -> dict:
+    return {
         "format_version": 3,
         "id": "batch_s3",
         "name": "batch_s3",
@@ -65,6 +62,15 @@ def test_batch_s3_keeps_pinned_version_after_overwrite() -> None:
             }
         ],
     }
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
+)
+def test_batch_s3_keeps_pinned_version_after_overwrite() -> None:
+    binding = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+    document = _project(binding)
     plan = cf.Runtime().compile_batch_project(json.dumps(document))
     assert {name: table.to_pydict() for name, table in plan.collect().items()} == {
         "output": {"id": list(range(8))}
@@ -86,7 +92,7 @@ def test_runtime_capabilities_include_finite_s3_and_stream_metadata() -> None:
     assert s3.formats == ("parquet",)
     assert s3.finite_read and not s3.finite_write
     assert s3.capabilities.snapshot
-    assert s3.capabilities.replay == "unreplayable"
+    assert s3.capabilities.replay == "replayable_exact"
     assert s3.options_schema["version_id"] == "string"
 
     (file,) = [item for item in available if item.name == "file"]
@@ -98,3 +104,45 @@ def test_runtime_capabilities_include_finite_s3_and_stream_metadata() -> None:
         assert not stream.finite_read and not stream.finite_write
         assert stream.capabilities.polling
         assert stream.capabilities.delivery == "best_effort"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
+)
+def test_compiled_stream_s3_writes_the_pinned_rows(tmp_path: Path) -> None:
+    binding = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+    document = _project(binding)
+    document["runtime"] = {"mode": "stream", "options": {}}
+    document["sources"][0]["options"]["max_batch_bytes"] = 65_536
+    document["sources"][0]["watermark"] = {"policy": "disabled"}
+    document["sinks"] = [
+        {
+            "binding": "output",
+            "connector": {
+                "provider": "calc-flow-connectors",
+                "name": "file",
+                "version": "2.0.0",
+            },
+            "format": {"name": "parquet", "version": "1"},
+            "options": {"path": str(tmp_path), "output": "results"},
+            "delivery": "exactly_once",
+        }
+    ]
+    document["state"] = {"root": str(tmp_path / "state"), "retention": 2}
+    plan = cf.Runtime().compile_stream_project(json.dumps(document))
+
+    async def run() -> None:
+        job = await cf.StreamingRunner(plan).start_async()
+        try:
+            result = await asyncio.wait_for(job.wait_async(), 30)
+            assert result.state == "completed", tuple(
+                error.message for error in result.errors
+            )
+        finally:
+            await job.cancel_async()
+
+    asyncio.run(run())
+    parts = sorted((tmp_path / "results").rglob("*.parquet"))
+    ids = [value for part in parts for value in pq.read_table(part)["id"].to_pylist()]
+    assert ids == list(range(8))
