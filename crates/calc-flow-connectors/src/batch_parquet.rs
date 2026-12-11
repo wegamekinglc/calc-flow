@@ -12,10 +12,10 @@ use calc_flow::{
 
 use crate::{file_connector_descriptor, file_connector_identity, options};
 
-const DEFAULT_BATCH_ROWS: usize = 8192;
-const DEFAULT_BATCH_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ROW_LIMIT: usize = 1_000_000;
-const MAX_BYTE_LIMIT: usize = 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_BATCH_ROWS: usize = 8192;
+pub(crate) const DEFAULT_BATCH_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_ROW_LIMIT: usize = 1_000_000;
+pub(crate) const MAX_BYTE_LIMIT: usize = 1024 * 1024 * 1024;
 
 pub(crate) use read::ParquetSourceFactory;
 pub(crate) use write::ParquetSinkFactory;
@@ -35,7 +35,12 @@ fn failure(operation: &str, error: impl std::fmt::Display) -> CalcFlowError {
     ))
 }
 
-fn bounded_option(options: &JsonMap, key: &str, default: usize, limit: usize) -> Result<usize> {
+pub(crate) fn bounded_option(
+    options: &JsonMap,
+    key: &str,
+    default: usize,
+    limit: usize,
+) -> Result<usize> {
     match options::u64_option(options, key)? {
         Some(value) => usize::try_from(value)
             .ok()

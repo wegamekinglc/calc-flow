@@ -60,6 +60,8 @@ mod tls_test_support;
 
 #[cfg(feature = "file")]
 mod batch_parquet;
+#[cfg(feature = "s3")]
+mod batch_s3;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 #[cfg(feature = "clickhouse")]
@@ -363,7 +365,10 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
         ),
     )?;
     registry.register_finite_source(Arc::new(batch_parquet::ParquetSourceFactory::new()))?;
-    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))
+    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))?;
+    #[cfg(feature = "s3")]
+    registry.register_finite_source(Arc::new(batch_s3::S3ParquetSourceFactory::new()))?;
+    Ok(())
 }
 
 /// Resolves the file source factory through one captured snapshot.

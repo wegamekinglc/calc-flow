@@ -12,6 +12,7 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
+s3 = ["file", "dep:object_store", "dep:url", "parquet?/async"]
 file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
 kafka = [
     "dep:hex",
@@ -62,6 +63,8 @@ arrow-json = "=60.2.0"
 async-trait.workspace = true
 datafusion = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"], optional = true }
+url = { version = "=2.5.9", optional = true }
 hex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 bytes = "=1.12.1"
@@ -207,3 +210,7 @@ required-features = ["websocket"]
 [[example]]
 name = "batch_parquet_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "batch_s3_benchmark"
+required-features = ["s3"]
