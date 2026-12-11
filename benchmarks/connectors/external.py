@@ -6,14 +6,23 @@ import contextlib
 import csv
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import psutil
 
 FIRST_ID = 100_000_000_000
 POLL_INTERVAL_SECONDS = 0.05
+
+
+def executable(name):
+    path = shutil.which(name)
+    if path is None:
+        raise FileNotFoundError(f"required benchmark executable not found: {name}")
+    return str(Path(path).resolve())
 
 
 def fixture(path, rows):

@@ -36,15 +36,36 @@ def start(stack, name, command, env=None):
     )
 
 
+def signal_children(children, send):
+    for child in children:
+        if child.pid != DAEMON and child.is_running():
+            with suppress(psutil.NoSuchProcess):
+                send(child)
+
+
+def stop_children(children):
+    signal_children(children, psutil.Process.terminate)
+    _, remaining = psutil.wait_procs(children, timeout=2)
+    signal_children(remaining, psutil.Process.kill)
+
+
+def process_children(pid):
+    try:
+        return [
+            child
+            for child in psutil.Process(pid).children(recursive=True)
+            if child.pid != DAEMON
+        ]
+    except psutil.NoSuchProcess:
+        return []
+
+
 def stop(process, gentle=signal.SIGTERM, seconds=30):
     if process is None:
         return
-    try:
-        children = psutil.Process(process.pid).children(recursive=True)
-    except psutil.NoSuchProcess:
-        children = []
     if process.pid == DAEMON:
         raise RuntimeError("refusing to stop the workspace daemon")
+    children = process_children(process.pid)
     if process.poll() is None:
         process.send_signal(signal.SIGCONT)
         process.send_signal(gentle)
@@ -54,15 +75,7 @@ def stop(process, gentle=signal.SIGTERM, seconds=30):
         if process.poll() is None:
             process.kill()
         process.wait(5)
-    for child in children:
-        if child.pid != DAEMON and child.is_running():
-            with suppress(psutil.NoSuchProcess):
-                child.terminate()
-    _, remaining = psutil.wait_procs(children, timeout=2)
-    for child in remaining:
-        if child.pid != DAEMON and child.is_running():
-            with suppress(psutil.NoSuchProcess):
-                child.kill()
+    stop_children(children)
 
 
 def get_usage(pid, children=True):
@@ -124,6 +137,10 @@ def prefill(admin, topic, total):
         finally:
             if proc.poll() is None:
                 stop(proc)
+    verify_prefill(admin, topic, total)
+
+
+def verify_prefill(admin, topic, total):
     match = re.search(
         r"produce_final,([^,]+),(\d+)",
         (START / f"kafka-final-{topic}-produce.log").read_text(),
@@ -245,16 +262,20 @@ def configure_rw(proc, topic, output, errors):
         errors.append(repr(error))
 
 
+def risingwave_checkpoint():
+    try:
+        with rw_connect() as connection:
+            connection.execute("SET statement_timeout = '1s'")
+            return connection.execute(
+                "SELECT MAX(version_id) FROM rw_catalog.rw_hummock_current_version"
+            ).fetchone()[0]
+    except psycopg.Error:
+        return None
+
+
 def checkpoint_token(run, engine):
     if engine == "risingwave":
-        try:
-            with rw_connect() as connection:
-                connection.execute("SET statement_timeout = '1s'")
-                return connection.execute(
-                    "SELECT MAX(version_id) FROM rw_catalog.rw_hummock_current_version"
-                ).fetchone()[0]
-        except psycopg.Error:
-            return None
+        return risingwave_checkpoint()
     lines = (START / f"kafka-final-{run}.log").read_text().splitlines()
     if engine == "arroyo":
         epochs = [
@@ -265,6 +286,10 @@ def checkpoint_token(run, engine):
             )
         ]
         return max(epochs) if epochs else None
+    return calcflow_checkpoint(lines)
+
+
+def calcflow_checkpoint(lines):
     for line in reversed(lines):
         if line.startswith("steady_status,"):
             try:
@@ -494,24 +519,16 @@ def usage_summary(run, result):
     return {
         f"{component}_{metric}": value
         for component in ("engine", "broker", "verifier")
-        for metric, value in (
-            (
-                "peak_rss_bytes",
-                max(int(row[f"{component}_rss_bytes"]) for row in samples),
-            ),
-            (
-                "cpu_cores",
-                (
-                    (
-                        float(samples[-1][f"{component}_cpu_s"])
-                        - float(samples[0][f"{component}_cpu_s"])
-                    )
-                    / elapsed
-                    if elapsed > 0
-                    else None
-                ),
-            ),
-        )
+        for metric, value in component_usage(samples, component, elapsed).items()
+    }
+
+
+def component_usage(samples, component, elapsed):
+    cpu_key = f"{component}_cpu_s"
+    cpu_delta = float(samples[-1][cpu_key]) - float(samples[0][cpu_key])
+    return {
+        "peak_rss_bytes": max(int(row[f"{component}_rss_bytes"]) for row in samples),
+        "cpu_cores": cpu_delta / elapsed if elapsed > 0 else None,
     }
 
 

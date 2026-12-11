@@ -76,33 +76,46 @@ def parquet_fixture(fixture_path, directory):
     return directory
 
 
-def arroyo_adapter(binary, scenario, endpoint, rows):
+def arroyo_literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def arroyo_query(scenario, endpoint, destination):
     if scenario.startswith("file-"):
-        root = endpoint.replace("'", "''")
+        root = arroyo_literal(endpoint)
         options = (
             "connector = 'filesystem', type = 'source', format = 'parquet', "
-            f"path = '{root}'"
+            f"path = {root}"
         )
     else:
         connector = "polling_http" if scenario == "http-poll" else "websocket"
-        options = f"connector = '{connector}', endpoint = '{endpoint}', format = 'json'"
+        options = (
+            f"connector = '{connector}', endpoint = {arroyo_literal(endpoint)}, "
+            "format = 'json'"
+        )
         if scenario == "http-poll":
             options += ", poll_interval_ms = '50', framing = 'newline'"
     sink = "connector = 'stdout', format = 'json'"
-    if scenario == "file-sink":
-        destination = Path("committed").resolve()
-        destination.mkdir()
-        target = str(destination).replace("'", "''")
+    if destination is not None:
+        target = arroyo_literal(str(destination))
         sink = (
             "connector = 'filesystem', format = 'parquet', type = 'sink', "
-            f"path = '{target}', 'rolling_policy.interval' = INTERVAL '1 second'"
+            f"path = {target}, 'rolling_policy.interval' = INTERVAL '1 second'"
         )
-    query = Path("source.sql")
-    query.write_text(f"""
+    return f"""
 CREATE TABLE input_data ({COLUMNS}) WITH ({options});
 CREATE TABLE observed (id BIGINT) WITH ({sink});
 INSERT INTO observed SELECT id FROM input_data;
-""")
+"""
+
+
+def arroyo_adapter(binary, scenario, endpoint, rows):
+    destination = None
+    if scenario == "file-sink":
+        destination = Path("committed").resolve()
+        destination.mkdir()
+    query = Path("source.sql")
+    query.write_text(arroyo_query(scenario, endpoint, destination))
     with (
         Path("arroyo.stdout.log").open("w+") as log,
         subprocess.Popen(
@@ -124,32 +137,10 @@ INSERT INTO observed SELECT id FROM input_data;
         ) as process,
         Path(log.name).open() as reader,
     ):
-        count = 0
-        complete_at = None
         try:
-            if scenario == "file-sink":
+            if destination is not None:
                 return wait_for_parquet(destination, rows, process)
-            while True:
-                offset = reader.tell()
-                line = reader.readline()
-                if line.endswith("\n"):
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(row, dict) and "id" in row:
-                        print(json.dumps({"id": row["id"]}), flush=True)
-                        count += 1
-                        if count == rows:
-                            complete_at = time.monotonic()
-                    continue
-                reader.seek(offset)
-                status = process.poll()
-                if status is not None:
-                    return status
-                if complete_at is not None and time.monotonic() - complete_at >= 1:
-                    return 0
-                time.sleep(0.01)
+            return observe_arroyo(process, reader, rows)
         finally:
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
@@ -158,6 +149,38 @@ INSERT INTO observed SELECT id FROM input_data;
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+def observe_arroyo(process, reader, rows):
+    count = 0
+    complete_at = None
+    while True:
+        offset = reader.tell()
+        line = reader.readline()
+        if line.endswith("\n"):
+            if print_arroyo_id(line):
+                count += 1
+                if count == rows:
+                    complete_at = time.monotonic()
+            continue
+        reader.seek(offset)
+        status = process.poll()
+        if status is not None:
+            return status
+        if complete_at is not None and time.monotonic() - complete_at >= 1:
+            return 0
+        time.sleep(0.01)
+
+
+def print_arroyo_id(line):
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(row, dict) or "id" not in row:
+        return False
+    print(json.dumps({"id": row["id"]}), flush=True)
+    return True
 
 
 def published_parts(root):
@@ -217,7 +240,6 @@ def wait_for_compute(connection):
 
 def risingwave_adapter(binary, scenario, endpoint, rows):
     import psycopg
-    from psycopg import sql
 
     config = Path("risingwave.toml")
     config.write_text(
@@ -268,53 +290,7 @@ def risingwave_adapter(binary, scenario, endpoint, rows):
                 )
 
             with connection:
-                wait_for_compute(connection)
-                connection.execute("SET streaming_parallelism = 1")
-                kind = "TABLE" if scenario == "file-source" else "SOURCE"
-                connection.execute(
-                    sql.SQL("""
-CREATE {} input_data ({}) WITH (
-    connector = 'posix_fs', posix_fs.root = {}, match_pattern = '*.parquet'
-) FORMAT PLAIN ENCODE PARQUET
-""").format(sql.SQL(kind), sql.SQL(COLUMNS), sql.Literal(endpoint))
-                )
-                if scenario == "clickhouse-sink":
-                    destination = os.environ["CONNECTOR_CLICKHOUSE_URL"]
-                    connection.execute(
-                        sql.SQL("""
-CREATE SINK observed AS SELECT id FROM input_data WITH (
-    connector = 'clickhouse', type = 'append-only', clickhouse.url = {},
-    clickhouse.user = 'default', clickhouse.password = '',
-    clickhouse.database = 'default', clickhouse.table = 'observed',
-    commit_checkpoint_interval = 1
-)
-""").format(sql.Literal(destination))
-                    )
-                    clickhouse.observe(destination, rows)
-                    return 0
-                if scenario == "file-sink":
-                    destination = Path("committed").resolve()
-                    destination.mkdir()
-                    connection.execute(
-                        sql.SQL("""
-CREATE SINK observed AS SELECT id FROM input_data WITH (
-    connector = 'fs', type = 'append-only', fs.path = {},
-    max_row_count = 1
-) FORMAT PLAIN ENCODE PARQUET (force_append_only = true)
-""").format(sql.Literal(str(destination)))
-                    )
-                    return wait_for_parquet(destination, rows)
-                while True:
-                    count = connection.execute(
-                        "SELECT count(*) FROM input_data"
-                    ).fetchone()[0]
-                    if count >= rows:
-                        break
-                    time.sleep(0.1)
-                for (row_id,) in connection.execute("SELECT id FROM input_data"):
-                    print(json.dumps({"id": row_id}))
-                sys.stdout.flush()
-            return 0
+                return observe_risingwave(connection, scenario, endpoint, rows)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -323,6 +299,56 @@ CREATE SINK observed AS SELECT id FROM input_data WITH (
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+def observe_risingwave(connection, scenario, endpoint, rows):
+    from psycopg import sql
+
+    wait_for_compute(connection)
+    connection.execute("SET streaming_parallelism = 1")
+    kind = "TABLE" if scenario == "file-source" else "SOURCE"
+    connection.execute(
+        sql.SQL("""
+CREATE {} input_data ({}) WITH (
+    connector = 'posix_fs', posix_fs.root = {}, match_pattern = '*.parquet'
+) FORMAT PLAIN ENCODE PARQUET
+""").format(sql.SQL(kind), sql.SQL(COLUMNS), sql.Literal(endpoint))
+    )
+    if scenario == "clickhouse-sink":
+        destination = os.environ["CONNECTOR_CLICKHOUSE_URL"]
+        connection.execute(
+            sql.SQL("""
+CREATE SINK observed AS SELECT id FROM input_data WITH (
+    connector = 'clickhouse', type = 'append-only', clickhouse.url = {},
+    clickhouse.user = 'default', clickhouse.password = '',
+    clickhouse.database = 'default', clickhouse.table = 'observed',
+    commit_checkpoint_interval = 1
+)
+""").format(sql.Literal(destination))
+        )
+        clickhouse.observe(destination, rows)
+        return 0
+    if scenario == "file-sink":
+        destination = Path("committed").resolve()
+        destination.mkdir()
+        connection.execute(
+            sql.SQL("""
+CREATE SINK observed AS SELECT id FROM input_data WITH (
+    connector = 'fs', type = 'append-only', fs.path = {},
+    max_row_count = 1
+) FORMAT PLAIN ENCODE PARQUET (force_append_only = true)
+""").format(sql.Literal(str(destination)))
+        )
+        return wait_for_parquet(destination, rows)
+    while True:
+        count = connection.execute("SELECT count(*) FROM input_data").fetchone()[0]
+        if count >= rows:
+            break
+        time.sleep(0.1)
+    for (row_id,) in connection.execute("SELECT id FROM input_data"):
+        print(json.dumps({"id": row_id}))
+    sys.stdout.flush()
+    return 0
 
 
 def wait_for_parquet(root, rows, process=None):
@@ -354,7 +380,7 @@ def endpoint_for(args, fixture_path, directory, parquet):
         (directory / "fixture.log").open("w") as log,
         subprocess.Popen(
             [
-                "taskset",
+                external.executable("taskset"),
                 "-c",
                 args.broker_cpu,
                 sys.executable,
@@ -380,20 +406,20 @@ def endpoint_for(args, fixture_path, directory, parquet):
             process.wait(5)
 
 
-def run(args, output, engines, scenario, versions, budgets):
-    if set.union(*budgets) - os.sched_getaffinity(0) or len(set.union(*budgets)) != sum(
-        map(len, budgets)
-    ):
-        raise ValueError("CPU budgets must be available and disjoint")
-    paths = {}
-    for engine, variable in {
+def engine_paths(engines, scenario):
+    variables = {
         "calcflow": "CALC_FLOW_LOCAL_BENCH_BIN",
         "arroyo": "ARROYO_BIN",
-    }.items():
-        if scenario[engine] and engine in engines:
-            paths[engine] = str(Path(os.environ[variable]).resolve(strict=True))
-    if scenario["risingwave"] and "risingwave" in engines:
-        paths["risingwave"] = str(Path(os.environ["RW_BIN"]).resolve(strict=True))
+        "risingwave": "RW_BIN",
+    }
+    return {
+        engine: str(Path(os.environ[variables[engine]]).resolve(strict=True))
+        for engine in engines
+        if scenario[engine]
+    }
+
+
+def verify_engine_versions(paths, versions):
     for engine in paths.keys() - {"calcflow"}:
         version = subprocess.check_output(
             [paths[engine], "--version"], text=True, timeout=10
@@ -401,21 +427,10 @@ def run(args, output, engines, scenario, versions, budgets):
         if versions[engine] not in version:
             raise ValueError(f"{engine} version mismatch: {version}")
 
-    database = args.scenario == "clickhouse-sink"
-    server_binary = (
-        str(Path(os.environ["CLICKHOUSE_BIN"]).resolve(strict=True))
-        if database
-        else None
-    )
-    fixture_path = output / "fixture.ndjson"
-    external.fixture(fixture_path, args.rows)
-    parquet = (
-        parquet_fixture(fixture_path, output / "parquet")
-        if args.scenario.startswith("file-") or database
-        else None
-    )
+
+def record_configuration(output, args, fixture_path, parquet, paths, server_binary):
     revision = subprocess.check_output(
-        ["git", "-C", str(ASSETS), "rev-parse", "HEAD"], text=True
+        [external.executable("git"), "-C", str(ASSETS), "rev-parse", "HEAD"], text=True
     ).strip()
     configuration = {
         "checkout": revision,
@@ -439,95 +454,156 @@ def run(args, output, engines, scenario, versions, budgets):
     (output / "configuration.json").write_text(
         json.dumps(configuration, default=str, indent=2) + "\n"
     )
+    return revision
+
+
+def engine_command(binary, engine, scenario, endpoint, rows, parquet):
+    command = [binary, scenario, endpoint, str(rows)]
+    if engine != "calcflow" or (scenario != "file-source" and parquet):
+        return [sys.executable, __file__, engine, *command]
+    return command
+
+
+def measure_engine(
+    args, directory, fixture_path, parquet, server_binary, engine, binary
+):
+    directory.mkdir()
+    try:
+        if engine == "risingwave":
+            wait_for_risingwave_ports()
+        with contextlib.ExitStack() as stack:
+            endpoint = stack.enter_context(
+                endpoint_for(args, fixture_path, directory, parquet)
+            )
+            env = dict(os.environ, TOKIO_WORKER_THREADS="4")
+            if server_binary:
+                env["CONNECTOR_CLICKHOUSE_URL"] = stack.enter_context(
+                    clickhouse.server(server_binary, directory, args.broker_cpu)
+                )
+            command = engine_command(
+                binary, engine, args.scenario, endpoint, args.rows, parquet
+            )
+            return external.measure(
+                directory,
+                {"run": command},
+                env,
+                args.rows,
+                args.engine_cpu,
+                args.timeout,
+            )
+    except (
+        RuntimeError,
+        ValueError,
+        KeyError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as error:
+        return {"status": "failed", "reason": str(error)}
+
+
+def result_details(args, engine, revision, versions, database, parquet):
+    if database:
+        transport = "JSONEachRow" if engine == "calcflow" else "RowBinary"
+        encoding = f"Parquet/Snappy input; {transport} inserts"
+        durability = "ClickHouse MergeTree; server " + clickhouse.VERSION
+    else:
+        encoding = "Parquet/Snappy" if parquet else "256-byte JSON records"
+        if args.scenario == "file-sink":
+            durability = "published Parquet parts"
+        elif engine == "risingwave":
+            durability = "Hummock table plus SQL extraction"
+        else:
+            durability = "stdout ID observation"
+    return {
+        "version": revision if engine == "calcflow" else versions[engine],
+        "encoding": encoding,
+        "durability": durability,
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": args.engine_cpu,
+        "fixture_cpu": args.broker_cpu,
+        "observer_cpu": args.observer_cpu,
+        "rows": args.rows,
+    }
+
+
+def measure_engines(
+    args,
+    output,
+    engines,
+    scenario,
+    fixture_path,
+    parquet,
+    server_binary,
+    paths,
+    revision,
+    versions,
+):
+    results = []
+    for engine in engines:
+        if engine in paths:
+            result = measure_engine(
+                args,
+                output / engine,
+                fixture_path,
+                parquet,
+                server_binary,
+                engine,
+                paths[engine],
+            )
+            result.update(
+                result_details(
+                    args, engine, revision, versions, bool(server_binary), parquet
+                )
+            )
+        elif scenario[engine]:
+            result = {"status": "blocked", "reason": scenario["blocker"]}
+        else:
+            result = {"status": "unsupported", "reason": "No matching connector"}
+        results.append(dict(result, scenario=args.scenario, engine=engine))
+        external.write_results(output, results)
+    return external.exit_status(results)
+
+
+def run(args, output, engines, scenario, versions, budgets):
+    if set.union(*budgets) - os.sched_getaffinity(0) or len(set.union(*budgets)) != sum(
+        map(len, budgets)
+    ):
+        raise ValueError("CPU budgets must be available and disjoint")
+    paths = engine_paths(engines, scenario)
+    verify_engine_versions(paths, versions)
+    database = args.scenario == "clickhouse-sink"
+    server_binary = (
+        str(Path(os.environ["CLICKHOUSE_BIN"]).resolve(strict=True))
+        if database
+        else None
+    )
+    fixture_path = output / "fixture.ndjson"
+    external.fixture(fixture_path, args.rows)
+    parquet = (
+        parquet_fixture(fixture_path, output / "parquet")
+        if args.scenario.startswith("file-") or database
+        else None
+    )
+    revision = record_configuration(
+        output, args, fixture_path, parquet, paths, server_binary
+    )
     original = os.sched_getaffinity(0)
     os.sched_setaffinity(0, budgets[2])
-    results = []
     try:
-        for engine in engines:
-            result = {"scenario": args.scenario, "engine": engine}
-            if engine not in paths:
-                result.update(
-                    status="blocked" if scenario[engine] else "unsupported",
-                    reason=scenario["blocker"]
-                    if scenario[engine]
-                    else "No matching connector",
-                )
-            else:
-                directory = output / engine
-                directory.mkdir()
-                try:
-                    if engine == "risingwave":
-                        wait_for_risingwave_ports()
-                    with contextlib.ExitStack() as stack:
-                        endpoint = stack.enter_context(
-                            endpoint_for(args, fixture_path, directory, parquet)
-                        )
-                        env = dict(os.environ, TOKIO_WORKER_THREADS="4")
-                        if server_binary:
-                            env["CONNECTOR_CLICKHOUSE_URL"] = stack.enter_context(
-                                clickhouse.server(
-                                    server_binary, directory, args.broker_cpu
-                                )
-                            )
-                        command = [
-                            paths[engine],
-                            args.scenario,
-                            endpoint,
-                            str(args.rows),
-                        ]
-                        if (
-                            engine != "calcflow"
-                            or args.scenario != "file-source"
-                            and parquet
-                        ):
-                            command = [sys.executable, __file__, engine, *command]
-                        result.update(
-                            external.measure(
-                                directory,
-                                {"run": command},
-                                env,
-                                args.rows,
-                                args.engine_cpu,
-                                args.timeout,
-                            )
-                        )
-                except (
-                    RuntimeError,
-                    ValueError,
-                    KeyError,
-                    OSError,
-                    subprocess.SubprocessError,
-                ) as error:
-                    result.update(status="failed", reason=str(error))
-                result.update(
-                    version=revision if engine == "calcflow" else versions[engine],
-                    encoding=(
-                        "Parquet/Snappy input; JSONEachRow inserts"
-                        if engine == "calcflow"
-                        else "Parquet/Snappy input; RowBinary inserts"
-                    )
-                    if database
-                    else "Parquet/Snappy"
-                    if parquet
-                    else "256-byte JSON records",
-                    durability="ClickHouse MergeTree; server " + clickhouse.VERSION
-                    if database
-                    else "published Parquet parts"
-                    if args.scenario == "file-sink"
-                    else "Hummock table plus SQL extraction"
-                    if engine == "risingwave"
-                    else "stdout ID observation",
-                    delivery="finite completeness check; no recovery guarantee",
-                    engine_cpu=args.engine_cpu,
-                    fixture_cpu=args.broker_cpu,
-                    observer_cpu=args.observer_cpu,
-                    rows=args.rows,
-                )
-            results.append(result)
-            external.write_results(output, results)
+        return measure_engines(
+            args,
+            output,
+            engines,
+            scenario,
+            fixture_path,
+            parquet,
+            server_binary,
+            paths,
+            revision,
+            versions,
+        )
     finally:
         os.sched_setaffinity(0, original)
-    return external.exit_status(results)
 
 
 if __name__ == "__main__":

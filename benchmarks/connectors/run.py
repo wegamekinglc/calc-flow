@@ -51,7 +51,7 @@ def validate_resources(parser, args, engines):
         parser.error(f"resource preflight: {error}")
 
 
-def main() -> int:
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenario", choices=["matrix", *MATRIX["scenarios"]])
     parser.add_argument("--output", type=Path)
@@ -71,11 +71,10 @@ def main() -> int:
     parser.add_argument("--engine-cpu", default="16-23")
     parser.add_argument("--broker-cpu", default="0-11")
     parser.add_argument("--observer-cpu", default="12-15")
-    args = parser.parse_args()
+    return parser
 
-    if args.scenario == "matrix":
-        print(json.dumps(MATRIX, indent=2))
-        return 0
+
+def validated_engines(parser, args):
     if args.output is None:
         parser.error("--output is required")
     engines = args.engines.split(",")
@@ -85,6 +84,52 @@ def main() -> int:
         parser.error(
             "rows must be a positive multiple of 24 and window must fit the timeout"
         )
+    return engines
+
+
+def run_local(parser, args, output, engines, scenario):
+    import local
+
+    try:
+        budgets = [
+            cpu_mask(mask)
+            for mask in (args.engine_cpu, args.broker_cpu, args.observer_cpu)
+        ]
+        return local.run(args, output, engines, scenario, MATRIX["versions"], budgets)
+    except (
+        KeyError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as error:
+        parser.error(str(error))
+
+
+def blocked_results(args, output, engines, scenario):
+    results = [
+        {
+            "scenario": args.scenario,
+            "engine": engine,
+            "status": "blocked" if scenario[engine] else "unsupported",
+            "reason": scenario["blocker"]
+            if scenario[engine]
+            else "No matching connector",
+        }
+        for engine in engines
+    ]
+    (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    print(scenario["blocker"])
+    return 2
+
+
+def main() -> int:
+    parser = argument_parser()
+    args = parser.parse_args()
+    if args.scenario == "matrix":
+        print(json.dumps(MATRIX, indent=2))
+        return 0
+    engines = validated_engines(parser, args)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     scenario = MATRIX["scenarios"][args.scenario]
@@ -97,39 +142,34 @@ def main() -> int:
     if scenario.get("builtin") == "local":
         if args.window_seconds:
             parser.error("local source scenarios measure finite drain")
-        import local
-
-        try:
-            budgets = [
-                cpu_mask(mask)
-                for mask in (args.engine_cpu, args.broker_cpu, args.observer_cpu)
-            ]
-            return local.run(
-                args, output, engines, scenario, MATRIX["versions"], budgets
-            )
-        except (
-            KeyError,
-            ValueError,
-            OSError,
-            RuntimeError,
-            subprocess.SubprocessError,
-        ) as error:
-            parser.error(str(error))
+        return run_local(parser, args, output, engines, scenario)
     if scenario["blocker"]:
-        results = [
-            {
-                "scenario": args.scenario,
-                "engine": engine,
-                "status": "blocked" if scenario[engine] else "unsupported",
-                "reason": scenario["blocker"]
-                if scenario[engine]
-                else "No matching connector",
-            }
-            for engine in engines
-        ]
-        (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
-        print(scenario["blocker"])
-        return 2
+        return blocked_results(args, output, engines, scenario)
+    return run_kafka(parser, args, output, engines)
+
+
+def verify_versions(parser, env, engines):
+    versions = {
+        "kafka": [str(Path(env["KAFKA_HOME"]) / "bin/kafka-topics.sh"), "--version"],
+        **({"arroyo": [env["ARROYO_BIN"], "--version"]} if "arroyo" in engines else {}),
+        **(
+            {"risingwave": [env["RW_BIN"], "--version"]}
+            if "risingwave" in engines
+            else {}
+        ),
+    }
+    actual = {}
+    for name, command in versions.items():
+        actual[name] = subprocess.check_output(
+            command, env=env, text=True, timeout=20
+        ).strip()
+        if MATRIX["versions"][name] not in actual[name]:
+            parser.error(f"{name} version mismatch: {actual[name]}")
+    return actual
+
+
+def run_kafka(parser, args, output, engines):
+    from external import executable
 
     required = {"KAFKA_HOME", "JAVA_HOME", "CALC_FLOW_BENCH_BIN"}
     if "arroyo" in engines:
@@ -154,24 +194,9 @@ def main() -> int:
     )
     for key in required:
         env[key] = str(Path(env[key]).resolve())
-    versions = {
-        "kafka": [str(Path(env["KAFKA_HOME"]) / "bin/kafka-topics.sh"), "--version"],
-        **({"arroyo": [env["ARROYO_BIN"], "--version"]} if "arroyo" in engines else {}),
-        **(
-            {"risingwave": [env["RW_BIN"], "--version"]}
-            if "risingwave" in engines
-            else {}
-        ),
-    }
-    actual = {}
-    for name, command in versions.items():
-        actual[name] = subprocess.check_output(
-            command, env=env, text=True, timeout=20
-        ).strip()
-        if MATRIX["versions"][name] not in actual[name]:
-            parser.error(f"{name} version mismatch: {actual[name]}")
+    actual = verify_versions(parser, env, engines)
     revision = subprocess.check_output(
-        ["git", "-C", str(ASSETS), "rev-parse", "HEAD"], text=True
+        [executable("git"), "-C", str(ASSETS), "rev-parse", "HEAD"], text=True
     ).strip()
     with Path(env["CALC_FLOW_BENCH_BIN"]).open("rb") as binary:
         checksum = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -189,7 +214,7 @@ def main() -> int:
         + "\n"
     )
     return subprocess.run(
-        ["bash", str(ASSETS / "kafka.sh")], env=env, check=False
+        [executable("bash"), str(ASSETS / "kafka.sh")], env=env, check=False
     ).returncode
 
 
