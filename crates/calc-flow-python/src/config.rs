@@ -779,6 +779,27 @@ impl PyRuntime {
         Ok(PyStreamExecutionPlan::new(plan, owner))
     }
 
+    fn _compile_stream_connector_results(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        project_json: &str,
+    ) -> PyResult<PyStreamExecutionPlan> {
+        let runtime = slf.snapshot()?;
+        let plan = py
+            .detach(|| {
+                let project = calc_flow::import_project_json(project_json.as_bytes())?;
+                calc_flow::compile_stream_connector_results(
+                    &project,
+                    &runtime.providers,
+                    &runtime.udfs,
+                    &runtime.connectors,
+                )
+            })
+            .map_err(crate::error::to_py_err)?;
+        let owner = slf.into_pyobject(py)?.into_any().unbind();
+        Ok(PyStreamExecutionPlan::new(plan, owner))
+    }
+
     fn _compile_stream_graph_project(
         slf: PyRef<'_, Self>,
         py: Python<'_>,

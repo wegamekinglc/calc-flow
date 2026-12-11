@@ -767,6 +767,75 @@ see [event-window types and composition](table-engine/expressions.md#symbolic-ev
 Compiler ownership and physical sharing are described in
 [symbolic compiler design](symbolic-design.md).
 
+## Native stream connectors
+
+Use `calc_flow.io.stream_source` to bind a registered Rust connector to a
+logical table input. A source takes an exact connector identity and optional
+format identity, project-v3 options, secret references, and watermark policy.
+The table declaration supplies the required Arrow schema. Watermarks default
+to disabled. Pass the policy in the source declaration when the graph uses
+event-time progress. Every dynamic input in the same convenience stream must
+use a native connector when one does. The runtime resolves connector features
+and secret references before launch.
+
+```python
+import calc_flow as cf
+
+
+async def read_orders(path):
+    orders = cf.table_input(
+        "orders", schema=[cf.Field("quantity", "int64", nullable=False)]
+    )
+    program = cf.Program("orders", mode="stream", outputs={"selected": orders})
+    source = cf.io.stream_source(
+        "file",
+        "2.0.0",
+        format=("parquet", "1"),
+        options={"path": str(path), "format": "parquet"},
+    )
+    async with program.stream({"orders": source}) as results:
+        async for event in results:
+            print(event.name, event.table.num_rows)
+```
+
+`TableExpr.stream(source)` also accepts a native source for a single table
+input. Exiting the async context settles the owned runner, including after an
+early break. The results use the ordinary in-process Arrow sink and are
+intended for live consumption.
+
+For external publication, bind a native sink to every logical output.
+`Program.start_stream_async` takes a program with connector table inputs
+and returns an owned managed `StreamingJob`. Inspect the job's delivery
+status to see the effective guarantee for each physical output.
+
+```python
+async def write_orders(program, source, destination, state_directory):
+    sink = cf.io.stream_sink(
+        "file",
+        "2.0.0",
+        format=("parquet", "1"),
+        options={"path": str(destination), "output": "selected"},
+        delivery="exactly_once",
+    )
+    job = await program.start_stream_async(
+        {"orders": source},
+        {"selected": sink},
+        checkpoint_directory=state_directory,
+    )
+    try:
+        return await job.wait_async()
+    finally:
+        await job.cancel_async()
+```
+
+Export the same bindings with
+`Program.to_project(sources=..., sinks=..., checkpoint_directory=...)`.
+`Runtime.compile_stream_project` loads the project using its physical
+binding names. Use the reloaded plan with `StreamingRunner(plan)` to resume
+the same checkpoint lineage. For projects with static side inputs, bind
+their data on the explicit runner. See [connector identities and features](
+table-engine/connectors/README.md).
+
 ## Projects and persistence
 
 Batch `Program` declarations can use `calc_flow.io.parquet_source` for a

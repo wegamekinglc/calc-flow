@@ -57,10 +57,15 @@ Shared topics on this page:
 ## Connect Python expressions to transports
 
 Declare calculations with the root `calc_flow` expression API and exact source
-schemas. `program.to_project()` exports the native graph and input
-placeholders; complete its source/sink connector bindings, formats, watermarks,
-delivery requirements, and managed state settings before launch. Use the
-physical binding names in the graph document, not `Program.collect` aliases.
+schemas. Bind the native transports by logical program name with
+`calc_flow.io.stream_source` and `calc_flow.io.stream_sink`. Use
+`Program.stream` for live Arrow results or `Program.start_stream_async` for
+external publication with an owned job. See the
+[native stream connector API](../../python-api.md#native-stream-connectors).
+
+When editing connector projects directly, use the physical names in the
+exported graph and complete the project-v3 connector, state, and delivery
+settings before launch.
 See [project export](../../projects-guide.md#export-expressions-and-retain-the-right-names).
 
 Every connector example defines the following function, copied from

@@ -10,6 +10,7 @@ import pyarrow as pa
 
 from calc_flow._compat import TypeAliasType, dataclass
 from calc_flow._native import Batch, NativeArray, _ordered_event_time
+from calc_flow._stream_io import NativeStreamSource
 from calc_flow.compute import TableData, _arrow_table, _normalized_table_batch
 from calc_flow.runtime import (
     BoundedOutOfOrderness,
@@ -37,6 +38,7 @@ StreamInput = TypeAliasType(
     Union[
         AsyncIterable[Union[TableData, Watermark]],
         SourceBinding,
+        NativeStreamSource,
         TableData,
         Sequence[TableData],
     ],

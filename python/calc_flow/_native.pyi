@@ -498,6 +498,9 @@ class Runtime:
     def compile_stream_project(
         self, project_json: str, delivery: Mapping[str, str]
     ) -> StreamExecutionPlan: ...
+    def _compile_stream_connector_results(
+        self, project_json: str
+    ) -> StreamExecutionPlan: ...
     def _compile_stream_graph_project(
         self, project_json: str, delivery: Mapping[str, str]
     ) -> StreamExecutionPlan: ...

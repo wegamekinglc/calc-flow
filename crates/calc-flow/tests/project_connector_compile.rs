@@ -14,9 +14,10 @@ use calc_flow::{
     ConnectorKind, ConnectorRegistry, ConnectorSinkFactory, ConnectorSourceFactory,
     DeliveryCapability, DeliveryGuarantee, ManagedCheckpointRuntime, NativeWatermarkCapability,
     ProjectSpec, ProviderRegistry, ReplayCapability, ReplayPositioning, Result, SecretResolver,
-    SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema, StreamExecutionPlan,
-    StreamRequirements, StreamSink, StreamSource, StreamingRunner, TransactionSupport, UdfRegistry,
-    WatermarkSupport, compile_stream_project, compile_stream_project_graph,
+    SinkBinding, SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema,
+    StreamExecutionPlan, StreamRequirements, StreamSink, StreamSource, StreamingRunner,
+    TransactionSupport, UdfRegistry, WatermarkSupport, compile_stream_connector_results,
+    compile_stream_project, compile_stream_project_graph,
 };
 
 struct TestSource;
@@ -345,6 +346,47 @@ fn compile_test_registry() -> ConnectorRegistry {
         )
         .unwrap();
     connectors
+}
+
+#[test]
+fn stream_connector_results_preserve_project_binding_ownership() {
+    let connectors = compile_test_registry().snapshot();
+    let providers = ProviderRegistry::default();
+    let udfs = UdfRegistry::new().snapshot();
+    let project = stream_project(true);
+    let host_sinks = || {
+        BTreeMap::from([(
+            "output".into(),
+            vec![SinkBinding::ordinary("results", TestSink).unwrap()],
+        )])
+    };
+
+    assert!(compile_stream_connector_results(&project, &providers, &udfs, &connectors).is_err());
+    let managed = compile_stream_project(
+        &project,
+        &providers,
+        &udfs,
+        &connectors,
+        &StreamRequirements::default(),
+    )
+    .unwrap();
+    assert!(StreamingRunner::without_checkpoints(managed, BTreeMap::new(), host_sinks()).is_err());
+
+    let mut source_only = project;
+    source_only.sinks.clear();
+    assert!(
+        compile_stream_project(
+            &source_only,
+            &providers,
+            &udfs,
+            &connectors,
+            &StreamRequirements::default(),
+        )
+        .is_err()
+    );
+    let results =
+        compile_stream_connector_results(&source_only, &providers, &udfs, &connectors).unwrap();
+    assert!(StreamingRunner::without_checkpoints(results, BTreeMap::new(), host_sinks()).is_ok());
 }
 
 #[test]

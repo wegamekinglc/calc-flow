@@ -8,6 +8,12 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 from calc_flow._compat import dataclass
+from calc_flow._stream_io import (
+    NativeStreamSink,
+    NativeStreamSource,
+    stream_sink,
+    stream_source,
+)
 from calc_flow.symbolic.types import require_positive_int
 
 if TYPE_CHECKING:
@@ -19,7 +25,16 @@ if TYPE_CHECKING:
     from calc_flow.symbolic.program import Program
     from calc_flow.symbolic.query_analysis import PortabilityRequest
 
-__all__ = ["ParquetSink", "ParquetSource", "parquet_sink", "parquet_source"]
+__all__ = [
+    "NativeStreamSink",
+    "NativeStreamSource",
+    "ParquetSink",
+    "ParquetSource",
+    "parquet_sink",
+    "parquet_source",
+    "stream_sink",
+    "stream_source",
+]
 
 
 @dataclass(frozen=True, slots=True)
