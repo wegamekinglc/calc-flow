@@ -112,3 +112,22 @@ The two paired intervals for Decimal128 verified drain were −49.99% to
 [Fixed measurement protocol](evidence/decimal128-protocol.txt) ·
 [Raw Decimal128 report](evidence/decimal128-release.json) ·
 [Raw scalar control](evidence/scalar-decimal-release.json)
+
+The final run at `57b44a6b` included exact quoted JSON snapshot cursors and
+qualified upper-bound column references. Both profiles passed all 20 pairs.
+Verified drain medians were **101.19 ms → 54.93 ms** for Decimal128 and
+**305.91 ms → 157.17 ms** for scalar rows. The two Decimal128 paired intervals
+were −49.75% to −41.39% and −49.07% to −40.91%. The incremental build
+took 4.03 seconds. Both profiles together took 14.90 seconds.
+
+A real ClickHouse 24.12.6.70 regression confirmed that the JSON snapshot
+preserves a Decimal cursor above the floating-point precision limit even
+when the physical cursor and tie-breaker columns have swapped alias names.
+The snapshot excludes the row inserted after the captured upper bound.
+ClickHouse 24.12.6.70 also returned all 16,381 reference Decimal128 rows with
+the exact Arrow schema in both formats.
+
+[Exact cursor profile](evidence/decimal128-exact-cursor.json) ·
+[Exact cursor scalar control](evidence/scalar-exact-cursor.json) ·
+[Qualified cursor profile](evidence/decimal128-qualified-cursor.json) ·
+[Qualified cursor scalar control](evidence/scalar-qualified-cursor.json)

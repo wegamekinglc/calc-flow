@@ -771,3 +771,53 @@ async fn snapshot_preserves_exact_nullable_decimal_in_both_formats() {
     assert!(error.to_string().contains("not an exact quoted decimal"));
     execute_ch(&client, "DROP TABLE ch_decimal_exact_test").await;
 }
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn json_snapshot_pins_an_exact_decimal_cursor_upper_bound() {
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_ch(&client, "DROP TABLE IF EXISTS ch_decimal_cursor_test").await;
+    execute_ch(
+        &client,
+        "CREATE TABLE ch_decimal_cursor_test (tie_breaker Decimal(38, 6), cursor UInt64) ENGINE=Memory",
+    )
+    .await;
+    execute_ch(
+        &client,
+        "INSERT INTO ch_decimal_cursor_test VALUES ('9007199254740993.000001',1)",
+    )
+    .await;
+
+    let mut options = arrow_options("ch_decimal_cursor_test");
+    options.insert("read_format".into(), json!("json_each_row"));
+    options.insert("cursor_column".into(), json!("tie_breaker"));
+    options.insert("tie_breaker_column".into(), json!("cursor"));
+    options.insert(
+        "columns".into(),
+        json!([
+            {"name": "tie_breaker", "data_type": "decimal128(38, 6)", "nullable": false},
+            {"name": "cursor", "data_type": "uint64", "nullable": false}
+        ]),
+    );
+    let mut source =
+        calc_flow_connectors::clickhouse::ClickHouseSource::from_options(&options).unwrap();
+    source.open_with_secrets(None, &PassUrl).await.unwrap();
+    execute_ch(
+        &client,
+        "INSERT INTO ch_decimal_cursor_test VALUES ('9007199254740993.000002',2)",
+    )
+    .await;
+    let event = source.next_with_secrets(&PassUrl).await.unwrap();
+    let later = source.next_with_secrets(&PassUrl).await.unwrap();
+    execute_ch(&client, "DROP TABLE ch_decimal_cursor_test").await;
+    assert!(later.is_none(), "post-open append escaped the frozen bound");
+    let Some(calc_flow::SourceEvent::Data { batch, cursor }) = event else {
+        panic!("the captured decimal row is missing");
+    };
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(cursor.payload()["upper_cursor"], "9007199254740993.000001");
+    assert_eq!(cursor.payload()["cursor"], "9007199254740993.000001");
+}

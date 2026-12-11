@@ -534,9 +534,10 @@ impl ClickHouseSource {
     }
 
     async fn query_upper_bound(&self, url: &str) -> Result<Option<(String, String)>> {
+        let format = ChReadFormat::JsonEachRow.query_suffix(self.has_decimal_cursor());
         let sql = format!(
-            "SELECT {} AS cursor, {} AS tie_breaker FROM {} \
-             ORDER BY {} DESC, {} DESC LIMIT 1 FORMAT JSONEachRow",
+            "SELECT src.{} AS cursor, src.{} AS tie_breaker FROM {} AS src \
+             ORDER BY src.{} DESC, src.{} DESC LIMIT 1 {format}",
             self.config.cursor_column,
             self.config.tie_breaker_column,
             self.config.table,
@@ -546,10 +547,8 @@ impl ClickHouseSource {
         self.query_rows(url, &sql, &[]).await?.first().map_or_else(
             || Ok(None),
             |row| {
-                Ok(Some((
-                    required_json_cursor(row.get("cursor"), "upper cursor")?,
-                    required_json_cursor(row.get("tie_breaker"), "upper tie-breaker")?,
-                )))
+                self.cursor_pair_from_json(row, "cursor", "tie_breaker")
+                    .map(Some)
             },
         )
     }
@@ -620,7 +619,7 @@ impl ClickHouseSource {
     fn decimal_columns(&self) -> impl Iterator<Item = (&str, u8, i8)> {
         let fields = match &self.capabilities.schema {
             SourceSchema::Exact(schema) => schema.fields().as_ref(),
-            _ => &[],
+            SourceSchema::DynamicOrUnknown => &[],
         };
         fields.iter().filter_map(|field| {
             if let DataType::Decimal128(precision, scale) = *field.data_type() {
@@ -629,6 +628,11 @@ impl ClickHouseSource {
                 None
             }
         })
+    }
+
+    fn has_decimal_cursor(&self) -> bool {
+        is_decimal_type(self.cursor_type.as_deref())
+            || is_decimal_type(self.tie_breaker_type.as_deref())
     }
 
     fn build_query(&self, max_rows: u64) -> Result<(String, Vec<(String, String)>)> {
@@ -680,7 +684,7 @@ impl ClickHouseSource {
             self.config.cursor_column,
             self.config.tie_breaker_column,
             self.read_format
-                .query_suffix(self.decimal_columns().next().is_some()),
+                .query_suffix(self.has_decimal_cursor() || self.decimal_columns().next().is_some()),
         );
         Ok((sql, params))
     }
@@ -716,7 +720,11 @@ impl ClickHouseSource {
         let Some(last) = rows.last() else {
             return Ok(None);
         };
-        let cursor = self.json_cursor(last)?;
+        let cursor = self.cursor_pair_from_json(
+            last,
+            &self.config.cursor_column,
+            &self.config.tie_breaker_column,
+        )?;
         let json = rows
             .iter()
             .map(serde_json::to_string)
@@ -850,13 +858,15 @@ impl ClickHouseSource {
         Ok(batch)
     }
 
-    fn json_cursor(&self, row: &Value) -> Result<(String, String)> {
+    fn cursor_pair_from_json(
+        &self,
+        row: &Value,
+        cursor: &str,
+        tie: &str,
+    ) -> Result<(String, String)> {
         Ok((
-            required_json_cursor(row.get(self.config.cursor_column.as_str()), "cursor column")?,
-            required_json_cursor(
-                row.get(self.config.tie_breaker_column.as_str()),
-                "tie-breaker column",
-            )?,
+            checked_json_cursor(row.get(cursor), cursor, self.cursor_type.as_deref())?,
+            checked_json_cursor(row.get(tie), tie, self.tie_breaker_type.as_deref())?,
         ))
     }
 
@@ -895,6 +905,24 @@ fn decimal_text_fits(value: &str, precision: u8, scale: i8) -> bool {
         && fraction.bytes().all(|byte| byte.is_ascii_digit())
         && integer.trim_start_matches('0').len() <= usize::from(precision) - scale
         && fraction.len() <= scale
+}
+
+fn is_decimal_type(data_type: Option<&str>) -> bool {
+    data_type.is_some_and(|data_type| data_type.starts_with("Decimal"))
+}
+
+fn checked_json_cursor(
+    value: Option<&Value>,
+    field: &str,
+    data_type: Option<&str>,
+) -> Result<String> {
+    if is_decimal_type(data_type) && !matches!(value, Some(Value::String(_))) {
+        return Err(fail(
+            "cursor",
+            &format!("decimal cursor {field:?} is not quoted"),
+        ));
+    }
+    required_json_cursor(value, field)
 }
 
 /// Extracts a plain string from a JSON value without JSON quoting.

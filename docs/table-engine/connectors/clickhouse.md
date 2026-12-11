@@ -143,8 +143,9 @@ Declare an exact fixed-point payload as `decimal128(38, 6)` for a matching
 scale between zero and the precision. ArrowStream checks the physical Arrow
 type, precision and scale. JSONEachRow requests quoted decimals and rejects
 values with excess precision or scale before Arrow conversion. Nullable
-decimal columns preserve nulls. Use integer cursor columns for the ArrowStream
-profile.
+decimal columns preserve nulls. JSONEachRow also requests quoted decimal
+cursor values when capturing the snapshot upper bound and reading data pages.
+Use integer cursor columns for the ArrowStream profile.
 
 Both the HTTP response and the emitted Arrow batch obey `max_batch_bytes`.
 The IPC decoder checks the cumulative record rows against `max_batch_rows`
