@@ -225,6 +225,7 @@ fn bounded_mode(mode: Option<&str>) -> Option<bounded::Measurement> {
     match mode {
         Some("--bounded") => Some(bounded::Measurement::Raw),
         Some("--bounded-zstd") => Some(bounded::Measurement::Zstd),
+        Some("--bounded-changes") => Some(bounded::Measurement::Changes),
         _ => None,
     }
 }

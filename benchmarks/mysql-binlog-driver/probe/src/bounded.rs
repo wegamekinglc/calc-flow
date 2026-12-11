@@ -1,6 +1,8 @@
+mod changes_profile;
 mod connect;
 mod decompress;
 mod event;
+mod inner;
 mod observe;
 mod wire;
 mod zstd_profile;
@@ -14,4 +16,5 @@ pub(super) use observe::execute;
 pub(crate) enum Measurement {
     Raw,
     Zstd,
+    Changes,
 }

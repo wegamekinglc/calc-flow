@@ -50,6 +50,9 @@ The companion expansion profile independently verifies the complete decoded
 bytes and records Zstandard decode time separately from the complete replay.
 See [the raw MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md) and
 [the bounded Zstandard profile](../benchmarks/mysql-binlog-driver/bounded-zstd.md).
+The committed changes profile verifies inner row images and an XID-gated
+file position against independently observed MySQL changes.
+See [the committed changes profile](../benchmarks/mysql-binlog-driver/bounded-changes.md).
 
 ## Feature measurement scope
 

@@ -407,7 +407,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [raw, zstd]
+        profile: [raw, zstd, changes]
     env:
       CARGO_TARGET_DIR: target/mysql-binlog-benchmark
       MYSQL_FIXTURE_IMAGE: mysql@sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1
@@ -434,6 +434,8 @@ jobs:
             2>&1 | tee target/benchmark-results/mysql-bounded-binlog/collector-test.log
       - name: Start isolated MySQL with the fixture TLS identity
         shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
         run: |
           fixture_tls="$RUNNER_TEMP/calc-flow-bounded-binlog-tls"
           bash benchmarks/mysql-binlog-driver/setup-tls.sh "$fixture_tls"
@@ -451,8 +453,12 @@ jobs:
           for attempt in {1..30}; do
             if timeout 5s docker exec --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
               mysqladmin --host=127.0.0.1 --protocol=TCP --user=root ping; then
+              account="benchmarks/mysql-binlog-driver/bounded-account.mysql.txt"
+              if [[ "$PROFILE" == changes ]]; then
+                account="benchmarks/mysql-binlog-driver/bounded-changes-account.mysql.txt"
+              fi
               timeout 10s docker exec -i --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
-                mysql --user=root < benchmarks/mysql-binlog-driver/bounded-account.mysql.txt
+                mysql --user=root < "$account"
               port="$(docker inspect --format '{{(index (index .NetworkSettings.Ports "3306/tcp") 0).HostPort}}' cf-mysql-bounded-binlog)"
               printf 'CALC_FLOW_MYSQL_BINLOG_CA=%s\n' "$fixture_tls/mount/ca.pem" >> "$GITHUB_ENV"
               printf 'CALC_FLOW_MYSQL_BINLOG_TEST_URL=mysql://cf_bounded:bounded-fixture@127.0.0.1:%s/calcflow?prefer_socket=false\n' "$port" >> "$GITHUB_ENV"

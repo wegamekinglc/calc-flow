@@ -1,0 +1,3 @@
+CREATE USER 'cf_bounded'@'%' IDENTIFIED WITH caching_sha2_password BY 'bounded-fixture' REQUIRE SSL;
+GRANT CREATE, DROP, INSERT, SELECT, UPDATE, DELETE ON calcflow.calc_flow_bounded_binlog_probe TO 'cf_bounded'@'%';
+GRANT REPLICATION SLAVE, REPLICATION CLIENT, SESSION_VARIABLES_ADMIN ON *.* TO 'cf_bounded'@'%';

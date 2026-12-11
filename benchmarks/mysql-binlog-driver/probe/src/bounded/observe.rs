@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{
-    DECODED_LIMIT, Measurement, RAW_LIMIT,
+    DECODED_LIMIT, Measurement, RAW_LIMIT, changes_profile,
     connect::{self, Connection},
+    decompress,
     event::{self, Frame},
     zstd_profile::{self, Expansion},
 };
@@ -48,8 +49,16 @@ async fn run_fixture(
     writer: &mut Conn,
     mode: Measurement,
 ) -> Outcome<Value> {
-    writer.query_drop(format!("CREATE TABLE {TABLE} (id BIGINT UNSIGNED PRIMARY KEY, payload TEXT NOT NULL) ENGINE=InnoDB")).await?;
-    let checked = profile(opts, oracle, config, writer, mode).await;
+    let before_ddl = if mode == Measurement::Changes {
+        Some(cut(writer).await?)
+    } else {
+        None
+    };
+    writer.query_drop(format!("CREATE TABLE {TABLE} (id BIGINT UNSIGNED PRIMARY KEY, payload TEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")).await?;
+    let checked = match before_ddl {
+        Some(cut) => changes_profile::profile(opts, oracle, config, writer, cut).await,
+        None => profile(opts, oracle, config, writer, mode).await,
+    };
     let cleanup = writer.query_drop(format!("DROP TABLE {TABLE}")).await;
     let proofs = checked?;
     cleanup?;
@@ -300,7 +309,7 @@ async fn sample(
     )
 }
 
-async fn measure(
+pub(super) async fn measure(
     opts: &Opts,
     tls: &Arc<ClientConfig>,
     cut: &Position,
@@ -313,11 +322,12 @@ async fn measure(
     Ok((observed, begin.elapsed().as_nanos(), connection.auth))
 }
 
-struct Observation {
+pub(super) struct Observation {
     wire_bytes: usize,
     decoded_bytes: u64,
-    end: u32,
-    over_limit: bool,
+    pub(super) end: u32,
+    pub(super) over_limit: bool,
+    pub(super) inner: Option<Vec<u8>>,
     payload_crc32: Option<u32>,
     expansion: Option<Expansion>,
 }
@@ -390,6 +400,16 @@ fn inspect(frame: Frame<'_>, mode: Measurement) -> Outcome<Observation> {
         decoded_bytes: payload.decoded,
         end: frame.end,
         over_limit,
+        inner: if !over_limit && mode == Measurement::Changes {
+            Some(decompress::decode(
+                payload.raw,
+                payload.decoded,
+                usize::try_from(DECODED_LIMIT)?,
+                zstd_profile::MAX_WINDOW_LOG,
+            )?)
+        } else {
+            None
+        },
         payload_crc32: (!over_limit).then(|| crc32fast::hash(payload.raw)),
         expansion: (!over_limit && mode == Measurement::Zstd)
             .then(|| zstd_profile::expand(&payload))
@@ -429,7 +449,7 @@ fn check_fde(fde: Frame<'_>) -> Outcome<()> {
     )
 }
 
-async fn idle_cancel(
+pub(super) async fn idle_cancel(
     opts: &Opts,
     tls: &Arc<ClientConfig>,
     writer: &mut Conn,
