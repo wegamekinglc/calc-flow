@@ -12,7 +12,7 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
-file = ["dep:parquet"]
+file = ["dep:parquet", "dep:sha2"]
 kafka = [
     "dep:hex",
     "dep:prost",
