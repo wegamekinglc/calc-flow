@@ -4,10 +4,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use calc_flow::{
-    Batch, BatchMetadata, ConnectorDescriptor, ConnectorFactories, ConnectorRegistry,
-    ConnectorSourceFactory, Cursor, JsonMap, NativeWatermarkCapability, ProjectSourceBinding,
-    ReplayCapability, ReplayPositioning, Result, SecretResolver, SourceBoundedness,
-    SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema, StreamSource,
+    Batch, BatchMetadata, ConnectorDescriptor, ConnectorFactories, ConnectorKind,
+    ConnectorRegistry, ConnectorSourceFactory, Cursor, JsonMap, NativeWatermarkCapability,
+    ProjectSourceBinding, ReplayCapability, ReplayPositioning, Result, SecretResolver,
+    SourceBoundedness, SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema,
+    StreamSource, TransactionSupport,
 };
 use futures_util::StreamExt;
 use parquet::arrow::{
@@ -23,10 +24,20 @@ use cursor::{Object, Position};
 
 pub(crate) fn register(registry: &mut ConnectorRegistry) -> Result<()> {
     let mut descriptor = S3ParquetSourceFactory::new().0;
+    descriptor.kind = ConnectorKind::Both;
     descriptor.capabilities.replay = ReplayCapability::ReplayableExact;
+    descriptor.capabilities.transaction = TransactionSupport::PreCommitCommit;
+    descriptor.config_schema.extend(
+        super::sink::OPTIONS
+            .into_iter()
+            .map(|(name, kind)| (name.into(), kind.into())),
+    );
     registry.register_connector(
         descriptor.clone(),
-        ConnectorFactories::source_only(Arc::new(Factory(descriptor))),
+        ConnectorFactories::both(
+            Arc::new(Factory(descriptor.clone())),
+            Arc::new(super::sink::Factory(descriptor)),
+        ),
     )
 }
 

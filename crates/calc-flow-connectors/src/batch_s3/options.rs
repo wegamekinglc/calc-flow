@@ -5,7 +5,7 @@ use calc_flow::{
     JsonMap, ProjectSourceBinding, Result, SecretReference, SecretResolver, SecretResolverKind,
 };
 use object_store::RetryConfig;
-use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path;
 use url::{Host, Url};
 
@@ -36,9 +36,13 @@ pub(super) struct Options {
 }
 
 pub(super) struct Locator {
-    bucket: String,
+    origin: Origin,
     pub(super) key: Path,
     pub(super) version: String,
+}
+
+pub(super) struct Origin {
+    bucket: String,
     region: String,
     endpoint: Option<Url>,
 }
@@ -105,20 +109,41 @@ fn validate_schema(binding: &ProjectSourceBinding) -> Result<()> {
 
 impl Locator {
     fn parse(options: &JsonMap) -> Result<Self> {
+        Ok(Self {
+            origin: Origin::parse(options)?,
+            key: key(options)?,
+            version: version(options)?.into(),
+        })
+    }
+
+    pub(super) fn origin(&self) -> (&str, &str, Option<&str>) {
+        self.origin.identity()
+    }
+
+    pub(super) fn client(
+        &self,
+        binding: &ProjectSourceBinding,
+        secrets: &dyn SecretResolver,
+    ) -> Result<AmazonS3> {
+        self.origin
+            .client(secrets, binding.secrets.contains_key(SESSION_TOKEN))
+    }
+}
+
+impl Origin {
+    pub(super) fn parse(options: &JsonMap) -> Result<Self> {
         let endpoint = options
             .get("endpoint")
             .map(|_| endpoint(options))
             .transpose()?;
         Ok(Self {
             bucket: bucket(options)?.into(),
-            key: key(options)?,
-            version: version(options)?.into(),
             endpoint,
             region: region(options)?.into(),
         })
     }
 
-    pub(super) fn origin(&self) -> (&str, &str, Option<&str>) {
+    pub(super) fn identity(&self) -> (&str, &str, Option<&str>) {
         (
             &self.bucket,
             &self.region,
@@ -128,8 +153,8 @@ impl Locator {
 
     pub(super) fn client(
         &self,
-        binding: &ProjectSourceBinding,
         secrets: &dyn SecretResolver,
+        session_token: bool,
     ) -> Result<AmazonS3> {
         let [access, secret] = REQUIRED_SECRETS;
         let allow_http = self
@@ -147,8 +172,9 @@ impl Locator {
                 ..RetryConfig::default()
             })
             .with_http_connector(PinnedHttp::new(allow_http)?)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_allow_http(allow_http);
-        if binding.secrets.contains_key(SESSION_TOKEN) {
+        if session_token {
             builder = builder.with_token(credential(secrets, SESSION_TOKEN)?);
         }
         if let Some(endpoint) = &self.endpoint {

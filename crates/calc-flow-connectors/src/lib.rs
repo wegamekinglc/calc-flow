@@ -352,7 +352,7 @@ pub fn register_format_codecs(registry: &mut ConnectorRegistry) -> Result<()> {
 /// Registers the built-in file connectors and their format codecs into
 /// one trusted registry (feature `file`).
 ///
-/// With the `s3` feature, this also registers the finite and streaming S3 Parquet sources.
+/// With the `s3` feature, this also registers S3 Parquet sources and a transactional sink.
 /// An occupied S3 source slot fails before the file and format registrations.
 ///
 /// # Errors

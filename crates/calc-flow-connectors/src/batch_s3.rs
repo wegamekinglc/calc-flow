@@ -2,6 +2,7 @@
 
 mod options;
 mod range;
+mod sink;
 mod stream;
 pub(crate) use stream::register as register_stream;
 mod transport;

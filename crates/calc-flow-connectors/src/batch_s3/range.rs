@@ -119,7 +119,7 @@ impl VersionedReader {
     }
 }
 
-fn strong_etag(value: &str) -> bool {
+pub(super) fn strong_etag(value: &str) -> bool {
     value
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
@@ -145,7 +145,7 @@ fn bounded_length(range: &Range<u64>, file_length: u64, byte_limit: usize) -> Re
         })
 }
 
-async fn take_exact(result: GetResult, expected: usize) -> Result<Bytes> {
+pub(super) async fn take_exact(result: GetResult, expected: usize) -> Result<Bytes> {
     let mut output = BytesMut::with_capacity(expected);
     let mut stream = result.into_stream();
     while let Some(chunk) = stream.next().await {
@@ -164,7 +164,10 @@ async fn take_exact(result: GetResult, expected: usize) -> Result<Bytes> {
     Ok(output.freeze())
 }
 
-fn store_error(operation: &str, error: &object_store::Error) -> calc_flow::CalcFlowError {
+pub(super) fn store_error(
+    operation: &str,
+    error: &object_store::Error,
+) -> calc_flow::CalcFlowError {
     let detail = match error {
         object_store::Error::NotFound { .. } => "requested S3 object version does not exist",
         object_store::Error::PermissionDenied { .. }
