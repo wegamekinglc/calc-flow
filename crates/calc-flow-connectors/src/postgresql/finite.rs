@@ -1,4 +1,4 @@
-//! A bounded, repeatable-read PostgreSQL cursor owned by a finite plan run.
+//! A bounded, repeatable-read `PostgreSQL` cursor owned by a finite plan run.
 
 use std::sync::{Arc, Mutex};
 
