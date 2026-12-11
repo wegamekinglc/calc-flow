@@ -8,6 +8,22 @@ same Rust executable, the same Parquet fixture, and the same atomic writer.
 The control requests all columns and row groups from the source provider and
 lets DataFusion apply the projection and filters after that scan.
 
+## Scheduled collection
+
+The [complete benchmark workflow](../../../.github/workflows/benchmark-suite.yml)
+runs both Batch Parquet profiles at 06:00 and 18:00 Asia/Shanghai. Each uses a
+separate Linux runner, the shared hash-locked observer dependencies and
+disjoint engine and observer CPU IDs. The native profile compares pushdown
+and full scan using the same optimized binary. The Python profile measures
+the public API using the installed candidate release wheel. The workflow
+verifies the wheel's exact revision and the imported native module hash.
+
+The `benchmark-batch-parquet-native-*` and `benchmark-batch-parquet-python-*`
+artifacts retain raw timings, per-process logs, usage, output-verification
+evidence and provenance for 30 days. Each job also publishes its medians in
+the run summary. The scheduled suite's revision-comparison gate continues to
+consume its existing shard artifacts.
+
 ## Reproduce on Linux
 
 Run from the repository root with Rust 1.95, Python 3.12 or later, GNU time,

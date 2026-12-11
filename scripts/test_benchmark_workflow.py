@@ -520,6 +520,34 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
 
+    def test_batch_parquet_profiles_are_measured_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  batch-parquet:\n", suite)
+        connector = suite.split("  batch-parquet:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: [prepare, build]", connector)
+        self.assertIn("profile: [native, python]", connector)
+        self.assertIn("fail-fast: false", connector)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", connector)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", connector)
+        self.assertIn("--example batch_parquet_benchmark", connector)
+        self.assertIn("benchmark-release-candidate-${{ github.run_id }}", connector)
+        self.assertIn("load_release", connector)
+        self.assertIn("sha256_file(Path(_native.__file__))", connector)
+        self.assertIn("--binary target/", connector)
+        self.assertIn("--python target/benchmark-venv/bin/python", connector)
+        self.assertIn("os.sched_getaffinity(0)", connector)
+        self.assertIn('taskset -c "$CONNECTOR_OBSERVER_CPU"', connector)
+        self.assertIn('--cpus "$CONNECTOR_ENGINE_CPU"', connector)
+        self.assertIn("if: always()", connector)
+        self.assertIn("benchmark-batch-parquet-${{ matrix.profile }}-", connector)
+        for suffix in ("json", "log", "csv"):
+            self.assertIn(f"target/connector-benchmark/**/*.{suffix}", connector)
+        summary = suite.split("  summary:\n", 1)[1]
+        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
+
     def test_large_shard_budgets_cover_complete_measurements(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
