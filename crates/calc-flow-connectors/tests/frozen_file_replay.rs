@@ -151,12 +151,19 @@ fn file_source(path: &Path, max_batch_rows: usize, parquet_groups: bool) -> Froz
     let options = BTreeMap::from([
         ("path".into(), json!(path)),
         ("format".into(), json!(format)),
-        ("parquet_row_group_replay".into(), json!(parquet_groups)),
         ("schema".into(), json!(file_schema())),
         ("max_batch_rows".into(), json!(max_batch_rows)),
         ("max_batch_bytes".into(), json!(1024 * 1024)),
     ]);
-    FrozenFileSource::new(FileSourceConfig::from_options(&options).unwrap()).unwrap()
+    let config = FileSourceConfig::from_options(&options).unwrap();
+    if parquet_groups {
+        return FrozenFileSource::with_parquet_row_group_replay(
+            config,
+            calc_flow::SourceHistoryLimits::default(),
+        )
+        .unwrap();
+    }
+    FrozenFileSource::new(config).unwrap()
 }
 
 fn plan_with_projection(

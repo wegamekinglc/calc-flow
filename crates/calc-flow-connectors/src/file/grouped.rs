@@ -5,7 +5,9 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use calc_flow::{Batch, Cursor, DecodeBounds, Result, SourceEvent, SourceHistoryBytes};
+use calc_flow::{
+    Batch, CancellationToken, Cursor, DecodeBounds, Result, SourceEvent, SourceHistoryBytes,
+};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
     ParquetRecordBatchReaderBuilder,
@@ -16,8 +18,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
-use super::{FileSource, frozen, relabel};
+use super::{FileSource, discover_files, frozen, relabel};
 use crate::arrow_schema::bounded_table_batch;
+
+#[cfg(test)]
+mod tests;
 
 const CURSOR_VERSION: u64 = 2;
 
@@ -27,9 +32,18 @@ pub(super) const LEGACY_MIGRATION: &str = "legacy Parquet cursor cannot open in 
 pub(super) struct Scan {
     snapshot: Option<Snapshot>,
     reader: Mutex<Option<Reader>>,
+    capture: Option<CaptureTask>,
+    inspect: Option<InspectTask>,
     pending: Option<DecodeTask>,
+    cancellation: Option<CancellationToken>,
+    #[cfg(test)]
+    snapshot_gate: Option<tests::Gate>,
+    #[cfg(test)]
+    reader_gate: Option<tests::Gate>,
 }
 
+type CaptureTask = JoinHandle<Result<(Vec<PathBuf>, Snapshot)>>;
+type InspectTask = JoinHandle<Result<Reader>>;
 type DecodeTask = JoinHandle<Result<(Reader, Option<Batch>)>>;
 
 impl Scan {
@@ -38,6 +52,24 @@ impl Scan {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+async fn worker_result<T>(
+    task: &mut Option<JoinHandle<Result<T>>>,
+    operation: &str,
+    path: &Path,
+) -> Result<T> {
+    let result = task.as_mut().expect("Parquet work was started").await;
+    *task = None;
+    result.map_err(|error| FileSource::fail(operation, path, &error.to_string()))?
+}
+
+async fn stop_worker<T>(task: &mut Option<JoinHandle<Result<T>>>) {
+    if let Some(pending) = task.as_mut() {
+        pending.abort();
+        let _ = pending.await;
+    }
+    *task = None;
 }
 
 struct Snapshot {
@@ -63,10 +95,13 @@ impl FileSource {
     }
 
     pub(super) async fn close_parquet_groups(&mut self) {
-        let scan = std::mem::take(&mut self.scan);
-        if let Some(pending) = scan.pending {
-            let _ = pending.await;
+        if let Some(cancellation) = &self.scan.cancellation {
+            cancellation.cancel();
         }
+        stop_worker(&mut self.scan.capture).await;
+        stop_worker(&mut self.scan.inspect).await;
+        stop_worker(&mut self.scan.pending).await;
+        self.scan = Scan::default();
     }
 
     async fn restore_parquet_groups(&mut self, cursor: &Cursor, position: Position) -> Result<()> {
@@ -166,37 +201,62 @@ impl FileSource {
                 local: None,
             });
         }
-        let files = self.files.clone();
+        self.capture_parquet_snapshot(signature).await
+    }
+
+    async fn capture_parquet_snapshot(&mut self, signature: Vec<u8>) -> Result<Snapshot> {
+        let config = &self.config;
+        let path = config.path.clone();
         let ceiling = config.max_file_bytes;
-        let result =
-            tokio::task::spawn_blocking(move || local_snapshot(files, &signature, ceiling)).await;
-        result.map_err(|error| Self::fail("open", &self.config.path, &error.to_string()))?
+        let cancellation = CancellationToken::new();
+        self.scan.cancellation = Some(cancellation.clone());
+        #[cfg(test)]
+        let gate = self.scan.snapshot_gate.take();
+        self.scan.capture = Some(tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            tests::hold(gate);
+            let files = discover_files(&path, "parquet")?;
+            let snapshot = local_snapshot(&files, &signature, ceiling, &cancellation)?;
+            Ok((files, snapshot))
+        }));
+        let result = worker_result(&mut self.scan.capture, "open", &config.path).await;
+        self.scan.cancellation = None;
+        let (files, snapshot) = result?;
+        self.files = files;
+        Ok(snapshot)
     }
 
     async fn parquet_reader(&mut self, index: usize, path: &Path, row: u64) -> Result<Reader> {
-        let input = if let Some(history) = &self.history {
+        if self.scan.inspect.is_none() {
+            let input = self.parquet_input(index, path).await?;
+            let schema = self.config.schema.clone();
+            let ceiling = self.config.max_file_bytes;
+            let bounds = self.config.bounds()?;
+            let path = path.to_path_buf();
+            #[cfg(test)]
+            let gate = self.scan.reader_gate.take();
+            self.scan.inspect = Some(tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                tests::hold(gate);
+                Reader::open(input, &path, &schema, ceiling, bounds, row)
+            }));
+        }
+        worker_result(&mut self.scan.inspect, "read", path).await
+    }
+
+    async fn parquet_input(&mut self, index: usize, path: &Path) -> Result<ReaderInput> {
+        if let Some(history) = &self.history {
             let raw = history.load(&frozen::segment_id(index)).await?;
-            ReaderInput::Archived(Bytes::from_owner(ArchivedBytes(raw)))
-        } else {
-            let stamp = self
-                .scan
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.local.as_ref())
-                .and_then(|stamps| stamps.get(index))
-                .ok_or_else(|| Self::fail("read", path, "missing Parquet snapshot metadata"))?;
-            ReaderInput::Local(stamp.clone())
-        };
-        let schema = self.config.schema.clone();
-        let ceiling = self.config.max_file_bytes;
-        let bounds = self.config.bounds()?;
-        let path = path.to_path_buf();
-        let detail = path.clone();
-        tokio::task::spawn_blocking(move || {
-            Reader::open(input, &path, &schema, ceiling, bounds, row)
-        })
-        .await
-        .map_err(|error| Self::fail("read", &detail, &error.to_string()))?
+            return Ok(ReaderInput::Archived(Bytes::from_owner(ArchivedBytes(raw))));
+        }
+        let stamp = self
+            .scan
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.local.as_ref())
+            .and_then(|stamps| stamps.get(index))
+            .ok_or_else(|| Self::fail("read", path, "missing Parquet snapshot metadata"))?;
+        Ok(ReaderInput::Local(stamp.clone()))
     }
 
     pub(super) async fn next_parquet_groups(&mut self) -> Result<Option<SourceEvent>> {
@@ -229,14 +289,7 @@ impl FileSource {
                 Ok((reader, batch))
             }));
         }
-        let result = self
-            .scan
-            .pending
-            .as_mut()
-            .expect("Parquet decode has started")
-            .await;
-        self.scan.pending = None;
-        result.map_err(|error| Self::fail("read", path, &error.to_string()))?
+        worker_result(&mut self.scan.pending, "read", path).await
     }
 
     fn publish_parquet_group(
@@ -294,36 +347,74 @@ impl SnapshotDigest {
     }
 }
 
-fn local_snapshot(paths: Vec<PathBuf>, signature: &[u8], ceiling: u64) -> Result<Snapshot> {
+fn local_snapshot(
+    paths: &[PathBuf],
+    signature: &[u8],
+    ceiling: u64,
+    cancellation: &CancellationToken,
+) -> Result<Snapshot> {
     let mut digest = SnapshotDigest::new(signature, b"local");
     let mut stamps = Vec::with_capacity(paths.len());
     for path in paths {
-        let fail = |error: io::Error| FileSource::fail("open", &path, &error.to_string());
-        let stamp = Stamp::at(&path).map_err(fail)?;
-        if stamp.length > ceiling {
-            return Err(FileSource::fail(
-                "open",
-                &path,
-                &format!("payload exceeds the {ceiling} byte file ceiling"),
-            ));
-        }
-        let mut reader = stamp.open(&path).map_err(fail)?.take(stamp.length);
-        let mut hash = Sha256::new();
-        let copied = io::copy(&mut reader, &mut hash).map_err(fail)?;
-        if copied != stamp.length || Stamp::at(&path).map_err(fail)? != stamp {
-            return Err(FileSource::fail(
-                "open",
-                &path,
-                "Parquet input changed while hashing",
-            ));
-        }
-        digest.file(&path, &hash.finalize())?;
+        let (stamp, hash) = hash_local_file(path, ceiling, cancellation)?;
+        digest.file(path, &hash)?;
         stamps.push(stamp);
     }
     Ok(Snapshot {
         digest: digest.finish(),
         local: Some(stamps),
     })
+}
+
+fn hash_local_file(
+    path: &Path,
+    ceiling: u64,
+    cancellation: &CancellationToken,
+) -> Result<(Stamp, [u8; 32])> {
+    let fail = |error: io::Error| FileSource::fail("open", path, &error.to_string());
+    let stamp = Stamp::at(path).map_err(fail)?;
+    if stamp.length > ceiling {
+        return Err(FileSource::fail(
+            "open",
+            path,
+            &format!("payload exceeds the {ceiling} byte file ceiling"),
+        ));
+    }
+    let hash = hash_contents(path, &stamp, cancellation)?;
+    Ok((stamp, hash))
+}
+
+fn hash_contents(path: &Path, stamp: &Stamp, cancellation: &CancellationToken) -> Result<[u8; 32]> {
+    let fail = |error: io::Error| FileSource::fail("open", path, &error.to_string());
+    let input = stamp.open(path).map_err(fail)?.take(stamp.length);
+    let mut input = SnapshotReader {
+        input,
+        cancellation,
+    };
+    let mut hash = Sha256::new();
+    let copied = io::copy(&mut input, &mut hash).map_err(fail)?;
+    if copied != stamp.length || &Stamp::at(path).map_err(fail)? != stamp {
+        return Err(FileSource::fail(
+            "open",
+            path,
+            "Parquet input changed while hashing",
+        ));
+    }
+    Ok(hash.finalize().into())
+}
+
+struct SnapshotReader<'a, R> {
+    input: R,
+    cancellation: &'a CancellationToken,
+}
+
+impl<R: Read> Read for SnapshotReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancellation.is_cancelled() {
+            return Err(io::Error::other("Parquet snapshot capture cancelled"));
+        }
+        self.input.read(buffer)
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -387,6 +478,20 @@ impl AsRef<[u8]> for ArchivedBytes {
 enum ReaderInput {
     Local(Stamp),
     Archived(Bytes),
+}
+
+impl ReaderInput {
+    fn open(self, path: &Path) -> Result<(Input, Option<Stamp>)> {
+        match self {
+            Self::Local(stamp) => {
+                let file = stamp
+                    .open(path)
+                    .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
+                Ok((Input::Local(file, stamp.length), Some(stamp)))
+            }
+            Self::Archived(bytes) => Ok((Input::Archived(bytes), None)),
+        }
+    }
 }
 
 enum Input {
@@ -530,15 +635,7 @@ impl Reader {
         bounds: DecodeBounds,
         row: u64,
     ) -> Result<Self> {
-        let (input, local) = match source {
-            ReaderInput::Local(stamp) => {
-                let file = stamp
-                    .open(path)
-                    .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
-                (Input::Local(file, stamp.length), Some(stamp))
-            }
-            ReaderInput::Archived(bytes) => (Input::Archived(bytes), None),
-        };
+        let (input, local) = source.open(path)?;
         let metadata = ArrowReaderMetadata::load(&input, ArrowReaderOptions::default())
             .map_err(|error| FileSource::fail("read", path, &error.to_string()))?;
         let identity = crate::parquet::identity(crate::parquet::IDENTITY_VERSION)?;

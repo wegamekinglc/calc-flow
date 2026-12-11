@@ -214,7 +214,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        FileSourceConfig::from_options(options).map(drop)
+        FileSource::from_options(options).map(drop)
     }
 
     async fn open(
@@ -222,8 +222,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = FileSourceConfig::from_options(options)?;
-        Ok(Box::new(FileSource::new(config)?))
+        Ok(Box::new(FileSource::from_options(options)?))
     }
 }
 

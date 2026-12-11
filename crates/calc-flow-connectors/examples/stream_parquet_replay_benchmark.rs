@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use calc_flow::{Batch, Cursor, JsonMap, SourceEvent, StreamSource};
-use calc_flow_connectors::{FileSource, FileSourceConfig};
+use calc_flow_connectors::FileSource;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use serde_json::json;
@@ -26,7 +26,7 @@ fn source(input: &Path) -> BenchResult<FileSource> {
         ("max_batch_rows".into(), json!(1024)),
         ("max_batch_bytes".into(), json!(8 * 1024 * 1024)),
     ]);
-    Ok(FileSource::new(FileSourceConfig::from_options(&options)?)?)
+    Ok(FileSource::from_options(&options)?)
 }
 
 async fn save_cut(input: &Path, path: &Path) -> BenchResult<()> {
@@ -102,10 +102,7 @@ impl Run {
             return save_cut(&self.input, &self.cut).await;
         }
         let initial_reads = read_chars()?;
-        let mut source = source(&self.input)?;
-        open(&mut source, &self.arm, load_cut(&self.cut)?).await?;
-        let events = self.drain(&mut source).await?;
-        source.close().await?;
+        let events = self.replay().await?;
         let summary = json!({
             "batches": events,
             "read_chars": read_chars()?.saturating_sub(initial_reads),
@@ -114,13 +111,16 @@ impl Run {
         Ok(())
     }
 
+    async fn replay(&self) -> BenchResult<u64> {
+        let mut source = source(&self.input)?;
+        open(&mut source, &self.arm, load_cut(&self.cut)?).await?;
+        let events = self.drain(&mut source).await?;
+        source.close().await?;
+        Ok(events)
+    }
+
     async fn drain(&self, source: &mut FileSource) -> BenchResult<u64> {
-        let first = next_batch(source)
-            .await?
-            .ok_or("fixture produced no suffix records")?;
-        let mut writer = output_writer(&self.destination, &first)?;
-        std::fs::write(&self.first, first.num_rows().to_string())?;
-        write_batch(&mut writer, &first)?;
+        let mut writer = self.start_output(source).await?;
         let mut events = 1;
         while let Some(batch) = next_batch(source).await? {
             write_batch(&mut writer, &batch)?;
@@ -128,6 +128,19 @@ impl Run {
         }
         writer.close()?;
         Ok(events)
+    }
+
+    async fn start_output(
+        &self,
+        source: &mut FileSource,
+    ) -> BenchResult<ArrowWriter<std::fs::File>> {
+        let first = next_batch(source)
+            .await?
+            .ok_or("fixture produced no suffix records")?;
+        let mut writer = output_writer(&self.destination, &first)?;
+        std::fs::write(&self.first, first.num_rows().to_string())?;
+        write_batch(&mut writer, &first)?;
+        Ok(writer)
     }
 }
 

@@ -63,3 +63,17 @@ test separately verifies checkpoint recovery from archived bytes.
 [Source hashes](evidence/source-sha256.json) ·
 [Host topology](evidence/host-cpu.json) ·
 [Saved cursor](evidence/cut.json)
+
+The repeat after the cancellation fix used the same forty observations,
+fixture, saved cursor, and CPU affinity. The saved cursor matched byte for
+byte. On this shared machine, the verified-drain medians were 109.32 ms
+for sequential replay and 48.78 ms for row-group seek. Paired changes were
+−43.31% and −51.43%, with intervals [−82.64%, −22.47%] and
+[−83.05%, −24.12%]. The shared host was busier in this repeat. The paired
+measurements characterize the two arms within each run. All 286,720 suffix
+rows independently verified, and worker read requests were identical to
+the respective first-run arms. The repeat took 8.00 seconds, with a
+25.00-second cached optimized build outside the measurement budget.
+
+[Repeat raw paired measurements](evidence/reviewed-release.json) ·
+[Repeat source hashes](evidence/reviewed-source-sha256.json)

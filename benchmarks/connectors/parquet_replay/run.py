@@ -185,8 +185,11 @@ def run_once(measurement: Measurement, arm: str, label: str) -> dict:
     with (
         stdout_file.open("w", encoding="utf-8") as stdout,
         (case / "stderr.log").open("w", encoding="utf-8") as stderr,
-        subprocess.Popen(  # nosec B603
-            argv, stdout=stdout, stderr=stderr, start_new_session=True
+        subprocess.Popen(  # nosec B603  # nosemgrep
+            argv,  # nosemgrep: dangerous-subprocess-use-tainted-env-args
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
         ) as worker,
     ):
         visible = finish_process(worker, first, started, deadline)
@@ -241,17 +244,19 @@ def summarize(rounds: list[list[dict]]) -> dict:
         )
         for round_ in rounds
     ]
-    if all(interval["high"] < 0 for interval in intervals):
-        conclusion = "seek faster"
-    elif all(interval["low"] > 0 for interval in intervals):
-        conclusion = "seek slower"
-    else:
-        conclusion = "inconclusive"
     return {
-        "verdict": conclusion,
+        "verdict": verdict(intervals),
         "paired_drain_round_intervals": intervals,
         "medians": {arm: medians(rounds, arm) for arm in ("linear", "seek")},
     }
+
+
+def verdict(intervals: list[dict]) -> str:
+    if all(interval["high"] < 0 for interval in intervals):
+        return "seek faster"
+    if all(interval["low"] > 0 for interval in intervals):
+        return "seek slower"
+    return "inconclusive"
 
 
 def medians(rounds: list[list[dict]], arm: str) -> dict:

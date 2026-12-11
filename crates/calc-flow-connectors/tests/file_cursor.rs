@@ -286,7 +286,7 @@ fn row_group_replay(path: &Path) -> FileSource {
         ("parquet_row_group_replay".into(), json!(true)),
         ("max_batch_rows".into(), json!(2)),
     ]);
-    FileSource::new(FileSourceConfig::from_options(&options).unwrap()).unwrap()
+    FileSource::from_options(&options).unwrap()
 }
 
 #[tokio::test]
@@ -367,10 +367,12 @@ async fn parquet_group_replay_rejects_modified_cursor_and_enforces_byte_limits()
         ]);
         FileSourceConfig::from_options(&options).unwrap()
     };
-    let mut small_file = FileSource::new(config("max_file_bytes", 4)).unwrap();
+    let mut small_file =
+        FileSource::new_with_parquet_row_group_replay(config("max_file_bytes", 4)).unwrap();
     let error = small_file.open(None).await.unwrap_err();
     assert!(error.to_string().contains("byte file ceiling"));
-    let mut small_batch = FileSource::new(config("max_batch_bytes", 8)).unwrap();
+    let mut small_batch =
+        FileSource::new_with_parquet_row_group_replay(config("max_batch_bytes", 8)).unwrap();
     small_batch.open(None).await.unwrap();
     let error = small_batch.next().await.unwrap_err();
     assert!(error.to_string().contains("exceed the 8 byte limit"));

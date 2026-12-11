@@ -48,8 +48,6 @@ pub enum FileFormat {
     JsonLines,
     /// Parquet columnar files.
     Parquet,
-    /// Parquet with bounded streaming decode and row-group replay cursors.
-    ParquetRowGroups,
 }
 
 impl FileFormat {
@@ -75,7 +73,7 @@ impl FileFormat {
         match self {
             Self::Csv { .. } => "csv",
             Self::JsonLines => "json",
-            Self::Parquet | Self::ParquetRowGroups => "parquet",
+            Self::Parquet => "parquet",
         }
     }
 
@@ -96,9 +94,7 @@ impl FileFormat {
                 let batches = codec.decode_records(bytes, bounds, schema)?;
                 Ok((codec.identity(), batches))
             }
-            Self::JsonLines | Self::ParquetRowGroups => {
-                unreachable!("bounded scanners decode outside the whole-file path")
-            }
+            Self::JsonLines => unreachable!("json advances through the line cache"),
         }
     }
 }
@@ -126,14 +122,19 @@ impl FileSourceConfig {
     /// # Errors
     ///
     /// Option-key admission against the registered descriptor happens in
-    /// the core registry; this parser validates the values it reads.
+    /// the core registry; this parser validates the values it reads. Use
+    /// [`FileSource::from_options`] to construct a source from complete
+    /// project options, including optional Parquet row-group replay.
     ///
     /// Returns [`calc_flow::CalcFlowError::InvalidArgument`] naming the
     /// offending option for a missing path or format, a path containing
     /// `..` traversal, or a non-positive bound.
     pub fn from_options(options: &calc_flow::JsonMap) -> Result<Self> {
         let path = parse_path(options)?;
-        let format = parse_format(options)?;
+        let format = FileFormat::parse(
+            required_str(options, "format")?,
+            bool_option(options, "header")?.unwrap_or(true),
+        )?;
         let (max_batch_rows, max_batch_bytes, max_file_bytes) = parse_bounds(options)?;
         Ok(Self {
             path,
@@ -150,16 +151,9 @@ impl FileSourceConfig {
     }
 }
 
-fn parse_format(options: &calc_flow::JsonMap) -> Result<FileFormat> {
-    let format = FileFormat::parse(
-        required_str(options, "format")?,
-        bool_option(options, "header")?.unwrap_or(true),
-    )?;
-    if !bool_option(options, "parquet_row_group_replay")?.unwrap_or(false) {
-        return Ok(format);
-    }
-    if matches!(format, FileFormat::Parquet) {
-        return Ok(FileFormat::ParquetRowGroups);
+fn require_parquet_replay(config: &FileSourceConfig) -> Result<()> {
+    if matches!(config.format, FileFormat::Parquet) {
+        return Ok(());
     }
     Err(calc_flow::CalcFlowError::InvalidArgument {
         field: "parquet_row_group_replay".into(),
@@ -212,6 +206,7 @@ pub struct FileSource {
     row_offset: u64,
     line_cache: Option<JsonLineCache>,
     scan: grouped::Scan,
+    parquet_row_group_replay: bool,
     history: Option<calc_flow::SourceHistoryContext>,
     sequence: u64,
 }
@@ -255,6 +250,27 @@ impl JsonLineCache {
 }
 
 impl FileSource {
+    /// Builds a file source from complete project connector options.
+    ///
+    /// Set `parquet_row_group_replay = true` with `format = "parquet"` to
+    /// emit bounded batches and resume inside a row group.
+    ///
+    /// # Errors
+    /// Returns the option, schema, or decode bound validation error.
+    pub fn from_options(options: &calc_flow::JsonMap) -> Result<Self> {
+        let config = FileSourceConfig::from_options(options)?;
+        let replay = bool_option(options, "parquet_row_group_replay")?.unwrap_or(false);
+        Self::with_replay_mode(config, replay)
+    }
+
+    /// Builds a Parquet source that can seek inside row groups.
+    ///
+    /// # Errors
+    /// Returns an error for a non-Parquet format, invalid bounds, or an invalid schema.
+    pub fn new_with_parquet_row_group_replay(config: FileSourceConfig) -> Result<Self> {
+        Self::with_replay_mode(config, true)
+    }
+
     /// Builds the source and freezes its preflight capabilities.
     ///
     /// # Errors
@@ -262,6 +278,13 @@ impl FileSource {
     /// Returns the configuration error for invalid bounds or schema
     /// specifications.
     pub fn new(config: FileSourceConfig) -> Result<Self> {
+        Self::with_replay_mode(config, false)
+    }
+
+    fn with_replay_mode(config: FileSourceConfig, parquet_row_group_replay: bool) -> Result<Self> {
+        if parquet_row_group_replay {
+            require_parquet_replay(&config)?;
+        }
         let schema = if config.schema.is_empty() {
             SourceSchema::DynamicOrUnknown
         } else {
@@ -284,6 +307,7 @@ impl FileSource {
             row_offset: 0,
             line_cache: None,
             scan: grouped::Scan::default(),
+            parquet_row_group_replay,
             history: None,
             sequence: 0,
         })
@@ -327,9 +351,7 @@ impl FileSource {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_string();
-        let mut order = Vec::with_capacity(16);
-        order.extend_from_slice(&(file_index as u64).to_be_bytes());
-        order.extend_from_slice(&row.to_be_bytes());
+        let order = cursor_order(file_index, row).to_vec();
         let payload = BTreeMap::from([
             ("file".to_string(), Value::String(name)),
             ("row".to_string(), Value::from(row)),
@@ -359,8 +381,20 @@ impl FileSource {
             .get("sequence")
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid("sequence"))?;
-        let index = self
-            .files
+        let index = self.cursor_file_index(file)?;
+        let position = (index, row, sequence);
+        if !cursor_matches(cursor, fields, position) {
+            return Err(Self::fail(
+                "open",
+                &self.config.path,
+                "invalid cursor position",
+            ));
+        }
+        Ok(position)
+    }
+
+    fn cursor_file_index(&self, file: &str) -> Result<usize> {
+        self.files
             .iter()
             .position(|path| path.file_name().and_then(|name| name.to_str()) == Some(file))
             .ok_or_else(|| {
@@ -369,18 +403,7 @@ impl FileSource {
                     &self.config.path,
                     &format!("cursor names unknown file {file:?}"),
                 )
-            })?;
-        let mut order = [0; 16];
-        order[..8].copy_from_slice(&(index as u64).to_be_bytes());
-        order[8..].copy_from_slice(&row.to_be_bytes());
-        if payload.len() != fields || row == 0 || sequence == 0 || cursor.order() != order {
-            return Err(Self::fail(
-                "open",
-                &self.config.path,
-                "invalid cursor position",
-            ));
-        }
-        Ok((index, row, sequence))
+            })
     }
 
     async fn read_file(&mut self, path: &Path) -> Result<FileBytes> {
@@ -556,6 +579,21 @@ impl FileSource {
     }
 }
 
+fn cursor_matches(cursor: &Cursor, fields: usize, position: (usize, u64, u64)) -> bool {
+    let (index, row, sequence) = position;
+    cursor.payload().len() == fields
+        && row > 0
+        && sequence > 0
+        && cursor.order() == cursor_order(index, row)
+}
+
+fn cursor_order(index: usize, row: u64) -> [u8; 16] {
+    let mut order = [0; 16];
+    order[..8].copy_from_slice(&(index as u64).to_be_bytes());
+    order[8..].copy_from_slice(&row.to_be_bytes());
+    order
+}
+
 fn relabel(path: &Path, sequence: u64) -> Result<calc_flow::BatchMetadata> {
     let name = path
         .file_name()
@@ -640,15 +678,16 @@ impl StreamSource for FileSource {
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
-        self.close_parquet_groups().await;
-        if self.history.is_none() {
+        if self.parquet_row_group_replay {
+            self.close_parquet_groups().await;
+        } else if self.history.is_none() {
             self.discover().await?;
         }
         self.file_index = 0;
         self.row_offset = 0;
         self.line_cache = None;
         self.sequence = 0;
-        if matches!(self.config.format, FileFormat::ParquetRowGroups) {
+        if self.parquet_row_group_replay {
             return self.open_parquet_groups(cursor).await;
         }
         if let Some(cursor) = cursor {
@@ -661,16 +700,20 @@ impl StreamSource for FileSource {
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
+        if self.parquet_row_group_replay {
+            return self.next_parquet_groups().await;
+        }
         match self.config.format {
             FileFormat::JsonLines => self.next_json_lines().await,
             FileFormat::Csv { .. } | FileFormat::Parquet => self.next_whole_file().await,
-            FileFormat::ParquetRowGroups => self.next_parquet_groups().await,
         }
     }
 
     async fn close(&mut self) -> Result<()> {
         self.line_cache = None;
-        self.close_parquet_groups().await;
+        if self.parquet_row_group_replay {
+            self.close_parquet_groups().await;
+        }
         Ok(())
     }
 }

@@ -58,11 +58,14 @@ writer's row-group size. An Arrow batch that exceeds `max_batch_bytes` fails
 before admission. `max_file_bytes` bounds each stored file and each row
 group's uncompressed Parquet bytes. The local source hashes the full raw
 snapshot at open with bounded scratch space. Reading resumes with direct
-file access and skips decoding earlier row groups.
+file access and skips decoding earlier row groups. On close, the source
+cancels a running snapshot hash and settles discovery, footer reads, and
+batch decoding before returning.
 
 For managed jobs that must recover after the original files change or
-disappear, use the Rust `FrozenFileSource` with
-`FileFormat::ParquetRowGroups` and explicit source bindings. It reads
+disappear, construct a Rust source with
+`FrozenFileSource::with_parquet_row_group_replay` and use explicit source
+bindings. It reads
 checksum-verified managed history and retains one compressed file buffer
 charged to the history limit while decoding bounded batches.
 
