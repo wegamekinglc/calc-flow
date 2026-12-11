@@ -136,6 +136,35 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             measurement,
         )
 
+    def test_bounded_mysql_binlog_uses_verified_tls_and_retains_each_sample(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  mysql-bounded-binlog:\n", 1)[1].split("  decode:\n", 1)[
+            0
+        ]
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/bounded-plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for marker in (
+            "needs: prepare",
+            "setup-tls.sh",
+            "mysql@sha256:",
+            "--require-secure-transport=ON",
+            "--publish 127.0.0.1::3306",
+            "CALC_FLOW_MYSQL_BINLOG_CA",
+            "bounded-account.sql",
+            f"timeout {plan['outer_wall_clock_budget_seconds']}s "
+            "python -m scripts.benchmark_mysql_bounded_binlog",
+            "path: target/benchmark-results/mysql-bounded-binlog",
+            "if: always()",
+        ):
+            self.assertIn(marker, job)
+        self.assertEqual(plan["samples"], 10)
+        self.assertIsNone(plan["baseline"])
+
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
             "project"

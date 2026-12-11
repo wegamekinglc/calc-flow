@@ -40,6 +40,9 @@ verified bounds for packet reassembly, table-map retention and open
 transactions, plus observable cancellation of an idle reader. The probe
 establishes neither GTID resume nor restart across a file rotation.
 
+The [bounded raw transport probe](bounded.md) verifies the packet, TLS,
+and transaction envelope admission boundaries on the same server family.
+
 ## Benchmark scope
 
 The [fixed plan](plan.json) uses one warmup and ten recorded replays of each of
