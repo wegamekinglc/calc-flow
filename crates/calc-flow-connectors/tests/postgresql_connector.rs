@@ -818,3 +818,101 @@ fn snapshot_reads_and_transactional_sink_commits() {
         recovered.close().await.expect("closes recovered sink");
     });
 }
+
+fn append_ids(records: &[&[i64]]) -> calc_flow::Batch {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batches = records
+        .iter()
+        .map(|ids| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(ids.to_vec()))],
+            )
+            .unwrap()
+        })
+        .collect();
+    calc_flow::Batch::table(
+        batches,
+        calc_flow::BatchMetadata::new("append", 0, BTreeMap::new()).unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL connector test service"]
+async fn ordinary_append_groups_statements_with_batch_atomicity() {
+    use calc_flow::ConnectorSinkFactory;
+    use calc_flow_connectors::postgresql::PostgresSinkFactory;
+
+    if !containers_enabled() {
+        return;
+    }
+    let (reader, connection) = tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect independent observer");
+    let observer = tokio::spawn(connection);
+    let pid: i32 = reader
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let destination = format!("append_rows_{pid}");
+    let statements = format!("append_statements_{pid}");
+    let counter = format!("count_append_{pid}");
+    reader
+        .batch_execute(&format!(
+            "CREATE TABLE {destination} (id BIGINT PRIMARY KEY CHECK (id > 0));
+             CREATE TABLE {statements} (observed INTEGER NOT NULL);
+             CREATE FUNCTION {counter}() RETURNS TRIGGER LANGUAGE plpgsql AS
+                 'BEGIN INSERT INTO {statements} VALUES (1); RETURN NULL; END';
+             CREATE TRIGGER append_statement AFTER INSERT ON {destination}
+                 FOR EACH STATEMENT EXECUTE FUNCTION {counter}();"
+        ))
+        .await
+        .unwrap();
+
+    let mut options = sink_options("append");
+    options.insert("table".into(), json!(destination));
+    let factory = PostgresSinkFactory::new();
+    let mut legacy = factory.open(&options, &PassUrl).await.unwrap();
+    legacy.open().await.unwrap();
+    legacy.write(&append_ids(&[&[6, 7]])).await.unwrap();
+    legacy.close().await.unwrap();
+
+    options.insert("append_statement_rows".into(), json!(2));
+    let mut grouped = factory.open(&options, &PassUrl).await.unwrap();
+    grouped.open().await.unwrap();
+    grouped.write(&append_ids(&[&[1], &[2, 3]])).await.unwrap();
+    let failed = grouped.write(&append_ids(&[&[4, 5], &[-1]])).await;
+    grouped.write(&append_ids(&[&[8]])).await.unwrap();
+    grouped.close().await.unwrap();
+
+    let ids = reader
+        .query(&format!("SELECT id FROM {destination} ORDER BY id"), &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<_, i64>(0))
+        .collect::<Vec<_>>();
+    let statement_count: i64 = reader
+        .query_one(&format!("SELECT COUNT(*) FROM {statements}"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    reader
+        .batch_execute(&format!(
+            "DROP TABLE {destination}, {statements}; DROP FUNCTION {counter}();"
+        ))
+        .await
+        .unwrap();
+    drop(reader);
+    observer.await.unwrap().unwrap();
+    assert!(failed.is_err());
+    assert_eq!(ids, [1, 2, 3, 6, 7, 8]);
+    assert_eq!(statement_count, 5, "two legacy, two grouped, one follow-up");
+}
