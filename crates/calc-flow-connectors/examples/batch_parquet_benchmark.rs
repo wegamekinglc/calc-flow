@@ -149,14 +149,23 @@ fn without_pushdown(
 ) -> BenchResult<ConnectorRegistrySnapshot> {
     let identity = test_connector_identity()?;
     let mut control = ConnectorRegistry::new();
-    add_format(&mut control, native, "parquet")?;
-    if input_format != "parquet" {
-        add_format(&mut control, native, input_format)?;
-    }
+    add_formats(&mut control, native, input_format)?;
     let source = native.resolve_finite_source(&identity)?;
     control.register_finite_source(Arc::new(UnprunedFactory(source)))?;
     control.register_finite_sink(native.resolve_finite_sink(&identity)?)?;
     Ok(control.snapshot())
+}
+
+fn add_formats(
+    control: &mut ConnectorRegistry,
+    native: &ConnectorRegistrySnapshot,
+    input_format: &str,
+) -> Result<()> {
+    add_format(control, native, "parquet")?;
+    if input_format != "parquet" {
+        add_format(control, native, input_format)?;
+    }
+    Ok(())
 }
 
 fn add_format(
