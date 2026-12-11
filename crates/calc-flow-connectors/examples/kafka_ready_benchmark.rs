@@ -179,12 +179,7 @@ fn project(root: &Path, broker: &str, topic: &str, messages: usize) -> BenchResu
     }))?)
 }
 
-fn compile(
-    root: &Path,
-    broker: &str,
-    topic: &str,
-    messages: usize,
-) -> BenchResult<StreamingRunner> {
+fn benchmark_registry(root: &Path) -> Result<ConnectorRegistry> {
     let mut registry = ConnectorRegistry::new();
     register_format_codecs(&mut registry)?;
     register_kafka_connectors(&mut registry)?;
@@ -193,6 +188,16 @@ fn compile(
         output.descriptor().clone(),
         ConnectorFactories::sink_only(Arc::new(output)),
     )?;
+    Ok(registry)
+}
+
+fn compile(
+    root: &Path,
+    broker: &str,
+    topic: &str,
+    messages: usize,
+) -> BenchResult<StreamingRunner> {
+    let registry = benchmark_registry(root)?;
     let document = project(root, broker, topic, messages)?;
     let plan = compile_stream_project(
         &document,
