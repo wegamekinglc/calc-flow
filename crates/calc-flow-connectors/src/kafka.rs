@@ -1520,15 +1520,30 @@ impl TransactionDeliveries {
             return Err(error.clone().into());
         }
 
+        self.reserve_window(payload.len(), operation).await?;
+        self.send_record(producer, topic, payload, operation).await
+    }
+
+    async fn reserve_window(&mut self, payload_bytes: usize, operation: &str) -> Result<()> {
         // Preserve support for a single large record up to the existing
         // staging and producer limits by admitting it with an empty window.
         while !self.pending.is_empty()
             && (self.pending.len() >= Self::MAX_RECORDS
-                || self.bytes.saturating_add(payload.len()) > Self::MAX_BYTES)
+                || self.bytes.saturating_add(payload_bytes) > Self::MAX_BYTES)
         {
             self.acknowledge_next(operation).await?;
         }
 
+        Ok(())
+    }
+
+    async fn send_record(
+        &mut self,
+        producer: &FutureProducer,
+        topic: &str,
+        payload: &[u8],
+        operation: &str,
+    ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut record = FutureRecord::<(), _>::to(topic).payload(payload);
         loop {
@@ -1542,16 +1557,21 @@ impl TransactionDeliveries {
                     if tokio::time::Instant::now() < deadline =>
                 {
                     record = retry;
-                    if self.pending.is_empty() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    } else {
-                        self.acknowledge_next(operation).await?;
-                    }
+                    self.wait_for_queue(operation).await?;
                 }
                 Err((error, _)) => {
                     return Err(self.fail(operation, &format!("Kafka enqueue failed: {error}")));
                 }
             }
+        }
+    }
+
+    async fn wait_for_queue(&mut self, operation: &str) -> Result<()> {
+        if self.pending.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(())
+        } else {
+            self.acknowledge_next(operation).await
         }
     }
 
@@ -1905,6 +1925,22 @@ fn validate_prepared_metadata(
     validate_recovery_evidence(&config.transactional_id, evidence)?;
     let protocol = |message: String| fail("recover", &message);
     crate::evidence::check_epoch(evidence, epoch).map_err(protocol)?;
+    validate_prepared_destination(config, evidence)?;
+    crate::evidence::check_schema_hash(evidence).map_err(protocol)?;
+    if live_schema_hash
+        .is_some_and(|hash| evidence.get("schema_hash").and_then(Value::as_str) != Some(hash))
+    {
+        return Err(fail(
+            "commit",
+            "prepared Kafka schema differs from the active epoch",
+        ));
+    }
+    crate::evidence::check_segment_id(evidence, PREPARED_RECORDS_SEGMENT).map_err(protocol)?;
+    validate_prepared_segment_metadata(evidence)
+}
+
+fn validate_prepared_destination(config: &KafkaSinkConfig, evidence: &JsonMap) -> Result<()> {
+    let protocol = |message: String| fail("recover", &message);
     if crate::evidence::string_field(evidence, "ledger_topic").map_err(protocol)?
         != config.ledger_topic
     {
@@ -1927,16 +1963,11 @@ fn validate_prepared_metadata(
             "prepared Kafka evidence names another wire format",
         ));
     }
-    crate::evidence::check_schema_hash(evidence).map_err(protocol)?;
-    if live_schema_hash
-        .is_some_and(|hash| evidence.get("schema_hash").and_then(Value::as_str) != Some(hash))
-    {
-        return Err(fail(
-            "commit",
-            "prepared Kafka schema differs from the active epoch",
-        ));
-    }
-    crate::evidence::check_segment_id(evidence, PREPARED_RECORDS_SEGMENT).map_err(protocol)?;
+    Ok(())
+}
+
+fn validate_prepared_segment_metadata(evidence: &JsonMap) -> Result<()> {
+    let protocol = |message: String| fail("recover", &message);
     let segment_hash =
         crate::evidence::string_field(evidence, "segment_sha256").map_err(protocol)?;
     if segment_hash.len() != 64

@@ -22,6 +22,29 @@ fn parse_id(row: &[u8]) -> u64 {
         .unwrap()
 }
 
+fn count_payload(payload: &[u8], bitmap: &[AtomicU64], max: usize) -> (u64, u64) {
+    let mut verified = 0;
+    let mut replay = 0;
+    let mut count = 0;
+    for row in payload.split(|byte| *byte == b'\n') {
+        if row.trim_ascii().is_empty() {
+            continue;
+        }
+        let id = parse_id(row);
+        let id = id.checked_sub(100_000_000_000).unwrap() as usize;
+        assert!(id < max);
+        let bit = 1 << (id % 64);
+        if bitmap[id / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            verified += 1;
+        } else {
+            replay += 1;
+        }
+        count += 1;
+    }
+    assert!(count > 0);
+    (verified, replay)
+}
+
 pub(super) fn run(args: &[String]) {
     let (broker, topic) = (&args[1], &args[2]);
     let max: usize = args[3].parse().unwrap();
@@ -59,28 +82,10 @@ pub(super) fn run(args: &[String]) {
                         break;
                     }
                     polled += 1;
-                    let mut verified = 0;
-                    let mut replay = 0;
-                    let mut count = 0;
                     if let Some(received) = consumer.poll(Duration::from_millis(75)) {
                         let received = received.unwrap();
                         let payload = received.payload().unwrap();
-                        for row in payload.split(|byte| *byte == b'\n') {
-                            if row.trim_ascii().is_empty() {
-                                continue;
-                            }
-                            let id = parse_id(row);
-                            let id = id.checked_sub(100_000_000_000).unwrap() as usize;
-                            assert!(id < max);
-                            let bit = 1 << (id % 64);
-                            if bitmap[id / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-                                verified += 1;
-                            } else {
-                                replay += 1;
-                            }
-                            count += 1;
-                        }
-                        assert!(count > 0);
+                        let (verified, replay) = count_payload(payload, bitmap, max);
                         unique.fetch_add(verified, Ordering::Relaxed);
                         duplicates.fetch_add(replay, Ordering::Relaxed);
                         messages.fetch_add(1, Ordering::Relaxed);
@@ -91,28 +96,20 @@ pub(super) fn run(args: &[String]) {
                 }
             });
         }
-        while !stop.exists() {
-            let mut counts = [0; 4];
-            for counters in &counters {
-                counts[0] += counters.0.load(Ordering::Relaxed);
-                counts[1] += counters.1.load(Ordering::Relaxed);
-                counts[2] += counters.2.load(Ordering::Relaxed);
-                counts[3] += counters.3.load(Ordering::Relaxed);
-            }
-            println!(
-                "{},{},{},{},{}",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos(),
-                counts[0],
-                counts[1],
-                counts[2],
-                counts[3]
-            );
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        sample_until_stop(stop, &counters);
     });
+    let offsets = contiguous_offsets(&bitmap, max);
+    let mut total = [0; 4];
+    for c in counters {
+        total[0] += c.0.load(Ordering::Relaxed);
+        total[1] += c.1.load(Ordering::Relaxed);
+        total[2] += c.2.load(Ordering::Relaxed);
+        total[3] += c.3.load(Ordering::Relaxed);
+    }
+    println!("verified_stop,{total:?},{offsets:?}");
+}
+
+fn contiguous_offsets(bitmap: &[AtomicU64], max: usize) -> [usize; super::PARTITIONS] {
     let mut offsets = [0usize; super::PARTITIONS];
     for (partition, offset) in offsets.iter_mut().enumerate() {
         for id in (partition..max).step_by(super::PARTITIONS) {
@@ -122,12 +119,31 @@ pub(super) fn run(args: &[String]) {
             *offset += 1;
         }
     }
-    let mut total = [0; 4];
-    for c in counters {
-        total[0] += c.0.load(Ordering::Relaxed);
-        total[1] += c.1.load(Ordering::Relaxed);
-        total[2] += c.2.load(Ordering::Relaxed);
-        total[3] += c.3.load(Ordering::Relaxed);
+    offsets
+}
+
+type PartitionCounters = (AtomicU64, AtomicU64, AtomicU64, AtomicU64);
+
+fn sample_until_stop(stop: &std::path::Path, counters: &[PartitionCounters]) {
+    while !stop.exists() {
+        let mut counts = [0; 4];
+        for counters in counters {
+            counts[0] += counters.0.load(Ordering::Relaxed);
+            counts[1] += counters.1.load(Ordering::Relaxed);
+            counts[2] += counters.2.load(Ordering::Relaxed);
+            counts[3] += counters.3.load(Ordering::Relaxed);
+        }
+        println!(
+            "{},{},{},{},{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3]
+        );
+        std::thread::sleep(Duration::from_millis(200));
     }
-    println!("verified_stop,{total:?},{offsets:?}");
 }

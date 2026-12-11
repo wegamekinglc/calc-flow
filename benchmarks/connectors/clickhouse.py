@@ -10,6 +10,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+from external import executable
+
 VERSION = "26.8.61.11"
 
 
@@ -60,7 +62,15 @@ def server(binary, directory, cpus):
 </clickhouse>
 """)
     endpoint = f"http://127.0.0.1:{port}/"
-    command = ["taskset", "-c", cpus, binary, "server", "--config-file", str(config)]
+    command = [
+        executable("taskset"),
+        "-c",
+        cpus,
+        binary,
+        "server",
+        "--config-file",
+        str(config),
+    ]
     with (
         (directory / "clickhouse.log").open("w") as log,
         subprocess.Popen(command, cwd=directory, stdout=log, stderr=log) as process,

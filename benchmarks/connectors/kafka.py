@@ -14,6 +14,7 @@ import psutil
 import psycopg
 from confluent_kafka import IsolationLevel, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic, OffsetSpec
+from external import executable
 from psycopg import sql
 
 ROOT = Path(os.environ["COMPARE_ROOT"])
@@ -25,6 +26,7 @@ RW_PORT = int(os.environ.get("RW_PORT", "14566"))
 BROKER = os.environ["CALC_FLOW_KAFKA_BOOTSTRAP"]
 ENGINE_CPU = os.environ["ENGINE_CPU"]
 WATCH_CPU = os.environ["WATCH_CPU"]
+TASKSET = executable(os.environ.get("CONNECTOR_TASKSET_BIN") or "taskset")
 DAEMON = int(os.environ.get("DAEMON_PID") or 0)
 
 
@@ -127,7 +129,7 @@ def prefill(admin, topic, total):
         proc = start(
             stack,
             topic + "-produce",
-            ["taskset", "-c", WATCH_CPU, BINARY, "produce"],
+            [TASKSET, "-c", WATCH_CPU, BINARY, "produce"],
             env,
         )
         try:
@@ -156,7 +158,7 @@ def make_engine(stack, run, engine, topic, output, engine_stop):
     env = os.environ.copy()
     env.pop("DAL621_TXN_FAULT", None)
     env.update(RUST_LOG="info", TOKIO_WORKER_THREADS="4")
-    prefix = ["taskset", "-c", ENGINE_CPU]
+    prefix = [TASKSET, "-c", ENGINE_CPU]
     if engine == "calcflow":
         env.update(
             PROBE_TOPIC=topic,
@@ -324,7 +326,7 @@ def measure(admin, run, engine, topic, expected, duration=None):
             stack,
             run + "-verify",
             [
-                "taskset",
+                TASKSET,
                 "-c",
                 WATCH_CPU,
                 BINARY,
@@ -343,108 +345,113 @@ def measure(admin, run, engine, topic, expected, duration=None):
             )
             configurator.start()
         result["launched_ns"] = launched
-        acc = stack.enter_context((START / f"kafka-final-{run}-usage.csv").open("w"))
-        writer = csv.writer(acc)
+        observe_kafka(
+            admin,
+            stack,
+            proc,
+            verifier,
+            output,
+            path,
+            expected,
+            duration,
+            result,
+            errors,
+        )
+    except Exception as error:
+        result["error"] = repr(error)
+        result["traceback"] = traceback.format_exc()
+    finally:
+        finish_engine(engine, proc, engine_stop, configurator, result)
+        finish_verifier(verifier, monitor_stop, path, result)
+        stack.close()
+    return result
+
+
+def finish_engine(engine, proc, engine_stop, configurator, result):
+    engine_stop.touch()
+    if engine == "calcflow" and proc is not None and proc.poll() is None:
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(12)
+    stop(proc, signal.SIGINT if engine == "arroyo" else signal.SIGTERM)
+    if configurator is not None:
+        configurator.join(5)
+    if proc is not None:
+        result["engine_exit"] = proc.poll()
+
+
+def finish_verifier(verifier, monitor_stop, path, result):
+    if verifier is not None and verifier.poll() is None:
+        time.sleep(3)
+        monitor_stop.touch()
+        try:
+            verifier.wait(8)
+        except subprocess.TimeoutExpired:
+            stop(verifier)
+    if path.exists():
+        result["verified_stop"] = last_row_after_stop(path)
+        if result["verified_stop"]:
+            counts, offsets = result["verified_stop"]
+            result["unique_beyond_contiguous_prefix"] = counts[0] - sum(offsets)
+
+
+class KafkaObservation:
+    def __init__(self, result, expected, duration):
+        self.result = result
+        self.expected = expected
+        self.duration = duration
+        self.launched = result["launched_ns"]
+        self.first_visible = self.full = self.start_row = self.end_row = None
+        self.token = self.checkpoint_observed_ns = None
+        self.next_checkpoint = self.next_watermark = 0
+
+    def update_checkpoint(self, now):
+        if self.duration and now >= self.next_checkpoint:
+            self.token = checkpoint_token(self.result["run"], self.result["engine"])
+            if self.token and self.checkpoint_observed_ns is None:
+                self.checkpoint_observed_ns = time.time_ns()
+            self.next_checkpoint = now + 0.5
+
+    def accept(self, row):
+        if row[1] > 0 and self.first_visible is None:
+            self.first_visible = row
+            self.result["first_visible_seconds"] = (row[0] - self.launched) / 1e9
+        if self.duration and self.token and row[1] > 0 and row[0] >= self.launched:
+            self.record_window(row)
+        if row[1] == self.expected:
+            self.full = row
+
+    def record_window(self, row):
+        if self.start_row is None and row[0] >= self.checkpoint_observed_ns:
+            self.start_row = row
+            self.result["start_epoch"] = self.token
+        elif (
+            self.start_row
+            and row[0] >= self.start_row[0] + self.duration * 1e9
+            and self.end_row is None
+        ):
+            self.end_row = row
+            self.result["end_epoch"] = self.token
+
+    def sample(self, admin, output, proc, verifier, writer, watermark_file):
+        now = time.monotonic()
+        self.update_checkpoint(now)
         writer.writerow(
             (
-                "wall_ns",
-                "engine_cpu_s",
-                "engine_rss_bytes",
-                "broker_cpu_s",
-                "broker_rss_bytes",
-                "verifier_cpu_s",
-                "verifier_rss_bytes",
-                "epoch",
+                time.time_ns(),
+                *get_usage(proc.pid),
+                *get_usage(int(os.environ["BROKER_PID"]), False),
+                *get_usage(verifier.pid),
+                self.token,
             )
         )
-        watermark_file = stack.enter_context(
-            (START / f"kafka-final-{run}-watermarks.jsonl").open("w")
-        )
-        next_watermark = 0
-        token, next_checkpoint, start_row, end_row, full, first_visible = (
-            None,
-            0,
-            None,
-            None,
-            None,
-            None,
-        )
-        checkpoint_observed_ns = None
-        deadline = time.monotonic() + DEADLINE
-        with path.open() as source:
-            while (
-                time.monotonic() < deadline
-                and proc.poll() is None
-                and verifier.poll() is None
-            ):
-                now = time.monotonic()
-                if errors:
-                    raise RuntimeError(errors[0])
-                if duration and now >= next_checkpoint:
-                    token = checkpoint_token(run, engine)
-                    if token and checkpoint_observed_ns is None:
-                        checkpoint_observed_ns = time.time_ns()
-                    next_checkpoint = now + 0.5
-                writer.writerow(
-                    (
-                        time.time_ns(),
-                        *get_usage(proc.pid),
-                        *get_usage(int(os.environ["BROKER_PID"]), False),
-                        *get_usage(verifier.pid),
-                        token,
-                    )
-                )
-                if duration and now >= next_watermark:
-                    try:
-                        hw = watermarks(admin, output, 4)
-                        lso = watermarks(
-                            admin, output, 4, IsolationLevel.READ_COMMITTED
-                        )
-                        print(
-                            json.dumps(
-                                {"wall_ns": time.time_ns(), "hw": hw, "lso": lso}
-                            ),
-                            file=watermark_file,
-                        )
-                    except Exception as error:
-                        print(
-                            json.dumps(
-                                {"wall_ns": time.time_ns(), "error": repr(error)}
-                            ),
-                            file=watermark_file,
-                        )
-                    next_watermark = now + 2
-                while True:
-                    position = source.tell()
-                    line = source.readline()
-                    if not line.endswith("\n"):
-                        source.seek(position)
-                        break
-                    if line.startswith("verified_stop,"):
-                        break
-                    row = list(map(int, line.rstrip().split(",")))
-                    if len(row) != 5:
-                        raise RuntimeError(f"unexpected verifier line {line!r}")
-                    if row[1] > 0 and first_visible is None:
-                        first_visible = row
-                        result["first_visible_seconds"] = (row[0] - launched) / 1e9
-                    if duration and token and row[1] > 0 and row[0] >= launched:
-                        if start_row is None and row[0] >= checkpoint_observed_ns:
-                            start_row = row
-                            result["start_epoch"] = token
-                        elif (
-                            start_row
-                            and row[0] >= start_row[0] + duration * 1e9
-                            and end_row is None
-                        ):
-                            end_row = row
-                            result["end_epoch"] = token
-                    if row[1] == expected:
-                        full = row
-                        break
-                if full or end_row:
-                    break
-                time.sleep(0.12)
+        if self.duration and now >= self.next_watermark:
+            record_watermarks(admin, output, watermark_file)
+            self.next_watermark = now + 2
+
+    def finish(self, proc):
+        result = self.result
+        full, start_row, end_row = self.full, self.start_row, self.end_row
+        launched, duration, expected = self.launched, self.duration, self.expected
         result["exit_before_stop"] = proc.poll()
         if full:
             seconds = (full[0] - launched) / 1e9
@@ -472,33 +479,75 @@ def measure(admin, run, engine, topic, expected, duration=None):
                 first_ns=start_row[0],
                 last_ns=end_row[0],
             )
+
+
+def record_watermarks(admin, output, stream):
+    try:
+        hw = watermarks(admin, output, 4)
+        lso = watermarks(admin, output, 4, IsolationLevel.READ_COMMITTED)
+        sample = {"hw": hw, "lso": lso}
     except Exception as error:
-        result["error"] = repr(error)
-        result["traceback"] = traceback.format_exc()
-    finally:
-        engine_stop.touch()
-        if engine == "calcflow" and proc is not None and proc.poll() is None:
-            with suppress(subprocess.TimeoutExpired):
-                proc.wait(12)
-        stop(proc, signal.SIGINT if engine == "arroyo" else signal.SIGTERM)
-        if configurator is not None:
-            configurator.join(5)
-        if proc is not None:
-            result["engine_exit"] = proc.poll()
-        if verifier is not None and verifier.poll() is None:
-            time.sleep(3)
-            monitor_stop.touch()
-            try:
-                verifier.wait(8)
-            except subprocess.TimeoutExpired:
-                stop(verifier)
-        if path.exists():
-            result["verified_stop"] = last_row_after_stop(path)
-            if result["verified_stop"]:
-                counts, offsets = result["verified_stop"]
-                result["unique_beyond_contiguous_prefix"] = counts[0] - sum(offsets)
-        stack.close()
-    return result
+        sample = {"error": repr(error)}
+    print(json.dumps({"wall_ns": time.time_ns(), **sample}), file=stream)
+
+
+def verifier_rows(source):
+    while True:
+        position = source.tell()
+        line = source.readline()
+        if not line.endswith("\n"):
+            source.seek(position)
+            return
+        if line.startswith("verified_stop,"):
+            return
+        row = list(map(int, line.rstrip().split(",")))
+        if len(row) != 5:
+            raise RuntimeError(f"unexpected verifier line {line!r}")
+        yield row
+
+
+def benchmark_running(deadline, proc, verifier):
+    return (
+        time.monotonic() < deadline and proc.poll() is None and verifier.poll() is None
+    )
+
+
+def observe_kafka(
+    admin, stack, proc, verifier, output, path, expected, duration, result, errors
+):
+    run = result["run"]
+    acc = stack.enter_context((START / f"kafka-final-{run}-usage.csv").open("w"))
+    writer = csv.writer(acc)
+    writer.writerow(
+        (
+            "wall_ns",
+            "engine_cpu_s",
+            "engine_rss_bytes",
+            "broker_cpu_s",
+            "broker_rss_bytes",
+            "verifier_cpu_s",
+            "verifier_rss_bytes",
+            "epoch",
+        )
+    )
+    watermark_file = stack.enter_context(
+        (START / f"kafka-final-{run}-watermarks.jsonl").open("w")
+    )
+    observation = KafkaObservation(result, expected, duration)
+    deadline = time.monotonic() + DEADLINE
+    with path.open() as source:
+        while benchmark_running(deadline, proc, verifier):
+            if errors:
+                raise RuntimeError(errors[0])
+            observation.sample(admin, output, proc, verifier, writer, watermark_file)
+            for row in verifier_rows(source):
+                observation.accept(row)
+                if observation.full:
+                    break
+            if observation.full or observation.end_row:
+                break
+            time.sleep(0.12)
+    observation.finish(proc)
 
 
 def usage_summary(run, result):
@@ -555,6 +604,36 @@ def write_table(results):
     (START / "results.md").write_text("\n".join(lines) + "\n")
 
 
+def observed_passed(result, window, total, counts, prefixes):
+    if window:
+        return (
+            "seconds" in result
+            and result["pending_end"] > 0
+            and counts[1] == 0
+            and sum(prefixes) == counts[0]
+        )
+    return (
+        "drain_seconds" in result
+        and counts[:2] == [total, 0]
+        and prefixes == [total // 24] * 24
+    )
+
+
+def set_result_status(result, total, window, engine):
+    counts, prefixes = result.get("verified_stop") or ([0, 0, 0, 0], [0] * 24)
+    result.update(
+        verified_unique=counts[0],
+        verified_duplicates=counts[1],
+        verified_prefixes=prefixes,
+    )
+    result["passed"] = (
+        observed_passed(result, window, total, counts, prefixes)
+        and "error" not in result
+        and result.get("exit_before_stop") is None
+        and (engine != "calcflow" or result.get("engine_exit") == 0)
+    )
+
+
 def run():
     admin = AdminClient({"bootstrap.servers": BROKER})
     total = int(os.environ["CONNECTOR_ROWS"])
@@ -563,30 +642,7 @@ def run():
     prefill(admin, "connector-input", total)
     for engine in os.environ["CONNECTOR_ENGINES"].split(","):
         result = measure(admin, engine, engine, "connector-input", total, window)
-        counts, prefixes = result.get("verified_stop") or ([0, 0, 0, 0], [0] * 24)
-        result.update(
-            verified_unique=counts[0],
-            verified_duplicates=counts[1],
-            verified_prefixes=prefixes,
-        )
-        if window:
-            result["passed"] = (
-                "seconds" in result
-                and result["pending_end"] > 0
-                and counts[1] == 0
-                and sum(prefixes) == counts[0]
-            )
-        else:
-            result["passed"] = (
-                "drain_seconds" in result
-                and counts[:2] == [total, 0]
-                and prefixes == [total // 24] * 24
-            )
-        result["passed"] &= (
-            "error" not in result and result.get("exit_before_stop") is None
-        )
-        if engine == "calcflow":
-            result["passed"] &= result.get("engine_exit") == 0
+        set_result_status(result, total, window, engine)
         result["expected"] = total
         result.update(usage_summary(engine, result))
         results.append(result)

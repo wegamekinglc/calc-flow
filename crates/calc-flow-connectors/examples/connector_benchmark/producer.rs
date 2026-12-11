@@ -15,8 +15,7 @@ impl rdkafka::producer::ProducerContext for DeliveryCounter {
 }
 
 pub(super) fn run() {
-    use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+    use rdkafka::producer::{BaseProducer, Producer};
     use std::{
         sync::atomic::{AtomicU64, Ordering},
         time::Instant,
@@ -52,29 +51,14 @@ pub(super) fn run() {
                     if offset % 256 == 0 && start.elapsed().as_secs() >= seconds {
                         break;
                     }
-                    if let Some(rate) = pace && offset % 256 == 0 {
-                        let due = Duration::from_secs_f64((offset - first) as f64 * PARTITIONS as f64 / rate);
-                        if let Some(wait) = due.checked_sub(start.elapsed()) {
-                            std::thread::sleep(wait);
-                        }
-                    }
+                    pace_offset(pace, offset, first, start);
                     for partition in (worker..PARTITIONS).step_by(WORKERS) {
                         let mut id = 100_000_000_000 + offset as u64 * PARTITIONS as u64 + partition as u64;
                         for digit in payload[6..18].iter_mut().rev() {
                             *digit = b'0' + (id % 10) as u8;
                             id /= 10;
                         }
-                        let mut record = BaseRecord::<(), _>::to(topic).partition(partition as i32).payload(&payload);
-                        loop {
-                            match p.send(record) {
-                                Ok(()) => break,
-                                Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), retry)) => {
-                                    record = retry;
-                                    p.poll(Duration::from_millis(1));
-                                }
-                                Err((error, _)) => panic!("{error}"),
-                            }
-                        }
+                        enqueue(&p, topic, partition, &payload);
                     }
                     if offset % 64 == 0 {
                         p.poll(Duration::ZERO);
@@ -100,4 +84,38 @@ pub(super) fn run() {
         assert_eq!(delivered.load(Ordering::Relaxed), sent as u64);
         println!("produce_final,{:.6},{sent}", start.elapsed().as_secs_f64());
     });
+}
+
+fn enqueue(
+    producer: &rdkafka::producer::BaseProducer<DeliveryCounter>,
+    topic: &str,
+    partition: usize,
+    payload: &[u8],
+) {
+    use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+    use rdkafka::producer::BaseRecord;
+    let mut record = BaseRecord::<(), _>::to(topic)
+        .partition(partition as i32)
+        .payload(payload);
+    loop {
+        match producer.send(record) {
+            Ok(()) => break,
+            Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), retry)) => {
+                record = retry;
+                producer.poll(Duration::from_millis(1));
+            }
+            Err((error, _)) => panic!("{error}"),
+        }
+    }
+}
+
+fn pace_offset(pace: Option<f64>, offset: usize, first: usize, start: std::time::Instant) {
+    if let Some(rate) = pace
+        && offset % 256 == 0
+    {
+        let due = Duration::from_secs_f64((offset - first) as f64 * PARTITIONS as f64 / rate);
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
 }

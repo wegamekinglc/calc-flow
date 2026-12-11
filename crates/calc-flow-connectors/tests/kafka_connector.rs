@@ -1647,29 +1647,7 @@ async fn kafka_epoch_distinguishes_staging_bounds_from_broker_ack_errors() {
             TransactionalKafkaSink::new(KafkaSinkConfig::from_options(&options).unwrap()).unwrap();
         sink.open().await.unwrap();
         sink.begin_epoch(Epoch::INITIAL).await.unwrap();
-        let error = match case {
-            "row" => {
-                for _ in 0..(1_000_000 / 1024) {
-                    sink.write(&batch).await.unwrap();
-                }
-                sink.write(&batch).await.unwrap_err()
-            }
-            "byte" => sink.write(&batch).await.unwrap_err(),
-            _ => {
-                sink.write(&batch)
-                    .await
-                    .expect("native queue accepted the record");
-                let error = sink.pre_commit(Epoch::INITIAL).await.unwrap_err();
-                assert_eq!(
-                    error.to_string(),
-                    sink.pre_commit(Epoch::INITIAL)
-                        .await
-                        .unwrap_err()
-                        .to_string()
-                );
-                error
-            }
-        };
+        let error = observe_epoch_failure(case, &mut sink, &batch).await;
         println!("{case}: {error}");
         let expected = match case {
             "row" => "epoch row limit exceeded: 1000448 > 1000000",
@@ -1678,5 +1656,37 @@ async fn kafka_epoch_distinguishes_staging_bounds_from_broker_ack_errors() {
         };
         assert!(error.to_string().contains(expected), "{error}");
         sink.abort(Epoch::INITIAL, None).await.unwrap();
+    }
+}
+
+async fn observe_epoch_failure(
+    case: &str,
+    sink: &mut calc_flow_connectors::kafka::TransactionalKafkaSink,
+    batch: &Batch,
+) -> CalcFlowError {
+    use calc_flow::Epoch;
+
+    match case {
+        "row" => {
+            for _ in 0..(1_000_000 / 1024) {
+                sink.write(batch).await.unwrap();
+            }
+            sink.write(batch).await.unwrap_err()
+        }
+        "byte" => sink.write(batch).await.unwrap_err(),
+        _ => {
+            sink.write(batch)
+                .await
+                .expect("native queue accepted the record");
+            let error = sink.pre_commit(Epoch::INITIAL).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                sink.pre_commit(Epoch::INITIAL)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+            );
+            error
+        }
     }
 }

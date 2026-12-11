@@ -190,7 +190,7 @@ def observation_result(accepted, status, reason, cpu, peak):
 
 
 def measure(directory, specification, env, rows, cpus, timeout):
-    prefix = ["taskset", "-c", cpus]
+    prefix = [executable("taskset"), "-c", cpus]
     prepare(directory, specification, env, prefix, timeout)
     with (
         (directory / "ids.ndjson").open("w+") as ids,

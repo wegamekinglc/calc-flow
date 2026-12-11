@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use calc_flow::arrow::array::Int64Array;
 use calc_flow::{
     Batch, BatchMetadata, ConnectorSinkFactory, ConnectorSourceFactory, ProjectSourceBinding,
-    SecretHandle, SecretReference, SecretResolver, SourceEvent,
+    SecretHandle, SecretReference, SecretResolver, SourceEvent, StreamSink, StreamSource,
 };
 use calc_flow_connectors::{
     FileSinkFactory, FileSourceFactory, clickhouse::ClickHouseSinkFactory, http::HttpSourceFactory,
@@ -26,11 +26,35 @@ impl SecretResolver for Endpoint {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (scenario, endpoint, expected) = arguments()?;
+    let mut source = open_source(&scenario, &endpoint).await?;
+    source.open(None).await?;
+    if matches!(scenario.as_str(), "file-sink" | "clickhouse-sink") {
+        let mut sink = open_sink(&scenario, &endpoint).await?;
+        return copy_ids(source.as_mut(), sink.as_mut()).await;
+    }
+    observe_source(
+        source.as_mut(),
+        (scenario != "file-source").then_some(expected),
+    )
+    .await
+}
+
+type BenchmarkResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn arguments() -> BenchmarkResult<(String, Endpoint, usize)> {
     let mut arguments = std::env::args().skip(1);
     let scenario = arguments.next().ok_or("missing scenario")?;
     let endpoint = Endpoint(arguments.next().ok_or("missing endpoint or file path")?);
     let expected: usize = arguments.next().ok_or("missing row count")?.parse()?;
-    let (factory, options): (Box<dyn ConnectorSourceFactory>, _) = match scenario.as_str() {
+    Ok((scenario, endpoint, expected))
+}
+
+async fn open_source(
+    scenario: &str,
+    endpoint: &Endpoint,
+) -> BenchmarkResult<Box<dyn StreamSource>> {
+    let (factory, options): (Box<dyn ConnectorSourceFactory>, _) = match scenario {
         "http-poll" => (
             Box::new(HttpSourceFactory::new()),
             json!({"poll_interval_ms": 50, "fixed_json_schema": true}),
@@ -63,56 +87,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "options": options,
         "schema": schema,
     }))?;
-    let mut source = factory.open_project_source(&binding, &endpoint).await?;
-    source.open(None).await?;
-    if matches!(scenario.as_str(), "file-sink" | "clickhouse-sink") {
-        let mut sink = if scenario == "file-sink" {
-            let options = serde_json::from_value(json!({"path": ".", "output": "committed"}))?;
-            FileSinkFactory::new().open(&options, &endpoint).await?
-        } else {
-            let options = serde_json::from_value(json!({
-                "table": "observed", "pipeline": "connector_benchmark", "output": "observed"
-            }))?;
-            let destination = Endpoint(std::env::var("CONNECTOR_CLICKHOUSE_URL")?);
-            ClickHouseSinkFactory::new()
-                .open(&options, &destination)
-                .await?
-        };
-        sink.open().await?;
-        while let Some(event) = source.next().await? {
-            if let SourceEvent::Data { batch, .. } = event {
-                let records = batch
-                    .table_payload()?
-                    .batches()
-                    .iter()
-                    .map(|record| record.project(&[0]))
-                    .collect::<Result<Vec<_>, _>>()?;
-                sink.write(&Batch::table(records, BatchMetadata::default())?)
-                    .await?;
-            }
-        }
-        sink.close().await?;
-        return Ok(());
+    Ok(factory.open_project_source(&binding, endpoint).await?)
+}
+
+async fn open_sink(scenario: &str, endpoint: &Endpoint) -> BenchmarkResult<Box<dyn StreamSink>> {
+    if scenario == "file-sink" {
+        let options = serde_json::from_value(json!({"path": ".", "output": "committed"}))?;
+        return Ok(FileSinkFactory::new().open(&options, endpoint).await?);
     }
+    let options = serde_json::from_value(json!({
+        "table": "observed", "pipeline": "connector_benchmark", "output": "observed"
+    }))?;
+    let destination = Endpoint(std::env::var("CONNECTOR_CLICKHOUSE_URL")?);
+    Ok(ClickHouseSinkFactory::new()
+        .open(&options, &destination)
+        .await?)
+}
+
+async fn copy_ids(source: &mut dyn StreamSource, sink: &mut dyn StreamSink) -> BenchmarkResult<()> {
+    sink.open().await?;
+    while let Some(event) = source.next().await? {
+        if let SourceEvent::Data { batch, .. } = event {
+            sink.write(&project_ids(&batch)?).await?;
+        }
+    }
+    Ok(sink.close().await?)
+}
+
+fn project_ids(batch: &Batch) -> BenchmarkResult<Batch> {
+    let records = batch
+        .table_payload()?
+        .batches()
+        .iter()
+        .map(|record| record.project(&[0]))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Batch::table(records, BatchMetadata::default())?)
+}
+
+async fn observe_source(
+    source: &mut dyn StreamSource,
+    expected: Option<usize>,
+) -> BenchmarkResult<()> {
     let mut output = BufWriter::new(std::io::stdout().lock());
     let mut count = 0;
     while let Some(event) = source.next().await? {
         if let SourceEvent::Data { batch, .. } = event {
-            for record in batch.table_payload()?.batches() {
-                let ids = record
-                    .column_by_name("id")
-                    .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
-                    .ok_or("missing int64 id")?;
-                for id in ids {
-                    writeln!(output, "{{\"id\":{}}}", id.ok_or("null id")?)?;
-                    count += 1;
-                }
-            }
+            count += write_ids(&batch, &mut output)?;
             output.flush()?;
-            if scenario != "file-source" && count >= expected {
+            if expected.is_some_and(|limit| count >= limit) {
                 break;
             }
         }
     }
     Ok(())
+}
+
+fn write_ids(batch: &Batch, output: &mut impl Write) -> BenchmarkResult<usize> {
+    let mut rows = 0;
+    for record in batch.table_payload()?.batches() {
+        let ids = record
+            .column_by_name("id")
+            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+            .ok_or("missing int64 id")?;
+        for id in ids {
+            writeln!(output, "{{\"id\":{}}}", id.ok_or("null id")?)?;
+            rows += 1;
+        }
+    }
+    Ok(rows)
 }

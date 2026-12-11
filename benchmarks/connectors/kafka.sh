@@ -3,6 +3,8 @@ set -euo pipefail
 : "${KAFKA_HOME:?point to kafka_2.13-3.9.0}"
 : "${JAVA_HOME:?point to Java 21}"
 assets=$(cd -- "$(dirname -- "$0")" && pwd)
+CONNECTOR_TASKSET_BIN=$(realpath -e -- "${CONNECTOR_TASKSET_BIN:-$(type -P taskset)}")
+export CONNECTOR_TASKSET_BIN
 cd -- "$CONNECTOR_OUTPUT"
 run_dir=$(mktemp -d "$CONNECTOR_OUTPUT/broker.XXXXXX")
 broker_pid=
@@ -58,7 +60,7 @@ topics() {
 }
 cluster_id=$(tool kafka-storage.sh random-uuid)
 tool kafka-storage.sh format -t "$cluster_id" -c "$run_dir/server.properties"
-taskset -c "$BROKER_CPU" "$KAFKA_HOME/bin/kafka-server-start.sh" "$run_dir/server.properties" > "$run_dir/broker.log" 2>&1 &
+"$CONNECTOR_TASKSET_BIN" -c "$BROKER_CPU" "$KAFKA_HOME/bin/kafka-server-start.sh" "$run_dir/server.properties" > "$run_dir/broker.log" 2>&1 &
 broker_pid=$!
 for _ in {1..30}; do
     if timeout 6s bash -c 'until (echo > /dev/tcp/127.0.0.1/29392) 2>/dev/null; do sleep .25; done'; then

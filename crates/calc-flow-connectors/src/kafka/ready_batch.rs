@@ -53,6 +53,79 @@ pub(super) fn option_error(message: &str) -> CalcFlowError {
 type Received<'a> = std::result::Result<BorrowedMessage<'a>, KafkaError>;
 type PolledRecord = std::result::Result<DecodedRecord, ConnectorError>;
 
+struct FixedBudget {
+    rows: usize,
+    bytes: usize,
+    input: usize,
+}
+
+impl FixedBudget {
+    fn admit(&mut self, payload: &[u8], layout: &GroupLayout, schema: &SchemaRef) -> Option<usize> {
+        self.input = self.input.checked_sub(payload.len())?;
+        let rows = fixed_json::validate_json(payload, schema).ok()?;
+        // The ordinary fixed decoder rejects empty frames. Other codecs can
+        // emit zero-row messages through the ordinary admission path.
+        if rows == 0 {
+            return None;
+        }
+        self.rows = self.rows.checked_sub(rows)?;
+        self.bytes = self
+            .bytes
+            .checked_sub(layout.byte_upper_bound(rows, payload.len())?)?;
+        Some(rows)
+    }
+}
+
+fn fixed_position(
+    message: &BorrowedMessage<'_>,
+    config: &KafkaSourceConfig,
+    next_offsets: &BTreeMap<i32, i64>,
+) -> Option<(i32, i64, i64)> {
+    let partition = message.partition();
+    let offset = message.offset();
+    let next_offset = offset.checked_add(1)?;
+    if message.topic() != config.topic
+        || offset < 0
+        || config.partitions.binary_search(&partition).is_err()
+        || next_offsets
+            .get(&partition)
+            .is_some_and(|next| offset < *next)
+    {
+        return None;
+    }
+    Some((partition, offset, next_offset))
+}
+
+fn decode_fixed_message(decoder: &mut Decoder, payload: &[u8], rows: usize) -> Option<()> {
+    let expected_rows = decoder.len() + rows;
+    (decoder.decode(payload).ok()? == payload.len()
+        && !decoder.has_partial_record()
+        && decoder.len() == expected_rows)
+        .then_some(())
+}
+
+fn admit_fixed(
+    candidate: Option<&Received<'_>>,
+    config: &KafkaSourceConfig,
+    next_offsets: &BTreeMap<i32, i64>,
+    budget: &mut FixedBudget,
+    layout: &GroupLayout,
+    schema: &SchemaRef,
+    decoder: &mut Decoder,
+) -> Option<(i32, i64, i64, usize)> {
+    let message = candidate?.as_ref().ok()?;
+    let (partition, offset, next_offset) = fixed_position(message, config, next_offsets)?;
+    let payload = message.payload().unwrap_or_default();
+    let rows = budget.admit(payload, layout, schema)?;
+    decode_fixed_message(decoder, payload, rows)?;
+    Some((partition, offset, next_offset, rows))
+}
+
+fn complete_fixed_record(decoder: &mut Decoder, byte_budget: usize) -> Option<RecordBatch> {
+    let record = decoder.flush().ok()??;
+    (record.get_array_memory_size() <= byte_budget).then_some(record)
+}
+
 pub(super) struct ReadyBatching {
     limit: usize,
     schema: SchemaRef,
@@ -202,44 +275,23 @@ impl ReadyBatching {
         let mut next_offsets = self.next_offsets.clone();
         let mut sequence = self.sequence;
         let mut coordinates = Vec::with_capacity(self.limit);
-        let mut remaining_rows = max_rows;
         let byte_budget = max_bytes.min(self.max_ingress_bytes);
-        let mut remaining_bytes = byte_budget;
-        // Bound speculative tape input independently of output size. Large
-        // messages still use the existing per-message reader.
-        let mut remaining_input = max_bytes.min(8 * 1024 * 1024);
+        let mut budget = FixedBudget {
+            rows: max_rows,
+            bytes: byte_budget,
+            // Cap speculative tape input independently of output size.
+            input: max_bytes.min(8 * 1024 * 1024),
+        };
         loop {
-            let message = buffered.last()?.as_ref().ok()?;
-            let partition = message.partition();
-            let offset = message.offset();
-            let next_offset = offset.checked_add(1)?;
-            if message.topic() != config.topic
-                || offset < 0
-                || config.partitions.binary_search(&partition).is_err()
-                || next_offsets
-                    .get(&partition)
-                    .is_some_and(|next| offset < *next)
-            {
-                return None;
-            }
-            let payload = message.payload().unwrap_or_default();
-            remaining_input = remaining_input.checked_sub(payload.len())?;
-            let rows = fixed_json::validate_json(payload, &self.schema).ok()?;
-            // The ordinary fixed decoder rejects empty frames. Other codecs
-            // can emit zero-row messages through the ordinary admission path.
-            if rows == 0 {
-                return None;
-            }
-            remaining_rows = remaining_rows.checked_sub(rows)?;
-            remaining_bytes =
-                remaining_bytes.checked_sub(layout.byte_upper_bound(rows, payload.len())?)?;
-            let expected_rows = decoder.len() + rows;
-            if decoder.decode(payload).ok()? != payload.len()
-                || decoder.has_partial_record()
-                || decoder.len() != expected_rows
-            {
-                return None;
-            }
+            let (partition, offset, next_offset, rows) = admit_fixed(
+                buffered.last(),
+                config,
+                &next_offsets,
+                &mut budget,
+                layout,
+                &self.schema,
+                &mut decoder,
+            )?;
             sequence = sequence.checked_add(1)?;
             next_offsets.insert(partition, next_offset);
             coordinates.push(json!([partition, offset, rows]));
@@ -252,10 +304,7 @@ impl ReadyBatching {
             buffered.push(message);
         }
 
-        let record = decoder.flush().ok()??;
-        if record.get_array_memory_size() > byte_budget {
-            return None;
-        }
+        let record = complete_fixed_record(&mut decoder, byte_budget)?;
         *decoder_slot = Some(decoder);
         let event = group_event(
             &config.topic,

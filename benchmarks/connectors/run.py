@@ -191,6 +191,7 @@ def run_kafka(parser, args, output, engines):
         BROKER_CPU=args.broker_cpu,
         WATCH_CPU=args.observer_cpu,
         COMPARE_PYTHON=sys.executable,
+        CONNECTOR_TASKSET_BIN=executable("taskset"),
     )
     for key in required:
         env[key] = str(Path(env[key]).resolve())
