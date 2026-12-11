@@ -539,16 +539,85 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
                         mechanism: "kafka-ledger".into(),
                         retention: calc_flow::RetentionClass::Unbounded,
                     },
-                    evidence,
+                    evidence.clone(),
                 )
                 .with_segments(segments),
             )
             .await
             .expect("committed marker suppresses replay after lost ack");
+
         recovery_sink
-            .close()
+            .recover(&calc_flow::SinkRecovery::from_parts(
+                calc_flow::Epoch::INITIAL,
+                false,
+                calc_flow::SinkDelivery::EpochIdempotent {
+                    mechanism: "kafka-ledger".into(),
+                    retention: calc_flow::RetentionClass::Unbounded,
+                },
+                evidence,
+            ))
             .await
-            .expect("recovery producer closes");
+            .expect("legacy manifest without a segment matches the committed ledger");
+        let mut source = calc_flow_connectors::kafka::KafkaSource::new(config.clone())
+            .expect("source constructs");
+        source.open(None).await.expect("assigns earliest offsets");
+        let mut seen = 0;
+        for _ in 0..64 {
+            if let Some(SourceEvent::Data { batch, cursor }) = source.next().await.expect("polls") {
+                seen += batch.num_rows();
+                let offsets = cursor.payload().get("offsets").expect("offset map");
+                assert!(offsets.is_object(), "cursor carries partition offsets");
+                if seen >= 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, 2, "recovery did not duplicate committed rows");
+
+        let next = calc_flow::Epoch::new(2).unwrap();
+        recovery_sink.begin_epoch(next).await.unwrap();
+        recovery_sink.write(&batch).await.unwrap();
+        let prepared = recovery_sink.pre_commit(next).await.unwrap();
+        let segments = recovery_sink.pre_commit_segments(next).await.unwrap();
+        // Drop the producer after capturing the durable recovery inputs and
+        // before any Kafka commit. The replacement fences the old transaction.
+        drop(recovery_sink);
+        let mut replacement =
+            calc_flow_connectors::kafka::TransactionalKafkaSink::new(sink_config.clone()).unwrap();
+        replacement.open().await.unwrap();
+        let missing = replacement
+            .recover(&calc_flow::SinkRecovery::from_parts(
+                next,
+                false,
+                calc_flow::SinkDelivery::EpochIdempotent {
+                    mechanism: "kafka-ledger".into(),
+                    retention: calc_flow::RetentionClass::Unbounded,
+                },
+                prepared.clone(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("prepared Kafka record segment is missing")
+        );
+        replacement
+            .recover(
+                &calc_flow::SinkRecovery::from_parts(
+                    next,
+                    false,
+                    calc_flow::SinkDelivery::EpochIdempotent {
+                        mechanism: "kafka-ledger".into(),
+                        retention: calc_flow::RetentionClass::Unbounded,
+                    },
+                    prepared,
+                )
+                .with_segments(segments),
+            )
+            .await
+            .expect("replays prepared records from the uncommitted epoch");
+        replacement.close().await.unwrap();
 
         let mut foreign_config = sink_config;
         foreign_config.topic = "another-target".into();
@@ -577,21 +646,30 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
         assert!(error.to_string().contains("target topic"), "{error}");
         foreign_sink.close().await.expect("foreign producer closes");
 
-        let mut source =
-            calc_flow_connectors::kafka::KafkaSource::new(config).expect("source constructs");
-        source.open(None).await.expect("assigns earliest offsets");
-        let mut seen = 0;
-        for _ in 0..64 {
-            if let Some(SourceEvent::Data { batch, cursor }) = source.next().await.expect("polls") {
-                seen += batch.num_rows();
-                let offsets = cursor.payload().get("offsets").expect("offset map");
-                assert!(offsets.is_object(), "cursor carries partition offsets");
-                if seen >= 2 {
-                    break;
-                }
-            }
+        use rdkafka::consumer::{BaseConsumer, Consumer};
+
+        let reader: BaseConsumer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", config.bootstrap_servers)
+            .set("group.id", "calc-flow-kafka-recovery-test")
+            .set("enable.auto.commit", "false")
+            .set("isolation.level", "read_committed")
+            .create()
+            .unwrap();
+        let mut assignment = rdkafka::TopicPartitionList::new();
+        assignment
+            .add_partition_offset(topic, 0, rdkafka::Offset::Beginning)
+            .unwrap();
+        reader.assign(&assignment).unwrap();
+        for _ in 0..2 {
+            reader
+                .poll(Duration::from_secs(10))
+                .expect("committed record is visible")
+                .expect("reads Kafka record");
         }
-        assert_eq!(seen, 2, "recovery did not duplicate committed rows");
+        assert!(
+            reader.poll(Duration::from_millis(500)).is_none(),
+            "the aborted epoch and repeated recovery must not add committed records"
+        );
     });
 }
 
@@ -1487,4 +1565,101 @@ fn transactional_sink_recovery_validates_identity_evidence() {
     let error = validate_recovery_evidence("calc-flow-test", &missing)
         .expect_err("missing identity evidence fails closed");
     assert!(error.to_string().contains("transactional ID"), "{error}");
+}
+
+#[tokio::test]
+#[ignore = "requires a real Kafka broker and CALC_FLOW_CONNECTOR_CONTAINERS=1"]
+async fn kafka_epoch_distinguishes_staging_bounds_from_broker_ack_errors() {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use calc_flow::Epoch;
+    use calc_flow_connectors::kafka::TransactionalKafkaSink;
+    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::client::DefaultClientContext;
+
+    if !containers_enabled() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let name = root.path().file_name().unwrap().to_str().unwrap();
+    let topic = format!("bounds-{name}");
+    let ledger = format!("bounds-ledger-{name}");
+    let limited = format!("bounds-ack-{name}");
+    provision_ledger(&bootstrap(), &ledger).await;
+    let admin: AdminClient<DefaultClientContext> = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", bootstrap())
+        .create()
+        .unwrap();
+    for result in admin
+        .create_topics(
+            &[
+                NewTopic::new(&topic, 1, TopicReplication::Fixed(1)),
+                NewTopic::new(&limited, 1, TopicReplication::Fixed(1))
+                    .set("max.message.bytes", "1024"),
+            ],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap()
+    {
+        result.unwrap();
+    }
+    let batch = Batch::table(
+        vec![
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                vec![Arc::new(Int64Array::from(vec![123_456_789; 1024]))],
+            )
+            .unwrap(),
+        ],
+        calc_flow::BatchMetadata::default(),
+    )
+    .unwrap();
+
+    for (case, config_topic) in [("row", &topic), ("byte", &topic), ("ACK", &limited)] {
+        let mut options = sink_options();
+        options.insert("bootstrap_servers".into(), json!(bootstrap()));
+        options.insert("topic".into(), json!(config_topic));
+        options.insert("ledger_topic".into(), json!(ledger));
+        options.insert("pipeline".into(), json!(format!("bounds-{case}-{name}")));
+        if case == "byte" {
+            options.insert("max_epoch_bytes".into(), json!(1024));
+        }
+        let mut sink =
+            TransactionalKafkaSink::new(KafkaSinkConfig::from_options(&options).unwrap()).unwrap();
+        sink.open().await.unwrap();
+        sink.begin_epoch(Epoch::INITIAL).await.unwrap();
+        let error = match case {
+            "row" => {
+                for _ in 0..(1_000_000 / 1024) {
+                    sink.write(&batch).await.unwrap();
+                }
+                sink.write(&batch).await.unwrap_err()
+            }
+            "byte" => sink.write(&batch).await.unwrap_err(),
+            _ => {
+                sink.write(&batch)
+                    .await
+                    .expect("native queue accepted the record");
+                let error = sink.pre_commit(Epoch::INITIAL).await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    sink.pre_commit(Epoch::INITIAL)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                );
+                error
+            }
+        };
+        println!("{case}: {error}");
+        let expected = match case {
+            "row" => "epoch row limit exceeded: 1000448 > 1000000",
+            "byte" => "epoch byte limit exceeded",
+            _ => "Kafka delivery ACK failed",
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        sink.abort(Epoch::INITIAL, None).await.unwrap();
+    }
 }

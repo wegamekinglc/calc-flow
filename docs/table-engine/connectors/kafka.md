@@ -514,11 +514,27 @@ setting it to `0`, arms no watermark timer and publishes the watermark after
 every record batch that advances the observed `event_time` maximum instead. See
 [stream projects](../projects.md#stream-projects-and-connector-bindings).
 
+Within each transaction, the sink can enqueue multiple Kafka records before
+waiting for delivery acknowledgments. It applies backpressure at 128 queued
+records or 8 MiB of unacknowledged payload per sink. A single record larger
+than the window is admitted on its own if the existing producer and epoch
+limits allow it. Pre-commit waits for every delivery acknowledgment before
+producing checkpoint evidence. A failed acknowledgment prevents commit.
+
+`max_epoch_rows` and `max_epoch_bytes` still bound the staged transaction
+independently of the acknowledgment window. For high-throughput workloads,
+size the epoch row bound for the number of rows handled by one runner between
+checkpoints.
+
 The ledger topic must be dedicated, have exactly one partition, and use only
 `cleanup.policy=compact`. Calc Flow derives the transactional ID from pipeline
 and output identity; a project cannot supply it. Recovery validates the exact
 prepared record bytes, target topic, wire format, and Arrow schema identity,
-then checks the committed epoch marker before replay. Older markers lack the
+then checks the committed epoch marker before replay. Older project
+checkpoints that omitted the prepared segment can still settle an epoch
+whose marker matches the durable evidence. A canonical empty segment can
+be reconstructed from its checksum. Replay of a nonempty uncommitted
+epoch requires the prepared bytes. Older markers lack the
 topic and schema identity and cannot authenticate a recovery attempt. Reconcile
 the pending epoch against the target topic and durable checkpoint before
 starting a fresh sink identity and ledger; do not delete the old marker to

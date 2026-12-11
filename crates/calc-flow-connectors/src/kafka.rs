@@ -7,7 +7,7 @@
 //! sink commits through Kafka transactions with a transactional ID
 //! derived from the pipeline and sink identity, never from secrets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -24,8 +24,9 @@ use calc_flow::{
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::Message;
-use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::{Offset, config::ClientConfig};
 use serde_json::Value;
@@ -1002,13 +1003,10 @@ fn kafka_cursor(offsets: &BTreeMap<i32, i64>, sequence: u64) -> Result<Cursor> {
 
 /// Whether a poll error reflects a broker outage rather than a
 /// protocol failure.
-fn is_transient_transport_error(error: &rdkafka::error::KafkaError) -> bool {
+fn is_transient_transport_error(error: &KafkaError) -> bool {
     matches!(
         error.rdkafka_error_code(),
-        Some(
-            rdkafka::types::RDKafkaErrorCode::BrokerTransportFailure
-                | rdkafka::types::RDKafkaErrorCode::AllBrokersDown,
-        )
+        Some(RDKafkaErrorCode::BrokerTransportFailure | RDKafkaErrorCode::AllBrokersDown,)
     )
 }
 
@@ -1493,10 +1491,103 @@ pub struct TransactionalKafkaSink {
     lifecycle: OnceLock<ProducerLifecycle>,
     init_inflight: Option<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>>,
     active: bool,
-    delivered: u64,
+    staged_rows: u64,
     pending_records: Vec<Vec<u8>>,
     pending_bytes: u64,
     pending_schema_hash: Option<String>,
+    deliveries: TransactionDeliveries,
+}
+
+#[derive(Default)]
+struct TransactionDeliveries {
+    pending: VecDeque<(usize, DeliveryFuture)>,
+    bytes: usize,
+    failure: Option<ConnectorError>,
+}
+
+impl TransactionDeliveries {
+    const MAX_RECORDS: usize = 128;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    async fn enqueue(
+        &mut self,
+        producer: &FutureProducer,
+        topic: &str,
+        payload: &[u8],
+        operation: &str,
+    ) -> Result<()> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone().into());
+        }
+
+        // Preserve support for a single large record up to the existing
+        // staging and producer limits by admitting it with an empty window.
+        while !self.pending.is_empty()
+            && (self.pending.len() >= Self::MAX_RECORDS
+                || self.bytes.saturating_add(payload.len()) > Self::MAX_BYTES)
+        {
+            self.acknowledge_next(operation).await?;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut record = FutureRecord::<(), _>::to(topic).payload(payload);
+        loop {
+            match producer.send_result(record) {
+                Ok(delivery) => {
+                    self.pending.push_back((payload.len(), delivery));
+                    self.bytes += payload.len();
+                    return Ok(());
+                }
+                Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), retry))
+                    if tokio::time::Instant::now() < deadline =>
+                {
+                    record = retry;
+                    if self.pending.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    } else {
+                        self.acknowledge_next(operation).await?;
+                    }
+                }
+                Err((error, _)) => {
+                    return Err(self.fail(operation, &format!("Kafka enqueue failed: {error}")));
+                }
+            }
+        }
+    }
+
+    async fn acknowledge_next(&mut self, operation: &str) -> Result<()> {
+        let Some((bytes, delivery)) = self.pending.front_mut() else {
+            return Ok(());
+        };
+        // Retain ownership until the ACK arrives even if the caller's wait
+        // is cancelled. Abort can then discard the entire window together.
+        let result = delivery.await;
+        self.bytes -= *bytes;
+        self.pending.pop_front();
+        match result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err((error, _))) => {
+                Err(self.fail(operation, &format!("Kafka delivery ACK failed: {error}")))
+            }
+            Err(_) => Err(self.fail(operation, "Kafka delivery ACK channel closed")),
+        }
+    }
+
+    async fn drain(&mut self, operation: &str) -> Result<()> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone().into());
+        }
+        while !self.pending.is_empty() {
+            self.acknowledge_next(operation).await?;
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, operation: &str, detail: &str) -> CalcFlowError {
+        let error = connector_failure(operation, detail);
+        self.failure = Some(error.clone());
+        error.into()
+    }
 }
 
 const PREPARED_RECORDS_SEGMENT: &str = "records";
@@ -1531,10 +1622,11 @@ impl TransactionalKafkaSink {
             lifecycle: OnceLock::new(),
             init_inflight: None,
             active: false,
-            delivered: 0,
+            staged_rows: 0,
             pending_records: Vec::new(),
             pending_bytes: 0,
             pending_schema_hash: None,
+            deliveries: TransactionDeliveries::default(),
         })
     }
 
@@ -1621,7 +1713,7 @@ impl TransactionalKafkaSink {
                         latest = Some(marker);
                     }
                     Ok(_) => {}
-                    Err(rdkafka::error::KafkaError::PartitionEOF(_)) => return Ok(latest),
+                    Err(KafkaError::PartitionEOF(_)) => return Ok(latest),
                     Err(error) => return Err(fail("recover", &error.to_string())),
                 }
             }
@@ -1799,6 +1891,17 @@ fn validate_prepared_evidence(
     records: &[Vec<u8>],
     live_schema_hash: Option<&str>,
 ) -> Result<()> {
+    validate_prepared_metadata(config, epoch, evidence, live_schema_hash)?;
+    let segment = encode_records(records)?;
+    crate::evidence::check_segment(evidence, &segment).map_err(|message| fail("recover", &message))
+}
+
+fn validate_prepared_metadata(
+    config: &KafkaSinkConfig,
+    epoch: calc_flow::Epoch,
+    evidence: &JsonMap,
+    live_schema_hash: Option<&str>,
+) -> Result<()> {
     validate_recovery_evidence(&config.transactional_id, evidence)?;
     let protocol = |message: String| fail("recover", &message);
     crate::evidence::check_epoch(evidence, epoch).map_err(protocol)?;
@@ -1834,8 +1937,20 @@ fn validate_prepared_evidence(
         ));
     }
     crate::evidence::check_segment_id(evidence, PREPARED_RECORDS_SEGMENT).map_err(protocol)?;
-    let segment = encode_records(records)?;
-    crate::evidence::check_segment(evidence, &segment).map_err(protocol)?;
+    let segment_hash =
+        crate::evidence::string_field(evidence, "segment_sha256").map_err(protocol)?;
+    if segment_hash.len() != 64
+        || !segment_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || evidence
+            .get("segment_bytes")
+            .and_then(Value::as_u64)
+            .is_none_or(|bytes| bytes < 8)
+    {
+        return Err(fail(
+            "recover",
+            "prepared record segment metadata is invalid",
+        ));
+    }
     Ok(())
 }
 
@@ -1910,7 +2025,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
             producer.begin_transaction()
         })
         .await?;
-        self.delivered = 0;
+        self.staged_rows = 0;
         self.pending_records.clear();
         self.pending_bytes = 0;
         self.pending_schema_hash = None;
@@ -1938,30 +2053,38 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         }
         let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
         let next_rows = self
-            .delivered
+            .staged_rows
             .checked_add(rows)
             .ok_or_else(|| fail("write", "Kafka epoch row count exhausted u64"))?;
         let next_bytes = self
             .pending_bytes
             .checked_add(u64::try_from(payload.len()).unwrap_or(u64::MAX))
             .ok_or_else(|| fail("write", "Kafka epoch byte count exhausted u64"))?;
-        if next_rows > self.config.max_epoch_rows || next_bytes > self.config.max_epoch_bytes {
+        if next_rows > self.config.max_epoch_rows {
             return Err(fail(
                 "write",
-                "Kafka epoch exceeds configured staging bounds",
+                &format!(
+                    "Kafka epoch row limit exceeded: {next_rows} > {}",
+                    self.config.max_epoch_rows
+                ),
             ));
         }
-        let record = FutureRecord::<Vec<u8>, Vec<u8>>::to(&self.config.topic).payload(&payload);
-        let delivery = self
-            .producer
-            .send(record, Duration::from_secs(10))
-            .await
-            .map_err(|(error, _message)| fail("write", &error.to_string()))?;
+        if next_bytes > self.config.max_epoch_bytes {
+            return Err(fail(
+                "write",
+                &format!(
+                    "Kafka epoch byte limit exceeded: {next_bytes} > {}",
+                    self.config.max_epoch_bytes
+                ),
+            ));
+        }
+        self.deliveries
+            .enqueue(&self.producer, &self.config.topic, &payload, "write")
+            .await?;
         self.pending_records.push(payload);
         self.pending_bytes = next_bytes;
-        self.delivered = next_rows;
+        self.staged_rows = next_rows;
         self.pending_schema_hash = Some(schema_hash);
-        let _ = delivery;
         Ok(())
     }
 
@@ -1969,10 +2092,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         if !self.active {
             return Err(fail("pre_commit", "pre_commit before begin_epoch"));
         }
-        blocking_producer_call(&self.producer, &self.lifecycle, "pre_commit", |producer| {
-            producer.flush(Duration::from_secs(30))
-        })
-        .await?;
+        self.deliveries.drain("pre_commit").await?;
         let schema_hash = self
             .pending_schema_hash
             .clone()
@@ -1980,7 +2100,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         prepared_kafka_evidence(
             &self.config,
             epoch,
-            self.delivered,
+            self.staged_rows,
             &schema_hash,
             &self.pending_records,
         )
@@ -2000,6 +2120,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         if !self.active {
             return Err(fail("commit", "commit without an active transaction"));
         }
+        self.deliveries.drain("commit").await?;
         let live_schema_hash = self
             .pending_schema_hash
             .clone()
@@ -2035,6 +2156,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
             .await?;
             self.active = false;
         }
+        self.deliveries = TransactionDeliveries::default();
         self.pending_records.clear();
         self.pending_bytes = 0;
         self.pending_schema_hash = None;
@@ -2042,19 +2164,19 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
     }
 
     async fn recover(&mut self, recovery: &SinkRecovery) -> Result<()> {
-        validate_recovery_evidence(&self.config.transactional_id, recovery.pre_commit())?;
-        let segment = recovery
-            .segments()
-            .get(PREPARED_RECORDS_SEGMENT)
-            .ok_or_else(|| fail("recover", "prepared Kafka record segment is missing"))?;
-        let records = decode_records(segment)?;
-        validate_prepared_evidence(
-            &self.config,
-            recovery.epoch(),
-            recovery.pre_commit(),
-            &records,
-            None,
-        )?;
+        let evidence = recovery.pre_commit();
+        validate_prepared_metadata(&self.config, recovery.epoch(), evidence, None)?;
+        let records = if let Some(segment) = recovery.segments().get(PREPARED_RECORDS_SEGMENT) {
+            crate::evidence::check_segment(evidence, segment)
+                .map_err(|message| fail("recover", &message))?;
+            Some(decode_records(segment)?)
+        } else if crate::evidence::check_segment(evidence, &0_u64.to_be_bytes()).is_ok() {
+            Some(Vec::new())
+        } else {
+            // Older compiled projects omitted the segment. A matching
+            // committed marker can settle them without reconstructing data.
+            None
+        };
         if let Some(marker) = self.latest_ledger_marker().await? {
             validate_ledger_marker_target(&marker, &self.config.topic)?;
             if marker.format.as_deref() != Some(kafka_format_name(self.config.format)) {
@@ -2071,7 +2193,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
                     "Kafka ledger marker schema hash is missing or invalid",
                 ));
             }
-            if marker.epoch > recovery.epoch().as_u64() {
+            if marker.epoch > recovery.epoch().as_u64() && records.is_some() {
                 return Ok(());
             }
             if marker.epoch == recovery.epoch().as_u64() {
@@ -2088,6 +2210,12 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
                 return Ok(());
             }
         }
+        let records = records.ok_or_else(|| {
+            fail(
+                "recover",
+                "prepared Kafka record segment is missing and no matching epoch was committed",
+            )
+        })?;
         blocking_producer_call(&self.producer, &self.lifecycle, "recover", |producer| {
             producer.begin_transaction()
         })

@@ -1310,6 +1310,10 @@ impl TransactionalStreamSink for DeferredProjectTransactionalSink {
         self.inner()?.pre_commit(epoch).await
     }
 
+    async fn pre_commit_segments(&mut self, epoch: Epoch) -> Result<BTreeMap<String, Vec<u8>>> {
+        self.inner()?.pre_commit_segments(epoch).await
+    }
+
     async fn commit(&mut self, epoch: Epoch, pre_commit: &JsonMap) -> Result<()> {
         self.inner()?.commit(epoch, pre_commit).await
     }
