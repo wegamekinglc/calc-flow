@@ -278,6 +278,15 @@ impl ConnectorSinkFactory for MySqlSinkFactory {
 /// # Errors
 /// Returns a registry conflict when this identity is already registered.
 pub fn register_mysql_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
+    let finite = Arc::new(batch::MySqlBatchSourceFactory::new());
+    if registry
+        .snapshot()
+        .resolve_finite_source(&identity())
+        .is_ok()
+    {
+        // Report the occupied slot before changing either stream registration.
+        return registry.register_finite_source(finite);
+    }
     registry.register_connector(
         descriptor(),
         ConnectorFactories::both(
@@ -285,5 +294,5 @@ pub fn register_mysql_connectors(registry: &mut ConnectorRegistry) -> Result<()>
             Arc::new(MySqlSinkFactory::new()),
         ),
     )?;
-    registry.register_finite_source(Arc::new(batch::MySqlBatchSourceFactory::new()))
+    registry.register_finite_source(finite)
 }

@@ -274,3 +274,151 @@ async fn batch_mysql_bounds_wire_packets_and_retained_rows_with_projected_column
         .await
         .unwrap();
 }
+
+#[test]
+fn occupied_finite_mysql_slot_leaves_both_stream_slots_free() {
+    let identity = identity();
+    let factory = registry().resolve_finite_source(&identity).unwrap();
+    let mut occupied = ConnectorRegistry::new();
+    occupied
+        .register_finite_source(Arc::clone(&factory))
+        .unwrap();
+
+    let error = register_mysql_connectors(&mut occupied).unwrap_err();
+    assert!(matches!(error, calc_flow::CalcFlowError::Conflict { .. }));
+    let snapshot = occupied.snapshot();
+    assert!(snapshot.resolve_source(&identity).is_err());
+    assert!(snapshot.resolve_sink(&identity).is_err());
+    assert!(Arc::ptr_eq(
+        &snapshot.resolve_finite_source(&identity).unwrap(),
+        &factory
+    ));
+}
+
+async fn wait_for_metadata_lock(conn: &mut Conn, statement: &str) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let waiting: Option<u64> = conn.exec_first(
+                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND INFO = ?",
+                (statement,),
+            ).await.unwrap();
+            if waiting == Some(1) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("statement waiting for a metadata lock");
+}
+
+async fn create_snapshot_fixture(conn: &mut Conn, create: &str, drop: &str) {
+    conn.query_drop(drop).await.unwrap();
+    conn.query_drop(create).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MySQL 8.4 and CALC_FLOW_CONNECTOR_CONTAINERS=1"]
+async fn batch_mysql_waits_for_table_copy_before_anchoring_the_snapshot() {
+    let url = test_url();
+    let mut blocker = admin(&url).await;
+    let mut ddl = admin(&url).await;
+    let mut observer = admin(&url).await;
+    let copy = "ALTER TABLE calcflow_mysql_finite_copy ENGINE=InnoDB, ALGORITHM=COPY";
+    create_snapshot_fixture(
+        &mut blocker,
+        "CREATE TABLE calcflow_mysql_finite_copy (id BIGINT UNSIGNED NOT NULL, price DOUBLE NULL, memo VARCHAR(128) NOT NULL) ENGINE=InnoDB",
+        "DROP TABLE IF EXISTS calcflow_mysql_finite_copy",
+    ).await;
+    blocker
+        .query_drop("INSERT INTO calcflow_mysql_finite_copy VALUES (21, 2.5, 'before-copy')")
+        .await
+        .unwrap();
+    blocker
+        .query_drop("START TRANSACTION READ ONLY")
+        .await
+        .unwrap();
+    blocker
+        .query_drop("SELECT id FROM calcflow_mysql_finite_copy LIMIT 1")
+        .await
+        .unwrap();
+
+    let table_copy = tokio::spawn(async move { ddl.query_drop(copy).await });
+    wait_for_metadata_lock(&mut observer, copy).await;
+
+    let registry = registry();
+    let factory = registry.resolve_finite_source(&identity()).unwrap();
+    let binding = serde_json::from_value(binding("calcflow_mysql_finite_copy")).unwrap();
+    let snapshot = tokio::spawn(async move { factory.open(&binding, &url).await });
+    wait_for_metadata_lock(
+        &mut observer,
+        "SELECT 1 FROM `calcflow_mysql_finite_copy` LIMIT 0",
+    )
+    .await;
+    blocker.query_drop("ROLLBACK").await.unwrap();
+    table_copy.await.unwrap().unwrap();
+
+    let opened = snapshot.await.unwrap().unwrap();
+    let context = SessionContext::new();
+    let result = context
+        .read_table(opened.provider)
+        .unwrap()
+        .select_columns(&["id"])
+        .unwrap()
+        .collect()
+        .await;
+    observer
+        .query_drop("DROP TABLE calcflow_mysql_finite_copy")
+        .await
+        .unwrap();
+    let records = result.unwrap();
+    assert_eq!(records.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(
+        records[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0),
+        21
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MySQL 8.4 and CALC_FLOW_CONNECTOR_CONTAINERS=1"]
+async fn batch_mysql_open_locks_the_table_and_anchors_even_an_empty_snapshot() {
+    let url = test_url();
+    let mut writer = admin(&url).await;
+    let mut observer = admin(&url).await;
+    create_snapshot_fixture(
+        &mut writer,
+        "CREATE TABLE calcflow_mysql_finite_open (id BIGINT UNSIGNED NOT NULL, price DOUBLE NULL, memo VARCHAR(128) NOT NULL) ENGINE=InnoDB",
+        "DROP TABLE IF EXISTS calcflow_mysql_finite_open",
+    ).await;
+    let registry = registry();
+    let factory = registry.resolve_finite_source(&identity()).unwrap();
+    let binding = serde_json::from_value(binding("calcflow_mysql_finite_open")).unwrap();
+    let opened = factory.open(&binding, &url).await.unwrap();
+
+    writer
+        .query_drop(
+            "INSERT INTO calcflow_mysql_finite_open VALUES (1, NULL, 'committed-after-open')",
+        )
+        .await
+        .unwrap();
+    let drop_table = "DROP TABLE calcflow_mysql_finite_open";
+    let ddl = tokio::spawn(async move { writer.query_drop(drop_table).await });
+    wait_for_metadata_lock(&mut observer, drop_table).await;
+
+    let context = SessionContext::new();
+    let records = context
+        .read_table(opened.provider)
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(records.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    tokio::time::timeout(Duration::from_secs(6), ddl)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

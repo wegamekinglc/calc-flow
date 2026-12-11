@@ -58,10 +58,11 @@ monotonic cursor assumptions and does not provide binlog CDC; see
 Register the `mysql/1.0.0` source in a batch project with one table input and
 an explicit Arrow schema. The same `url` secret slot and TLS settings used
 for streaming apply. A finite scan opens a read-only InnoDB snapshot at
-`REPEATABLE READ` and holds the table metadata lock while it validates and
-reads the declaration. It issues one prepared SELECT per scan and requests
-only the columns the graph needs. The collector closes the MySQL session on
-completion, error, or cancellation.
+`REPEATABLE READ`. It acquires the table metadata lock, validates the declared
+schema, and anchors the read view before returning the source to the batch
+plan. The scan then issues one prepared SELECT for the columns the graph
+needs. The collector closes the MySQL session on completion, error, or
+cancellation.
 
 The schema's names, signedness, Arrow types, and nullability must match the
 requested MySQL columns. Use `max_batch_rows` and `max_batch_bytes` to size

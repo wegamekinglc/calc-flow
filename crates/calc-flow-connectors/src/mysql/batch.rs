@@ -24,7 +24,7 @@ use tokio::sync::mpsc::Sender;
 
 use super::config::{BatchConfig, identifier};
 use super::source::{load_schema, row_bytes};
-use super::{connect, database, descriptor, endpoint, fail, require_innodb, start_snapshot, types};
+use super::{connect, database, descriptor, endpoint, fail, require_innodb, types};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -132,18 +132,8 @@ impl SnapshotTable {
     async fn open(config: BatchConfig, url: &str) -> Result<Self> {
         let connection = &config.connection;
         let mut snapshot = SnapshotConnection::new(connect(url, connection, config.bytes).await?);
-        let conn = snapshot.conn();
         let table = identifier(&connection.table)?;
-        start_snapshot(conn, connection.timeout).await?;
-        // Hold a table metadata lock through the read, including schema inspection.
-        database(
-            "schema",
-            connection.timeout,
-            conn.query_drop(format!("SELECT 1 FROM {table} LIMIT 0")),
-        )
-        .await?;
-        require_innodb(conn, &connection.table, connection.timeout).await?;
-        let schema = load_schema(conn, connection, &config.columns).await?;
+        let schema = anchor_snapshot(snapshot.conn(), &config, &table).await?;
         Ok(Self {
             connection: Arc::new(Mutex::new(Some(snapshot))),
             schema,
@@ -153,6 +143,40 @@ impl SnapshotTable {
             batch_bytes: config.bytes,
         })
     }
+}
+
+async fn anchor_snapshot(conn: &mut Conn, config: &BatchConfig, table: &str) -> Result<SchemaRef> {
+    let connection = &config.connection;
+    let timeout = connection.timeout;
+    database(
+        "open",
+        timeout,
+        conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+    )
+    .await?;
+    database(
+        "open",
+        timeout,
+        conn.query_drop("START TRANSACTION READ ONLY"),
+    )
+    .await?;
+    // Resolve the table and keep its metadata lock before opening the read view.
+    database(
+        "schema",
+        timeout,
+        conn.query_drop(format!("SELECT 1 FROM {table} LIMIT 0")),
+    )
+    .await?;
+    require_innodb(conn, &connection.table, timeout).await?;
+    let schema = load_schema(conn, connection, &config.columns).await?;
+    // A consistent table read anchors the view before returning the provider.
+    database(
+        "open",
+        timeout,
+        conn.query_drop(format!("SELECT 1 FROM {table} LIMIT 1")),
+    )
+    .await?;
+    Ok(schema)
 }
 
 #[async_trait]
