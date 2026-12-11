@@ -401,6 +401,26 @@ class EquivalentMeasurementTests(unittest.TestCase):
         self.assertEqual(candidate["report"]["build"]["commit_sha"], MEASUREMENT)
         self.assertEqual((github, reports), before)
 
+    def test_partial_base_without_aggregate_checks_the_merged_pr_tree(self) -> None:
+        for same_tree in (True, False):
+            with self.subTest(same_tree=same_tree):
+                github, reports = _fixture()
+                github[f"{PREFIX}/commits/{BASE}/statuses?per_page=100"][0].pop(0)
+                if not same_tree:
+                    github[f"{PREFIX}/git/commits/{HEAD}"][0]["tree"]["sha"] = "e" * 40
+
+                result = _resolve_fixture(github, reports)
+
+                if same_tree:
+                    self.assertEqual(result["origin"], "equivalent_merged_pr")
+                    self.assertEqual(result["compare_sha"], MEASUREMENT)
+                else:
+                    self.assertEqual(
+                        result["origin"], "default_incompatible_merge_tree"
+                    )
+                    self.assertEqual(result["compare_sha"], "")
+                self.assertNotIn("base_report", result)
+
     def test_different_pr_tree_uses_the_default_baseline(self) -> None:
         github, reports = _fixture()
         github[f"{PREFIX}/git/commits/{HEAD}"][0]["tree"]["sha"] = "e" * 40

@@ -432,11 +432,15 @@ def resolve(repository: str, base_sha: str) -> dict:
         return {**result, "origin": "default_no_flags"}
     if flags.keys() != FLAGS:
         _require_successful_statuses(statuses)
-    report = _coverage_report(repository, statuses)
-    if report["build"]["commit_sha"] != base_sha:
-        return _resolve_head_measurement(repository, base_sha, result, report)
-    if flags.keys() == FLAGS:
-        return {**result, "origin": "default_complete_flags", "base_report": report}
+    # A cancelled push can publish a flag before its aggregate is available.
+    # With only partial flags, look for a verified equivalent PR measurement.
+    if flags.keys() == FLAGS or statuses.keys() & AGGREGATES:
+        report = _coverage_report(repository, statuses)
+        if report["build"]["commit_sha"] != base_sha:
+            return _resolve_head_measurement(repository, base_sha, result, report)
+        result["base_report"] = report
+        if flags.keys() == FLAGS:
+            return {**result, "origin": "default_complete_flags"}
     tree = _tree(repository, base_sha)
     candidate = _equivalent_candidate(repository, base_sha, tree)
     if candidate is None:
@@ -449,7 +453,6 @@ def resolve(repository: str, base_sha: str) -> dict:
         **result,
         "origin": "equivalent_merged_pr",
         "source_tree": tree,
-        "base_report": report,
         "candidate": candidate,
         "compare_sha": candidate["measurement_sha"],
     }
