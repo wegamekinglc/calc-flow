@@ -204,11 +204,11 @@ def run_once(
         start = time.monotonic()
         # The operator supplies a built local binary. The command never uses a shell.
         with subprocess.Popen(  # nosec B603  # nosemgrep
-            command,
-            cwd=run,
+            command,  # nosemgrep: dangerous-subprocess-use-tainted-env-args
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
+            shell=False,
         ) as process:
             try:
                 first_visible, full_drain = observe(
@@ -262,14 +262,13 @@ def recovery_probe(binary: Path, measurement: Measurement) -> dict[str, object]:
         if remaining <= 0:
             raise TimeoutError("recovery probe exhausted the measurement budget")
         # The operator supplies the same executable as the benchmark.
-        # nosemgrep: dangerous-subprocess-use-audit
-        phase = subprocess.run(  # nosec B603
-            command,
-            cwd=run,
+        phase = subprocess.run(  # nosec B603  # nosemgrep
+            command,  # nosemgrep: dangerous-subprocess-use-tainted-env-args
             capture_output=True,
             text=True,
             timeout=remaining,
             check=False,
+            shell=False,
         )
         (run / f"{arm}-stdout.log").write_text(phase.stdout)
         (run / f"{arm}-stderr.log").write_text(phase.stderr)

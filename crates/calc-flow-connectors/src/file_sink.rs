@@ -11,14 +11,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
-    Batch, ConnectorError, ConnectorIdentity, ConnectorOperation, Epoch, FormatEncoder, JsonMap,
-    Result, SinkRecovery, TransactionalStreamSink,
+    Batch, BatchMetadata, CalcFlowError, ConnectorError, ConnectorIdentity, ConnectorOperation,
+    Epoch, FormatEncoder, JsonMap, Result, SinkRecovery, TransactionalStreamSink,
 };
 use serde_json::Value;
 
-use crate::options::required_string;
+use crate::options::{required_string, u64_option};
 use crate::parquet::ParquetCodec;
 
 /// The sink connector identity.
@@ -38,7 +39,7 @@ impl FileSinkConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`calc_flow::CalcFlowError::InvalidArgument`] for a missing
+    /// Returns [`CalcFlowError::InvalidArgument`] for a missing
     /// or non-string option.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
         let root = required_string(options, "path")?;
@@ -49,7 +50,7 @@ impl FileSinkConfig {
             || output == "."
             || output == ".."
         {
-            return Err(calc_flow::CalcFlowError::InvalidArgument {
+            return Err(CalcFlowError::InvalidArgument {
                 field: "output".into(),
                 message: "output must be one non-empty directory name".into(),
             });
@@ -87,6 +88,68 @@ pub struct TransactionalParquetSink {
     parts: Vec<String>,
     rows: u64,
     pending: Option<PendingFileOperation>,
+    buffer: Option<PartBuffer>,
+}
+
+const TARGET_PART_ROWS: &str = "target_part_rows";
+const TARGET_PART_BYTES: &str = "target_part_bytes";
+const MAX_PART_ROWS: usize = 1_000_000;
+const MAX_PART_BYTES: usize = 256 * 1024 * 1024;
+const MAX_BUFFERED_RECORD_BATCHES: usize = 1024;
+
+struct PartTarget {
+    rows: usize,
+    bytes: usize,
+}
+
+impl PartTarget {
+    fn from_options(options: &JsonMap) -> Result<Option<Self>> {
+        let rows = bounded_target(options, TARGET_PART_ROWS, MAX_PART_ROWS)?;
+        let bytes = bounded_target(options, TARGET_PART_BYTES, MAX_PART_BYTES)?;
+        Ok((rows.is_some() || bytes.is_some()).then(|| Self {
+            rows: rows.unwrap_or(65_536),
+            bytes: bytes.unwrap_or(64 * 1024 * 1024),
+        }))
+    }
+}
+
+fn bounded_target(options: &JsonMap, field: &str, max: usize) -> Result<Option<usize>> {
+    u64_option(options, field)?
+        .map(|value| {
+            usize::try_from(value)
+                .ok()
+                .filter(|amount| (1..=max).contains(amount))
+                .ok_or_else(|| CalcFlowError::InvalidArgument {
+                    field: field.into(),
+                    message: format!("expected 1 through {max}"),
+                })
+        })
+        .transpose()
+}
+
+struct PartBuffer {
+    target: PartTarget,
+    batches: Vec<RecordBatch>,
+    rows: usize,
+    bytes: usize,
+}
+
+impl PartBuffer {
+    fn exceeds(&self, batches: &[RecordBatch], rows: usize, bytes: usize) -> bool {
+        self.rows.saturating_add(rows) > self.target.rows
+            || self.bytes.saturating_add(bytes) > self.target.bytes
+            || self.batches.len().saturating_add(batches.len()) > MAX_BUFFERED_RECORD_BATCHES
+            || self
+                .batches
+                .first()
+                .is_some_and(|batch| batch.schema_ref() != batches[0].schema_ref())
+    }
+
+    fn reset(&mut self) -> Vec<RecordBatch> {
+        self.rows = 0;
+        self.bytes = 0;
+        std::mem::take(&mut self.batches)
+    }
 }
 
 struct PendingFileOperation {
@@ -110,7 +173,96 @@ impl TransactionalParquetSink {
             parts: Vec::new(),
             rows: 0,
             pending: None,
+            buffer: None,
         })
+    }
+
+    pub(crate) fn validate_options(options: &JsonMap) -> Result<()> {
+        FileSinkConfig::from_options(options)?;
+        PartTarget::from_options(options)?;
+        Ok(())
+    }
+
+    pub(crate) fn from_options(options: &JsonMap) -> Result<Self> {
+        let mut sink = Self::new(FileSinkConfig::from_options(options)?)?;
+        sink.buffer = PartTarget::from_options(options)?.map(|target| PartBuffer {
+            target,
+            batches: Vec::new(),
+            rows: 0,
+            bytes: 0,
+        });
+        Ok(sink)
+    }
+
+    async fn flush_part(&mut self, epoch: Epoch) -> Result<()> {
+        let Some(buffer) = &mut self.buffer else {
+            return Ok(());
+        };
+        if buffer.batches.is_empty() {
+            return Ok(());
+        }
+        let batch = Batch::table(
+            buffer.reset(),
+            BatchMetadata::new("file", 0, BTreeMap::new())?,
+        )?;
+        self.stage_part(epoch, batch).await
+    }
+
+    fn reserve_part(&mut self, epoch: Epoch, rows: usize) -> Result<PathBuf> {
+        let name = format!("part-{:04}.parquet", self.part);
+        let path = self.config.staging_dir(epoch).join(&name);
+        let part = self
+            .part
+            .checked_add(1)
+            .ok_or_else(|| Self::fail("write", &path, "part number exhausted"))?;
+        let rows = self
+            .rows
+            .checked_add(u64::try_from(rows).unwrap_or(u64::MAX))
+            .ok_or_else(|| Self::fail("write", &path, "row count exhausted"))?;
+        self.part = part;
+        self.rows = rows;
+        self.parts.push(name);
+        Ok(path)
+    }
+
+    async fn write_single_part(&mut self, epoch: Epoch, batch: &Batch) -> Result<()> {
+        let encoded = self.codec.encode(batch)?;
+        let path = self.reserve_part(epoch, batch.num_rows())?;
+        self.blocking(path.clone(), "write", move || {
+            std::fs::write(&path, encoded).map_err(Self::map_io("write", path))
+        })
+        .await
+    }
+
+    async fn buffer_part(&mut self, epoch: Epoch, batch: &Batch) -> Result<()> {
+        let buffer = self.buffer.as_ref().expect("part grouping is enabled");
+        let records = batch.table_payload()?.batches();
+        let rows = batch.num_rows();
+        let bytes = records
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .fold(0usize, usize::saturating_add);
+        if buffer.exceeds(records, rows, bytes) {
+            self.flush_part(epoch).await?;
+        }
+        let buffer = self.buffer.as_mut().expect("part grouping is enabled");
+        if buffer.exceeds(records, rows, bytes) {
+            return self.stage_part(epoch, batch.clone()).await;
+        }
+        buffer.batches.extend_from_slice(records);
+        buffer.rows += rows;
+        buffer.bytes += bytes;
+        Ok(())
+    }
+
+    async fn stage_part(&mut self, epoch: Epoch, batch: Batch) -> Result<()> {
+        let path = self.reserve_part(epoch, batch.num_rows())?;
+        let codec = self.codec.clone();
+        self.blocking(path.clone(), "write", move || {
+            let encoded = codec.encode(&batch)?;
+            std::fs::write(&path, encoded).map_err(Self::map_io("write", path))
+        })
+        .await
     }
 
     fn identity() -> ConnectorIdentity {
@@ -118,15 +270,12 @@ impl TransactionalParquetSink {
             .expect("the file sink identity is valid")
     }
 
-    fn map_io(
-        operation: &'static str,
-        path: PathBuf,
-    ) -> impl Fn(std::io::Error) -> calc_flow::CalcFlowError {
+    fn map_io(operation: &'static str, path: PathBuf) -> impl Fn(std::io::Error) -> CalcFlowError {
         move |error| Self::fail(operation, &path, &error.to_string())
     }
 
-    fn fail(operation: &str, path: &Path, detail: &str) -> calc_flow::CalcFlowError {
-        calc_flow::CalcFlowError::Connector(ConnectorError::new(
+    fn fail(operation: &str, path: &Path, detail: &str) -> CalcFlowError {
+        CalcFlowError::Connector(ConnectorError::new(
             Self::identity(),
             ConnectorOperation::new(operation).expect("operation name is non-empty"),
             &format!("{}: {detail}", path.display()),
@@ -181,10 +330,7 @@ impl TransactionalParquetSink {
     }
 }
 
-fn write_manifest(
-    staging: &Path,
-    evidence: &JsonMap,
-) -> std::result::Result<(), calc_flow::CalcFlowError> {
+fn write_manifest(staging: &Path, evidence: &JsonMap) -> std::result::Result<(), CalcFlowError> {
     let encoded = serde_json::to_vec(evidence).map_err(|error| {
         TransactionalParquetSink::fail("pre_commit", staging, &error.to_string())
     })?;
@@ -201,7 +347,7 @@ fn write_manifest(
     Ok(())
 }
 
-fn sync_file(path: &Path) -> std::result::Result<(), calc_flow::CalcFlowError> {
+fn sync_file(path: &Path) -> std::result::Result<(), CalcFlowError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -219,7 +365,7 @@ fn sync_file(path: &Path) -> std::result::Result<(), calc_flow::CalcFlowError> {
         reason = "the fallible signature only pays off on unix, where directory fsync can fail"
     )
 )]
-fn sync_directory(directory: &Path) -> std::result::Result<(), calc_flow::CalcFlowError> {
+fn sync_directory(directory: &Path) -> std::result::Result<(), CalcFlowError> {
     // Windows cannot fsync a directory through a file handle; durability
     // there rests on the per-file syncs.
     #[cfg(unix)]
@@ -410,6 +556,9 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         self.part = 0;
         self.parts.clear();
         self.rows = 0;
+        if let Some(buffer) = &mut self.buffer {
+            buffer.reset();
+        }
         self.blocking(staging.clone(), "begin_epoch", move || {
             if staging.exists() {
                 std::fs::remove_dir_all(&staging)
@@ -430,23 +579,11 @@ impl TransactionalStreamSink for TransactionalParquetSink {
                 "write before begin_epoch",
             ));
         };
-        let encoded = self.codec.encode(batch)?;
-        let path = self
-            .config
-            .staging_dir(epoch)
-            .join(format!("part-{:04}.parquet", self.part));
-        self.rows += u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-        self.part += 1;
-        let part_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_string();
-        self.parts.push(part_name);
-        self.blocking(path.clone(), "write", move || {
-            std::fs::write(&path, encoded).map_err(Self::map_io("write", path))
-        })
-        .await
+        if self.buffer.is_some() {
+            self.buffer_part(epoch, batch).await
+        } else {
+            self.write_single_part(epoch, batch).await
+        }
     }
 
     async fn pre_commit(&mut self, epoch: Epoch) -> Result<JsonMap> {
@@ -464,6 +601,7 @@ impl TransactionalStreamSink for TransactionalParquetSink {
                 "pre_commit names an inactive epoch",
             ));
         }
+        self.flush_part(epoch).await?;
         let staging = self.config.staging_dir(epoch);
         for part in 0..self.parts.len() {
             let path = staging.join(&self.parts[part]);
@@ -495,6 +633,9 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         self.epoch = None;
         self.parts.clear();
         self.rows = 0;
+        if let Some(buffer) = &mut self.buffer {
+            buffer.reset();
+        }
         let aborted = self
             .blocking(staging.clone(), "abort", move || {
                 if staging.exists() {
