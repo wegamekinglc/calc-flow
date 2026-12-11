@@ -387,7 +387,7 @@ def _named_roles(node):
         return (".sort.value",)
     if name == "aggregate":
         return (".aggregate.value",)
-    if name in ("sql", "snapshot_sql"):
+    if name in ("sql", "snapshot_sql", "aligned_snapshot_sql"):
         return tuple(
             _segment(f".{name}.tables", alias)
             for alias in _cstr_seq(node.attr("aliases"))
@@ -571,7 +571,7 @@ def _declaration(node, path, facts, statuses):
 def _input_alias(node, index):
     from calc_flow.symbolic.analyzer import _cstr_seq
 
-    if node.op.name not in ("sql", "snapshot_sql", "aggregate"):
+    if node.op.name not in ("sql", "snapshot_sql", "aggregate", "aligned_snapshot_sql"):
         return None
     aliases = _cstr_seq(node.attr("aliases"))
     return aliases[index] if index < len(aliases) else None

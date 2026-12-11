@@ -831,6 +831,7 @@ class _Analyzer:
             "union_all",
             "sql",
             "snapshot_sql",
+            "aligned_snapshot_sql",
             "attach_columns",
         }:
             return expected
@@ -875,6 +876,7 @@ class _Analyzer:
                 "union_all",
                 "sql",
                 "snapshot_sql",
+                "aligned_snapshot_sql",
                 "late_output",
                 "late_rows",
                 "attach_columns",
@@ -913,6 +915,7 @@ class _Analyzer:
             "aggregate": self._aggregate_table,
             "sql": self._sql_table,
             "snapshot_sql": self._sql_table,
+            "aligned_snapshot_sql": self._sql_table,
         }.get(name)
         if handler is not None:
             return handler(node, path)
@@ -975,8 +978,8 @@ class _Analyzer:
 
     def _sql_empty(self, node, inputs):
         state = frozenset().union(*(facts.state for facts in inputs.values()))
-        if node.op.name == "snapshot_sql":
-            state = state | {"snapshot_sql"}
+        if node.op.name in {"snapshot_sql", "aligned_snapshot_sql"}:
+            state = state | {node.op.name}
         return TableFacts((), _SQLRowOrigin(node.digest), state, None, (), ())
 
     def _sql_table(self, node: Node, path: str, /) -> TableFacts:
@@ -1188,7 +1191,10 @@ class _Analyzer:
                 path, "unsupported_mode", "changelog_sql requires streaming engine"
             )
             return True
-        if node.op.name == "snapshot_sql" and self._mode != "stream":
+        if (
+            node.op.name in {"snapshot_sql", "aligned_snapshot_sql"}
+            and self._mode != "stream"
+        ):
             self.issue(path, "unsupported_mode", "snapshot_sql requires stream mode")
             return True
         if node.op.name == "sql" and self._mode == "stream" and len(node.args) != 1:

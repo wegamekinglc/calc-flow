@@ -727,6 +727,7 @@ def _can_pin_update_graph(graph):
             "expression",
             "sql",
             "snapshot_sql",
+            "aligned_snapshot_sql",
             "union",
             "window",
             "bounded_over",
@@ -776,8 +777,8 @@ def _lower_program_document(
         return _document_semantics(program, selected, native, datafusion)
     from calc_flow.symbolic.lower.sql import lower_sql_program
 
-    if _uses_snapshot_sql(program):
-        _check_snapshot_sql_capability(program, capabilities, mode_value)
+    for kind in _snapshot_sql_kinds(program):
+        _check_snapshot_sql_capability(program, capabilities, mode_value, kind)
 
     sql_project = lower_sql_program(
         program, analyzer, allowed_lateness_micros, late_policy
@@ -804,21 +805,26 @@ def _lower_program_document(
     return _document_semantics(program, selected, document, datafusion)
 
 
-def _uses_snapshot_sql(program):
+def _snapshot_sql_kinds(program: Program) -> tuple[str, ...]:
     from calc_flow.symbolic.lower.sql import _walk_nodes
 
-    return any(
-        node.op.name == "snapshot_sql"
-        for _, value in program.outputs
-        for node in _walk_nodes(value._node)
+    return tuple(
+        sorted(
+            {
+                node.op.name
+                for _, value in program.outputs
+                for node in _walk_nodes(value._node)
+                if node.op.name in {"snapshot_sql", "aligned_snapshot_sql"}
+            }
+        )
     )
 
 
 def _check_snapshot_sql_capability(
-    program: Program, capabilities: RuntimeCapabilities, mode: str
+    program: Program, capabilities: RuntimeCapabilities, mode: str, kind: str
 ) -> None:
     operator = next(
-        (item for item in capabilities.operators if item.kind == "snapshot_sql"), None
+        (item for item in capabilities.operators if item.kind == kind), None
     )
     if operator is not None and all(
         (
@@ -836,7 +842,7 @@ def _check_snapshot_sql_capability(
     errors.raise_compile(
         program.name,
         errors.CAPABILITY_MISMATCH,
-        "the capability snapshot does not prove snapshot_sql@1 state and stream facts",
+        f"the capability snapshot does not prove {kind}@1 state and stream facts",
     )
 
 

@@ -297,3 +297,172 @@ fn test_precompile_budget_preserves_configured_runtime_identity() {
         "same graph and engine configuration must restore: {result:?}"
     );
 }
+
+fn aligned_operator() -> SnapshotSqlOperator {
+    let schema = batch(&[]).table_payload().unwrap().schema().clone();
+    SnapshotSqlOperator::new_aligned(
+        "aligned",
+        "SELECT p.value FROM p, q",
+        vec!["p".into(), "q".into()],
+        vec![],
+    )
+    .unwrap()
+    .with_ports(
+        ["p", "q"]
+            .into_iter()
+            .map(|name| {
+                Port::with_schema_ref(name, BatchKind::Table, true, Some(schema.clone())).unwrap()
+            })
+            .collect(),
+        Port::with_schema_ref("output", BatchKind::Table, true, Some(schema.clone())).unwrap(),
+    )
+    .unwrap()
+}
+
+fn cut(version: u64, values: &[i64]) -> Batch {
+    batch(values).with_metadata(
+        BatchMetadata::new(
+            "fixture",
+            version,
+            BTreeMap::from([("cut_id".into(), serde_json::json!(version))]),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn aligned_snapshot_waits_and_restores_partial_cut() {
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "aligned", None);
+    let mut operator = aligned_operator();
+    let mut sink = EdgeCollector::new(operator.output_ports().to_vec());
+    operator
+        .process_data("p", cut(1, &[10]), &context, &mut sink)
+        .await
+        .unwrap();
+    operator
+        .process_data("p", cut(2, &[20]), &context, &mut sink)
+        .await
+        .unwrap();
+    let saved = operator.checkpoint(Epoch::INITIAL).unwrap();
+    let mut unknown_layout = saved.clone();
+    let mut control: serde_json::Value =
+        serde_json::from_slice(saved.segments["control"].bytes()).unwrap();
+    control["state_layout"] = serde_json::json!(99);
+    let segment = crate::StateSegment::new(serde_json::to_vec(&control).unwrap());
+    unknown_layout
+        .inline_metadata
+        .insert("control_sha256".into(), serde_json::json!(segment.sha256()));
+    unknown_layout.segments.insert("control".into(), segment);
+    assert!(aligned_operator().restore(&unknown_layout).is_err());
+
+    let mut restored = aligned_operator();
+    restored.restore(&saved).unwrap();
+    restored
+        .process_data("q", cut(1, &[100]), &context, &mut sink)
+        .await
+        .unwrap();
+    restored
+        .process_data("q", cut(2, &[]), &context, &mut sink)
+        .await
+        .unwrap();
+    let messages = sink.drain("output");
+    let batches: Vec<_> = messages
+        .iter()
+        .map(|message| message.as_data().unwrap())
+        .collect();
+    assert_eq!(batches.len(), 2);
+    for (i, b) in batches.iter().enumerate() {
+        assert_eq!(
+            b.metadata().attributes()["cut_id"],
+            serde_json::json!(i + 1)
+        );
+    }
+    assert_eq!(batches[0].num_rows(), 1);
+    assert_eq!(batches[1].num_rows(), 0);
+}
+
+#[tokio::test]
+async fn aligned_snapshot_rejects_skipped_and_duplicate_cuts() {
+    let mut operator = aligned_operator();
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "aligned", None);
+    let mut sink = EdgeCollector::new(operator.output_ports().to_vec());
+    operator
+        .process_data("p", cut(7, &[10]), &context, &mut sink)
+        .await
+        .unwrap();
+    let error = operator
+        .process_data("p", cut(7, &[10]), &context, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("repeated or regressed"));
+    let error = operator
+        .process_data("q", cut(8, &[20]), &context, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("missed cut_id 7"));
+    assert!(sink.drain("output").is_empty());
+
+    let ended = crate::IngressProgressSnapshot::new(BTreeMap::from([(
+        "q".into(),
+        crate::IngressProgress::new(crate::IngressState::Ended, None),
+    )]));
+    let ended_context = StreamOperatorContext::with_ingress_progress(&job, "aligned", None, ended);
+    let error = operator
+        .on_ingress_progress("q", &ended_context)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("missed cut_id 7"));
+
+    operator
+        .process_data("q", cut(7, &[20]), &context, &mut sink)
+        .await
+        .unwrap();
+    assert_eq!(sink.drain("output").len(), 1);
+}
+
+#[tokio::test]
+async fn aligned_snapshot_bounds_pending_versions_rows_and_bytes() {
+    let mut operator = aligned_operator();
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "aligned", None);
+    let mut sink = EdgeCollector::new(operator.output_ports().to_vec());
+    for version in 0..aligned::MAX_PENDING_CUTS as u64 {
+        operator
+            .process_data("p", cut(version, &[]), &context, &mut sink)
+            .await
+            .unwrap();
+    }
+    let error = operator
+        .process_data("p", cut(64, &[]), &context, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("64 pending cuts"));
+
+    operator.reset().unwrap();
+    operator
+        .set_state_budget(StateBudget::new(1, 1 << 20).unwrap())
+        .unwrap();
+    operator
+        .process_data("p", cut(7, &[10]), &context, &mut sink)
+        .await
+        .unwrap();
+    let error = operator
+        .process_data("q", cut(7, &[20]), &context, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("max_rows"));
+
+    operator.reset().unwrap();
+    operator
+        .set_state_budget(StateBudget::new(10, 1).unwrap())
+        .unwrap();
+    let error = operator
+        .process_data("p", cut(7, &[]), &context, &mut sink)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("bytes > 1"), "{error}");
+    assert_eq!(operator.state_pool_for_test().reserved(), 0);
+    assert!(sink.drain("output").is_empty());
+}

@@ -37,6 +37,16 @@ def snapshot_sql(query: str, /, **tables: TableExpr) -> TableExpr:
     return _sql_declaration("snapshot_sql", query, tables)
 
 
+def aligned_snapshot_sql(query: str, /, **tables: TableExpr) -> TableExpr:
+    """Run stream SQL once per shared, strictly increasing integer cut_id.
+
+    Aliases must be direct input declarations bound to exactly replayable
+    sources. Each event carries one complete table and a nonnegative cut_id
+    in Batch metadata. Results carry that same cut_id.
+    """
+    return _sql_declaration("aligned_snapshot_sql", query, tables)
+
+
 def changelog_sql(query: str, /, **tables: TableExpr) -> TableExpr:
     """Declare a compact stream aggregate that emits retract/upsert changes."""
     return _sql_declaration("sql", query, tables, aggregate_output="changelog")
@@ -51,6 +61,12 @@ def _sql_declaration(
 ) -> TableExpr:
     require_non_empty_str(query, f"{kind}.query")
     names = _sql_aliases(kind, tables)
+    if kind == "aligned_snapshot_sql" and any(
+        table._node.op.name != "table_input" for table in tables.values()
+    ):
+        raise ValueError(
+            "aligned_snapshot_sql.tables: aliases require direct table inputs"
+        )
     if aggregate_output == "changelog" and len(names) != 1:
         raise ValueError("changelog_sql.tables: expected one table alias")
     attrs = {
@@ -73,8 +89,8 @@ def _sql_aliases(kind: str, tables: dict[str, TableExpr]) -> list[str]:
             )
         if not isinstance(tables[name], TableExpr):
             raise TypeError(f"{kind}.tables.{name}: expected TableExpr")
-    if kind == "snapshot_sql" and len({name.lower() for name in names}) != len(names):
-        raise ValueError(
-            "snapshot_sql.tables: aliases conflict after SQL normalization"
-        )
+    if kind in {"snapshot_sql", "aligned_snapshot_sql"} and len(
+        {name.lower() for name in names}
+    ) != len(names):
+        raise ValueError(f"{kind}.tables: aliases conflict after SQL normalization")
     return names

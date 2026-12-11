@@ -815,7 +815,10 @@ fn analyze_edges(
                 "latest_relation cannot feed complete snapshots into an append-only window, including finite wrappers",
             );
         }
-        if proofs[&edge.source_path].2 == "snapshot_sql" {
+        if matches!(
+            proofs[&edge.source_path].2.as_str(),
+            "snapshot_sql" | "aligned_snapshot_sql"
+        ) {
             stream.support = SupportStatus::Unsupported;
             diagnostic(
                 diagnostics,
@@ -866,7 +869,7 @@ fn input_interpretation(
     source: &QueryNodeFacts,
     semantics: crate::UpdateSemantics,
 ) -> InputInterpretation {
-    if target.2 == "snapshot_sql"
+    if matches!(target.2.as_str(), "snapshot_sql" | "aligned_snapshot_sql")
         || (!semantics.is_legacy()
             && target.0 == sql::Proof::Replacement
             && source.stream.update == UpdateKind::CompleteSnapshot)
@@ -1035,7 +1038,7 @@ fn batch_facts(
         batch.finality = QueryFinality::PerBatch;
         batch.reason = "one independent complete input per finite execution".into();
     }
-    if aggregate && node.kind != "snapshot_sql" {
+    if aggregate && !matches!(node.kind.as_str(), "snapshot_sql" | "aligned_snapshot_sql") {
         batch.history = HistoryScope::CurrentBatch;
         batch.finality = QueryFinality::PerBatch;
         batch.update = UpdateKind::Append;
@@ -1202,7 +1205,10 @@ fn window_kind(kind: &str) -> bool {
 }
 
 fn stream_only_kind(kind: &str) -> bool {
-    matches!(kind, "snapshot_sql" | "stream_only")
+    matches!(
+        kind,
+        "snapshot_sql" | "aligned_snapshot_sql" | "stream_only"
+    )
 }
 
 fn stream_facts(node: &Declaration, class: Classification) -> QueryModeFacts {
@@ -1262,6 +1268,11 @@ fn stream_facts(node: &Declaration, class: Classification) -> QueryModeFacts {
                 UpdateKind::CompleteSnapshot,
                 QueryFinality::RevisableSnapshot,
             ),
+            "aligned_snapshot_sql" => (
+                HistoryScope::CurrentBatch,
+                UpdateKind::CompleteSnapshot,
+                QueryFinality::GroupFinal,
+            ),
             "window_tumbling" | "window_hopping" | "window" => (
                 HistoryScope::EventWindow,
                 UpdateKind::Append,
@@ -1302,6 +1313,9 @@ fn stream_facts(node: &Declaration, class: Classification) -> QueryModeFacts {
 fn stream_reason(kind: &str, history: HistoryScope) -> String {
     if kind == "stream_asof_join" {
         return "one append-final result per accepted left identity after both frontiers or normal EOF".into();
+    }
+    if kind == "aligned_snapshot_sql" {
+        return "one complete result for each shared cut_id".into();
     }
     history_reason(history).into()
 }

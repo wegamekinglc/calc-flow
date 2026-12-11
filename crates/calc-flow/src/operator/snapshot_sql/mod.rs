@@ -17,7 +17,9 @@ use super::{
     sql::{ipc, metadata},
 };
 
+mod aligned;
 mod checkpoint;
+use aligned::Alignment;
 #[cfg(test)]
 mod replacement_tests;
 #[cfg(test)]
@@ -54,6 +56,7 @@ struct Relation {
 /// ```
 pub struct SnapshotSqlOperator {
     single_alias_replacement: bool,
+    alignment: Option<Alignment>,
     declaration: Box<SqlOperator>,
     validated: ValidatedQuery,
     runtime: StreamRuntimeState,
@@ -89,6 +92,7 @@ impl SnapshotSqlOperator {
             validated: parse_select_query(declaration.query_text())?,
             declaration: Box::new(declaration),
             single_alias_replacement: true,
+            alignment: None,
             runtime: StreamRuntimeState::new(),
             pool: None,
             budget: None,
@@ -102,6 +106,10 @@ impl SnapshotSqlOperator {
             declaration: self.declaration.clone(),
             validated: self.validated.clone(),
             single_alias_replacement: self.single_alias_replacement,
+            alignment: self
+                .alignment
+                .as_ref()
+                .map(|_| Alignment::new(self.relations.len())),
             runtime: self.runtime.clone(),
             pool: None,
             budget: self.budget,
@@ -139,7 +147,7 @@ impl SnapshotSqlOperator {
         if self.single_alias_replacement {
             ("sql_replacement", 6)
         } else {
-            ("snapshot_sql", 1)
+            (self.kind(), 1)
         }
     }
 
@@ -175,6 +183,7 @@ impl SnapshotSqlOperator {
         let relations = (0..aliases.len()).map(|_| None).collect();
         Ok(Self {
             single_alias_replacement: false,
+            alignment: None,
             declaration: Box::new(SqlOperator::new(name, query, aliases, udfs)?),
             validated: parse_select_query(query)?,
             runtime: StreamRuntimeState::new(),
@@ -184,6 +193,37 @@ impl SnapshotSqlOperator {
             relations,
             capture: None,
         })
+    }
+
+    /// Declares read-only SQL over complete relations sharing a common cut.
+    ///
+    /// Direct replayable sources supply a strictly increasing unsigned
+    /// integer `cut_id` in each batch's metadata. Results carry the same ID.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid query or alias declaration.
+    pub fn new_aligned(
+        name: &str,
+        query: &str,
+        aliases: Vec<String>,
+        udfs: Vec<UdfReference>,
+    ) -> Result<Self> {
+        let mut operator = Self::new(name, query, aliases, udfs)?;
+        operator.alignment = Some(Alignment::new(operator.relations.len()));
+        operator.budget = Some(StateBudget::new(1_000_000, 64 * 1024 * 1024)?);
+        Ok(operator)
+    }
+
+    pub(crate) const fn is_aligned(&self) -> bool {
+        self.alignment.is_some()
+    }
+
+    pub(crate) const fn kind(&self) -> &'static str {
+        if self.is_aligned() {
+            "aligned_snapshot_sql"
+        } else {
+            "snapshot_sql"
+        }
     }
 
     /// Supplies required, exact input and result schemas.
@@ -219,7 +259,17 @@ impl SnapshotSqlOperator {
     }
 
     pub(crate) fn set_budget(&mut self, budget: Option<StateBudget>) -> Result<()> {
-        check_rows(&self.relations, budget)?;
+        if let Some(alignment) = &self.alignment {
+            check_rows(
+                alignment
+                    .pending
+                    .values()
+                    .flat_map(|pending| &pending.slots),
+                budget,
+            )?;
+        } else {
+            check_rows(&self.relations, budget)?;
+        }
         if let Some(pool) = &self.pool {
             pool.set_limit(budget.map(StateBudget::max_bytes))
                 .map_err(engine_error)?;
@@ -290,6 +340,33 @@ impl SnapshotSqlOperator {
         Ok(reservation)
     }
 
+    async fn query_relations(
+        &mut self,
+        relations: &[Option<Arc<Relation>>],
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<Batch> {
+        let tables = self
+            .input_ports()
+            .iter()
+            .zip(relations)
+            .map(|(port, relation)| {
+                (
+                    port.name().to_owned(),
+                    relation.as_ref().expect("initialized").batch.clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let name = self.name().to_owned();
+        let produced = self
+            .runtime
+            .runtime()?
+            .snapshot_sql(&self.validated, &tables, &name, context.output_budget())
+            .await?;
+        context.check_cancelled()?;
+        self.output_ports()[0].validate(&produced, "snapshot_sql.output")?;
+        Ok(produced)
+    }
+
     fn relation(&self, batch: Batch, check: &dyn Fn() -> Result<()>) -> Result<Arc<Relation>> {
         check()?;
         if let Some(owned) = self
@@ -355,7 +432,12 @@ impl OperatorMetadata for SnapshotSqlOperator {
         if self.single_alias_replacement {
             configuration.insert("replacement_policy".into(), "single_alias_v1".into());
         } else {
-            configuration.insert("snapshot_policy".into(), "replace_snapshot_v1".into());
+            let policy = if self.is_aligned() {
+                "aligned_cut_v1"
+            } else {
+                "replace_snapshot_v1"
+            };
+            configuration.insert("snapshot_policy".into(), policy.into());
         }
         configuration
     }
@@ -380,6 +462,9 @@ impl StreamOperator for SnapshotSqlOperator {
         self.input_ports()[index].validate(&batch, ingress)?;
         self.check_latest_input(&batch, self.latest_input_budget)?;
         self.ensure_pool()?;
+        if self.is_aligned() {
+            return self.process_aligned(index, batch, context, output).await;
+        }
         let mut next = self.relations.clone();
         // Check rows before retaining or allocating the candidate.
         let rows =
@@ -406,25 +491,7 @@ impl StreamOperator for SnapshotSqlOperator {
         }
         next[index] = Some(self.relation(batch, &|| context.check_cancelled())?);
         if next.iter().all(Option::is_some) {
-            let tables = self
-                .input_ports()
-                .iter()
-                .zip(&next)
-                .map(|(p, r)| {
-                    (
-                        p.name().to_owned(),
-                        r.as_ref().expect("initialized").batch.clone(),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            let name = self.name().to_owned();
-            let query = &self.validated;
-            let runtime = self.runtime.runtime()?;
-            let produced = runtime
-                .snapshot_sql(query, &tables, &name, context.output_budget())
-                .await?;
-            context.check_cancelled()?;
-            self.output_ports()[0].validate(&produced, "snapshot_sql.output")?;
+            let produced = self.query_relations(&next, context).await?;
             let _paid_output = if self.single_alias_replacement {
                 if self
                     .budget
@@ -458,12 +525,31 @@ impl StreamOperator for SnapshotSqlOperator {
         context.check_cancelled()
     }
 
+    async fn on_ingress_progress(
+        &mut self,
+        ingress: &str,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<()> {
+        context.check_cancelled()?;
+        self.check_ended_ingress(ingress, context)
+    }
+
     async fn on_end(
         &mut self,
         context: &StreamOperatorContext<'_>,
         _output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        context.check_cancelled()
+        context.check_cancelled()?;
+        if self
+            .alignment
+            .as_ref()
+            .is_some_and(|alignment| !alignment.pending.is_empty())
+        {
+            return Err(state_error(
+                "aligned_snapshot_sql ended with incomplete cuts",
+            ));
+        }
+        Ok(())
     }
 
     fn checkpoint(&mut self, _epoch: Epoch) -> Result<OperatorStateSnapshot> {
@@ -481,6 +567,9 @@ impl StreamOperator for SnapshotSqlOperator {
 
     fn reset(&mut self) -> Result<()> {
         self.relations.iter_mut().for_each(|r| *r = None);
+        if let Some(alignment) = &mut self.alignment {
+            *alignment = Alignment::new(self.relations.len());
+        }
         self.capture = None;
         Ok(())
     }
@@ -502,9 +591,12 @@ fn backing_bytes(batch: &Batch) -> Result<usize> {
         })
 }
 
-fn check_rows(relations: &[Option<Arc<Relation>>], budget: Option<StateBudget>) -> Result<()> {
+fn check_rows<'a>(
+    relations: impl IntoIterator<Item = &'a Option<Arc<Relation>>>,
+    budget: Option<StateBudget>,
+) -> Result<()> {
     let rows = relations
-        .iter()
+        .into_iter()
         .flatten()
         .try_fold(0, |rows, r| add(rows, r.batch.num_rows()))?;
     if budget.is_some_and(|b| rows as u64 > b.max_rows()) {

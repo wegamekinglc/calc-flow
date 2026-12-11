@@ -99,7 +99,7 @@ def _check_schema_output_types(
         _check_schema_fields(fields, path)
     paths, nodes, _ = _declaration_paths(program)
     for digest, node in nodes.items():
-        if node.op.name in {"aggregate", "sql", "snapshot_sql"}:
+        if node.op.name in {"aggregate", "sql", "snapshot_sql", "aligned_snapshot_sql"}:
             _check_schema_fields(
                 analyzer.table(node, paths[digest]).schema, paths[digest]
             )
@@ -119,6 +119,7 @@ def _check_schema_fields(fields: Sequence[Field], path: str) -> None:
 _STREAM_ONLY_OPS = frozenset(
     {
         "snapshot_sql",
+        "aligned_snapshot_sql",
         "late_output",
         "late_rows",
     }
@@ -128,7 +129,9 @@ _STREAM_ONLY_OPS = frozenset(
 def _validate_engine_node(
     engine: Literal["sql", "streaming"], node: Node, path: str
 ) -> None:
-    if any(child.op.name == "snapshot_sql" for child in node.args):
+    if any(
+        child.op.name in {"snapshot_sql", "aligned_snapshot_sql"} for child in node.args
+    ):
         raise ValueError(
             f"{path}: unsupported_mode: snapshot_sql outputs must connect "
             "directly to sinks"

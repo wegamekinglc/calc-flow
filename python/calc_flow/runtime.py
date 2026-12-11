@@ -763,8 +763,9 @@ class StreamRuntimeConfig:
     live groups and conservative owned state bytes, including candidate copies
     and cached checkpoints. It requires compact execution; input/output and
     serialization scratch use separate reservations. ``sql_snapshot_state_budget``
-    limits latest-relation rows and owned state bytes per snapshot SQL node,
-    including candidate replacements and cached segments.
+    limits relation rows and owned state bytes per snapshot SQL node.
+    Aligned snapshots count all pending cuts and default to 1,000,000 rows
+    and 64 MiB. Owned state includes candidates and cached segments.
     ``sql_replacement_state_budget`` is required for ordinary aggregates that
     consume complete snapshots under latest_relation. It also charges prepared
     output and is incompatible with compact-only state. These are not RSS limits.
