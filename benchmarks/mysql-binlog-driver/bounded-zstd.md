@@ -4,10 +4,12 @@ The Zstandard profile extends the [standalone raw binlog probe](bounded.md).
 It expands one admitted MySQL 8.4 transaction payload. It validates that the
 complete compressed input is one standard Zstandard frame before starting the
 inflater. Skippable frames, truncation, a trailing byte, and concatenated
-frames fail admission.
+frames fail admission. [Zstandard frame format](https://www.rfc-editor.org/rfc/rfc8878.html#name-window-descriptor)
 
 The probe caps the Zstandard decoder window at 2 MiB and caps the output at
-64 KiB. It allocates the admitted advertised length once, fills that buffer
+64 KiB. It checks the frame's declared window before creating a decoder,
+including for frames that include a content size. The library window limit
+also applies during expansion. It allocates the admitted advertised length once, fills that buffer
 and probes for one extra decoded byte. False large and false small length
 claims both fail, including for frames without a content size in their own
 header. The 256 KiB physical-packet limit from the raw profile remains in
@@ -61,3 +63,18 @@ The full worker, including SQL setup, the independent oracle and idle
 cancellation, used 20 ms CPU and a peak RSS of 9.45 MiB.
 
 [Raw samples](evidence/bounded-zstd/raw.json) · [Provenance](evidence/bounded-zstd/provenance.json) · [Summary](evidence/bounded-zstd/summary.json)
+
+## Window admission rerun
+
+The fixed profile on `939d41f6` again verified all ten 18,790-byte
+expansions against the independent SHA-256 oracle. An additional test
+constructed a valid known-size 4 KiB frame with a separately declared
+2 MiB window and verified rejection under a 4 KiB cap. It also checked
+a nonzero window mantissa at the configured exponent and an exact-limit
+window.
+
+The rerun measured a 20.52 µs median and 29.03 µs p95 for expansion, and a
+4.85 ms median and 9.12 ms p95 through verified output hashing. Acquisition
+took 1.32 seconds after a 3.03-second incremental build.
+
+[Raw review samples](evidence/bounded-zstd-reviewed/raw.json) · [Provenance](evidence/bounded-zstd-reviewed/provenance.json) · [Summary](evidence/bounded-zstd-reviewed/summary.json)

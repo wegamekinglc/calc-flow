@@ -10,6 +10,7 @@ pub(super) fn decode(
 ) -> io::Result<Vec<u8>> {
     let length = admitted_length(declared, max_output)?;
     validate_frame(raw)?;
+    validate_window(raw, window_log)?;
     let mut reader = zstd::stream::read::Decoder::with_buffer(raw)?.single_frame();
     reader.window_log_max(window_log)?;
 
@@ -41,6 +42,35 @@ fn validate_frame(raw: &[u8]) -> io::Result<()> {
         return Err(invalid("trailing bytes or concatenated Zstandard frames"));
     }
     Ok(())
+}
+
+fn validate_window(raw: &[u8], window_log: u32) -> io::Result<()> {
+    let limit = 1u64
+        .checked_shl(window_log)
+        .ok_or_else(|| invalid("invalid decode window budget"))?;
+    if frame_window(raw)? > limit {
+        return Err(invalid("Zstandard declared decode window exceeds limit"));
+    }
+    Ok(())
+}
+
+fn frame_window(raw: &[u8]) -> io::Result<u64> {
+    let descriptor = raw
+        .get(ZSTD_MAGIC.len())
+        .ok_or_else(|| invalid("missing Zstandard frame header"))?;
+    if descriptor & 0x20 != 0 {
+        // In a single segment the frame content size is the decode window.
+        return zstd_safe::get_frame_content_size(raw)
+            .ok()
+            .flatten()
+            .ok_or_else(|| invalid("single-segment Zstandard frame lacks a content size"));
+    }
+    let window = raw
+        .get(ZSTD_MAGIC.len() + 1)
+        .ok_or_else(|| invalid("missing Zstandard window descriptor"))?;
+    // RFC 8878 §3.1.1.1.2. Exponent is at most 31, so the shift is < 64.
+    let base = 1u64 << (10 + (window >> 3));
+    Ok(base + (base / 8) * u64::from(window & 7))
 }
 
 fn read_error(error: io::Error) -> io::Error {
@@ -103,6 +133,47 @@ mod tests {
                 .to_string()
                 .contains("decode window")
         );
+    }
+
+    #[test]
+    fn known_content_size_does_not_bypass_the_independent_window_budget() {
+        let contents = [b'x'; 4096];
+        let mut frame = zstd::bulk::compress(&contents, 3).unwrap();
+        assert_eq!(
+            zstd_safe::get_frame_content_size(&frame).unwrap(),
+            Some(4096)
+        );
+        assert_ne!(
+            frame[4] & 0x20,
+            0,
+            "fixture starts with a single-segment frame"
+        );
+        // The two-byte content size remains in the header after introducing a
+        // distinct window descriptor that claims 2 MiB of decode window.
+        frame[4] &= !0x20;
+        frame.insert(5, (21 - 10) << 3);
+        assert_eq!(
+            zstd_safe::get_frame_content_size(&frame).unwrap(),
+            Some(4096)
+        );
+        assert_eq!(decode(&frame, 4096, 4096, 21).unwrap(), contents);
+        assert!(
+            decode(&frame, 4096, 4096, 12)
+                .unwrap_err()
+                .to_string()
+                .contains("decode window")
+        );
+
+        // A 4 KiB exponent with a nonzero mantissa also exceeds a 4 KiB budget.
+        frame[5] = ((12 - 10) << 3) | 1;
+        assert!(
+            decode(&frame, 4096, 4096, 12)
+                .unwrap_err()
+                .to_string()
+                .contains("decode window")
+        );
+        frame[5] &= !1;
+        assert_eq!(decode(&frame, 4096, 4096, 12).unwrap(), contents);
     }
 
     #[test]
