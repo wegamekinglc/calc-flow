@@ -1255,16 +1255,18 @@ impl StreamSource for DeferredProjectSource {
             .factory
             .open_compiled_project_source(project, &self.secrets)
             .await?;
+        if let Err(error) = source.open(cursor).await {
+            let _cleanup = source.close().await;
+            return Err(error);
+        }
+        // The coordinator owns the proxy throughout startup. Publish the live
+        // handle only after the source has opened.
         if let Some(acknowledger) = &self.acknowledger {
             let handle = source.durable_cursor_acknowledger();
             if let Err(error) = install_project_acknowledger(acknowledger, handle) {
                 let _cleanup = source.close().await;
                 return Err(error);
             }
-        }
-        if let Err(error) = source.open(cursor).await {
-            let _cleanup = source.close().await;
-            return Err(error);
         }
         self.inner = Some(source);
         Ok(())
@@ -1302,6 +1304,96 @@ fn install_project_acknowledger(
         .map_err(|_| CalcFlowError::Internal {
             message: "project source acknowledger was initialized twice".into(),
         })
+}
+
+#[cfg(test)]
+mod deferred_source_tests {
+    use super::*;
+    use std::sync::Weak;
+
+    struct ConnectingFactory(Weak<()>);
+
+    #[async_trait]
+    impl ConnectorSourceFactory for ConnectingFactory {
+        fn descriptor(&self) -> &crate::ConnectorDescriptor {
+            unreachable!("the test wraps an already validated factory")
+        }
+
+        async fn open(&self, _: &JsonMap, _: &dyn SecretResolver) -> Result<Box<dyn StreamSource>> {
+            Ok(Box::new(ConnectingSource(Arc::new(ConnectionHandle {
+                _connection: self.0.upgrade().unwrap(),
+            }))))
+        }
+    }
+
+    struct ConnectionHandle {
+        _connection: Arc<()>,
+    }
+
+    #[async_trait]
+    impl DurableCursorAcknowledger for ConnectionHandle {
+        async fn acknowledge(&self, _: &Cursor) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ConnectingSource(Arc<ConnectionHandle>);
+
+    #[async_trait]
+    impl StreamSource for ConnectingSource {
+        fn capabilities(&self) -> SourceCapabilities {
+            unreachable!("the wrapper owns preflight capabilities")
+        }
+
+        fn durable_cursor_acknowledger(&self) -> Option<Arc<dyn DurableCursorAcknowledger>> {
+            Some(self.0.clone())
+        }
+
+        async fn open(&mut self, _: Option<Cursor>) -> Result<()> {
+            std::future::pending().await
+        }
+
+        async fn next(&mut self) -> Result<Option<SourceEvent>> {
+            unreachable!("a cancelled source does not poll")
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle() {
+        let connection = Arc::new(());
+        let mut source = DeferredProjectSource {
+            acknowledger: Some(Arc::new(DeferredAcknowledger(OnceLock::new()))),
+            factory: Arc::new(ConnectingFactory(Arc::downgrade(&connection))),
+            binding: serde_json::from_value(json!({
+                "binding": "input",
+                "connector": {"provider": "test", "name": "connecting", "version": "1"},
+            }))
+            .unwrap(),
+            secrets: ProjectBindingSecretResolver::new(BTreeMap::new(), None),
+            capabilities: SourceCapabilities {
+                replay_positioning: crate::ReplayPositioning::ExactPauseReportAndSeek,
+                delivery: crate::SourceDeliveryCapability::Lossless,
+                max_batch_rows: 1,
+                max_batch_bytes: 1024,
+                schema: SourceSchema::DynamicOrUnknown,
+                native_watermarks: crate::NativeWatermarkCapability::NeverEmits,
+            },
+            inner: None,
+        };
+        let coordinator_handle = source.durable_cursor_acknowledger().unwrap();
+        let mut opening = source.open(None);
+        assert!(futures::poll!(opening.as_mut()).is_pending());
+        assert_eq!(Arc::strong_count(&connection), 2);
+        drop(opening);
+        source.close().await.unwrap();
+        drop(source);
+        assert_eq!(Arc::strong_count(&connection), 1);
+        drop(coordinator_handle);
+    }
 }
 
 struct DeferredProjectSink {

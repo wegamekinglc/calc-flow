@@ -21,6 +21,12 @@ explicit ACK, and `max_ack_pending=1`. Use unlimited redelivery and
 `ack_wait` at or below three seconds. Deliver the full unfiltered message
 value and let the connector control the one outstanding pull credit.
 
+If the broker configures a positive pull request byte limit (`max_bytes` in
+the consumer API), it must cover the effective `max_batch_bytes` plus 4,096
+bytes for protocol metadata. A positive pull request expiry limit
+(`max_expires` in the consumer API) must allow at least five seconds for
+checkpoint recovery. The source checks both limits when it opens.
+
 The source accepts one JSON object or a sequence of newline-delimited JSON
 objects in each broker message. All records must match the exact Arrow
 schema. A message is one checkpoint position. Pack multiple rows in one

@@ -21,3 +21,5 @@ profile, so these are absolute measurements.
 - [Use-case tests on the real broker](broker-tests.log)
 - [Executable and source hashes](provenance.json)
 - [Exact release build](build.log) and [run output](run.log)
+
+[Current observations after the review fixes](review/README.md) use the same fixed measurement plan.

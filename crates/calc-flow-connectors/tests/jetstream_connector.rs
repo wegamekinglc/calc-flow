@@ -526,3 +526,89 @@ fn jetstream_rejects_inline_credentials_and_plaintext_token_binding() {
         .expect("plaintext tokens must fail");
     assert!(plaintext.to_string().contains("requires TLS"));
 }
+
+#[tokio::test]
+async fn jetstream_validates_broker_pull_limits_before_admission() {
+    use calc_flow::StreamSource;
+
+    let Ok(url) = std::env::var("CALC_FLOW_JETSTREAM_TEST_URL") else {
+        return;
+    };
+    let context = async_nats::jetstream::new(async_nats::connect(&url).await.unwrap());
+    let name = format!("CF_PULL_LIMITS_{}", std::process::id());
+    let stream = context
+        .create_stream(stream::Config {
+            name: name.clone(),
+            subjects: vec![format!("cf.pull.{name}")],
+            max_message_size: 4096,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let supported_bytes = (256 << 10) + 4096;
+    let supported_expires = Duration::from_secs(5);
+    let mut admitted_incompatible_limits = Vec::new();
+    for (durable, bytes, expires, expected_error) in [
+        (
+            "short_bytes",
+            supported_bytes - 1,
+            supported_expires,
+            Some("max_bytes"),
+        ),
+        (
+            "short_expires",
+            supported_bytes,
+            Duration::from_millis(4999),
+            Some("max_expires"),
+        ),
+        ("exact_limits", supported_bytes, supported_expires, None),
+    ] {
+        stream
+            .create_consumer(consumer::pull::Config {
+                durable_name: Some(durable.into()),
+                ack_policy: AckPolicy::Explicit,
+                deliver_policy: DeliverPolicy::All,
+                max_ack_pending: 1,
+                max_deliver: -1,
+                ack_wait: Duration::from_millis(500),
+                max_bytes: bytes,
+                max_expires: expires,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut source = calc_flow_connectors::jetstream_source(
+            &BTreeMap::from([
+                ("server".into(), json!(url)),
+                ("stream".into(), json!(name)),
+                ("consumer".into(), json!(durable)),
+                (
+                    "schema".into(),
+                    json!([{"name":"id","data_type":"int64","nullable":false}]),
+                ),
+            ]),
+            &EnvironmentSecretResolver,
+        )
+        .unwrap();
+        let opened = source.open(None).await;
+        if let Some(field) = expected_error {
+            if let Err(error) = opened {
+                assert!(error.to_string().contains(field), "{error}");
+                continue;
+            }
+            admitted_incompatible_limits.push(field);
+        } else {
+            opened.unwrap();
+            assert!(matches!(
+                source.next().await.unwrap(),
+                Some(SourceEvent::Idle)
+            ));
+        }
+        source.close().await.unwrap();
+    }
+    context.delete_stream(&name).await.unwrap();
+    assert!(
+        admitted_incompatible_limits.is_empty(),
+        "open admitted incompatible pull limits: {admitted_incompatible_limits:?}"
+    );
+}

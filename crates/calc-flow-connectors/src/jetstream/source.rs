@@ -237,7 +237,7 @@ impl Source {
                         "could not open the existing JetStream pull consumer",
                     )
                 })?;
-        validate_consumer(consumer.cached_info(), &self.settings.consumer)?;
+        validate_consumer(consumer.cached_info(), &self.settings)?;
         Ok((stream, consumer))
     }
 
@@ -386,7 +386,7 @@ async fn pull(
     let mut messages = consumer
         .batch()
         .max_messages(1)
-        .max_bytes(max_bytes + HEADROOM_BYTES)
+        .max_bytes(pull_byte_limit(max_bytes))
         .expires(wait)
         .messages()
         .await
@@ -426,9 +426,15 @@ fn validate_stream(info: &stream::Info, bytes: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_consumer(info: &consumer::Info, name: &str) -> Result<()> {
+fn pull_byte_limit(batch_bytes: usize) -> usize {
+    batch_bytes + HEADROOM_BYTES
+}
+
+fn validate_consumer(info: &consumer::Info, settings: &Settings) -> Result<()> {
     let config = &info.config;
-    if config.durable_name.as_deref() != Some(name) || config.deliver_subject.is_some() {
+    if config.durable_name.as_deref() != Some(settings.consumer.as_str())
+        || config.deliver_subject.is_some()
+    {
         return Err(fail(
             "open",
             "JetStream requires the configured named durable pull consumer",
@@ -440,7 +446,28 @@ fn validate_consumer(info: &consumer::Info, name: &str) -> Result<()> {
             "JetStream requires explicit ACK and max_ack_pending=1",
         ));
     }
-    validate_delivery(config)
+    validate_delivery(config)?;
+    validate_pull_limits(config, settings.bytes)
+}
+
+fn validate_pull_limits(config: &consumer::Config, batch_bytes: usize) -> Result<()> {
+    let required_bytes = pull_byte_limit(batch_bytes);
+    if usize::try_from(config.max_bytes).is_ok_and(|limit| limit > 0 && limit < required_bytes) {
+        return Err(fail(
+            "open",
+            &format!("JetStream consumer max_bytes must be unlimited or at least {required_bytes}"),
+        ));
+    }
+    if !config.max_expires.is_zero() && config.max_expires < RECOVER_WAIT {
+        return Err(fail(
+            "open",
+            &format!(
+                "JetStream consumer max_expires must be unlimited or at least {}s",
+                RECOVER_WAIT.as_secs()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_delivery(config: &consumer::Config) -> Result<()> {
