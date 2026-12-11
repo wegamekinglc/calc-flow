@@ -1,4 +1,4 @@
-//! Measures a native PostgreSQL snapshot through the batch runtime.
+//! Measures a native `PostgreSQL` snapshot through the batch runtime.
 
 use std::{io::Write, path::Path, sync::Arc, time::Instant};
 
