@@ -28,6 +28,7 @@ ROWS = 1024
 ROUNDS = 2
 PAIRS = 10
 BUDGET = 600
+ABSOLUTE_SAMPLES = 10
 
 
 def client_call(command, text=""):
@@ -62,12 +63,12 @@ def partition_rows(client, partition):
 
 
 def seed_fixture(client, values):
-    for partition in range(2):
+    for partition in range(len(values)):
         if partition_rows(client, partition):
             raise ValueError(
                 f"benchmark topic has existing rows in partition {partition}"
             )
-        expected = values[partition]
+    for partition, expected in enumerate(values):
         payload = "".join(
             json.dumps(row, separators=(",", ":")) + "\n" for row in expected
         )
@@ -123,11 +124,11 @@ def invoke(command, root, target, deadline):
 
 
 def verify_rows(target, expected):
-    groups = [[], []]
+    groups = [[] for _ in expected]
     with target.open(newline="") as content:
         for row in csv.reader(content):
             partition, index = map(int, row)
-            if partition not in (0, 1):
+            if not 0 <= partition < len(groups):
                 raise ValueError(f"unexpected partition {partition}")
             groups[partition].append({"partition_id": partition, "record_id": index})
     if groups != expected:
@@ -161,7 +162,10 @@ def measure(run, root, arm):
     digest = verify_rows(target, run.values)
     drain = time.monotonic() - began
     receipt = json.loads((root / "worker.json").read_text())
-    if receipt["rows"] != ROWS * 2 or receipt["delivery"] != "at_least_once":
+    if (
+        receipt["rows"] != ROWS * len(run.values)
+        or receipt["delivery"] != "at_least_once"
+    ):
         raise ValueError(f"unexpected worker receipt: {receipt}")
     user, system, rss = map(float, usage.read_text().split(","))
     return {
@@ -231,11 +235,28 @@ def identities(binary):
     }
 
 
-def collect(run, output, client):
+def collect_profile(run, output, profile, report):
+    if profile == "paired":
+        for arm in ("baseline", "candidate"):
+            measure(run, output / f"warmup-{arm}", arm)
+        samples(run, output, report)
+        return summarize(report["rounds"])
+
+    measure(run, output / f"warmup-{profile}", profile)
+    observations = []
+    report["absolute"] = observations
+    for index in range(ABSOLUTE_SAMPLES):
+        observations.append(measure(run, output / f"{profile}-{index}", profile))
+        write_json(output / "results.json", report)
+    return {"medians": {profile: median_metrics(observations)}}
+
+
+def collect(run, output, client, profile):
     began = time.monotonic()
     output.mkdir(parents=True)
     report = {
         "status": "incomplete",
+        "profile": profile,
         "rounds": [],
         "sha256": identities(run.binary),
         "revision": git_output(Path.cwd(), "rev-parse", "HEAD"),
@@ -243,24 +264,30 @@ def collect(run, output, client):
         "observer_cpus": sorted(os.sched_getaffinity(0)),
         "engine_cpu": run.cpu,
         "rows_per_partition": ROWS,
+        "partitions": len(run.values),
         "kcat": command_output([str(client), "-V"], timeout=15),
     }
     try:
         seed_fixture([str(client), "-b", run.broker, "-t", run.topic], run.values)
-        for arm in ("baseline", "candidate"):
-            measure(run, output / f"warmup-{arm}", arm)
-        samples(run, output, report)
+        report["summary"] = collect_profile(run, output, profile, report)
         if (
             identities(run.binary) != report["sha256"]
             or time.monotonic() >= run.deadline
         ):
             raise ValueError("benchmark identities changed or deadline expired")
-        report["summary"] = summarize(report["rounds"])
         report["status"] = "complete"
     finally:
         report["elapsed_seconds"] = time.monotonic() - began
         write_json(output / "results.json", report)
     print(json.dumps(report["summary"], indent=2))
+
+
+def fixture_values(profile):
+    partitions = 1 if profile == "single" else 2
+    return [
+        [{"partition_id": part, "record_id": index} for index in range(ROWS)]
+        for part in range(partitions)
+    ]
 
 
 def main():
@@ -269,6 +296,9 @@ def main():
         cli.add_argument(flag, type=Path, required=True)
     for flag in ("--broker", "--topic", "--cpu"):
         cli.add_argument(flag, required=True)
+    cli.add_argument(
+        "--profile", choices=("paired", "ordinary", "single"), default="paired"
+    )
     args = cli.parse_args()
     host, _, port = args.broker.rpartition(":")
     if (
@@ -277,19 +307,15 @@ def main():
         or not args.topic.startswith("cf-kafka-ready-")
     ):
         cli.error("use a disposable loopback Kafka broker and cf-kafka-ready- topic")
-    values = [
-        [{"partition_id": part, "record_id": index} for index in range(ROWS)]
-        for part in range(2)
-    ]
     run = Measurement(
         args.binary.resolve(strict=True),
         args.broker,
         args.topic,
         args.cpu,
-        values,
+        fixture_values(args.profile),
         time.monotonic() + BUDGET,
     )
-    collect(run, args.output.resolve(), args.kcat.resolve(strict=True))
+    collect(run, args.output.resolve(), args.kcat.resolve(strict=True), args.profile)
 
 
 if __name__ == "__main__":
