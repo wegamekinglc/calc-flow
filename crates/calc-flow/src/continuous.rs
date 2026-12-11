@@ -375,6 +375,14 @@ pub trait StreamSource: Send {
     }
     /// Returns the descriptor that the runtime samples once before `open`.
     fn capabilities(&self) -> SourceCapabilities;
+    /// Returns whether this source must be bound to managed checkpoint storage.
+    ///
+    /// Sources whose broker acknowledgement depends on a durable cursor can
+    /// declare this requirement without opening the source.
+    fn requires_managed_checkpoints(&self) -> bool {
+        false
+    }
+
     /// Declares optional immutable managed input history before any I/O.
     fn history_spec(&self) -> Option<crate::SourceHistorySpec> {
         None
@@ -600,18 +608,23 @@ impl InternalDurableCursorAcknowledger for DurableCursorAcknowledgerAdapter {
 /// Owned source connector plus its immutable watermark policy.
 pub struct SourceBinding {
     inner: InternalSourceBinding,
+    requires_managed_checkpoints: bool,
 }
 
 impl SourceBinding {
     /// Owns a source connector using the default source-provided watermark policy.
     pub fn new(source: impl StreamSource + 'static) -> Self {
+        let requires_managed_checkpoints = source.requires_managed_checkpoints();
         let adapter = SourceAdapter {
             source,
             capabilities: OnceLock::new(),
             boundedness: OnceLock::new(),
         };
         let inner = InternalSourceBinding::unconfigured(Box::new(adapter));
-        Self { inner }
+        Self {
+            inner,
+            requires_managed_checkpoints,
+        }
     }
 
     #[must_use]
@@ -1122,6 +1135,7 @@ impl StreamingRunner {
             sinks = project_sinks;
         }
         validate_binding_shapes(&plan, &sources, &sinks).map_err(safe_error)?;
+        validate_required_checkpoint_storage(&sources, checkpoints.is_some())?;
         Ok(Self {
             plan,
             sources,
@@ -1825,6 +1839,24 @@ fn validate_unique_sink_ids(sinks: &BTreeMap<String, Vec<SinkBinding>>) -> Resul
             ComponentKind::Sink,
             &sink_id,
             format!("sink ID {sink_id:?} is configured for more than one graph output"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_required_checkpoint_storage(
+    sources: &BTreeMap<String, SourceBinding>,
+    managed: bool,
+) -> Result<()> {
+    if !managed
+        && let Some((binding_id, _)) = sources
+            .iter()
+            .find(|(_, binding)| binding.requires_managed_checkpoints)
+    {
+        return Err(shape_error(
+            ComponentKind::Source,
+            binding_id,
+            "source requires managed checkpoints".into(),
         ));
     }
     Ok(())

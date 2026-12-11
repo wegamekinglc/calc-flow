@@ -129,6 +129,7 @@ pub(crate) fn register_builtin_connectors(
     #[cfg(all(
         not(feature = "connector-file"),
         any(
+            feature = "connector-jetstream",
             feature = "connector-kafka",
             feature = "connector-postgresql",
             feature = "connector-mysql",
@@ -144,6 +145,8 @@ pub(crate) fn register_builtin_connectors(
         registry,
         kafka_decoders.clone(),
     )?;
+    #[cfg(feature = "connector-jetstream")]
+    calc_flow_connectors::register_jetstream_connectors(registry)?;
     #[cfg(feature = "connector-clickhouse")]
     calc_flow_connectors::register_clickhouse_connectors(registry)?;
     #[cfg(feature = "connector-http")]

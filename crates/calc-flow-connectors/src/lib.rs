@@ -72,6 +72,8 @@ mod file;
 mod file_sink;
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "jetstream")]
+pub mod jetstream;
 #[cfg(feature = "kafka")]
 pub mod kafka;
 #[cfg(feature = "postgresql")]
@@ -89,6 +91,8 @@ pub use clickhouse::{
 };
 #[cfg(feature = "http")]
 pub use http::{HttpSourceFactory, register_http_connectors};
+#[cfg(feature = "jetstream")]
+pub use jetstream::{jetstream_source, register_jetstream_connectors};
 #[cfg(feature = "kafka")]
 pub use kafka::{
     KAFKA_CONNECTOR_VERSION, KafkaDecoderRegistry, KafkaSinkFactory, KafkaSourceFactory,

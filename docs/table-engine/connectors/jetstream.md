@@ -1,0 +1,60 @@
+# JetStream source connector
+
+Use an existing named NATS JetStream durable pull consumer in a checkpointed
+Calc Flow job. The source reads exact JSON record values directly into Arrow
+and sends the broker an explicit ACK after the corresponding Calc Flow
+checkpoint is durable.
+
+The connector identity is `calc-flow-connectors/jetstream/1.0.0`. Enable
+`jetstream` for Rust connectors or build a Python wheel with
+`--features connector-jetstream`. Rust jobs can use
+`calc_flow_connectors::jetstream_source` directly or register the factory for
+stream Project bindings. Python uses the same stream Project and native
+runner with managed checkpoint storage.
+
+## Broker prerequisites
+
+Configure the stream with Limits retention and an explicit positive
+`max_msg_size` at or below the source's batch byte limit. The durable consumer
+must be exclusive to the job and configured for pull delivery, DeliverAll,
+explicit ACK, and `max_ack_pending=1`. Use unlimited redelivery and
+`ack_wait` at or below three seconds. Deliver the full unfiltered message
+value and let the connector control the one outstanding pull credit.
+
+The source accepts one JSON object or a sequence of newline-delimited JSON
+objects in each broker message. All records must match the exact Arrow
+schema. A message is one checkpoint position. Pack multiple rows in one
+message when the publisher wants higher throughput under the single pending
+credit.
+
+## Project source options
+
+| Option            | Meaning                                                    |
+| ----------------- | ---------------------------------------------------------- |
+| `server`          | One `nats://` or `tls://` endpoint without credentials      |
+| `stream`          | Existing JetStream stream                                  |
+| `consumer`        | Existing durable pull consumer                             |
+| `tls_ca`          | Optional CA bundle for the TLS endpoint                     |
+| `max_batch_rows`  | Maximum rows per broker message, default 1,024             |
+| `max_batch_bytes` | Maximum bytes per value and Arrow batch, default 256 KiB   |
+
+For a Project binding, declare the Arrow fields on the source. The direct
+Rust constructor takes the same fields in its `schema` option. Use
+`format: {"name": "json", "version": "1"}` when declaring the codec. A TLS
+connection can retrieve a token from the binding's optional `token` secret
+slot. The connector verifies the server certificate and does not use inline
+credentials or advertised alternate endpoints.
+
+## Recovery
+
+The checkpoint records the stream sequence and the identities of the stream
+and consumer instances. A restored reader rejects a broker ACK floor ahead
+of the checkpoint and any gap in the expected retained sequences. If the
+checkpoint was published just before the broker ACK, recovery waits for the
+pending sequence and applies the ACK using the recovered durable position.
+An unacknowledged newer message remains eligible for redelivery at restart.
+
+Keep retention long enough for the oldest expected unread position and do
+not replace, reset, or share the active consumer. A sink's delivery guarantee
+still depends on the sink and its recovery protocol. The broker ACK covers
+source durability.

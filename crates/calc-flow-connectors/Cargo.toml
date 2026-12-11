@@ -10,6 +10,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+jetstream = ["dep:async-nats", "dep:futures-util", "fixed-json"]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
 file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
@@ -54,6 +55,7 @@ postgresql = [
 ]
 
 [dependencies]
+async-nats = { version = "=0.53.0", default-features = false, features = ["jetstream", "ring", "server_2_10"], optional = true }
 mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"], optional = true }
 calc-flow = { path = "../calc-flow", version = "=2026.12.5" }
 arrow = { version = "=60.2.0", default-features = false }
@@ -211,3 +213,7 @@ required-features = ["file"]
 [[example]]
 name = "stream_parquet_parts_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "jetstream_source_benchmark"
+required-features = ["jetstream"]

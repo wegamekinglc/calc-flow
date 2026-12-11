@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Read exact JSON values from a durable JetStream pull consumer
+  and acknowledge the broker after a managed checkpoint. Rust and
+  connector-enabled Python can bind the native source in a stream project.
+  See [JetStream source](docs/table-engine/connectors/jetstream.md).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and
