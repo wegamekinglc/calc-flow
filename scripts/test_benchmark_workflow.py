@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 import unittest
@@ -29,6 +30,19 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1].split("  postgres-append:\n", 1)[0]
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
+
+    def test_jetstream_benchmark_uses_verified_loopback_service(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  jetstream-source:\n", 1)[1], maxsplit=1
+        )[0]
+        self.assertIn("sha256sum -c", job)
+        self.assertIn("-js -a 127.0.0.1 -p 14222", job)
+        self.assertIn("--test jetstream_connector -- --test-threads=1", job)
+        self.assertIn("python -m benchmarks.connectors.jetstream_source.run", job)
+        self.assertIn("path: target/benchmark-results/jetstream-source", job)
 
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
@@ -123,18 +137,37 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             recovery.index("sudo fallocate"),
         )
 
-    def test_jetstream_benchmark_uses_verified_loopback_service(self):
+    def test_mysql_binlog_driver_resolves_service_port_in_measurement_step(self):
         workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
         job = re.split(
-            r"\n  [\w-]+:\n", workflow.split("  jetstream-source:\n", 1)[1], maxsplit=1
+            r"\n  [\w-]+:\n",
+            workflow.split("  mysql-binlog-driver:\n", 1)[1],
+            maxsplit=1,
         )[0]
-        self.assertIn("sha256sum -c", job)
-        self.assertIn("-js -a 127.0.0.1 -p 14222", job)
-        self.assertIn("--test jetstream_connector -- --test-threads=1", job)
-        self.assertIn("python -m benchmarks.connectors.jetstream_source.run", job)
-        self.assertIn("path: target/benchmark-results/jetstream-source", job)
+        definition, steps = job.split("    steps:\n", 1)
+        port = "${{ job.services.mysql.ports['3306'] }}"
+        self.assertIn("          - 3306/tcp\n", definition)
+        self.assertNotIn("job.services.", definition)
+        measurement = steps.split(
+            "- name: Verify commit semantics and measure absolute driver timings", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertRegex(
+            measurement,
+            r"(?m)^        env:\n          CALC_FLOW_MYSQL_BINLOG_TEST_URL:"
+            rf" mysql://[^\n]+@127\.0\.0\.1:{re.escape(port)}/",
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['outer_wall_clock_budget_seconds']}s "
+            "python -m scripts.benchmark_mysql_binlog_driver",
+            measurement,
+        )
 
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
