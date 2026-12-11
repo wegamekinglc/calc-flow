@@ -185,6 +185,10 @@ name = "22_kafka_sink"
 required-features = ["file", "kafka"]
 
 [[example]]
+name = "postgres_append_benchmark"
+required-features = ["postgresql"]
+
+[[example]]
 name = "23_postgresql_sink"
 required-features = ["file", "postgresql"]
 
@@ -199,6 +203,10 @@ required-features = ["file", "clickhouse"]
 [[example]]
 name = "websocket_orders"
 required-features = ["websocket"]
+
+[[example]]
+name = "kafka_ready_benchmark"
+required-features = ["kafka"]
 
 [[example]]
 name = "native_ndjson_poc"

@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "calc-flow-mysql-binlog-driver-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+publish = false
+
+[dependencies]
+futures-util = "=0.3.32"
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "binlog"] }
+serde_json = "=1.0.157"
+tokio = { version = "=1.53.3", features = ["macros", "rt", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
