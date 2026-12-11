@@ -415,7 +415,9 @@ class EquivalentMeasurementTests(unittest.TestCase):
                     self.assertEqual(result["origin"], "equivalent_merged_pr")
                     self.assertEqual(result["compare_sha"], MEASUREMENT)
                 else:
-                    self.assertEqual(result["origin"], "default_incompatible_merge_tree")
+                    self.assertEqual(
+                        result["origin"], "default_incompatible_merge_tree"
+                    )
                     self.assertEqual(result["compare_sha"], "")
                 self.assertNotIn("base_report", result)
 
