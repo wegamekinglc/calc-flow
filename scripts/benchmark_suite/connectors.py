@@ -46,7 +46,7 @@ def unavailable(case: dict) -> tuple[str, str] | None:
     return None
 
 
-def deployment_gap(case: dict) -> tuple[str, str] | None:
+def _runtime_dependencies(case: dict) -> list[str]:
     scenario, engine = case["scenario"], case["backend"]
     if scenario == "kafka":
         required = ["KAFKA_HOME", "JAVA_HOME", "CALC_FLOW_BENCH_BIN"]
@@ -56,9 +56,13 @@ def deployment_gap(case: dict) -> tuple[str, str] | None:
         required = [_DEPENDENCIES[engine]]
         if scenario == "clickhouse-sink":
             required.append("CLICKHOUSE_BIN")
+    return required
+
+
+def deployment_gap(case: dict) -> tuple[str, str] | None:
     missing = [
         key
-        for key in required
+        for key in _runtime_dependencies(case)
         if not Path(os.environ.get(key) or "/nonexistent").exists()
     ]
     if shutil.which("taskset") is None:
@@ -98,14 +102,15 @@ def _verified(raw: dict, case: dict) -> bool:
 def verified_seconds(sample: dict, case: dict, head: str) -> float:
     raw = sample["result"]
     parameters = sample["configuration"]["parameters"]
-    if (
-        sample["configuration"]["checkout"] != head
-        or parameters["rows"] != case["rows"]
-        or parameters["engines"] != case["backend"]
-        or parameters["scenario"] != case["scenario"]
-        or parameters["window_seconds"] != 0
-        or not _verified(raw, case)
-    ):
+    expected = (head, case["rows"], case["backend"], case["scenario"], 0)
+    actual = (
+        sample["configuration"]["checkout"],
+        parameters["rows"],
+        parameters["engines"],
+        parameters["scenario"],
+        parameters["window_seconds"],
+    )
+    if actual != expected or not _verified(raw, case):
         raise ValueError("connector evidence does not establish fixture correctness")
     seconds = raw["drain_seconds"]
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:

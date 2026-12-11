@@ -168,6 +168,12 @@ def validate_fragment(
     if shard["family"] == CONNECTOR_FAMILY:
         _validate_connector_fragment(report, shard, base, head)
         return
+    _validate_standard_fragment(report, shard, base, head, rust_base)
+
+
+def _validate_standard_fragment(
+    report: dict, shard: dict, base: str, head: str, rust_base: str | None
+) -> None:
     # Rust and cross-section order share the resolved first-parent baseline.
     expected = (
         rust_base
@@ -208,27 +214,33 @@ def _validate_connector_fragment(
 
 def _validate_connector_case(case: dict, head: str, gap: tuple | None, seconds) -> None:
     status = case["status"]
-    if gap and (status, case.get("reason")) != gap and status != "error":
-        raise ValueError("connector capability or adapter requirements changed")
-    if not gap and status == "unsupported":
+    if status == "error":
+        return
+    if gap:
+        if (status, case.get("reason")) != gap:
+            raise ValueError("connector capability or adapter requirements changed")
+    elif status == "unsupported":
         raise ValueError("declared connector capability cannot be marked unsupported")
-    if not gap and status == "blocked" and case.get("deployment_gap") is not True:
-        raise ValueError("unexpected connector deployment gaps must be surfaced")
-    if status in ("blocked", "unsupported") and not case.get("reason"):
-        raise ValueError("unmeasured connectors require a reason")
-    if status == "ok":
-        samples = [
-            [seconds(sample, case, head)] for sample in case["connector_samples"]
-        ]
-        expected_kind = "new" if case["backend"] == "calcflow" else "external"
-        if (
-            len(samples) != 2
-            or samples != case["candidate"]
-            or case["baseline"]
-            or case["comparison"] != expected_kind
-        ):
-            raise ValueError("connector samples differ from original drain evidence")
-        comparison(case)
+    elif status == "blocked":
+        if case.get("deployment_gap") is not True or not case.get("reason"):
+            raise ValueError(
+                "unexpected connector deployment gaps must include a reason"
+            )
+    else:
+        _validate_connector_measurements(case, head, seconds)
+
+
+def _validate_connector_measurements(case: dict, head: str, seconds) -> None:
+    samples = [[seconds(sample, case, head)] for sample in case["connector_samples"]]
+    expected_kind = "new" if case["backend"] == "calcflow" else "external"
+    if (
+        len(samples) != 2
+        or samples != case["candidate"]
+        or case["baseline"]
+        or case["comparison"] != expected_kind
+    ):
+        raise ValueError("connector samples differ from original drain evidence")
+    comparison(case)
 
 
 def _validate_inventory(report: dict, shard: dict) -> None:

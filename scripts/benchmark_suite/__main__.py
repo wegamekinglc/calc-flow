@@ -110,10 +110,9 @@ def main() -> int:
             from scripts.benchmark_suite.worker import main as worker
 
             worker(args.root)
-        case "run":
-            return asyncio.run(run_shard(args))
-        case "connectors":
-            return asyncio.run(connector_shard(args))
+        case "run" | "connectors":
+            runner = {"run": run_shard, "connectors": connector_shard}[args.operation]
+            return asyncio.run(runner(args))
         case "summarize":
             from scripts.benchmark_suite.aggregate import summarize
 
