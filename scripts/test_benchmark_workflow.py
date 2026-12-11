@@ -416,6 +416,19 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             ['- cron: "0 22 * * *"', '- cron: "0 10 * * *"'],
         )
 
+    def test_scheduled_stream_parquet_parts_preserves_external_evidence(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = suite.split("  stream-parquet-parts:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("needs.prepare.outputs.head", job)
+        self.assertIn("--example stream_parquet_parts_benchmark", job)
+        self.assertIn("-m benchmarks.connectors.stream_parquet_parts.run", job)
+        self.assertIn("if: always()", job)
+        self.assertIn("benchmark-stream-parquet-parts-", job)
+        self.assertIn("target/stream-part-evidence/**/*.json", job)
+
     def test_final_tables_and_artifacts_are_emitted_on_failure(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
