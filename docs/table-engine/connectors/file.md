@@ -41,6 +41,35 @@ Lines can advance in bounded row chunks.
 The source skips zero-row CSV and Parquet files after checking compatibility
 with any configured schema, then continues reading the snapshot.
 
+
+## Parquet row-group replay
+
+Set `"format": "parquet"` and `"parquet_row_group_replay": true` in a file
+source's options to read a file in bounded Arrow batches and resume inside its
+row groups. The source preserves file order and row order. It records the
+absolute row, the row-group position, and a SHA-256 snapshot identity in each
+cursor. On restart it validates the exact input membership, content, schema
+declaration, and read limits before seeking past previously consumed rows.
+Future batches keep the same boundaries and sequence numbers as a continuous
+run. Empty Parquet files still have their schemas checked.
+
+`max_batch_rows` controls output batch size independently of the Parquet
+writer's row-group size. An Arrow batch that exceeds `max_batch_bytes` fails
+before admission. `max_file_bytes` bounds each stored file and each row
+group's uncompressed Parquet bytes. The local source hashes the full raw
+snapshot at open with bounded scratch space. Reading resumes with direct
+file access and skips decoding earlier row groups.
+
+For managed jobs that must recover after the original files change or
+disappear, use the Rust `FrozenFileSource` with
+`FileFormat::ParquetRowGroups` and explicit source bindings. It reads
+checksum-verified managed history and retains one compressed file buffer
+charged to the history limit while decoding bounded batches.
+
+Existing Parquet jobs keep the default file-boundary cursor behavior. Resume
+an existing legacy checkpoint with `parquet_row_group_replay` omitted or
+set to `false`. Start a new checkpoint lineage to enable row-group replay.
+
 ## Project configuration
 
 These bindings also apply to graphs exported from Python expressions; follow

@@ -388,6 +388,86 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  parquet-replay:
+    name: Streaming Parquet row-group replay
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the locked observer
+        shell: bash
+        run: |
+          mkdir -p target/parquet-replay
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/parquet-replay/host-cpu.json
+          python - <<'OBSERVER'
+          import os
+
+          worker, observer, *_ = sorted(os.sched_getaffinity(0))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"PARQUET_WORKER_CPU={worker}\n")
+              environment.write(f"PARQUET_OBSERVER_CPU={observer}\n")
+          OBSERVER
+      - name: Build the exact optimized replay worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/parquet-replay-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors \
+            --example stream_parquet_replay_benchmark 2>&1 | tee target/parquet-replay/build.log
+      - name: Check matched replay against PyArrow
+        shell: bash
+        run: |
+          taskset -c "$PARQUET_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.parquet_replay.run \
+            --binary target/parquet-replay-build/release/examples/stream_parquet_replay_benchmark \
+            --cpu "$PARQUET_WORKER_CPU" --output target/parquet-replay/profile \
+            2>&1 | tee target/parquet-replay/run.log
+      - name: Publish replay observations
+        run: |
+          python - <<'SUMMARY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/parquet-replay/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("Parquet replay benchmark is incomplete")
+          summary = result["summary"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write(f'## Parquet row-group replay · {summary["verdict"]}\n\n')
+              output.write("| Arm | First batch | Verified drain | Peak RSS |\n")
+              output.write("|-----|-------------|----------------|----------|\n")
+              for name, row in summary["medians"].items():
+                  first = 1_000 * row["first_batch_seconds"]
+                  drain = 1_000 * row["verified_drain_seconds"]
+                  rss = row["worker_peak_rss_bytes"] / 2**20
+                  output.write(f"| {name} | {first:.2f} ms | {drain:.2f} ms | {rss:.2f} MiB |\n")
+          SUMMARY
+      - name: Retain raw Parquet replay evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-parquet-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/parquet-replay/**/*.json
+            target/parquet-replay/**/*.csv
+            target/parquet-replay/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
   summary:
     name: Complete benchmark tables and regression gate
     if: always()

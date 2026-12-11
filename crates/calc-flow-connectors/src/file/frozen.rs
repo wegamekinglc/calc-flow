@@ -1,4 +1,4 @@
-use super::{FileFormat, FileSource, FileSourceConfig};
+use super::{FileFormat, FileSource, FileSourceConfig, grouped};
 use async_trait::async_trait;
 use calc_flow::{
     Cursor, Result, SourceCapabilities, SourceEvent, SourceHistoryContext, SourceHistoryLimits,
@@ -69,6 +69,7 @@ impl FrozenFileSource {
             FileFormat::Csv { header } => ("csv", header),
             FileFormat::JsonLines => ("json", false),
             FileFormat::Parquet => ("parquet", false),
+            FileFormat::ParquetRowGroups => ("parquet_row_groups", false),
         };
         json!({
             "format": format,
@@ -104,6 +105,19 @@ impl FrozenFileSource {
     }
 
     fn validate_history_configuration(&self, history: &SourceHistoryManifestEntry) -> Result<()> {
+        if matches!(self.inner.config.format, FileFormat::ParquetRowGroups)
+            && history
+                .inline_metadata
+                .get("configuration")
+                .and_then(|value| value.get("format"))
+                == Some(&json!("parquet"))
+        {
+            return Err(FileSource::fail(
+                "open",
+                &self.inner.config.path,
+                grouped::LEGACY_MIGRATION,
+            ));
+        }
         if history.contract != CONTRACT
             || history.format_version != calc_flow::SOURCE_HISTORY_FORMAT_VERSION
             || history.inline_metadata.len() != 2

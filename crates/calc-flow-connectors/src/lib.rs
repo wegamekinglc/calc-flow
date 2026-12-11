@@ -166,6 +166,10 @@ fn file_connector_descriptor() -> ConnectorDescriptor {
         config_schema: JsonMap::from([
             ("path".to_string(), serde_json::json!("string")),
             ("format".to_string(), serde_json::json!("string")),
+            (
+                "parquet_row_group_replay".to_string(),
+                serde_json::json!("boolean"),
+            ),
             ("header".to_string(), serde_json::json!("boolean")),
             ("schema".to_string(), serde_json::json!("array")),
             ("max_batch_rows".to_string(), serde_json::json!("u64")),

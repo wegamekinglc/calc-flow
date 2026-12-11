@@ -130,8 +130,8 @@ impl PausedFile {
     }
 }
 
-fn file_source(path: &Path, max_batch_rows: usize) -> FrozenFileSource {
-    let schema = [
+fn file_schema() -> Vec<ArrowFieldSpec> {
+    [
         ("key", "string"),
         ("time", "timestamp[us, UTC]"),
         ("sequence", "int64"),
@@ -143,11 +143,16 @@ fn file_source(path: &Path, max_batch_rows: usize) -> FrozenFileSource {
         data_type: data_type.into(),
         nullable: false,
     })
-    .collect::<Vec<_>>();
+    .collect()
+}
+
+fn file_source(path: &Path, max_batch_rows: usize, parquet_groups: bool) -> FrozenFileSource {
+    let format = if parquet_groups { "parquet" } else { "json" };
     let options = BTreeMap::from([
-        ("path".into(), json!(path.display().to_string())),
-        ("format".into(), json!("json")),
-        ("schema".into(), json!(schema)),
+        ("path".into(), json!(path)),
+        ("format".into(), json!(format)),
+        ("parquet_row_group_replay".into(), json!(parquet_groups)),
+        ("schema".into(), json!(file_schema())),
         ("max_batch_rows".into(), json!(max_batch_rows)),
         ("max_batch_bytes".into(), json!(1024 * 1024)),
     ]);
@@ -384,6 +389,7 @@ fn runner_with_replay_count(
         gates,
         &ReplayObservation {
             rows: replay_count,
+            parquet_groups: false,
             idle_right: false,
             projection: ProjectionMode::None,
         },
@@ -392,6 +398,7 @@ fn runner_with_replay_count(
 
 struct ReplayObservation {
     rows: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    parquet_groups: bool,
     idle_right: bool,
     projection: ProjectionMode,
 }
@@ -406,8 +413,16 @@ fn runner_observed(
     observation: &ReplayObservation,
 ) -> StreamingRunner {
     let [left_paused, right_paused] = paused;
-    let left = file_source(&root.join("left"), max_batch_rows);
-    let right = file_source(&root.join("right"), max_batch_rows);
+    let left = file_source(
+        &root.join("left"),
+        max_batch_rows,
+        observation.parquet_groups,
+    );
+    let right = file_source(
+        &root.join("right"),
+        max_batch_rows,
+        observation.parquet_groups,
+    );
     let plan = plan_with_projection(&left, &right, observation.projection);
     let ids = plan.source_binding_ids();
     let left_id = plan
@@ -820,4 +835,76 @@ fn assert_replay_cut_segments(cut: usize, segments: &[serde_json::Value]) {
     } else {
         assert_eq!(segments.len(), cut + 1);
     }
+}
+
+fn write_grouped_input(directory: &Path, rows: &[u8]) {
+    use calc_flow::{DecodeBounds, FormatDecoder, FormatEncoder};
+    use calc_flow_connectors::{json_lines::JsonLinesCodec, parquet::ParquetCodec};
+
+    std::fs::create_dir(directory).unwrap();
+    let batch = JsonLinesCodec::new("1")
+        .unwrap()
+        .decode(
+            rows,
+            &DecodeBounds::new(8, 1024 * 1024).unwrap(),
+            &file_schema(),
+        )
+        .unwrap();
+    let encoded = ParquetCodec::new("1").unwrap().encode(&batch).unwrap();
+    std::fs::write(directory.join("00.parquet"), encoded).unwrap();
+}
+
+#[tokio::test]
+async fn test_frozen_parquet_restarts_managed_asof_inside_a_row_group() {
+    let root = tempfile::tempdir().unwrap();
+    write_grouped_input(
+        &root.path().join("left"),
+        &[row(105, 1, 1), row(205, 2, 2), row(305, 3, 3)].concat(),
+    );
+    write_grouped_input(
+        &root.path().join("right"),
+        &[row(100, 1, 5), row(200, 2, 9), row(300, 3, 11)].concat(),
+    );
+    let make_runner = |paused| {
+        runner_observed(
+            root.path(),
+            paused,
+            1,
+            Duration::from_micros(1),
+            false,
+            None,
+            &ReplayObservation {
+                rows: None,
+                parquet_groups: true,
+                idle_right: false,
+                projection: ProjectionMode::None,
+            },
+        )
+    };
+    let paused = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+    let first = make_runner(paused.clone()).start().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        paused[0].notified().await;
+        paused[1].notified().await;
+    })
+    .await
+    .unwrap();
+    let epoch = first.trigger_checkpoint().await.unwrap();
+    assert_eq!(first.cancel().await.state, JobState::Cancelled);
+
+    let manifest = checkpoint_manifest(&root.path().join("checkpoints"), epoch);
+    for source in manifest["sources"].as_object().unwrap().values() {
+        let payload = &source["cursor"]["payload"];
+        assert_eq!(payload["row_group"], 0);
+        assert_eq!(payload["row_in_group"], 1);
+    }
+    for side in ["left", "right"] {
+        std::fs::remove_dir_all(root.path().join(side)).unwrap();
+    }
+    let restored = make_runner([Arc::new(Notify::new()), Arc::new(Notify::new())])
+        .start()
+        .await
+        .unwrap();
+    assert_eq!(restored.wait().await.state, JobState::Completed);
+    assert_eq!(right_values(root.path()), [5, 9, 11]);
 }

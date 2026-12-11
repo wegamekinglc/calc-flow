@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Add opt-in streaming Parquet row-group replay. File sources
+  emit bounded Arrow batches and resume at the next row inside the saved
+  group after validating the input snapshot. See
+  [Parquet row-group replay](docs/table-engine/connectors/file.md#parquet-row-group-replay).
+
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the
   compaction threshold. Managed checkpoints keep their established
