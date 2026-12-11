@@ -1,0 +1,117 @@
+# Connector comparisons
+
+Run the three-engine Kafka comparison or list the directional connector
+inventory from the repository root:
+
+```bash
+python benchmarks/connectors/run.py matrix
+cargo build --release --locked -p calc-flow-connectors --features kafka \
+  --example connector_benchmark
+python -m pip install -r benchmarks/connectors/requirements.txt
+export CALC_FLOW_BENCH_BIN="$PWD/target/release/examples/connector_benchmark"
+export KAFKA_HOME=/path/to/kafka_2.13-3.9.0
+export JAVA_HOME=/path/to/java-21
+export ARROYO_BIN=/path/to/arroyo
+export RW_BIN=/path/to/risingwave
+python benchmarks/connectors/run.py kafka --output target/connector-kafka
+```
+
+The Kafka profile requires Linux with `taskset`. It checks Kafka 3.9.0,
+Arroyo 0.16.0 and RisingWave 3.1.2 (`f9581c23da`) before running. Use
+the Calc Flow binary built from the checkout under test. The CLI records
+that checkout and the binary SHA-256. Where a RisingWave distribution links
+a shared Python library, include the library directory in `LD_LIBRARY_PATH`.
+The run starts a disposable loopback KRaft broker on 29392–29393 and a
+RisingWave SQL listener on 14566 (`RW_PORT` can override the latter).
+Each run requires a fresh output directory. Broker data and engine state
+are temporary. Logs, JSON results, usage samples and the Markdown result
+table remain in the output directory.
+
+## Kafka fixture and measurement
+
+- One physical input topic holds deterministic 256-byte JSON values carrying
+  a unique integer ID, timestamp, price, symbol and padding. The producer
+  preloads all rows and checks equal end offsets across 24 input partitions.
+  The projection keeps only the ID. Each engine reads from the beginning
+  and writes its own four-partition output.
+- The defaults use 240,000 messages and four workers. Set `--rows` to a
+  multiple of 24. Set `--engines` to a comma-separated subset or an
+  alternative order for paired repeats. Default CPU masks are 16–23
+  (engine), 0–11 (broker) and 12–15 (observer). Override with
+  `--engine-cpu`, `--broker-cpu` and `--observer-cpu` using disjoint
+  available CPU lists. Memory is sampled without a common RSS hard cap.
+  RisingWave additionally uses its 8 GiB internal budget.
+- Full drain starts at engine launch and stops when the external observer
+  sees the final expected ID. First visible is launch to the first nonempty
+  observer sample. `--timeout` limits each engine's observation budget.
+  `--window-seconds 300` selects a sustained window after checkpoint and
+  visible-output observations. Preload enough rows to preserve backlog
+  through the window. An exhausted input before the window is incomplete.
+  First-visible and drain are wall-clock measures. Preloaded fixtures
+  do not supply a per-message publish-to-consume latency.
+- The observer reads with Kafka `read_committed`, validates that each row
+  contains the projected integer ID, and checks its range and uniqueness.
+  Full drain requires all expected IDs and a full contiguous prefix in
+  each input partition. Window results retain the observed prefix and
+  remaining IDs. Sampled CPU is process-tree CPU seconds per elapsed
+  sample interval. RSS sums the tree at each sample. Observer and broker
+  usage are reported separately from the engine.
+- Calc Flow uses fixed JSON, 1,024 ready messages, fetch backoff 50 ms,
+  a 65,536 KiB fetch queue, 8,000,000 rows per shard per epoch, and
+  transactional NDJSON batches plus per-shard ledger/checkpoints. Arroyo
+  emits one JSON row per record and uses a transactional sink and global
+  checkpoints. RisingWave emits one JSON row per record through an
+  append-only Kafka sink with Hummock persistence. Observer isolation
+  cannot add transactional guarantees to that sink. Each engine requests
+  five-second checkpoint scheduling. These are connector stack comparisons
+  with different record encodings and visibility semantics.
+
+## Other connector directions
+
+[The machine-readable matrix](matrix.json) lists the eligible pairs,
+bridge-based paths, and current blockers. PostgreSQL CDC and MySQL query
+polling are separate cases. ClickHouse output is comparable between Calc
+Flow and RisingWave. Pull HTTP and WebSocket are comparable between Calc
+Flow and Arroyo with a common response or frame fixture. A missing
+connector is reported as unsupported. A missing service, adapter or
+equivalent fixture is reported as blocked. See the
+[Calc Flow connector guide](../../docs/table-engine/connectors/README.md),
+[RisingWave inventory](https://risingwave.com/connectors/),
+[Arroyo inventory](https://doc.arroyo.dev/connectors/) and
+[Arroyo Debezium documentation](https://doc.arroyo.dev/connectors/postgres/).
+
+The non-Kafka profiles require deployment-specific adapter commands. Run
+`run.py <scenario> --output <directory>` for machine-readable blockers,
+or supply `--adapters adapter.json` (finite drain only). The JSON has
+`scenario` and an `engines` object keyed by engine name. For each engine
+provide `version`, `encoding`, `durability`, `delivery`,
+`resource_boundary`, a `run` argument array and an optional `prepare`
+argument array. Commands run in separate directories in serial order under
+the selected engine CPU mask. They receive `CONNECTOR_FIXTURE` (shared
+NDJSON fixture), `CONNECTOR_ROWS` and `CONNECTOR_WORKDIR`. Prepare may
+load data outside the timer. Run must execute the declared connector
+path and write a newline-delimited `{"id": integer}` for each observed
+output ID, exiting once the destination's declared visibility boundary is
+verified. Diagnostics belong on stderr. Deployments must include resource
+costs of external services or identify them in `resource_boundary`. The
+shared harness measures the adapter process tree and validates projected
+IDs. It has no built-in database provisioning or transport adapters for
+these directions.
+
+## Recorded validation
+
+Two 240,000-row full drains passed on the same WSL2 host
+(i9-13900HX, 32 guest logical CPUs, 31 GiB RAM) with a fresh Kafka broker
+per round. Every engine returned all IDs with zero duplicates in each
+round. These short measurements include startup and checkpoint visibility.
+
+| Engine     | Drain seconds (round 1 / 2) | First visible seconds (round 1 / 2) | Unique ID/s (round 1 / 2) | Peak RSS MiB (round 1 / 2) |
+| ---------- | --------------------------: | ----------------------------------: | ------------------------: | -------------------------: |
+| Calc Flow  |                 8.01 / 8.21 |                         7.41 / 7.41 |           29,956 / 29,236 |            189.13 / 189.10 |
+| Arroyo     |                9.81 / 13.01 |                        9.81 / 13.01 |           24,457 / 18,440 |            345.61 / 337.58 |
+| RisingWave |                 7.61 / 6.81 |                         7.41 / 6.81 |           31,541 / 35,254 |            500.96 / 513.43 |
+
+The [first](evidence/kafka-wsl-run-1.json) and
+[second](evidence/kafka-wsl-run-2.json) machine-readable results include CPU,
+record counts, payload bytes, and per-partition prefixes. These observations
+describe the short full-drain workload.

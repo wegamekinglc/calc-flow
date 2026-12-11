@@ -1,0 +1,115 @@
+{
+  "versions": {
+    "calcflow_baseline": "6c08f33a72f63d0d270c03461042969a03d27b30",
+    "risingwave": "3.1.2 (f9581c23da)",
+    "arroyo": "0.16.0",
+    "kafka": "3.9.0"
+  },
+  "scenarios": {
+    "kafka": {
+      "direction": "source and sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": "native",
+      "blocker": null
+    },
+    "file-source": {
+      "direction": "source",
+      "calcflow": "local file",
+      "risingwave": "posix_fs opt-in",
+      "arroyo": "filesystem",
+      "blocker": "Need common Parquet fixture and bounded-file completion adapters. RisingWave release requires frontend.unsafe_enable_local_fs_connector."
+    },
+    "file-sink": {
+      "direction": "sink",
+      "calcflow": "local Parquet",
+      "risingwave": "filesystem opt-in",
+      "arroyo": "filesystem",
+      "blocker": "Need isolated output directories and a verifier gated on checkpoint-visible files for all writers."
+    },
+    "postgres-cdc": {
+      "direction": "source",
+      "calcflow": "native logical replication",
+      "risingwave": "native CDC",
+      "arroyo": "Debezium over Kafka",
+      "blocker": "No local PostgreSQL service with logical replication or Kafka Connect/Debezium in this environment."
+    },
+    "postgres-sink": {
+      "direction": "sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": "Kafka Connect bridge",
+      "blocker": "No local PostgreSQL or Kafka Connect destination. A bridge comparison must include its resources and delivery latency."
+    },
+    "mysql-cdc": {
+      "direction": "source",
+      "calcflow": null,
+      "risingwave": "native CDC",
+      "arroyo": "Debezium over Kafka",
+      "blocker": "Calc Flow MySQL uses snapshots or monotonic polling and has no binlog CDC."
+    },
+    "mysql-sink": {
+      "direction": "sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": "Kafka Connect bridge",
+      "blocker": "No local MySQL or Kafka Connect destination."
+    },
+    "clickhouse-source": {
+      "direction": "source",
+      "calcflow": "native query",
+      "risingwave": null,
+      "arroyo": null,
+      "blocker": "Neither peer exposes a native ClickHouse query source in the connector inventory."
+    },
+    "clickhouse-sink": {
+      "direction": "sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": null,
+      "blocker": "No local ClickHouse service. The Calc Flow/RisingWave pair remains eligible."
+    },
+    "http-poll": {
+      "direction": "source",
+      "calcflow": "polling HTTP",
+      "risingwave": null,
+      "arroyo": "polling_http",
+      "blocker": "Need a shared response-envelope and cadence fixture. RisingWave webhook ingress is push-driven."
+    },
+    "websocket": {
+      "direction": "source",
+      "calcflow": "native",
+      "risingwave": null,
+      "arroyo": "native",
+      "blocker": "Need a deterministic peer and an explicit connection-ready gate to avoid frame loss during startup."
+    },
+    "postgres-snapshot": {
+      "direction": "source",
+      "calcflow": "repeatable-read snapshot",
+      "risingwave": "CDC initial backfill",
+      "arroyo": "Debezium snapshot over Kafka",
+      "blocker": "No PostgreSQL service. A finite snapshot comparison needs a shared completion boundary distinct from open-ended CDC."
+    },
+    "postgres-poll": {
+      "direction": "source",
+      "calcflow": "composite cursor polling",
+      "risingwave": null,
+      "arroyo": null,
+      "blocker": "Peer CDC tracks a different change boundary from query polling."
+    },
+    "mysql-snapshot": {
+      "direction": "source",
+      "calcflow": "InnoDB snapshot",
+      "risingwave": "CDC initial backfill",
+      "arroyo": "Debezium snapshot over Kafka",
+      "blocker": "No MySQL service or shared bounded snapshot adapter."
+    },
+    "mysql-poll": {
+      "direction": "source",
+      "calcflow": "monotonic query polling",
+      "risingwave": null,
+      "arroyo": null,
+      "blocker": "Peer binlog CDC tracks a different change boundary from query polling."
+    }
+  }
+}

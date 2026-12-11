@@ -201,3 +201,7 @@ required-features = ["websocket"]
 [[example]]
 name = "native_ndjson_poc"
 required-features = ["websocket"]
+
+[[example]]
+name = "connector_benchmark"
+required-features = ["kafka"]

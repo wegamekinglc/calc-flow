@@ -1,0 +1,5 @@
+[server]
+telemetry_enabled = false
+[system]
+barrier_interval_ms = 5000
+checkpoint_frequency = 1
