@@ -221,3 +221,41 @@ Debezium or Kafka Connect processes. The support matrix records these
 deployment requirements separately from source-mode differences.
 
 The [database probe records](evidence/local-database-probes.json) preserve the SQL errors.
+
+## Scheduled benchmark suite
+
+The complete suite includes the `connectors` shard at 06:00 and 18:00
+Asia/Shanghai (22:00 and 10:00 UTC). The catalog expands every scenario in
+`matrix.json` against Calc Flow, Arroyo and RisingWave. Kafka drains the same
+24,000-record fixture per engine; the finite local profiles use 2,400 records.
+Every measured case runs twice with independent fixture state, disjoint CPU
+masks and the same budget for all engines on that runner. The runner needs at
+least three logical CPUs. The archive records the masks, configuration, ID
+evidence, timings, engine CPU/RSS, engine and broker logs, and peer encoding
+and durability. Existing paired release comparisons retain their own
+regression rules. Connector results are candidate coverage and same-runner
+peer references until a compatible historical adapter baseline is available.
+
+The workflow installs the pinned Python dependencies and checksum-verified
+Kafka, Arroyo, RisingWave and ClickHouse distributions, uses hosted Java 21,
+and builds the Calc Flow Kafka and local connector executables in release mode.
+RisingWave's Linux distribution uses a managed Python 3.12 shared library.
+With the same tool variables as the standalone CLI, reproduce the shard with:
+
+```bash
+python -m scripts.benchmark_suite connectors \
+  --baseline-sha "$(git rev-parse origin/main)" \
+  --candidate-sha "$(git rev-parse HEAD)" \
+  --output target/benchmark-results/connectors
+```
+
+The consolidated table includes unsupported capabilities and explicit
+deployment blockers, with no timings for those rows. Missing dependencies for
+a scheduled runnable case and actual execution failures fail the suite.
+PostgreSQL and MySQL profiles still need benchmark-specific database fixtures,
+native Calc Flow adapters and ID validation. Matched peer runs need the
+RisingWave Java connector distribution and, where applicable, a measured
+Debezium or Kafka Connect bridge. ClickHouse query source and PostgreSQL/MySQL
+query polling have no matching peer and still lack scheduled single-engine
+fixtures. Arroyo Parquet sink remains blocked on publishing the finite fixture;
+Calc Flow and RisingWave Parquet sinks run on the regular schedule.

@@ -467,7 +467,8 @@ class BenchmarkSuiteTests(unittest.TestCase):
             <= {s["family"] for s in matrix}
         )
         self.assertEqual(len(matrix), len({s["id"] for s in matrix}))
-        self.assertEqual(len(matrix), 22)
+        self.assertEqual(len(matrix), 23)
+        self.assertEqual(catalog.get_shard("connectors")["family"], "connectors")
 
     def test_cross_section_order_shard_keeps_two_fixed_paired_cases(self):
         shard = catalog.get_shard("cross-section-order")

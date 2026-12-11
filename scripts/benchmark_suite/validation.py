@@ -6,6 +6,7 @@ import re
 
 from scripts.benchmark_suite.catalog import (
     CATALOG_FAMILIES,
+    CONNECTOR_FAMILY,
     CONTRACT,
     FIRST_PARENT_FAMILIES,
     POLARS_ENGINE,
@@ -42,10 +43,10 @@ def validate_shape(report: dict) -> dict:
 def _validate_case_shape(case: dict, shard: dict) -> None:
     if not isinstance(case, dict) or not isinstance(case.get("id"), str):
         raise ValueError("each result must have a string case id")
-    if not isinstance(case.get("scope"), str) or case.get("status") not in (
-        "ok",
-        "error",
-    ):
+    statuses = {"ok", "error"}
+    if shard["family"] == CONNECTOR_FAMILY:
+        statuses.update(("blocked", "unsupported"))
+    if not isinstance(case.get("scope"), str) or case.get("status") not in statuses:
         raise ValueError("each result must declare its status and timing scope")
     if case.get("family") != shard["family"]:
         raise ValueError("case family differs from its shard")
@@ -164,6 +165,9 @@ def validate_fragment(
     shard = validate_shape(report)
     if report["contract"] != CONTRACT or shard != report["shard"]:
         raise ValueError("report contract or shard differs from the current catalog")
+    if shard["family"] == CONNECTOR_FAMILY:
+        _validate_connector_fragment(report, shard, base, head)
+        return
     # Rust and cross-section order share the resolved first-parent baseline.
     expected = (
         rust_base
@@ -180,6 +184,51 @@ def validate_fragment(
         _validate_catalog_cases(report, shard)
     if shard["family"] == "rust":
         validate_dependency_migrations(report)
+
+
+def _validate_connector_fragment(
+    report: dict, shard: dict, base: str, head: str
+) -> None:
+    from scripts.benchmark_suite.connectors import unavailable, verified_seconds
+
+    if (
+        report["connector_base"] != base
+        or report["connector_head"] != head
+        or report["harness_sha256"] != harness_sha256()
+    ):
+        raise ValueError("connector checkout or harness does not match the suite")
+    _validate_inventory(report, shard)
+    expected = {case["id"]: case for case in shard_cases(shard)}
+    for case in report["cases"]:
+        descriptor = expected[case["id"]]
+        if any(case.get(key) != value for key, value in descriptor.items()):
+            raise ValueError("connector workload dimensions changed")
+        _validate_connector_case(case, head, unavailable(descriptor), verified_seconds)
+
+
+def _validate_connector_case(case: dict, head: str, gap: tuple | None, seconds) -> None:
+    status = case["status"]
+    if gap and (status, case.get("reason")) != gap and status != "error":
+        raise ValueError("connector capability or adapter requirements changed")
+    if not gap and status == "unsupported":
+        raise ValueError("declared connector capability cannot be marked unsupported")
+    if not gap and status == "blocked" and case.get("deployment_gap") is not True:
+        raise ValueError("unexpected connector deployment gaps must be surfaced")
+    if status in ("blocked", "unsupported") and not case.get("reason"):
+        raise ValueError("unmeasured connectors require a reason")
+    if status == "ok":
+        samples = [
+            [seconds(sample, case, head)] for sample in case["connector_samples"]
+        ]
+        expected_kind = "new" if case["backend"] == "calcflow" else "external"
+        if (
+            len(samples) != 2
+            or samples != case["candidate"]
+            or case["baseline"]
+            or case["comparison"] != expected_kind
+        ):
+            raise ValueError("connector samples differ from original drain evidence")
+        comparison(case)
 
 
 def _validate_inventory(report: dict, shard: dict) -> None:

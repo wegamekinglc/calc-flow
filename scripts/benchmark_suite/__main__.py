@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scripts.benchmark_suite.catalog import (
     CATALOG_FAMILIES,
+    CONNECTOR_FAMILY,
     CONTRACT,
     get_shard,
     shards,
@@ -35,6 +36,10 @@ def parse_args() -> argparse.Namespace:
     run.add_argument("--candidate", type=Path, required=True)
     run.add_argument("--baseline-source", type=Path)
     run.add_argument("--output", type=Path, required=True)
+    connectors = commands.add_parser("connectors")
+    connectors.add_argument("--baseline-sha", required=True)
+    connectors.add_argument("--candidate-sha", required=True)
+    connectors.add_argument("--output", type=Path, required=True)
     summary = commands.add_parser("summarize")
     summary.add_argument("--input", type=Path, required=True)
     summary.add_argument("--output", type=Path, required=True)
@@ -107,11 +112,38 @@ def main() -> int:
             worker(args.root)
         case "run":
             return asyncio.run(run_shard(args))
+        case "connectors":
+            return asyncio.run(connector_shard(args))
         case "summarize":
             from scripts.benchmark_suite.aggregate import summarize
 
             return summarize(args)
     return 0
+
+
+async def connector_shard(args: argparse.Namespace) -> int:
+    from scripts.benchmark_suite.connectors import run_connectors
+    from scripts.toolkit import FULL_SHA
+
+    if not all(
+        FULL_SHA.fullmatch(sha) for sha in (args.baseline_sha, args.candidate_sha)
+    ):
+        raise ValueError("connector reports require full baseline and candidate SHAs")
+    shard = get_shard(CONNECTOR_FAMILY)
+    report = {
+        "contract": CONTRACT,
+        "harness_sha256": harness_sha256(),
+        "shard": shard,
+        "connector_base": args.baseline_sha,
+        "connector_head": args.candidate_sha,
+        "cases": [],
+        "errors": [],
+    }
+    await run_connectors(shard, report, args.output.resolve())
+    result = build_report(report["cases"], report["errors"])
+    (args.output / "summary.md").write_text(result.markdown, encoding="utf-8")
+    print(result.markdown, end="")
+    return int(bool(result.errors))
 
 
 if __name__ == "__main__":

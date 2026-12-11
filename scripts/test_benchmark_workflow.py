@@ -498,8 +498,20 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         )
         measured = suite.split("  suite:\n", 1)[1].split("  decode:\n", 1)[0]
         # The informational Kafka build stays off the Rust shard's timed path.
-        self.assertNotIn("calc-flow-connectors", measured)
-        self.assertNotIn("libcurl", measured)
+        self.assertNotIn("--lib perf::", measured)
+        self.assertIn("if: matrix.family == 'connectors'", measured)
+        self.assertIn("-m scripts.benchmark_suite connectors", measured)
+        self.assertIn(
+            "--example connector_benchmark --example local_source_benchmark", measured
+        )
+        self.assertIn("target/benchmark-results/connectors/**/*.csv", measured)
+        connector_build = measured.split(
+            "      - name: Build native connector adapters", 1
+        )[1]
+        connector_build = connector_build.split("      - name:", 1)[0]
+        self.assertIn("if: matrix.family == 'connectors'", connector_build)
+        self.assertIn("libcurl", connector_build)
+        self.assertNotIn("libcurl", measured.replace(connector_build, ""))
         decode = suite.split("  decode:\n", 1)[1].split("  summary:\n", 1)[0]
         self.assertIn("needs: prepare", decode)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", decode)

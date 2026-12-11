@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scripts.benchmark_suite.catalog import (
     CATALOG_FAMILIES,
+    CONNECTOR_FAMILY,
     get_shard,
     shard_cases,
     shards,
@@ -145,6 +146,8 @@ def _provenance(reports: list[dict], base: str, head: str) -> str:
 
 
 def _native_hash(report: dict, side: str) -> str:
+    if report["shard"]["family"] == CONNECTOR_FAMILY:
+        return "per-case executable hashes" if side == "candidate" else "unpaired"
     releases = report.get("releases")
     release = releases.get(side) if isinstance(releases, dict) else None
     return (
