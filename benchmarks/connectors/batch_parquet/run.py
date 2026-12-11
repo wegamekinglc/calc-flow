@@ -205,8 +205,7 @@ def run_once(
         # The operator supplies a built local binary. The command never uses a shell.
         # nosemgrep: dangerous-subprocess-use-audit
         with subprocess.Popen(  # nosec B603
-            command,  # nosemgrep: dangerous-subprocess-use-audit
-            cwd=run,
+            command,
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
@@ -266,7 +265,6 @@ def recovery_probe(binary: Path, measurement: Measurement) -> dict[str, object]:
         # nosemgrep: dangerous-subprocess-use-audit
         phase = subprocess.run(  # nosec B603
             command,
-            cwd=run,
             capture_output=True,
             text=True,
             timeout=remaining,
