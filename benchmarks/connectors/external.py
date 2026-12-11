@@ -13,6 +13,7 @@ import time
 import psutil
 
 FIRST_ID = 100_000_000_000
+POLL_INTERVAL_SECONDS = 0.05
 
 
 def fixture(path, rows):
@@ -37,6 +38,31 @@ def usage(process):
     return cpu, rss
 
 
+def group_exists(process):
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def process_group(command, **options):
+    with subprocess.Popen(command, start_new_session=True, **options) as process:
+        try:
+            yield process
+        finally:
+            if group_exists(process):
+                # The leader may already have exited while children still run.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(5)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(5)
+
+
 def measure(directory, specification, env, rows, cpus, timeout):
     seen = bytearray(rows)
     count = 0
@@ -49,15 +75,19 @@ def measure(directory, specification, env, rows, cpus, timeout):
     prefix = ["taskset", "-c", cpus]
     with (directory / "prepare.log").open("w") as prepare_log:
         if specification.get("prepare"):
-            subprocess.run(
-                prefix + specification["prepare"],
+            command = prefix + specification["prepare"]
+            with process_group(
+                command,
                 cwd=directory,
                 env=env,
                 stdout=prepare_log,
                 stderr=subprocess.STDOUT,
-                check=True,
-                timeout=timeout,
-            )
+            ) as process:
+                exit_code = process.wait(timeout)
+                if group_exists(process):
+                    raise ValueError("prepare exited with a remaining process group")
+                if exit_code:
+                    raise subprocess.CalledProcessError(exit_code, command)
     with (
         (directory / "ids.ndjson").open("w+") as ids,
         (directory / "engine.log").open("w") as log,
@@ -67,77 +97,73 @@ def measure(directory, specification, env, rows, cpus, timeout):
         writer.writerow(("elapsed_seconds", "cpu_seconds", "rss_bytes"))
         started = time.monotonic()
         with (
-            subprocess.Popen(
+            process_group(
                 prefix + specification["run"],
                 cwd=directory,
                 env=env,
                 stdout=ids,
                 stderr=log,
-                start_new_session=True,
             ) as process,
             (directory / "ids.ndjson").open() as observer,
         ):
             tracked = psutil.Process(process.pid)
-            try:
+            while True:
+                exit_code = process.poll()
+                if exit_code is not None and group_exists(process):
+                    status = "failed"
+                    reason = "adapter exited with a remaining process group"
+                    break
+                if exit_code is None:
+                    try:
+                        usage_cpu, rss = usage(tracked)
+                        cpu, peak = max(cpu, usage_cpu), max(peak, rss)
+                        writer.writerow((time.monotonic() - started, usage_cpu, rss))
+                    except psutil.NoSuchProcess:
+                        pass
                 while True:
-                    elapsed = time.monotonic() - started
-                    exit_code = process.poll()
-                    if exit_code is None:
-                        try:
-                            usage_cpu, rss = usage(tracked)
-                            cpu, peak = max(cpu, usage_cpu), max(peak, rss)
-                            writer.writerow((elapsed, usage_cpu, rss))
-                        except psutil.NoSuchProcess:
-                            pass
-                    while True:
-                        offset = observer.tell()
-                        line = observer.readline()
-                        if not line.endswith("\n"):
-                            observer.seek(offset)
-                            break
-                        row_id = json.loads(line)["id"]
-                        if (
-                            type(row_id) is not int
-                            or not FIRST_ID <= row_id < FIRST_ID + rows
-                        ):
-                            raise ValueError(f"unexpected ID {row_id!r}")
-                        index = row_id - FIRST_ID
-                        if seen[index]:
-                            raise ValueError(f"duplicate ID {row_id}")
-                        seen[index] = 1
-                        count += 1
-                        first = elapsed if first is None else first
-                        if count == rows:
-                            finished = elapsed
-                    if exit_code is not None:
-                        if exit_code == 0 and count == rows:
-                            status = "passed"
-                        elif exit_code:
-                            status = "failed"
-                            reason = f"adapter exited with status {exit_code}"
-                        else:
-                            reason = (
-                                "adapter exited before all expected IDs were visible"
+                    offset = observer.tell()
+                    line = observer.readline()
+                    if not line.endswith("\n"):
+                        if line and exit_code is not None:
+                            raise ValueError(
+                                "adapter output ends with an incomplete ID record"
                             )
+                        observer.seek(offset)
                         break
-                    if elapsed >= timeout:
-                        reason = f"observation timed out after {timeout} seconds"
-                        break
-                    time.sleep(0.05)
-            finally:
-                if process.poll() is None:
-                    # Only signal the process group created by this invocation.
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGTERM)
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        process.wait(5)
-                    # A wrapper can exit while its child still handles SIGTERM.
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(5)
+                    row_id = json.loads(line)["id"]
+                    if (
+                        type(row_id) is not int
+                        or not FIRST_ID <= row_id < FIRST_ID + rows
+                    ):
+                        raise ValueError(f"unexpected ID {row_id!r}")
+                    index = row_id - FIRST_ID
+                    if seen[index]:
+                        raise ValueError(f"duplicate ID {row_id}")
+                    seen[index] = 1
+                    count += 1
+                    if count == 1 or count == rows:
+                        verified_at = time.monotonic() - started
+                        if count == 1:
+                            first = verified_at
+                        if count == rows:
+                            finished = verified_at
+                if exit_code is not None:
+                    if exit_code == 0 and count == rows:
+                        status = "passed"
+                    elif exit_code:
+                        status = "failed"
+                        reason = f"adapter exited with status {exit_code}"
+                    else:
+                        reason = "adapter exited before all expected IDs were visible"
+                    break
+                if time.monotonic() - started >= timeout:
+                    reason = f"observation timed out after {timeout} seconds"
+                    break
+                time.sleep(POLL_INTERVAL_SECONDS)
     return {
         "status": status,
         "reason": reason,
+        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
         "verified_unique": count,
         "first_visible_seconds": first,
         "drain_seconds": finished,
