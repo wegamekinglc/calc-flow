@@ -19,6 +19,10 @@ configuration. Compile it with `compile_stream_project(project)` and start
 `StreamingRunner(plan)`. The plan supplies the registered connector factories
 and managed state settings.
 
+In an exact Arrow schema, `decimal128(precision, scale)` declares a fixed-point
+field. Precision ranges from 1 to 38 and scale ranges from zero to the precision.
+The connector must support that Arrow type for the selected format.
+
 A source binding's `watermark` selects `{"policy": "source_provided"}`,
 `{"policy": "disabled"}`, or `{"policy": "bounded_out_of_orderness"}` with
 `column`, a nonnegative `delay_ms`, an optional `emit_interval_ms`, and an

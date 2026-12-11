@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::options::{positive_option, required_string, u64_option};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
@@ -148,8 +148,11 @@ impl ChReadFormat {
         }
     }
 
-    fn query_suffix(self) -> &'static str {
+    fn query_suffix(self, quote_decimals: bool) -> &'static str {
         match self {
+            Self::JsonEachRow if quote_decimals => {
+                "SETTINGS output_format_json_quote_decimals = 1 FORMAT JSONEachRow"
+            }
             Self::JsonEachRow => "FORMAT JSONEachRow",
             Self::ArrowStream => {
                 "SETTINGS output_format_arrow_compression_method = 'none', \
@@ -614,6 +617,20 @@ impl ClickHouseSource {
         Ok(bytes)
     }
 
+    fn decimal_columns(&self) -> impl Iterator<Item = (&str, u8, i8)> {
+        let fields = match &self.capabilities.schema {
+            SourceSchema::Exact(schema) => schema.fields().as_ref(),
+            _ => &[],
+        };
+        fields.iter().filter_map(|field| {
+            if let DataType::Decimal128(precision, scale) = *field.data_type() {
+                Some((field.name().as_str(), precision, scale))
+            } else {
+                None
+            }
+        })
+    }
+
     fn build_query(&self, max_rows: u64) -> Result<(String, Vec<(String, String)>)> {
         let selection = self
             .config
@@ -662,7 +679,8 @@ impl ClickHouseSource {
             " ORDER BY {}, {} LIMIT {max_rows} {}",
             self.config.cursor_column,
             self.config.tie_breaker_column,
-            self.read_format.query_suffix(),
+            self.read_format
+                .query_suffix(self.decimal_columns().next().is_some()),
         );
         Ok((sql, params))
     }
@@ -686,7 +704,9 @@ impl ClickHouseSource {
         let (sql, params) = self.build_query(self.config.max_batch_rows)?;
         match self.read_format {
             ChReadFormat::JsonEachRow => {
-                self.decode_json_page(&self.query_rows(url, &sql, &params).await?)
+                let rows = self.query_rows(url, &sql, &params).await?;
+                self.validate_json_decimals(&rows)?;
+                self.decode_json_page(&rows)
             }
             ChReadFormat::ArrowStream => self.fetch_arrow_page(url, &sql, &params).await,
         }
@@ -713,6 +733,22 @@ impl ClickHouseSource {
             records: decoded.table_payload()?.batches().to_vec(),
             cursor,
         }))
+    }
+
+    fn validate_json_decimals(&self, rows: &[Value]) -> Result<()> {
+        for (name, precision, scale) in self.decimal_columns() {
+            if rows.iter().any(|row| match row.get(name) {
+                Some(Value::Null) => false,
+                Some(Value::String(value)) => !decimal_text_fits(value, precision, scale),
+                _ => true,
+            }) {
+                return Err(fail(
+                    "read",
+                    &format!("ClickHouse column {name:?} is not an exact quoted decimal"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn fetch_arrow_page(
@@ -842,6 +878,23 @@ impl ClickHouseSource {
         }
         Cursor::unbound(page.to_be_bytes().to_vec(), payload)
     }
+}
+
+fn decimal_text_fits(value: &str, precision: u8, scale: i8) -> bool {
+    let Ok(scale) = usize::try_from(scale) else {
+        return false;
+    };
+    let text = value.strip_prefix('-').unwrap_or(value);
+    let (integer, fraction) = match text.split_once('.') {
+        Some((_, "")) => return false,
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    !integer.is_empty()
+        && integer.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction.bytes().all(|byte| byte.is_ascii_digit())
+        && integer.trim_start_matches('0').len() <= usize::from(precision) - scale
+        && fraction.len() <= scale
 }
 
 /// Extracts a plain string from a JSON value without JSON quoting.

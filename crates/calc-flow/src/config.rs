@@ -247,6 +247,17 @@ pub struct ArrowFieldSpec {
     pub nullable: bool,
 }
 
+impl ArrowFieldSpec {
+    /// Converts a portable declaration into an exact Arrow field.
+    ///
+    /// # Errors
+    /// Returns an invalid argument error when the declared type is outside the
+    /// portable project schema vocabulary.
+    pub fn to_arrow_field(&self) -> Result<Field> {
+        field_from_spec(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSpec {
@@ -3283,8 +3294,24 @@ struct ParsedArrowFieldType {
     dictionary_ordered: Option<bool>,
 }
 
+fn supported_decimal128(precision: u8, scale: i8) -> bool {
+    (1..=38).contains(&precision) && u8::try_from(scale).is_ok_and(|scale| scale <= precision)
+}
+
+fn decimal128_data_type(value: &str) -> Option<DataType> {
+    let (precision, scale) = value
+        .strip_prefix("decimal128(")?
+        .strip_suffix(')')?
+        .split_once(", ")?;
+    let precision: u8 = precision.parse().ok()?;
+    let scale: i8 = scale.parse().ok()?;
+    supported_decimal128(precision, scale).then_some(DataType::Decimal128(precision, scale))
+}
+
 fn parse_arrow_field_type(value: &str) -> Option<ParsedArrowFieldType> {
-    if let Some(data_type) = primitive_arrow_data_type(value) {
+    if let Some(data_type) =
+        primitive_arrow_data_type(value).or_else(|| decimal128_data_type(value))
+    {
         return Some(ParsedArrowFieldType {
             data_type,
             dictionary_ordered: None,
@@ -3360,6 +3387,10 @@ fn canonical_primitive_arrow_type(data_type: &DataType) -> Option<&'static str> 
 }
 
 pub(crate) fn canonical_arrow_field_type(field: &Field) -> Option<String> {
+    if let DataType::Decimal128(precision, scale) = *field.data_type() {
+        return supported_decimal128(precision, scale)
+            .then(|| format!("decimal128({precision}, {scale})"));
+    }
     let DataType::Dictionary(index, value) = field.data_type() else {
         return canonical_primitive_arrow_type(field.data_type()).map(str::to_owned);
     };
@@ -3633,6 +3664,25 @@ mod tests {
                 &mut issues,
             );
             assert!(issues.is_empty(), "{data_type}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_decimal128_is_a_portable_exact_schema_type() {
+        let spelling = "decimal128(38, 6)";
+        let field = field_from_spec(&ArrowFieldSpec {
+            name: "value".into(),
+            data_type: spelling.into(),
+            nullable: true,
+        })
+        .unwrap();
+        assert_eq!(field.data_type(), &super::DataType::Decimal128(38, 6));
+        assert_eq!(
+            canonical_arrow_field_type(&field).as_deref(),
+            Some(spelling)
+        );
+        for invalid in ["decimal128(0, 0)", "decimal128(39, 1)", "decimal128(3, 4)"] {
+            assert!(super::arrow_data_type(invalid).is_none(), "{invalid}");
         }
     }
 

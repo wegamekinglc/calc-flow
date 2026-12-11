@@ -7,6 +7,12 @@ rows in pages of up to 4,096. The fixture includes two unsigned cursor
 columns, a nullable signed integer, a float, and a deterministic 128-byte
 string that the observer compares for every row.
 
+The `decimal` profile uses 16,381 rows and adds a nullable
+`Decimal(38, 6)` above the integer exactness limit of floating-point values.
+It includes both signs, nonzero fractional digits and nulls. Independent
+ClickHouse SQL reads the decimal as text. Python converts the text to
+`Decimal`, checks the fixture formula, and constructs the Arrow oracle.
+
 The measurement boundary follows
 [PR #837](https://github.com/wegamekinglc/calc-flow/pull/837). First visibility
 is the first completed source page. Verified drain ends after an independent
@@ -37,11 +43,12 @@ CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   --example clickhouse_arrow_benchmark
 taskset -c 22 python -m benchmarks.connectors.clickhouse_arrow.run \
   --binary target/release/examples/clickhouse_arrow_benchmark \
-  --service-port 38128 --engine-cpu 16 --output target/clickhouse-arrow-results
+  --service-port 38128 --engine-cpu 16 --profile scalar \
+  --output target/clickhouse-arrow-results
 ```
 
 The [scheduled suite](../../../.github/workflows/benchmark-suite.yml) collects
-this comparison at 06:00 and 18:00 Asia/Shanghai and retains raw observations
+both profiles at 06:00 and 18:00 Asia/Shanghai and retains raw observations
 with source, fixture, and binary provenance for 30 days.
 
 ## Local measurement
@@ -82,3 +89,26 @@ The paired verified-drain intervals were −49.55% to −43.60% and −53.95%
 to −40.26%. Both support the improved verdict.
 
 [Raw post-review measurements](evidence/native-release-reviewed.json)
+
+### Fixed Decimal128 payloads
+
+The Decimal128 profile and scalar control used the same optimized executable
+at `fac0d80b` against ClickHouse 26.8.61.11. Each profile ran two rounds of
+ten adjacent pairs. Each timed sample independently matched every value and
+the exact Arrow schema. The connector build took 6.50 seconds after the
+initial 3m 21s build. Collection finished in 6.99 seconds for Decimal128
+and 14.79 seconds for the scalar control.
+
+| Profile    | Format      | First page | Verified drain | Page body bytes |
+|------------|-------------|------------|----------------|-----------------|
+| Decimal128 | JSONEachRow | 52.02 ms   | 135.42 ms      | 3,686,425       |
+| Decimal128 | ArrowStream | 36.00 ms   | 71.10 ms       | 2,890,224       |
+| Scalar     | JSONEachRow | 46.01 ms   | 403.63 ms      | 12,815,948      |
+| Scalar     | ArrowStream | 34.27 ms   | 204.97 ms      | 10,504,224      |
+
+The two paired intervals for Decimal128 verified drain were −49.99% to
+−39.01% and −50.99% to −43.59%. Both profiles met the improvement criterion.
+
+[Fixed measurement protocol](evidence/decimal128-protocol.txt) ·
+[Raw Decimal128 report](evidence/decimal128-release.json) ·
+[Raw scalar control](evidence/scalar-decimal-release.json)

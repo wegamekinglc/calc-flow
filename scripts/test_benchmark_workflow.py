@@ -140,6 +140,8 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("--example clickhouse_arrow_benchmark", job)
         self.assertIn("--require-hashes benchmarks/requirements.lock", job)
         self.assertIn("-m benchmarks.connectors.clickhouse_arrow.run", job)
+        self.assertIn("for profile in scalar decimal", job)
+        self.assertIn('--profile "$profile"', job)
         self.assertIn('taskset -c "$observer"', job)
         self.assertIn("name: benchmark-clickhouse-arrow-${{ github.run_id }}", job)
         self.assertIn("target/clickhouse-arrow-benchmark/**/*.json", job)

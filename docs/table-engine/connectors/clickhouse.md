@@ -136,8 +136,15 @@ nullability. The ArrowStream profile admits signed and unsigned 8-, 16-,
 `timestamp[ms]`, `timestamp[us]`, and `timestamp[us, UTC]` where the server
 emits the corresponding Arrow type. For example, a declared
 `timestamp[us, UTC]` field can read a `DateTime64(6, 'UTC')` column. Use the
-physical column's nullable flag in each declared field. Decimal and nested
-types outside the existing project schema vocabulary return a schema error.
+physical column's nullable flag in each declared field.
+
+Declare an exact fixed-point payload as `decimal128(38, 6)` for a matching
+`Nullable(Decimal(38, 6))` column. Precision must be between 1 and 38 and
+scale between zero and the precision. ArrowStream checks the physical Arrow
+type, precision and scale. JSONEachRow requests quoted decimals and rejects
+values with excess precision or scale before Arrow conversion. Nullable
+decimal columns preserve nulls. Use integer cursor columns for the ArrowStream
+profile.
 
 Both the HTTP response and the emitted Arrow batch obey `max_batch_bytes`.
 The IPC decoder checks the cumulative record rows against `max_batch_rows`
