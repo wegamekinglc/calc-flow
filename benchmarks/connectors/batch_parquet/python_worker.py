@@ -1,4 +1,4 @@
-"""Publish the shared Parquet benchmark workload through the installed wheel."""
+"""Publish the shared finite file workload through the installed wheel."""
 
 from __future__ import annotations
 
@@ -37,9 +37,12 @@ async def write(input_path: str, target: str, start: int, stop: int) -> dict:
     program = cf.Program(
         "batch-parquet-benchmark", mode="batch", outputs={"selected": selected}
     )
+    describe_source = (
+        cf.io.csv_source if Path(input_path).suffix == ".csv" else cf.io.parquet_source
+    )
     receipt = await program.write_async(
         {
-            "orders": cf.io.parquet_source(
+            "orders": describe_source(
                 input_path, max_batch_rows=2048, max_batch_bytes=16_777_216
             )
         },

@@ -1,9 +1,10 @@
-"""Compare native finite Parquet writes with and without scan pushdown."""
+"""Compare finite file scans with Parquet publication and external verification."""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import json
 import os
 import platform
@@ -104,6 +105,31 @@ def fixture(path: Path) -> None:
                     [pa.array(ids), quantities, pa.array(ids / 4), text], schema=SCHEMA
                 )
             )
+
+
+def csv_fixture(path: Path) -> None:
+    """Generate ordered CSV containing commas, escaped quotes, and newlines."""
+    payload = "x" * (PAYLOAD_BYTES - 4) + ',"\n,'
+    with path.open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(SCHEMA.names)
+        for row in range(ROWS):
+            quantity = row % 4
+            writer.writerow((row, "" if quantity == 2 else quantity, row / 4, payload))
+
+
+def csv_expected(path: Path) -> list[tuple[int, float]]:
+    with path.open(encoding="utf-8", newline="") as source:
+        rows = csv.DictReader(source)
+        if rows.fieldnames != SCHEMA.names:
+            raise ValueError("generated CSV header differs from fixture schema")
+        return [
+            (int(row["id"]), float(row["price"]))
+            for row in rows
+            if START <= int(row["id"]) < STOP
+            and row["quantity"]
+            and int(row["quantity"]) > 2
+        ]
 
 
 def expected_rows() -> list[tuple[int, float]]:
@@ -441,13 +467,14 @@ def collect_native(
 
 
 def new_report(measurement, native, python_identity, source_path, binary_hash):
+    input_format = measurement.input_path.suffix[1:]
     return {
         "status": "incomplete",
         "parameters": {
             "seed": SEED,
             "input_rows": ROWS,
-            "row_groups": ROW_GROUPS,
-            "rows_per_group": ROWS_PER_GROUP,
+            "row_groups": ROW_GROUPS if input_format == "parquet" else None,
+            "rows_per_group": ROWS_PER_GROUP if input_format == "parquet" else None,
             "payload_bytes_per_row": PAYLOAD_BYTES,
             "selection": {"lower_inclusive": START, "upper_exclusive": STOP},
             "expected_rows": len(expected_rows()),
@@ -461,15 +488,20 @@ def new_report(measurement, native, python_identity, source_path, binary_hash):
             "poll_interval_seconds": POLL_SECONDS,
             "engine_cpus": measurement.cpus,
             "observer_cpus": sorted(os.sched_getaffinity(0)),
-            "compression": "snappy",
+            "input_format": input_format,
+            "compression": "snappy" if input_format == "parquet" else None,
             "cache": "preloaded (same fixture, warmup before measured pairs)",
-            "workload": "native Parquet filter + projection + atomic write",
+            "workload": f"{input_format} filter + projection + publication",
             "control": (
                 "same binary and writer, source pushdown disabled"
                 if python_identity is None
                 else "absolute Python public API, no version comparison"
             ),
-            "verification": "independent PyArrow schema and ordered row readback",
+            "verification": (
+                "Python CSV oracle and independent PyArrow schema and row readback"
+                if input_format == "csv"
+                else "independent PyArrow schema and ordered row readback"
+            ),
         },
         "environment": {
             "host": platform.uname()._asdict(),
@@ -509,11 +541,26 @@ def verify_identity(measurement, package, native, source, report):
         raise RuntimeError("measurement budget or recorded identity changed")
 
 
-def run(binary: Path | None, output: Path, cpus: str, python: Path | None) -> None:
+def prepare_fixture(measurement: Measurement) -> None:
+    if measurement.input_path.suffix == ".csv":
+        csv_fixture(measurement.input_path)
+        if csv_expected(measurement.input_path) != measurement.expected:
+            raise ValueError("independent CSV oracle differs from fixture formula")
+    else:
+        fixture(measurement.input_path)
+
+
+def run(
+    binary: Path | None,
+    output: Path,
+    cpus: str,
+    python: Path | None,
+    input_format: str = "parquet",
+) -> None:
     started = time.monotonic()
     deadline = started + BUDGET_SECONDS
     output.mkdir(parents=True)
-    input_path = output / "wide.parquet"
+    input_path = output / f"wide.{input_format}"
     measurement = Measurement(input_path, output, expected_rows(), cpus, deadline)
     native, package, python_identity, workers = select_workers(binary, python)
     binary_hash = sha256(native)
@@ -522,7 +569,7 @@ def run(binary: Path | None, output: Path, cpus: str, python: Path | None) -> No
     save(source_path, source)
     report = new_report(measurement, native, python_identity, source_path, binary_hash)
     try:
-        fixture(input_path)
+        prepare_fixture(measurement)
         report["environment"]["sha256"]["fixture"] = sha256(input_path)
         report["parameters"]["fixture_bytes"] = input_path.stat().st_size
         report["warmup"] = [
@@ -551,6 +598,7 @@ def main() -> None:
         "--python", type=Path, help="measure the installed Python public API"
     )
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--input-format", choices=("parquet", "csv"), default="parquet")
     parser.add_argument("--cpus", default=str(min(os.sched_getaffinity(0))))
     args = parser.parse_args()
     run(
@@ -558,6 +606,7 @@ def main() -> None:
         args.output.resolve(),
         args.cpus,
         args.python.absolute() if args.python is not None else None,
+        args.input_format,
     )
 
 

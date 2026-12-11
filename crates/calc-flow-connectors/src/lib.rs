@@ -59,6 +59,10 @@ pub mod parquet;
 mod tls_test_support;
 
 #[cfg(feature = "file")]
+mod batch_csv;
+#[cfg(feature = "file")]
+mod batch_file;
+#[cfg(feature = "file")]
 mod batch_parquet;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
@@ -362,7 +366,7 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
             Arc::new(FileSinkFactory::new()),
         ),
     )?;
-    registry.register_finite_source(Arc::new(batch_parquet::ParquetSourceFactory::new()))?;
+    registry.register_finite_source(Arc::new(batch_file::FileBatchSourceFactory::new()))?;
     registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))
 }
 

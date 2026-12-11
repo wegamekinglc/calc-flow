@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Bind local CSV sources to batch programs. The Rust reader keeps
+  complete CSV records together across bounded chunks and converts only the
+  columns used by the query. Collect Arrow tables or publish a Parquet
+  target from the same source. See
+  [Batch CSV](docs/table-engine/connectors/file.md#batch-csv).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and

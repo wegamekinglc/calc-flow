@@ -1,4 +1,4 @@
-//! Measures the native batch Parquet source and sink with a shared fixture.
+//! Measures native finite file reads and Parquet publication with shared fixtures.
 
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -80,13 +80,14 @@ impl TableProvider for UnprunedProvider {
     }
 }
 
-fn project(input: &Path, target: &Path, start: i64, stop: i64) -> Value {
+fn project(input: &Path, target: &Path, start: i64, stop: i64, input_format: &str) -> Value {
     let connector = json!({
         "provider": "calc-flow-connectors",
         "name": "file",
         "version": FILE_CONNECTOR_VERSION,
     });
-    let format = json!({"name":"parquet","version":"1"});
+    let input_format = json!({"name": input_format, "version":"1"});
+    let output_format = json!({"name":"parquet","version":"1"});
     let schema = json!([
         {"name":"id","data_type":"int64","nullable":false},
         {"name":"quantity","data_type":"int64","nullable":true},
@@ -113,27 +114,27 @@ fn project(input: &Path, target: &Path, start: i64, stop: i64) -> Value {
         "sources": [{
             "binding": "input",
             "connector": connector,
-            "format": format,
+            "format": input_format,
             "schema": schema,
             "options": {"path": input, "max_batch_rows": 2048, "max_batch_bytes": 16_777_216},
         }],
         "sinks": [{
             "binding": "output",
             "connector": connector,
-            "format": format,
+            "format": output_format,
             "options": {"path": target},
             "delivery": "best_effort",
         }],
     })
 }
 
-fn connectors(arm: &str) -> BenchResult<ConnectorRegistrySnapshot> {
+fn connectors(arm: &str, input_format: &str) -> BenchResult<ConnectorRegistrySnapshot> {
     let mut registry = ConnectorRegistry::new();
     register_file_connectors(&mut registry)?;
     let native = registry.snapshot();
     match arm {
         "candidate" | "exit-after-publication" | "verify" => Ok(native),
-        "baseline" => without_pushdown(&native),
+        "baseline" => without_pushdown(&native, input_format),
         _ => Err("expected baseline, candidate, exit-after-publication, or verify".into()),
     }
 }
@@ -142,18 +143,28 @@ fn test_connector_identity() -> Result<ConnectorIdentity> {
     ConnectorIdentity::new("calc-flow-connectors", "file", FILE_CONNECTOR_VERSION)
 }
 
-fn without_pushdown(native: &ConnectorRegistrySnapshot) -> BenchResult<ConnectorRegistrySnapshot> {
+fn without_pushdown(
+    native: &ConnectorRegistrySnapshot,
+    input_format: &str,
+) -> BenchResult<ConnectorRegistrySnapshot> {
     let identity = test_connector_identity()?;
     let mut control = ConnectorRegistry::new();
-    add_format(&mut control, native)?;
+    add_format(&mut control, native, "parquet")?;
+    if input_format != "parquet" {
+        add_format(&mut control, native, input_format)?;
+    }
     let source = native.resolve_finite_source(&identity)?;
     control.register_finite_source(Arc::new(UnprunedFactory(source)))?;
     control.register_finite_sink(native.resolve_finite_sink(&identity)?)?;
     Ok(control.snapshot())
 }
 
-fn add_format(control: &mut ConnectorRegistry, native: &ConnectorRegistrySnapshot) -> Result<()> {
-    control.register_format(native.resolve_format(&FormatIdentity::new("parquet", "1")?)?)
+fn add_format(
+    control: &mut ConnectorRegistry,
+    native: &ConnectorRegistrySnapshot,
+    name: &str,
+) -> Result<()> {
+    control.register_format(native.resolve_format(&FormatIdentity::new(name, "1")?)?)
 }
 
 fn read_chars() -> BenchResult<u64> {
@@ -172,17 +183,28 @@ async fn main() -> BenchResult<()> {
     let [arm, input, target, low, high] = arguments.as_slice() else {
         return Err("usage: batch_parquet_benchmark <arm> <input> <target> <low> <high>".into());
     };
+    let input = Path::new(input);
+    let input_format = match input.extension().and_then(std::ffi::OsStr::to_str) {
+        Some("csv") => "csv",
+        Some("parquet") => "parquet",
+        _ => return Err("expected a .csv or .parquet fixture".into()),
+    };
     let document = project(
-        Path::new(input),
+        input,
         Path::new(target),
         low.parse()?,
         high.parse()?,
+        input_format,
     );
-    execute(arm, serde_json::from_value(document)?).await
+    execute(arm, serde_json::from_value(document)?, input_format).await
 }
 
-async fn execute(arm: &str, project: calc_flow::ProjectSpec) -> BenchResult<()> {
-    let registry = connectors(arm)?;
+async fn execute(
+    arm: &str,
+    project: calc_flow::ProjectSpec,
+    input_format: &str,
+) -> BenchResult<()> {
+    let registry = connectors(arm, input_format)?;
     let initial_reads = read_chars()?;
     let started = Instant::now();
     let plan = compile_batch_connector_project(
