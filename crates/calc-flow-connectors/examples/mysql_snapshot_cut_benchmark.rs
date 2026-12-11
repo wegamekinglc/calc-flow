@@ -101,7 +101,7 @@ async fn scan(directory: &Path, cut: MySqlSnapshotCut) -> BenchmarkResult<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> BenchmarkResult<()> {
     // The observer supplies a fresh directory for protocol evidence.
-    let directory = std::env::args_os() // nosemgrep: args
+    let directory = std::env::args_os() // nosemgrep
         .nth(1)
         .map(PathBuf::from)
         .ok_or("missing snapshot evidence directory")?;
