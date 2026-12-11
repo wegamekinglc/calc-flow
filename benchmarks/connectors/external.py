@@ -13,6 +13,7 @@ import signal
 import subprocess  # nosec B404
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import psutil
 
@@ -109,6 +110,7 @@ def complete_lines(observer, exited):
 
 class AcceptedIds:
     def __init__(self, rows, started):
+        self.rows = rows
         self.seen = bytearray(rows)
         self.started = started
         self.count = 0
@@ -151,8 +153,8 @@ def sample_usage(tracked, writer, started):
     return cpu, rss
 
 
-def observe(process, observer, writer, rows, started, timeout):
-    accepted = AcceptedIds(rows, started)
+def observe(process, observer, writer, accepted, timeout):
+    started = accepted.started
     tracked = psutil.Process(process.pid)
     peak = 0
     cpu = 0.0
@@ -167,7 +169,7 @@ def observe(process, observer, writer, rows, started, timeout):
         for line in complete_lines(observer, exit_code is not None):
             accepted.accept(line)
         if exit_code is not None:
-            status, reason = exit_result(exit_code, accepted.count, rows)
+            status, reason = exit_result(exit_code, accepted.count, accepted.rows)
             break
         if time.monotonic() - started >= timeout:
             status, reason = (
@@ -193,7 +195,14 @@ def observation_result(accepted, status, reason, cpu, peak):
     }
 
 
-def measure(directory, specification, env, rows, cpus, timeout):
+class MeasurementLimits(NamedTuple):
+    rows: int
+    cpus: str
+    timeout: float
+
+
+def measure(directory, specification, env, limits):
+    rows, cpus, timeout = limits
     prefix = [executable("taskset"), "-c", cpus]
     prepare(directory, specification, env, prefix, timeout)
     with (
@@ -214,7 +223,9 @@ def measure(directory, specification, env, rows, cpus, timeout):
             ) as process,
             (directory / "ids.ndjson").open() as observer,
         ):
-            return observe(process, observer, writer, rows, started, timeout)
+            return observe(
+                process, observer, writer, AcceptedIds(rows, started), timeout
+            )
 
 
 def run_adapter(args, directory, spec, fixture_path):
@@ -236,7 +247,12 @@ def run_adapter(args, directory, spec, fixture_path):
         )
     }
     try:
-        result = measure(directory, spec, env, args.rows, args.engine_cpu, args.timeout)
+        result = measure(
+            directory,
+            spec,
+            env,
+            MeasurementLimits(args.rows, args.engine_cpu, args.timeout),
+        )
     except (ValueError, KeyError, subprocess.SubprocessError, OSError) as error:
         result = {"status": "failed", "reason": str(error)}
     return {**result, **details}

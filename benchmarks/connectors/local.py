@@ -16,6 +16,7 @@ import subprocess  # nosec B404
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import clickhouse
 import external
@@ -394,6 +395,8 @@ def endpoint_for(args, fixture_path, directory, parquet):
         # Resolved taskset launches the fixed fixture service with argv and no shell.
         # nosemgrep: dangerous-subprocess-use-audit
         subprocess.Popen(  # nosec B603
+            # The fixed script receives a validated scenario and generated paths.
+            # nosemgrep: dangerous-subprocess-use-tainted-env-args
             [
                 external.executable("taskset"),
                 "-c",
@@ -449,7 +452,19 @@ def verify_engine_versions(paths, versions):
             raise ValueError(f"{engine} version mismatch: {version}")
 
 
-def record_configuration(output, args, fixture_path, parquet, paths, server_binary):
+class LocalFixture(NamedTuple):
+    path: Path
+    parquet: Path | None
+    server_binary: str | None
+
+
+class LocalEngines(NamedTuple):
+    names: list[str]
+    paths: dict[str, str]
+    versions: dict[str, str]
+
+
+def record_configuration(output, args, fixture, paths):
     # Resolved Git runs a fixed rev-parse command in the checkout.
     # nosemgrep: dangerous-subprocess-use-audit
     revision = subprocess.check_output(  # nosec B603
@@ -461,14 +476,14 @@ def record_configuration(output, args, fixture_path, parquet, paths, server_bina
         "python_version": sys.version.split()[0],
         "sha256": {},
     }
-    artifacts = {"fixture.ndjson": fixture_path}
-    if parquet:
+    artifacts = {"fixture.ndjson": fixture.path}
+    if fixture.parquet:
         artifacts.update(
-            {path.name: path for path in sorted(parquet.glob("*.parquet"))}
+            {path.name: path for path in sorted(fixture.parquet.glob("*.parquet"))}
         )
     artifacts.update({engine: Path(path) for engine, path in paths.items()})
-    if server_binary:
-        artifacts["clickhouse"] = Path(server_binary)
+    if fixture.server_binary:
+        artifacts["clickhouse"] = Path(fixture.server_binary)
     for name, path in artifacts.items():
         with path.open("rb") as binary:
             configuration["sha256"][name] = hashlib.file_digest(
@@ -480,39 +495,33 @@ def record_configuration(output, args, fixture_path, parquet, paths, server_bina
     return revision
 
 
-def engine_command(binary, engine, scenario, endpoint, rows, parquet):
-    command = [binary, scenario, endpoint, str(rows)]
-    if engine != "calcflow" or (scenario != "file-source" and parquet):
+def engine_command(binary, engine, args, endpoint, parquet):
+    command = [binary, args.scenario, endpoint, str(args.rows)]
+    if engine != "calcflow" or (args.scenario != "file-source" and parquet):
         return [sys.executable, __file__, engine, *command]
     return command
 
 
-def measure_engine(
-    args, directory, fixture_path, parquet, server_binary, engine, binary
-):
+def measure_engine(args, directory, fixture, engine, binary):
     directory.mkdir()
     try:
         if engine == "risingwave":
             wait_for_risingwave_ports()
         with contextlib.ExitStack() as stack:
             endpoint = stack.enter_context(
-                endpoint_for(args, fixture_path, directory, parquet)
+                endpoint_for(args, fixture.path, directory, fixture.parquet)
             )
             env = dict(os.environ, TOKIO_WORKER_THREADS="4")
-            if server_binary:
+            if fixture.server_binary:
                 env["CONNECTOR_CLICKHOUSE_URL"] = stack.enter_context(
-                    clickhouse.server(server_binary, directory, args.broker_cpu)
+                    clickhouse.server(fixture.server_binary, directory, args.broker_cpu)
                 )
-            command = engine_command(
-                binary, engine, args.scenario, endpoint, args.rows, parquet
-            )
+            command = engine_command(binary, engine, args, endpoint, fixture.parquet)
             return external.measure(
                 directory,
                 {"run": command},
                 env,
-                args.rows,
-                args.engine_cpu,
-                args.timeout,
+                external.MeasurementLimits(args.rows, args.engine_cpu, args.timeout),
             )
     except (
         RuntimeError,
@@ -524,13 +533,13 @@ def measure_engine(
         return {"status": "failed", "reason": str(error)}
 
 
-def result_details(args, engine, revision, versions, database, parquet):
-    if database:
+def result_details(args, engine, version, fixture):
+    if fixture.server_binary:
         transport = "JSONEachRow" if engine == "calcflow" else "RowBinary"
         encoding = f"Parquet/Snappy input; {transport} inserts"
         durability = "ClickHouse MergeTree; server " + clickhouse.VERSION
     else:
-        encoding = "Parquet/Snappy" if parquet else "256-byte JSON records"
+        encoding = "Parquet/Snappy" if fixture.parquet else "256-byte JSON records"
         if args.scenario == "file-sink":
             durability = "published Parquet parts"
         elif engine == "risingwave":
@@ -538,7 +547,7 @@ def result_details(args, engine, revision, versions, database, parquet):
         else:
             durability = "stdout ID observation"
     return {
-        "version": revision if engine == "calcflow" else versions[engine],
+        "version": version,
         "encoding": encoding,
         "durability": durability,
         "delivery": "finite completeness check; no recovery guarantee",
@@ -549,34 +558,19 @@ def result_details(args, engine, revision, versions, database, parquet):
     }
 
 
-def measure_engines(
-    args,
-    output,
-    engines,
-    scenario,
-    fixture_path,
-    parquet,
-    server_binary,
-    paths,
-    revision,
-    versions,
-):
+def measure_engines(args, output, scenario, fixture, selected):
     results = []
-    for engine in engines:
-        if engine in paths:
+    for engine in selected.names:
+        if engine in selected.paths:
             result = measure_engine(
                 args,
                 output / engine,
-                fixture_path,
-                parquet,
-                server_binary,
+                fixture,
                 engine,
-                paths[engine],
+                selected.paths[engine],
             )
             result.update(
-                result_details(
-                    args, engine, revision, versions, bool(server_binary), parquet
-                )
+                result_details(args, engine, selected.versions[engine], fixture)
             )
         elif scenario[engine]:
             result = {"status": "blocked", "reason": scenario["blocker"]}
@@ -587,7 +581,9 @@ def measure_engines(
     return external.exit_status(results)
 
 
-def run(args, output, engines, scenario, versions, budgets):
+def run(args, output, engines, matrix, budgets):
+    scenario = matrix["scenarios"][args.scenario]
+    versions = matrix["versions"]
     if set.union(*budgets) - os.sched_getaffinity(0) or len(set.union(*budgets)) != sum(
         map(len, budgets)
     ):
@@ -607,24 +603,13 @@ def run(args, output, engines, scenario, versions, budgets):
         if args.scenario.startswith("file-") or database
         else None
     )
-    revision = record_configuration(
-        output, args, fixture_path, parquet, paths, server_binary
-    )
+    fixture = LocalFixture(fixture_path, parquet, server_binary)
+    revision = record_configuration(output, args, fixture, paths)
+    selected = LocalEngines(engines, paths, {**versions, "calcflow": revision})
     original = os.sched_getaffinity(0)
     os.sched_setaffinity(0, budgets[2])
     try:
-        return measure_engines(
-            args,
-            output,
-            engines,
-            scenario,
-            fixture_path,
-            parquet,
-            server_binary,
-            paths,
-            revision,
-            versions,
-        )
+        return measure_engines(args, output, scenario, fixture, selected)
     finally:
         os.sched_setaffinity(0, original)
 

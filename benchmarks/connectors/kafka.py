@@ -11,6 +11,7 @@ import time
 import traceback
 from contextlib import ExitStack, suppress
 from pathlib import Path
+from typing import NamedTuple
 
 import psutil
 import psycopg
@@ -165,7 +166,8 @@ def verify_prefill(admin, topic, total):
     print(topic, "prefill", match[1], total, flush=True)
 
 
-def make_engine(stack, run, engine, topic, output, engine_stop):
+def make_engine(stack, engine, topic, output, engine_stop):
+    run = engine
     env = os.environ.copy()
     env.pop("DAL621_TXN_FAULT", None)
     env.update(RUST_LOG="info", TOKIO_WORKER_THREADS="4")
@@ -322,7 +324,8 @@ def last_row_after_stop(path):
     return None
 
 
-def measure(admin, run, engine, topic, expected, duration=None):
+def measure(admin, engine, topic, expected, duration=None):
+    run = engine
     output = f"final-out-{run}"
     create_topic(admin, output, 4)
     if engine == "calcflow":
@@ -351,7 +354,7 @@ def measure(admin, run, engine, topic, expected, duration=None):
             ],
         )
         launched = time.time_ns()
-        proc = make_engine(stack, run, engine, topic, output, engine_stop)
+        proc = make_engine(stack, engine, topic, output, engine_stop)
         if engine == "risingwave":
             configurator = threading.Thread(
                 target=configure_rw, args=(proc, topic, output, errors)
@@ -361,14 +364,9 @@ def measure(admin, run, engine, topic, expected, duration=None):
         observe_kafka(
             admin,
             stack,
-            proc,
-            verifier,
-            output,
+            KafkaProcesses(proc, verifier, output, errors),
             path,
-            expected,
-            duration,
-            result,
-            errors,
+            KafkaObservation(result, expected, duration),
         )
     except Exception as error:
         result["error"] = repr(error)
@@ -445,20 +443,20 @@ class KafkaObservation:
             self.end_row = row
             self.result["end_epoch"] = self.token
 
-    def sample(self, admin, output, proc, verifier, writer, watermark_file):
+    def sample(self, admin, processes, writer, watermark_file):
         now = time.monotonic()
         self.update_checkpoint(now)
         writer.writerow(
             (
                 time.time_ns(),
-                *get_usage(proc.pid),
+                *get_usage(processes.engine.pid),
                 *get_usage(int(os.environ["BROKER_PID"]), False),
-                *get_usage(verifier.pid),
+                *get_usage(processes.verifier.pid),
                 self.token,
             )
         )
         if self.duration and now >= self.next_watermark:
-            record_watermarks(admin, output, watermark_file)
+            record_watermarks(admin, processes.output, watermark_file)
             self.next_watermark = now + 2
 
     def finish(self, proc):
@@ -525,10 +523,15 @@ def benchmark_running(deadline, proc, verifier):
     )
 
 
-def observe_kafka(
-    admin, stack, proc, verifier, output, path, expected, duration, result, errors
-):
-    run = result["run"]
+class KafkaProcesses(NamedTuple):
+    engine: subprocess.Popen
+    verifier: subprocess.Popen
+    output: str
+    errors: list[str]
+
+
+def observe_kafka(admin, stack, processes, path, observation):
+    run = observation.result["run"]
     acc = stack.enter_context((START / f"kafka-final-{run}-usage.csv").open("w"))
     writer = csv.writer(acc)
     writer.writerow(
@@ -546,13 +549,12 @@ def observe_kafka(
     watermark_file = stack.enter_context(
         (START / f"kafka-final-{run}-watermarks.jsonl").open("w")
     )
-    observation = KafkaObservation(result, expected, duration)
     deadline = time.monotonic() + DEADLINE
     with path.open() as source:
-        while benchmark_running(deadline, proc, verifier):
-            if errors:
-                raise RuntimeError(errors[0])
-            observation.sample(admin, output, proc, verifier, writer, watermark_file)
+        while benchmark_running(deadline, processes.engine, processes.verifier):
+            if processes.errors:
+                raise RuntimeError(processes.errors[0])
+            observation.sample(admin, processes, writer, watermark_file)
             for row in verifier_rows(source):
                 observation.accept(row)
                 if observation.full:
@@ -560,7 +562,7 @@ def observe_kafka(
             if observation.full or observation.end_row:
                 break
             time.sleep(0.12)
-    observation.finish(proc)
+    observation.finish(processes.engine)
 
 
 def usage_summary(run, result):
@@ -654,7 +656,7 @@ def run():
     results = []
     prefill(admin, "connector-input", total)
     for engine in os.environ["CONNECTOR_ENGINES"].split(","):
-        result = measure(admin, engine, engine, "connector-input", total, window)
+        result = measure(admin, engine, "connector-input", total, window)
         set_result_status(result, total, window, engine)
         result["expected"] = total
         result.update(usage_summary(engine, result))

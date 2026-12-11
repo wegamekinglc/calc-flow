@@ -33,7 +33,12 @@ class ObserverTests(unittest.TestCase):
         spec = {"run": [sys.executable, "-c", code]}
         if prepare:
             spec["prepare"] = [sys.executable, "-c", prepare]
-        return external.measure(self.directory, spec, os.environ, 1, self.cpus, timeout)
+        return external.measure(
+            self.directory,
+            spec,
+            os.environ,
+            external.MeasurementLimits(1, self.cpus, timeout),
+        )
 
     def assert_child_stopped(self):
         pid = int((self.directory / "child.pid").read_text())

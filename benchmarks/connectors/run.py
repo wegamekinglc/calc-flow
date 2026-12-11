@@ -89,7 +89,7 @@ def validated_engines(parser, args):
     return engines
 
 
-def run_local(parser, args, output, engines, scenario):
+def run_local(parser, args, output, engines):
     import local
 
     try:
@@ -97,7 +97,7 @@ def run_local(parser, args, output, engines, scenario):
             cpu_mask(mask)
             for mask in (args.engine_cpu, args.broker_cpu, args.observer_cpu)
         ]
-        return local.run(args, output, engines, scenario, MATRIX["versions"], budgets)
+        return local.run(args, output, engines, MATRIX, budgets)
     except (
         KeyError,
         ValueError,
@@ -144,7 +144,7 @@ def main() -> int:
     if scenario.get("builtin") == "local":
         if args.window_seconds:
             parser.error("local source scenarios measure finite drain")
-        return run_local(parser, args, output, engines, scenario)
+        return run_local(parser, args, output, engines)
     if scenario["blocker"]:
         return blocked_results(args, output, engines, scenario)
     return run_kafka(parser, args, output, engines)
