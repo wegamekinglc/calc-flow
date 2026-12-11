@@ -159,6 +159,8 @@ pub(crate) fn register_builtin_connectors(
     calc_flow_connectors::register_postgresql_connectors(registry)?;
     #[cfg(feature = "connector-mysql")]
     calc_flow_connectors::register_mysql_connectors(registry)?;
+    #[cfg(feature = "connector-mysql-cdc")]
+    calc_flow_connectors::register_mysql_cdc_connector(registry)?;
 
     Ok(())
 }

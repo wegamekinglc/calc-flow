@@ -1,0 +1,10 @@
+binlog.000001	19731	Anonymous_Gtid	36346	19810	SET @@SESSION.GTID_NEXT= 'ANONYMOUS'
+binlog.000001	19810	Transaction_payload	36346	20109	compression='ZSTD', decompressed_size=588 bytes
+binlog.000001	20109	Query	36346	20109	BEGIN
+binlog.000001	20109	Table_map	36346	20109	table_id: 465 (calcflow.calc_flow_managed_cdc_bench)
+binlog.000001	20109	Write_rows	36346	20109	table_id: 465 flags: STMT_END_F
+binlog.000001	20109	Table_map	36346	20109	table_id: 465 (calcflow.calc_flow_managed_cdc_bench)
+binlog.000001	20109	Update_rows	36346	20109	table_id: 465 flags: STMT_END_F
+binlog.000001	20109	Table_map	36346	20109	table_id: 465 (calcflow.calc_flow_managed_cdc_bench)
+binlog.000001	20109	Delete_rows	36346	20109	table_id: 465 flags: STMT_END_F
+binlog.000001	20109	Xid	36346	20109	COMMIT /* xid=1307 */

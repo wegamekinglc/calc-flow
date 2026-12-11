@@ -633,11 +633,13 @@ dependencies = [
  "calc-flow",
  "chrono",
  "clap",
+ "crc32fast",
  "datafusion",
  "flate2",
  "futures-util",
  "hex",
  "mysql_async",
+ "mysql_common",
  "parquet",
  "pgwire-replication",
  "postgres-types",
@@ -660,6 +662,8 @@ dependencies = [
  "tracing",
  "uuid",
  "webpki-roots",
+ "zstd",
+ "zstd-safe",
 ]
 
 [[package]]

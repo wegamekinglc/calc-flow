@@ -1,0 +1,3 @@
+   Compiling calc-flow-connectors v2026.12.5 (/home/wegamekinglc/.codex/worktrees/connector-mysql-managed-cdc/calc-flow/crates/calc-flow-connectors)
+    Finished `release` profile [optimized] target(s) in 11.88s
+release_build_wall_seconds=11.90

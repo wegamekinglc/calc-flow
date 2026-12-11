@@ -40,9 +40,16 @@ PYTHON_TEST_COMMAND = (
 SYNC_COMMAND = ("uv", "sync", "--extra", "dev", "--no-install-project")
 NATIVE_BUILD_COMMAND = ("cargo", "build", "-p", "calc-flow-python")
 RUST_TEST_COMMAND = (sys.executable, "scripts/run_rust_tests.py")
+MYSQL_CDC_ENV = (
+    "CALC_FLOW_MYSQL_CDC_TEST_URL",
+    "CALC_FLOW_MYSQL_CDC_TEST_CA_PEM",
+    "CALC_FLOW_MYSQL_CDC_WRITER_URL",
+)
 
 
-def coverage_commands(*, no_run: bool = False) -> tuple[tuple[str, ...], ...]:
+def coverage_commands(
+    *, no_run: bool = False, mysql_cdc: bool = False
+) -> tuple[tuple[str, ...], ...]:
     """Return the deterministic command plan for one combined coverage run."""
     if no_run:
         # Cargo unifies features per package selection. Precompile exactly the
@@ -101,6 +108,7 @@ def coverage_commands(*, no_run: bool = False) -> tuple[tuple[str, ...], ...]:
             "mysql_connector",
             "--test",
             "mysql_snapshot_cut",
+            *(("--test", "mysql_cdc_managed") if mysql_cdc else ()),
             "--",
             "--ignored",
             "--test-threads=1",
@@ -207,7 +215,8 @@ def run(
         subprocess.run(  # nosec B603  # nosemgrep
             CLEAN_COMMAND, cwd=ROOT, env=environment, check=True
         )
-    for command in coverage_commands(no_run=no_run):
+    mysql_cdc = all(environment.get(key) for key in MYSQL_CDC_ENV)
+    for command in coverage_commands(no_run=no_run, mysql_cdc=mysql_cdc):
         # The tuple comes exclusively from coverage_commands and shell
         # expansion is disabled.
         print(f"+ {shlex.join(command)}", flush=True)

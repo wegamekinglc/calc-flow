@@ -1,0 +1,28 @@
+
+CREATE TABLE calc_flow_managed_cdc_bench (
+    id BIGINT UNSIGNED PRIMARY KEY,
+    body TEXT COLLATE utf8mb4_0900_ai_ci NOT NULL
+) ENGINE=InnoDB
+;
+
+INSERT INTO calc_flow_managed_cdc_bench (id, body)
+WITH RECURSIVE fixture (id) AS (
+    SELECT 0 UNION ALL SELECT id + 1 FROM fixture WHERE id + 1 < 512
+)
+SELECT id, CONCAT('initial-', id) FROM fixture
+;
+
+START TRANSACTION;
+INSERT INTO calc_flow_managed_cdc_bench
+VALUES (512, 'inserted-雪'), (18446744073709551615, 'largest');
+UPDATE calc_flow_managed_cdc_bench SET body = 'updated-🌱' WHERE id = 1;
+DELETE FROM calc_flow_managed_cdc_bench WHERE id = 0;
+COMMIT
+;
+
+START TRANSACTION;
+DELETE FROM calc_flow_managed_cdc_bench WHERE id IN (512, 18446744073709551615);
+UPDATE calc_flow_managed_cdc_bench SET body = 'initial-1' WHERE id = 1;
+INSERT INTO calc_flow_managed_cdc_bench VALUES (0, 'initial-0');
+COMMIT
+;

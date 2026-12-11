@@ -14,6 +14,10 @@ measurements. Use the current guides for supported behavior.
   columns, and bounds both wire reads and batch memory. See
   [Batch snapshot](docs/table-engine/connectors/mysql.md#batch-snapshot).
 
+- 2026-12-12: Add opt-in native MySQL binlog CDC for an exact InnoDB snapshot
+  and bounded committed row changes with managed recovery. See the
+  [connector contract](docs/table-engine/connectors/mysql.md#managed-binlog-cdc).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and

@@ -1,0 +1,27 @@
+{
+  "command": [
+    "cargo",
+    "build",
+    "--release",
+    "--locked",
+    "-p",
+    "calc-flow-connectors",
+    "--no-default-features",
+    "--features",
+    "mysql-cdc",
+    "--example",
+    "mysql_managed_cdc_benchmark"
+  ],
+  "cargo_profile_release_lto": "off",
+  "cargo_profile_release_codegen_units": 16,
+  "cargo_build_jobs": 8,
+  "core_warm_cache_build_seconds": 185.11,
+  "final_incremental_build_seconds": 6.41,
+  "binary_sha256": "9424ef63485d7c61d1fffda53f09aed68cb61434d7eabe6710fba22a8eb5e771",
+  "worker_cpu": 24,
+  "observer_cpu": 25,
+  "server_cpus": [
+    26,
+    27
+  ]
+}

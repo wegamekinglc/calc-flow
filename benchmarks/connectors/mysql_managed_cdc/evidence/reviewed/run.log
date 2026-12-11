@@ -1,0 +1,1 @@
+Verified 10 managed MySQL CDC samples. Median snapshot drain 55.25 ms, restore and CDC drain 34.51 ms, full verified scenario 201.68 ms.
