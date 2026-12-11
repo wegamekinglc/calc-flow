@@ -330,6 +330,7 @@ jobs:
           bash benchmarks/connectors/install-scheduled-tools.sh \
             target/connector-tools "$GITHUB_ENV" \
             2>&1 | tee target/benchmark-results/connectors/dependencies.log
+          target/benchmark-venv/bin/python -m unittest scripts.test_benchmark_connector_cleanup
       - name: Build native connector adapters
         if: matrix.family == 'connectors'
         shell: bash

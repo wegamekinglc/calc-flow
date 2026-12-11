@@ -259,3 +259,17 @@ Debezium or Kafka Connect bridge. ClickHouse query source and PostgreSQL/MySQL
 query polling have no matching peer and still lack scheduled single-engine
 fixtures. Arroyo Parquet sink remains blocked on publishing the finite fixture;
 Calc Flow and RisingWave Parquet sinks run on the regular schedule.
+
+The scheduled launcher owns the connector process tree on Linux. On timeout
+or cancellation, it adopts and reaps orphans even when an adapter created a
+separate session. It gives owned children time to terminate, then kills any
+remaining children. The run log records cleanup outcomes and a launcher that
+exits with live descendants fails the case.
+
+To exercise cancellation against the real Kafka fixture, keep the same Kafka
+and Calc Flow binary variables set and reserve ports 29392 and 29393:
+
+```bash
+CONNECTOR_KAFKA_CLEANUP_TEST=1 python -m unittest \
+  scripts.test_benchmark_connector_cleanup.KafkaCleanupTests
+```

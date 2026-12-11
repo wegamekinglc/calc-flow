@@ -118,6 +118,17 @@ def verified_seconds(sample: dict, case: dict, head: str) -> float:
     return seconds
 
 
+async def connector_command(
+    argv: list[str], log: Path, *, timeout: float = 240
+) -> None:
+    await command(
+        [sys.executable, str(ASSETS / "owned.py"), *argv],
+        cwd=ASSETS.parents[1],
+        log=log,
+        timeout=timeout,
+    )
+
+
 async def _sample(case: dict, directory: Path, masks: dict) -> dict:
     raw_path = directory / "raw"
     argv = [
@@ -136,9 +147,7 @@ async def _sample(case: dict, directory: Path, masks: dict) -> dict:
     for role, mask in masks.items():
         argv.extend((f"--{role}-cpu", mask))
     try:
-        await command(
-            argv, cwd=ASSETS.parents[1], log=directory / "run.log", timeout=240
-        )
+        await connector_command(argv, directory / "run.log")
     finally:
         # Only the normalized shard fragment uses the suite's results.json name.
         result = raw_path / "results.json"
