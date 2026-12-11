@@ -27,7 +27,8 @@
       "risingwave": "filesystem opt-in",
       "arroyo": "filesystem",
       "blocker": null,
-      "builtin": "local"
+      "builtin": "local",
+      "notes": "Calc Flow and RisingWave publish with the bounded Parquet fixture. Arroyo 0.16.0 only staged output after the file source ended, so that path has no committed-drain result."
     },
     "postgres-cdc": {
       "direction": "source",
@@ -55,7 +56,7 @@
       "calcflow": "native",
       "risingwave": "native",
       "arroyo": "Kafka Connect bridge",
-      "blocker": "No isolated MySQL instance or compatible RisingWave JDBC bundle and Arroyo Kafka Connect bridge."
+      "blocker": "Isolated MySQL 8.4.13 started, but the RisingWave 3.1.2 JDBC validation could not load the Java connector binding. Arroyo also needs a Kafka Connect destination."
     },
     "clickhouse-source": {
       "direction": "source",
@@ -107,7 +108,7 @@
       "calcflow": "InnoDB snapshot",
       "risingwave": "CDC initial backfill",
       "arroyo": "Debezium snapshot over Kafka",
-      "blocker": "No isolated MySQL instance or bounded backfill adapter. A Calc Flow InnoDB snapshot and initial CDC backfill have different change boundaries."
+      "blocker": "The isolated MySQL 8.4.13 service worked, but RisingWave CDC could not load the Java connector binding. A bounded initial backfill needs separate visibility criteria from continuous binlog changes."
     },
     "mysql-poll": {
       "direction": "source",

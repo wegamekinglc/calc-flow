@@ -1,0 +1,397 @@
+{
+  "http-poll": {
+    "configuration": {
+      "checkout": "11c980f876dfae7ad9af6fab429fa9b4aed9183a",
+      "parameters": {
+        "scenario": "http-poll",
+        "output": "target/connector-local/http-poll",
+        "adapters": null,
+        "rows": 24000,
+        "timeout": 45,
+        "window_seconds": 0,
+        "engines": "calcflow,arroyo,risingwave",
+        "engine_cpu": "16-23",
+        "broker_cpu": "0-11",
+        "observer_cpu": "12-15"
+      },
+      "python_version": "3.14.4",
+      "sha256": {
+        "fixture.ndjson": "381af249dd9c127a97f56d48626c878fed84ce35cfe3f32bb637467856c9a921",
+        "calcflow": "8190f5ccfd53541616e89c6d6cd505f8933347d66349d9726ee5955549d00dd8",
+        "arroyo": "e97ec56ef24d7836971f64cef6e9ed59997f3e30104ec30008e30e769b2a7b3f"
+      }
+    },
+    "results": [
+      {
+        "scenario": "http-poll",
+        "engine": "calcflow",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.05161637900164351,
+        "drain_seconds": 10.738686512995628,
+        "rows_s": 2234.9101979051106,
+        "process_cpu_seconds_sampled": 0.26,
+        "engine_peak_rss_bytes": 12226560,
+        "version": "11c980f876dfae7ad9af6fab429fa9b4aed9183a",
+        "encoding": "256-byte JSON records",
+        "durability": "stdout ID observation",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "http-poll",
+        "engine": "arroyo",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.818270008006948,
+        "drain_seconds": 10.09769436600618,
+        "rows_s": 2376.7801965561403,
+        "process_cpu_seconds_sampled": 0.48000000000000004,
+        "engine_peak_rss_bytes": 217645056,
+        "version": "0.16.0",
+        "encoding": "256-byte JSON records",
+        "durability": "stdout ID observation",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "http-poll",
+        "engine": "risingwave",
+        "status": "unsupported",
+        "reason": "No matching connector"
+      }
+    ]
+  },
+  "websocket": {
+    "configuration": {
+      "checkout": "11c980f876dfae7ad9af6fab429fa9b4aed9183a",
+      "parameters": {
+        "scenario": "websocket",
+        "output": "target/connector-local/websocket",
+        "adapters": null,
+        "rows": 24000,
+        "timeout": 45,
+        "window_seconds": 0,
+        "engines": "calcflow,arroyo,risingwave",
+        "engine_cpu": "16-23",
+        "broker_cpu": "0-11",
+        "observer_cpu": "12-15"
+      },
+      "python_version": "3.14.4",
+      "sha256": {
+        "fixture.ndjson": "381af249dd9c127a97f56d48626c878fed84ce35cfe3f32bb637467856c9a921",
+        "calcflow": "8190f5ccfd53541616e89c6d6cd505f8933347d66349d9726ee5955549d00dd8",
+        "arroyo": "e97ec56ef24d7836971f64cef6e9ed59997f3e30104ec30008e30e769b2a7b3f"
+      }
+    },
+    "results": [
+      {
+        "scenario": "websocket",
+        "engine": "calcflow",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.05138871599046979,
+        "drain_seconds": 0.05138871599046979,
+        "rows_s": 467028.5983493123,
+        "process_cpu_seconds_sampled": 0.04,
+        "engine_peak_rss_bytes": 12021760,
+        "version": "11c980f876dfae7ad9af6fab429fa9b4aed9183a",
+        "encoding": "256-byte JSON records",
+        "durability": "stdout ID observation",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "websocket",
+        "engine": "arroyo",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.7167334979894804,
+        "drain_seconds": 0.9348089039995102,
+        "rows_s": 25673.696407167055,
+        "process_cpu_seconds_sampled": 0.28,
+        "engine_peak_rss_bytes": 207560704,
+        "version": "0.16.0",
+        "encoding": "256-byte JSON records",
+        "durability": "stdout ID observation",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "websocket",
+        "engine": "risingwave",
+        "status": "unsupported",
+        "reason": "No matching connector"
+      }
+    ]
+  },
+  "file-source": {
+    "configuration": {
+      "checkout": "5decdf63a22d88073cc7d16fa2f1b54fc9c0bdd5",
+      "parameters": {
+        "scenario": "file-source",
+        "output": "target/connector-local/file-source",
+        "adapters": null,
+        "rows": 24000,
+        "timeout": 45,
+        "window_seconds": 0,
+        "engines": "calcflow,arroyo,risingwave",
+        "engine_cpu": "16-23",
+        "broker_cpu": "0-11",
+        "observer_cpu": "12-15"
+      },
+      "python_version": "3.14.4",
+      "sha256": {
+        "fixture.ndjson": "381af249dd9c127a97f56d48626c878fed84ce35cfe3f32bb637467856c9a921",
+        "input-00000.parquet": "bfdbc6c428df21de42f863feeca9e25bfd992bdd5b628ba1d3852bc4efb40d80",
+        "input-00001.parquet": "7dd4c81b5fd8c34a151550a23ab41d60e240d5cd9a4191c123ba66708a4953c2",
+        "input-00002.parquet": "39940e90b5ec1cd562c39946f70fd95c48633c60c9b8aef76cc2fd164b90a11b",
+        "calcflow": "8190f5ccfd53541616e89c6d6cd505f8933347d66349d9726ee5955549d00dd8",
+        "arroyo": "e97ec56ef24d7836971f64cef6e9ed59997f3e30104ec30008e30e769b2a7b3f",
+        "risingwave": "53aa0a4afc64daae9230ad6f534a6af6afa02754b1ce2a20476fb4d6e5a84efc"
+      }
+    },
+    "results": [
+      {
+        "scenario": "file-source",
+        "engine": "calcflow",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.05151178200321738,
+        "drain_seconds": 0.05151178200321738,
+        "rows_s": 465912.82744792214,
+        "process_cpu_seconds_sampled": 0.0,
+        "engine_peak_rss_bytes": 2392064,
+        "version": "5decdf63a22d88073cc7d16fa2f1b54fc9c0bdd5",
+        "encoding": "Parquet/Snappy",
+        "durability": "stdout ID observation",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "file-source",
+        "engine": "arroyo",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.7187294519972056,
+        "drain_seconds": 0.7777987709996523,
+        "rows_s": 30856.3100056772,
+        "process_cpu_seconds_sampled": 0.24,
+        "engine_peak_rss_bytes": 225669120,
+        "version": "0.16.0",
+        "encoding": "Parquet/Snappy",
+        "durability": "stdout ID observation",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "file-source",
+        "engine": "risingwave",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 10.695409867999842,
+        "drain_seconds": 10.695409867999842,
+        "rows_s": 2243.9532749284213,
+        "process_cpu_seconds_sampled": 0.92,
+        "engine_peak_rss_bytes": 325308416,
+        "version": "3.1.2 (f9581c23da)",
+        "encoding": "Parquet/Snappy",
+        "durability": "Hummock table plus SQL extraction",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      }
+    ]
+  },
+  "file-sink": {
+    "configuration": {
+      "checkout": "5decdf63a22d88073cc7d16fa2f1b54fc9c0bdd5",
+      "parameters": {
+        "scenario": "file-sink",
+        "output": "target/connector-local/file-sink",
+        "adapters": null,
+        "rows": 24000,
+        "timeout": 45,
+        "window_seconds": 0,
+        "engines": "calcflow,arroyo,risingwave",
+        "engine_cpu": "16-23",
+        "broker_cpu": "0-11",
+        "observer_cpu": "12-15"
+      },
+      "python_version": "3.14.4",
+      "sha256": {
+        "fixture.ndjson": "381af249dd9c127a97f56d48626c878fed84ce35cfe3f32bb637467856c9a921",
+        "input-00000.parquet": "bfdbc6c428df21de42f863feeca9e25bfd992bdd5b628ba1d3852bc4efb40d80",
+        "input-00001.parquet": "7dd4c81b5fd8c34a151550a23ab41d60e240d5cd9a4191c123ba66708a4953c2",
+        "input-00002.parquet": "39940e90b5ec1cd562c39946f70fd95c48633c60c9b8aef76cc2fd164b90a11b",
+        "calcflow": "8190f5ccfd53541616e89c6d6cd505f8933347d66349d9726ee5955549d00dd8",
+        "arroyo": "e97ec56ef24d7836971f64cef6e9ed59997f3e30104ec30008e30e769b2a7b3f",
+        "risingwave": "53aa0a4afc64daae9230ad6f534a6af6afa02754b1ce2a20476fb4d6e5a84efc"
+      }
+    },
+    "results": [
+      {
+        "scenario": "file-sink",
+        "engine": "calcflow",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.15430963100516237,
+        "drain_seconds": 0.15430963100516237,
+        "rows_s": 155531.4457280835,
+        "process_cpu_seconds_sampled": 0.31,
+        "engine_peak_rss_bytes": 79413248,
+        "version": "5decdf63a22d88073cc7d16fa2f1b54fc9c0bdd5",
+        "encoding": "Parquet/Snappy",
+        "durability": "published Parquet parts",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "file-sink",
+        "engine": "arroyo",
+        "status": "incomplete",
+        "reason": "observation timed out after 45 seconds",
+        "verified_unique": 0,
+        "first_visible_seconds": null,
+        "drain_seconds": null,
+        "rows_s": null,
+        "process_cpu_seconds_sampled": 0.9800000000000001,
+        "engine_peak_rss_bytes": 263163904,
+        "version": "0.16.0",
+        "encoding": "Parquet/Snappy",
+        "durability": "published Parquet parts",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "file-sink",
+        "engine": "risingwave",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 5.777545371995075,
+        "drain_seconds": 5.777545371995075,
+        "rows_s": 4154.013245198009,
+        "process_cpu_seconds_sampled": 1.1800000000000002,
+        "engine_peak_rss_bytes": 328007680,
+        "version": "3.1.2 (f9581c23da)",
+        "encoding": "Parquet/Snappy",
+        "durability": "published Parquet parts",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      }
+    ]
+  },
+  "clickhouse-sink": {
+    "configuration": {
+      "checkout": "5decdf63a22d88073cc7d16fa2f1b54fc9c0bdd5",
+      "parameters": {
+        "scenario": "clickhouse-sink",
+        "output": "target/connector-local/clickhouse-sink",
+        "adapters": null,
+        "rows": 24000,
+        "timeout": 45,
+        "window_seconds": 0,
+        "engines": "calcflow,arroyo,risingwave",
+        "engine_cpu": "16-23",
+        "broker_cpu": "0-11",
+        "observer_cpu": "12-15"
+      },
+      "python_version": "3.14.4",
+      "sha256": {
+        "fixture.ndjson": "381af249dd9c127a97f56d48626c878fed84ce35cfe3f32bb637467856c9a921",
+        "input-00000.parquet": "bfdbc6c428df21de42f863feeca9e25bfd992bdd5b628ba1d3852bc4efb40d80",
+        "input-00001.parquet": "7dd4c81b5fd8c34a151550a23ab41d60e240d5cd9a4191c123ba66708a4953c2",
+        "input-00002.parquet": "39940e90b5ec1cd562c39946f70fd95c48633c60c9b8aef76cc2fd164b90a11b",
+        "calcflow": "8190f5ccfd53541616e89c6d6cd505f8933347d66349d9726ee5955549d00dd8",
+        "risingwave": "53aa0a4afc64daae9230ad6f534a6af6afa02754b1ce2a20476fb4d6e5a84efc",
+        "clickhouse": "b51041d0b6520115d981e4ccc6865a29ac59db4a5b17a55e5a21567ad5918ecb"
+      }
+    },
+    "results": [
+      {
+        "scenario": "clickhouse-sink",
+        "engine": "calcflow",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 0.35852526500821114,
+        "drain_seconds": 0.35852526500821114,
+        "rows_s": 66940.88908755242,
+        "process_cpu_seconds_sampled": 0.060000000000000005,
+        "engine_peak_rss_bytes": 47910912,
+        "version": "5decdf63a22d88073cc7d16fa2f1b54fc9c0bdd5",
+        "encoding": "Parquet/Snappy input; JSONEachRow inserts",
+        "durability": "ClickHouse MergeTree; server 26.8.61.11",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      },
+      {
+        "scenario": "clickhouse-sink",
+        "engine": "arroyo",
+        "status": "unsupported",
+        "reason": "No matching connector"
+      },
+      {
+        "scenario": "clickhouse-sink",
+        "engine": "risingwave",
+        "status": "passed",
+        "reason": null,
+        "verified_unique": 24000,
+        "first_visible_seconds": 10.82792173299822,
+        "drain_seconds": 10.82792173299822,
+        "rows_s": 2216.4918247293676,
+        "process_cpu_seconds_sampled": 0.46,
+        "engine_peak_rss_bytes": 294092800,
+        "version": "3.1.2 (f9581c23da)",
+        "encoding": "Parquet/Snappy input; RowBinary inserts",
+        "durability": "ClickHouse MergeTree; server 26.8.61.11",
+        "delivery": "finite completeness check; no recovery guarantee",
+        "engine_cpu": "16-23",
+        "fixture_cpu": "0-11",
+        "observer_cpu": "12-15",
+        "rows": 24000
+      }
+    ]
+  }
+}

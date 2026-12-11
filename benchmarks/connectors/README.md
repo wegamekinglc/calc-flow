@@ -109,7 +109,8 @@ export CALC_FLOW_LOCAL_BENCH_BIN="$PWD/target/release/examples/local_source_benc
 python benchmarks/connectors/run.py http-poll --rows 2400 --output target/connector-http
 python benchmarks/connectors/run.py websocket --rows 2400 --output target/connector-ws
 python benchmarks/connectors/run.py file-source --rows 2400 --output target/connector-file-in
-python benchmarks/connectors/run.py file-sink --rows 2400 --output target/connector-file-out
+python benchmarks/connectors/run.py file-sink --engines calcflow,risingwave \
+  --rows 2400 --output target/connector-file-out
 export CLICKHOUSE_BIN=/path/to/clickhouse
 python benchmarks/connectors/run.py clickhouse-sink --rows 2400 --output target/connector-ch
 ```
@@ -167,3 +168,45 @@ The [first](evidence/kafka-wsl-run-1.json) and
 [second](evidence/kafka-wsl-run-2.json) machine-readable results include CPU,
 record counts, payload bytes, and per-partition prefixes. These observations
 describe the short full-drain workload.
+
+
+## Recorded non-Kafka validation
+
+Serial 24,000-row finite drains on the same WSL2 host use the default CPU
+masks. Each passing run produced every expected ID exactly once. First-visible
+and drain times are observer samples with 50 ms resolution. The fastest
+short runs finish by the first sample, so their CPU/RSS samples and reported
+rates have limited precision. [Raw result records](evidence/local-wsl-results.json)
+include the configuration and separate fixture and binary SHA-256 digests.
+
+| Scenario | Engine | First visible (s) | Drain (s) | Unique ID/s | Sampled CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| http-poll | Calc Flow | 0.05 | 10.74 | 2,235 | 0.26 | 11.66 |
+| http-poll | Arroyo | 0.82 | 10.10 | 2,377 | 0.48 | 207.56 |
+| websocket | Calc Flow | 0.05 | 0.05 | 467,029 | 0.04 | 11.46 |
+| websocket | Arroyo | 0.72 | 0.93 | 25,674 | 0.28 | 197.95 |
+| file-source | Calc Flow | 0.05 | 0.05 | 465,913 | 0.00 | 2.28 |
+| file-source | Arroyo | 0.72 | 0.78 | 30,856 | 0.24 | 215.21 |
+| file-source | RisingWave | 10.70 | 10.70 | 2,244 | 0.92 | 310.24 |
+| file-sink | Calc Flow | 0.15 | 0.15 | 155,531 | 0.31 | 75.73 |
+| file-sink | RisingWave | 5.78 | 5.78 | 4,154 | 1.18 | 312.81 |
+| clickhouse-sink | Calc Flow | 0.36 | 0.36 | 66,941 | 0.06 | 45.69 |
+| clickhouse-sink | RisingWave | 10.83 | 10.83 | 2,216 | 0.46 | 280.47 |
+
+The pinned Arroyo filesystem sink left its output in `__in_progress` after
+the bounded file source and sink tasks finished. The verifier saw no published
+rows in 45 seconds. Reproduce with `file-sink --engines arroyo --rows 24000
+--timeout 45` and a fresh output directory. A comparable Arroyo run needs a
+source and checkpoint boundary that publishes the Parquet files.
+
+PostgreSQL 18.7 with `wal_level=logical` and MySQL 8.4.13 with row binlogging
+started in isolated loopback data directories, and both returned the two probe
+rows. RisingWave 3.1.2 failed to create the native CDC source and JDBC sink for
+each database with the tested binary distribution and Java 21. The JDBC
+probe reported `NoClassDefFoundError: com/risingwave/java/binding/Binding`.
+PostgreSQL and MySQL snapshot comparisons also require a bounded initial
+backfill boundary. Arroyo's database CDC and JDBC-bridge cases need external
+Debezium or Kafka Connect processes. The support matrix records these
+deployment requirements separately from source-mode differences.
+
+The [database probe records](evidence/local-database-probes.json) preserve the SQL errors.

@@ -1,0 +1,37 @@
+{
+  "risingwave": "3.1.2 (f9581c23da)",
+  "java": "21",
+  "throughput_measured": false,
+  "postgresql": {
+    "postgres": [
+      "PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit",
+      "logical",
+      2
+    ],
+    "jdbc-append": {
+      "status": "failed",
+      "error": "Failed to run the query\n\nCaused by these errors (recent errors listed first):\n  1: gRPC request to meta service (call `/ddl_service.DdlService/CreateSink`) failed: Internal error\n  2: failed to validate sink\n  3: failed to register native method\n  4: Java exception was thrown"
+    },
+    "postgres-cdc": {
+      "status": "failed",
+      "error": "Failed to run the query\n\nCaused by these errors (recent errors listed first):\n  1: gRPC request to meta service (call `/ddl_service.DdlService/CreateSource`) failed: Internal error\n  2: failed to create source worker\n  3: failed to create SplitEnumerator\n  4: fail to new JVM"
+    }
+  },
+  "mysql": {
+    "mysql": {
+      "version": "8.4.13-0ubuntu0.26.04.1",
+      "log_bin": 1,
+      "binlog_format": "ROW",
+      "rows": 2
+    },
+    "jdbc-append": {
+      "status": "failed",
+      "error": "Failed to run the query\n\nCaused by these errors (recent errors listed first):\n  1: gRPC request to meta service (call `/ddl_service.DdlService/CreateSink`) failed: Internal error\n  2: failed to validate sink\n  3: failed to register native method\n  4: Java exception was thrown"
+    },
+    "mysql-cdc": {
+      "status": "failed",
+      "error": "Failed to run the query\n\nCaused by these errors (recent errors listed first):\n  1: gRPC request to meta service (call `/ddl_service.DdlService/CreateSource`) failed: Internal error\n  2: failed to create source worker\n  3: failed to create SplitEnumerator\n  4: fail to new JVM"
+    }
+  },
+  "risingwave_worker_error": "java.lang.NoClassDefFoundError: com/risingwave/java/binding/Binding"
+}
