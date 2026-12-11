@@ -13,6 +13,7 @@
 //! # Ok::<(), calc_flow::CalcFlowError>(())
 //! ```
 
+mod batch;
 mod config;
 mod sink;
 mod source;
@@ -92,6 +93,21 @@ async fn connect(url: &str, config: &ConnectionConfig, bytes: u64) -> Result<Con
         .max_allowed_packet(Some(usize::try_from(bytes).unwrap_or(usize::MAX)))
         .init(vec!["SET time_zone = '+00:00'", "SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'"]);
     database("open", config.timeout, Conn::new(opts)).await
+}
+
+async fn start_snapshot(conn: &mut Conn, timeout: Duration) -> Result<()> {
+    database(
+        "open",
+        timeout,
+        conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+    )
+    .await?;
+    database(
+        "open",
+        timeout,
+        conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"),
+    )
+    .await
 }
 
 async fn require_innodb(conn: &mut Conn, table: &str, timeout: Duration) -> Result<()> {
@@ -257,7 +273,7 @@ impl ConnectorSinkFactory for MySqlSinkFactory {
     }
 }
 
-/// Registers both `MySQL` directions in the trusted process-local registry.
+/// Registers the streaming source and sink and the finite batch source.
 ///
 /// # Errors
 /// Returns a registry conflict when this identity is already registered.
@@ -268,5 +284,6 @@ pub fn register_mysql_connectors(registry: &mut ConnectorRegistry) -> Result<()>
             Arc::new(MySqlSourceFactory::new()),
             Arc::new(MySqlSinkFactory::new()),
         ),
-    )
+    )?;
+    registry.register_finite_source(Arc::new(batch::MySqlBatchSourceFactory::new()))
 }

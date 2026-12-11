@@ -523,6 +523,100 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  batch-mysql:
+    name: Batch MySQL connector
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: calcflow-test
+          MYSQL_DATABASE: calcflow
+          MYSQL_USER: calcflow
+          MYSQL_PASSWORD: calcflow-test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h localhost -pcalcflow-test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CALC_FLOW_MYSQL_BENCH_URL: mysql://calcflow:calcflow-test@127.0.0.1:3306/calcflow
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the independent SQL and Arrow observers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mysql-client
+          mkdir -p target/mysql-benchmark
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/mysql-benchmark/host-cpu.json
+          python - <<'PY'
+          import os
+
+          engine, observer, *_ = sorted(os.sched_getaffinity(0))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"MYSQL_ENGINE_CPU={engine}\n")
+              environment.write(f"MYSQL_OBSERVER_CPU={observer}\n")
+          PY
+      - name: Build optimized MySQL worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/mysql-bench-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features mysql --example batch_mysql_benchmark 2>&1 | tee target/mysql-benchmark/build.log
+      - name: Measure finite MySQL collection with an independent oracle
+        shell: bash
+        run: |
+          taskset -c "$MYSQL_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.batch_mysql.run \
+            --binary target/mysql-bench-build/release/examples/batch_mysql_benchmark \
+            --output target/mysql-benchmark/profile \
+            --cpus "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/run.log
+      - name: Publish the verified drain median
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/mysql-benchmark/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("MySQL benchmark is incomplete")
+          drain = result["medians"]["verified_drain_seconds"] * 1000
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## Batch MySQL connector\n\nVerified drain median {drain:.2f} ms.\n")
+          PY
+      - name: Retain the MySQL connector evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-batch-mysql-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/mysql-benchmark/**/*.json
+            target/mysql-benchmark/**/*.log
+            target/mysql-benchmark/**/*.csv
+            target/mysql-benchmark/**/*.sql
+            target/mysql-benchmark/**/*.tsv
+            target/mysql-benchmark/**/*.arrow
+          if-no-files-found: error
+          retention-days: 30
+
   summary:
     name: Complete benchmark tables and regression gate
     if: always()

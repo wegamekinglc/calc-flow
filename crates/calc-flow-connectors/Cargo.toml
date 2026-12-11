@@ -11,7 +11,7 @@ repository.workspace = true
 
 [features]
 default = ["file"]
-mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
+mysql = ["dep:datafusion", "dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
 file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
 kafka = [
     "dep:hex",
@@ -207,3 +207,7 @@ required-features = ["websocket"]
 [[example]]
 name = "batch_parquet_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "batch_mysql_benchmark"
+required-features = ["mysql"]

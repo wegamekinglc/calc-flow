@@ -1,12 +1,13 @@
 use super::{
-    config::{SourceConfig, identifier},
-    connect, database, fail, require_innodb, types,
+    config::{ConnectionConfig, SourceConfig, identifier},
+    connect, database, fail, require_innodb, start_snapshot, types,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use calc_flow::{
-    Batch, BatchMetadata, Cursor, JsonMap, NativeWatermarkCapability, ReplayPositioning, Result,
-    SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema, StreamSource,
+    ArrowFieldSpec, Batch, BatchMetadata, Cursor, JsonMap, NativeWatermarkCapability,
+    ReplayPositioning, Result, SourceCapabilities, SourceDeliveryCapability, SourceEvent,
+    SourceSchema, StreamSource,
 };
 use mysql_async::{Conn, Row, Value, prelude::Queryable};
 use serde_json::json;
@@ -65,57 +66,7 @@ impl MySqlSource {
     }
 
     async fn load_schema(&self, conn: &mut Conn) -> Result<SchemaRef> {
-        let rows: Vec<(String, String, String, String)> = database("schema", self.config.connection.timeout, conn.exec(
-            "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION", (&self.config.connection.table,)
-        )).await?;
-        self.schema_from_columns(&rows)
-    }
-
-    fn schema_from_columns(&self, rows: &[(String, String, String, String)]) -> Result<SchemaRef> {
-        let fields = rows
-            .iter()
-            .filter(|(name, _, _, _)| {
-                self.config.columns.is_empty()
-                    || self.config.columns.iter().any(|field| &field.name == name)
-            })
-            .map(mysql_field)
-            .collect::<Result<Vec<_>>>()?;
-        let schema = Arc::new(Schema::new(self.project_fields(fields)?));
-        self.validate_declared_schema(&schema)?;
-        Ok(schema)
-    }
-
-    fn project_fields(&self, fields: Vec<Field>) -> Result<Vec<Field>> {
-        if fields.is_empty() {
-            return Err(fail("schema", "table projection is empty"));
-        }
-        if self.config.columns.is_empty() {
-            return Ok(fields);
-        }
-        self.config
-            .columns
-            .iter()
-            .map(|spec| {
-                fields
-                    .iter()
-                    .find(|field| field.name() == &spec.name)
-                    .cloned()
-                    .ok_or_else(|| fail("schema", "projection column is missing"))
-            })
-            .collect()
-    }
-
-    fn validate_declared_schema(&self, schema: &SchemaRef) -> Result<()> {
-        if self.config.columns.is_empty() {
-            return Ok(());
-        }
-        if schema != &crate::arrow_schema::schema_from_spec(&self.config.columns)? {
-            return Err(fail(
-                "schema",
-                "table schema differs from the declared Arrow projection",
-            ));
-        }
-        Ok(())
+        load_schema(conn, &self.config.connection, &self.config.columns).await
     }
 
     async fn load_ordering(&mut self, conn: &mut Conn) -> Result<()> {
@@ -316,27 +267,11 @@ impl MySqlSource {
     }
 
     async fn initialize(&mut self, conn: &mut Conn) -> Result<()> {
-        self.start_snapshot(conn).await?;
+        if !self.config.incremental {
+            start_snapshot(conn, self.config.connection.timeout).await?;
+        }
         self.schema = self.load_schema(conn).await?;
         self.load_ordering(conn).await
-    }
-
-    async fn start_snapshot(&self, conn: &mut Conn) -> Result<()> {
-        if self.config.incremental {
-            return Ok(());
-        }
-        database(
-            "open",
-            self.config.connection.timeout,
-            conn.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
-        )
-        .await?;
-        database(
-            "open",
-            self.config.connection.timeout,
-            conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"),
-        )
-        .await
     }
 
     async fn next_page(&mut self) -> Result<Option<SourceEvent>> {
@@ -418,6 +353,57 @@ impl MySqlSource {
     }
 }
 
+pub(super) async fn load_schema(
+    conn: &mut Conn,
+    config: &ConnectionConfig,
+    columns: &[ArrowFieldSpec],
+) -> Result<SchemaRef> {
+    let rows: Vec<(String, String, String, String)> = database("schema", config.timeout, conn.exec(
+        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION", (&config.table,)
+    )).await?;
+    schema_from_columns(&rows, columns)
+}
+
+fn schema_from_columns(
+    rows: &[(String, String, String, String)],
+    columns: &[ArrowFieldSpec],
+) -> Result<SchemaRef> {
+    let fields = rows
+        .iter()
+        .filter(|(name, _, _, _)| {
+            columns.is_empty() || columns.iter().any(|field| &field.name == name)
+        })
+        .map(mysql_field)
+        .collect::<Result<Vec<_>>>()?;
+    let schema = Arc::new(Schema::new(project_fields(fields, columns)?));
+    if !columns.is_empty() && schema != crate::arrow_schema::schema_from_spec(columns)? {
+        return Err(fail(
+            "schema",
+            "table schema differs from the declared Arrow projection",
+        ));
+    }
+    Ok(schema)
+}
+
+fn project_fields(fields: Vec<Field>, columns: &[ArrowFieldSpec]) -> Result<Vec<Field>> {
+    if fields.is_empty() {
+        return Err(fail("schema", "table projection is empty"));
+    }
+    if columns.is_empty() {
+        return Ok(fields);
+    }
+    columns
+        .iter()
+        .map(|spec| {
+            fields
+                .iter()
+                .find(|field| field.name() == &spec.name)
+                .cloned()
+                .ok_or_else(|| fail("schema", "projection column is missing"))
+        })
+        .collect()
+}
+
 type UniqueIndexes = BTreeMap<String, Vec<Option<String>>>;
 
 fn mysql_field((name, kind, full, nullable): &(String, String, String, String)) -> Result<Field> {
@@ -467,7 +453,7 @@ fn restore_integer(value: &serde_json::Value, kind: &DataType) -> Result<Value> 
         .ok_or_else(|| fail("recover", "cursor integer out of range"))
 }
 
-fn row_bytes(row: &Row) -> u64 {
+pub(super) fn row_bytes(row: &Row) -> u64 {
     (0..row.len())
         .map(|index| match row.as_ref(index) {
             Some(Value::Bytes(bytes)) => bytes.len() as u64 + 32,

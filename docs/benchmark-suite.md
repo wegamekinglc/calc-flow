@@ -128,6 +128,12 @@ decode throughput side by side in the step log and uploads
 Its cold Kafka build stays off the Rust shard's timed path, and it carries no
 regression verdict.
 
+The [finite MySQL connector profile](../benchmarks/connectors/batch_mysql/README.md)
+uses a separate MySQL 8.4 service and verifies native Arrow results against
+an independent SQL query. It reports absolute verified-drain times and
+retains the fixture, raw samples and executable provenance in
+`benchmark-batch-mysql-*` artifacts.
+
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|
 | Calc Flow SQL 1T / 4T    | Yes         | Yes         | Yes         | Yes         | Yes     | Yes      | Through 1M    |

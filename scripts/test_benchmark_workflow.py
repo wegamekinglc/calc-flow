@@ -520,6 +520,21 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
 
+    def test_batch_mysql_collect_runs_in_scheduled_benchmark_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        connector = suite.split("  batch-mysql:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("image: mysql:8.4", connector)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", connector)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", connector)
+        self.assertIn("--features mysql --example batch_mysql_benchmark", connector)
+        self.assertIn("-m benchmarks.connectors.batch_mysql.run", connector)
+        self.assertIn('taskset -c "$MYSQL_OBSERVER_CPU"', connector)
+        self.assertIn('--cpus "$MYSQL_ENGINE_CPU"', connector)
+        self.assertIn("benchmark-batch-mysql-${{ github.run_id }}", connector)
+        self.assertIn("target/mysql-benchmark/**/*.tsv", connector)
+
     def test_batch_parquet_profiles_are_measured_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"

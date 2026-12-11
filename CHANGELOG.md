@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Bind MySQL tables to batch projects through read-only InnoDB
+  snapshots. The Rust source validates exact Arrow schemas, projects the SQL
+  columns, and bounds both wire reads and batch memory. See
+  [Batch snapshot](docs/table-engine/connectors/mysql.md#batch-snapshot).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and

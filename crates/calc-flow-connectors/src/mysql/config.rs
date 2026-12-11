@@ -3,6 +3,9 @@ use std::{collections::BTreeSet, time::Duration};
 use crate::options::{bool_option, positive_option, required_str, required_string};
 use calc_flow::{ArrowFieldSpec, CalcFlowError, JsonMap, Result};
 
+const MAX_SOURCE_ROWS: u64 = 1_000_000;
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+
 pub(super) fn invalid(field: &str, message: &str) -> CalcFlowError {
     CalcFlowError::InvalidArgument {
         field: field.into(),
@@ -126,6 +129,64 @@ impl SourceConfig {
     }
 }
 
+pub(super) struct BatchConfig {
+    pub connection: ConnectionConfig,
+    pub columns: Vec<ArrowFieldSpec>,
+    pub rows: usize,
+    pub bytes: u64,
+}
+
+impl BatchConfig {
+    pub fn parse(binding: &calc_flow::ProjectSourceBinding) -> Result<Self> {
+        let options = &binding.options;
+        known_options(
+            options,
+            &[
+                "table",
+                "tls",
+                "timeout_seconds",
+                "max_batch_rows",
+                "max_batch_bytes",
+            ],
+        )?;
+        if binding.format.is_some() {
+            return Err(invalid("format", "MySQL batch scans use native rows"));
+        }
+        let columns = batch_columns(binding)?;
+        let (rows, bytes) = batch_limits(options)?;
+        Ok(Self {
+            connection: ConnectionConfig::parse(options)?,
+            columns,
+            rows: usize::try_from(rows).expect("row limit fits on supported targets"),
+            bytes,
+        })
+    }
+}
+
+fn batch_columns(binding: &calc_flow::ProjectSourceBinding) -> Result<Vec<ArrowFieldSpec>> {
+    if binding.schema.is_empty() {
+        return Err(invalid(
+            "schema",
+            "MySQL batch scans require a declared Arrow schema",
+        ));
+    }
+    validate_column_names(&binding.schema)?;
+    crate::arrow_schema::schema_from_spec(&binding.schema)?;
+    Ok(binding.schema.clone())
+}
+
+fn batch_limits(options: &JsonMap) -> Result<(u64, u64)> {
+    let (rows, bytes) = read_limits(options)?;
+    // The MySQL driver's packet codec clamps smaller limits to 1 KiB.
+    if rows > MAX_SOURCE_ROWS || !(1024..=MAX_SOURCE_BYTES).contains(&bytes) {
+        return Err(invalid(
+            "bounds",
+            "MySQL batch scans allow at most 1000000 rows and 1024 bytes through 1 GiB",
+        ));
+    }
+    Ok((rows, bytes))
+}
+
 fn source_mode(options: &JsonMap) -> Result<bool> {
     match options.get("mode").map(serde_json::Value::as_str) {
         None | Some(Some("snapshot")) => Ok(false),
@@ -196,16 +257,22 @@ fn validate_cursor_projection(columns: &[ArrowFieldSpec], cursors: &[String]) ->
 }
 
 fn source_limits(options: &JsonMap) -> Result<(u64, u64, Duration)> {
-    let rows = positive_option(options, "max_batch_rows", 8192)?;
-    let bytes = positive_option(options, "max_batch_bytes", 8 * 1024 * 1024)?;
+    let (rows, bytes) = read_limits(options)?;
     let poll_ms = positive_option(options, "poll_interval_ms", 1000)?;
-    if rows > 1_000_000 || bytes > 1024 * 1024 * 1024 || poll_ms > 3_600_000 {
+    if rows > MAX_SOURCE_ROWS || bytes > MAX_SOURCE_BYTES || poll_ms > 3_600_000 {
         return Err(invalid(
             "bounds",
             "maximums are 1000000 rows, 1 GiB, and 3600000 poll milliseconds",
         ));
     }
     Ok((rows, bytes, Duration::from_millis(poll_ms)))
+}
+
+fn read_limits(options: &JsonMap) -> Result<(u64, u64)> {
+    Ok((
+        positive_option(options, "max_batch_rows", 8192)?,
+        positive_option(options, "max_batch_bytes", 8 * 1024 * 1024)?,
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
