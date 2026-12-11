@@ -78,3 +78,15 @@ The rerun measured a 20.52 µs median and 29.03 µs p95 for expansion, and a
 took 1.32 seconds after a 3.03-second incremental build.
 
 [Raw review samples](evidence/bounded-zstd-reviewed/raw.json) · [Provenance](evidence/bounded-zstd-reviewed/provenance.json) · [Summary](evidence/bounded-zstd-reviewed/summary.json)
+
+The final validation at `b0642203` groups the exact-frame and declared-window
+checks before the decoder is constructed. All ten MySQL samples matched the
+independent hash and byte count again. Expansion measured a **9.34 µs**
+median and **12.44 µs** p95. Verified TLS replay measured a **4.10 ms**
+median and **4.93 ms** p95. Acquisition took 1.07 seconds after a 3.95-second
+release build. This run used server CPUs 24–25, worker CPU 26, and observer
+CPU 27. Results from the two host placements are absolute measurements.
+
+[Final raw samples](evidence/bounded-zstd-final/raw.json) ·
+[Final provenance](evidence/bounded-zstd-final/provenance.json) ·
+[Final summary](evidence/bounded-zstd-final/summary.json)

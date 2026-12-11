@@ -9,8 +9,7 @@ pub(super) fn decode(
     window_log: u32,
 ) -> io::Result<Vec<u8>> {
     let length = admitted_length(declared, max_output)?;
-    validate_frame(raw)?;
-    validate_window(raw, window_log)?;
+    validate_frame(raw, window_log)?;
     let mut reader = zstd::stream::read::Decoder::with_buffer(raw)?.single_frame();
     reader.window_log_max(window_log)?;
 
@@ -32,7 +31,7 @@ fn admitted_length(declared: u64, max_output: usize) -> io::Result<usize> {
     Ok(length)
 }
 
-fn validate_frame(raw: &[u8]) -> io::Result<()> {
+fn validate_frame(raw: &[u8], window_log: u32) -> io::Result<()> {
     if !raw.starts_with(&ZSTD_MAGIC) {
         return Err(invalid("expected one standard Zstandard frame"));
     }
@@ -41,7 +40,7 @@ fn validate_frame(raw: &[u8]) -> io::Result<()> {
     if size != raw.len() {
         return Err(invalid("trailing bytes or concatenated Zstandard frames"));
     }
-    Ok(())
+    validate_window(raw, window_log)
 }
 
 fn validate_window(raw: &[u8], window_log: u32) -> io::Result<()> {
