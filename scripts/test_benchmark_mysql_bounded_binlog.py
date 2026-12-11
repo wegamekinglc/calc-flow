@@ -106,7 +106,10 @@ class BoundedBenchmarkTest(unittest.TestCase):
             ]
             env = {**os.environ, "PROBE_TEST_PID_FILE": str(path)}
             try:
-                with subprocess.Popen(command, env=env, cwd=ROOT) as launcher:  # nosec B603
+                # The child runs fixed Python test code with local fixture paths.
+                with subprocess.Popen(  # nosec B603  # nosemgrep
+                    command, env=env, cwd=ROOT
+                ) as launcher:
                     pid = read_pid(path)
                     launcher.terminate()
                     self.assertEqual(launcher.wait(timeout=6), 128 + signal.SIGTERM)
