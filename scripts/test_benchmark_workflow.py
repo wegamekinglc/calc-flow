@@ -30,9 +30,8 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("  postgres-append:\n", suite)
-        job = suite.split("  postgres-append:\n", 1)[1].split(
-            "  postgres-batch:\n", 1
-        )[0]
+        append = suite.split("  postgres-append:\n", 1)[1]
+        job = append.split("  postgres-batch:\n", 1)[0]
         self.assertIn("needs: prepare", job)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
         self.assertIn("image: postgres:16", job)
