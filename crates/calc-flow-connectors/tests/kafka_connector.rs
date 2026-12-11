@@ -465,8 +465,13 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
     if !containers_enabled() {
         return;
     }
+    use rdkafka::admin::{NewTopic, TopicReplication};
+
     let bootstrap_servers = bootstrap();
-    let topic = "calc-flow-kafka-it";
+    let run = tempfile::tempdir().expect("unique test run");
+    let suffix = run.path().file_name().unwrap().to_str().unwrap();
+    let topic = format!("calc-flow-kafka-recovery-{suffix}");
+    let ledger_topic = format!("{topic}-ledger");
     let options = BTreeMap::from([
         (
             "bootstrap_servers".to_string(),
@@ -480,11 +485,8 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
     let sink_config = KafkaSinkConfig::from_options(&BTreeMap::from([
         ("bootstrap_servers".to_string(), json!(bootstrap_servers)),
         ("topic".to_string(), json!(topic)),
-        (
-            "ledger_topic".to_string(),
-            json!("calc-flow-kafka-it-ledger"),
-        ),
-        ("pipeline".to_string(), json!("kafka-it")),
+        ("ledger_topic".to_string(), json!(ledger_topic)),
+        ("pipeline".to_string(), json!(topic)),
         ("output".to_string(), json!("records")),
         ("format".to_string(), json!("json")),
     ]))
@@ -496,7 +498,15 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
         .expect("runtime");
 
     rt.block_on(async move {
-        provision_ledger(&bootstrap_servers, "calc-flow-kafka-it-ledger").await;
+        provision_topics(
+            &bootstrap_servers,
+            &[
+                NewTopic::new(&topic, 1, TopicReplication::Fixed(1)),
+                NewTopic::new(&ledger_topic, 1, TopicReplication::Fixed(1))
+                    .set("cleanup.policy", "compact"),
+            ],
+        )
+        .await;
 
         let batch = sample_batch();
         let mut sink =
@@ -650,14 +660,14 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
 
         let reader: BaseConsumer = rdkafka::ClientConfig::new()
             .set("bootstrap.servers", config.bootstrap_servers)
-            .set("group.id", "calc-flow-kafka-recovery-test")
+            .set("group.id", &topic)
             .set("enable.auto.commit", "false")
             .set("isolation.level", "read_committed")
             .create()
             .unwrap();
         let mut assignment = rdkafka::TopicPartitionList::new();
         assignment
-            .add_partition_offset(topic, 0, rdkafka::Offset::Beginning)
+            .add_partition_offset(&topic, 0, rdkafka::Offset::Beginning)
             .unwrap();
         reader.assign(&assignment).unwrap();
         for _ in 0..2 {
@@ -674,21 +684,28 @@ fn kafka_roundtrip_and_transactional_exactly_once() {
 }
 
 async fn provision_ledger(bootstrap_servers: &str, topic: &str) {
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::admin::{NewTopic, TopicReplication};
+
+    let ledger =
+        NewTopic::new(topic, 1, TopicReplication::Fixed(1)).set("cleanup.policy", "compact");
+    provision_topics(bootstrap_servers, &[ledger]).await;
+}
+
+async fn provision_topics(bootstrap_servers: &str, topics: &[rdkafka::admin::NewTopic<'_>]) {
+    use rdkafka::admin::{AdminClient, AdminOptions};
     use rdkafka::client::DefaultClientContext;
 
     let admin: AdminClient<DefaultClientContext> = rdkafka::config::ClientConfig::new()
         .set("bootstrap.servers", bootstrap_servers)
         .create()
         .expect("admin client");
-    let ledger =
-        NewTopic::new(topic, 1, TopicReplication::Fixed(1)).set("cleanup.policy", "compact");
-    admin
-        .create_topics(&[ledger], &AdminOptions::new())
+    for result in admin
+        .create_topics(topics, &AdminOptions::new())
         .await
-        .expect("ledger topic request")[0]
-        .as_ref()
-        .expect("ledger topic is created");
+        .expect("topic creation request")
+    {
+        result.expect("test topic is created");
+    }
 }
 
 async fn ready_batch_producer(
