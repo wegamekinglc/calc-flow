@@ -150,6 +150,20 @@ Use the same input binding with `Program.write_async` and a `parquet_sink` for
 direct publication with an operation receipt. Keep the output outside the
 input directory so publication leaves the source snapshot unchanged.
 
+## Group small streaming writes
+
+For a streaming Parquet sink with managed checkpoints, set `target_part_rows` or
+`target_part_bytes` in `sinks[].options` to group consecutive batches
+with the same schema into one part. The byte target accounts for retained
+Arrow buffers. A single batch above a configured target gets its own
+part. The row target defaults to 65,536 when only a byte target is set,
+and the byte target defaults to 64 MiB when only a row target is set.
+The sink accepts up to 1,000,000 target rows and 256 MiB per target part.
+
+Pending rows flush at each checkpoint boundary before the manifest is prepared.
+Publication and recovery still use the same epoch directory and part inventory.
+When the options are omitted, each accepted batch creates one part.
+
 ## Python example
 
 Run [15_file_source.py](../../../examples/15_file_source.py) for both source
