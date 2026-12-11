@@ -23,7 +23,7 @@ kafka = [
     "dep:sha2",
     "fixed-json",
 ]
-clickhouse = ["arrow/ipc", "dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
+clickhouse = ["dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
 http = [
     "dep:reqwest",
     "dep:tracing",
@@ -191,6 +191,10 @@ name = "24_mysql_sink"
 required-features = ["file", "mysql"]
 
 [[example]]
+name = "clickhouse_arrow_benchmark"
+required-features = ["clickhouse"]
+
+[[example]]
 name = "25_clickhouse_sink"
 required-features = ["file", "clickhouse"]
 
@@ -203,5 +207,5 @@ name = "native_ndjson_poc"
 required-features = ["websocket"]
 
 [[example]]
-name = "clickhouse_arrow_benchmark"
-required-features = ["clickhouse"]
+name = "stream_parquet_parts_benchmark"
+required-features = ["file"]
