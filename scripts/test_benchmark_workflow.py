@@ -533,6 +533,23 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
 
+    def test_mysql_snapshot_cut_runs_with_the_daily_mysql_service(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  batch-mysql:\n", 1)[1].split("  summary:\n", 1)[0]
+        for evidence in (
+            "image: mysql:8.4",
+            "FLUSH_TABLES, REPLICATION CLIENT",
+            "--example mysql_snapshot_cut_benchmark",
+            "-m benchmarks.connectors.mysql_snapshot_cut.run",
+            "--output target/mysql-benchmark/snapshot-cut",
+            "MySQL initial snapshot cut",
+            "target/mysql-benchmark/**/*.tsv",
+            "target/mysql-benchmark/**/*.arrow",
+        ):
+            self.assertIn(evidence, job)
+
     def test_batch_mysql_collect_runs_in_scheduled_benchmark_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"

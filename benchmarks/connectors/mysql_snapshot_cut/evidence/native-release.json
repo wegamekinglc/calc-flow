@@ -1,0 +1,283 @@
+{
+  "elapsed_wall_seconds": 1.5372842049982864,
+  "environment": {
+    "binary_sha256": "d80715055f9911d64a948112c57abb0ba759593018402d6f56e6bfaf401b06ab",
+    "git_sha": "a1db18058446ffc2b2dcc9a326477f840c10691d",
+    "host": {
+      "machine": "x86_64",
+      "node": "chengli-i9",
+      "processor": "",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "system": "Linux",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026"
+    },
+    "pyarrow": "24.0.0",
+    "python": "3.13.18",
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "source_sha256": {
+      "Cargo.lock": "166e74b0f0019cc69cc81eecdc9840c8f3b8ce778bdcf820a04d4fc7d3d5f226",
+      "benchmarks/connectors/batch_mysql/run.py": "09b2c673bbcafda0bc48aa9ae319ec76563e27e188930c543d623ad03fc2c15e",
+      "benchmarks/connectors/mysql_snapshot_cut/run.py": "9c576f07a1787b54a5e5e1201225960b9556d517f80ba6d1749598ade3767493",
+      "crates/calc-flow-connectors/Cargo.toml": "dad71643cd22df8be16c41b6fd5befcc8d86df9c06a04c384103bfbfbd116907",
+      "crates/calc-flow-connectors/examples/mysql_snapshot_cut_benchmark.rs": "64f466abcd74fabe39ee49eb74573f7711ea3c7a0a0a56d148bfe386bc4d4da9",
+      "crates/calc-flow-connectors/src/mysql/batch.rs": "ced94483d8156ed6bcadaf1834e9413ff53bb445083d5d00eab34b941a69b620",
+      "crates/calc-flow-connectors/src/mysql/config.rs": "178913cd40786b25021f8feec08ae829718921a95dd532a3781fc9853bcbcaca",
+      "crates/calc-flow-connectors/src/mysql/mod.rs": "8a1802327d1036ff253f4f06d086b83a7169717747fa7c9873077dabf2c4635c",
+      "crates/calc-flow-connectors/src/mysql/snapshot_cut.rs": "2fae311465980a0646d936c70ce4cd9ea2a6cdd4c3f7c651ed7ad78720105dda",
+      "crates/calc-flow-connectors/src/mysql/source.rs": "c7ed0a44de5a8668a3eb37d3fabae6a262815b20b0976a319275342242b6fe7f",
+      "crates/calc-flow-connectors/src/mysql/types.rs": "f2cf5ad476063495eec69b803e8f3b528395ee230c965399e107937c8985f926"
+    }
+  },
+  "medians": {
+    "cut_seconds": 0.0150020055,
+    "engine_cpu_seconds": 0.0,
+    "engine_peak_rss_bytes": 10504192.0,
+    "scan_seconds": 0.0035524635000000002,
+    "verified_drain_seconds": 0.08325667300960049
+  },
+  "mysql_client": "/home/wegamekinglc/.codex/worktrees/connector-batch-mysql/calc-flow/target/mysql-service/root/usr/bin/mysql  Ver 8.4.13-0ubuntu0.26.04.1 for Linux on x86_64 ((Ubuntu))",
+  "mysql_server": "8.4.13-0ubuntu0.26.04.1",
+  "parameters": {
+    "budget_seconds": 600,
+    "observer_cpus": [
+      12
+    ],
+    "rows": 4096,
+    "samples": 10,
+    "worker_cpu": "10"
+  },
+  "samples": [
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 345324
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.013124248,
+        "file": "binlog.000002",
+        "offset": 344711,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10407936,
+      "scan_seconds": 0.002788346,
+      "verified_drain_seconds": 0.08300919098837767,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 346550
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.014902478,
+        "file": "binlog.000002",
+        "offset": 345937,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10571776,
+      "scan_seconds": 0.004722142,
+      "verified_drain_seconds": 0.09155411800020374,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 347776
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.011875874,
+        "file": "binlog.000002",
+        "offset": 347163,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10608640,
+      "scan_seconds": 0.002945663,
+      "verified_drain_seconds": 0.07484894301160239,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 349002
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.01650549,
+        "file": "binlog.000002",
+        "offset": 348389,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10203136,
+      "scan_seconds": 0.00349637,
+      "verified_drain_seconds": 0.0838424550020136,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 350228
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.014747364,
+        "file": "binlog.000002",
+        "offset": 349615,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10518528,
+      "scan_seconds": 0.003608557,
+      "verified_drain_seconds": 0.07879539400164504,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 351454
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.018071636,
+        "file": "binlog.000002",
+        "offset": 350841,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10670080,
+      "scan_seconds": 0.00335034,
+      "verified_drain_seconds": 0.08317481500853319,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 352680
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.016587251,
+        "file": "binlog.000002",
+        "offset": 352067,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10305536,
+      "scan_seconds": 0.004425435,
+      "verified_drain_seconds": 0.08998190899728797,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 353906
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.013857889,
+        "file": "binlog.000002",
+        "offset": 353293,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10706944,
+      "scan_seconds": 0.003768765,
+      "verified_drain_seconds": 0.0833385310106678,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 355132
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.015101533,
+        "file": "binlog.000002",
+        "offset": 354519,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10489856,
+      "scan_seconds": 0.002912625,
+      "verified_drain_seconds": 0.08262895600637421,
+      "verified_rows": 4096
+    },
+    {
+      "after_commit": {
+        "file": "binlog.000002",
+        "offset": 356358
+      },
+      "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+      "cut": {
+        "cut_seconds": 0.015777036,
+        "file": "binlog.000002",
+        "offset": 355745,
+        "primary_key": [
+          "id"
+        ],
+        "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+      },
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 10407936,
+      "scan_seconds": 0.004690745,
+      "verified_drain_seconds": 0.09429752000141889,
+      "verified_rows": 4096
+    }
+  ],
+  "status": "complete",
+  "warmup": {
+    "after_commit": {
+      "file": "binlog.000002",
+      "offset": 344098
+    },
+    "arrow_sha256": "db6f46127505ce35f25f8627bdf02f85f72629e5d63891fc2b424672b5dde805",
+    "cut": {
+      "cut_seconds": 0.015748258,
+      "file": "binlog.000002",
+      "offset": 343485,
+      "primary_key": [
+        "id"
+      ],
+      "server_uuid": "ab1212a2-f5b5-11f1-a038-e40d36136f0a"
+    },
+    "engine_cpu_seconds": 0.0,
+    "engine_peak_rss_bytes": 10424320,
+    "scan_seconds": 0.003628715,
+    "verified_drain_seconds": 0.08992451000085566,
+    "verified_rows": 4096
+  }
+}

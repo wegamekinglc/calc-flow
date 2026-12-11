@@ -1,0 +1,16 @@
+{
+  "build_checkout": "a1db18058446ffc2b2dcc9a326477f840c10691d",
+  "worker_sha256": "d80715055f9911d64a948112c57abb0ba759593018402d6f56e6bfaf401b06ab",
+  "build_profile": {
+    "lto": false,
+    "codegen_units": 16
+  },
+  "incremental_build_seconds": 8.2,
+  "first_build_seconds": 266,
+  "service_cpus": [
+    14,
+    15
+  ],
+  "oracle_before_sha256": "f962c2fe311aab428666997be37eaac4b9cdbce4285ea99276ffd914aac1d520",
+  "oracle_after_sha256": "f75333c872a5358dcd9c413a3c79e5de8d64c440da63a2e88c6c462cb044ff7e"
+}

@@ -99,6 +99,8 @@ def coverage_commands(*, no_run: bool = False) -> tuple[tuple[str, ...], ...]:
             *connector,
             "--test",
             "mysql_connector",
+            "--test",
+            "mysql_snapshot_cut",
             "--",
             "--ignored",
             "--test-threads=1",

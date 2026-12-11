@@ -148,6 +148,7 @@ class RustCoverageRunnerTests(unittest.TestCase):
                 "postgresql_cdc",
                 "clickhouse_connector",
                 "mysql_connector",
+                "mysql_snapshot_cut",
             ],
         )
         for command in commands[4:8]:

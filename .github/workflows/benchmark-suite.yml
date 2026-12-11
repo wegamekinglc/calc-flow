@@ -631,7 +631,8 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           cargo build --release --locked -p calc-flow-connectors --no-default-features \
-            --features mysql --example batch_mysql_benchmark 2>&1 | tee target/mysql-benchmark/build.log
+            --features mysql --example batch_mysql_benchmark \
+            --example mysql_snapshot_cut_benchmark 2>&1 | tee target/mysql-benchmark/build.log
       - name: Measure finite MySQL collection with an independent oracle
         shell: bash
         run: |
@@ -653,6 +654,44 @@ jobs:
           drain = result["medians"]["verified_drain_seconds"] * 1000
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(f"## Batch MySQL connector\n\nVerified drain median {drain:.2f} ms.\n")
+          PY
+      - name: Grant snapshot reader and independent binlog observer privileges
+        env:
+          MYSQL_SERVICE_CONTAINER: ${{ job.services.mysql.id }}
+          MYSQL_PWD: calcflow-test
+        run: |
+          docker exec --env MYSQL_PWD -i "$MYSQL_SERVICE_CONTAINER" mysql --user=root <<'SQL'
+          CREATE USER 'snapshot_reader'@'%' IDENTIFIED BY 'calcflow-snapshot';
+          GRANT SELECT ON calcflow.* TO 'snapshot_reader'@'%';
+          GRANT FLUSH_TABLES, REPLICATION CLIENT ON *.* TO 'snapshot_reader'@'%';
+          GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'calcflow'@'%';
+          SQL
+      - name: Measure the MySQL initial snapshot cut and committed change boundary
+        shell: bash
+        env:
+          CALC_FLOW_MYSQL_SNAPSHOT_URL: mysql://snapshot_reader:calcflow-snapshot@127.0.0.1:3306/calcflow
+        run: |
+          taskset -c "$MYSQL_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.mysql_snapshot_cut.run \
+            --binary target/mysql-bench-build/release/examples/mysql_snapshot_cut_benchmark \
+            --output target/mysql-benchmark/snapshot-cut \
+            --cpu "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/snapshot-cut.log
+      - name: Publish the snapshot cut and verified drain medians
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("target/mysql-benchmark/snapshot-cut/results.json")
+          result = json.loads(path.read_text())
+          if result["status"] != "complete" or len(result["samples"]) != 10:
+              raise ValueError("MySQL snapshot cut benchmark is incomplete")
+          cut = result["medians"]["cut_seconds"] * 1000
+          drain = result["medians"]["verified_drain_seconds"] * 1000
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## MySQL initial snapshot cut\n\n")
+              summary.write(f"Cut median {cut:.2f} ms. Verified drain median {drain:.2f} ms.\n")
           PY
       - name: Retain the MySQL connector evidence
         if: always()
