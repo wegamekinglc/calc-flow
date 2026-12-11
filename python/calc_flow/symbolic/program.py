@@ -984,7 +984,7 @@ class Program:
             portability,
         )
 
-    def write_async(
+    def write_async(  # noqa: PLR0913 — preserve independent execution keywords
         self,
         sources: Mapping[str, ParquetSource],
         sinks: Mapping[str, ParquetSink],
@@ -1004,10 +1004,10 @@ class Program:
         from calc_flow.io import _write_parquet_async
 
         return _write_parquet_async(
-            self, sources, sinks, operation_id, runtime, options, portability
+            self, (sources, sinks), operation_id, runtime, (options, portability)
         )
 
-    def to_project(
+    def to_project(  # noqa: PLR0913 — preserve the stream export keywords
         self,
         runtime: Runtime | None = None,
         /,

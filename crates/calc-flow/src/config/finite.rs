@@ -75,64 +75,18 @@ impl BatchConnectorPlan {
         graph: &BatchExecutionPlan,
         registry: &ConnectorRegistrySnapshot,
     ) -> Result<Self> {
-        let (Some(source), 1, 1, RuntimeSpec::Batch(options)) = (
-            project.sources.first(),
-            project.sources.len(),
-            graph.external_outputs().len(),
-            &project.runtime,
-        ) else {
-            return Err(invalid(
-                "sources",
-                "finite execution needs one source and one output",
-            ));
-        };
-        if graph.external_inputs().len() != 1
-            || !project.data_sources.is_empty()
-            || !project.static_inputs.is_empty()
-        {
-            return Err(invalid(
-                "sources",
-                "finite execution needs one connector input",
-            ));
-        }
+        let (source, options) = plan_source(project, graph)?;
+        let (output, endpoint) = graph.external_outputs().first_key_value().unwrap();
         let input = graph
             .external_inputs()
             .get(&source.binding)
             .ok_or_else(|| invalid("sources[0].binding", "unknown input binding"))?;
-        let (output, endpoint) = graph.external_outputs().first_key_value().unwrap();
         let stages = query_stages(project, graph, &input.node_id, &endpoint.node_id)?;
-        let source_schema = Arc::new(Schema::new(
-            source
-                .schema
-                .iter()
-                .map(field_from_spec)
-                .collect::<Result<Vec<_>>>()?,
-        ));
-        let source_factory = registry.resolve_finite_source(&ConnectorIdentity::new(
-            &source.connector.provider,
-            &source.connector.name,
-            &source.connector.version,
-        )?)?;
-        let sink = project
-            .sinks
-            .first()
-            .map(|binding| -> Result<_> {
-                let identity = ConnectorIdentity::new(
-                    &binding.connector.provider,
-                    &binding.connector.name,
-                    &binding.connector.version,
-                )?;
-                Ok((binding.clone(), registry.resolve_finite_sink(&identity)?))
-            })
-            .transpose()?;
-        let value = serde_json::json!({
-            "graph": graph.fingerprint(),
-            "sources": project.sources,
-            "sinks": project.sinks,
-            "runtime": project.runtime,
-        });
+        let source_schema = binding_schema(source)?;
+        let source_factory = source_factory(source, registry)?;
+        let sink = sink_factory(project, registry)?;
         let plan = Self {
-            fingerprint: hex::encode(Sha256::digest(canonical_json(&value)?.as_bytes())),
+            fingerprint: plan_fingerprint(project, graph)?,
             stages,
             source: source.clone(),
             source_factory,
@@ -145,17 +99,23 @@ impl BatchConnectorPlan {
             timeout: Duration::from_secs(options.timeout_seconds),
             batch_size: project.graph.datafusion.batch_size,
         };
-        let empty = MemTable::try_new(Arc::clone(&plan.source_schema), vec![vec![]])
+        plan.validate_schema().map(|()| plan)
+    }
+
+    fn validate_schema(&self) -> Result<()> {
+        let empty = MemTable::try_new(Arc::clone(&self.source_schema), vec![vec![]])
             .map_err(|error| datafusion_error(None, error))?;
         // The only registered relation is an empty in-memory schema. Planning
         // the supported SELECT subset here performs no connector I/O.
-        plan.query(Arc::new(empty)).now_or_never().ok_or_else(|| {
-            invalid(
-                "graph.nodes",
-                "finite schema planning unexpectedly needed asynchronous work",
-            )
-        })??;
-        Ok(plan)
+        self.query(Arc::new(empty))
+            .now_or_never()
+            .ok_or_else(|| {
+                invalid(
+                    "graph.nodes",
+                    "finite schema planning unexpectedly needed asynchronous work",
+                )
+            })?
+            .map(|_| ())
     }
 
     /// Returns the physical output name.
@@ -180,6 +140,20 @@ impl BatchConnectorPlan {
         let expires = self.expires(&options);
         let (mut stream, _) = self.stream_until(options, expires).await?;
         let schema = stream.schema();
+        let mut batches = self.collect_bounded(&mut stream).await?;
+        if batches.is_empty() {
+            batches.push(RecordBatch::new_empty(schema));
+        }
+        Batch::table(
+            batches,
+            BatchMetadata::new(&self.output, 0, BTreeMap::new())?,
+        )
+    }
+
+    async fn collect_bounded(
+        &self,
+        stream: &mut SendableRecordBatchStream,
+    ) -> Result<Vec<RecordBatch>> {
         let mut rows = 0usize;
         let mut bytes = 0usize;
         let mut batches = Vec::new();
@@ -195,13 +169,7 @@ impl BatchConnectorPlan {
             }
             batches.push(batch);
         }
-        if batches.is_empty() {
-            batches.push(RecordBatch::new_empty(schema));
-        }
-        Batch::table(
-            batches,
-            BatchMetadata::new(&self.output, 0, BTreeMap::new())?,
-        )
+        Ok(batches)
     }
 
     /// Runs the plan and publishes the output using a caller-supplied operation ID.
@@ -336,31 +304,8 @@ impl BatchConnectorPlan {
             runtime,
         );
         for (index, stage) in self.stages.iter().enumerate() {
-            stage.check_schema(
-                stage.input_schema.as_deref(),
-                provider.schema().as_ref(),
-                "input_ports",
-            )?;
             let table = datafusion::common::TableReference::bare(stage.alias.clone());
-            session
-                .register_table(table.clone(), provider)
-                .map_err(|error| datafusion_error(Some(&stage.node), error))?;
-            let state = session.state();
-            validate_no_volatile_functions(&stage.node, stage.query.text(), &state)?;
-            let logical = state
-                .statement_to_plan(stage.query.statement())
-                .await
-                .map_err(|error| datafusion_error(Some(&stage.node), error))?;
-            validate_row_local(&logical, &stage.node, &table)?;
-            let frame = session
-                .execute_logical_plan(logical)
-                .await
-                .map_err(|error| datafusion_error(Some(&stage.node), error))?;
-            stage.check_schema(
-                stage.output_schema.as_deref(),
-                frame.schema().as_arrow(),
-                "output_ports",
-            )?;
+            let frame = stage.plan(&session, &table, provider).await?;
             if index + 1 == self.stages.len() {
                 return Ok(frame);
             }
@@ -377,6 +322,39 @@ impl BatchConnectorPlan {
 }
 
 impl QueryStage {
+    async fn plan(
+        &self,
+        session: &SessionContext,
+        table: &datafusion::common::TableReference,
+        provider: Arc<dyn TableProvider>,
+    ) -> Result<DataFrame> {
+        self.check_schema(
+            self.input_schema.as_deref(),
+            provider.schema().as_ref(),
+            "input_ports",
+        )?;
+        session
+            .register_table(table.clone(), provider)
+            .map_err(|error| datafusion_error(Some(&self.node), error))?;
+        let state = session.state();
+        validate_no_volatile_functions(&self.node, self.query.text(), &state)?;
+        let logical = state
+            .statement_to_plan(self.query.statement())
+            .await
+            .map_err(|error| datafusion_error(Some(&self.node), error))?;
+        validate_row_local(&logical, &self.node, table)?;
+        let frame = session
+            .execute_logical_plan(logical)
+            .await
+            .map_err(|error| datafusion_error(Some(&self.node), error))?;
+        self.check_schema(
+            self.output_schema.as_deref(),
+            frame.schema().as_arrow(),
+            "output_ports",
+        )?;
+        Ok(frame)
+    }
+
     fn check_schema(
         &self,
         expected: Option<&Schema>,
@@ -391,6 +369,131 @@ impl QueryStage {
         }
         Ok(())
     }
+}
+
+fn plan_fingerprint(project: &ProjectSpec, graph: &BatchExecutionPlan) -> Result<String> {
+    let value = serde_json::json!({
+        "graph": graph.fingerprint(),
+        "sources": project.sources,
+        "sinks": project.sinks,
+        "runtime": project.runtime,
+    });
+    Ok(hex::encode(Sha256::digest(
+        canonical_json(&value)?.as_bytes(),
+    )))
+}
+
+fn plan_source<'a>(
+    project: &'a ProjectSpec,
+    graph: &BatchExecutionPlan,
+) -> Result<(&'a ProjectSourceBinding, &'a super::RunOptions)> {
+    let (Some(source), 1, 1, RuntimeSpec::Batch(options)) = (
+        project.sources.first(),
+        project.sources.len(),
+        graph.external_outputs().len(),
+        &project.runtime,
+    ) else {
+        return Err(invalid(
+            "sources",
+            "finite execution needs one source and one output",
+        ));
+    };
+    if graph.external_inputs().len() != 1
+        || !project.data_sources.is_empty()
+        || !project.static_inputs.is_empty()
+    {
+        return Err(invalid(
+            "sources",
+            "finite execution needs one connector input",
+        ));
+    }
+    Ok((source, options))
+}
+
+fn binding_schema(source: &ProjectSourceBinding) -> Result<SchemaRef> {
+    Ok(Arc::new(Schema::new(
+        source
+            .schema
+            .iter()
+            .map(field_from_spec)
+            .collect::<Result<Vec<_>>>()?,
+    )))
+}
+
+fn source_factory(
+    source: &ProjectSourceBinding,
+    registry: &ConnectorRegistrySnapshot,
+) -> Result<Arc<dyn FiniteSourceFactory>> {
+    registry.resolve_finite_source(&ConnectorIdentity::new(
+        &source.connector.provider,
+        &source.connector.name,
+        &source.connector.version,
+    )?)
+}
+
+fn sink_factory(
+    project: &ProjectSpec,
+    registry: &ConnectorRegistrySnapshot,
+) -> Result<Option<(ProjectSinkBinding, Arc<dyn FiniteSinkFactory>)>> {
+    project
+        .sinks
+        .first()
+        .map(|binding| -> Result<_> {
+            let identity = ConnectorIdentity::new(
+                &binding.connector.provider,
+                &binding.connector.name,
+                &binding.connector.version,
+            )?;
+            Ok((binding.clone(), registry.resolve_finite_sink(&identity)?))
+        })
+        .transpose()
+}
+
+fn stage_query<'a>(operator: &'a OperatorSpec, field: &str) -> Result<(&'a str, ValidatedQuery)> {
+    let (alias, query) = match operator {
+        OperatorSpec::Expression {
+            expression,
+            select,
+            filter,
+            udfs,
+        } if udfs.is_empty() => (
+            "input",
+            expression_query(
+                (!expression.trim().is_empty()).then_some(expression.as_str()),
+                select,
+                filter.as_deref(),
+            )?,
+        ),
+        OperatorSpec::Sql {
+            query,
+            aliases,
+            udfs,
+            ..
+        } if aliases.len() == 1 && udfs.is_empty() => {
+            (aliases[0].as_str(), parse_select_query(query)?)
+        }
+        _ => {
+            return Err(invalid(
+                field,
+                "finite connector execution supports only row-local expression and SQL nodes",
+            ));
+        }
+    };
+    validate_single_select(&query, field).map(|()| (alias, query))
+}
+
+fn validate_single_select(query: &ValidatedQuery, field: &str) -> Result<()> {
+    if query.sql_statement().is_none_or(|statement| {
+        statement
+            .visit(&mut FiniteSelect { saw_query: false })
+            .is_break()
+    }) {
+        return Err(invalid(
+            field,
+            "finite connector execution requires a single SELECT over its input",
+        ));
+    }
+    Ok(())
 }
 
 fn query_stages(
@@ -410,45 +513,7 @@ fn query_stages(
             .find(|(_, node)| node.id == current)
             .ok_or_else(|| invalid("graph.nodes", "unrecognized node in finite execution"))?;
         let field = format!("graph.nodes[{index}].operator");
-        let (alias, query) = match &node.operator {
-            OperatorSpec::Expression {
-                expression,
-                select,
-                filter,
-                udfs,
-            } if udfs.is_empty() => (
-                "input",
-                expression_query(
-                    (!expression.trim().is_empty()).then_some(expression.as_str()),
-                    select,
-                    filter.as_deref(),
-                )?,
-            ),
-            OperatorSpec::Sql {
-                query,
-                aliases,
-                udfs,
-                ..
-            } if aliases.len() == 1 && udfs.is_empty() => {
-                (aliases[0].as_str(), parse_select_query(query)?)
-            }
-            _ => {
-                return Err(invalid(
-                    &field,
-                    "finite connector execution supports only row-local expression and SQL nodes",
-                ));
-            }
-        };
-        if query.sql_statement().is_none_or(|statement| {
-            statement
-                .visit(&mut FiniteSelect { saw_query: false })
-                .is_break()
-        }) {
-            return Err(invalid(
-                &field,
-                "finite connector execution requires a single SELECT over its input",
-            ));
-        }
+        let (alias, query) = stage_query(&node.operator, &field)?;
         let compiled = graph
             .nodes
             .iter()

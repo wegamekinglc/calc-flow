@@ -266,6 +266,10 @@ pub(super) fn validate_batch_connector_bindings(
             ));
         }
     }
+    validate_batch_connector_sinks(project, issues);
+}
+
+fn validate_batch_connector_sinks(project: &ProjectSpec, issues: &mut Vec<ValidationIssue>) {
     let mut outputs = BTreeSet::new();
     for (index, sink) in project.sinks.iter().enumerate() {
         let base = format!("sinks[{index}]");

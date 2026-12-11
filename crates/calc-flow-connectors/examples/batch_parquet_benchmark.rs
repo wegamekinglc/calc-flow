@@ -133,20 +133,27 @@ fn connectors(arm: &str) -> BenchResult<ConnectorRegistrySnapshot> {
     let native = registry.snapshot();
     match arm {
         "candidate" | "exit-after-publication" | "verify" => Ok(native),
-        "baseline" => {
-            let identity =
-                ConnectorIdentity::new("calc-flow-connectors", "file", FILE_CONNECTOR_VERSION)?;
-            let mut control = ConnectorRegistry::new();
-            control
-                .register_format(native.resolve_format(&FormatIdentity::new("parquet", "1")?)?)?;
-            control.register_finite_source(Arc::new(UnprunedFactory(
-                native.resolve_finite_source(&identity)?,
-            )))?;
-            control.register_finite_sink(native.resolve_finite_sink(&identity)?)?;
-            Ok(control.snapshot())
-        }
+        "baseline" => without_pushdown(&native),
         _ => Err("expected baseline, candidate, exit-after-publication, or verify".into()),
     }
+}
+
+fn test_connector_identity() -> Result<ConnectorIdentity> {
+    ConnectorIdentity::new("calc-flow-connectors", "file", FILE_CONNECTOR_VERSION)
+}
+
+fn without_pushdown(native: &ConnectorRegistrySnapshot) -> BenchResult<ConnectorRegistrySnapshot> {
+    let identity = test_connector_identity()?;
+    let mut control = ConnectorRegistry::new();
+    add_format(&mut control, native)?;
+    let source = native.resolve_finite_source(&identity)?;
+    control.register_finite_source(Arc::new(UnprunedFactory(source)))?;
+    control.register_finite_sink(native.resolve_finite_sink(&identity)?)?;
+    Ok(control.snapshot())
+}
+
+fn add_format(control: &mut ConnectorRegistry, native: &ConnectorRegistrySnapshot) -> Result<()> {
+    control.register_format(native.resolve_format(&FormatIdentity::new("parquet", "1")?)?)
 }
 
 fn read_chars() -> BenchResult<u64> {
@@ -160,16 +167,21 @@ fn read_chars() -> BenchResult<u64> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> BenchResult<()> {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args-os
+    // These arguments select the benchmark arm, fixture, and result paths.
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep
     let [arm, input, target, low, high] = arguments.as_slice() else {
         return Err("usage: batch_parquet_benchmark <arm> <input> <target> <low> <high>".into());
     };
-    let project = serde_json::from_value(project(
+    let document = project(
         Path::new(input),
         Path::new(target),
         low.parse()?,
         high.parse()?,
-    ))?;
+    );
+    execute(arm, serde_json::from_value(document)?).await
+}
+
+async fn execute(arm: &str, project: calc_flow::ProjectSpec) -> BenchResult<()> {
     let registry = connectors(arm)?;
     let initial_reads = read_chars()?;
     let started = Instant::now();
@@ -180,17 +192,7 @@ async fn main() -> BenchResult<()> {
         &registry,
     )?;
     let compiled = started.elapsed();
-    let operation_id = "batch-parquet-benchmark";
-    let receipt = if arm == "verify" {
-        plan.verify(operation_id).await?
-    } else {
-        plan.write(operation_id, ExecutionOptions::default())
-            .await?
-    };
-    if arm == "exit-after-publication" {
-        // Simulate losing the process before the caller receives its receipt.
-        std::process::exit(73);
-    }
+    let receipt = run_arm(arm, &plan).await?;
     let elapsed = started.elapsed();
     let report = json!({
         "rows": receipt.rows,
@@ -205,4 +207,22 @@ async fn main() -> BenchResult<()> {
     });
     println!("{report}");
     Ok(())
+}
+
+async fn run_arm(
+    arm: &str,
+    plan: &calc_flow::BatchConnectorPlan,
+) -> BenchResult<calc_flow::FiniteWriteReceipt> {
+    let operation_id = "batch-parquet-benchmark";
+    if arm == "verify" {
+        return Ok(plan.verify(operation_id).await?);
+    }
+    let receipt = plan
+        .write(operation_id, ExecutionOptions::default())
+        .await?;
+    if arm == "exit-after-publication" {
+        // Simulate losing the process before the caller receives its receipt.
+        std::process::exit(73);
+    }
+    Ok(receipt)
 }

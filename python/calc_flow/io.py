@@ -119,19 +119,13 @@ def _connector_binding(
     }
 
 
-def _bound_document(
+def _validate_bindings(
     program: Program,
-    runtime: Runtime,
     sources: Mapping[str, ParquetSource],
     sinks: Mapping[str, ParquetSink] | None,
-    *,
-    datafusion: DataFusionConfig | None = None,
-) -> tuple[dict[str, object], dict[str, str]]:
+):
     from calc_flow.compute import _check_input_names, _input_kind
-    from calc_flow.symbolic.analyzer import _schema_fields
     from calc_flow.symbolic.expr import TableExpr
-    from calc_flow.symbolic.lower import lower_program_document
-    from calc_flow.symbolic.lower.bindings import _BatchBindings
     from calc_flow.symbolic.program import _node_name
 
     expected = {_node_name(value._node): value for value in program.inputs}
@@ -148,6 +142,38 @@ def _bound_document(
         for name, sink in sinks.items():
             if not isinstance(sink, ParquetSink):
                 raise TypeError(f"sinks.{name}: expected a Parquet sink")
+    return expected
+
+
+def _sink_bindings(
+    sinks: Mapping[str, ParquetSink] | None, output_names: Mapping[str, str]
+) -> list[dict[str, object]]:
+    if sinks is None:
+        return []
+    sink_bindings = []
+    for name, sink in sorted(sinks.items()):
+        if name not in output_names:
+            raise ValueError(f"sinks.{name}: expected a physical table output")
+        binding = _connector_binding(sink, output_names[name])
+        binding["delivery"] = "best_effort"
+        sink_bindings.append(binding)
+
+    return sink_bindings
+
+
+def _bound_document(
+    program: Program,
+    runtime: Runtime,
+    sources: Mapping[str, ParquetSource],
+    sinks: Mapping[str, ParquetSink] | None,
+    *,
+    datafusion: DataFusionConfig | None = None,
+) -> tuple[dict[str, object], dict[str, str]]:
+    from calc_flow.symbolic.analyzer import _schema_fields
+    from calc_flow.symbolic.lower import lower_program_document
+    from calc_flow.symbolic.lower.bindings import _BatchBindings
+
+    expected = _validate_bindings(program, sources, sinks)
 
     bindings = _BatchBindings()
     document = lower_program_document(
@@ -166,15 +192,6 @@ def _bound_document(
         ]
         source_bindings.append(binding)
 
-    sink_bindings = []
-    if sinks is not None:
-        for name, sink in sorted(sinks.items()):
-            if name not in output_names:
-                raise ValueError(f"sinks.{name}: expected a physical table output")
-            binding = _connector_binding(sink, output_names[name])
-            binding["delivery"] = "best_effort"
-            sink_bindings.append(binding)
-
     claimed = {entry["binding"] for entry in source_bindings}
     document["data_sources"] = [
         entry
@@ -182,7 +199,7 @@ def _bound_document(
         if entry["input"] not in claimed
     ]
     document["sources"] = source_bindings
-    document["sinks"] = sink_bindings
+    document["sinks"] = _sink_bindings(sinks, output_names)
     return document, output_names
 
 
@@ -191,12 +208,12 @@ def _compile_program(
     runtime: Runtime,
     sources: Mapping[str, ParquetSource],
     sinks: Mapping[str, ParquetSink] | None,
-    datafusion: DataFusionConfig | None,
-    portability: PortabilityRequest | None,
+    planning: tuple[DataFusionConfig | None, PortabilityRequest | None],
 ) -> tuple[BatchConnectorPlan, dict[str, str]]:
     from calc_flow.pipeline import _canonical
     from calc_flow.symbolic.query_analysis import _gate
 
+    datafusion, portability = planning
     with runtime._registration_lock:
         _gate(program, runtime, portability)
         project, outputs = _bound_document(
@@ -223,7 +240,12 @@ def _collect_parquet_async(
 
     async def collect() -> dict[str, pa.Table]:
         plan, outputs = await _run_blocking_compile(
-            _compile_program, program, selected, captured, None, datafusion, portability
+            _compile_program,
+            program,
+            selected,
+            captured,
+            None,
+            (datafusion, portability),
         )
         result = await plan.collect_async(options=execution)
         return {logical: result[physical] for logical, physical in outputs.items()}
@@ -233,18 +255,16 @@ def _collect_parquet_async(
 
 def _write_parquet_async(
     program: Program,
-    sources: Mapping[str, ParquetSource],
-    sinks: Mapping[str, ParquetSink],
+    bindings: tuple[Mapping[str, ParquetSource], Mapping[str, ParquetSink]],
     operation_id: str,
     runtime: Runtime | None,
-    options: ExecutionOptions | RunOptions | None,
-    portability: PortabilityRequest | None,
+    run_options: tuple[ExecutionOptions | RunOptions | None, PortabilityRequest | None],
 ) -> Awaitable[dict[str, object]]:
     from calc_flow.compute import _collect_options, _run_blocking_compile
     from calc_flow.symbolic.program import _selected_runtime
 
-    captured_sources = dict(sources)
-    captured_sinks = dict(sinks)
+    captured_sources, captured_sinks = (dict(mapping) for mapping in bindings)
+    options, portability = run_options
     selected = _selected_runtime(runtime)
     execution, datafusion, portability = _collect_options(
         options, portability, "write_async"
@@ -257,8 +277,7 @@ def _write_parquet_async(
             selected,
             captured_sources,
             captured_sinks,
-            datafusion,
-            portability,
+            (datafusion, portability),
         )
         receipt = await plan.write_async(operation_id, options=execution)
         logical = next(

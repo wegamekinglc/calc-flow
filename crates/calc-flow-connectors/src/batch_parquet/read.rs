@@ -173,8 +173,13 @@ fn snapshot_paths(path: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
             "input must be a regular file or directory",
         ));
     }
+    let files = directory_files(&root)?;
+    Ok((root, files))
+}
+
+fn directory_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(&root)? {
+    for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let file = entry.path();
         if !entry.file_type()?.is_file() {
@@ -198,7 +203,7 @@ fn snapshot_paths(path: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
         }
     }
     files.sort();
-    Ok((root, files))
+    Ok(files)
 }
 
 pub(super) fn source_identity(binding: &ProjectSourceBinding) -> Result<(PathBuf, String)> {
@@ -490,28 +495,29 @@ impl Predicate {
     fn excludes(self, row_group: &RowGroupMetaData) -> bool {
         // Only the flat signed Int64 mapping is admitted. Logical conversions
         // and truncated statistics cannot prove a row group irrelevant.
-        let Some(Statistics::Int64(stats)) = row_group
-            .columns()
-            .get(self.column)
-            .and_then(parquet::file::metadata::ColumnChunkMetaData::statistics)
-        else {
+        let Some((min, max)) = exact_bounds(row_group, self.column) else {
             return false;
         };
-        let (Some(min), Some(max)) = (stats.min_opt(), stats.max_opt()) else {
-            return false;
-        };
-        if !stats.min_is_exact() || !stats.max_is_exact() || min > max {
-            return false;
-        }
         match self.operator {
-            Operator::Eq => self.value < *min || self.value > *max,
-            Operator::Gt => self.value >= *max,
-            Operator::GtEq => self.value > *max,
-            Operator::Lt => self.value <= *min,
-            Operator::LtEq => self.value < *min,
+            Operator::Eq => self.value < min || self.value > max,
+            Operator::Gt => self.value >= max,
+            Operator::GtEq => self.value > max,
+            Operator::Lt => self.value <= min,
+            Operator::LtEq => self.value < min,
             _ => false,
         }
     }
+}
+
+fn exact_bounds(row_group: &RowGroupMetaData, column: usize) -> Option<(i64, i64)> {
+    let Statistics::Int64(stats) = row_group.columns().get(column)?.statistics()? else {
+        return None;
+    };
+    stats
+        .min_opt()
+        .copied()
+        .zip(stats.max_opt().copied())
+        .filter(|(min, max)| stats.min_is_exact() && stats.max_is_exact() && min <= max)
 }
 
 #[derive(Clone, Debug)]
@@ -561,6 +567,24 @@ impl ParquetPartition {
         file: &FrozenFile,
         sender: &tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
     ) -> Result<()> {
+        let batches = self.open_file(file)?;
+        for batch in batches {
+            let batch = batch.map_err(|error| failure("read", error))?;
+            let batch = self.remap_batch(&batch)?;
+            if sender.blocking_send(Ok(batch)).is_err() {
+                return Ok(());
+            }
+        }
+        if FileStamp::at(&file.path).map_err(|error| failure("read", error))? != file.stamp {
+            return Err(failure("read", "Parquet input changed during the run"));
+        }
+        Ok(())
+    }
+
+    fn open_file(
+        &self,
+        file: &FrozenFile,
+    ) -> Result<parquet::arrow::arrow_reader::ParquetRecordBatchReader> {
         let input =
             open_unchanged(&file.path, &file.stamp).map_err(|error| failure("read", error))?;
         let metadata = file.metadata.metadata();
@@ -583,41 +607,32 @@ impl ParquetPartition {
         };
         let projection =
             ProjectionMask::roots(file.metadata.parquet_schema(), self.columns.iter().copied());
-        let batches =
-            ParquetRecordBatchReaderBuilder::new_with_metadata(reader, file.metadata.clone())
-                .with_batch_size(self.batch_rows)
-                .with_projection(projection)
-                .with_row_groups(row_groups)
-                .build()
-                .map_err(|error| failure("read", error))?;
-        for batch in batches {
-            let batch = batch.map_err(|error| failure("read", error))?;
-            if batch.get_array_memory_size() > self.batch_bytes {
-                return Err(failure(
-                    "read",
-                    "decoded Parquet batch exceeds max_batch_bytes",
-                ));
-            }
-            let arrays = self
-                .remap
-                .iter()
-                .map(|index| Arc::clone(batch.column(*index)))
-                .collect();
-            let batch = RecordBatch::try_new_with_options(
-                Arc::clone(&self.schema),
-                arrays,
-                &arrow::record_batch::RecordBatchOptions::new()
-                    .with_row_count(Some(batch.num_rows())),
-            )
-            .map_err(|error| failure("read", error))?;
-            if sender.blocking_send(Ok(batch)).is_err() {
-                return Ok(());
-            }
+        ParquetRecordBatchReaderBuilder::new_with_metadata(reader, file.metadata.clone())
+            .with_batch_size(self.batch_rows)
+            .with_projection(projection)
+            .with_row_groups(row_groups)
+            .build()
+            .map_err(|error| failure("read", error))
+    }
+
+    fn remap_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        if batch.get_array_memory_size() > self.batch_bytes {
+            return Err(failure(
+                "read",
+                "decoded Parquet batch exceeds max_batch_bytes",
+            ));
         }
-        if FileStamp::at(&file.path).map_err(|error| failure("read", error))? != file.stamp {
-            return Err(failure("read", "Parquet input changed during the run"));
-        }
-        Ok(())
+        let arrays = self
+            .remap
+            .iter()
+            .map(|index| Arc::clone(batch.column(*index)))
+            .collect();
+        RecordBatch::try_new_with_options(
+            Arc::clone(&self.schema),
+            arrays,
+            &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(|error| failure("read", error))
     }
 
     fn check_group(&self, index: usize, group: &RowGroupMetaData) -> Result<usize> {

@@ -123,29 +123,7 @@ impl FiniteSinkFactory for ParquetSinkFactory {
         if opened.await.is_err() {
             return task.await.map_err(|error| failure("write", error))?;
         }
-        let mut read_result = Ok(());
-        loop {
-            let next = tokio::select! {
-                () = send.closed() => break,
-                next = stream.next() => next,
-            };
-            match next {
-                Some(Ok(batch)) => {
-                    if send.send(Input::Batch(batch)).await.is_err() {
-                        break;
-                    }
-                }
-                Some(Err(error)) => {
-                    read_result = Err(failure("read", error));
-                    break;
-                }
-                None => {
-                    let _ = send.send(Input::End).await;
-                    break;
-                }
-            }
-        }
-        drop(send);
+        let read_result = forward_stream(&mut stream, send).await;
         let receipt = task.await.map_err(|error| failure("write", error))?;
         read_result?;
         receipt
@@ -169,6 +147,33 @@ impl FiniteSinkFactory for ParquetSinkFactory {
         .await
         .map_err(|error| failure("verify", error))?
     }
+}
+
+async fn forward_stream(
+    stream: &mut SendableRecordBatchStream,
+    send: mpsc::Sender<Input>,
+) -> Result<()> {
+    loop {
+        let next = tokio::select! {
+            () = send.closed() => break,
+            next = stream.next() => next,
+        };
+        match next {
+            Some(Ok(batch)) => {
+                if send.send(Input::Batch(batch)).await.is_err() {
+                    break;
+                }
+            }
+            Some(Err(error)) => {
+                return Err(failure("read", error));
+            }
+            None => {
+                let _ = send.send(Input::End).await;
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_operation_id(value: &str) -> Result<()> {
@@ -209,9 +214,47 @@ struct Publication {
 impl WriteRequest {
     fn run(
         self,
-        mut receive: Receiver<Input>,
+        receive: Receiver<Input>,
         ready: oneshot::Sender<()>,
     ) -> Result<FiniteWriteReceipt> {
+        let (target, parent, source_identity) = self.prepare()?;
+        let temporary = tempfile::Builder::new()
+            .prefix(".calc-flow-parquet-")
+            .tempfile_in(&parent)
+            .map_err(|error| failure("open", error))?;
+        let mut writer = self.writer(&temporary)?;
+        let (rows, content_digest) = self.consume(&mut writer, receive, ready)?;
+        self.check_source(&source_identity)?;
+        for (key, value) in [
+            (OPERATION, &self.operation),
+            (PLAN, &self.plan),
+            (SOURCE, &source_identity),
+            (CONTENT, &content_digest),
+        ] {
+            writer.append_key_value_metadata(KeyValue::new(key.to_owned(), value.clone()));
+        }
+        let bytes = self.seal(writer, &temporary)?;
+        self.publish(
+            temporary,
+            &parent,
+            Publication {
+                path: target,
+                source_identity,
+                content_digest,
+                rows,
+                bytes,
+            },
+        )
+    }
+
+    fn check_source(&self, expected_identity: &str) -> Result<()> {
+        if expected_identity != source_identity(&self.source)?.1 {
+            return Err(failure("write", "Parquet input changed during the run"));
+        }
+        Ok(())
+    }
+
+    fn prepare(&self) -> Result<(PathBuf, PathBuf, String)> {
         self.check_cancelled()?;
         let (target, parent) = resolve_target(&self.options.path)?;
         let (source_path, source_identity) = source_identity(&self.source)?;
@@ -228,11 +271,15 @@ impl WriteRequest {
             ));
         }
         reject_other_operation(&target, &self.operation, &self.plan, &source_identity)?;
-        let temporary = tempfile::Builder::new()
-            .prefix(".calc-flow-parquet-")
-            .tempfile_in(&parent)
-            .map_err(|error| failure("open", error))?;
-        let mut writer = self.writer(&temporary)?;
+        Ok((target, parent, source_identity))
+    }
+
+    fn consume(
+        &self,
+        writer: &mut ArrowWriter<File>,
+        mut receive: Receiver<Input>,
+        ready: oneshot::Sender<()>,
+    ) -> Result<(u64, String)> {
         let mut digest = ContentDigest::new(&self.schema)?;
         let max_groups = max_metadata_groups(&self.schema);
         if ready.send(()).is_err() {
@@ -242,24 +289,16 @@ impl WriteRequest {
             self.check_cancelled()?;
             match receive.blocking_recv() {
                 Some(Input::Batch(batch)) => {
-                    self.write_batch(&mut writer, &mut digest, &batch, max_groups)?;
+                    self.write_batch(writer, &mut digest, &batch, max_groups)?;
                 }
                 Some(Input::End) => break,
                 None => return Err(failure("write", "input stopped before completion")),
             }
         }
-        if source_identity != super::read::source_identity(&self.source)?.1 {
-            return Err(failure("write", "Parquet input changed during the run"));
-        }
-        let (rows, content_digest) = digest.finish();
-        for (key, value) in [
-            (OPERATION, &self.operation),
-            (PLAN, &self.plan),
-            (SOURCE, &source_identity),
-            (CONTENT, &content_digest),
-        ] {
-            writer.append_key_value_metadata(KeyValue::new(key.to_owned(), value.clone()));
-        }
+        Ok(digest.finish())
+    }
+
+    fn seal(&self, writer: ArrowWriter<File>, temporary: &NamedTempFile) -> Result<u64> {
         self.check_cancelled()?;
         let metadata = writer.close().map_err(|error| failure("write", error))?;
         if metadata.memory_size() > DEFAULT_BATCH_BYTES {
@@ -279,17 +318,7 @@ impl WriteRequest {
             .map_err(|error| failure("write", error))?
             .len();
         self.check_cancelled()?;
-        self.publish(
-            temporary,
-            &parent,
-            Publication {
-                path: target,
-                source_identity,
-                content_digest,
-                rows,
-                bytes,
-            },
-        )
+        Ok(bytes)
     }
 
     fn writer(&self, temporary: &NamedTempFile) -> Result<ArrowWriter<File>> {
@@ -375,26 +404,7 @@ impl WriteRequest {
                 publication.bytes
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let existing = existing_commit(&publication.path)?;
-                if existing.operation != self.operation
-                    || existing.plan != self.plan
-                    || existing.source != publication.source_identity
-                    || existing.digest != publication.content_digest
-                    || existing.rows != publication.rows
-                {
-                    return Err(failure(
-                        "commit",
-                        "conflict: existing output differs from this operation",
-                    ));
-                }
-                verify_publication(
-                    &self.options,
-                    &self.operation,
-                    &self.plan,
-                    self.binding.clone(),
-                )?;
-                sync_directory(parent)?;
-                existing.bytes
+                self.recover_collision(parent, &publication)?
             }
             Err(error) => return Err(failure("commit", error.error)),
         };
@@ -406,6 +416,23 @@ impl WriteRequest {
             bytes,
             content_digest: publication.content_digest,
         })
+    }
+    fn recover_collision(&self, parent: &Path, publication: &Publication) -> Result<u64> {
+        let existing = existing_commit(&publication.path)?;
+        if !existing.matches_publication(self, publication) {
+            return Err(failure(
+                "commit",
+                "conflict: existing output differs from this operation",
+            ));
+        }
+        verify_publication(
+            &self.options,
+            &self.operation,
+            &self.plan,
+            self.binding.clone(),
+        )?;
+        sync_directory(parent)?;
+        Ok(existing.bytes)
     }
 }
 
@@ -458,6 +485,35 @@ fn publication_reader(
 }
 
 impl ExistingCommit {
+    fn check_contents(&self, rows: u64, digest: &str) -> Result<()> {
+        if rows != self.rows || digest != self.digest {
+            return Err(failure(
+                "verify",
+                "published Parquet does not match the recorded contents",
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches_publication(&self, request: &WriteRequest, publication: &Publication) -> bool {
+        self.operation == request.operation
+            && self.plan == request.plan
+            && self.source == publication.source_identity
+            && self.digest == publication.content_digest
+            && self.rows == publication.rows
+    }
+
+    fn at(
+        path: &Path,
+        reader: &ParquetRecordBatchReaderBuilder<super::read::BoundedReader>,
+        phase: &str,
+    ) -> Result<Self> {
+        let bytes = std::fs::metadata(path)
+            .map_err(|error| failure(phase, error))?
+            .len();
+        Self::read(reader, bytes)
+    }
+
     fn read(
         reader: &ParquetRecordBatchReaderBuilder<super::read::BoundedReader>,
         bytes: u64,
@@ -499,10 +555,7 @@ impl ExistingCommit {
 
 fn existing_commit(path: &Path) -> Result<ExistingCommit> {
     let reader = publication_reader(path, DEFAULT_BATCH_BYTES)?;
-    let bytes = std::fs::metadata(path)
-        .map_err(|error| failure("commit", error))?
-        .len();
-    ExistingCommit::read(&reader, bytes)
+    ExistingCommit::at(path, &reader, "commit")
 }
 
 fn reject_other_operation(path: &Path, operation: &str, plan: &str, source: &str) -> Result<()> {
@@ -529,22 +582,39 @@ fn verify_publication(
     let (target, _) = resolve_target(&options.path)?;
     let verify_bytes = options.row_group_bytes.max(DEFAULT_BATCH_BYTES);
     let reader = publication_reader(&target, verify_bytes)?;
-    let bytes = std::fs::metadata(&target)
-        .map_err(|error| failure("verify", error))?
-        .len();
-    let existing = ExistingCommit::read(&reader, bytes)?;
+    let existing = ExistingCommit::at(&target, &reader, "verify")?;
     if existing.operation != operation || existing.plan != plan {
         return Err(failure(
             "verify",
             "conflict: target belongs to a different operation or plan",
         ));
     }
-    let schema = reader.schema();
+    let (rows, content_digest) = publication_digest(reader, options, verify_bytes)?;
+    existing.check_contents(rows, &content_digest)?;
+    Ok(FiniteWriteReceipt {
+        operation_id: existing.operation,
+        binding,
+        target: target.to_string_lossy().into_owned(),
+        rows,
+        bytes: existing.bytes,
+        content_digest,
+    })
+}
+
+fn clean_publication_schema(schema: &Schema) -> SchemaRef {
     let mut metadata = schema.metadata().clone();
     for key in [OPERATION, PLAN, SOURCE, CONTENT] {
         metadata.remove(key);
     }
-    let clean = Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata));
+    Arc::new(Schema::new_with_metadata(schema.fields().clone(), metadata))
+}
+
+fn publication_digest(
+    reader: ParquetRecordBatchReaderBuilder<super::read::BoundedReader>,
+    options: &SinkOptions,
+    verify_bytes: usize,
+) -> Result<(u64, String)> {
+    let clean = clean_publication_schema(reader.schema());
     check_group_bytes(reader.metadata().row_groups(), verify_bytes)?;
     let mut digest = ContentDigest::new(&clean)?;
     let batches = reader
@@ -561,21 +631,7 @@ fn verify_publication(
         }
         digest.append(&batch)?;
     }
-    let (rows, content_digest) = digest.finish();
-    if rows != existing.rows || content_digest != existing.digest {
-        return Err(failure(
-            "verify",
-            "published Parquet does not match the recorded contents",
-        ));
-    }
-    Ok(FiniteWriteReceipt {
-        operation_id: existing.operation,
-        binding,
-        target: target.to_string_lossy().into_owned(),
-        rows,
-        bytes: existing.bytes,
-        content_digest,
-    })
+    Ok(digest.finish())
 }
 
 struct ContentDigest {
