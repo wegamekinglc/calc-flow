@@ -208,3 +208,7 @@ required-features = ["websocket"]
 [[example]]
 name = "batch_parquet_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "stream_parquet_parts_benchmark"
+required-features = ["file"]
