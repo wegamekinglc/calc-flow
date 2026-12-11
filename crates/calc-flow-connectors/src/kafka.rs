@@ -2217,7 +2217,12 @@ impl KafkaSourceFactory {
         let config = KafkaSourceConfig::parse_options(options)?;
         let fixed_json_schema = parse_fixed_json_schema(options, &config)?;
         let ready_batching = if limit > 1 {
-            Some(ReadyBatching::new(&config, options, limit)?)
+            Some(ReadyBatching::new(
+                &config,
+                options,
+                limit,
+                fixed_json_schema.as_ref(),
+            )?)
         } else {
             None
         };

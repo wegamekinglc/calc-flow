@@ -624,7 +624,8 @@ async fn ready_batch_producer(
     let mut client = ClientConfig::new();
     client
         .set("bootstrap.servers", bootstrap_servers)
-        .set("delivery.timeout.ms", "10000");
+        .set("delivery.timeout.ms", "10000")
+        .set("linger.ms", "100");
     let admin: AdminClient<DefaultClientContext> = client.create().unwrap();
     admin
         .create_topics(
@@ -646,11 +647,21 @@ async fn produce_ready_records(
 ) {
     use rdkafka::producer::FutureRecord;
 
-    for (offset, &payload) in (first_offset..).zip(payloads) {
-        let record = FutureRecord::<(), _>::to(topic)
-            .partition(0)
-            .payload(payload);
-        let delivery = producer.send(record, Duration::from_secs(5)).await.unwrap();
+    let deliveries: Vec<_> = payloads
+        .iter()
+        .map(|&payload| {
+            let record = FutureRecord::<(), _>::to(topic)
+                .partition(0)
+                .payload(payload);
+            producer.send_result(record).unwrap()
+        })
+        .collect();
+    for (offset, delivery) in (first_offset..).zip(deliveries) {
+        let delivery = tokio::time::timeout(Duration::from_secs(5), delivery)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(delivery.offset, offset);
     }
 }
@@ -907,8 +918,22 @@ async fn kafka_ready_batch_replays_after_cap_and_poison() {
     let topic_name = topic.path().file_name().unwrap().to_str().unwrap();
     let brokers = bootstrap();
     let producer = ready_batch_producer(&brokers, topic_name).await;
+    assert_ready_batch_replay(&producer, &brokers, topic_name).await;
+}
+
+#[tokio::test]
+async fn kafka_mock_ready_batch_replays_after_row_and_byte_caps() {
+    let (_cluster, brokers, producer) = mock_ready_batch_producer("ready-bounds");
+    assert_ready_batch_replay(&producer, &brokers, "ready-bounds").await;
+}
+
+async fn assert_ready_batch_replay(
+    producer: &rdkafka::producer::FutureProducer,
+    brokers: &str,
+    topic_name: &str,
+) {
     produce_ready_records(
-        &producer,
+        producer,
         topic_name,
         0,
         &[
@@ -920,7 +945,7 @@ async fn kafka_ready_batch_replays_after_cap_and_poison() {
         ],
     )
     .await;
-    let mut project = fixed_ready_batch_project(&brokers, topic_name);
+    let mut project = fixed_ready_batch_project(brokers, topic_name);
     let binding: ProjectSourceBinding =
         serde_json::from_value(project["sources"][0].clone()).unwrap();
     assert_ordinary_metadata(&KafkaSourceFactory::new(), &binding, topic_name).await;
@@ -1051,35 +1076,145 @@ async fn kafka_ready_batch_fixed_schema_restores_runner_checkpoint() {
     if !containers_enabled() {
         return;
     }
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let root = tempfile::Builder::new()
-            .prefix("calc-flow-kafka-checkpoint-")
-            .tempdir()
-            .unwrap();
-        let topic = root.path().file_name().unwrap().to_str().unwrap();
-        let brokers = bootstrap();
-        let producer = ready_batch_producer(&brokers, topic).await;
+    let root = tempfile::Builder::new()
+        .prefix("calc-flow-kafka-checkpoint-")
+        .tempdir()
+        .unwrap();
+    let topic = root.path().file_name().unwrap().to_str().unwrap();
+    let brokers = bootstrap();
+    let producer = ready_batch_producer(&brokers, topic).await;
+    assert_ready_batch_checkpoint(&producer, &brokers, topic, root.path()).await;
+}
+
+fn mock_ready_batch_producer(
+    topic: &str,
+) -> (
+    rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+    String,
+    rdkafka::producer::FutureProducer,
+) {
+    let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+    cluster.create_topic(topic, 1, 1).unwrap();
+    let brokers = cluster.bootstrap_servers();
+    let producer = rdkafka::config::ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .set("linger.ms", "100")
+        .create()
+        .unwrap();
+    (cluster, brokers, producer)
+}
+
+#[tokio::test]
+async fn kafka_fixed_json_builds_one_record_batch_per_ready_group() {
+    use arrow::array::{BooleanArray, Int64Array};
+
+    let topic = "scalar-ready";
+    let (_cluster, brokers, producer) = mock_ready_batch_producer(topic);
+    let mut project = fixed_ready_batch_project(&brokers, topic);
+    project["runtime"]["options"]["max_batch_rows"] = json!(8);
+    project["sources"][0]["options"]["max_messages_per_batch"] = json!(2);
+    produce_ready_records(
+        &producer,
+        topic,
+        0,
+        &["{\"a\":0}\n{\"a\":1}", r#"{"a":2,"flag":true}"#],
+    )
+    .await;
+
+    let mut source = capture_compiled_kafka_source(project).await;
+    source.open(None).await.unwrap();
+    let (batch, cursor) = next_kafka_data(source.as_mut()).await.unwrap();
+    assert_eq!(
+        batch.metadata().attributes()["messages"],
+        json!([[0, 0, 2], [0, 1, 1]])
+    );
+    let batches = batch.table_payload().unwrap().batches();
+    assert_eq!(batches.len(), 1);
+    let integers = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let flags = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
+    assert_eq!(integers.values().as_ref(), [0, 1, 2]);
+    assert_eq!(flags.iter().collect::<Vec<_>>(), [None, None, Some(true)]);
+    assert_eq!(cursor.payload()["offsets"], json!({"0": 2}));
+    assert_eq!(cursor.payload()["sequence"], 2);
+}
+
+#[tokio::test]
+async fn kafka_fixed_json_emits_only_the_prefix_before_an_invalid_message() {
+    for (topic, poison) in [
+        ("invalid-syntax", r#"{"a":4,"flag":false,}"#),
+        ("invalid-column", "{\"a\":4}\n{\"a\":5,\"flag\":\"bad\"}"),
+        ("empty-message", ""),
+    ] {
+        let (_cluster, brokers, producer) = mock_ready_batch_producer(topic);
         let project = fixed_ready_batch_project(&brokers, topic);
+        produce_ready_records(&producer, topic, 0, &[r#"{"a":3}"#, poison, r#"{"a":6}"#]).await;
+
+        let mut source = capture_compiled_kafka_source(project).await;
+        source.open(None).await.unwrap();
+        let (prefix, cursor) = next_kafka_data(source.as_mut()).await.unwrap();
+        assert_eq!(prefix.num_rows(), 1);
+        assert_eq!(
+            prefix.metadata().attributes()["messages"],
+            json!([[0, 0, 1]])
+        );
+        assert_eq!(cursor.payload()["offsets"], json!({"0": 1}));
+        assert_eq!(cursor.payload()["sequence"], 1);
+        for _ in 0..2 {
+            let error = next_kafka_data(source.as_mut())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("partition 0 offset 1"), "{error}");
+            source.open(Some(cursor.clone())).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn kafka_mock_ready_batch_fixed_schema_restores_runner_checkpoint() {
+    let topic = "ready-checkpoint";
+    let (_cluster, brokers, producer) = mock_ready_batch_producer(topic);
+    let root = tempfile::tempdir().unwrap();
+    assert_ready_batch_checkpoint(&producer, &brokers, topic, root.path()).await;
+}
+
+async fn assert_ready_batch_checkpoint(
+    producer: &rdkafka::producer::FutureProducer,
+    brokers: &str,
+    topic: &str,
+    root: &Path,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut project = fixed_ready_batch_project(brokers, topic);
+        project["runtime"]["options"]["max_batch_rows"] = json!(8);
         let (send, mut batches) = mpsc::unbounded_channel();
 
         produce_ready_records(
-            &producer,
+            producer,
             topic,
             0,
             &["{\"a\":0}\n{\"a\":1}", "{\"a\":2}\n{\"a\":3}"],
         )
         .await;
-        let first = start_checkpointed_kafka_project(&project, root.path(), send.clone()).await;
+        let first = start_checkpointed_kafka_project(&project, root, send.clone()).await;
         assert_sink_rows(&mut batches, &[0, 1, 2, 3]).await;
         let epoch = first.trigger_checkpoint().await.unwrap();
         let outcome = first.cancel().await;
         assert_eq!(outcome.state, JobState::Cancelled);
         assert!(outcome.errors.is_empty(), "{outcome:?}");
         assert_eq!(outcome.completed_epoch, Some(epoch));
-        assert_checkpoint_cursor(root.path(), epoch, 2).await;
+        assert_checkpoint_cursor(root, epoch, 2).await;
 
-        produce_ready_records(&producer, topic, 2, &[r#"{"a":4}"#, "{\"a\":5}\n{\"a\":6}"]).await;
-        let restored = start_checkpointed_kafka_project(&project, root.path(), send).await;
+        produce_ready_records(producer, topic, 2, &[r#"{"a":4}"#, "{\"a\":5}\n{\"a\":6}"]).await;
+        let restored = start_checkpointed_kafka_project(&project, root, send).await;
         assert_eq!(
             restored.status().checkpoint.last_completed_epoch,
             Some(epoch)
@@ -1087,10 +1222,10 @@ async fn kafka_ready_batch_fixed_schema_restores_runner_checkpoint() {
         assert_sink_rows(&mut batches, &[4, 5, 6]).await;
         let resumed_epoch = restored.trigger_checkpoint().await.unwrap();
         assert!(resumed_epoch > epoch);
-        assert_checkpoint_cursor(root.path(), resumed_epoch, 4).await;
+        assert_checkpoint_cursor(root, resumed_epoch, 4).await;
 
         produce_ready_records(
-            &producer,
+            producer,
             topic,
             4,
             &["private poison payload", r#"{"a":7}"#],
@@ -1100,7 +1235,7 @@ async fn kafka_ready_batch_fixed_schema_restores_runner_checkpoint() {
         assert_eq!(outcome.state, JobState::Failed);
         assert!(!outcome.errors.is_empty());
         assert_eq!(outcome.completed_epoch, Some(resumed_epoch));
-        assert_checkpoint_cursor(root.path(), resumed_epoch, 4).await;
+        assert_checkpoint_cursor(root, resumed_epoch, 4).await;
         assert!(batches.try_recv().is_err(), "no rows cross the bad record");
     })
     .await

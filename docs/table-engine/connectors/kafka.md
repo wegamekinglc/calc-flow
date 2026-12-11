@@ -89,12 +89,12 @@ The opt-in requires all of the following:
 The source waits for the first message using its normal poll timeout and
 then polls only for immediately available messages. A group is bounded by
 the message count, `options.max_batch_rows`, and `options.max_batch_bytes`.
-The connector byte bound sums the Arrow array memory sizes of the decoded
-record batches. Groups also obey the compiled project's ingress row and
-byte limits, using the runtime's batch byte estimate. Each message goes
-through the selected decoder independently. To use the fixed JSON decoder
-with batching, set both options and keep the matching schema required by
-the compiled source binding.
+The connector byte bound accounts for the Arrow array memory size of
+each message decoded on its own. Groups also obey the compiled project's
+ingress row and byte limits, using the runtime's batch byte estimate.
+With fixed JSON decoding, a ready group can share one Arrow RecordBatch
+across messages. Individual decoding handles groups close to a limit and
+locates any invalid message so the source can emit the valid prefix.
 A record that fits on its own but would exceed the current group's row or
 byte bound becomes the first record of the next group.
 
@@ -147,10 +147,9 @@ requires it to match the same fields, types, nullability, and ordering.
 The wire format identity is
 `{"name": "json", "version": "1"}`.
 
-Each Kafka record value must contain at least one JSON object and is decoded
-independently within `max_batch_rows` and `max_batch_bytes`. Omitted nullable
-fields become null. Unknown fields and missing or null required fields fail
-decoding.
+Each Kafka record value must contain at least one JSON object and fit
+`max_batch_rows` and `max_batch_bytes`. Omitted nullable fields become null.
+Unknown fields and missing or null required fields fail decoding.
 JSON numbers for integer columns must use integer notation and fit the declared
 type. Record decode errors report the topic, partition, and offset.
 
