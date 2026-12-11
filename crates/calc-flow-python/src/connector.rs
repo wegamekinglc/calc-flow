@@ -34,7 +34,16 @@ fn registered_connectors(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
                 .clone(),
             Err(error) => return Err(to_py_err(error)),
         };
-        result.push(connector_to_dict(py, &identity, &descriptor)?);
+        let dict = connector_to_dict(py, &identity, &descriptor)?;
+        dict.set_item(
+            "finite_read",
+            snapshot.resolve_finite_source(&identity).is_ok(),
+        )?;
+        dict.set_item(
+            "finite_write",
+            snapshot.resolve_finite_sink(&identity).is_ok(),
+        )?;
+        result.push(dict);
     }
     Ok(result)
 }

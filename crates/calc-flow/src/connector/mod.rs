@@ -35,6 +35,7 @@
 //! ```
 
 mod capability;
+pub(crate) mod finite;
 mod format;
 mod registry;
 mod secret;
@@ -116,6 +117,10 @@ pub use capability::{
     DeliveryCapability, DeliveryParticipant, DeliveryProof, FormatDescriptor, FormatIdentity,
     ParticipantRole, ReplayCapability, TransactionSupport, WatermarkSupport,
     validate_connector_options, validate_delivery_guarantee,
+};
+pub use finite::{
+    FiniteSinkFactory, FiniteSourceFactory, FiniteWriteContext, FiniteWriteReceipt,
+    OpenedFiniteSource,
 };
 pub use format::{DecodeBounds, FormatDecoder, FormatEncoder};
 pub use registry::{

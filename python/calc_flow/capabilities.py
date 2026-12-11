@@ -1268,6 +1268,8 @@ class ConnectorCapability:
     capabilities: ConnectorCapabilities
     formats: tuple[str, ...]
     options_schema: Mapping[str, object]
+    finite_read: bool = False
+    finite_write: bool = False
 
     def __post_init__(self) -> None:
         if type(self.provider) is not str or not self.provider:
@@ -1335,6 +1337,8 @@ def connector_capabilities(
                 options_schema=_parse_options_schema(
                     registration.get("options_schema", "{}")
                 ),
+                finite_read=bool(registration.get("finite_read", False)),
+                finite_write=bool(registration.get("finite_write", False)),
             )
         )
     return tuple(sorted(parsed, key=lambda c: (c.provider, c.name, c.version)))

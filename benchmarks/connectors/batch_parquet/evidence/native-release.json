@@ -1,0 +1,1161 @@
+{
+  "elapsed_wall_seconds": 1.8555769639933715,
+  "environment": {
+    "binary": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-release/release/examples/batch_parquet_benchmark",
+    "dirty_paths": [
+      " M crates/calc-flow-connectors/Cargo.toml",
+      " M crates/calc-flow-connectors/src/lib.rs",
+      " M crates/calc-flow-python/src/config.rs",
+      " M crates/calc-flow-python/src/connector.rs",
+      " M crates/calc-flow-python/src/lib.rs",
+      " M crates/calc-flow/src/config.rs",
+      " M crates/calc-flow/src/connector/mod.rs",
+      " M crates/calc-flow/src/connector/registry.rs",
+      " M crates/calc-flow/src/lib.rs",
+      " M crates/calc-flow/tests/project_connector_compile.rs",
+      " M docs/examples.md",
+      " M docs/python-api.md",
+      " M docs/table-engine/connectors/file.md",
+      " M docs/table-engine/projects.md",
+      " M examples/README.md",
+      " M python/calc_flow/__init__.py",
+      " M python/calc_flow/_native.pyi",
+      " M python/calc_flow/capabilities.py",
+      " M python/calc_flow/pipeline.py",
+      " M python/calc_flow/symbolic/program.py",
+      "?? benchmarks/connectors/",
+      "?? crates/calc-flow-connectors/examples/batch_parquet_benchmark.rs",
+      "?? crates/calc-flow-connectors/src/batch_parquet.rs",
+      "?? crates/calc-flow-connectors/src/batch_parquet/",
+      "?? crates/calc-flow-connectors/tests/finite_parquet.rs",
+      "?? crates/calc-flow-python/src/batch_connector.rs",
+      "?? crates/calc-flow/src/config/finite.rs",
+      "?? crates/calc-flow/src/config/finite_validation.rs",
+      "?? crates/calc-flow/src/connector/finite.rs",
+      "?? examples/batch_parquet.py",
+      "?? python/calc_flow/io.py",
+      "?? python/tests/test_batch_parquet.py"
+    ],
+    "host": {
+      "machine": "x86_64",
+      "node": "chengli-i9",
+      "processor": "",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "system": "Linux",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026"
+    },
+    "numpy": "2.5.5",
+    "pyarrow": "24.0.0",
+    "python": "3.14.4",
+    "python_candidate": null,
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "sha256": {
+      "binary": "95230d82f2eb5cbb7d0d14a73ba5090d5495488ffd0b3544799045a1bae7e836",
+      "fixture": "c5f5b5ebc1c9a4a768bb96cb72b313b888fb2e8d961fe41d2eb544c116d65aba",
+      "harness": "db683f7377d22b5c196d36614c1d797e7913c851c76bb3dd2fef609c6383cb38",
+      "lockfile": "166e74b0f0019cc69cc81eecdc9840c8f3b8ce778bdcf820a04d4fc7d3d5f226",
+      "source_manifest": "0382f63278ca0e853317dffa3e1a0d80eba562a61d1df8ad558504213fca8f96"
+    },
+    "workspace_checkout": "7487d672324f0ac7385f936f5cd1a4e2cd9c010d"
+  },
+  "parameters": {
+    "absolute_python_samples": null,
+    "budget_seconds": 600,
+    "cache": "preloaded (same fixture, warmup before measured pairs)",
+    "compression": "snappy",
+    "control": "same binary and writer, source pushdown disabled",
+    "engine_cpus": "24",
+    "expected_rows": 2048,
+    "fixture_bytes": 59595175,
+    "input_rows": 65536,
+    "observer_cpus": [
+      28
+    ],
+    "pairs_per_round": 10,
+    "payload_bytes_per_row": 896,
+    "per_invocation_seconds": 12,
+    "poll_interval_seconds": 0.002,
+    "rounds": 2,
+    "row_groups": 8,
+    "rows_per_group": 8192,
+    "seed": 837,
+    "selection": {
+      "lower_inclusive": 32768,
+      "upper_exclusive": 40960
+    },
+    "verification": "independent PyArrow schema and ordered row readback",
+    "workload": "native Parquet filter + projection + atomic write"
+  },
+  "recovery_probe": {
+    "fault_exit_code": 73,
+    "published_sha256": "6bbe78c335cd9e73bbb6e0f319a96c163e43d9d4dfec4645ad991d624c2fe9c7",
+    "receipt": {
+      "binding": "output",
+      "bytes": 39440,
+      "compile_seconds": 0.001535333,
+      "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+      "operation_id": "batch-parquet-benchmark",
+      "read_chars": 67893,
+      "rows": 2048,
+      "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/recovery/published.parquet",
+      "write_seconds": 0.000339683
+    },
+    "source_unavailable_during_verification": true,
+    "verified_in_fresh_process": true
+  },
+  "rounds": [
+    [
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03707150799164083,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73637888,
+          "first_visible_seconds": 0.035324846001458354,
+          "launch_monotonic_seconds": 87524.096493181,
+          "published_bytes": 39440,
+          "published_sha256": "e030bb335a546c85065de2519a164a65cc11c9d594e3c6f43899a7c5d0ed5b39",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001367192,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-0-baseline/published.parquet",
+            "write_seconds": 0.033717191
+          },
+          "rows_per_second": 55244.58299516165,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.01415623699722346,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69287936,
+          "first_visible_seconds": 0.013152077997801825,
+          "launch_monotonic_seconds": 87524.138350987,
+          "published_bytes": 39440,
+          "published_sha256": "b8d82ff1653fa780c3972a07ad0f78b6a29e40949fb0ada8b50b3c5b6ee77ef6",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001294777,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-0-candidate/published.parquet",
+            "write_seconds": 0.013980044
+          },
+          "rows_per_second": 144671.21456088123,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.036729607003508136,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73564160,
+          "first_visible_seconds": 0.03568938799435273,
+          "launch_monotonic_seconds": 87524.180348429,
+          "published_bytes": 39440,
+          "published_sha256": "7f35df4f20e5b119f02bef378bdb580b96d017caf03277914f328c42b7059d02",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001326748,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-1-baseline/published.parquet",
+            "write_seconds": 0.034056805
+          },
+          "rows_per_second": 55758.83237205316,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014163970001391135,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69881856,
+          "first_visible_seconds": 0.013227483999799006,
+          "launch_monotonic_seconds": 87524.1592852,
+          "published_bytes": 39440,
+          "published_sha256": "5547a8f1b928252647cb2fd494bdc8f9465c1c9ea81494b48c8987f9352129a7",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001360429,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-1-candidate/published.parquet",
+            "write_seconds": 0.014062821
+          },
+          "rows_per_second": 144592.22942429647,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.036156148998998106,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73539584,
+          "first_visible_seconds": 0.03506577400548849,
+          "launch_monotonic_seconds": 87524.222094602,
+          "published_bytes": 39440,
+          "published_sha256": "19f8c71abcc9782dc8979d19bae0bd0f958e5a4f6ac6ff54eaaa977a744e7a2e",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.0013998,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-2-baseline/published.parquet",
+            "write_seconds": 0.034156192
+          },
+          "rows_per_second": 56643.200581365854,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.016254122005193494,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 68960256,
+          "first_visible_seconds": 0.015280518011422828,
+          "launch_monotonic_seconds": 87524.263234594,
+          "published_bytes": 39440,
+          "published_sha256": "ee4c20e80078f8debd54cf1eca53ccf5cb010c55ec02e91c0a296b004764bd4b",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001409396,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-2-candidate/published.parquet",
+            "write_seconds": 0.013797018
+          },
+          "rows_per_second": 125998.80813898321,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03818837599828839,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 74387456,
+          "first_visible_seconds": 0.03723648699815385,
+          "launch_monotonic_seconds": 87524.303463901,
+          "published_bytes": 39440,
+          "published_sha256": "ba76be97e5e5381a31e80afb3a1b1c748723e3f35dc6425f2a9969d3e85a5102",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001354315,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-3-baseline/published.parquet",
+            "write_seconds": 0.035698581
+          },
+          "rows_per_second": 53628.88435192404,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014285837998613715,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69791744,
+          "first_visible_seconds": 0.01337450899882242,
+          "launch_monotonic_seconds": 87524.284383751,
+          "published_bytes": 39440,
+          "published_sha256": "9481aa20dfab2a76dc82110ea718bdede331e0c3a11c2941f41629cbd89aa24d",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001424201,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-3-candidate/published.parquet",
+            "write_seconds": 0.011790133
+          },
+          "rows_per_second": 143358.7585270627,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.037951269012410194,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73498624,
+          "first_visible_seconds": 0.03693702700547874,
+          "launch_monotonic_seconds": 87524.346488135,
+          "published_bytes": 39440,
+          "published_sha256": "82414f3e210ad0d322e753eb6bc853bab10abd6081d91674efd3bf27a33c6c76",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00134155,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-4-baseline/published.parquet",
+            "write_seconds": 0.03676771
+          },
+          "rows_per_second": 53963.93989698466,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.01605569600360468,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69300224,
+          "first_visible_seconds": 0.01508419300080277,
+          "launch_monotonic_seconds": 87524.391633332,
+          "published_bytes": 39440,
+          "published_sha256": "01aabd3ef8645130d7034ffa4860270e21a3ad693a1513d6e55fa33a15027d1f",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001473535,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-4-candidate/published.parquet",
+            "write_seconds": 0.014405772
+          },
+          "rows_per_second": 127555.97761319108,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03675700500025414,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73658368,
+          "first_visible_seconds": 0.03526859299745411,
+          "launch_monotonic_seconds": 87524.436281147,
+          "published_bytes": 39440,
+          "published_sha256": "5b4f74150098d0a9713a69913b21ad47ec8afa2b3924fd11d5f8a9a52c9531ee",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001462605,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-5-baseline/published.parquet",
+            "write_seconds": 0.034853892
+          },
+          "rows_per_second": 55717.270762017746,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014320488000521436,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69197824,
+          "first_visible_seconds": 0.013365502993110567,
+          "launch_monotonic_seconds": 87524.41485662,
+          "published_bytes": 39440,
+          "published_sha256": "a3df64244d0ebe41070a84cae71b3db240bd14948d30040e949547d508e5de36",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001449004,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-5-candidate/published.parquet",
+            "write_seconds": 0.013079538
+          },
+          "rows_per_second": 143011.88618191142,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03632190699863713,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73474048,
+          "first_visible_seconds": 0.03523739300726447,
+          "launch_monotonic_seconds": 87524.479891321,
+          "published_bytes": 39440,
+          "published_sha256": "6dee5a5b24219887b318e82142da43609e3070d35fc1646c4ba429784f12e951",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001321315,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-6-baseline/published.parquet",
+            "write_seconds": 0.035395441
+          },
+          "rows_per_second": 56384.70469286882,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014389311007107608,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69652480,
+          "first_visible_seconds": 0.01303471700521186,
+          "launch_monotonic_seconds": 87524.523408186,
+          "published_bytes": 39440,
+          "published_sha256": "93a3bfbb8c3c9354a31515c1c835e0eea4eeae23087aeec64318ca756e511b3b",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001420394,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-6-candidate/published.parquet",
+            "write_seconds": 0.011840527
+          },
+          "rows_per_second": 142327.870944508,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.036422337987460196,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73711616,
+          "first_visible_seconds": 0.03506740799639374,
+          "launch_monotonic_seconds": 87524.561875472,
+          "published_bytes": 39440,
+          "published_sha256": "3e51497f3fcc9bb288410dc39c771d8963847a94a75394fbe95791f63b33579e",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00120153,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-7-baseline/published.parquet",
+            "write_seconds": 0.033800391
+          },
+          "rows_per_second": 56229.2294554266,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014441842009546235,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69517312,
+          "first_visible_seconds": 0.01328509500308428,
+          "launch_monotonic_seconds": 87524.542636555,
+          "published_bytes": 39440,
+          "published_sha256": "827ab5cd8dfa3dde4ea8fdae641cf4bf29c97859329d9001663c21fd01881dec",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001216639,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-7-candidate/published.parquet",
+            "write_seconds": 0.010991297
+          },
+          "rows_per_second": 141810.1651192588,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.047034937000717036,
+          "engine_cpu_seconds": 0.03,
+          "engine_peak_rss_bytes": 73850880,
+          "first_visible_seconds": 0.04415776199311949,
+          "launch_monotonic_seconds": 87524.603042931,
+          "published_bytes": 39440,
+          "published_sha256": "cffcc22e27ff9c405e954aef6490a81dee6d284bbf71415b13fe3fc46b8aafe8",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001399026,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-8-baseline/published.parquet",
+            "write_seconds": 0.044252194
+          },
+          "rows_per_second": 43542.10148019926,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014113088996964507,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 68956160,
+          "first_visible_seconds": 0.013165073993150145,
+          "launch_monotonic_seconds": 87524.65492164,
+          "published_bytes": 39440,
+          "published_sha256": "8729ccde57cd95b18e722a2a895c83a413c7a2273090f0007706a8a085d87765",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001368077,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-8-candidate/published.parquet",
+            "write_seconds": 0.013164591
+          },
+          "rows_per_second": 145113.51841120617,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03621347600710578,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73818112,
+          "first_visible_seconds": 0.03516735800076276,
+          "launch_monotonic_seconds": 87524.694944719,
+          "published_bytes": 39440,
+          "published_sha256": "5753a81ac723344a5fd09b60277c414c59273453ac6c0ad40da09ac2467dcf57",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001155005,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-9-baseline/published.parquet",
+            "write_seconds": 0.034687164
+          },
+          "rows_per_second": 56553.53271246712,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014064369999687187,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69582848,
+          "first_visible_seconds": 0.01313276300788857,
+          "launch_monotonic_seconds": 87524.676169613,
+          "published_bytes": 39440,
+          "published_sha256": "8a5e22dc7c2dcd8ee98cce1248b8f520adf3b178148e4b0fd6f1c38b418ec464",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001291535,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-0-pair-9-candidate/published.parquet",
+            "write_seconds": 0.01235965
+          },
+          "rows_per_second": 145616.1918411952,
+          "verified_ordered_rows": 2048
+        }
+      }
+    ],
+    [
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03939012699993327,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73482240,
+          "first_visible_seconds": 0.038346289002220146,
+          "launch_monotonic_seconds": 87524.755289423,
+          "published_bytes": 39440,
+          "published_sha256": "1c7fbd0fa78e18660646586cd5e2b766a593c759c82824d6de8f47468c60107e",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001315532,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-0-baseline/published.parquet",
+            "write_seconds": 0.036025113
+          },
+          "rows_per_second": 51992.72396363356,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014336275999085046,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69316608,
+          "first_visible_seconds": 0.013341183002921753,
+          "launch_monotonic_seconds": 87524.735966561,
+          "published_bytes": 39440,
+          "published_sha256": "10b27f0aad9ba6156a14d4ad2169688de57bbc2b4a2aadaac631fc79795877c7",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00151087,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-0-candidate/published.parquet",
+            "write_seconds": 0.011736832
+          },
+          "rows_per_second": 142854.39260033116,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.035521269994205795,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73666560,
+          "first_visible_seconds": 0.034295891993679106,
+          "launch_monotonic_seconds": 87524.799794209,
+          "published_bytes": 39440,
+          "published_sha256": "84dcbdc6a344e2827c18abe1a0e5913d4b4a5b4449eb4e9341517671e8d78466",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001417391,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-1-baseline/published.parquet",
+            "write_seconds": 0.035233723
+          },
+          "rows_per_second": 57655.596219787985,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.0161444599943934,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69320704,
+          "first_visible_seconds": 0.015124942001421005,
+          "launch_monotonic_seconds": 87524.842223781,
+          "published_bytes": 39440,
+          "published_sha256": "0dd8478d1e8acdb8d852659e7c292ff73407b77298e7a43ddd0b8f9ba1864342",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001381736,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-1-candidate/published.parquet",
+            "write_seconds": 0.015900125
+          },
+          "rows_per_second": 126854.66102373342,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03814378498645965,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73515008,
+          "first_visible_seconds": 0.03716379599063657,
+          "launch_monotonic_seconds": 87524.887648924,
+          "published_bytes": 39440,
+          "published_sha256": "42afc861b8aaee38ac04239a650eaa719694fd45303f4b1bb465c5a8a879dc51",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001472981,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-2-baseline/published.parquet",
+            "write_seconds": 0.037460849
+          },
+          "rows_per_second": 53691.577821314866,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.01399322999350261,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69279744,
+          "first_visible_seconds": 0.012904610994155519,
+          "launch_monotonic_seconds": 87524.865832764,
+          "published_bytes": 39440,
+          "published_sha256": "dca7d071cb1d42ed891b0fad15d1b64cdd73bfbb2811442bf65f83d6108d36b7",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001282126,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-2-candidate/published.parquet",
+            "write_seconds": 0.013471287
+          },
+          "rows_per_second": 146356.48816970317,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.036198593996232376,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73936896,
+          "first_visible_seconds": 0.035115473001496866,
+          "launch_monotonic_seconds": 87524.932811042,
+          "published_bytes": 39440,
+          "published_sha256": "d996c74ae927c44731a6cba44b99f08f8ef20325cd22058ce61d38f24c28063b",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001342237,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-3-baseline/published.parquet",
+            "write_seconds": 0.034427438
+          },
+          "rows_per_second": 56576.783070998834,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014436231998843141,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69500928,
+          "first_visible_seconds": 0.01339303600252606,
+          "launch_monotonic_seconds": 87524.976094848,
+          "published_bytes": 39440,
+          "published_sha256": "7d99b3e83affefc82791427ae69a2e57235cfb6c4f379517bc2a8421ee69b004",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001453856,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-3-candidate/published.parquet",
+            "write_seconds": 0.014322329
+          },
+          "rows_per_second": 141865.273442829,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03709499799879268,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73629696,
+          "first_visible_seconds": 0.03607211299822666,
+          "launch_monotonic_seconds": 87525.016846709,
+          "published_bytes": 39440,
+          "published_sha256": "5216e95e1cf2dcea2c7126ffa08ea43b6379ba8e42b56efb332e4503ccb39d1e",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001263684,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-4-baseline/published.parquet",
+            "write_seconds": 0.03475302
+          },
+          "rows_per_second": 55209.599959181985,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014079739994485863,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69636096,
+          "first_visible_seconds": 0.013066908999462612,
+          "launch_monotonic_seconds": 87524.997991104,
+          "published_bytes": 39440,
+          "published_sha256": "f37345f9734b8b56c578290ea35411b1f17126b61e9f00ee70bc5d86fdbafd0c",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001342082,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-4-candidate/published.parquet",
+            "write_seconds": 0.012124459
+          },
+          "rows_per_second": 145457.23151152444,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.040017838997300714,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73220096,
+          "first_visible_seconds": 0.039090218997444026,
+          "launch_monotonic_seconds": 87525.058921442,
+          "published_bytes": 39440,
+          "published_sha256": "9d167081e50071d4d0c8a41bfe4219802bbe4cc3119de5de00158899ddfd5b9e",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001442932,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-5-baseline/published.parquet",
+            "write_seconds": 0.038025641
+          },
+          "rows_per_second": 51177.17626226998,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.016573540997342207,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69533696,
+          "first_visible_seconds": 0.015561367006739601,
+          "launch_monotonic_seconds": 87525.103941061,
+          "published_bytes": 39440,
+          "published_sha256": "719ce48fc4116ebfae908eaddc0ea836abf8e2bcba659564eee946898f6a60a5",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001384319,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-5-candidate/published.parquet",
+            "write_seconds": 0.013649339
+          },
+          "rows_per_second": 123570.45487916099,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.0359893610002473,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73842688,
+          "first_visible_seconds": 0.035053828003583476,
+          "launch_monotonic_seconds": 87525.146573659,
+          "published_bytes": 39440,
+          "published_sha256": "77971c94b880f1142d73681a203ba197359f509d04d28a4fb30ea9e46b1f91bc",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001282055,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-6-baseline/published.parquet",
+            "write_seconds": 0.035854446
+          },
+          "rows_per_second": 56905.706105366175,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.01406477700220421,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69332992,
+          "first_visible_seconds": 0.013133978005498648,
+          "launch_monotonic_seconds": 87525.125316073,
+          "published_bytes": 39440,
+          "published_sha256": "3d80c2e70eb4c3c501c593d3efc12231994445f603c7399c9ae04f0b00b4ed72",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001213052,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-6-candidate/published.parquet",
+            "write_seconds": 0.014094235
+          },
+          "rows_per_second": 145611.97804124735,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.036070311994990334,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73613312,
+          "first_visible_seconds": 0.03512288999627344,
+          "launch_monotonic_seconds": 87525.189765958,
+          "published_bytes": 39440,
+          "published_sha256": "9691765c55af645d7a9cb535fb5a0dc448f00959002ded1abd1be4fc0064dcc2",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001266903,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-7-baseline/published.parquet",
+            "write_seconds": 0.033611251
+          },
+          "rows_per_second": 56777.99516356939,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014315576991066337,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69550080,
+          "first_visible_seconds": 0.013313713992829435,
+          "launch_monotonic_seconds": 87525.230631999,
+          "published_bytes": 39440,
+          "published_sha256": "3582bd8b3f00d68607fd9315fc68bf1940a5c7ee2d082e19410c4970a9971e45",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001282735,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-7-candidate/published.parquet",
+            "write_seconds": 0.011635151
+          },
+          "rows_per_second": 143060.94691663902,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.0365850599919213,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73461760,
+          "first_visible_seconds": 0.03526052398956381,
+          "launch_monotonic_seconds": 87525.269328038,
+          "published_bytes": 39440,
+          "published_sha256": "9b7031a960d141d58ca6d2d034b2ff484dccb66db6e50decb52a9bc00610b372",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001340878,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-8-baseline/published.parquet",
+            "write_seconds": 0.033851206
+          },
+          "rows_per_second": 55979.13466459366,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.01443428399215918,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 68911104,
+          "first_visible_seconds": 0.013269103990751319,
+          "launch_monotonic_seconds": 87525.249995114,
+          "published_bytes": 39440,
+          "published_sha256": "962c89f2a3930584cd4b7cd16991909ec1e1fb20baa682d9a03bf391ca5967b4",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00125075,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-8-candidate/published.parquet",
+            "write_seconds": 0.012466586
+          },
+          "rows_per_second": 141884.41914489766,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03719335200730711,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73216000,
+          "first_visible_seconds": 0.03555819200119004,
+          "launch_monotonic_seconds": 87525.311017331,
+          "published_bytes": 39440,
+          "published_sha256": "cb279745702b6c05d792a24f06b10cdd61cbd903d09c0454d67493e83ffa54f9",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001366383,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 59993942,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-9-baseline/published.parquet",
+            "write_seconds": 0.0342308
+          },
+          "rows_per_second": 55063.60382892201,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.014518983996822499,
+          "engine_cpu_seconds": 0.0,
+          "engine_peak_rss_bytes": 69697536,
+          "first_visible_seconds": 0.013507325988030061,
+          "launch_monotonic_seconds": 87525.353337178,
+          "published_bytes": 39440,
+          "published_sha256": "1427995b6282147561f5a2da7325855bae86144f6334da3510b361bd129b7556",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001389253,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 109661,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/round-1-pair-9-candidate/published.parquet",
+            "write_seconds": 0.012903264
+          },
+          "rows_per_second": 141056.7020700765,
+          "verified_ordered_rows": 2048
+        }
+      }
+    ]
+  ],
+  "status": "complete",
+  "summary": {
+    "medians": {
+      "baseline": {
+        "drain_seconds": 0.03674330600188114,
+        "engine_cpu_seconds": 0.02,
+        "engine_peak_rss_bytes": 73621504.0,
+        "first_visible_seconds": 0.03529671949945623,
+        "rows_per_second": 55738.05156703545,
+        "worker_compile_seconds": 0.0013418935,
+        "worker_read_chars": 59993942.0,
+        "worker_write_seconds": 0.034803455999999997
+      },
+      "candidate": {
+        "drain_seconds": 0.014328381999803241,
+        "engine_cpu_seconds": 0.0,
+        "engine_peak_rss_bytes": 69416960.0,
+        "first_visible_seconds": 0.013299404497956857,
+        "rows_per_second": 142933.13939112128,
+        "worker_compile_seconds": 0.0013749065000000001,
+        "worker_read_chars": 109661.0,
+        "worker_write_seconds": 0.013122064499999999
+      }
+    },
+    "paired_round_intervals": [
+      {
+        "coverage": 0.978515625,
+        "high": -57.693915325059585,
+        "low": -62.591135063575344,
+        "median": -61.10135946711842
+      },
+      {
+        "coverage": 0.978515625,
+        "high": -58.58461772895801,
+        "low": -63.314521622670775,
+        "median": -60.73279311745574
+      }
+    ],
+    "verdict": "improved",
+    "worker_requested_bytes_reduced": true
+  },
+  "warmup": [
+    {
+      "arm": "baseline",
+      "drain_seconds": 0.048800313990795985,
+      "engine_cpu_seconds": 0.02,
+      "engine_peak_rss_bytes": 73674752,
+      "first_visible_seconds": 0.04706642100063618,
+      "launch_monotonic_seconds": 87524.022049303,
+      "published_bytes": 39440,
+      "published_sha256": "9f0e0a26ae45f61ff6820682eb4889c761d4c2caee2106e71851ea0b09177edc",
+      "receipt": {
+        "binding": "output",
+        "bytes": 39440,
+        "compile_seconds": 0.0014667,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 59993942,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/warmup-baseline/published.parquet",
+        "write_seconds": 0.046479942
+      },
+      "rows_per_second": 41966.94308946996,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "candidate",
+      "drain_seconds": 0.016491515998495743,
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 69464064,
+      "first_visible_seconds": 0.015489234996493906,
+      "launch_monotonic_seconds": 87524.077598323,
+      "published_bytes": 39440,
+      "published_sha256": "ea1f2524c82c1b75f6cf5944d328fedbb6c581580c69c78d7a6773304e71df9a",
+      "receipt": {
+        "binding": "output",
+        "bytes": 39440,
+        "compile_seconds": 0.001326966,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 109661,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-parquet/calc-flow/target/batch-parquet-benchmark/native-delivery/warmup-candidate/published.parquet",
+        "write_seconds": 0.01253937
+      },
+      "rows_per_second": 124185.06583547602,
+      "verified_ordered_rows": 2048
+    }
+  ]
+}
