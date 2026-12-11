@@ -121,7 +121,8 @@ async fn run(arm: &str, project: &Path, evidence: &Path, ready: &Path) -> BenchR
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> BenchResult<()> {
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    // These arguments select the benchmark arm, fixture, and evidence paths.
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args
     let [arm, project, evidence, ready] = arguments.as_slice() else {
         return Err("usage: s3_manifest_sink_benchmark <prepare|rebuild|recover> <binding> <evidence> <ready>".into());
     };
