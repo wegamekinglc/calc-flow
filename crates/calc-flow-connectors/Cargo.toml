@@ -12,7 +12,7 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
-s3 = ["file", "dep:object_store", "dep:url", "parquet?/async"]
+s3 = ["file", "dep:object_store", "dep:reqwest", "dep:url", "parquet?/async"]
 file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
 kafka = [
     "dep:hex",
@@ -24,11 +24,22 @@ kafka = [
     "dep:sha2",
     "fixed-json",
 ]
-clickhouse = ["dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
+clickhouse = [
+    "dep:hex",
+    "dep:reqwest",
+    "dep:serde",
+    "dep:sha2",
+    "reqwest/json",
+    "reqwest/query",
+    "reqwest/stream",
+]
 http = [
     "dep:reqwest",
     "dep:tracing",
     "fixed-json",
+    "reqwest/json",
+    "reqwest/query",
+    "reqwest/stream",
 ]
 fixed-json = ["serde_json/raw_value"]
 websocket = [
@@ -77,12 +88,7 @@ chrono = { workspace = true, optional = true }
 postgres-types = { version = "=0.2.14", optional = true }
 futures-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-reqwest = { version = "=0.13.4", default-features = false, features = [
-    "json",
-    "query",
-    "rustls",
-    "stream",
-], optional = true }
+reqwest = { version = "=0.13.4", default-features = false, features = ["rustls"], optional = true }
 serde = { workspace = true, optional = true }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = [
     "connect",
@@ -214,3 +220,7 @@ required-features = ["file"]
 [[example]]
 name = "batch_s3_benchmark"
 required-features = ["s3"]
+
+[[example]]
+name = "stream_parquet_parts_benchmark"
+required-features = ["file"]

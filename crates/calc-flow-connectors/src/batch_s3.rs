@@ -2,6 +2,7 @@
 
 mod options;
 mod range;
+mod transport;
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -12,8 +13,8 @@ use arrow::{
 use async_trait::async_trait;
 use calc_flow::{
     CalcFlowError, ConnectorDescriptor, ConnectorError, ConnectorIdentity, ConnectorKind,
-    ConnectorOperation, FiniteSourceFactory, FormatIdentity, OpenedFiniteSource,
-    ProjectSourceBinding, Result, SecretResolver, TransactionSupport,
+    ConnectorOperation, ConnectorRegistry, FiniteSourceFactory, FormatIdentity, OpenedFiniteSource,
+    ProjectSourceBinding, ReplayCapability, Result, SecretResolver, TransactionSupport,
 };
 use datafusion::{
     catalog::{Session, TableProvider},
@@ -42,6 +43,33 @@ fn identity() -> ConnectorIdentity {
     ConnectorIdentity::new("calc-flow-connectors", "s3", "1.0.0").expect("fixed connector identity")
 }
 
+pub(crate) fn preflight_registration(registry: &ConnectorRegistry) -> Result<()> {
+    let identity = identity();
+    let snapshot = registry.snapshot();
+    let occupied = snapshot
+        .identities()
+        .into_iter()
+        .chain(snapshot.finite_identities())
+        .find(|registered| {
+            registered.provider == identity.provider
+                && registered.name == identity.name
+                && registered.version != identity.version
+        });
+    if let Some(occupied) = occupied {
+        return Err(CalcFlowError::Conflict {
+            resource: "connector".into(),
+            key: occupied.to_string(),
+        });
+    }
+    if snapshot.resolve_finite_source(&identity).is_ok() {
+        return Err(CalcFlowError::Conflict {
+            resource: "finite source connector".into(),
+            key: identity.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn invalid(field: &str, message: &str) -> CalcFlowError {
     CalcFlowError::InvalidArgument {
         field: field.into(),
@@ -65,6 +93,7 @@ impl S3ParquetSourceFactory {
         descriptor.identity = identity();
         descriptor.kind = ConnectorKind::Source;
         descriptor.capabilities.transaction = TransactionSupport::None;
+        descriptor.capabilities.replay = ReplayCapability::Unreplayable;
         descriptor.formats =
             vec![FormatIdentity::new("parquet", "1").expect("fixed format identity")];
         descriptor.config_schema = OPTIONS
@@ -310,6 +339,39 @@ impl PartitionStream for S3Partition {
                 Arc::clone(self.schema()),
                 futures_util::stream::once(async { Err(external(error)) }),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rejects_occupied_s3_source_without_registering_files_or_formats() {
+        for version in ["1.0.0", "9.0.0"] {
+            let mut registry = ConnectorRegistry::new();
+            let mut factory = S3ParquetSourceFactory::new();
+            factory.0.identity =
+                ConnectorIdentity::new("calc-flow-connectors", "s3", version).unwrap();
+            registry.register_finite_source(Arc::new(factory)).unwrap();
+            let before = registry.snapshot();
+
+            let error = crate::register_file_connectors(&mut registry).unwrap_err();
+            assert!(matches!(error, CalcFlowError::Conflict { .. }));
+
+            let after = registry.snapshot();
+            assert_eq!(after.identities(), before.identities(), "S3 {version}");
+            assert_eq!(
+                after.finite_identities(),
+                before.finite_identities(),
+                "S3 {version}"
+            );
+            assert_eq!(
+                after.format_identities(),
+                before.format_identities(),
+                "S3 {version}"
+            );
         }
     }
 }

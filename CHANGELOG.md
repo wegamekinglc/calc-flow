@@ -20,6 +20,10 @@ measurements. Use the current guides for supported behavior.
   verify the publication by operation ID.
   See [Batch Parquet](docs/table-engine/connectors/file.md#batch-parquet).
 
+- 2026-12-12: Add opt-in row and byte targets for streaming Parquet file
+  parts. The file sink groups adjacent batches in the same checkpoint epoch,
+  preserving the order and the publication contract.
+
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the
   compaction threshold. Managed checkpoints keep their established

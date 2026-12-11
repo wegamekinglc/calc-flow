@@ -1,16 +1,15 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use arrow::datatypes::SchemaRef;
 use calc_flow::{
     JsonMap, ProjectSourceBinding, Result, SecretReference, SecretResolver, SecretResolverKind,
 };
-use object_store::ClientOptions;
+use object_store::RetryConfig;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use url::{Host, Url};
 
-use super::{failure, invalid};
+use super::{failure, invalid, transport::PinnedHttp};
 use crate::arrow_schema::schema_from_spec;
 use crate::batch_parquet::{
     DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, MAX_BYTE_LIMIT, MAX_ROW_LIMIT, bounded_option,
@@ -125,23 +124,27 @@ impl Locator {
         secrets: &dyn SecretResolver,
     ) -> Result<AmazonS3> {
         let [access, secret] = REQUIRED_SECRETS;
+        let allow_http = self
+            .endpoint
+            .as_ref()
+            .is_some_and(|url| url.scheme() == "http");
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&self.bucket)
             .with_region(&self.region)
             .with_access_key_id(credential(secrets, access)?)
             .with_secret_access_key(credential(secrets, secret)?)
-            .with_client_options(
-                ClientOptions::new()
-                    .with_timeout(Duration::from_secs(30))
-                    .with_connect_timeout(Duration::from_secs(5)),
-            );
+            // A resumed HTTP body bypasses our version and length checks.
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            })
+            .with_http_connector(PinnedHttp::new(allow_http)?)
+            .with_allow_http(allow_http);
         if binding.secrets.contains_key(SESSION_TOKEN) {
             builder = builder.with_token(credential(secrets, SESSION_TOKEN)?);
         }
         if let Some(endpoint) = &self.endpoint {
-            builder = builder
-                .with_endpoint(endpoint.as_str())
-                .with_allow_http(endpoint.scheme() == "http");
+            builder = builder.with_endpoint(endpoint.as_str());
         }
         builder
             .build()
@@ -167,7 +170,12 @@ fn region(options: &JsonMap) -> Result<&str> {
 
 fn credential(secrets: &dyn SecretResolver, slot: &str) -> Result<String> {
     let reference = SecretReference::new(SecretResolverKind::Registered, slot)?;
-    let secret = secrets.resolve(&reference)?;
+    let secret = secrets.resolve(&reference).map_err(|_| {
+        failure(
+            "open",
+            format!("could not resolve S3 credential slot {slot}"),
+        )
+    })?;
     let value = std::str::from_utf8(secret.expose())
         .map_err(|_| failure("open", format!("S3 credential slot {slot} requires UTF-8")))?;
     if value.is_empty() {
@@ -251,5 +259,32 @@ fn secure_origin(url: &Url) -> bool {
         ("http", Some(Host::Ipv4(ip))) => ip.is_loopback(),
         ("http", Some(Host::Ipv6(ip))) => ip.is_loopback(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use calc_flow::{CalcFlowError, SecretHandle};
+
+    use super::*;
+
+    struct FailingResolver;
+
+    impl SecretResolver for FailingResolver {
+        fn resolve(&self, _reference: &SecretReference) -> Result<SecretHandle> {
+            Err(CalcFlowError::InvalidArgument {
+                field: "provider".into(),
+                message: "opaque resolver payload".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn test_credential_resolution_reports_only_the_connector_slot() {
+        let error = credential(&FailingResolver, "secret_access_key")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not resolve S3 credential slot secret_access_key"));
+        assert!(!error.contains("opaque resolver payload"));
     }
 }

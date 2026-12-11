@@ -69,3 +69,32 @@ def test_batch_s3_keeps_pinned_version_after_overwrite() -> None:
     assert {name: table.to_pydict() for name, table in plan.collect().items()} == {
         "output": {"id": list(range(8))}
     }
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires the connector-s3 build",
+)
+def test_runtime_capabilities_include_finite_s3_and_stream_metadata() -> None:
+    available = cf.Runtime().capabilities().connectors
+    (s3,) = [item for item in available if item.name == "s3"]
+    assert (s3.provider, s3.version, s3.kind) == (
+        "calc-flow-connectors",
+        "1.0.0",
+        "source",
+    )
+    assert s3.formats == ("parquet",)
+    assert s3.finite_read and not s3.finite_write
+    assert s3.capabilities.snapshot
+    assert s3.capabilities.replay == "unreplayable"
+    assert s3.options_schema["version_id"] == "string"
+
+    (file,) = [item for item in available if item.name == "file"]
+    assert file.kind == "both" and file.finite_read and file.finite_write
+    assert file.capabilities.replay == "replayable_exact"
+    assert "json" in file.formats
+    for stream in (item for item in available if item.name == "http"):
+        assert stream.kind == "source"
+        assert not stream.finite_read and not stream.finite_write
+        assert stream.capabilities.polling
+        assert stream.capabilities.delivery == "best_effort"

@@ -24,7 +24,7 @@ pub(super) struct VersionedReader {
     key: Path,
     version: String,
     length: u64,
-    etag: Option<String>,
+    etag: String,
     byte_limit: usize,
 }
 
@@ -47,12 +47,20 @@ impl VersionedReader {
                 "S3 response did not confirm the requested object version",
             ));
         }
+        let etag = result
+            .meta
+            .e_tag
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| failure("open", "S3 response did not provide an ETag"))?;
+        if !strong_etag(&etag) {
+            return Err(failure("open", "S3 response did not provide a strong ETag"));
+        }
         Ok(Self {
             store,
             key,
             version,
             length: result.meta.size,
-            etag: result.meta.e_tag,
+            etag,
             byte_limit: MAX_FOOTER_BYTES,
         })
     }
@@ -81,7 +89,7 @@ impl VersionedReader {
         }
         let options = GetOptions::new()
             .with_version(Some(&self.version))
-            .with_if_match(self.etag.clone())
+            .with_if_match(Some(self.etag.clone()))
             .with_range(Some(range.clone()));
         let result = self
             .store
@@ -95,7 +103,7 @@ impl VersionedReader {
     fn check_response(&self, response: &GetResult, range: &Range<u64>) -> Result<()> {
         if response.meta.version.as_deref() != Some(self.version.as_str())
             || response.meta.size != self.length
-            || response.meta.e_tag != self.etag
+            || response.meta.e_tag.as_deref() != Some(self.etag.as_str())
             || response.range != *range
         {
             return Err(failure(
@@ -105,6 +113,17 @@ impl VersionedReader {
         }
         Ok(())
     }
+}
+
+fn strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .is_some_and(|inner| {
+            inner
+                .bytes()
+                .all(|byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
+        })
 }
 
 fn bounded_length(range: &Range<u64>, file_length: u64, byte_limit: usize) -> Result<usize> {
@@ -194,3 +213,6 @@ impl AsyncFileReader for VersionedReader {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

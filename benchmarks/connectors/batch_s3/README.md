@@ -69,3 +69,78 @@ used the original version ID after the key was overwritten.
 [Source hashes](evidence/source-sha256.json) ·
 [Project fixture](evidence/project.json) ·
 [Host topology](evidence/host-cpu.json)
+
+## Reviewed source result
+
+The follow-up run used source commit `9ae326078bd8ec544f7175c56334542662ef8694`,
+which rejects partial bodies and allows one fresh request after a transport
+failure before response headers. It used the same service version, fixture
+dimensions and two rounds of ten pairs. The worker used CPU 26 and the
+observer used CPU 28. The loopback traffic bypassed the environment's HTTP
+proxy. The run took 16.20 seconds after a 35.07-second incremental release
+build. PyArrow verified 2,621,440 ordered rows across 40 measured processes,
+and the HTTP observer verified the pinned version across 560 requests.
+
+| Median               | Full scan   | Projected scan |
+|----------------------|-------------|----------------|
+| First visible        | 198.91 ms   | 52.87 ms       |
+| Verified drain       | 205.20 ms   | 55.79 ms       |
+| Verified rows/second | 319,383     | 1,174,706      |
+| S3 response bytes    | 50,926,006  | 279,232        |
+| Worker CPU time      | 60 ms       | 10 ms          |
+| Worker peak RSS      | 75.24 MiB   | 64.97 MiB      |
+
+Within this run, paired verified-drain changes were −69.85% and −73.80%,
+with intervals [−75.40%, −63.73%] and [−80.06%, −69.60%]. The projected
+scan transferred 99.45% fewer S3 response bytes.
+
+[Raw paired observations and HTTP traces](evidence/reviewed-release.json) ·
+[Source hashes](evidence/reviewed-source-sha256.json) ·
+[Project fixture](evidence/reviewed-project.json) ·
+[Host topology](evidence/host-cpu.json)
+
+## Strict HTTP transport result
+
+The final run measured source commit `e23bb49f415e709e4ae12b5e94fe955b6768089f`
+with redirects disabled, a required ETag, and transport retries limited to
+failures before response headers. The worker used CPU 26, the observer used
+CPU 28, and a fresh RustFS directory was served on CPUs 22 and 23. The direct
+loopback run took 6.49 seconds after a 46.97-second incremental release build.
+PyArrow verified 2,621,440 ordered rows across 40 measured processes, and the
+HTTP observer checked the pinned version across 560 requests.
+
+| Median               | Full scan   | Projected scan |
+|----------------------|-------------|----------------|
+| First visible        | 155.92 ms   | 44.47 ms       |
+| Verified drain       | 158.27 ms   | 46.25 ms       |
+| Verified rows/second | 414,080     | 1,417,121      |
+| S3 response bytes    | 50,926,006  | 279,232        |
+| Worker CPU time      | 40 ms       | 10 ms          |
+| Worker peak RSS      | 75.39 MiB   | 65.10 MiB      |
+
+Within this run, paired verified-drain changes were −70.82% and −69.83%,
+with intervals [−75.16%, −68.76%] and [−73.23%, −68.12%]. The projected scan
+transferred 99.45% fewer S3 response bytes.
+
+[Raw paired observations and HTTP traces](evidence/strict-transport-release.json) ·
+[Source hashes](evidence/strict-transport-source-sha256.json) ·
+[Project fixture](evidence/strict-transport-project.json) ·
+[Host topology](evidence/host-cpu.json)
+
+## Strong ETag follow-up
+
+The final profile requires a single strong, quoted ETag before any range is
+read. The raw socket test verified rejection of a wildcard, weak tag, unquoted
+token, tag list, and tag containing a space. The live RustFS fixture also
+verified the pinned version after overwrite and explicit failure after version
+removal.
+
+With the same two rounds of ten pairs, median verified drain was 171.88 ms
+for the full-column scan and 49.47 ms for the projected scan. Forty processes
+verified 2,621,440 rows and 560 versioned requests. Response bytes remained
+50,926,006 for the full scan and 279,232 for projection. This run took 8.81
+seconds, with a separate 24.23-second incremental release build.
+
+[Raw measurements](evidence/strong-etag-release.json) ·
+[Source hashes](evidence/strong-etag-source-sha256.json) ·
+[Observed project](evidence/strong-etag-project.json)
