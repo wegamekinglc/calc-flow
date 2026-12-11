@@ -216,6 +216,22 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         )[0]
         self.assertIn("--warmups 2", paired)
 
+    def test_kafka_ready_batching_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  kafka-ready:\n", 1)[1]
+        for text in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "apache/kafka:3.9.0",
+            "--partitions 2",
+            "kafka_ready_benchmark",
+            "benchmarks.connectors.kafka_ready.run",
+            "if: always()",
+        ):
+            self.assertIn(text, job)
+
     def test_complete_suite_runs_twice_daily_outside_regular_ci(self):
         linux = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
         self.assertNotIn("benchmark-smoke:", linux)
