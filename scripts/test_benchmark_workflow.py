@@ -47,6 +47,19 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
+    def test_jetstream_benchmark_uses_verified_loopback_service(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  jetstream-source:\n", 1)[1], maxsplit=1
+        )[0]
+        self.assertIn("sha256sum -c", job)
+        self.assertIn("-js -a 127.0.0.1 -p 14222", job)
+        self.assertIn("--test jetstream_connector -- --test-threads=1", job)
+        self.assertIn("python -m benchmarks.connectors.jetstream_source.run", job)
+        self.assertIn("path: target/benchmark-results/jetstream-source", job)
+
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"
@@ -359,6 +372,33 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             '--output "${{ github.workspace }}/benchmark-results/sql-datafusion/',
             paired,
         )
+
+    def test_finite_kafka_benchmark_uses_an_isolated_delete_policy_topic(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  kafka-history:\n", 1)[1], maxsplit=1
+        )[0]
+        definition, steps = job.split("    steps:\n", 1)
+        self.assertNotIn("job.services.", definition)
+        self.assertIn("image: mirror.gcr.io/apache/kafka:3.9.0", definition)
+        self.assertIn("KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}", steps)
+        self.assertIn(
+            "--partitions 2 --replication-factor 1 --config cleanup.policy=delete",
+            steps,
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/connectors/kafka_history/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['wall_clock_budget_seconds']}s "
+            'taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run',
+            steps,
+        )
+        self.assertIn("path: target/benchmark-results/kafka-history", steps)
 
     def test_paired_sql_datafusion_reports_upload_even_after_failure(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
@@ -767,7 +807,9 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
-        measured = suite.split("  suite:\n", 1)[1].split("  decode:\n", 1)[0]
+        measured = re.split(
+            r"^  [\w-]+:\n", suite.split("  suite:\n", 1)[1], maxsplit=1, flags=re.M
+        )[0]
         # The informational Kafka build stays off the Rust shard's timed path.
         self.assertNotIn("--lib perf::", measured)
         self.assertIn("if: matrix.family == 'connectors'", measured)
@@ -836,26 +878,60 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
-    def test_s3_runs_live_connector_checks_and_retains_all_profiles(self):
+    def test_s3_profiles_run_independently_with_live_checks_and_raw_evidence(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
-        job = suite.split("  batch-s3:\n", 1)[1].split("  batch-parquet:\n", 1)[0]
-        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
-        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
-        self.assertIn("sha256sum --check", job)
-        self.assertIn("--address 127.0.0.1:19354", job)
-        self.assertIn("--test finite_s3 --test stream_s3 --test s3_manifest_sink", job)
-        self.assertIn("benchmarks.connectors.batch_s3.run", job)
-        self.assertIn("benchmarks.connectors.stream_s3.run", job)
-        self.assertIn("benchmarks.connectors.stream_s3.verify_ranges", job)
-        self.assertIn("--example stream_s3_benchmark", job)
-        self.assertIn("--output target/s3-benchmark/stream", job)
-        self.assertIn("benchmarks.connectors.s3_manifest_sink.run", job)
-        self.assertIn("--example s3_manifest_sink_benchmark", job)
-        self.assertIn("--output target/s3-benchmark/manifest-sink", job)
-        self.assertIn("benchmark-batch-s3-${{ github.run_id }}", job)
-        self.assertIn("target/s3-benchmark/**/*.json", job)
+        remainder = suite.split("  batch-s3:\n", 1)[1]
+        job = re.split(r"\n  [a-z][a-z0-9-]*:\n", remainder, maxsplit=1)[0]
+        header, steps = job.split("    steps:\n", 1)
+        self.assertIn("fail-fast: false", header)
+        self.assertEqual(
+            re.findall(r"^          - profile: ([a-z-]+)$", header, re.MULTILINE),
+            ["batch", "stream", "manifest-sink", "multipart-sink"],
+        )
+        for profile, driver, worker, live_test, output in (
+            ("batch", "batch_s3", "batch_s3_benchmark", "finite_s3", "profile"),
+            ("stream", "stream_s3", "stream_s3_benchmark", "stream_s3", "stream"),
+            (
+                "manifest-sink",
+                "s3_manifest_sink",
+                "s3_manifest_sink_benchmark",
+                "s3_manifest_sink",
+                "manifest-sink",
+            ),
+            (
+                "multipart-sink",
+                "s3_multipart_sink",
+                "s3_manifest_sink_benchmark",
+                "s3_manifest_sink",
+                "multipart-sink",
+            ),
+        ):
+            self.assertIn(
+                f"- profile: {profile}\n"
+                f"            driver: {driver}\n"
+                f"            worker: {worker}\n"
+                f"            live_test: {live_test}\n"
+                f"            output: {output}\n",
+                header,
+            )
+        for required in (
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "--require-hashes benchmarks/requirements.lock",
+            "sha256sum --check",
+            "--address 127.0.0.1:19354",
+            "cargo test --release --locked -p calc-flow-connectors --features s3",
+            '--test "$S3_LIVE_TEST"',
+            '-m "benchmarks.connectors.$S3_DRIVER.run"',
+            'if [ "$S3_PROFILE" = stream ]; then',
+            "benchmarks.connectors.stream_s3.verify_ranges",
+            "if: always()",
+            "benchmark-batch-s3-${{ matrix.profile }}-",
+            "target/s3-benchmark/**/*.json",
+            "target/s3-benchmark/**/*.xml",
+        ):
+            self.assertIn(required, steps)
 
     def test_finite_clickhouse_is_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

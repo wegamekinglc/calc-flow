@@ -1,0 +1,22 @@
+   Compiling calc-flow-connectors v2026.12.5 (/home/wegamekinglc/.codex/worktrees/connector-jetstream-source/calc-flow/crates/calc-flow-connectors)
+    Finished `test` profile [unoptimized] target(s) in 5.14s
+     Running tests/jetstream_connector.rs (target/debug/deps/jetstream_connector-b261706e5eeb5871)
+
+running 1 test
+test jetstream_validates_broker_pull_limits_before_admission ... FAILED
+
+failures:
+
+---- jetstream_validates_broker_pull_limits_before_admission stdout ----
+
+thread 'jetstream_validates_broker_pull_limits_before_admission' (1274389) panicked at crates/calc-flow-connectors/tests/jetstream_connector.rs:613:5:
+open admitted incompatible pull limits: ["max_bytes", "max_expires"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    jetstream_validates_broker_pull_limits_before_admission
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.36s
+
+error: test failed, to rerun pass `-p calc-flow-connectors --test jetstream_connector`

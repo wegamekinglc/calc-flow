@@ -4,6 +4,9 @@
 
 #![cfg(feature = "kafka")]
 
+#[path = "kafka_history/cases.rs"]
+mod finite_history;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};

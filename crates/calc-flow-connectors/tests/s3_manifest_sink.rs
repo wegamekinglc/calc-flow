@@ -178,3 +178,73 @@ async fn test_recovery_checks_lineage_and_the_stored_part_row_count() {
     assert!(error.to_string().contains("row count differs"));
     resumed.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_multipart_staging_prepares_a_pinned_two_part_object() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let (_temp, prefix) = fresh_prefix();
+    let mut options = options(&fixture, &prefix);
+    options.insert("multipart_part_bytes".into(), json!(5 * 1024 * 1024));
+    options.insert(
+        "multipart_threshold_bytes".into(),
+        json!(5 * 1024 * 1024 + 1),
+    );
+    let mut writer = sink(&options).await;
+    writer.begin_epoch(Epoch::INITIAL).await.unwrap();
+
+    let batch = large_batch();
+    writer.write(&batch).await.unwrap();
+    let evidence = writer.pre_commit(Epoch::INITIAL).await.unwrap();
+    let object = &evidence["parts"][0]["object"];
+    assert!(object["bytes"].as_u64().unwrap() > 5 * 1024 * 1024);
+    assert!(object["etag"].as_str().unwrap().ends_with("-2\""));
+    assert!(
+        object["version_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && id != "null")
+    );
+    writer.commit(Epoch::INITIAL, &evidence).await.unwrap();
+    writer.close().await.unwrap();
+}
+
+fn large_batch() -> Batch {
+    use arrow::array::{ArrayRef, BinaryArray};
+    let buffers = (0..6).map(|row| vec![row; 1024 * 1024]).collect::<Vec<_>>();
+    let data = BinaryArray::from_iter_values(buffers.iter().map(Vec::as_slice));
+    let record = RecordBatch::try_from_iter([("payload", Arc::new(data) as ArrayRef)]).unwrap();
+    Batch::table(
+        vec![record],
+        BatchMetadata::new("input", 1, JsonMap::new()).unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_concurrent_identical_multipart_uploads_pin_the_same_version() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let (_temp, prefix) = fresh_prefix();
+    let mut options = options(&fixture, &prefix);
+    options.insert("multipart_part_bytes".into(), json!(5 * 1024 * 1024));
+    options.insert(
+        "multipart_threshold_bytes".into(),
+        json!(5 * 1024 * 1024 + 1),
+    );
+    let (mut first, mut second) = tokio::join!(sink(&options), sink(&options));
+    first.begin_epoch(Epoch::INITIAL).await.unwrap();
+    second.begin_epoch(Epoch::INITIAL).await.unwrap();
+    let input = large_batch();
+    let (left, right) = tokio::join!(first.write(&input), second.write(&input));
+    left.unwrap();
+    right.unwrap();
+    let (left, right) = tokio::join!(
+        first.pre_commit(Epoch::INITIAL),
+        second.pre_commit(Epoch::INITIAL),
+    );
+    assert_eq!(left.unwrap(), right.unwrap());
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+}

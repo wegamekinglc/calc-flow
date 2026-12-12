@@ -1,0 +1,201 @@
+{
+  "binary_sha256": "d8a785b5c8c3093192f7096f59574a1fe9744b5812edb1db2066cc9230aa96e0",
+  "cpu": "28",
+  "git_sha": "61c0722eca8ff1643db9524efb6017bcf961dc7e",
+  "git_tracked_status": "",
+  "host_cpu": {
+    "lscpu": [
+      {
+        "data": "x86_64",
+        "field": "Architecture:"
+      },
+      {
+        "data": "32-bit, 64-bit",
+        "field": "CPU op-mode(s):"
+      },
+      {
+        "data": "39 bits physical, 48 bits virtual",
+        "field": "Address sizes:"
+      },
+      {
+        "data": "Little Endian",
+        "field": "Byte Order:"
+      },
+      {
+        "data": "32",
+        "field": "CPU(s):"
+      },
+      {
+        "data": "0-31",
+        "field": "On-line CPU(s) list:"
+      },
+      {
+        "data": "GenuineIntel",
+        "field": "Vendor ID:"
+      },
+      {
+        "data": "13th Gen Intel(R) Core(TM) i9-13900HX",
+        "field": "Model name:"
+      },
+      {
+        "data": "6",
+        "field": "CPU family:"
+      },
+      {
+        "data": "183",
+        "field": "Model:"
+      },
+      {
+        "data": "2",
+        "field": "Thread(s) per core:"
+      },
+      {
+        "data": "16",
+        "field": "Core(s) per socket:"
+      },
+      {
+        "data": "1",
+        "field": "Socket(s):"
+      },
+      {
+        "data": "1",
+        "field": "Stepping:"
+      },
+      {
+        "data": "4838.39",
+        "field": "BogoMIPS:"
+      },
+      {
+        "data": "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid tsc_known_freq pni pclmulqdq vmx ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves avx_vnni vnmi umip waitpkg gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize ibt flush_l1d arch_capabilities",
+        "field": "Flags:"
+      },
+      {
+        "data": "VT-x",
+        "field": "Virtualization:"
+      },
+      {
+        "data": "Microsoft",
+        "field": "Hypervisor vendor:"
+      },
+      {
+        "data": "full",
+        "field": "Virtualization type:"
+      },
+      {
+        "data": "768 KiB (16 instances)",
+        "field": "L1d cache:"
+      },
+      {
+        "data": "512 KiB (16 instances)",
+        "field": "L1i cache:"
+      },
+      {
+        "data": "32 MiB (16 instances)",
+        "field": "L2 cache:"
+      },
+      {
+        "data": "36 MiB (1 instance)",
+        "field": "L3 cache:"
+      },
+      {
+        "data": "1",
+        "field": "NUMA node(s):"
+      },
+      {
+        "data": "0-31",
+        "field": "NUMA node0 CPU(s):"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Gather data sampling:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Ghostwrite:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Indirect target selection:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Itlb multihit:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability L1tf:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Mds:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Meltdown:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Mmio stale data:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Old microcode:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Reg file data sampling:"
+      },
+      {
+        "data": "Mitigation; Enhanced IBRS",
+        "field": "Vulnerability Retbleed:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Spec rstack overflow:"
+      },
+      {
+        "data": "Mitigation; Speculative Store Bypass disabled via prctl",
+        "field": "Vulnerability Spec store bypass:"
+      },
+      {
+        "data": "Mitigation; usercopy/swapgs barriers and __user pointer sanitization",
+        "field": "Vulnerability Spectre v1:"
+      },
+      {
+        "data": "Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S",
+        "field": "Vulnerability Spectre v2:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Srbds:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Tsa:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Tsx async abort:"
+      },
+      {
+        "data": "Not affected",
+        "field": "Vulnerability Vmscape:"
+      }
+    ]
+  },
+  "nats_sha256": "857671d469f38130c956bcff98edccb9392bb226cfc77bade241d328291958a3",
+  "nats_version": "0.5.2",
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.95.0\nLLVM version: 22.1.2",
+  "source_sha256": {
+    "Cargo.lock": "307a7df140df002237cf8f5031b5b8bae557d6c100659747d54ec3aaff63e501",
+    "benchmarks/connectors/jetstream_source/plan.json": "03d4f35cf5e8ae59816fa0bd09b80e61a376e1af6f2a79afe4b6c7eeb2d361d1",
+    "benchmarks/connectors/jetstream_source/run.py": "7ad28dc61ed295a558122c337e82512e560fc572ceab087c7a36891a25e73c71",
+    "crates/calc-flow-connectors/examples/jetstream_source_benchmark.rs": "6b4f2d0e62b21d15e785037100ab86c5bcf3042f73dc52d8aaca20ae4be5d0f4",
+    "crates/calc-flow-connectors/src/jetstream.rs": "5498f4248ac01e840cdb1f568885b675be67db43b9af1f2ba14782f1991b8454",
+    "crates/calc-flow-connectors/src/jetstream/source.rs": "d611192335b6cabcfb827c6bd84d4d6974ce9d2a7c1e0990176be92ce79aaf01",
+    "crates/calc-flow/src/config.rs": "68abbdae45af5525416564720653785e71e993932dcacc2d46dda2a1740e5ba7",
+    "crates/calc-flow/src/connector/registry.rs": "640eb8735527c4ab9c29035315562f396a8526b26d696b2e30e7bc806239e5bf",
+    "crates/calc-flow/src/continuous.rs": "4e7d54de86bbef912082e2a8b3a96aedd09bd081c66ccd16d3a0fcd2e99f302c"
+  }
+}

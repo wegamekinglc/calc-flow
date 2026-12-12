@@ -183,6 +183,7 @@ jobs:
           scripts.test_benchmark_rust_migrations
           scripts.test_benchmark_dependency_migrations
           scripts.test_benchmark_worker
+          scripts.test_benchmark_kafka_history
           scripts.test_benchmark_pytest
       - name: Test benchmark and performance support scripts
         timeout-minutes: 5
@@ -361,6 +362,71 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  kafka-history:
+    name: Finite Kafka history
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      kafka:
+        image: mirror.gcr.io/apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the isolated fixture and independent Kafka client
+        shell: bash
+        env:
+          KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}
+        run: |
+          mkdir -p target/benchmark-results/kafka-history
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
+          topic="cf-kafka-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for attempt in {1..15}; do
+            if timeout 10s docker exec "$KAFKA_HISTORY_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:9092 --create \
+              --topic "$topic" --partitions 2 --replication-factor 1 --config cleanup.policy=delete; then
+              printf 'KAFKA_HISTORY_TOPIC=%s\n' "$topic" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Build the optimized Kafka history worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-history-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features kafka --example kafka_history_benchmark \
+            2>&1 | tee target/benchmark-results/kafka-history/build.log
+      - name: Verify and measure Kafka history collection
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run \
+            --binary target/kafka-history-build/release/examples/kafka_history_benchmark \
+            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_HISTORY_TOPIC" \
+            --cpu "$engine" --output target/benchmark-results/kafka-history/profile \
+            2>&1 | tee target/benchmark-results/kafka-history/run.log
+          cat target/benchmark-results/kafka-history/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain Kafka history fixture, raw observations and provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/kafka-history
+          if-no-files-found: error
+          retention-days: 90
   kafka-avro:
     name: Kafka Confluent Avro and fixed JSON
     needs: prepare
@@ -983,11 +1049,40 @@ jobs:
           retention-days: 30
 
   batch-s3:
-    name: Version-pinned S3 Parquet projection
+    name: S3 Parquet (${{ matrix.profile }})
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: batch
+            driver: batch_s3
+            worker: batch_s3_benchmark
+            live_test: finite_s3
+            output: profile
+          - profile: stream
+            driver: stream_s3
+            worker: stream_s3_benchmark
+            live_test: stream_s3
+            output: stream
+          - profile: manifest-sink
+            driver: s3_manifest_sink
+            worker: s3_manifest_sink_benchmark
+            live_test: s3_manifest_sink
+            output: manifest-sink
+          - profile: multipart-sink
+            driver: s3_multipart_sink
+            worker: s3_manifest_sink_benchmark
+            live_test: s3_manifest_sink
+            output: multipart-sink
     env:
+      S3_PROFILE: ${{ matrix.profile }}
+      S3_DRIVER: ${{ matrix.driver }}
+      S3_WORKER: ${{ matrix.worker }}
+      S3_LIVE_TEST: ${{ matrix.live_test }}
+      S3_OUTPUT: ${{ matrix.output }}
       CARGO_TARGET_DIR: target/batch-s3-build
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
@@ -1030,8 +1125,7 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked -p calc-flow-connectors --features s3 \
-            --example batch_s3_benchmark --example stream_s3_benchmark \
-            --example s3_manifest_sink_benchmark 2>&1 | tee target/s3-benchmark/build.log
+            --example "$S3_WORKER" 2>&1 | tee target/s3-benchmark/build.log
       - name: Check the live versioned service, then measure matched readbacks
         shell: bash
         run: |
@@ -1056,23 +1150,16 @@ jobs:
           "$benchmark_python" -m benchmarks.connectors.batch_s3.fixture --output target/s3-tests
           CALC_FLOW_S3_TEST_FIXTURE="$PWD/target/s3-tests/fixture.json" \
             cargo test --release --locked -p calc-flow-connectors --features s3 \
-              --test finite_s3 --test stream_s3 --test s3_manifest_sink \
-              2>&1 | tee target/s3-benchmark/live-tests.log
+              --test "$S3_LIVE_TEST" 2>&1 | tee target/s3-benchmark/live-tests.log
           read -r worker_cpu observer_cpu < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
-          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.batch_s3.run \
-            --binary target/batch-s3-build/release/examples/batch_s3_benchmark \
+          output="target/s3-benchmark/$S3_OUTPUT"
+          taskset -c "$observer_cpu" "$benchmark_python" -m "benchmarks.connectors.$S3_DRIVER.run" \
+            --binary "target/batch-s3-build/release/examples/$S3_WORKER" \
             --service target/s3-service/rustfs --cpu "$worker_cpu" \
-            --output target/s3-benchmark/profile 2>&1 | tee target/s3-benchmark/run.log
-          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.stream_s3.run \
-            --binary target/batch-s3-build/release/examples/stream_s3_benchmark \
-            --service target/s3-service/rustfs --cpu "$worker_cpu" \
-            --output target/s3-benchmark/stream 2>&1 | tee target/s3-benchmark/stream.log
-          "$benchmark_python" -m benchmarks.connectors.stream_s3.verify_ranges \
-            target/s3-benchmark/stream
-          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.s3_manifest_sink.run \
-            --binary target/batch-s3-build/release/examples/s3_manifest_sink_benchmark \
-            --service target/s3-service/rustfs --cpu "$worker_cpu" \
-            --output target/s3-benchmark/manifest-sink 2>&1 | tee target/s3-benchmark/manifest-sink.log
+            --output "$output" 2>&1 | tee target/s3-benchmark/run.log
+          if [ "$S3_PROFILE" = stream ]; then
+            "$benchmark_python" -m benchmarks.connectors.stream_s3.verify_ranges "$output"
+          fi
       - name: Summarize matched S3 observations
         run: |
           python - <<'PYTHON'
@@ -1081,35 +1168,37 @@ jobs:
           from pathlib import Path
 
           profiles = {
-              "profile": "Version-pinned S3 Parquet projection",
+              "batch": "Version-pinned S3 Parquet projection",
               "stream": "Version-pinned S3 Parquet row-group recovery",
               "manifest-sink": "S3 Parquet epoch manifest recovery",
+              "multipart-sink": "S3 Parquet multipart staging",
           }
+          name = profiles[os.environ["S3_PROFILE"]]
+          path = Path("target/s3-benchmark") / os.environ["S3_OUTPUT"] / "results.json"
+          result = json.loads(path.read_text())
+          if result["status"] != "complete":
+              raise ValueError(f"{name} profile is incomplete")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              for profile, name in profiles.items():
-                  path = Path("target/s3-benchmark") / profile / "results.json"
-                  result = json.loads(path.read_text())
-                  if result["status"] != "complete":
-                      raise ValueError(f"{name} profile is incomplete")
-                  summary.write(f"## {name}\n")
-                  summary.write("| Arm | Verified drain | S3 response bytes | Peak RSS |\n")
-                  summary.write("|-----|----------------|-------------------|----------|\n")
-                  for arm, medians in result["summary"]["medians"].items():
-                      drain = medians["verified_drain_seconds"] * 1000
-                      s3 = medians.get("s3_response_bytes", medians.get("get_response_bytes", 0))
-                      rss = medians["worker_peak_rss_bytes"] / 2**20
-                      summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {rss:.2f} MiB |\n")
-                  summary.write("\n")
+              summary.write(f"## {name}\n")
+              summary.write("| Arm | Verified drain | S3 response bytes | S3 PUT bytes | Peak RSS |\n")
+              summary.write("|-----|----------------|-------------------|--------------|----------|\n")
+              for arm, medians in result["summary"]["medians"].items():
+                  drain = medians["verified_drain_seconds"] * 1000
+                  s3 = medians.get("s3_response_bytes", medians.get("get_response_bytes", 0))
+                  puts = medians.get("put_request_bytes", 0)
+                  rss = medians["worker_peak_rss_bytes"] / 2**20
+                  summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {puts:,.0f} | {rss:.2f} MiB |\n")
           PYTHON
       - name: Retain raw S3 benchmark evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: benchmark-batch-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          name: benchmark-batch-s3-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/s3-benchmark/**/*.json
             target/s3-benchmark/**/*.csv
             target/s3-benchmark/**/*.log
+            target/s3-benchmark/**/*.xml
           if-no-files-found: error
           retention-days: 30
 
@@ -1707,3 +1796,81 @@ jobs:
             target/postgres-batch-benchmark/**/*.csv
           if-no-files-found: error
           retention-days: 30
+
+  jetstream-source:
+    name: Managed JetStream source
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Download and verify isolated NATS service and CLI
+        shell: bash
+        run: |
+          mkdir -p target/benchmark-results/jetstream-source
+          curl --fail --location --retry 3 --max-time 30 \
+            https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-linux-amd64.tar.gz \
+            --output target/nats-server-v2.15.3-linux-amd64.tar.gz
+          curl --fail --location --retry 3 --max-time 30 \
+            https://github.com/nats-io/natscli/releases/download/v0.5.2/nats-0.5.2-linux-amd64.zip \
+            --output target/nats-0.5.2-linux-amd64.zip
+          sha256sum -c <<'SHA256'
+          32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797  target/nats-server-v2.15.3-linux-amd64.tar.gz
+          9dddf92072bba154c11a08165718fb6ee42af1f25ce4f1bb284d2fc141abcff2  target/nats-0.5.2-linux-amd64.zip
+          SHA256
+          tar -xzf target/nats-server-v2.15.3-linux-amd64.tar.gz -C target nats-server-v2.15.3-linux-amd64/nats-server
+          python -m zipfile -e target/nats-0.5.2-linux-amd64.zip target
+          chmod +x target/nats-0.5.2-linux-amd64/nats
+      - name: Build optimized JetStream worker and broker tests
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/jetstream-release
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features jetstream --example jetstream_source_benchmark \
+            2>&1 | tee target/benchmark-results/jetstream-source/build.log
+          cargo test --release --locked --no-run -p calc-flow-connectors --no-default-features \
+            --features jetstream --test jetstream_connector
+      - name: Verify acknowledgement semantics and measure JetStream collection
+        shell: bash
+        env:
+          CALC_FLOW_JETSTREAM_TEST_URL: nats://127.0.0.1:14222
+          CARGO_TARGET_DIR: target/jetstream-release
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          target/nats-server-v2.15.3-linux-amd64/nats-server \
+            -js -a 127.0.0.1 -p 14222 -sd target/jetstream-store \
+            > target/benchmark-results/jetstream-source/server.log 2>&1 &
+          broker_pid=$!
+          trap 'kill "$broker_pid" 2>/dev/null || true; wait "$broker_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..25}; do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/14222' 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          cargo test --release --locked -p calc-flow-connectors --no-default-features \
+            --features jetstream --test jetstream_connector -- --test-threads=1 \
+            2>&1 | tee target/benchmark-results/jetstream-source/broker-tests.log
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.jetstream_source.run \
+            --binary target/jetstream-release/release/examples/jetstream_source_benchmark \
+            --nats target/nats-0.5.2-linux-amd64/nats --server "$CALC_FLOW_JETSTREAM_TEST_URL" \
+            --cpu "$engine" --output target/benchmark-results/jetstream-source/profile \
+            2>&1 | tee target/benchmark-results/jetstream-source/run.log
+          cat target/benchmark-results/jetstream-source/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain JetStream observations with source provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-jetstream-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/jetstream-source
+          if-no-files-found: error
+          retention-days: 90

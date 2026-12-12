@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         NativeStreamSource,
         ParquetSink,
         _BatchFileSource,
+        _FiniteSource,
     )
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
     from calc_flow.runtime import StreamingJob
@@ -625,7 +626,7 @@ class Program:
 
     def execute(
         self,
-        inputs: Mapping[str, StreamInput | TableData | NativeArray],
+        inputs: Mapping[str, StreamInput | TableData | NativeArray | _FiniteSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -649,7 +650,7 @@ class Program:
                     "execute.watermarks is available for the streaming engine"
                 )
             return self.collect(
-                cast("Mapping[str, TableData | NativeArray]", inputs),
+                cast("Mapping[str, TableData | NativeArray | _FiniteSource]", inputs),
                 runtime=runtime,
                 options=options,
                 portability=portability,
@@ -948,7 +949,7 @@ class Program:
 
     def collect(
         self,
-        inputs: Mapping[str, TableData | NativeArray | _BatchFileSource],
+        inputs: Mapping[str, TableData | NativeArray | _FiniteSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -958,9 +959,9 @@ class Program:
         """Execute a fresh plan and return Arrow tables by declaration name."""
         self._require_engine("sql")
         from calc_flow.compute import _collect, _require_blocking
-        from calc_flow.io import _has_file_source
+        from calc_flow.io import _has_finite_source
 
-        if _has_file_source(inputs):
+        if _has_finite_source(inputs):
             import asyncio
 
             _require_blocking("collect")
@@ -981,7 +982,7 @@ class Program:
 
     def collect_async(
         self,
-        inputs: Mapping[str, TableData | NativeArray | _BatchFileSource],
+        inputs: Mapping[str, TableData | NativeArray | _FiniteSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -995,12 +996,12 @@ class Program:
         """
         self._require_engine("sql")
         from calc_flow.compute import _collect_async
-        from calc_flow.io import _collect_file_async, _has_file_source
+        from calc_flow.io import _collect_finite_async, _has_finite_source
 
-        if _has_file_source(inputs):
-            return _collect_file_async(
+        if _has_finite_source(inputs):
+            return _collect_finite_async(
                 self,
-                cast("Mapping[str, _BatchFileSource]", inputs),
+                cast("Mapping[str, _FiniteSource]", inputs),
                 runtime,
                 options,
                 portability,
@@ -1044,7 +1045,7 @@ class Program:
         mode: CompileMode | None = None,
         allowed_lateness_micros: int = 0,
         late_policy: LatePolicy = "error",
-        sources: Mapping[str, _BatchFileSource | NativeStreamSource] | None = None,
+        sources: Mapping[str, _FiniteSource | NativeStreamSource] | None = None,
         sinks: Mapping[str, ParquetSink | NativeStreamSink] | None = None,
         checkpoint_directory: str | os.PathLike[str] | None = None,
     ) -> ProjectDocument:
@@ -1088,7 +1089,7 @@ def _connector_project_document(
     runtime: Runtime,
     mode: CompileMode,
     connectors: tuple[
-        Mapping[str, _BatchFileSource | NativeStreamSource] | None,
+        Mapping[str, _FiniteSource | NativeStreamSource] | None,
         Mapping[str, ParquetSink | NativeStreamSink] | None,
     ],
     stream_options: tuple[str | os.PathLike[str] | None, int, LatePolicy],
@@ -1120,7 +1121,7 @@ def _connector_project_document(
     return _batch_connector_project_document(
         program,
         runtime,
-        cast("Mapping[str, _BatchFileSource] | None", sources),
+        cast("Mapping[str, _FiniteSource] | None", sources),
         cast("Mapping[str, ParquetSink] | None", sinks),
     )
 
@@ -1128,7 +1129,7 @@ def _connector_project_document(
 def _batch_connector_project_document(
     program: Program,
     runtime: Runtime,
-    sources: Mapping[str, _BatchFileSource] | None,
+    sources: Mapping[str, _FiniteSource] | None,
     sinks: Mapping[str, ParquetSink] | None,
 ) -> dict[str, object]:
     from calc_flow.io import _bound_document

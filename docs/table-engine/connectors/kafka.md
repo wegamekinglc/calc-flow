@@ -12,6 +12,68 @@ into Parquet, or [22_kafka_sink.py](../../../examples/22_kafka_sink.py) to write
 calculated totals to Kafka. Both compose `pipe(order_totals)` with Python
 operators and export a stream project before adding connector bindings.
 
+## Finite Kafka history
+
+Use a wheel built with `--features connector-kafka` to collect a bounded
+history from named partitions. Each start offset is inclusive. Opening a
+collection records each partition's last stable offset (LSO) and excludes
+that position and newer records from the result.
+
+```python
+import calc_flow as cf
+import pyarrow as pa
+
+schema = pa.schema([pa.field("order_id", pa.int64(), nullable=False)])
+orders = cf.table_input("orders", schema=schema)
+program = cf.Program(
+    "recent-orders",
+    mode="batch",
+    outputs={"ids": orders.select("order_id")},
+)
+
+history = cf.io.kafka_history_source(
+    "127.0.0.1:9092", "orders", start_offsets={0: 20, 1: 0}
+)
+ids = program.collect({"orders": history})["ids"]
+```
+
+The input schema describes the complete JSON record value, including columns
+the query projects away. Each message may hold one JSON object or multiple
+newline-delimited objects. A null value, invalid JSON, or message outside
+the configured row or byte budget fails collection. `max_batch_rows` defaults
+to 8,192, and `max_batch_bytes` defaults to 8 MiB and applies to both the
+Kafka value and the decoded Arrow batch. The collection's own result budgets
+still apply. A binding accepts at most 64 explicitly named partitions. Use
+`ORDER BY` when the output requires a total row order.
+
+The scan uses explicit assignment and `read_committed`. It skips aborted
+transactions, ignores consumer group commits, and fails if a start is outside
+the broker's retained committed interval or the frozen range becomes
+unavailable before a full scan completes. Every collection opens a fresh
+cut. This is one cut per partition, with no atomic cross-partition snapshot.
+
+Cancelling collection drops the active asynchronous configuration request
+and prevents queued scans and offset lookups from starting. A synchronous
+librdkafka metadata lookup that has already started can take up to its
+two-second timeout to finish. The worker checks for cancellation before
+requesting further offsets or fetching more records.
+
+Use an existing topic with effective `cleanup.policy=delete`. The connection
+must be allowed to read the topic and describe its configuration
+(`DescribeConfigs`), and its identity and delete-only cleanup policy must stay stable throughout
+the scan. Use trusted brokers and producers with bounded Kafka record batches.
+librdkafka can decompress transport batches before Calc Flow receives the
+individual values. The connector's row and byte limits apply to values and
+Arrow batches delivered to Calc Flow.
+
+Rust and data-only projects use connector `calc-flow-connectors/kafka/2.0.0`,
+format `json/1`, and an exact binding schema. Set the `bootstrap_servers`,
+`topic`, and `start_offsets` options, with partition IDs as canonical decimal
+object keys. Project bindings also support the existing Kafka TLS and SASL
+options, with the password supplied through the `sasl_password` secret slot.
+This source supports collection. Use a separate write operation to publish
+its result.
+
 ## Python source example
 
 Run [16_kafka_source.py](../../../examples/16_kafka_source.py).

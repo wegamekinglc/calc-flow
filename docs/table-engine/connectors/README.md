@@ -3,7 +3,7 @@
 [Table engine](../README.md) / [Streaming engine](../streaming-engine.md)
 
 Use native connectors to feed a continuous calculation from files, Kafka,
-databases, HTTP, or WebSocket, and to deliver its outputs. Choose a connector
+JetStream, databases, HTTP, or WebSocket, and to deliver its outputs. Choose a connector
 below for its Python example, service setup, project options, and delivery
 limits.
 
@@ -13,6 +13,7 @@ limits.
 | [Kafka](kafka.md)                  | `connector-kafka`          | [16_kafka_source.py](../../../examples/16_kafka_source.py)                   | [22_kafka_sink.py](../../../examples/22_kafka_sink.py)                  |
 | [Kafka](kafka.md) (protobuf)       | `connector-kafka`          | [27_kafka_protobuf_source.py](../../../examples/27_kafka_protobuf_source.py) | Source-only format                                                      |
 | [Kafka](kafka.md) (custom decoder) | `connector-kafka`          | [28_kafka_custom_decoder.py](../../../examples/28_kafka_custom_decoder.py)   | Source-only format                                                      |
+| [JetStream](jetstream.md)          | `connector-jetstream`      | [Managed project binding](jetstream.md)                                      | Source connector                                                        |
 | [PostgreSQL](postgresql.md)        | `connector-postgresql`     | [17_postgresql_source.py](../../../examples/17_postgresql_source.py)         | [23_postgresql_sink.py](../../../examples/23_postgresql_sink.py)        |
 | [MySQL](mysql.md)                  | `connector-mysql`          | [18_mysql_source.py](../../../examples/18_mysql_source.py)                   | [24_mysql_sink.py](../../../examples/24_mysql_sink.py)                  |
 | [ClickHouse](clickhouse.md)        | `connector-clickhouse`     | [19_clickhouse_source.py](../../../examples/19_clickhouse_source.py)         | [25_clickhouse_sink.py](../../../examples/25_clickhouse_sink.py)        |
@@ -23,10 +24,10 @@ The [S3 Parquet source](s3.md) reads one pinned object version in batch or
 stream projects. Streaming checkpoints resume inside a row group. Enable it
 with the optional `connector-s3` Python build feature.
 
-The streaming connectors above have standalone Python examples. Each
-builds an order-total pipeline with Python expressions, exports it to a
-stream project, and connects native transports to that graph. All examples
-filter out nonpositive quantities and project `id` and `total`.
+The standalone Python examples build an order-total pipeline with Python
+expressions, export it to a stream project, and connect native transports to
+that graph. All examples filter out nonpositive quantities and project `id`
+and `total`.
 
 The source programs read two sample orders, calculate totals,
 write Parquet, then read the committed output and check `[20.0, 60.0]` in ID

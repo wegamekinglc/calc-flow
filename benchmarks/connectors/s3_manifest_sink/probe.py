@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from benchmarks.connectors.batch_s3.probe import Handler, Probe
 
@@ -16,9 +17,22 @@ class PublicationProbe(Probe):
         self.RequestHandlerClass = PutHandler
         self.lose_manifest = False
         self.lost_manifest_replies = 0
+        self.lose_completion = False
+        self.lost_completions = 0
+        self.fail_part = False
+        self.max_put_bytes = 4 * 1024 * 1024
 
-    def lost(self, status: int, path: str) -> bool:
+    def lost(self, status: int, path: str, method: str) -> bool:
         with self._lock:
+            if (
+                self.lose_completion
+                and method == "POST"
+                and "uploadId=" in urlsplit(path).query
+                and status == 200
+            ):
+                self.lose_completion = False
+                self.lost_completions += 1
+                return True
             if self.lose_manifest and path.endswith("/manifest.json") and status == 200:
                 self.lose_manifest = False
                 self.lost_manifest_replies += 1
@@ -28,12 +42,23 @@ class PublicationProbe(Probe):
 
 class PutHandler(Handler):
     def do_PUT(self) -> None:
-        size = int(self.headers["Content-Length"])
-        if not 0 <= size <= 4 * 1024 * 1024:
+        self.mutate()
+
+    def do_POST(self) -> None:
+        self.mutate()
+
+    def do_DELETE(self) -> None:
+        self.mutate()
+
+    def mutate(self) -> None:
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 <= size <= self.server.max_put_bytes:
             self.send_error(413)
             return
+        body = self.rfile.read(size)
+        if self.inject_failure(size):
+            return
         origin = urlsplit(self.server.origin)
-        with_body = self.rfile.read(size)
         connection = HTTPConnection(origin.hostname, origin.port, timeout=15)
         try:
             connection.putrequest(
@@ -41,24 +66,24 @@ class PutHandler(Handler):
             )
             for name, value in self.headers.items():
                 connection.putheader(name, value)
-            connection.endheaders(with_body)
-            response = connection.getresponse()
-            self.forward_put(response, size)
+            connection.endheaders(body)
+            self.forward_mutation(connection.getresponse(), size)
         finally:
             connection.close()
 
-    def forward_put(self, response, size: int) -> None:
+    def inject_failure(self, size: int) -> bool:
+        query = parse_qs(urlsplit(self.path).query)
+        if self.server.fail_part and query.get("partNumber") == ["2"]:
+            self.server.fail_part = False
+            self.record_mutation(503, size, False, b"")
+            self.send_error(503)
+            return True
+        return False
+
+    def forward_mutation(self, response, size: int) -> None:
         payload = response.read()
-        lost = self.server.lost(response.status, self.path)
-        self.server.record(
-            {
-                "method": "PUT",
-                "status": response.status,
-                "conditional": self.headers.get("If-None-Match"),
-                "request_bytes": size,
-                "lost_response": lost,
-            }
-        )
+        lost = self.server.lost(response.status, self.path, self.command)
+        self.record_mutation(response.status, size, lost, payload)
         if lost:
             self.close_connection = True
             return
@@ -74,6 +99,30 @@ class PutHandler(Handler):
         self.end_headers()
         self.wfile.write(payload)
         self.wfile.flush()
+
+    def record_mutation(
+        self, status: int, size: int, lost: bool, payload: bytes
+    ) -> None:
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        signed = self.headers.get("Authorization", "").partition("SignedHeaders=")[2]
+        upload = query.get("uploadId", [None])[0]
+        if "uploads" in query:
+            found = re.search(rb"<UploadId>([^<>]{1,4096})</UploadId>", payload)
+            if found is not None:
+                upload = found.group(1).decode()
+        self.server.record(
+            {
+                "method": self.command,
+                "status": status,
+                "conditional": self.headers.get("If-None-Match"),
+                "conditional_signed": "if-none-match"
+                in signed.split(",")[0].split(";"),
+                "request_bytes": size,
+                "lost_response": lost,
+                "upload_id": upload,
+                "part_number": query.get("partNumber", [None])[0],
+            }
+        )
 
 
 @contextmanager

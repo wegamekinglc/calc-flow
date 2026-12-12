@@ -1,0 +1,382 @@
+[
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.37431009Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_0",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_0",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:12.232462715Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.359839252Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_0",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:12.41057903Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.569853312Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_1",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_1",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:12.431148522Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.556142682Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_1",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:12.61164872Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.775844443Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_2",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_2",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:12.634608322Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.762027979Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_2",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:12.813746064Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.975665467Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_3",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_3",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:12.834350486Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:12.962822071Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_3",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:13.014026161Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.1819975Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_4",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_4",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:13.041960387Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.168808517Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_4",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:13.220586089Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.382431119Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_5",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_5",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:13.24247697Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.37028052Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_5",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:13.421904915Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.574560385Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_6",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_6",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:13.443138608Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.563765665Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_6",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:13.627175822Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.789638143Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_7",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_7",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:13.650216673Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.775490645Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_7",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:13.830012093Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.994446814Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_8",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_8",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:13.85140634Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:13.984446132Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_8",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:14.035342621Z"
+  },
+  {
+    "ack_floor": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:14.198523078Z",
+      "stream_seq": 4
+    },
+    "config": {
+      "ack_policy": "explicit",
+      "ack_wait": 500000000,
+      "deliver_policy": "all",
+      "durable_name": "SAMPLE_9",
+      "max_ack_pending": 1,
+      "max_deliver": -1,
+      "max_waiting": 512,
+      "metadata": {
+        "_nats.level": "5",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.15.3"
+      },
+      "name": "SAMPLE_9",
+      "num_replicas": 0,
+      "pause_until": "0001-01-01T00:00:00Z",
+      "replay_policy": "instant"
+    },
+    "created": "2026-12-11T22:46:14.058728942Z",
+    "delivered": {
+      "consumer_seq": 4,
+      "last_active": "2026-12-11T22:46:14.182329128Z",
+      "stream_seq": 4
+    },
+    "name": "SAMPLE_9",
+    "num_ack_pending": 0,
+    "num_pending": 0,
+    "num_redelivered": 0,
+    "num_waiting": 0,
+    "stream_name": "CF_BENCH_55eed549dfce4ba895cf612b15452aa6",
+    "ts": "2026-12-11T22:46:14.238543095Z"
+  }
+]

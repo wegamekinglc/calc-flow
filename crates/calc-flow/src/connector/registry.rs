@@ -26,6 +26,14 @@ pub trait ConnectorSourceFactory: Send + Sync {
     /// The data-only descriptor this factory registers.
     fn descriptor(&self) -> &ConnectorDescriptor;
 
+    /// Returns whether a bound project source needs managed checkpoint storage.
+    ///
+    /// Factories opting in must provide an acknowledgement handle on their
+    /// opened source. The project runner checks this requirement without I/O.
+    fn requires_managed_checkpoints(&self, _options: &JsonMap) -> bool {
+        false
+    }
+
     /// Validates direction-specific options without opening external resources.
     ///
     /// # Errors

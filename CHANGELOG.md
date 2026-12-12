@@ -9,6 +9,9 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Add opt-in [multipart staging](docs/table-engine/connectors/s3.md#opt-in-multipart-staging)
+  to the S3 Parquet transactional sink.
+
 - 2026-12-12: Publish [S3 Parquet stream epochs](docs/table-engine/connectors/s3.md#transactional-parquet-output)
   through conditional manifests that name immutable part versions.
 
@@ -57,10 +60,20 @@ measurements. Use the current guides for supported behavior.
   in project-v3 to resume through the explicit runner.
   See [native stream connectors](docs/python-api.md#native-stream-connectors).
 
+- 2026-12-12: Read exact JSON values from a durable JetStream pull consumer
+  and acknowledge the broker after a managed checkpoint. Rust and
+  connector-enabled Python can bind the native source in a stream project.
+  See [JetStream source](docs/table-engine/connectors/jetstream.md).
+
 - 2026-12-12: Add opt-in streaming Parquet row-group replay. File sources
   emit bounded Arrow batches and resume at the next row inside the saved
   group after validating the input snapshot. See
   [Parquet row-group replay](docs/table-engine/connectors/file.md#parquet-row-group-replay).
+
+- 2026-12-12: Collect finite JSON history from Kafka using explicit partition
+  starts and committed broker end positions. The native source rejects
+  unavailable retained data and compacted topics.
+  See [Finite Kafka history](docs/table-engine/connectors/kafka.md#finite-kafka-history).
 
 - 2026-12-12: Add opt-in row and byte targets for streaming Parquet file
   parts. The file sink groups adjacent batches in the same checkpoint epoch,

@@ -1,0 +1,14 @@
+{
+  "git_sha": "d13ad7aa83c97cdcfd46d2d9c1475a6310e44824",
+  "worker_sha256": "bec46d541717df2ade9ed8fcf0a19a5c4d35538abe95dc5ae8a2272889efeed1",
+  "worker_compiler": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "release_profile": {
+    "lto": false,
+    "codegen_units": 16
+  },
+  "reported_cargo_build_seconds": 18.54,
+  "service_cpus": [
+    14,
+    15
+  ]
+}

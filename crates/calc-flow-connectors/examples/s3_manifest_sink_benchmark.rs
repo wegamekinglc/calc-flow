@@ -2,7 +2,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use arrow::array::Int64Array;
+use arrow::array::{ArrayRef, BinaryArray, Int64Array};
 use arrow::record_batch::RecordBatch;
 use calc_flow::{
     Batch, BatchMetadata, ConnectorIdentity, ConnectorRegistry, EnvironmentSecretResolver, Epoch,
@@ -108,8 +108,84 @@ async fn publish(
     }
 }
 
+fn large_batch() -> BenchResult<Batch> {
+    let buffers = (0..6).map(|row| vec![row; 1024 * 1024]).collect::<Vec<_>>();
+    let payload = BinaryArray::from_iter_values(buffers.iter().map(Vec::as_slice));
+    let record = RecordBatch::try_from_iter([("payload", Arc::new(payload) as ArrayRef)])?;
+    let metadata = BatchMetadata::new("bench", 1, JsonMap::new())?;
+    Ok(Batch::table(vec![record], metadata)?)
+}
+
+async fn publish_large(sink: &mut dyn TransactionalStreamSink, evidence: &Path) -> BenchResult<()> {
+    sink.begin_epoch(Epoch::INITIAL).await?;
+    sink.write(&large_batch()?).await?;
+    let state = sink.pre_commit(Epoch::INITIAL).await?;
+    std::fs::write(evidence, serde_json::to_vec(&state)?)?;
+    sink.commit(Epoch::INITIAL, &state).await?;
+    Ok(())
+}
+
+async fn write_large_and_close(
+    sink: &mut dyn TransactionalStreamSink,
+    evidence: &Path,
+) -> BenchResult<()> {
+    let outcome = publish_large(sink, evidence).await;
+    let closed = sink.close().await;
+    outcome?;
+    Ok(closed?)
+}
+
+async fn publish_large_and_signal(
+    sink: &mut dyn TransactionalStreamSink,
+    evidence: &Path,
+    ready: &Path,
+) -> BenchResult<()> {
+    write_large_and_close(sink, evidence).await?;
+    std::fs::write(ready, b"committed\n")?;
+    Ok(())
+}
+
+async fn wait_for_marker(path: &Path) -> BenchResult<()> {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn drop_write_and_wait(
+    sink: &mut dyn TransactionalStreamSink,
+    ready: &Path,
+) -> BenchResult<()> {
+    sink.begin_epoch(Epoch::INITIAL).await?;
+    let batch = large_batch()?;
+    let mut write = Box::pin(sink.write(&batch));
+    let held = ready.with_file_name("hold-part");
+    tokio::select! {
+        result = &mut write => {
+            result?;
+            return Err("write settled before the response was released".into());
+        }
+        result = wait_for_marker(&held) => result?,
+    }
+    drop(write);
+    std::fs::write(ready, b"dropped\n")?;
+    wait_for_marker(&ready.with_file_name("cleanup")).await?;
+    sink.close().await.map_err(Into::into)
+}
+
 async fn run(arm: &str, project: &Path, evidence: &Path, ready: &Path) -> BenchResult<()> {
     let mut sink = sink(project).await?;
+    if arm == "drop-write" {
+        return drop_write_and_wait(sink.as_mut(), ready).await;
+    }
+    if arm == "publish-large" {
+        return publish_large_and_signal(sink.as_mut(), evidence, ready).await;
+    }
     if arm == "prepare" {
         prepare(sink.as_mut(), evidence).await?;
     } else {
@@ -124,7 +200,7 @@ async fn main() -> BenchResult<()> {
     // These arguments select the benchmark arm, fixture, and evidence paths.
     let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args
     let [arm, project, evidence, ready] = arguments.as_slice() else {
-        return Err("usage: s3_manifest_sink_benchmark <prepare|rebuild|recover> <binding> <evidence> <ready>".into());
+        return Err("usage: s3_manifest_sink_benchmark <prepare|rebuild|recover|publish-large|drop-write> <binding> <evidence> <ready>".into());
     };
     run(arm, project.as_ref(), evidence.as_ref(), ready.as_ref()).await
 }

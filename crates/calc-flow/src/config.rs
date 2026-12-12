@@ -9,7 +9,7 @@ pub use finite_validation::{compile_batch_connector_project, validate_batch_conn
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -23,17 +23,17 @@ use crate::operator::{expression_query, supported_key_type};
 use crate::{
     Batch, BatchExecutionPlan, BatchKind, CalcFlowError, ConnectorIdentity,
     ConnectorRegistrySnapshot, ConnectorSinkFactory, ConnectorSourceFactory, CrossSectionOperator,
-    CrossSectionSpec, Cursor, DataFusionConfig, DeliveryGuarantee, DeliveryParticipant, Edge,
-    Epoch, ExpressionOperator, ExternalOperatorSpec, FormatIdentity, JsonMap, NodeOperator,
-    ParticipantRole, PipelineBuilder, Port, PortEndpoint, ProviderRegistry, Result, RetentionClass,
-    RollingOperator, RollingSpec, SecretHandle, SecretReference, SecretResolver,
-    SecretResolverKind, SinkBinding as RuntimeSinkBinding, SinkRecovery, SnapshotSqlOperator,
-    SourceBinding as RuntimeSourceBinding, SourceCapabilities, SourceEvent, SourceSchema,
-    SqlAggregateOutputMode, SqlOperator, StaticInputSpec, StreamAsofJoinSpec, StreamExecutionPlan,
-    StreamJoinOperator, StreamJoinSpec, StreamRequirements, StreamSink, StreamSource,
-    TransactionSupport, TransactionalStreamSink, UdfKind, UdfReference, UdfRegistrySnapshot,
-    UnionOperator, WatermarkPolicy, WindowAggregateOperator, WindowSpec,
-    validate_delivery_guarantee, validate_selected_udfs,
+    CrossSectionSpec, Cursor, DataFusionConfig, DeliveryGuarantee, DeliveryParticipant,
+    DurableCursorAcknowledger, Edge, Epoch, ExpressionOperator, ExternalOperatorSpec,
+    FormatIdentity, JsonMap, NodeOperator, ParticipantRole, PipelineBuilder, Port, PortEndpoint,
+    ProviderRegistry, Result, RetentionClass, RollingOperator, RollingSpec, SecretHandle,
+    SecretReference, SecretResolver, SecretResolverKind, SinkBinding as RuntimeSinkBinding,
+    SinkRecovery, SnapshotSqlOperator, SourceBinding as RuntimeSourceBinding, SourceCapabilities,
+    SourceEvent, SourceSchema, SqlAggregateOutputMode, SqlOperator, StaticInputSpec,
+    StreamAsofJoinSpec, StreamExecutionPlan, StreamJoinOperator, StreamJoinSpec,
+    StreamRequirements, StreamSink, StreamSource, TransactionSupport, TransactionalStreamSink,
+    UdfKind, UdfReference, UdfRegistrySnapshot, UnionOperator, WatermarkPolicy,
+    WindowAggregateOperator, WindowSpec, validate_delivery_guarantee, validate_selected_udfs,
 };
 
 pub const PROJECT_FORMAT_VERSION: u32 = 3;
@@ -1060,7 +1060,11 @@ fn build_project_runtime_sources(
         )?;
         let factory = connectors.resolve_source(&identity)?;
         let capabilities = source_capabilities(factory.as_ref(), binding, options)?;
+        let acknowledger = factory
+            .requires_managed_checkpoints(&binding.options)
+            .then(|| Arc::new(DeferredAcknowledger(OnceLock::new())));
         let source = DeferredProjectSource {
+            acknowledger,
             factory,
             binding: binding.clone(),
             secrets: ProjectBindingSecretResolver::new(
@@ -1266,7 +1270,24 @@ impl SecretResolver for ProjectBindingSecretResolver {
     }
 }
 
+struct DeferredAcknowledger(OnceLock<Arc<dyn DurableCursorAcknowledger>>);
+
+#[async_trait]
+impl DurableCursorAcknowledger for DeferredAcknowledger {
+    async fn acknowledge(&self, cursor: &Cursor) -> Result<()> {
+        self.0
+            .get()
+            .ok_or_else(|| CalcFlowError::Internal {
+                message: "project source acknowledger is not initialized".into(),
+            })?
+            .acknowledge(cursor)
+            .await
+    }
+}
+
 struct DeferredProjectSource {
+    acknowledger: Option<Arc<DeferredAcknowledger>>,
+
     factory: Arc<dyn ConnectorSourceFactory>,
     binding: ProjectSourceBinding,
     secrets: ProjectBindingSecretResolver,
@@ -1278,6 +1299,16 @@ struct DeferredProjectSource {
 impl StreamSource for DeferredProjectSource {
     fn capabilities(&self) -> SourceCapabilities {
         self.capabilities.clone()
+    }
+
+    fn requires_managed_checkpoints(&self) -> bool {
+        self.acknowledger.is_some()
+    }
+
+    fn durable_cursor_acknowledger(&self) -> Option<Arc<dyn DurableCursorAcknowledger>> {
+        self.acknowledger
+            .clone()
+            .map(|acknowledger| acknowledger as Arc<dyn DurableCursorAcknowledger>)
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
@@ -1292,6 +1323,15 @@ impl StreamSource for DeferredProjectSource {
         if let Err(error) = source.open(cursor).await {
             let _cleanup = source.close().await;
             return Err(error);
+        }
+        // The coordinator owns the proxy throughout startup. Publish the live
+        // handle only after the source has opened.
+        if let Some(acknowledger) = &self.acknowledger {
+            let handle = source.durable_cursor_acknowledger();
+            if let Err(error) = install_project_acknowledger(acknowledger, handle) {
+                let _cleanup = source.close().await;
+                return Err(error);
+            }
         }
         self.inner = Some(source);
         Ok(())
@@ -1312,6 +1352,112 @@ impl StreamSource for DeferredProjectSource {
             Some(source) => source.close().await,
             None => Ok(()),
         }
+    }
+}
+
+fn install_project_acknowledger(
+    deferred: &DeferredAcknowledger,
+    acknowledger: Option<Arc<dyn DurableCursorAcknowledger>>,
+) -> Result<()> {
+    let acknowledger = acknowledger.ok_or_else(|| CalcFlowError::InvalidArgument {
+        field: "sources".into(),
+        message: "managed project source did not supply an acknowledgement handle".into(),
+    })?;
+    deferred
+        .0
+        .set(acknowledger)
+        .map_err(|_| CalcFlowError::Internal {
+            message: "project source acknowledger was initialized twice".into(),
+        })
+}
+
+#[cfg(test)]
+mod deferred_source_tests {
+    use super::*;
+    use std::sync::Weak;
+
+    struct ConnectingFactory(Weak<()>);
+
+    #[async_trait]
+    impl ConnectorSourceFactory for ConnectingFactory {
+        fn descriptor(&self) -> &crate::ConnectorDescriptor {
+            unreachable!("the test wraps an already validated factory")
+        }
+
+        async fn open(&self, _: &JsonMap, _: &dyn SecretResolver) -> Result<Box<dyn StreamSource>> {
+            Ok(Box::new(ConnectingSource(Arc::new(ConnectionHandle {
+                _connection: self.0.upgrade().unwrap(),
+            }))))
+        }
+    }
+
+    struct ConnectionHandle {
+        _connection: Arc<()>,
+    }
+
+    #[async_trait]
+    impl DurableCursorAcknowledger for ConnectionHandle {
+        async fn acknowledge(&self, _: &Cursor) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ConnectingSource(Arc<ConnectionHandle>);
+
+    #[async_trait]
+    impl StreamSource for ConnectingSource {
+        fn capabilities(&self) -> SourceCapabilities {
+            unreachable!("the wrapper owns preflight capabilities")
+        }
+
+        fn durable_cursor_acknowledger(&self) -> Option<Arc<dyn DurableCursorAcknowledger>> {
+            Some(self.0.clone())
+        }
+
+        async fn open(&mut self, _: Option<Cursor>) -> Result<()> {
+            std::future::pending().await
+        }
+
+        async fn next(&mut self) -> Result<Option<SourceEvent>> {
+            unreachable!("a cancelled source does not poll")
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle() {
+        let connection = Arc::new(());
+        let mut source = DeferredProjectSource {
+            acknowledger: Some(Arc::new(DeferredAcknowledger(OnceLock::new()))),
+            factory: Arc::new(ConnectingFactory(Arc::downgrade(&connection))),
+            binding: serde_json::from_value(json!({
+                "binding": "input",
+                "connector": {"provider": "test", "name": "connecting", "version": "1"},
+            }))
+            .unwrap(),
+            secrets: ProjectBindingSecretResolver::new(BTreeMap::new(), None),
+            capabilities: SourceCapabilities {
+                replay_positioning: crate::ReplayPositioning::ExactPauseReportAndSeek,
+                delivery: crate::SourceDeliveryCapability::Lossless,
+                max_batch_rows: 1,
+                max_batch_bytes: 1024,
+                schema: SourceSchema::DynamicOrUnknown,
+                native_watermarks: crate::NativeWatermarkCapability::NeverEmits,
+            },
+            inner: None,
+        };
+        let coordinator_handle = source.durable_cursor_acknowledger().unwrap();
+        let mut opening = source.open(None);
+        assert!(futures::poll!(opening.as_mut()).is_pending());
+        assert_eq!(Arc::strong_count(&connection), 2);
+        drop(opening);
+        source.close().await.unwrap();
+        drop(source);
+        assert_eq!(Arc::strong_count(&connection), 1);
+        drop(coordinator_handle);
     }
 }
 

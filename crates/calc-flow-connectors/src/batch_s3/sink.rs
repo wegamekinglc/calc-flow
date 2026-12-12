@@ -1,5 +1,6 @@
 mod encode;
 mod manifest;
+mod multipart;
 mod storage;
 
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use encode::Input;
 use manifest::{Manifest, Part, digest, manifest_path, part_path};
 use storage::Storage;
 
-pub(super) const OPTIONS: [(&str, &str); 8] = [
+pub(super) const OPTIONS: [(&str, &str); 10] = [
     ("bucket", "string"),
     ("prefix", "string"),
     ("region", "string"),
@@ -33,6 +34,8 @@ pub(super) const OPTIONS: [(&str, &str); 8] = [
     ("max_part_rows", "u64"),
     ("max_part_bytes", "u64"),
     ("max_parts", "u64"),
+    ("multipart_threshold_bytes", "u64"),
+    ("multipart_part_bytes", "u64"),
 ];
 const MAX_PART_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PARTS: usize = 64;
@@ -46,6 +49,7 @@ struct Config {
     max_part_rows: usize,
     max_part_bytes: usize,
     max_parts: usize,
+    multipart: Option<multipart::Config>,
 }
 
 impl Config {
@@ -63,6 +67,7 @@ impl Config {
             .map(|bytes| digest(&bytes))
             .map_err(|_| invalid("prefix", "invalid S3 sink target"))?;
         let (max_part_rows, max_part_bytes, max_parts) = part_limits(options)?;
+        let multipart = multipart::Config::parse(options, max_part_bytes)?;
         Ok(Self {
             origin,
             prefix,
@@ -71,6 +76,7 @@ impl Config {
             max_part_rows,
             max_part_bytes,
             max_parts,
+            multipart,
         })
     }
 
@@ -154,14 +160,27 @@ impl ConnectorSinkFactory for Factory {
     ) -> Result<Option<Box<dyn TransactionalStreamSink>>> {
         let config = Config::parse(options)?;
         let slot = SecretReference::new(SecretResolverKind::Registered, SESSION_TOKEN)?;
-        let client = config
+        let (builder, transport) = config
             .origin
-            .client(secrets, secrets.has_reference(&slot) == Some(true))?;
+            .builder(secrets, secrets.has_reference(&slot) == Some(true))?;
+        let completion = config.multipart.map(|_| {
+            multipart::CompletionClient::new(
+                builder.clone(),
+                transport.clone(),
+                config.origin.identity().0,
+            )
+        });
+        let client = builder
+            .with_http_connector(transport)
+            .build()
+            .map_err(|_| failure("open", "could not configure the S3 sink client"))?;
         Ok(Some(Box::new(Sink {
             config,
             store: Storage(Arc::new(client)),
             active: None,
             encoding: None,
+            completion,
+            uploading: None,
         })))
     }
 }
@@ -180,6 +199,8 @@ struct Sink {
     store: Storage,
     active: Option<Active>,
     encoding: Option<Encoding>,
+    completion: Option<multipart::CompletionClient>,
+    uploading: Option<multipart::Operation>,
 }
 
 #[async_trait]
@@ -189,7 +210,7 @@ impl TransactionalStreamSink for Sink {
     }
 
     async fn begin_epoch(&mut self, epoch: Epoch) -> Result<()> {
-        self.settle_encoding().await?;
+        self.settle_pending().await?;
         if self.active.is_some() {
             return Err(failure(
                 "begin_epoch",
@@ -206,7 +227,7 @@ impl TransactionalStreamSink for Sink {
     }
 
     async fn write(&mut self, batch: &Batch) -> Result<()> {
-        self.settle_encoding().await?;
+        self.settle_pending().await?;
         let Some(input) = Input::from_batch(batch, &self.config)? else {
             return Ok(());
         };
@@ -216,7 +237,7 @@ impl TransactionalStreamSink for Sink {
         self.config
             .check_epoch_budget(index + 1, bytes.saturating_add(payload.len()))?;
         let key = part_path(&self.config.prefix, epoch, index, &sha256);
-        let object = self.store.create(&key, payload).await?;
+        let object = self.upload(key.clone(), payload).await?;
         self.keep_part(
             Part {
                 key: key.to_string(),
@@ -229,7 +250,7 @@ impl TransactionalStreamSink for Sink {
     }
 
     async fn pre_commit(&mut self, epoch: Epoch) -> Result<JsonMap> {
-        self.settle_encoding().await?;
+        self.settle_pending().await?;
         let active = self
             .active
             .as_mut()
@@ -258,7 +279,7 @@ impl TransactionalStreamSink for Sink {
     }
 
     async fn abort(&mut self, epoch: Epoch, _evidence: Option<&JsonMap>) -> Result<()> {
-        let pending = self.settle_encoding().await;
+        let pending = self.settle_pending().await;
         if self
             .active
             .as_ref()
@@ -283,7 +304,7 @@ impl TransactionalStreamSink for Sink {
     }
 
     async fn close(&mut self) -> Result<()> {
-        self.settle_encoding().await
+        self.settle_pending().await
     }
 }
 
@@ -343,6 +364,46 @@ impl Sink {
             self.finish_encoding().await?;
         }
         Ok(())
+    }
+
+    async fn upload(&mut self, key: Path, bytes: Bytes) -> Result<storage::Object> {
+        if let Some(config) = self.config.multipart.filter(|config| config.admits(&bytes)) {
+            let completion = self
+                .completion
+                .as_ref()
+                .expect("opt-in completion client")
+                .clone();
+            let upload =
+                multipart::Operation::start(self.store.clone(), completion, config, key, bytes);
+            let _cancel_on_drop = upload.cancel_on_drop();
+            self.uploading = Some(upload);
+            return self
+                .finish_upload()
+                .await?
+                .ok_or_else(|| failure("write", "owned S3 multipart operation was cancelled"));
+        }
+        self.store.create(&key, bytes).await
+    }
+
+    async fn finish_upload(&mut self) -> Result<Option<storage::Object>> {
+        let operation = self
+            .uploading
+            .as_mut()
+            .expect("S3 multipart operation started");
+        let result = (&mut operation.task).await;
+        self.uploading = None;
+        result.map_err(|_| multipart::join_error())?
+    }
+
+    async fn settle_pending(&mut self) -> Result<()> {
+        let encoding = self.settle_encoding().await;
+        let uploading = if let Some(operation) = &self.uploading {
+            operation.cancelled.cancel();
+            self.finish_upload().await.map(drop)
+        } else {
+            Ok(())
+        };
+        encoding.and(uploading)
     }
 
     async fn publish(&self, epoch: Epoch, manifest: &Manifest) -> Result<()> {

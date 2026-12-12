@@ -1,0 +1,15 @@
+{
+  "format_version": 1,
+  "kind": "absolute_native_connector",
+  "baseline": null,
+  "reason": "Calc Flow had no finite Kafka history reader at the parent revision.",
+  "cases": [
+    {"name": "one-partition", "start_offsets": {"0": 1}, "reason": "Explicit retained start and one broker-derived stable end"},
+    {"name": "two-partitions", "start_offsets": {"0": 1, "1": 1}, "reason": "Independent frozen ends and a complete scan of both assigned partitions"}
+  ],
+  "records_per_partition": 2048,
+  "samples_per_case": 10,
+  "warmups_per_case": 1,
+  "wall_clock_budget_seconds": 300,
+  "build_budget_seconds": 600
+}
