@@ -1,0 +1,3 @@
+GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cf_bounded`@`%`
+GRANT SESSION_VARIABLES_ADMIN ON *.* TO `cf_bounded`@`%`
+GRANT SELECT, INSERT, CREATE, DROP ON `calcflow`.`calc_flow_bounded_binlog_probe` TO `cf_bounded`@`%`
