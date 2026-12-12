@@ -21,9 +21,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CsvSource",
+    "NdjsonSource",
     "ParquetSink",
     "ParquetSource",
     "csv_source",
+    "ndjson_source",
     "parquet_sink",
     "parquet_source",
 ]
@@ -69,7 +71,25 @@ class CsvSource:
         )
 
 
-_BatchFileSource = Union[CsvSource, ParquetSource]
+@dataclass(frozen=True, slots=True)
+class NdjsonSource:
+    """An ordered local newline-delimited JSON file or directory snapshot."""
+
+    path: str
+    max_batch_rows: int | None = None
+    max_batch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        _check_limits(
+            "NdjsonSource",
+            max_batch_rows=self.max_batch_rows,
+            max_batch_bytes=self.max_batch_bytes,
+        )
+
+
+_BatchFileSource = Union[CsvSource, NdjsonSource, ParquetSource]
+_FILE_SOURCE_TYPES = (CsvSource, NdjsonSource, ParquetSource)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +119,17 @@ def csv_source(
 ) -> CsvSource:
     """Declare a local CSV file or directory for finite batch execution."""
     return CsvSource(_path(path), header, max_batch_rows, max_batch_bytes)
+
+
+def ndjson_source(
+    path: str | os.PathLike[str],
+    /,
+    *,
+    max_batch_rows: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> NdjsonSource:
+    """Declare a local NDJSON file or directory for finite batch execution."""
+    return NdjsonSource(_path(path), max_batch_rows, max_batch_bytes)
 
 
 def parquet_source(
@@ -140,14 +171,21 @@ def _check_limits(owner: str, **limits: int | None) -> None:
 
 def _has_file_source(inputs: object) -> bool:
     return isinstance(inputs, Mapping) and any(
-        isinstance(value, (CsvSource, ParquetSource)) for value in inputs.values()
+        isinstance(value, _FILE_SOURCE_TYPES) for value in inputs.values()
     )
+
+
+def _file_format(descriptor: _BatchFileSource | ParquetSink) -> str:
+    if isinstance(descriptor, CsvSource):
+        return "csv"
+    if isinstance(descriptor, NdjsonSource):
+        return "json"
+    return "parquet"
 
 
 def _connector_binding(
     descriptor: _BatchFileSource | ParquetSink, binding: str
 ) -> dict[str, object]:
-    name = "csv" if isinstance(descriptor, CsvSource) else "parquet"
     return {
         "binding": binding,
         "connector": {
@@ -155,7 +193,7 @@ def _connector_binding(
             "name": "file",
             "version": "2.0.0",
         },
-        "format": {"name": name, "version": "1"},
+        "format": {"name": _file_format(descriptor), "version": "1"},
         "options": {
             key: value for key, value in asdict(descriptor).items() if value is not None
         },
@@ -174,7 +212,7 @@ def _validate_bindings(
     expected = {_node_name(value._node): value for value in program.inputs}
     _check_input_names(sources, expected, "sources", _input_kind)
     for name, source in sources.items():
-        if not isinstance(source, (CsvSource, ParquetSource)) or not isinstance(
+        if not isinstance(source, _FILE_SOURCE_TYPES) or not isinstance(
             expected[name], TableExpr
         ):
             raise TypeError(

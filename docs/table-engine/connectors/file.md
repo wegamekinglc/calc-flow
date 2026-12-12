@@ -77,6 +77,38 @@ the source directory and retain the operation ID to verify publication later.
 Project-v3 uses the same `calc-flow-connectors/file/2.0.0` identity with the
 `csv/1` format reference on the source.
 
+## Batch NDJSON
+
+Bind a local newline-delimited JSON file or directory to a batch program
+with `cf.io.ndjson_source(path)`. Use `table_input` to declare the exact
+Arrow schema. A directory may contain `.ndjson` and `.jsonl` files, read in
+sorted order. Blank lines and empty files contribute zero rows.
+
+Use one UTF-8 JSON object per line. Field order is flexible. The reader
+rejects unknown fields, duplicate field names, and absent or null required
+fields. A missing nullable field produces null. The reader validates
+primitive types, integer ranges, and temporal strings across the object
+before converting the selected values with Arrow.
+
+`max_batch_rows` limits the number of rows emitted at once. `max_batch_bytes`
+limits each raw line, the total raw bytes in one batch, and the emitted Arrow
+batch size. Newline bytes count toward the raw line limit. Projection still
+validates the complete JSON object before converting the requested fields.
+
+```python
+import calc_flow as cf
+
+orders = cf.table_input("orders", schema=[cf.Field("id", "int64")])
+program = cf.Program("orders", mode="batch", outputs={"ids": orders.select("id")})
+sources = {"orders": cf.io.ndjson_source("orders.ndjson")}
+
+ids = program.collect(sources)["ids"]
+```
+
+Use `Program.write_async` with a `parquet_sink` to publish a target from the
+same NDJSON snapshot. Put the target outside the source directory. The
+Project-v3 source uses `calc-flow-connectors/file/2.0.0` with `json/1`.
+
 ## Group small streaming writes
 
 For a streaming Parquet sink with managed checkpoints, set `target_part_rows` or

@@ -185,6 +185,15 @@ fn read_chars() -> BenchResult<u64> {
         .parse()?)
 }
 
+fn input_format(input: &Path) -> BenchResult<&'static str> {
+    match input.extension().and_then(std::ffi::OsStr::to_str) {
+        Some("csv") => Ok("csv"),
+        Some("ndjson") => Ok("json"),
+        Some("parquet") => Ok("parquet"),
+        _ => Err("expected a .csv, .ndjson, or .parquet fixture".into()),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> BenchResult<()> {
     // These arguments select the benchmark arm, fixture, and result paths.
@@ -193,11 +202,7 @@ async fn main() -> BenchResult<()> {
         return Err("usage: batch_parquet_benchmark <arm> <input> <target> <low> <high>".into());
     };
     let input = Path::new(input);
-    let input_format = match input.extension().and_then(std::ffi::OsStr::to_str) {
-        Some("csv") => "csv",
-        Some("parquet") => "parquet",
-        _ => return Err("expected a .csv or .parquet fixture".into()),
-    };
+    let input_format = input_format(input)?;
     let document = project(
         input,
         Path::new(target),

@@ -110,8 +110,8 @@ pub(crate) fn validate(binding: &ProjectSourceBinding) -> Result<()> {
 pub(crate) async fn open(binding: &ProjectSourceBinding) -> Result<OpenedFiniteSource> {
     let options = SourceOptions::parse(binding)?;
     tokio::task::spawn_blocking(move || {
-        let (root, paths) =
-            snapshot_paths(&options.path, "csv").map_err(|error| failure("open", error))?;
+        let (root, paths) = snapshot_paths(&options.path, FileFormat::Csv)
+            .map_err(|error| failure("open", error))?;
         let files = paths
             .into_iter()
             .map(|path| {

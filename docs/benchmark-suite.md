@@ -163,6 +163,13 @@ profile measures publication through `Program.write_async`. Both verify every
 published result independently and upload raw timings and provenance in
 `benchmark-batch-csv-*` artifacts.
 
+The [finite NDJSON connector profiles](../benchmarks/connectors/batch_ndjson/README.md)
+use the same schedule and Parquet publication boundary. The native profile
+compares early JSON column projection with materializing all fields. The
+Python profile measures the installed release wheel's public API. Both
+retain independent verification results and process measurements in
+`benchmark-batch-ndjson-*` artifacts.
+
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|
 | Calc Flow SQL 1T / 4T    | Yes         | Yes         | Yes         | Yes         | Yes     | Yes      | Through 1M    |
