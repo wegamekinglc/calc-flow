@@ -270,3 +270,72 @@ def test_explicit_path_workspace_failure_surfaces_reason_detail(tmp_path):
     assert failure is not None
     assert "ASOF admission workspace exceeds max_state_bytes" in failure
     assert "asof_workspace_limit_exceeded" in failure
+
+
+def test_offline_asof_validation_matches_terminal_restore(tmp_path):
+    import hashlib
+    import json
+
+    async def runner():
+        plan = Program(
+            "asof-validation", mode="stream", outputs={"result": _joined(RECOMMENDED)}
+        ).compile_stream()
+        sources = {}
+        for name, table in (
+            ("facts.input", fact_table(1)),
+            ("dims.input", dim_table()),
+        ):
+            source = _InteractiveSource(max_batch_rows=BATCH_ROWS)
+            await source.push(
+                cf.Data(cf.Batch.from_pyarrow(table), cf.Cursor(b"1", {"rows": 1}))
+            )
+            await source.push(None)
+            sources[name] = cf.SourceBinding(
+                source, watermark_policy=cf.SourceProvidedWatermarks()
+            )
+        return cf.StreamingRunner(
+            plan,
+            sources,
+            {"output": [cf.SinkBinding.ordinary("out", _CountingSink())]},
+            cf.ManagedCheckpointRuntime(tmp_path),
+        )
+
+    def digest(value):
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    async def run():
+        job = await (await runner()).start_async()
+        assert (await job.wait_async()).state == "completed"
+        path = tmp_path / "manifests/lineage/manifests/epoch-1.json"
+        manifest = json.loads(path.read_bytes())
+        node, entry = next(
+            (name, entry)
+            for name, entry in manifest["operators"].items()
+            if entry["inline_metadata"].get("kind") == "stream_asof_join"
+        )
+        target = await runner()
+        report = await target.validate_operator_state_async(tmp_path)
+        assert report.operators[node] == cf.OperatorStateValidation.PASSED
+        assert all(
+            status == cf.OperatorStateValidation.NOT_COVERED
+            for name, status in report.operators.items()
+            if name != node
+        )
+        restored = await target.start_async()
+        assert (await restored.wait_async()).state == "completed"
+
+        metadata = entry["inline_metadata"]
+        assert metadata["layout_version"] == 12
+        metadata["layout_version"] = 11
+        entry["state_fingerprint"] = digest(metadata)
+        del manifest["manifest_fingerprint"]
+        manifest["manifest_fingerprint"] = digest(manifest)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        target = await runner()
+        report = await target.validate_operator_state_async(tmp_path)
+        assert report.operators[node] == cf.OperatorStateValidation.FAILED
+        with pytest.raises(cf.StreamingRuntimeError):
+            await target.start_async()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))

@@ -191,6 +191,18 @@ async fn checks_manifest_only_root_without_calling_connectors_or_leaving_files()
     assert_eq!(report.next_epoch, Epoch::INITIAL.next().unwrap());
     assert!(!report.runtime_config_changed);
 
+    let validation = require_send(target.validate_operator_state(&offline))
+        .await
+        .unwrap();
+    assert_eq!(validation.checkpoint.identity, report);
+    assert_eq!(
+        validation.operators,
+        BTreeMap::from([(
+            "merge".into(),
+            calc_flow::OperatorStateValidation::NotCovered
+        )])
+    );
+
     let tuned = target
         .with_runtime_config(StreamRuntimeConfig {
             checkpoint_interval: Duration::from_secs(30),
@@ -216,6 +228,10 @@ async fn rejects_a_different_sink_binding_id() {
 
     assert!(matches!(error, CalcFlowError::CheckpointMismatch { .. }));
     assert!(!error.to_string().contains("private-other-sink"));
+    assert!(matches!(
+        target.validate_operator_state(dir.path()).await,
+        Err(CalcFlowError::CheckpointMismatch { .. })
+    ));
 }
 
 #[tokio::test]

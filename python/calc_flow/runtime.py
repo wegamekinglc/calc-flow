@@ -1321,6 +1321,35 @@ class CheckpointPreflightReport:
     verification: CheckpointVerificationStats
 
 
+class OperatorStateValidation(StrEnum):
+    """Offline decode result for a single compiled operator."""
+
+    PASSED = "passed"
+    FAILED = "failed"
+    NOT_COVERED = "not_covered"
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorStateValidationReport:
+    """Verified checkpoint and per-operator results, keyed by compiled ID."""
+
+    checkpoint: CheckpointPreflightReport
+    operators: Mapping[str, OperatorStateValidation]
+
+
+def _checkpoint_report(
+    result: tuple[int, int, int, bool, int, int, int, int],
+) -> CheckpointPreflightReport:
+    version, epoch, next_epoch, changed, objects, size, indexes, pages = result
+    return CheckpointPreflightReport(
+        version,
+        epoch,
+        next_epoch,
+        changed,
+        CheckpointVerificationStats(objects, size, indexes, pages),
+    )
+
+
 class StreamingRunner:
     """One-shot source-driven continuous runner owning all bindings.
 
@@ -1414,26 +1443,46 @@ class StreamingRunner:
         this runner raises RuntimeError. Cancellation waits for the active read
         to settle before the runner can be used again.
         """
+        result = await self._preflight(root, self._inner.preflight_checkpoint_async)
+        return _checkpoint_report(result)
+
+    async def validate_operator_state_async(
+        self, root: str | os.PathLike[str]
+    ) -> OperatorStateValidationReport:
+        """Verify a stable offline checkpoint and decode supported operator state.
+
+        Inspect every entry in ``operators``. Snapshot SQL and native ASOF
+        decode in isolation. ASOF source replay and other operators are
+        ``not_covered``. Identity, version and integrity errors raise, while
+        decoder failures appear as ``failed``. No connector is opened or state
+        written. Cancellation waits for the check to settle before reuse.
+        """
+        checkpoint, operators = await self._preflight(
+            root, self._inner.validate_operator_state_async
+        )
+        return OperatorStateValidationReport(
+            _checkpoint_report(checkpoint),
+            MappingProxyType(
+                {
+                    key: OperatorStateValidation(value)
+                    for key, value in operators.items()
+                }
+            ),
+        )
+
+    async def _preflight(
+        self, root: str | os.PathLike[str], check: Callable[[str], Awaitable[T]]
+    ) -> T:
         if not self._operation.acquire(blocking=False):
             raise RuntimeError("another streaming runner operation is in progress")
         try:
-            operation = asyncio.ensure_future(
-                self._inner.preflight_checkpoint_async(os.fspath(root))
-            )
+            operation = asyncio.ensure_future(check(os.fspath(root)))
             try:
-                result = await asyncio.shield(operation)
+                return await asyncio.shield(operation)
             except asyncio.CancelledError as cancellation:
                 await _raise_after_cancellation_cleanup(
                     asyncio.gather(operation, return_exceptions=True), cancellation
                 )
-            version, epoch, next_epoch, changed, objects, size, indexes, pages = result
-            return CheckpointPreflightReport(
-                version,
-                epoch,
-                next_epoch,
-                changed,
-                CheckpointVerificationStats(objects, size, indexes, pages),
-            )
         finally:
             self._operation.release()
 

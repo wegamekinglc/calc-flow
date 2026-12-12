@@ -1694,6 +1694,10 @@ impl StreamExecutionPlan {
             .collect()
     }
 
+    pub(crate) fn checkpoint_nodes(&self) -> &[RuntimeStreamNode] {
+        &self.nodes
+    }
+
     pub(crate) fn checkpoint_operator_ids(&self) -> impl Iterator<Item = &str> {
         self.nodes.iter().map(|node| node.operator_id.as_str())
     }

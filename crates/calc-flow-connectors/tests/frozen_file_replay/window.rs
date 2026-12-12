@@ -1,5 +1,7 @@
 use super::*;
-use calc_flow::{SourceHistoryContext, SourceHistoryReplayFactory, StreamRuntimeConfig};
+use calc_flow::{
+    OperatorStateValidation, SourceHistoryContext, SourceHistoryReplayFactory, StreamRuntimeConfig,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct CountedFactory {
@@ -161,10 +163,19 @@ async fn recovery_case(rows: u64, cuts: u64, idle_right: bool, projection: Proje
             idle_right: false,
             projection,
         },
-    )
-    .start()
-    .await
-    .unwrap();
+    );
+    let report = second.validate_operator_state(&checkpoints).await.unwrap();
+    assert_eq!(report.checkpoint.identity.epoch, unchanged);
+    assert_eq!(
+        report.operators["asof"],
+        if replay {
+            OperatorStateValidation::NotCovered
+        } else {
+            OperatorStateValidation::Passed
+        }
+    );
+    assert_eq!(replay_count.load(Ordering::Relaxed), 0);
+    let second = second.start().await.unwrap();
     assert_eq!(second.wait().await.state, JobState::Completed);
     assert_outputs(root.path(), rows, projection);
     let rebuilt_rows = replay_count.load(Ordering::Relaxed);

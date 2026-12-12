@@ -56,6 +56,16 @@ impl StreamAsofJoinOperator {
         )?)
     }
 
+    pub(crate) fn validate_native_restore(
+        &mut self,
+        snapshot: &crate::OperatorStateSnapshot,
+        progress: &crate::IngressProgressSnapshot,
+        frontier: Option<crate::EventTime>,
+    ) -> Result<()> {
+        let _credit = self.cpu_work_credit(size_of::<RestoreWork>())?;
+        self.restore_with_progress(snapshot, progress, frontier)
+    }
+
     pub(crate) async fn restore_managed(
         self: Box<Self>,
         snapshot: crate::OperatorStateSnapshot,

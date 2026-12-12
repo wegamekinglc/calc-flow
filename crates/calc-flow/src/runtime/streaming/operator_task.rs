@@ -1076,6 +1076,14 @@ async fn restore_asof_managed(
     Ok(())
 }
 
+pub(super) fn restored_ingress_progress<'a>(
+    ingresses: impl IntoIterator<Item = &'a String>,
+    progress: &BTreeMap<String, OperatorIngressManifestEntry>,
+    frontier: Option<EventTime>,
+) -> Result<IngressProgressSnapshot> {
+    Ok(OperatorInputProgress::restore(ingresses, progress, frontier)?.snapshot())
+}
+
 pub(super) fn validate_sql_restore_progress<'a>(
     ingresses: impl IntoIterator<Item = &'a String>,
     progress: &BTreeMap<String, OperatorIngressManifestEntry>,

@@ -9,10 +9,10 @@ use std::{
 
 use calc_flow::{
     Batch, Cursor, EdgeBudget, JobState, JsonMap, ManagedCheckpointRuntime,
-    NativeWatermarkCapability, PipelineBuilder, ReplayPositioning, Result, SinkBinding,
-    SourceBinding, SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema,
-    StreamRequirements, StreamRuntimeConfig, StreamSink, StreamSource, StreamingRunner,
-    UdfRegistrySnapshot,
+    NativeWatermarkCapability, OperatorStateValidation, PipelineBuilder, ReplayPositioning, Result,
+    SinkBinding, SourceBinding, SourceCapabilities, SourceDeliveryCapability, SourceEvent,
+    SourceSchema, StateBudget, StreamRequirements, StreamRuntimeConfig, StreamSink, StreamSource,
+    StreamingRunner, UdfRegistrySnapshot,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -251,4 +251,110 @@ async fn test_native_oversized_input_fails_without_partial_snapshot_output() {
         "source capability exceeds the entire-message edge budget"
     );
     assert!(output.try_recv().is_err());
+}
+
+async fn partial_runner(root: &std::path::Path) -> StreamingRunner {
+    let (tx, p) = source();
+    tx.send(data(&[1, 2], 1)).unwrap();
+    let (_, q) = source();
+    runner(
+        root,
+        p,
+        q,
+        mpsc::unbounded_channel().0,
+        EdgeBudget::default(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_offline_validation_respects_target_budgets_before_real_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = partial_runner(root).await.start().await.unwrap();
+    assert_eq!(job.wait().await.state, JobState::Completed);
+
+    for budget in [
+        StateBudget::new(1, 1 << 20).unwrap(),
+        StateBudget::new(10, 1).unwrap(),
+    ] {
+        let target = partial_runner(root)
+            .await
+            .with_runtime_config(StreamRuntimeConfig {
+                sql_snapshot_state_budget: Some(budget),
+                ..StreamRuntimeConfig::default()
+            })
+            .unwrap();
+        let report = target.validate_operator_state(root).await.unwrap();
+        assert!(report.checkpoint.identity.runtime_config_changed);
+        assert_eq!(
+            report.operators["valuation"],
+            OperatorStateValidation::Failed
+        );
+        assert!(target.start().await.is_err());
+    }
+
+    let target = partial_runner(root).await;
+    let report = target.validate_operator_state(root).await.unwrap();
+    assert_eq!(
+        report.operators["valuation"],
+        OperatorStateValidation::Passed
+    );
+    assert_eq!(
+        target.start().await.unwrap().wait().await.state,
+        JobState::Completed
+    );
+}
+
+#[tokio::test]
+async fn test_offline_validation_detects_incompatible_checksummed_layout() {
+    use calc_flow::canonical_json;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = partial_runner(root).await.start().await.unwrap();
+    assert_eq!(job.wait().await.state, JobState::Completed);
+    let path = root.join("manifests/lineage/manifests/epoch-1.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let digest = |value: &Value| hex::encode(Sha256::digest(canonical_json(value).unwrap()));
+    for key in ["__calc_flow_operator_state_version", "snapshot_sql_layout"] {
+        let mut edited = manifest.clone();
+        let entry = &mut edited["operators"]["valuation"];
+        let metadata = &mut entry["inline_metadata"];
+        assert!(metadata[key].is_u64());
+        metadata[key] = json!(99);
+        entry["state_fingerprint"] = json!(digest(metadata));
+        edited
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_fingerprint");
+        edited["manifest_fingerprint"] = json!(digest(&edited));
+        let bytes = canonical_json(&edited).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let target = partial_runner(root).await;
+        let verified = target.preflight_verified_checkpoint(root).await.unwrap();
+        let result = target.validate_operator_state(root).await;
+        if key == "snapshot_sql_layout" {
+            let report = result.unwrap();
+            assert_eq!(report.checkpoint, verified);
+            assert_eq!(
+                report.operators["valuation"],
+                OperatorStateValidation::Failed
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(calc_flow::CalcFlowError::CheckpointMismatch { .. })
+            ));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        assert!(
+            target.start().await.is_err(),
+            "real restore accepted {key}=99"
+        );
+    }
 }
