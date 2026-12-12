@@ -12,6 +12,7 @@ use mysql_async::{
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
+mod bounded;
 mod measure;
 mod verify;
 
@@ -68,10 +69,10 @@ fn decode_image(image: BinlogRow) -> Outcome<Image> {
     Ok(mysql_async::from_row_opt(Row::try_from(image)?)?)
 }
 
-fn changes(stream: &BinlogStream, rows: &RowsEventData<'_>) -> Outcome<Vec<Change>> {
+fn changes(stream: &BinlogStream, rows: &RowsEventData<'_>, name: &[u8]) -> Outcome<Vec<Change>> {
     let table = stream.get_tme(rows.table_id()).ok_or("missing table map")?;
     require(
-        table.table_name_raw() == TABLE,
+        table.table_name_raw() == name,
         "unexpected table in isolated fixture",
     )?;
     let complete_images = [rows.columns_before_image(), rows.columns_after_image()]
@@ -104,12 +105,12 @@ struct Compression {
     decoded_bytes: u64,
 }
 
-async fn collect_commit(stream: &mut BinlogStream) -> Outcome<Commit> {
+async fn collect_commit(stream: &mut BinlogStream, name: &[u8]) -> Outcome<Commit> {
     let mut commit = Commit::default();
     loop {
         let event = next_event(stream).await?;
         match event.read_data()? {
-            Some(EventData::RowsEvent(rows)) => commit.rows.extend(changes(stream, &rows)?),
+            Some(EventData::RowsEvent(rows)) => commit.rows.extend(changes(stream, &rows, name)?),
             Some(EventData::TransactionPayloadEvent(payload)) => {
                 commit.compression = Some(Compression {
                     end: u64::from(event.header().log_pos()),
@@ -130,9 +131,17 @@ async fn collect_commit(stream: &mut BinlogStream) -> Outcome<Commit> {
 }
 
 async fn read_commit(opts: &Opts, from: &Position) -> Outcome<(Commit, u128)> {
+    read_commit_for_table(opts, from, TABLE).await
+}
+
+async fn read_commit_for_table(
+    opts: &Opts,
+    from: &Position,
+    name: &[u8],
+) -> Outcome<(Commit, u128)> {
     let start = Instant::now();
     let mut reader = stream(opts, from).await?;
-    let commit = collect_commit(&mut reader).await?;
+    let commit = collect_commit(&mut reader, name).await?;
     let elapsed_ns = start.elapsed().as_nanos();
     reader.close().await?;
     Ok((commit, elapsed_ns))
@@ -198,7 +207,16 @@ async fn execute(opts: &Opts) -> Outcome<Value> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Outcome<()> {
-    let result = execute(&disposable_options()?).await?;
+    let options = disposable_options()?;
+    // The benchmark flag selects a fixed diagnostic. Settings use explicit environment variables.
+    let bounded = std::env::args().any(|arg| arg == "--bounded"); // nosemgrep: args
+    let result = if bounded {
+        let ca = std::env::var_os("CALC_FLOW_MYSQL_BINLOG_CA")
+            .ok_or("set CALC_FLOW_MYSQL_BINLOG_CA to the fixture CA")?;
+        bounded::execute(&options, std::path::Path::new(&ca)).await?
+    } else {
+        execute(&options).await?
+    };
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }

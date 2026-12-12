@@ -481,6 +481,90 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  mysql-bounded-binlog:
+    name: MySQL verified TLS raw binlog feasibility
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: target/mysql-binlog-benchmark
+      MYSQL_FIXTURE_IMAGE: mysql@sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Build the pinned bounded probe
+        shell: bash
+        run: |
+          mkdir -p target/benchmark-results/mysql-bounded-binlog
+          cargo build --release --locked --manifest-path benchmarks/mysql-binlog-driver/probe/Cargo.toml \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/build.log
+      - name: Verify bounded protocol and process lifecycle
+        shell: bash
+        run: |
+          cargo test --release --locked --manifest-path benchmarks/mysql-binlog-driver/probe/Cargo.toml \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/test.log
+          python -m unittest scripts.test_benchmark_mysql_bounded_binlog \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/collector-test.log
+      - name: Start isolated MySQL with the fixture TLS identity
+        shell: bash
+        run: |
+          fixture_tls="$RUNNER_TEMP/calc-flow-bounded-binlog-tls"
+          bash benchmarks/mysql-binlog-driver/setup-tls.sh "$fixture_tls"
+          mysql_group="$(timeout 180s docker run --rm --entrypoint id "$MYSQL_FIXTURE_IMAGE" -g mysql)"
+          sudo chgrp "$mysql_group" "$fixture_tls/mount" "$fixture_tls/mount/server.key"
+          chmod 750 "$fixture_tls/mount"
+          chmod 640 "$fixture_tls/mount/server.key"
+          chmod 644 "$fixture_tls/mount/ca.pem" "$fixture_tls/mount/server.pem"
+          docker run --detach --name cf-mysql-bounded-binlog --publish 127.0.0.1::3306 \
+            --env MYSQL_ROOT_PASSWORD=bounded-admin-fixture --env MYSQL_DATABASE=calcflow \
+            --mount "type=bind,src=$fixture_tls/mount,dst=/cf/tls,readonly" \
+            "$MYSQL_FIXTURE_IMAGE" --require-secure-transport=ON --server-id=89 \
+            --log-bin=calc-bin --binlog-checksum=CRC32 --binlog-row-image=FULL --binlog-row-metadata=FULL \
+            --ssl-ca=/cf/tls/ca.pem --ssl-cert=/cf/tls/server.pem --ssl-key=/cf/tls/server.key
+          for attempt in {1..30}; do
+            if timeout 5s docker exec --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
+              mysqladmin --host=127.0.0.1 --protocol=TCP --user=root ping; then
+              timeout 10s docker exec -i --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
+                mysql --user=root < benchmarks/mysql-binlog-driver/bounded-account.mysql.txt
+              port="$(docker inspect --format '{{(index (index .NetworkSettings.Ports "3306/tcp") 0).HostPort}}' cf-mysql-bounded-binlog)"
+              printf 'CALC_FLOW_MYSQL_BINLOG_CA=%s\n' "$fixture_tls/mount/ca.pem" >> "$GITHUB_ENV"
+              printf 'CALC_FLOW_MYSQL_BINLOG_TEST_URL=mysql://cf_bounded:bounded-fixture@127.0.0.1:%s/calcflow?prefer_socket=false\n' "$port" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Measure admitted raw payload and verify guarded rejection
+        shell: bash
+        run: |
+          read -r cpu observer < <(python -c 'import os; cpus = sorted(os.sched_getaffinity(0)); print(cpus[0], cpus[-1])')
+          taskset -c "$observer" timeout 120s python -m scripts.benchmark_mysql_bounded_binlog \
+            --binary target/mysql-binlog-benchmark/release/calc-flow-mysql-binlog-driver-probe \
+            --cpu "$cpu" --output target/benchmark-results/mysql-bounded-binlog/profile \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/run.log
+          cat target/benchmark-results/mysql-bounded-binlog/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain MySQL diagnostics and stop fixture
+        if: always()
+        shell: bash
+        run: |
+          if docker inspect cf-mysql-bounded-binlog >/dev/null 2>&1; then
+            docker logs cf-mysql-bounded-binlog > target/benchmark-results/mysql-bounded-binlog/server.log 2>&1
+            docker rm --force cf-mysql-bounded-binlog
+          fi
+      - name: Retain raw samples and artifact identities
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-mysql-bounded-binlog-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/mysql-bounded-binlog
+          if-no-files-found: error
+          retention-days: 90
+
   decode:
     name: Connector decode throughput (informational)
     needs: prepare
