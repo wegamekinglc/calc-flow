@@ -252,6 +252,17 @@ pub struct ArrowFieldSpec {
     pub nullable: bool,
 }
 
+impl ArrowFieldSpec {
+    /// Converts a portable declaration into an exact Arrow field.
+    ///
+    /// # Errors
+    /// Returns an invalid argument error when the declared type is outside the
+    /// portable project schema vocabulary.
+    pub fn to_arrow_field(&self) -> Result<Field> {
+        field_from_spec(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSpec {
@@ -567,6 +578,48 @@ pub fn compile_stream_project(
     connectors: &ConnectorRegistrySnapshot,
     requirements: &StreamRequirements,
 ) -> Result<StreamExecutionPlan> {
+    compile_bound_stream_project(project, providers, udfs, connectors, requirements, false)
+}
+
+/// Compiles a stream project whose outputs drain to host result sinks.
+///
+/// The project owns every dynamic source. The runner must supply one or
+/// more ordinary sinks for every output.
+///
+/// # Errors
+/// Rejects incomplete source bindings, explicit project sinks, and invalid
+/// graph, format, or connector declarations.
+#[doc(hidden)]
+pub fn compile_stream_connector_results(
+    project: &ProjectSpec,
+    providers: &ProviderRegistry,
+    udfs: &UdfRegistrySnapshot,
+    connectors: &ConnectorRegistrySnapshot,
+) -> Result<StreamExecutionPlan> {
+    if project.sources.is_empty() || !project.sinks.is_empty() {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "bindings".into(),
+            message: "connector results require project sources and host result sinks".into(),
+        });
+    }
+    compile_bound_stream_project(
+        project,
+        providers,
+        udfs,
+        connectors,
+        &StreamRequirements::default(),
+        true,
+    )
+}
+
+fn compile_bound_stream_project(
+    project: &ProjectSpec,
+    providers: &ProviderRegistry,
+    udfs: &UdfRegistrySnapshot,
+    connectors: &ConnectorRegistrySnapshot,
+    requirements: &StreamRequirements,
+    result_sinks: bool,
+) -> Result<StreamExecutionPlan> {
     let issues = semantic_issues(project, providers, udfs, CompileMode::Stream);
     if let Some(first) = issues.first() {
         return Err(validation_error(first));
@@ -575,6 +628,16 @@ pub fn compile_stream_project(
     let plan = validated_project_builder(project, providers, CompileMode::Stream)?
         .compile_stream(udfs, &requirements)?
         .with_static_input_specs(project.static_inputs.clone())?;
+    bind_stream_project_connectors(project, connectors, &requirements, plan, result_sinks)
+}
+
+fn bind_stream_project_connectors(
+    project: &ProjectSpec,
+    connectors: &ConnectorRegistrySnapshot,
+    requirements: &StreamRequirements,
+    plan: StreamExecutionPlan,
+    result_sinks: bool,
+) -> Result<StreamExecutionPlan> {
     let mut coverage = Vec::new();
     validate_source_coverage(
         project,
@@ -582,11 +645,13 @@ pub fn compile_stream_project(
         CompileMode::Stream,
         &mut coverage,
     );
-    validate_sink_coverage(project, plan.sink_binding_ids(), &mut coverage);
+    if !result_sinks {
+        validate_sink_coverage(project, plan.sink_binding_ids(), &mut coverage);
+    }
     if let Some(first) = coverage.first() {
         return Err(validation_error(first));
     }
-    let connector_issues = validate_project_connectors(project, connectors, &requirements, &plan);
+    let connector_issues = validate_project_connectors(project, connectors, requirements, &plan);
     if let Some(first) = connector_issues.first() {
         return Err(validation_error(first));
     }
@@ -3312,8 +3377,24 @@ struct ParsedArrowFieldType {
     dictionary_ordered: Option<bool>,
 }
 
+fn supported_decimal128(precision: u8, scale: i8) -> bool {
+    (1..=38).contains(&precision) && u8::try_from(scale).is_ok_and(|scale| scale <= precision)
+}
+
+fn decimal128_data_type(value: &str) -> Option<DataType> {
+    let (precision, scale) = value
+        .strip_prefix("decimal128(")?
+        .strip_suffix(')')?
+        .split_once(", ")?;
+    let precision: u8 = precision.parse().ok()?;
+    let scale: i8 = scale.parse().ok()?;
+    supported_decimal128(precision, scale).then_some(DataType::Decimal128(precision, scale))
+}
+
 fn parse_arrow_field_type(value: &str) -> Option<ParsedArrowFieldType> {
-    if let Some(data_type) = primitive_arrow_data_type(value) {
+    if let Some(data_type) =
+        primitive_arrow_data_type(value).or_else(|| decimal128_data_type(value))
+    {
         return Some(ParsedArrowFieldType {
             data_type,
             dictionary_ordered: None,
@@ -3389,6 +3470,10 @@ fn canonical_primitive_arrow_type(data_type: &DataType) -> Option<&'static str> 
 }
 
 pub(crate) fn canonical_arrow_field_type(field: &Field) -> Option<String> {
+    if let DataType::Decimal128(precision, scale) = *field.data_type() {
+        return supported_decimal128(precision, scale)
+            .then(|| format!("decimal128({precision}, {scale})"));
+    }
     let DataType::Dictionary(index, value) = field.data_type() else {
         return canonical_primitive_arrow_type(field.data_type()).map(str::to_owned);
     };
@@ -3662,6 +3747,25 @@ mod tests {
                 &mut issues,
             );
             assert!(issues.is_empty(), "{data_type}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_decimal128_is_a_portable_exact_schema_type() {
+        let spelling = "decimal128(38, 6)";
+        let field = field_from_spec(&ArrowFieldSpec {
+            name: "value".into(),
+            data_type: spelling.into(),
+            nullable: true,
+        })
+        .unwrap();
+        assert_eq!(field.data_type(), &super::DataType::Decimal128(38, 6));
+        assert_eq!(
+            canonical_arrow_field_type(&field).as_deref(),
+            Some(spelling)
+        );
+        for invalid in ["decimal128(0, 0)", "decimal128(39, 1)", "decimal128(3, 4)"] {
+            assert!(super::arrow_data_type(invalid).is_none(), "{invalid}");
         }
     }
 

@@ -1,0 +1,1130 @@
+{
+  "elapsed_wall_seconds": 5.4142749439924955,
+  "environment": {
+    "binary": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/release/examples/batch_parquet_benchmark",
+    "dirty_paths": [],
+    "host": {
+      "machine": "x86_64",
+      "node": "chengli-i9",
+      "processor": "",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "system": "Linux",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026"
+    },
+    "numpy": "2.5.5",
+    "pyarrow": "24.0.0",
+    "python": "3.14.4",
+    "python_candidate": null,
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "sha256": {
+      "binary": "974a2f03e82493a05c9194d0e9ac68d8fa93d5f21c1922f7c043cff3f2eae53e",
+      "fixture": "f98b76586b48acfaf55c19a1dfb07187818f814163c00067f40f654ddddb1478",
+      "harness": "949efb23eecc392016defa83b09d960f7a814543994d154ff40797db91ae99bd",
+      "lockfile": "15a742944eef5c32690851a6ccdfcc6c9468b22b9a689561bb8d9fea4c57d69a",
+      "source_manifest": "2abfd2f771b727dbd47a4c1bf97bb5430a2db6f5cf6cc4c8514395e68058bc6e"
+    },
+    "workspace_checkout": "5556494a0598eda9792e22c632147a4db51bbfec"
+  },
+  "parameters": {
+    "absolute_python_samples": null,
+    "budget_seconds": 600,
+    "cache": "preloaded (same fixture, warmup before measured pairs)",
+    "compression": null,
+    "control": "same binary and writer, source pushdown disabled",
+    "engine_cpus": "16",
+    "expected_rows": 2048,
+    "fixture_bytes": 60575178,
+    "input_format": "ipc",
+    "input_rows": 65536,
+    "ipc_rows_per_batch": 2048,
+    "observer_cpus": [
+      22
+    ],
+    "pairs_per_round": 10,
+    "payload_bytes_per_row": 896,
+    "per_invocation_seconds": 12,
+    "poll_interval_seconds": 0.002,
+    "rounds": 2,
+    "row_groups": null,
+    "rows_per_group": null,
+    "seed": 837,
+    "selection": {
+      "lower_inclusive": 32768,
+      "upper_exclusive": 40960
+    },
+    "verification": "independent PyArrow schema and ordered row readback",
+    "workload": "ipc filter + projection + publication"
+  },
+  "recovery_probe": {
+    "fault_exit_code": 73,
+    "published_sha256": "b4f78f9b1ecdc802aaabbd2b6a9041f316185166088e56b0b6415c3b2a571534",
+    "receipt": {
+      "binding": "output",
+      "bytes": 39440,
+      "compile_seconds": 0.001754223,
+      "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+      "operation_id": "batch-parquet-benchmark",
+      "read_chars": 67893,
+      "rows": 2048,
+      "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/recovery/published.parquet",
+      "write_seconds": 0.000493432
+    },
+    "source_unavailable_during_verification": true,
+    "verified_in_fresh_process": true
+  },
+  "rounds": [
+    [
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03535773200565018,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73326592,
+          "first_visible_seconds": 0.03324520800379105,
+          "launch_monotonic_seconds": 90871.560416433,
+          "published_bytes": 39440,
+          "published_sha256": "39b45b7ee61f72acd9cb84c41ffa6ae30f59704c926c1b0d942ebca9cbce7390",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00190081,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-0-baseline/published.parquet",
+            "write_seconds": 0.031719865
+          },
+          "rows_per_second": 57922.26717688592,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03466566000133753,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 72339456,
+          "first_visible_seconds": 0.03335528699972201,
+          "launch_monotonic_seconds": 90871.603531999,
+          "published_bytes": 39440,
+          "published_sha256": "f5dd98d01050043441e42b85820d7b539d490e7a6a61c132fdb674d77d70d185",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001780207,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-0-candidate/published.parquet",
+            "write_seconds": 0.029990445
+          },
+          "rows_per_second": 59078.6386274192,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03800606699951459,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73334784,
+          "first_visible_seconds": 0.03544110499205999,
+          "launch_monotonic_seconds": 90871.688671608,
+          "published_bytes": 39440,
+          "published_sha256": "a02eca26a7f626e36dfc71b5a8b71c3df749722f8f6aa272c8681b26d8734316",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002244775,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-1-baseline/published.parquet",
+            "write_seconds": 0.035407876
+          },
+          "rows_per_second": 53886.1334961641,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.034738660004222766,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 72753152,
+          "first_visible_seconds": 0.03229867300251499,
+          "launch_monotonic_seconds": 90871.646033037,
+          "published_bytes": 39440,
+          "published_sha256": "3da07db2a60e2197b68fcd6950927cb54dff2437a513e1e2c9f5ff4160aa43cf",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002305912,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-1-candidate/published.parquet",
+            "write_seconds": 0.028831634
+          },
+          "rows_per_second": 58954.490465407966,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03342624999640975,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 75751424,
+          "first_visible_seconds": 0.030659562995424494,
+          "launch_monotonic_seconds": 90871.737508207,
+          "published_bytes": 39440,
+          "published_sha256": "a5fd78a46a2c15fd0b095a761ce2650381e3475e5cdcc4a6e884403e5181e7a8",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002581475,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-2-baseline/published.parquet",
+            "write_seconds": 0.026799493
+          },
+          "rows_per_second": 61269.212077931916,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03205782899749465,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73838592,
+          "first_visible_seconds": 0.030707954996614717,
+          "launch_monotonic_seconds": 90871.778881334,
+          "published_bytes": 39440,
+          "published_sha256": "ea8bf7f0802182953550eed466c09a26f187579c2ab9e060d9bfc6d8fb7da41f",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002707561,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-2-candidate/published.parquet",
+            "write_seconds": 0.025294183
+          },
+          "rows_per_second": 63884.550640034075,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03493890799290966,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 71196672,
+          "first_visible_seconds": 0.03361307999875862,
+          "launch_monotonic_seconds": 90871.854559543,
+          "published_bytes": 39440,
+          "published_sha256": "453da36c16a27bc9f94b9e2ff2dd52fc78849553bea49f3d417d1f5db51037cf",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002016224,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-3-baseline/published.parquet",
+            "write_seconds": 0.031687675
+          },
+          "rows_per_second": 58616.60016436723,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.030290427996078506,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73199616,
+          "first_visible_seconds": 0.028931797001860105,
+          "launch_monotonic_seconds": 90871.816985178,
+          "published_bytes": 39440,
+          "published_sha256": "173833a2839ac46859e3e741b3de1359630cb94c907faab0f0870910c4eac395",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00249479,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-3-candidate/published.parquet",
+            "write_seconds": 0.024450861
+          },
+          "rows_per_second": 67612.11826604564,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.04810136501328088,
+          "engine_cpu_seconds": 0.03,
+          "engine_peak_rss_bytes": 73236480,
+          "first_visible_seconds": 0.046832329011522233,
+          "launch_monotonic_seconds": 90871.897378153,
+          "published_bytes": 39440,
+          "published_sha256": "48cc145efd6853214acb1de24bfaf3d42cceb73614de389b786256d11b4de779",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002791391,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-4-baseline/published.parquet",
+            "write_seconds": 0.036983342
+          },
+          "rows_per_second": 42576.754306962874,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.028015991003485397,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 72998912,
+          "first_visible_seconds": 0.026567838998744264,
+          "launch_monotonic_seconds": 90871.95387513,
+          "published_bytes": 39440,
+          "published_sha256": "94eb4109b5374dfbb700ae1a99949ef735a0b0b5694113459b31b2a6b5e39b85",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001865687,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-4-candidate/published.parquet",
+            "write_seconds": 0.024409393
+          },
+          "rows_per_second": 73101.10856850338,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.17758786400372628,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 70782976,
+          "first_visible_seconds": 0.17545087799953762,
+          "launch_monotonic_seconds": 90872.049409555,
+          "published_bytes": 39440,
+          "published_sha256": "ce6a769db902ab52a5d739ce35841a0dd0dffbb4e0b7e8dfb434aac9e9ce42aa",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001786294,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-5-baseline/published.parquet",
+            "write_seconds": 0.177309562
+          },
+          "rows_per_second": 11532.319573127066,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.052336727996589616,
+          "engine_cpu_seconds": 0.04,
+          "engine_peak_rss_bytes": 73859072,
+          "first_visible_seconds": 0.051021004997892305,
+          "launch_monotonic_seconds": 90871.989856043,
+          "published_bytes": 39440,
+          "published_sha256": "a475959c3f14b9f8cac7ccf868d618304ab804641e778152bcdcbbdb49bdc5af",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001973058,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-5-candidate/published.parquet",
+            "write_seconds": 0.047349312
+          },
+          "rows_per_second": 39131.21966916718,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.06353368800773751,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 72585216,
+          "first_visible_seconds": 0.060565539009985514,
+          "launch_monotonic_seconds": 90872.236677617,
+          "published_bytes": 39440,
+          "published_sha256": "6feee5f30b0763ee846b42c6182389dcd92c8a1cc152caccd977dca8a73cfd62",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.003827036,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-6-baseline/published.parquet",
+            "write_seconds": 0.065242305
+          },
+          "rows_per_second": 32234.867268378664,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.0739670409966493,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73379840,
+          "first_visible_seconds": 0.07234864099882543,
+          "launch_monotonic_seconds": 90872.319008109,
+          "published_bytes": 39440,
+          "published_sha256": "5505d41d7513facca8ae688895632569fe840f146ebf507683957978bfb6b485",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001946535,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-6-candidate/published.parquet",
+            "write_seconds": 0.078665414
+          },
+          "rows_per_second": 27688.007691057617,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.02922803499677684,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 70717440,
+          "first_visible_seconds": 0.026073989996802993,
+          "launch_monotonic_seconds": 90874.003044997,
+          "published_bytes": 39440,
+          "published_sha256": "f7ff3134cf9b330f09b9a4f1611e0b8945bf037d4bf3cf99308d2e89fc13ca16",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001948874,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-7-baseline/published.parquet",
+            "write_seconds": 0.025616808
+          },
+          "rows_per_second": 70069.71218646227,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03300050599500537,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 72708096,
+          "first_visible_seconds": 0.03138111600128468,
+          "launch_monotonic_seconds": 90873.962711135,
+          "published_bytes": 39440,
+          "published_sha256": "5cb498c380e33ca30066c848e5770240f9238792db302f18de5a337607aefd7e",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001828009,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-7-candidate/published.parquet",
+            "write_seconds": 0.029848233
+          },
+          "rows_per_second": 62059.65448863011,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03886250199866481,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 75223040,
+          "first_visible_seconds": 0.03477167899836786,
+          "launch_monotonic_seconds": 90874.040381304,
+          "published_bytes": 39440,
+          "published_sha256": "ac1100e40d327a601e7294675e0ba249a5891e0582c853365116631c0e451498",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001796797,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-8-baseline/published.parquet",
+            "write_seconds": 0.041092325
+          },
+          "rows_per_second": 52698.614208379135,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03181890200357884,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 72675328,
+          "first_visible_seconds": 0.029384945999481715,
+          "launch_monotonic_seconds": 90874.093545165,
+          "published_bytes": 39440,
+          "published_sha256": "aaf38a35187d01bf9cc6a70462f0c75b75a39567f13dcc59db42c69552fae255",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00198263,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-8-candidate/published.parquet",
+            "write_seconds": 0.026094181
+          },
+          "rows_per_second": 64364.257439482055,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.037544388993410394,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73129984,
+          "first_visible_seconds": 0.03614923800341785,
+          "launch_monotonic_seconds": 90874.178911807,
+          "published_bytes": 39440,
+          "published_sha256": "0496bf8fd3a622b0e401449412dd23a861616656a948046bc3f9a7c4760fd74b",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001824382,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-9-baseline/published.parquet",
+            "write_seconds": 0.03374723
+          },
+          "rows_per_second": 54548.763607777844,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03714221999689471,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73785344,
+          "first_visible_seconds": 0.03477033899980597,
+          "launch_monotonic_seconds": 90874.133428575,
+          "published_bytes": 39440,
+          "published_sha256": "5a887d38ddb3bf4eccd2a18d7b1d3fab7d8f709e362c352090b4c5cab8f4a60c",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002653865,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-0-pair-9-candidate/published.parquet",
+            "write_seconds": 0.030640203
+          },
+          "rows_per_second": 55139.4073959829,
+          "verified_ordered_rows": 2048
+        }
+      }
+    ],
+    [
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.0322572580043925,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 72609792,
+          "first_visible_seconds": 0.03034774800471496,
+          "launch_monotonic_seconds": 90874.266147694,
+          "published_bytes": 39440,
+          "published_sha256": "f946aa0fb38d2f28fb01cf3dbe0e589546ffa3290205aa61d9a68e5e9291c0df",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001822345,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-0-baseline/published.parquet",
+            "write_seconds": 0.026338885
+          },
+          "rows_per_second": 63489.58735801791,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03549438499612734,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 72994816,
+          "first_visible_seconds": 0.03272953399573453,
+          "launch_monotonic_seconds": 90874.224585703,
+          "published_bytes": 39440,
+          "published_sha256": "68ea1743e439ade777409d2ae40f899aac8cc98ac1cf32c6aae540aa48319153",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001900701,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-0-candidate/published.parquet",
+            "write_seconds": 0.027757856
+          },
+          "rows_per_second": 57699.26708755342,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.034726896992651746,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 72687616,
+          "first_visible_seconds": 0.033317456996883266,
+          "launch_monotonic_seconds": 90874.306443016,
+          "published_bytes": 39440,
+          "published_sha256": "40430ef6e440a03fbfd6f95fc58adc4d26eb5bd80a9980446b7cfc004775fe7a",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001802537,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-1-baseline/published.parquet",
+            "write_seconds": 0.030841833
+          },
+          "rows_per_second": 58974.460068613655,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03441250999458134,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73134080,
+          "first_visible_seconds": 0.03298415600147564,
+          "launch_monotonic_seconds": 90874.348820593,
+          "published_bytes": 39440,
+          "published_sha256": "bb7267707053af680f382641a29c5d779c866bc46f2f546e7c6f1ea9868e6dce",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001787582,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-1-candidate/published.parquet",
+            "write_seconds": 0.030977857
+          },
+          "rows_per_second": 59513.24097900682,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.035271055996418,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 74686464,
+          "first_visible_seconds": 0.03312102299241815,
+          "launch_monotonic_seconds": 90874.438836775,
+          "published_bytes": 39440,
+          "published_sha256": "18769499acb92085555b6b2f406039c3fe7bf60887334635b61874fe06407c7c",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002475788,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-2-baseline/published.parquet",
+            "write_seconds": 0.030647266
+          },
+          "rows_per_second": 58064.6068608773,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.035209368012147024,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 72982528,
+          "first_visible_seconds": 0.03313546501158271,
+          "launch_monotonic_seconds": 90874.395689548,
+          "published_bytes": 39440,
+          "published_sha256": "39e01b069411d21b6859e36bf6589023d53b869d14a479edb096eb53f2e5ad73",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001775156,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-2-candidate/published.parquet",
+            "write_seconds": 0.027191676
+          },
+          "rows_per_second": 58166.337984068676,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.02969809199566953,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73297920,
+          "first_visible_seconds": 0.028382304997649044,
+          "launch_monotonic_seconds": 90874.481573782,
+          "published_bytes": 39440,
+          "published_sha256": "8e1c2d103fb21d507ea047491c998c982117620280f8574ae36062759e340513",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001836307,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-3-baseline/published.parquet",
+            "write_seconds": 0.027176244
+          },
+          "rows_per_second": 68960.6591662061,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03345502799493261,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73392128,
+          "first_visible_seconds": 0.031040524001582526,
+          "launch_monotonic_seconds": 90874.521470889,
+          "published_bytes": 39440,
+          "published_sha256": "9e30627fa2763165e8558d6664efa9cc373a6352a4b1d9ccc2ecd1210212c32b",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001819609,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-3-candidate/published.parquet",
+            "write_seconds": 0.02888417
+          },
+          "rows_per_second": 61216.50833202735,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.030209735996322706,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 71811072,
+          "first_visible_seconds": 0.028894066999782808,
+          "launch_monotonic_seconds": 90874.599390367,
+          "published_bytes": 39440,
+          "published_sha256": "5f23ed37d1b5cb54c807e9933cf35c5f5511323ad4989f46907f1f6efc092aae",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001950786,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-4-baseline/published.parquet",
+            "write_seconds": 0.026947063
+          },
+          "rows_per_second": 67792.71425110413,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03024379099952057,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73670656,
+          "first_visible_seconds": 0.028865909989690408,
+          "launch_monotonic_seconds": 90874.560876788,
+          "published_bytes": 39440,
+          "published_sha256": "87de5c970da450a434936280bad51766a3bc9cdf8af4ff5587a150ad0a5fb884",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002192589,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-4-candidate/published.parquet",
+            "write_seconds": 0.026037003
+          },
+          "rows_per_second": 67716.37854634246,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03670519900333602,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73367552,
+          "first_visible_seconds": 0.03355948800162878,
+          "launch_monotonic_seconds": 90874.63762061,
+          "published_bytes": 39440,
+          "published_sha256": "b7327e5c7273f76dfc8d4c0a527819e1567958111702ea4edfff1b9b9cf00a9d",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00182009,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-5-baseline/published.parquet",
+            "write_seconds": 0.031323098
+          },
+          "rows_per_second": 55795.910541551995,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.028785219008568674,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73371648,
+          "first_visible_seconds": 0.02659701601078268,
+          "launch_monotonic_seconds": 90874.679685321,
+          "published_bytes": 39440,
+          "published_sha256": "631190882ead4a45f11292c8723cd69ba3fbc10b8bba4c81a3cf78bc0a746563",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001818247,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-5-candidate/published.parquet",
+            "write_seconds": 0.025303619
+          },
+          "rows_per_second": 71147.6261268104,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03031910899153445,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 71299072,
+          "first_visible_seconds": 0.02887541199743282,
+          "launch_monotonic_seconds": 90874.767093443,
+          "published_bytes": 39440,
+          "published_sha256": "30c4521b6a3395d7b8c2b6a2143c08dbc3d1b42d471425c6a7853beeefc2e1d5",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001867922,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-6-baseline/published.parquet",
+            "write_seconds": 0.026729967
+          },
+          "rows_per_second": 67548.15916826027,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.04027409899572376,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73441280,
+          "first_visible_seconds": 0.038114135997602716,
+          "launch_monotonic_seconds": 90874.717022858,
+          "published_bytes": 39440,
+          "published_sha256": "ef3bd0affa8c6785eeae91fe1f8789c415292a8d6c4eb52572ed362e357b5e4c",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002126813,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-6-candidate/published.parquet",
+            "write_seconds": 0.036458268
+          },
+          "rows_per_second": 50851.541091396066,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03885078799794428,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73601024,
+          "first_visible_seconds": 0.03676530299708247,
+          "launch_monotonic_seconds": 90874.805707033,
+          "published_bytes": 39440,
+          "published_sha256": "68474eeee5d1eabe06be36bfbed0e780499ceaada4775a6a003535abba869496",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001969733,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-7-baseline/published.parquet",
+            "write_seconds": 0.031182366
+          },
+          "rows_per_second": 52714.50350269256,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.03365923700039275,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73064448,
+          "first_visible_seconds": 0.03103223400830757,
+          "launch_monotonic_seconds": 90874.851208656,
+          "published_bytes": 39440,
+          "published_sha256": "ab3bccc4a2504dc7aea0a9d85ca4d1ba2f41209ffbcc25a6e52d213264567ffc",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001843356,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-7-candidate/published.parquet",
+            "write_seconds": 0.029336939
+          },
+          "rows_per_second": 60845.11065940393,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.03111169299518224,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73441280,
+          "first_visible_seconds": 0.02871441100433003,
+          "launch_monotonic_seconds": 90874.934110748,
+          "published_bytes": 39440,
+          "published_sha256": "bd02b79d9e420b1ccdaaa2e560a6ad97528d2b23913d83d222831d10c4011636",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001861999,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-8-baseline/published.parquet",
+            "write_seconds": 0.029274756
+          },
+          "rows_per_second": 65827.34023240524,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.033608394995098934,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 73932800,
+          "first_visible_seconds": 0.03212049500143621,
+          "launch_monotonic_seconds": 90874.892892955,
+          "published_bytes": 39440,
+          "published_sha256": "2a86156fff2bb8dee2c02a0bfeecd5d5f970fd1ad4efeebf0ff46c3cc21cdbf5",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002757316,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-8-candidate/published.parquet",
+            "write_seconds": 0.025243404
+          },
+          "rows_per_second": 60937.15574036359,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.026643612000043504,
+          "engine_cpu_seconds": 0.01,
+          "engine_peak_rss_bytes": 71745536,
+          "first_visible_seconds": 0.024141818008502014,
+          "launch_monotonic_seconds": 90874.975694603,
+          "published_bytes": 39440,
+          "published_sha256": "7367cf6f725cbd2bb22449ecf0c643118d7814950a30b8a0e6c6734cd607b3cc",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.001844648,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-9-baseline/published.parquet",
+            "write_seconds": 0.024246537
+          },
+          "rows_per_second": 76866.45489345274,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.0404047880001599,
+          "engine_cpu_seconds": 0.02,
+          "engine_peak_rss_bytes": 73900032,
+          "first_visible_seconds": 0.03849922199151479,
+          "launch_monotonic_seconds": 90875.010579469,
+          "published_bytes": 39440,
+          "published_sha256": "18eabade7187a38013a07d8834dcbd310326f8685c89ce42b0dbee5aab20f13d",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002477066,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60575034,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/round-1-pair-9-candidate/published.parquet",
+            "write_seconds": 0.033750711
+          },
+          "rows_per_second": 50687.06213708869,
+          "verified_ordered_rows": 2048
+        }
+      }
+    ]
+  ],
+  "status": "complete",
+  "summary": {
+    "medians": {
+      "baseline": {
+        "drain_seconds": 0.03510498199466383,
+        "engine_cpu_seconds": 0.01,
+        "engine_peak_rss_bytes": 73183232.0,
+        "first_visible_seconds": 0.03328133250033716,
+        "rows_per_second": 58340.60351262226,
+        "worker_compile_seconds": 0.001884366,
+        "worker_read_chars": 60575034.0,
+        "worker_write_seconds": 0.0310120995
+      },
+      "candidate": {
+        "drain_seconds": 0.034035873497487046,
+        "engine_cpu_seconds": 0.01,
+        "engine_peak_rss_bytes": 73285632.0,
+        "first_visible_seconds": 0.0322095840019756,
+        "rows_per_second": 60179.175819205375,
+        "worker_compile_seconds": 0.0019597965000000004,
+        "worker_read_chars": 60575034.0,
+        "worker_write_seconds": 0.028857901999999998
+      }
+    },
+    "paired_round_intervals": [
+      {
+        "coverage": 0.978515625,
+        "high": 12.90702915418207,
+        "low": -41.756349334888675,
+        "median": -6.345459129126468
+      },
+      {
+        "coverage": 0.978515625,
+        "high": 32.834045377022434,
+        "low": -13.362794592033067,
+        "median": 4.0688460231459
+      }
+    ],
+    "verdict": "inconclusive",
+    "worker_requested_bytes_reduced": false
+  },
+  "warmup": [
+    {
+      "arm": "baseline",
+      "drain_seconds": 0.04079370699764695,
+      "engine_cpu_seconds": 0.02,
+      "engine_peak_rss_bytes": 73322496,
+      "first_visible_seconds": 0.03726960299536586,
+      "launch_monotonic_seconds": 90871.472706586,
+      "published_bytes": 39440,
+      "published_sha256": "8ab978f9cf7941a1b721c6c6b6b63e7062f9ae126cd46f122481813860b26930",
+      "receipt": {
+        "binding": "output",
+        "bytes": 39440,
+        "compile_seconds": 0.002078776,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60575034,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/warmup-baseline/published.parquet",
+        "write_seconds": 0.033862454
+      },
+      "rows_per_second": 50203.82188159885,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "candidate",
+      "drain_seconds": 0.030086266007856466,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 73035776,
+      "first_visible_seconds": 0.028769862998160534,
+      "launch_monotonic_seconds": 90871.524994318,
+      "published_bytes": 39440,
+      "published_sha256": "c3f706fc455a8ad71e3d23d90b988e52886e460a55f2fa65005c11331f694346",
+      "receipt": {
+        "binding": "output",
+        "bytes": 39440,
+        "compile_seconds": 0.003792068,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60575034,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-native-evidence/warmup-candidate/published.parquet",
+        "write_seconds": 0.02315038
+      },
+      "rows_per_second": 68070.92643085729,
+      "verified_ordered_rows": 2048
+    }
+  ]
+}

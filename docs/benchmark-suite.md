@@ -42,6 +42,24 @@ On this page:
 - [Local reproduction](#local-reproduction)
 - [Performance-plan diagnostics](#performance-plan-diagnostics)
 
+The scheduled MySQL bounded binlog profile runs a standalone TLS probe for
+raw transaction admission. The isolated fixture verifies both a permitted
+Zstandard frame and an oversized advertised decoded payload against SQL and
+the existing binlog driver before recording absolute latency.
+The companion expansion profile independently verifies the complete decoded
+bytes and records Zstandard decode time separately from the complete replay.
+See [the raw MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md) and
+[the bounded Zstandard profile](../benchmarks/mysql-binlog-driver/bounded-zstd.md).
+The committed changes profile verifies inner row images and an XID-gated
+file position against independently observed MySQL changes.
+See [the committed changes profile](../benchmarks/mysql-binlog-driver/bounded-changes.md).
+
+The [finite MySQL connector profile](../benchmarks/connectors/batch_mysql/README.md)
+uses a separate MySQL 8.4 service and verifies native Arrow results against
+an independent SQL query. It reports absolute verified-drain times and
+retains the fixture, raw samples and executable provenance in
+`benchmark-batch-mysql-*` artifacts.
+
 ## Feature measurement scope
 
 The complete inventory below belongs to scheduled or explicitly requested broad
@@ -80,6 +98,19 @@ matrix includes overhead, small, standard and nightly scales.
 The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
+
+The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md),
+[streaming row-group recovery](../benchmarks/connectors/stream_s3/README.md),
+[transactional output recovery](../benchmarks/connectors/s3_manifest_sink/README.md),
+and [multipart staging](../benchmarks/connectors/s3_multipart_sink/README.md)
+profiles run in separate matrix jobs on the twice-daily schedule. Each uses a
+pinned loopback S3 service. The source profiles check overwrite, deletion, and
+managed checkpoint recovery. An external HTTP observer records version IDs,
+byte ranges, and response sizes. PyArrow checks the projected IDs and recovered
+suffix against the original object fixture. The transactional output profile
+drops a successful manifest response and independently reads the committed
+part versions. The multipart profile checks recovery after a lost completion
+response and archives the XML response from an unrelated upload.
 
 The 10M-row engine and Rust shards each have a 360-minute job budget. Other
 measurement shards have 180 minutes. These budgets include dependency setup,
@@ -134,16 +165,35 @@ decode throughput side by side in the step log and uploads
 Its cold Kafka build stays off the Rust shard's timed path, and it carries no
 regression verdict.
 
-The [finite MySQL connector profile](../benchmarks/connectors/batch_mysql/README.md)
-uses a separate MySQL 8.4 service and verifies native Arrow results against
-an independent SQL query. It reports absolute verified-drain times and
-retains the fixture, raw samples and executable provenance in
-`benchmark-batch-mysql-*` artifacts.
+The [ClickHouse snapshot format profile](../benchmarks/connectors/clickhouse_arrow/README.md)
+compares interleaved JSONEachRow and ArrowStream reads of the same bounded
+snapshot. It independently verifies all output rows and archives process
+CPU, RSS, and response body counts in `benchmark-clickhouse-arrow-*` artifacts.
 
 The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
 measures an absolute batch collection with independently verified Arrow
 output. Its raw samples, source and fixture hashes, and process measurements
 are retained in `benchmark-batch-clickhouse-*` artifacts.
+
+The [finite CSV connector profiles](../benchmarks/connectors/batch_csv/README.md)
+run in the same schedule. The native profile compares Arrow projection with
+full materialization on a shared CSV fixture. The installed Python wheel
+profile measures publication through `Program.write_async`. Both verify every
+published result independently and upload raw timings and provenance in
+`benchmark-batch-csv-*` artifacts.
+
+The [finite NDJSON connector profiles](../benchmarks/connectors/batch_ndjson/README.md)
+use the same schedule and Parquet publication boundary. The native profile
+compares early JSON column projection with materializing all fields. The
+Python profile measures the installed release wheel's public API. Both
+retain independent verification results and process measurements in
+`benchmark-batch-ndjson-*` artifacts.
+
+The [finite Arrow IPC connector profiles](../benchmarks/connectors/batch_ipc/README.md)
+compare projected decode with decoding all columns and measure publication
+through the installed Python release wheel. PyArrow verifies both the IPC
+input and the published Parquet rows. The jobs retain verified samples,
+resource observations, and provenance in `benchmark-batch-ipc-*` artifacts.
 
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|
@@ -218,6 +268,15 @@ guards run with pytest in `warm-10`; they are function-style tests and must not
 be handed to unittest discovery. The preparation inventory also accounts for
 the Rust release workflow's existing verifier tests. Neither check is waived
 to make a failed preparation job pass.
+
+
+The [Parquet row-group replay benchmark](../benchmarks/connectors/parquet_replay/README.md)
+runs on a separate Linux runner on the same schedule. Two optimized workers
+use the same source and saved cursor. The control reads through the prefix;
+the candidate seeks to the saved row group and offset. Independent PyArrow
+readback checks every ordered suffix row in each timed process. The job
+retains paired observations and provenance without changing the consolidated
+regression gate.
 
 ## Inputs, correctness and timing boundaries
 
