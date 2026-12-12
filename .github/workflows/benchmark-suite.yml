@@ -31,10 +31,16 @@ env:
   CARGO_BUILD_JOBS: "2"
 jobs:
   clickhouse-arrow:
-    name: ClickHouse snapshot ArrowStream versus JSONEachRow
+    name: ClickHouse snapshot ArrowStream versus JSONEachRow (${{ matrix.profile }})
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [scalar, decimal]
+    env:
+      CLICKHOUSE_PROFILE: ${{ matrix.profile }}
     services:
       clickhouse:
         image: mirror.gcr.io/clickhouse/clickhouse-server:24.12
@@ -89,14 +95,12 @@ jobs:
           if [ -n "$service" ]; then
             docker update --cpuset-cpus "$service" "$CLICKHOUSE_SERVICE"
           fi
-          for profile in scalar decimal; do
-            taskset -c "$observer" target/clickhouse-arrow-venv/bin/python \
-              -m benchmarks.connectors.clickhouse_arrow.run \
-              --binary target/clickhouse-arrow-build/release/examples/clickhouse_arrow_benchmark \
-              --service-port 8123 --engine-cpu "$engine" --profile "$profile" \
-              --output "target/clickhouse-arrow-benchmark/$profile" \
-              2>&1 | tee "target/clickhouse-arrow-benchmark/$profile.log"
-          done
+          taskset -c "$observer" target/clickhouse-arrow-venv/bin/python \
+            -m benchmarks.connectors.clickhouse_arrow.run \
+            --binary target/clickhouse-arrow-build/release/examples/clickhouse_arrow_benchmark \
+            --service-port 8123 --engine-cpu "$engine" --profile "$CLICKHOUSE_PROFILE" \
+            --output "target/clickhouse-arrow-benchmark/$CLICKHOUSE_PROFILE" \
+            2>&1 | tee "target/clickhouse-arrow-benchmark/$CLICKHOUSE_PROFILE.log"
       - name: Summarize the verified samples
         run: |
           python - <<'PY'
@@ -104,29 +108,29 @@ jobs:
           import os
           from pathlib import Path
 
+          profile = os.environ["CLICKHOUSE_PROFILE"]
           root = Path("target/clickhouse-arrow-benchmark")
+          result = json.loads((root / profile / "results.json").read_text())
+          if result["status"] != "complete" or result["parameters"]["profile"] != profile:
+              raise ValueError(f"ClickHouse connector profile {profile} did not complete")
+          summary = result["summary"]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
-              for profile in ("scalar", "decimal"):
-                  result = json.loads((root / profile / "results.json").read_text())
-                  if result["status"] != "complete" or result["parameters"]["profile"] != profile:
-                      raise ValueError(f"ClickHouse connector profile {profile} did not complete")
-                  summary = result["summary"]
-                  output.write(f"## ClickHouse snapshot formats ({profile})\n")
-                  output.write("| Format | Verified drain | Page bytes | Peak RSS |\n")
-                  output.write("|--------|----------------|------------|----------|\n")
-                  for arm, name in (("baseline", "JSONEachRow"), ("candidate", "ArrowStream")):
-                      row = summary["medians"][arm]
-                      drain = row["verified_drain_seconds"] * 1000
-                      wire = row["page_body_bytes"]
-                      rss = row["engine_peak_rss_bytes"] / 2**20
-                      output.write(f"| {name} | {drain:.2f} ms | {wire:,.0f} | {rss:.2f} MiB |\n")
-                  output.write(f"\nPaired verdict `{summary['verdict']}`.\n")
+              output.write(f"## ClickHouse snapshot formats ({profile})\n")
+              output.write("| Format | Verified drain | Page bytes | Peak RSS |\n")
+              output.write("|--------|----------------|------------|----------|\n")
+              for arm, name in (("baseline", "JSONEachRow"), ("candidate", "ArrowStream")):
+                  row = summary["medians"][arm]
+                  drain = row["verified_drain_seconds"] * 1000
+                  wire = row["page_body_bytes"]
+                  rss = row["engine_peak_rss_bytes"] / 2**20
+                  output.write(f"| {name} | {drain:.2f} ms | {wire:,.0f} | {rss:.2f} MiB |\n")
+              output.write(f"\nPaired verdict `{summary['verdict']}`.\n")
           PY
       - name: Retain ClickHouse connector measurements and logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: benchmark-clickhouse-arrow-${{ github.run_id }}-${{ github.run_attempt }}
+          name: benchmark-clickhouse-arrow-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/clickhouse-arrow-benchmark/**/*.json
             target/clickhouse-arrow-benchmark/**/*.csv
