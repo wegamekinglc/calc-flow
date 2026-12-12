@@ -4,6 +4,8 @@
 
 #[path = "mysql_connector/checkpoint.rs"]
 mod checkpoint;
+#[path = "mysql_connector/finite.rs"]
+mod finite;
 
 use calc_flow::{ConnectorIdentity, ConnectorRegistry, JsonMap};
 use calc_flow_connectors::register_mysql_connectors;

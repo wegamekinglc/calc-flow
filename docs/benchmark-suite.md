@@ -54,6 +54,12 @@ The committed changes profile verifies inner row images and an XID-gated
 file position against independently observed MySQL changes.
 See [the committed changes profile](../benchmarks/mysql-binlog-driver/bounded-changes.md).
 
+The [finite MySQL connector profile](../benchmarks/connectors/batch_mysql/README.md)
+uses a separate MySQL 8.4 service and verifies native Arrow results against
+an independent SQL query. It reports absolute verified-drain times and
+retains the fixture, raw samples and executable provenance in
+`benchmark-batch-mysql-*` artifacts.
+
 ## Feature measurement scope
 
 The complete inventory below belongs to scheduled or explicitly requested broad

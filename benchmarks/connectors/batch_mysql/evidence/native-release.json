@@ -1,0 +1,153 @@
+{
+  "elapsed_wall_seconds": 1.6119014520081691,
+  "environment": {
+    "binary": "/home/wegamekinglc/.codex/worktrees/connector-batch-mysql/calc-flow/target/release/examples/batch_mysql_benchmark",
+    "binary_sha256": "556b64c4012b6a76ec1bee3ef11351f5163b4bae7927ed559061e1c47ac15821",
+    "checkout": "4f5821f47a15a6ec65e0c953a1143cde686163ef",
+    "dirty_paths": [],
+    "host": {
+      "machine": "x86_64",
+      "node": "chengli-i9",
+      "processor": "",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "system": "Linux",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026"
+    },
+    "pyarrow": "24.0.0",
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "source_sha256": {
+      "Cargo.lock": "166e74b0f0019cc69cc81eecdc9840c8f3b8ce778bdcf820a04d4fc7d3d5f226",
+      "benchmarks/connectors/batch_mysql/run.py": "480db186a77f7c0ac036477127b24889fe99fe3541167bfc715dbf91bd47902f",
+      "crates/calc-flow-connectors/Cargo.toml": "4fb45882645aac83d5c9a34705d3a4260d26c9e92f66a35fbf58d16ebecd2c24",
+      "crates/calc-flow-connectors/examples/batch_mysql_benchmark.rs": "81773138f3e0919f37e948aa953b06addfbdb37a7ffabbe4689cb2e530474128",
+      "crates/calc-flow-connectors/src/mysql/batch.rs": "7109c9e45c93698b1f003e1139302969a07947fcff164b732b6f494a6257be13",
+      "crates/calc-flow-connectors/src/mysql/config.rs": "178913cd40786b25021f8feec08ae829718921a95dd532a3781fc9853bcbcaca",
+      "crates/calc-flow-connectors/src/mysql/mod.rs": "f86ab335effca02ec89054575c1fa1bfd591abee2893c831d7997916755ae7b3",
+      "crates/calc-flow-connectors/src/mysql/source.rs": "c7ed0a44de5a8668a3eb37d3fabae6a262815b20b0976a319275342242b6fe7f",
+      "crates/calc-flow-connectors/src/mysql/types.rs": "f2cf5ad476063495eec69b803e8f3b528395ee230c965399e107937c8985f926",
+      "crates/calc-flow/src/config/finite.rs": "b9bb8e83b91bb88d43d2be6fa0ae11de08abd8163addf5558607f64429c0b90f"
+    }
+  },
+  "fixture_sha256": "4a60fd1376daaa43bcb1cf5e8b183cad4b2e6f472412314c37a9c788d38e7b21",
+  "medians": {
+    "collect_seconds": 0.024164724,
+    "engine_cpu_seconds": 0.01,
+    "engine_peak_rss_bytes": 69484544.0,
+    "rows_per_second": 31628.03751674333,
+    "verified_drain_seconds": 0.03237674850242911
+  },
+  "mysql_client": "/home/wegamekinglc/.codex/worktrees/connector-batch-mysql/calc-flow/target/mysql-service/root/usr/bin/mysql  Ver 8.4.13-0ubuntu0.26.04.1 for Linux on x86_64 ((Ubuntu))",
+  "mysql_server": "8.4.13-0ubuntu0.26.04.1",
+  "oracle_sha256": "df0d8b10f82d4fb0380ff2596f821819c714343357d8e6913206e40eea9549ed",
+  "parameters": {
+    "budget_seconds": 600,
+    "engine_cpus": "22",
+    "input_rows": 16384,
+    "observer_cpus": [
+      24
+    ],
+    "samples": 10
+  },
+  "samples": [
+    {
+      "collect_seconds": 0.02765305,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 69054464,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 23464.973666112233,
+      "verified_drain_seconds": 0.043639512005029246,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.024876434,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 69554176,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 31265.208011649353,
+      "verified_drain_seconds": 0.03275206100079231,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.027445825,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 69574656,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 28737.091003687437,
+      "verified_drain_seconds": 0.03563339100219309,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.022912915,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 69562368,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 33123.79834512423,
+      "verified_drain_seconds": 0.030914329006918706,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.029635373,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 68972544,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 27397.511698110746,
+      "verified_drain_seconds": 0.03737565700430423,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.022941432,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 69308416,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 33265.60123211519,
+      "verified_drain_seconds": 0.030782549001742154,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.023062492,
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 69296128,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 32945.72347247663,
+      "verified_drain_seconds": 0.03108142399287317,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.023951259,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 69640192,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 31515.27536231874,
+      "verified_drain_seconds": 0.03249218000564724,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.023277479,
+      "engine_cpu_seconds": 0.01,
+      "engine_peak_rss_bytes": 69545984,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 32794.902317535234,
+      "verified_drain_seconds": 0.031224364996887743,
+      "verified_rows": 1024
+    },
+    {
+      "collect_seconds": 0.024378189,
+      "engine_cpu_seconds": 0.0,
+      "engine_peak_rss_bytes": 69423104,
+      "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+      "rows_per_second": 31740.799671167926,
+      "verified_drain_seconds": 0.032261316999210976,
+      "verified_rows": 1024
+    }
+  ],
+  "status": "complete",
+  "warmup": {
+    "collect_seconds": 0.033761054,
+    "engine_cpu_seconds": 0.0,
+    "engine_peak_rss_bytes": 69058560,
+    "output_sha256": "fcb203b82e9354ecf82a26ebde3f966fcd265bc10529d396d94c827a3ff038f8",
+    "rows_per_second": 6307.702736874014,
+    "verified_drain_seconds": 0.16234119499858934,
+    "verified_rows": 1024
+  }
+}

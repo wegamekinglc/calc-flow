@@ -53,6 +53,61 @@ connector identity is `mysql/1.0.0`. Incremental mode requires explicit
 monotonic cursor assumptions and does not provide binlog CDC; see
 [MySQL](#project-configuration).
 
+## Batch snapshot
+
+Register the `mysql/1.0.0` source in a batch project with one table input and
+an explicit Arrow schema. The same `url` secret slot and TLS settings used
+for streaming apply. A finite scan opens a read-only InnoDB snapshot at
+`REPEATABLE READ`. It acquires the table metadata lock, validates the declared
+schema, and anchors the read view before returning the source to the batch
+plan. The scan then issues one prepared SELECT for the columns the graph
+needs. The collector closes the MySQL session on completion, error, or
+cancellation.
+
+The schema's names, signedness, Arrow types, and nullability must match the
+requested MySQL columns. Use `max_batch_rows` and `max_batch_bytes` to size
+batches. The connector applies the byte budget to the MySQL wire packet,
+retained row bytes, and decoded Arrow batches. The minimum byte budget is
+1 KiB. The database can return rows in any order from the single SELECT.
+
+Use a wheel built with `--features connector-mysql` for the Python API.
+This example reads the orders table from the preceding source setup.
+
+```python
+import json
+
+import calc_flow as cf
+
+project = {
+    "format_version": 3,
+    "id": "batch-orders",
+    "name": "batch-orders",
+    "runtime": {"mode": "batch", "options": {"max_rows": 10000}},
+    "graph": {
+        "name": "batch-orders",
+        "nodes": [
+            {"id": "orders", "operator": {"kind": "expression", "select": ["id", "price"]}}
+        ],
+    },
+    "sources": [{
+        "binding": "input",
+        "connector": {"provider": "calc-flow-connectors", "name": "mysql", "version": "1.0.0"},
+        "options": {"table": "calc_flow_example_orders", "tls": False},
+        "secrets": {"url": {"resolver": "environment", "key": "CALC_FLOW_MYSQL_URL"}},
+        "schema": [
+            {"name": "id", "data_type": "int64", "nullable": False},
+            {"name": "price", "data_type": "float64", "nullable": False},
+        ],
+    }],
+}
+plan = cf.Runtime().compile_batch_connector_project(json.dumps(project))
+orders = plan.collect()["output"]
+```
+
+The example uses plaintext for the loopback service. Release deployments
+use verified TLS by default. Use `await plan.collect_async()` in an async
+application.
+
 ## Python sink example
 
 Run [24_mysql_sink.py](../../../examples/24_mysql_sink.py) after starting
