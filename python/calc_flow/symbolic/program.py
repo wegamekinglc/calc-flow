@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from calc_flow._native_array import ArrayExecutionOptions
     from calc_flow.compute import TableData
     from calc_flow.config import ProjectDocument
-    from calc_flow.io import ParquetSink, ParquetSource
+    from calc_flow.io import ParquetSink, _BatchFileSource
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
     from calc_flow.session import StreamSession
     from calc_flow.stream import StreamInput, StreamOutput, StreamResults
@@ -919,7 +919,7 @@ class Program:
 
     def collect(
         self,
-        inputs: Mapping[str, TableData | NativeArray | ParquetSource],
+        inputs: Mapping[str, TableData | NativeArray | _BatchFileSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -929,9 +929,9 @@ class Program:
         """Execute a fresh plan and return Arrow tables by declaration name."""
         self._require_engine("sql")
         from calc_flow.compute import _collect, _require_blocking
-        from calc_flow.io import _has_parquet_source
+        from calc_flow.io import _has_file_source
 
-        if _has_parquet_source(inputs):
+        if _has_file_source(inputs):
             import asyncio
 
             _require_blocking("collect")
@@ -952,7 +952,7 @@ class Program:
 
     def collect_async(
         self,
-        inputs: Mapping[str, TableData | NativeArray | ParquetSource],
+        inputs: Mapping[str, TableData | NativeArray | _BatchFileSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -966,12 +966,12 @@ class Program:
         """
         self._require_engine("sql")
         from calc_flow.compute import _collect_async
-        from calc_flow.io import _collect_parquet_async, _has_parquet_source
+        from calc_flow.io import _collect_file_async, _has_file_source
 
-        if _has_parquet_source(inputs):
-            return _collect_parquet_async(
+        if _has_file_source(inputs):
+            return _collect_file_async(
                 self,
-                cast("Mapping[str, ParquetSource]", inputs),
+                cast("Mapping[str, _BatchFileSource]", inputs),
                 runtime,
                 options,
                 portability,
@@ -986,7 +986,7 @@ class Program:
 
     def write_async(  # noqa: PLR0913 — preserve independent execution keywords
         self,
-        sources: Mapping[str, ParquetSource],
+        sources: Mapping[str, _BatchFileSource],
         sinks: Mapping[str, ParquetSink],
         /,
         *,
@@ -1015,7 +1015,7 @@ class Program:
         mode: CompileMode | None = None,
         allowed_lateness_micros: int = 0,
         late_policy: LatePolicy = "error",
-        sources: Mapping[str, ParquetSource] | None = None,
+        sources: Mapping[str, _BatchFileSource] | None = None,
         sinks: Mapping[str, ParquetSink] | None = None,
     ) -> ProjectDocument:
         """Export a strict native project; logical aliases stay in Python.

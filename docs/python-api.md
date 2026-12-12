@@ -772,10 +772,10 @@ Compiler ownership and physical sharing are described in
 
 ## Projects and persistence
 
-Batch `Program` declarations can use `calc_flow.io.parquet_source` for a
-local Parquet input. Bind sources by logical name in `collect` and
-`collect_async`, or use `write_async` with a `parquet_sink` and a stable
-operation ID for direct publication. Export both bindings with
+Batch `Program` declarations can use `calc_flow.io.parquet_source`,
+`csv_source`, `ndjson_source`, or `ipc_source` for local input. Bind sources
+by logical name in `collect` and `collect_async`, or use `write_async` with
+a `parquet_sink` and a stable operation ID for direct publication. Export both bindings with
 `Program.to_project(sources=..., sinks=...)`. When reloaded with
 `Runtime.compile_batch_project`, the connector plan reports physical output
 names. See [batch Parquet and receipts](table-engine/connectors/file.md#batch-parquet).

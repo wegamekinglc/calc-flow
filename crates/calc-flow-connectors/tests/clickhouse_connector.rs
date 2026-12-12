@@ -194,6 +194,38 @@ fn source_config_parses_modes_and_validates_identifiers() {
 }
 
 #[test]
+fn rust_source_configuration_preserves_struct_literal_construction() {
+    use calc_flow::StreamSource as _;
+    use calc_flow_connectors::clickhouse::ClickHouseSource;
+
+    let source = ClickHouseSource::new(ClickHouseSourceConfig {
+        table: "events".into(),
+        mode: ChSourceMode::Snapshot,
+        cursor_column: "updated_at".into(),
+        tie_breaker_column: "id".into(),
+        tie_breaker_unique: true,
+        columns: vec![
+            calc_flow::ArrowFieldSpec {
+                name: "updated_at".into(),
+                data_type: "string".into(),
+                nullable: false,
+            },
+            calc_flow::ArrowFieldSpec {
+                name: "id".into(),
+                data_type: "int64".into(),
+                nullable: false,
+            },
+        ],
+        max_batch_rows: 2,
+        max_batch_bytes: 4096,
+        poll_interval: std::time::Duration::from_millis(500),
+        query_timeout: std::time::Duration::from_secs(30),
+    })
+    .unwrap();
+    assert_eq!(source.capabilities().max_batch_rows, 2);
+}
+
+#[test]
 fn sink_config_parses_identity() {
     let config = ClickHouseSinkConfig::from_options(&sink_options()).expect("parses");
     assert_eq!(config.table, "events_out");
@@ -562,6 +594,294 @@ fn snapshot_reads_and_dedup_sink_commits() {
 
         sink.close().await.expect("closes");
     });
+}
+
+async fn execute_ch(client: &reqwest::Client, sql: &str) {
+    client
+        .post(query_url())
+        .body(sql.to_string())
+        .send()
+        .await
+        .expect("ClickHouse request")
+        .error_for_status()
+        .expect(sql);
+}
+
+fn arrow_options(table: &str) -> BTreeMap<String, Value> {
+    let mut options = source_options();
+    options.insert("table".into(), json!(table));
+    options.insert("read_format".into(), json!("arrow_stream"));
+    options.insert(
+        "columns".into(),
+        json!([
+            {"name": "updated_at", "data_type": "int64", "nullable": false},
+            {"name": "id", "data_type": "uint64", "nullable": false},
+            {"name": "amount", "data_type": "int32", "nullable": true},
+            {"name": "observed", "data_type": "timestamp[us, UTC]", "nullable": false}
+        ]),
+    );
+    options
+}
+
+async fn next_arrow_page(
+    source: &mut dyn calc_flow::StreamSource,
+) -> (calc_flow::Batch, calc_flow::Cursor) {
+    let Some(calc_flow::SourceEvent::Data { batch, cursor }) = source.next().await.unwrap() else {
+        panic!("expected a data page");
+    };
+    (batch, cursor)
+}
+
+fn assert_live_arrow_batch(batch: &calc_flow::Batch) {
+    let record = &batch.table_payload().unwrap().batches()[0];
+    let values = record
+        .column(2)
+        .as_any()
+        .downcast_ref::<arrow::array::Int32Array>()
+        .unwrap();
+    assert_eq!(values.iter().collect::<Vec<_>>(), [None, Some(-5)]);
+    let timestamps = record
+        .column(3)
+        .as_any()
+        .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+        .unwrap();
+    assert_eq!(timestamps.timezone(), Some("UTC"));
+    assert_eq!(timestamps.value(0), 1_767_225_600_123_456);
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn arrow_snapshot_preserves_schema_nulls_timestamps_and_recovery() {
+    use calc_flow::ConnectorSourceFactory as _;
+    use calc_flow_connectors::clickhouse::ClickHouseSourceFactory;
+
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_ch(&client, "DROP TABLE IF EXISTS ch_arrow_source_test").await;
+    execute_ch(
+        &client,
+        "CREATE TABLE ch_arrow_source_test (updated_at Int64, id UInt64, amount Nullable(Int32), \
+         observed DateTime64(6, 'UTC')) ENGINE=Memory",
+    )
+    .await;
+    execute_ch(
+        &client,
+        "INSERT INTO ch_arrow_source_test VALUES \
+        (-2, 3, NULL, '2026-01-01 00:00:00.123456'), \
+        (-2, 5, -5, '2026-01-01 00:00:00.500000'), \
+        (3, 2, 7, '2026-01-01 00:00:00.750000')",
+    )
+    .await;
+
+    let options = arrow_options("ch_arrow_source_test");
+    let factory = ClickHouseSourceFactory::new();
+    let mut source = factory.open(&options, &PassUrl).await.unwrap();
+    source.open(None).await.unwrap();
+    let (batch, cursor) = next_arrow_page(source.as_mut()).await;
+    assert_live_arrow_batch(&batch);
+    assert_eq!(cursor.payload()["cursor"], "-2");
+    assert_eq!(cursor.payload()["tie_breaker"], "5");
+    assert_eq!(cursor.payload()["upper_cursor"], "3");
+
+    execute_ch(
+        &client,
+        "INSERT INTO ch_arrow_source_test VALUES (5, 7, 9, '2026-01-01 00:00:01.000000')",
+    )
+    .await;
+    let mut restored = factory.open(&options, &PassUrl).await.unwrap();
+    restored.open(Some(cursor)).await.unwrap();
+    let (batch, cursor) = next_arrow_page(restored.as_mut()).await;
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(cursor.payload()["tie_breaker"], "2");
+    assert_eq!(cursor.order(), 2_u64.to_be_bytes());
+    assert!(restored.next().await.unwrap().is_none());
+    execute_ch(&client, "DROP TABLE ch_arrow_source_test").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn arrow_snapshot_enforces_response_bounds_and_rejects_mismatched_schema() {
+    use calc_flow_connectors::clickhouse::ClickHouseSource;
+
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_ch(&client, "DROP TABLE IF EXISTS ch_arrow_invalid_test").await;
+    execute_ch(
+        &client,
+        "CREATE TABLE ch_arrow_invalid_test (updated_at Int64, id UInt64, amount Decimal(18, 3), \
+         label String) ENGINE=Memory",
+    )
+    .await;
+    execute_ch(
+        &client,
+        "INSERT INTO ch_arrow_invalid_test SELECT 1, 1, toDecimal64('0.125', 3), repeat('x', 4096)",
+    )
+    .await;
+    let mut options = arrow_options("ch_arrow_invalid_test");
+    options.insert(
+        "columns".into(),
+        json!([
+            {"name": "updated_at", "data_type": "int64", "nullable": false},
+            {"name": "id", "data_type": "uint64", "nullable": false},
+            {"name": "amount", "data_type": "float64", "nullable": false},
+            {"name": "label", "data_type": "string", "nullable": false}
+        ]),
+    );
+    let mut source = ClickHouseSource::from_options(&options).unwrap();
+    source.open_with_secrets(None, &PassUrl).await.unwrap();
+    let error = source.next_with_secrets(&PassUrl).await.err().unwrap();
+    assert!(
+        error.to_string().contains("exact declared Arrow schema"),
+        "{error}"
+    );
+
+    let mut bounded_options = options.clone();
+    bounded_options.insert("max_batch_bytes".into(), json!(2048));
+    let mut bounded = ClickHouseSource::from_options(&bounded_options).unwrap();
+    bounded.open_with_secrets(None, &PassUrl).await.unwrap();
+    let error = bounded.next_with_secrets(&PassUrl).await.err().unwrap();
+    assert!(error.to_string().contains("max_batch_bytes"), "{error}");
+
+    execute_ch(&client, "TRUNCATE TABLE ch_arrow_invalid_test").await;
+    let mut empty = ClickHouseSource::from_options(&options).unwrap();
+    let error = empty.open_with_secrets(None, &PassUrl).await.unwrap_err();
+    assert!(
+        error.to_string().contains("exact declared Arrow schema"),
+        "{error}"
+    );
+    execute_ch(&client, "DROP TABLE ch_arrow_invalid_test").await;
+}
+
+async fn read_declared_decimals(options: &BTreeMap<String, Value>) -> Vec<Option<i128>> {
+    use arrow::array::Decimal128Array;
+    use arrow::datatypes::DataType;
+    use calc_flow::ConnectorSourceFactory as _;
+    use calc_flow_connectors::clickhouse::ClickHouseSourceFactory;
+
+    let mut source = ClickHouseSourceFactory::new()
+        .open(options, &PassUrl)
+        .await
+        .unwrap();
+    source.open(None).await.unwrap();
+    let mut values = Vec::new();
+    while let Some(event) = source.next().await.unwrap() {
+        let calc_flow::SourceEvent::Data { batch, .. } = event else {
+            panic!("a finite decimal snapshot emitted a control record");
+        };
+        for record in batch.table_payload().unwrap().batches() {
+            let column = record.column_by_name("amount").unwrap();
+            assert_eq!(column.data_type(), &DataType::Decimal128(38, 6));
+            values.extend(
+                column
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .iter(),
+            );
+        }
+    }
+    source.close().await.unwrap();
+    values
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn snapshot_preserves_exact_nullable_decimal_in_both_formats() {
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_ch(&client, "DROP TABLE IF EXISTS ch_decimal_exact_test").await;
+    execute_ch(
+        &client,
+        "CREATE TABLE ch_decimal_exact_test (updated_at Int64, id UInt64,         amount Nullable(Decimal(38, 6))) ENGINE=Memory",
+    )
+    .await;
+    execute_ch(
+        &client,
+        "INSERT INTO ch_decimal_exact_test VALUES         (1,1,'9007199254740993.123456'), (1,2,NULL), (2,3,'-0.000001')",
+    )
+    .await;
+
+    let mut options = arrow_options("ch_decimal_exact_test");
+    options.insert(
+        "columns".into(),
+        json!([
+            {"name": "updated_at", "data_type": "int64", "nullable": false},
+            {"name": "id", "data_type": "uint64", "nullable": false},
+            {"name": "amount", "data_type": "decimal128(38, 6)", "nullable": true}
+        ]),
+    );
+    for format in ["json_each_row", "arrow_stream"] {
+        options.insert("read_format".into(), json!(format));
+        assert_eq!(
+            read_declared_decimals(&options).await,
+            [Some(9_007_199_254_740_993_123_456), None, Some(-1)],
+            "{format}",
+        );
+    }
+    options.insert("read_format".into(), json!("json_each_row"));
+    options.get_mut("columns").unwrap()[2]["data_type"] = json!("decimal128(38, 5)");
+    let mut source =
+        calc_flow_connectors::clickhouse::ClickHouseSource::from_options(&options).unwrap();
+    source.open_with_secrets(None, &PassUrl).await.unwrap();
+    let error = source.next_with_secrets(&PassUrl).await.err().unwrap();
+    assert!(error.to_string().contains("not an exact quoted decimal"));
+    execute_ch(&client, "DROP TABLE ch_decimal_exact_test").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn json_snapshot_pins_an_exact_decimal_cursor_upper_bound() {
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_ch(&client, "DROP TABLE IF EXISTS ch_decimal_cursor_test").await;
+    execute_ch(
+        &client,
+        "CREATE TABLE ch_decimal_cursor_test (tie_breaker Decimal(38, 6), cursor UInt64) ENGINE=Memory",
+    )
+    .await;
+    execute_ch(
+        &client,
+        "INSERT INTO ch_decimal_cursor_test VALUES ('9007199254740993.000001',1)",
+    )
+    .await;
+
+    let mut options = arrow_options("ch_decimal_cursor_test");
+    options.insert("read_format".into(), json!("json_each_row"));
+    options.insert("cursor_column".into(), json!("tie_breaker"));
+    options.insert("tie_breaker_column".into(), json!("cursor"));
+    options.insert(
+        "columns".into(),
+        json!([
+            {"name": "tie_breaker", "data_type": "decimal128(38, 6)", "nullable": false},
+            {"name": "cursor", "data_type": "uint64", "nullable": false}
+        ]),
+    );
+    let mut source =
+        calc_flow_connectors::clickhouse::ClickHouseSource::from_options(&options).unwrap();
+    source.open_with_secrets(None, &PassUrl).await.unwrap();
+    execute_ch(
+        &client,
+        "INSERT INTO ch_decimal_cursor_test VALUES ('9007199254740993.000002',2)",
+    )
+    .await;
+    let event = source.next_with_secrets(&PassUrl).await.unwrap();
+    let later = source.next_with_secrets(&PassUrl).await.unwrap();
+    execute_ch(&client, "DROP TABLE ch_decimal_cursor_test").await;
+    assert!(later.is_none(), "post-open append escaped the frozen bound");
+    let Some(calc_flow::SourceEvent::Data { batch, cursor }) = event else {
+        panic!("the captured decimal row is missing");
+    };
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(cursor.payload()["upper_cursor"], "9007199254740993.000001");
+    assert_eq!(cursor.payload()["cursor"], "9007199254740993.000001");
 }
 
 struct FiniteEndpoint(String);
