@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Collect finite ClickHouse sources from compiled batch projects.
+  The Rust reader captures an upper composite key and pages through a bounded,
+  exact Arrow schema on ordinary append tables. See
+  [finite ClickHouse collection](docs/table-engine/connectors/clickhouse.md#finite-batch-collection).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and

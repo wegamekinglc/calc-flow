@@ -82,6 +82,68 @@ fn query_url() -> String {
 }
 
 #[test]
+fn occupied_finite_clickhouse_slot_leaves_stream_directions_unregistered() {
+    let identity = calc_flow::ConnectorIdentity::new(
+        "calc-flow-connectors",
+        "clickhouse",
+        calc_flow_connectors::clickhouse::IDENTITY_VERSION,
+    )
+    .unwrap();
+    let original = finite_registry()
+        .snapshot()
+        .resolve_finite_source(&identity)
+        .unwrap();
+    let mut registry = calc_flow::ConnectorRegistry::new();
+    registry.register_finite_source(original.clone()).unwrap();
+
+    assert!(register_clickhouse_connectors(&mut registry).is_err());
+    let snapshot = registry.snapshot();
+    assert!(snapshot.resolve_source(&identity).is_err());
+    assert!(snapshot.resolve_sink(&identity).is_err());
+    assert!(std::sync::Arc::ptr_eq(
+        &snapshot.resolve_finite_source(&identity).unwrap(),
+        &original
+    ));
+}
+
+#[test]
+fn built_in_clickhouse_registers_finite_snapshot_source() {
+    let mut registry = calc_flow::ConnectorRegistry::new();
+    register_clickhouse_connectors(&mut registry).unwrap();
+    let identity = calc_flow::ConnectorIdentity::new(
+        "calc-flow-connectors",
+        "clickhouse",
+        calc_flow_connectors::clickhouse::IDENTITY_VERSION,
+    )
+    .unwrap();
+    let factory = registry
+        .snapshot()
+        .resolve_finite_source(&identity)
+        .expect("ClickHouse exposes its finite snapshot source");
+    let binding: calc_flow::ProjectSourceBinding = serde_json::from_value(json!({
+        "binding": "input",
+        "connector": {
+            "provider": "calc-flow-connectors",
+            "name": "clickhouse",
+            "version": "2.0.0"
+        },
+        "schema": [
+            {"name": "seq", "data_type": "uint64", "nullable": false},
+            {"name": "id", "data_type": "uint64", "nullable": false}
+        ],
+        "options": {
+            "table": "events",
+            "append_only": true,
+            "cursor_column": "seq",
+            "tie_breaker_column": "id",
+            "tie_breaker_unique": true
+        }
+    }))
+    .unwrap();
+    factory.validate(&binding).unwrap();
+}
+
+#[test]
 fn identifiers_reject_injection() {
     assert_eq!(ch_identifier("events").unwrap(), "events");
     let long_name = "a".repeat(64);
@@ -500,4 +562,401 @@ fn snapshot_reads_and_dedup_sink_commits() {
 
         sink.close().await.expect("closes");
     });
+}
+
+struct FiniteEndpoint(String);
+
+impl calc_flow::SecretResolver for FiniteEndpoint {
+    fn resolve(
+        &self,
+        _reference: &calc_flow::SecretReference,
+    ) -> calc_flow::Result<calc_flow::SecretHandle> {
+        Ok(calc_flow::SecretHandle::from_bytes(self.0.as_bytes()))
+    }
+}
+
+fn finite_binding(table: &str) -> calc_flow::ProjectSourceBinding {
+    serde_json::from_value(json!({
+        "binding": "input",
+        "connector": {
+            "provider": "calc-flow-connectors",
+            "name": "clickhouse",
+            "version": "2.0.0"
+        },
+        "secrets": {"url": {"resolver": "registered", "key": "finite_clickhouse"}},
+        "schema": [
+            {"name": "seq", "data_type": "uint64", "nullable": false},
+            {"name": "id", "data_type": "uint64", "nullable": false},
+            {"name": "value", "data_type": "float64", "nullable": true}
+        ],
+        "options": {
+            "table": table,
+            "append_only": true,
+            "cursor_column": "seq",
+            "tie_breaker_column": "id",
+            "tie_breaker_unique": true,
+            "max_batch_rows": 2
+        }
+    }))
+    .unwrap()
+}
+
+fn finite_registry() -> calc_flow::ConnectorRegistry {
+    let mut registry = calc_flow::ConnectorRegistry::new();
+    register_clickhouse_connectors(&mut registry).unwrap();
+    registry
+}
+
+fn compile_finite_clickhouse(
+    binding: &calc_flow::ProjectSourceBinding,
+    endpoint: &str,
+) -> calc_flow::BatchConnectorPlan {
+    let mut registry = finite_registry();
+    registry
+        .register_secret_resolver(std::sync::Arc::new(FiniteEndpoint(endpoint.into())))
+        .unwrap();
+    let project = serde_json::from_value(json!({
+        "format_version": 3,
+        "id": "finite-clickhouse-test",
+        "name": "finite-clickhouse-test",
+        "runtime": {"mode": "batch", "options": {}},
+        "graph": {
+            "name": "finite-clickhouse-test",
+            "nodes": [{
+                "id": "selected",
+                "operator": {"kind": "expression", "select": ["id", "value"]}
+            }]
+        },
+        "sources": [binding]
+    }))
+    .unwrap();
+    calc_flow::compile_batch_connector_project(
+        &project,
+        &calc_flow::ProviderRegistry::default(),
+        &calc_flow::UdfRegistry::default().snapshot(),
+        &registry.snapshot(),
+    )
+    .unwrap()
+}
+
+fn batch_ids(records: &[arrow::record_batch::RecordBatch]) -> Vec<u64> {
+    records
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+
+async fn execute_finite_sql(client: &reqwest::Client, sql: &str) {
+    client
+        .post(query_url())
+        .body(sql.to_string())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .expect(sql);
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn finite_clickhouse_captures_the_composite_cut_before_scanning() {
+    use datafusion::prelude::SessionContext;
+
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_finite_sql(&client, "DROP TABLE IF EXISTS ch_finite_test").await;
+    execute_finite_sql(
+        &client,
+        "CREATE TABLE ch_finite_test (seq UInt64, id UInt64, value Nullable(Float64)) ENGINE=Memory",
+    )
+    .await;
+    execute_finite_sql(
+        &client,
+        "INSERT INTO ch_finite_test VALUES (1,10,NULL),(1,11,toFloat64('NaN')),(2,20,3.0),(2,21,5.0)",
+    )
+    .await;
+
+    let binding = finite_binding("ch_finite_test");
+    let registry = finite_registry().snapshot();
+    let identity =
+        calc_flow::ConnectorIdentity::new("calc-flow-connectors", "clickhouse", "2.0.0").unwrap();
+    let factory = registry.resolve_finite_source(&identity).unwrap();
+    let opened = factory.open(&binding, &PassUrl).await.unwrap();
+    assert!(opened.snapshot.is_none());
+    execute_finite_sql(&client, "INSERT INTO ch_finite_test VALUES (2,22,7.0)").await;
+
+    let ctx = SessionContext::new();
+    ctx.register_table("captured", opened.provider).unwrap();
+    for _ in 0..2 {
+        let batches = ctx
+            .sql("SELECT id FROM captured")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batch_ids(&batches), [10, 11, 20, 21]);
+    }
+
+    let plan = compile_finite_clickhouse(&binding, &connection_url());
+    let result = plan
+        .collect(calc_flow::ExecutionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        batch_ids(result.table_payload().unwrap().batches()),
+        [10, 11, 20, 21, 22]
+    );
+
+    let amounts: Vec<_> = result
+        .table_payload()
+        .unwrap()
+        .batches()
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap()
+                .iter()
+        })
+        .collect();
+    assert_eq!(amounts[0], None);
+    assert!(amounts[1].unwrap().is_nan());
+
+    let mut mismatch = binding;
+    mismatch.schema[2].nullable = false;
+    let error = factory.open(&mismatch, &PassUrl).await.err().unwrap();
+    assert!(
+        error.to_string().contains("exact declared schema"),
+        "{error}"
+    );
+    execute_finite_sql(&client, "DROP TABLE ch_finite_test").await;
+}
+
+async fn read_probe_request(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut raw = Vec::new();
+    let mut scratch = [0; 2048];
+    loop {
+        let size = stream.read(&mut scratch).await.unwrap();
+        assert!(size > 0, "expected an HTTP request");
+        raw.extend_from_slice(&scratch[..size]);
+        assert!(raw.len() <= 65_536, "oversized test HTTP request");
+        if let Some(end) = raw.windows(4).position(|part| part == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&raw[..end]).unwrap();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            if raw.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+}
+
+async fn probe_exchange(listener: &tokio::net::TcpListener, body: &str) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_probe_request(&mut stream).await;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+async fn serve_finite_open(listener: &tokio::net::TcpListener) {
+    probe_exchange(
+        listener,
+        concat!(
+            "{\"name\":\"seq\",\"type\":\"UInt64\",\"engine\":\"Memory\"}\n",
+            "{\"name\":\"id\",\"type\":\"UInt64\",\"engine\":\"Memory\"}\n",
+            "{\"name\":\"value\",\"type\":\"Nullable(Float64)\",\"engine\":\"Memory\"}\n",
+        ),
+    )
+    .await;
+    probe_exchange(listener, "{\"cursor\":\"3\",\"tie_breaker\":\"5\"}\n").await;
+}
+
+async fn premature_finite_result(body: &'static str) -> calc_flow::Result<calc_flow::Batch> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        serve_finite_open(&listener).await;
+        probe_exchange(&listener, body).await;
+    });
+    let plan = compile_finite_clickhouse(&finite_binding("events"), &endpoint);
+    let result = plan.collect(calc_flow::ExecutionOptions::default()).await;
+    server.await.unwrap();
+    result
+}
+
+#[tokio::test]
+async fn finite_clickhouse_rejects_a_short_page_before_the_captured_key() {
+    let error = premature_finite_result("{\"seq\":1,\"id\":1,\"value\":null}\n")
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("before the captured upper cursor"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn finite_clickhouse_rejects_an_empty_page_before_the_captured_key() {
+    let error = premature_finite_result("").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("before the captured upper cursor"),
+        "{error}"
+    );
+}
+
+async fn serve_finite_cancellation_probe(
+    listener: tokio::net::TcpListener,
+    page_started: tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    serve_finite_open(&listener).await;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_probe_request(&mut stream).await;
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\n\r\n{")
+        .await
+        .unwrap();
+    page_started.send(()).unwrap();
+    let mut remaining = [0];
+    match stream.read(&mut remaining).await {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("cancelled collect did not close the HTTP response: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_compiled_finite_clickhouse_scan_closes_its_http_response() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (page_started, wait_for_response) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_finite_cancellation_probe(listener, page_started));
+    let plan = compile_finite_clickhouse(&finite_binding("events"), &endpoint);
+    let options = calc_flow::ExecutionOptions::default();
+    let cancel = options.cancellation.clone();
+    let collect = tokio::spawn(async move { plan.collect(options).await });
+
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::time::timeout(timeout, wait_for_response)
+        .await
+        .unwrap()
+        .unwrap();
+    cancel.cancel();
+    let result = tokio::time::timeout(timeout, collect)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    tokio::time::timeout(timeout, server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn finite_clickhouse_overrides_offset_and_implicit_result_limit() {
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_finite_sql(&client, "DROP TABLE IF EXISTS ch_finite_encoding_test").await;
+    execute_finite_sql(
+        &client,
+        "CREATE TABLE ch_finite_encoding_test (seq UInt64, id UInt64, value Nullable(Float64)) ENGINE=Memory",
+    ).await;
+    execute_finite_sql(
+        &client,
+        "INSERT INTO ch_finite_encoding_test VALUES (1,10,NULL),(1,11,1.5),(2,20,3.0),(2,21,5.0)",
+    )
+    .await;
+    let endpoint = format!("{}?offset=1&limit=1", connection_url());
+    let plan = compile_finite_clickhouse(&finite_binding("ch_finite_encoding_test"), &endpoint);
+    let result = plan.collect(calc_flow::ExecutionOptions::default()).await;
+    execute_finite_sql(&client, "DROP TABLE ch_finite_encoding_test").await;
+    assert_eq!(
+        batch_ids(result.unwrap().table_payload().unwrap().batches()),
+        [10, 11, 20, 21]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a local ClickHouse service"]
+async fn finite_clickhouse_uses_physical_columns_when_upper_aliases_collide() {
+    use datafusion::prelude::SessionContext;
+
+    if !containers_enabled() {
+        return;
+    }
+    let client = reqwest::Client::new();
+    execute_finite_sql(&client, "DROP TABLE IF EXISTS ch_finite_alias_test").await;
+    execute_finite_sql(
+        &client,
+        "CREATE TABLE ch_finite_alias_test (cursor UInt64, tie_breaker UInt64, value Nullable(Float64)) ENGINE=Memory",
+    ).await;
+    execute_finite_sql(
+        &client,
+        "INSERT INTO ch_finite_alias_test VALUES (9,1,NULL),(1,5,1.5)",
+    )
+    .await;
+
+    let mut binding = finite_binding("ch_finite_alias_test");
+    binding.schema[0].name = "cursor".into();
+    binding.schema[1].name = "tie_breaker".into();
+    binding
+        .options
+        .insert("cursor_column".into(), json!("tie_breaker"));
+    binding
+        .options
+        .insert("tie_breaker_column".into(), json!("cursor"));
+    let identity =
+        calc_flow::ConnectorIdentity::new("calc-flow-connectors", "clickhouse", "2.0.0").unwrap();
+    let factory = finite_registry()
+        .snapshot()
+        .resolve_finite_source(&identity)
+        .unwrap();
+    let opened = factory.open(&binding, &PassUrl).await.unwrap();
+    execute_finite_sql(&client, "INSERT INTO ch_finite_alias_test VALUES (2,6,3.0)").await;
+    let ctx = SessionContext::new();
+    ctx.register_table("captured", opened.provider).unwrap();
+    let result = ctx
+        .sql("SELECT cursor FROM captured")
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    execute_finite_sql(&client, "DROP TABLE ch_finite_alias_test").await;
+    assert_eq!(batch_ids(&result.unwrap()), [9, 1]);
 }
