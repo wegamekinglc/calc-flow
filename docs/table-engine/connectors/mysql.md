@@ -108,6 +108,36 @@ The example uses plaintext for the loopback service. Release deployments
 use verified TLS by default. Use `await plan.collect_async()` in an async
 application.
 
+## Native initial snapshot cut proof
+
+Trusted Rust callers can use
+`calc_flow_connectors::mysql::snapshot_cut::MySqlSnapshotCut` with the same
+finite binding schema, row and byte limits, and verified TLS default. Two
+connections reach the same MySQL 8.4 server. One holds a global read lock
+while it reads the server UUID and unfiltered ROW binary log file and next
+position. The second starts an InnoDB read-only `REPEATABLE READ` snapshot
+and acquires a table metadata lock. The table must have a primary key and
+match the exact Arrow projection. The metadata lock keeps that table's
+schema and primary key stable through the scan. The first connection
+releases the global lock before the caller receives the cut. New writes
+can commit while the snapshot maintains its original view.
+
+Use an account with table SELECT and server FLUSH_TABLES or RELOAD and
+REPLICATION CLIENT privileges. The freeze phase uses the shorter of
+`timeout_seconds` and five seconds. Keep the server's binary log available
+and use logged transactions on the target. Consuming the cut yields one
+bounded, primary-key-ordered scan. Exhausting or dropping it releases the
+snapshot, and an unused cut can be closed explicitly. The coordinate is
+evidence for this live view. An interrupted snapshot requires a new cut.
+Project and Python registrations continue to expose finite snapshots and
+monotonic polling. Binlog decoding, offset recovery, and CDC delivery
+are separate work.
+
+[Initial snapshot cut benchmark](../../../benchmarks/connectors/mysql_snapshot_cut/README.md) ·
+[MySQL global read locks](https://dev.mysql.com/doc/refman/8.4/en/flush.html) ·
+[MySQL consistent snapshot](https://dev.mysql.com/doc/refman/8.4/en/commit.html) ·
+[MySQL binary log status](https://dev.mysql.com/doc/refman/8.4/en/show-binary-log-status.html)
+
 ## Python sink example
 
 Run [24_mysql_sink.py](../../../examples/24_mysql_sink.py) after starting

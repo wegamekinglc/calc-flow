@@ -1,0 +1,9 @@
+binlog.000002	348389	Anonymous_Gtid	61	348468	SET @@SESSION.GTID_NEXT= 'ANONYMOUS'
+binlog.000002	348468	Query	61	348557	BEGIN
+binlog.000002	348557	Table_map	61	348637	table_id: 560 (cdc_probe.calc_flow_mysql_snapshot_cut)
+binlog.000002	348637	Update_rows	61	348707	table_id: 560 flags: STMT_END_F
+binlog.000002	348707	Table_map	61	348787	table_id: 560 (cdc_probe.calc_flow_mysql_snapshot_cut)
+binlog.000002	348787	Delete_rows	61	348839	table_id: 560 flags: STMT_END_F
+binlog.000002	348839	Table_map	61	348919	table_id: 560 (cdc_probe.calc_flow_mysql_snapshot_cut)
+binlog.000002	348919	Write_rows	61	348971	table_id: 560 flags: STMT_END_F
+binlog.000002	348971	Xid	61	349002	COMMIT /* xid=1463 */

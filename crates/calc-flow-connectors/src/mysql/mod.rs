@@ -16,6 +16,7 @@
 mod batch;
 mod config;
 mod sink;
+pub mod snapshot_cut;
 mod source;
 mod types;
 

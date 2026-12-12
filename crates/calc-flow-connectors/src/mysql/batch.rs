@@ -74,25 +74,29 @@ impl FiniteSourceFactory for MySqlBatchSourceFactory {
     }
 }
 
-struct SnapshotConnection {
+pub(super) struct SnapshotConnection {
     conn: Option<Conn>,
     runtime: Handle,
 }
 
 impl SnapshotConnection {
-    fn new(conn: Conn) -> Self {
+    pub(super) fn new(conn: Conn) -> Self {
         Self {
             conn: Some(conn),
             runtime: Handle::current(),
         }
     }
 
-    fn conn(&mut self) -> &mut Conn {
+    pub(super) fn conn(&mut self) -> &mut Conn {
         self.conn.as_mut().expect("open snapshot connection")
     }
 
-    async fn finish(mut self, timeout: Duration) -> Result<()> {
+    pub(super) async fn finish(mut self, timeout: Duration) -> Result<()> {
         database("close", timeout, self.conn().query_drop("ROLLBACK")).await?;
+        self.disconnect().await
+    }
+
+    pub(super) async fn disconnect(mut self) -> Result<()> {
         let conn = self.conn.take().expect("open snapshot connection");
         database("close", CLOSE_TIMEOUT, conn.disconnect()).await
     }
@@ -220,7 +224,7 @@ impl TableProvider for SnapshotTable {
     }
 }
 
-fn select_columns(table: &str, schema: &SchemaRef) -> Result<String> {
+pub(super) fn select_columns(table: &str, schema: &SchemaRef) -> Result<String> {
     let columns = schema
         .fields()
         .iter()
@@ -254,15 +258,35 @@ impl PartitionStream for SnapshotPartition {
     }
 
     fn execute(&self, _context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let mut builder = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 1);
-        let sender = builder.tx();
-        let scan = self.clone();
-        builder.spawn(async move { scan.run(&sender).await.map_err(external) });
-        builder.build()
+        self.clone().stream()
     }
 }
 
+pub(super) fn ordered_snapshot_stream(
+    snapshot: SnapshotConnection,
+    config: &BatchConfig,
+    schema: SchemaRef,
+    query: String,
+) -> SendableRecordBatchStream {
+    SnapshotPartition {
+        connection: Arc::new(Mutex::new(Some(snapshot))),
+        schema,
+        query,
+        timeout: config.connection.timeout,
+        batch_rows: config.rows,
+        batch_bytes: config.bytes,
+    }
+    .stream()
+}
+
 impl SnapshotPartition {
+    fn stream(self) -> SendableRecordBatchStream {
+        let mut builder = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 1);
+        let sender = builder.tx();
+        builder.spawn(async move { self.run(&sender).await.map_err(external) });
+        builder.build()
+    }
+
     async fn run(&self, sender: &BatchSender) -> Result<()> {
         let mut connection = self
             .connection

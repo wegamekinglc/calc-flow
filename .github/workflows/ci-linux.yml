@@ -235,7 +235,7 @@ jobs:
       - name: Run gated MySQL connector tests
         run: >-
           cargo test -p calc-flow-connectors --features mysql
-          --test mysql_connector -- --ignored --test-threads=1
+          --test mysql_connector --test mysql_snapshot_cut -- --ignored --test-threads=1
 
   connector-containers-ch:
     name: Connector containers (ClickHouse)
