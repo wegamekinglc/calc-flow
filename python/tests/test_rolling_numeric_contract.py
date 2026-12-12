@@ -934,12 +934,18 @@ def test_datafusion_avg_only_rewrite_keeps_sticky_nan_policy() -> None:
 
 
 def test_dispersion_after_scale_jump_at_batch_boundary() -> None:
+    import numpy as np
+
+    import calc_flow.array as cfa
+
     for left, right in [(1e9, 1.0), (0.0, 1e9)]:
         values = [(left, left)] * 6 + [(right, right), (right + 1, right + 1)]
+        array = cfa.from_numpy(np.array([x for x, _ in values]))
+        expected = cfa.rolling_std(array, window=2, ddof=0).to_arrow().to_pylist()
         for window in (rows(2), duration(2)):
             actual = _execute(_program(window), values, list(range(8)))
             assert actual["variance"][-1] == 0.25
-            assert actual["stddev"][-1] == 0.5
+            assert actual["stddev"][-1] == expected[-1] == 0.5
             assert actual["covariance"][-1] == 0.25
             assert math.isclose(actual["correlation"][-1], 1.0)
 
