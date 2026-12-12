@@ -66,6 +66,10 @@ measurements. Use the current guides for supported behavior.
   parts. The file sink groups adjacent batches in the same checkpoint epoch,
   preserving the order and the publication contract.
 
+- 2026-12-12: Add opt-in Confluent-wire Avro decoding for flat Kafka
+  streaming records with exact Arrow projection, bounded schema lookups,
+  and explicit reader defaults. See the [Kafka guide](docs/table-engine/connectors/kafka.md#confluent-wire-avro-source).
+
 - 2026-12-12: Add opt-in multi-row prepared inserts to the ordinary PostgreSQL
   append sink. Each write still commits in one transaction.
 

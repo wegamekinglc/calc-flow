@@ -360,6 +360,80 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  kafka-avro:
+    name: Kafka Confluent Avro and fixed JSON
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Install independent Avro and Kafka clients
+        shell: bash
+        run: |
+          mkdir -p target/kafka-avro-benchmark
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+          python -m pip install --require-hashes -r benchmarks/connectors/kafka_avro/requirements.lock
+      - name: Build optimized Kafka worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-avro-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --features kafka \
+            --example kafka_ready_benchmark 2>&1 | tee target/kafka-avro-benchmark/build.log
+      - name: Run broker and Schema Registry
+        shell: bash
+        run: |
+          timeout 5m docker run --detach --name calc-flow-kafka-avro \
+            --publish 127.0.0.1:19118:19118 --publish 127.0.0.1:19618:19618 \
+            redpandadata/redpanda@sha256:9b9fc258b4fbebb57d40e3afdcc6c3209dee4ad588bdc03ea81c2941a471c960 \
+            redpanda start --mode dev-container --smp 1 \
+            --kafka-addr 0.0.0.0:19118 --advertise-kafka-addr 127.0.0.1:19118 \
+            --schema-registry-addr 0.0.0.0:19618
+          for retry in {1..30}; do
+            if curl --fail --silent --max-time 3 http://127.0.0.1:19618/subjects; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Measure both wire formats with independent readback
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer" python -m benchmarks.connectors.kafka_avro.run \
+            --binary target/kafka-avro-build/release/examples/kafka_ready_benchmark \
+            --broker 127.0.0.1:19118 --registry-port 19618 --registry-version v25.3.8 \
+            --topic "cf-avro-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --cpu "$engine" \
+            --output target/kafka-avro-benchmark/profile 2>&1 | tee target/kafka-avro-benchmark/run.log
+      - name: Retain broker diagnostics
+        if: always()
+        shell: bash
+        run: |
+          if docker inspect calc-flow-kafka-avro >/dev/null 2>&1; then
+            docker logs calc-flow-kafka-avro >target/kafka-avro-benchmark/redpanda.log 2>&1
+            docker rm --force calc-flow-kafka-avro
+          fi
+      - name: Retain raw Kafka wire-format measurements
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-avro-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/kafka-avro-benchmark/**/*.json
+            target/kafka-avro-benchmark/**/*.log
+            target/kafka-avro-benchmark/**/*.csv
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: Release benchmark wheel (${{ matrix.side }})
     needs: prepare
