@@ -35,6 +35,7 @@ from calc_flow._stream_inputs import (
     _selected_policies,
     _source_binding,
 )
+from calc_flow._stream_io import NativeStreamSource, _source_entries
 from calc_flow.compute import (
     TableData,
     _as_input_mapping,
@@ -125,6 +126,25 @@ def _validate_request(request: _StreamRequest) -> dict[str, TableExpr | Paramete
     return expected
 
 
+def _connector_inputs(request: _StreamRequest) -> bool:
+    return any(
+        isinstance(value, NativeStreamSource) for value in request.inputs.values()
+    )
+
+
+def _validate_connector_request(request: _StreamRequest) -> None:
+    expected = _validate_request(request)
+    for name, table in expected.items():
+        if isinstance(table, TableExpr) and not isinstance(
+            request.inputs[name], NativeStreamSource
+        ):
+            raise ValueError(
+                "stream connectors require native sources for all dynamic inputs"
+            )
+    if request.watermarks is not None:
+        raise ValueError("stream connector watermarks belong in the source declaration")
+
+
 def _compile_stream(
     request: _StreamRequest,
 ) -> tuple[
@@ -155,8 +175,21 @@ def _compile_stream(
                 sink_id += "_"
             reserved.add(sink_id)
             sinks[logical] = (physical, sink_id)
+        if _connector_inputs(request):
+            expected = _validate_request(request)
+            document["sources"] = _source_entries(request.inputs, expected, names)
+            budget = (request.config or StreamRuntimeConfig()).edge_budget
+            document["runtime"]["options"].update(
+                max_batch_rows=budget.max_rows,
+                max_batch_bytes=budget.max_bytes,
+            )
+            plan = StreamExecutionPlan(
+                selected._inner._compile_stream_connector_results(_canonical(document))
+            )
+        else:
+            plan = selected._compile_stream_graph_project(_canonical(document))
         return (
-            selected._compile_stream_graph_project(_canonical(document)),
+            plan,
             names,
             sinks,
             _snapshot_inputs(document, bindings),
@@ -266,6 +299,9 @@ class StreamResults(Generic[T]):
 
     def __init__(self, request: _StreamRequest, *, table_output: bool) -> None:
         self._request = request
+        self._connector_sources = _connector_inputs(request)
+        if self._connector_sources:
+            _validate_connector_request(request)
         self._table_output = table_output
         self._entered = False
         self._closed = False
@@ -317,22 +353,7 @@ class StreamResults(Generic[T]):
         sources, static = self._bindings(
             expected, names, config.edge_budget, policies, snapshots
         )
-        if sources and all(
-            isinstance(binding.source, _ArrowSource) for binding in sources.values()
-        ):
-            self._native_queue = _ArrowResultQueue(1)
-        sinks: dict[str, list[SinkBinding]] = {}
-        for name, _ in self._request.program.outputs:
-            sink = (
-                _QueueSink(name, self._queue, self._ready)
-                if self._native_queue is None
-                else _ArrowResultSink(self._native_queue, name)
-            )
-            sinks.setdefault(outputs[name][0], []).append(
-                SinkBinding.ordinary(outputs[name][1], sink)
-            )
-        if self._native_queue is not None:
-            self._native_queue.seal()
+        sinks = self._result_sinks(sources, outputs)
         checkpoints = None
         if config.checkpointing:
             await self._create_root()
@@ -350,6 +371,32 @@ class StreamResults(Generic[T]):
         self._waiter = asyncio.create_task(self._job.wait_async())
         self._waiter.add_done_callback(lambda _: self._ready.set())
 
+    def _result_sinks(
+        self,
+        sources: Mapping[str, SourceBinding],
+        outputs: Mapping[str, tuple[str, str]],
+    ) -> dict[str, list[SinkBinding]]:
+        if self._connector_sources or (
+            sources
+            and all(
+                isinstance(binding.source, _ArrowSource) for binding in sources.values()
+            )
+        ):
+            self._native_queue = _ArrowResultQueue(1)
+        sinks: dict[str, list[SinkBinding]] = {}
+        for name, _ in self._request.program.outputs:
+            sink = (
+                _QueueSink(name, self._queue, self._ready)
+                if self._native_queue is None
+                else _ArrowResultSink(self._native_queue, name)
+            )
+            sinks.setdefault(outputs[name][0], []).append(
+                SinkBinding.ordinary(outputs[name][1], sink)
+            )
+        if self._native_queue is not None:
+            self._native_queue.seal()
+        return sinks
+
     def _bindings(
         self,
         expected: dict[str, TableExpr | Parameter],
@@ -365,7 +412,7 @@ class StreamResults(Generic[T]):
             if isinstance(value, Parameter):
                 batch = _input_batch(data, value, f"stream.inputs.{name}")
                 static.update((physical, batch) for physical in names[name])
-            else:
+            elif not self._connector_sources:
                 binding, adapter = _source_binding(
                     data,
                     (name, value),

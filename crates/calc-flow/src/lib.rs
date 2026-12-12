@@ -72,8 +72,8 @@ pub use config::{
     PipelineSpec, PortSpec, PositionSpec, ProjectSinkBinding, ProjectSourceBinding, ProjectSpec,
     ProjectWatermarkPolicy, RunOptions, RuntimeSpec, StateConfig, StreamRunOptions,
     ValidationIssue, ValidationReport, compile_batch_connector_project, compile_project,
-    compile_stream_project, compile_stream_project_graph, project_json_schema,
-    validate_batch_connector_project, validate_project,
+    compile_stream_connector_results, compile_stream_project, compile_stream_project_graph,
+    project_json_schema, validate_batch_connector_project, validate_project,
 };
 pub use connector::{
     ConnectorCapabilities, ConnectorDescriptor, ConnectorError, ConnectorFactories,

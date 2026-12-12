@@ -578,6 +578,48 @@ pub fn compile_stream_project(
     connectors: &ConnectorRegistrySnapshot,
     requirements: &StreamRequirements,
 ) -> Result<StreamExecutionPlan> {
+    compile_bound_stream_project(project, providers, udfs, connectors, requirements, false)
+}
+
+/// Compiles a stream project whose outputs drain to host result sinks.
+///
+/// The project owns every dynamic source. The runner must supply one or
+/// more ordinary sinks for every output.
+///
+/// # Errors
+/// Rejects incomplete source bindings, explicit project sinks, and invalid
+/// graph, format, or connector declarations.
+#[doc(hidden)]
+pub fn compile_stream_connector_results(
+    project: &ProjectSpec,
+    providers: &ProviderRegistry,
+    udfs: &UdfRegistrySnapshot,
+    connectors: &ConnectorRegistrySnapshot,
+) -> Result<StreamExecutionPlan> {
+    if project.sources.is_empty() || !project.sinks.is_empty() {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "bindings".into(),
+            message: "connector results require project sources and host result sinks".into(),
+        });
+    }
+    compile_bound_stream_project(
+        project,
+        providers,
+        udfs,
+        connectors,
+        &StreamRequirements::default(),
+        true,
+    )
+}
+
+fn compile_bound_stream_project(
+    project: &ProjectSpec,
+    providers: &ProviderRegistry,
+    udfs: &UdfRegistrySnapshot,
+    connectors: &ConnectorRegistrySnapshot,
+    requirements: &StreamRequirements,
+    result_sinks: bool,
+) -> Result<StreamExecutionPlan> {
     let issues = semantic_issues(project, providers, udfs, CompileMode::Stream);
     if let Some(first) = issues.first() {
         return Err(validation_error(first));
@@ -586,6 +628,16 @@ pub fn compile_stream_project(
     let plan = validated_project_builder(project, providers, CompileMode::Stream)?
         .compile_stream(udfs, &requirements)?
         .with_static_input_specs(project.static_inputs.clone())?;
+    bind_stream_project_connectors(project, connectors, &requirements, plan, result_sinks)
+}
+
+fn bind_stream_project_connectors(
+    project: &ProjectSpec,
+    connectors: &ConnectorRegistrySnapshot,
+    requirements: &StreamRequirements,
+    plan: StreamExecutionPlan,
+    result_sinks: bool,
+) -> Result<StreamExecutionPlan> {
     let mut coverage = Vec::new();
     validate_source_coverage(
         project,
@@ -593,11 +645,13 @@ pub fn compile_stream_project(
         CompileMode::Stream,
         &mut coverage,
     );
-    validate_sink_coverage(project, plan.sink_binding_ids(), &mut coverage);
+    if !result_sinks {
+        validate_sink_coverage(project, plan.sink_binding_ids(), &mut coverage);
+    }
     if let Some(first) = coverage.first() {
         return Err(validation_error(first));
     }
-    let connector_issues = validate_project_connectors(project, connectors, &requirements, &plan);
+    let connector_issues = validate_project_connectors(project, connectors, requirements, &plan);
     if let Some(first) = connector_issues.first() {
         return Err(validation_error(first));
     }

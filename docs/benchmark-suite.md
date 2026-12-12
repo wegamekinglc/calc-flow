@@ -99,12 +99,18 @@ The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
 
-The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
-case runs in a separate job on the same twice-daily schedule against a pinned
-loopback S3 service. It validates overwrite and deletion semantics before
-measuring. An external HTTP observer records version IDs, byte ranges, and
-response sizes. PyArrow checks each projected result against the original
-object fixture.
+The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md),
+[streaming row-group recovery](../benchmarks/connectors/stream_s3/README.md),
+[transactional output recovery](../benchmarks/connectors/s3_manifest_sink/README.md),
+and [multipart staging](../benchmarks/connectors/s3_multipart_sink/README.md)
+profiles run in separate matrix jobs on the twice-daily schedule. Each uses a
+pinned loopback S3 service. The source profiles check overwrite, deletion, and
+managed checkpoint recovery. An external HTTP observer records version IDs,
+byte ranges, and response sizes. PyArrow checks the projected IDs and recovered
+suffix against the original object fixture. The transactional output profile
+drops a successful manifest response and independently reads the committed
+part versions. The multipart profile checks recovery after a lost completion
+response and archives the XML response from an unrelated upload.
 
 The 10M-row engine and Rust shards each have a 360-minute job budget. Other
 measurement shards have 180 minutes. These budgets include dependency setup,

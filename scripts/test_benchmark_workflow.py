@@ -600,6 +600,28 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             ['- cron: "0 22 * * *"', '- cron: "0 10 * * *"'],
         )
 
+    def test_transactional_next_epoch_cancellation_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  checkpoint-next-epoch-cancel:\n", workflow)
+        job = workflow.split("  checkpoint-next-epoch-cancel:\n", 1)[1].split(
+            "\n  summary:\n", 1
+        )[0]
+        for evidence in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "--locked -p calc-flow --lib --no-run",
+            "benchmark_next_epoch_cancellation_cleanup",
+            "--exact --ignored --nocapture",
+            "NEXT_EPOCH_CANCEL_BENCHMARK ",
+            'len(result["cancel_to_join_ns"]) != 10',
+            "if: always()",
+            "benchmark-checkpoint-next-epoch-cancel-${{ github.run_id }}",
+        ):
+            self.assertIn(evidence, job)
+        self.assertNotIn("workflow_dispatch", job)
+
     def test_scheduled_stream_parquet_parts_preserves_external_evidence(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
@@ -726,7 +748,9 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
-        measured = suite.split("  suite:\n", 1)[1].split("  decode:\n", 1)[0]
+        measured = re.split(
+            r"^  [\w-]+:\n", suite.split("  suite:\n", 1)[1], maxsplit=1, flags=re.M
+        )[0]
         # The informational Kafka build stays off the Rust shard's timed path.
         self.assertNotIn("calc-flow-connectors", measured)
         self.assertNotIn("libcurl", measured)
@@ -754,7 +778,9 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
-        connector = suite.split("  batch-mysql:\n", 1)[1].split("  summary:\n", 1)[0]
+        connector = suite.split("  batch-mysql:\n", 1)[1].split(
+            "  mysql-binlog-driver:\n", 1
+        )[0]
         self.assertIn("image: mysql:8.4", connector)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", connector)
         self.assertIn("--require-hashes benchmarks/requirements.lock", connector)
@@ -799,19 +825,60 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
-    def test_batch_s3_runs_live_version_checks_and_retains_raw_ranges(self):
+    def test_s3_profiles_run_independently_with_live_checks_and_raw_evidence(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
-        job = suite.split("  batch-s3:\n", 1)[1].split("  batch-parquet:\n", 1)[0]
-        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
-        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
-        self.assertIn("sha256sum --check", job)
-        self.assertIn("--address 127.0.0.1:19354", job)
-        self.assertIn("--test finite_s3", job)
-        self.assertIn("benchmarks.connectors.batch_s3.run", job)
-        self.assertIn("benchmark-batch-s3-${{ github.run_id }}", job)
-        self.assertIn("target/s3-benchmark/**/*.json", job)
+        remainder = suite.split("  batch-s3:\n", 1)[1]
+        job = re.split(r"\n  [a-z][a-z0-9-]*:\n", remainder, maxsplit=1)[0]
+        header, steps = job.split("    steps:\n", 1)
+        self.assertIn("fail-fast: false", header)
+        self.assertEqual(
+            re.findall(r"^          - profile: ([a-z-]+)$", header, re.MULTILINE),
+            ["batch", "stream", "manifest-sink", "multipart-sink"],
+        )
+        for profile, driver, worker, live_test, output in (
+            ("batch", "batch_s3", "batch_s3_benchmark", "finite_s3", "profile"),
+            ("stream", "stream_s3", "stream_s3_benchmark", "stream_s3", "stream"),
+            (
+                "manifest-sink",
+                "s3_manifest_sink",
+                "s3_manifest_sink_benchmark",
+                "s3_manifest_sink",
+                "manifest-sink",
+            ),
+            (
+                "multipart-sink",
+                "s3_multipart_sink",
+                "s3_manifest_sink_benchmark",
+                "s3_manifest_sink",
+                "multipart-sink",
+            ),
+        ):
+            self.assertIn(
+                f"- profile: {profile}\n"
+                f"            driver: {driver}\n"
+                f"            worker: {worker}\n"
+                f"            live_test: {live_test}\n"
+                f"            output: {output}\n",
+                header,
+            )
+        for required in (
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "--require-hashes benchmarks/requirements.lock",
+            "sha256sum --check",
+            "--address 127.0.0.1:19354",
+            "cargo test --release --locked -p calc-flow-connectors --features s3",
+            '--test "$S3_LIVE_TEST"',
+            '-m "benchmarks.connectors.$S3_DRIVER.run"',
+            'if [ "$S3_PROFILE" = stream ]; then',
+            "benchmarks.connectors.stream_s3.verify_ranges",
+            "if: always()",
+            "benchmark-batch-s3-${{ matrix.profile }}-",
+            "target/s3-benchmark/**/*.json",
+            "target/s3-benchmark/**/*.xml",
+        ):
+            self.assertIn(required, steps)
 
     def test_finite_clickhouse_is_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

@@ -1,0 +1,16 @@
+{
+  "checked_profile_git_sha": "617f4bad394b55275d6c102244f223a4a6e960d0",
+  "pyarrow_final_group_first_data_page_offset": 44545928,
+  "checkpoint_row_group": 7,
+  "checkpoint_row_in_group": 1024,
+  "verified_arms": {
+    "linear": {
+      "verified_get_requests": 340,
+      "minimum_range_start": 4
+    },
+    "seek": {
+      "verified_get_requests": 60,
+      "minimum_range_start": 44545928
+    }
+  }
+}
