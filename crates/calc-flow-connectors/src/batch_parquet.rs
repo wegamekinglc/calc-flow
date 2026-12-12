@@ -10,6 +10,11 @@ use calc_flow::{ConnectorDescriptor, ConnectorKind, FormatIdentity, FormatRef, J
 use crate::batch_file::{binding_path, check_options, invalid};
 use crate::file_connector_descriptor;
 
+#[cfg(feature = "s3")]
+pub(crate) use crate::batch_file::{
+    DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, MAX_BYTE_LIMIT, MAX_ROW_LIMIT, bounded_option,
+};
+
 pub(crate) use read::{open, validate};
 pub(crate) use write::ParquetSinkFactory;
 

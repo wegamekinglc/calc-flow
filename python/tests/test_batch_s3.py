@@ -1,0 +1,111 @@
+"""Live, opt-in coverage of the native S3 binding through Python project compilation."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import calc_flow as cf
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
+)
+def test_batch_s3_keeps_pinned_version_after_overwrite() -> None:
+    binding = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+    document = {
+        "format_version": 3,
+        "id": "batch_s3",
+        "name": "batch_s3",
+        "runtime": {"mode": "batch", "options": {"max_rows": 16}},
+        "graph": {
+            "name": "batch_s3",
+            "nodes": [
+                {
+                    "id": "selected",
+                    "operator": {"kind": "expression", "select": ["id"]},
+                },
+            ],
+        },
+        "sources": [
+            {
+                "binding": "input",
+                "connector": {
+                    "provider": "calc-flow-connectors",
+                    "name": "s3",
+                    "version": "1.0.0",
+                },
+                "format": {"name": "parquet", "version": "1"},
+                "schema": [
+                    {"name": "id", "data_type": "int64", "nullable": False},
+                    {"name": "payload", "data_type": "string", "nullable": False},
+                ],
+                "options": {
+                    **{
+                        key: binding[key]
+                        for key in ("endpoint", "bucket", "key", "version_id")
+                    },
+                    "max_batch_rows": 2,
+                    "max_batch_bytes": 1024,
+                },
+                "secrets": {
+                    "access_key_id": {
+                        "resolver": "environment",
+                        "key": "S3_TEST_ACCESS_KEY_ID",
+                    },
+                    "secret_access_key": {
+                        "resolver": "environment",
+                        "key": "S3_TEST_SECRET_ACCESS_KEY",
+                    },
+                },
+            }
+        ],
+    }
+    plan = cf.Runtime().compile_batch_project(json.dumps(document))
+    assert {name: table.to_pydict() for name, table in plan.collect().items()} == {
+        "output": {"id": list(range(8))}
+    }
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires the connector-s3 build",
+)
+def test_runtime_capabilities_include_finite_s3() -> None:
+    available = cf.Runtime().capabilities().connectors
+    (s3,) = [item for item in available if item.name == "s3"]
+    assert (s3.provider, s3.version, s3.kind) == (
+        "calc-flow-connectors",
+        "1.0.0",
+        "source",
+    )
+    assert s3.formats == ("parquet",)
+    assert s3.finite_read and not s3.finite_write
+    assert s3.capabilities.snapshot
+    assert s3.capabilities.replay == "unreplayable"
+    assert s3.options_schema["version_id"] == "string"
+
+
+def test_runtime_capabilities_include_file_metadata() -> None:
+    (file,) = [
+        item for item in cf.Runtime().capabilities().connectors if item.name == "file"
+    ]
+    assert file.kind == "both" and file.finite_read and file.finite_write
+    assert file.capabilities.replay == "replayable_exact"
+    assert "json" in file.formats
+
+
+def test_runtime_capabilities_include_http_metadata_when_enabled() -> None:
+    available = cf.Runtime().capabilities().connectors
+    for stream in (item for item in available if item.name == "http"):
+        assert (stream.kind, stream.finite_read, stream.finite_write) == (
+            "source",
+            False,
+            False,
+        )
+        assert stream.capabilities.polling
+        assert stream.capabilities.delivery == "best_effort"

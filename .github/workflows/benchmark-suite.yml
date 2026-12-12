@@ -610,6 +610,71 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  kafka-history:
+    name: Finite Kafka history
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      kafka:
+        image: mirror.gcr.io/apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the isolated fixture and independent Kafka client
+        shell: bash
+        env:
+          KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}
+        run: |
+          mkdir -p target/benchmark-results/kafka-history
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
+          topic="cf-kafka-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for attempt in {1..15}; do
+            if timeout 10s docker exec "$KAFKA_HISTORY_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:9092 --create \
+              --topic "$topic" --partitions 2 --replication-factor 1 --config cleanup.policy=delete; then
+              printf 'KAFKA_HISTORY_TOPIC=%s\n' "$topic" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Build the optimized Kafka history worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-history-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features kafka --example kafka_history_benchmark \
+            2>&1 | tee target/benchmark-results/kafka-history/build.log
+      - name: Verify and measure Kafka history collection
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run \
+            --binary target/kafka-history-build/release/examples/kafka_history_benchmark \
+            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_HISTORY_TOPIC" \
+            --cpu "$engine" --output target/benchmark-results/kafka-history/profile \
+            2>&1 | tee target/benchmark-results/kafka-history/run.log
+          cat target/benchmark-results/kafka-history/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain Kafka history fixture, raw observations and provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/kafka-history
+          if-no-files-found: error
+          retention-days: 90
   mysql-binlog-driver:
     name: MySQL binlog driver diagnostics
     needs: prepare
@@ -815,16 +880,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  kafka-history:
-    name: Finite Kafka history
+  batch-s3:
+    name: Version-pinned S3 Parquet projection
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    services:
-      kafka:
-        image: mirror.gcr.io/apache/kafka:3.9.0
-        ports:
-          - 9092:9092
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: target/batch-s3-build
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -832,54 +896,101 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-      - name: Prepare the isolated fixture and independent Kafka client
-        shell: bash
-        env:
-          KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}
-        run: |
-          mkdir -p target/benchmark-results/kafka-history
-          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
-          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
-          topic="cf-kafka-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          for attempt in {1..15}; do
-            if timeout 10s docker exec "$KAFKA_HISTORY_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
-              --bootstrap-server localhost:9092 --create \
-              --topic "$topic" --partitions 2 --replication-factor 1 --config cleanup.policy=delete; then
-              printf 'KAFKA_HISTORY_TOPIC=%s\n' "$topic" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            sleep 2
-          done
-          exit 1
-      - name: Build the optimized Kafka history worker
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: target/kafka-history-build
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          cargo build --release --locked -p calc-flow-connectors --no-default-features \
-            --features kafka --example kafka_history_benchmark \
-            2>&1 | tee target/benchmark-results/kafka-history/build.log
-      - name: Verify and measure Kafka history collection
+      - name: Prepare locked observer and verified S3 service
         shell: bash
         run: |
-          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
-          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run \
-            --binary target/kafka-history-build/release/examples/kafka_history_benchmark \
-            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_HISTORY_TOPIC" \
-            --cpu "$engine" --output target/benchmark-results/kafka-history/profile \
-            2>&1 | tee target/benchmark-results/kafka-history/run.log
-          cat target/benchmark-results/kafka-history/run.log >> "$GITHUB_STEP_SUMMARY"
-      - name: Retain Kafka history fixture, raw observations and provenance
+          mkdir -p target/s3-service/data target/s3-benchmark
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          curl -fsSL --max-time 180 \
+            https://github.com/rustfs/rustfs/releases/download/1.0.0/rustfs-linux-x86_64-gnu-v1.0.0.zip \
+            -o target/s3-service/rustfs.zip
+          printf '%s\n' '2d5059501745682664c3d345b22274b66079c952fbec7e1ce66980ef4515cd42  target/s3-service/rustfs.zip' \
+            | sha256sum --check
+          python - <<'PYTHON'
+          from pathlib import Path
+          from shutil import copyfileobj
+          from zipfile import ZipFile
+
+          directory = Path("target/s3-service")
+          with ZipFile(directory / "rustfs.zip") as archive:
+              (member,) = (name for name in archive.namelist() if Path(name).name == "rustfs")
+              executable = directory / "rustfs"
+              with archive.open(member) as source, executable.open("wb") as target:
+                  copyfileobj(source, target)
+              executable.chmod(0o755)
+          PYTHON
+          lscpu --json > target/s3-benchmark/host-cpu.json
+      - name: Build the optimized worker
+        shell: bash
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --features s3 \
+            --example batch_s3_benchmark 2>&1 | tee target/s3-benchmark/build.log
+      - name: Check the live versioned service, then measure matched readbacks
+        shell: bash
+        run: |
+          export S3_TEST_ENDPOINT=http://127.0.0.1:19354
+          export S3_TEST_ACCESS_KEY_ID="$(python -c 'import secrets; print(secrets.token_hex(12))')"
+          export S3_TEST_SECRET_ACCESS_KEY="$(python -c 'import secrets; print(secrets.token_hex(20))')"
+          (
+            cd target/s3-service
+            RUSTFS_ACCESS_KEY="$S3_TEST_ACCESS_KEY_ID" RUSTFS_SECRET_KEY="$S3_TEST_SECRET_ACCESS_KEY" \
+              RUSTFS_CONSOLE_ENABLE=false exec ./rustfs server \
+              --address 127.0.0.1:19354 ./data
+          ) > target/s3-service/server.log 2>&1 &
+          service_pid=$!
+          cleanup() {
+            kill "$service_pid" 2>/dev/null || true
+            wait "$service_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused --max-time 20 \
+            "$S3_TEST_ENDPOINT/health" > /dev/null
+          benchmark_python=target/benchmark-venv/bin/python
+          "$benchmark_python" -m benchmarks.connectors.batch_s3.fixture --output target/s3-tests
+          CALC_FLOW_S3_TEST_FIXTURE="$PWD/target/s3-tests/fixture.json" \
+            cargo test --release --locked -p calc-flow-connectors --features s3 \
+              --test finite_s3 2>&1 | tee target/s3-benchmark/live-tests.log
+          read -r worker_cpu observer_cpu < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.batch_s3.run \
+            --binary target/batch-s3-build/release/examples/batch_s3_benchmark \
+            --service target/s3-service/rustfs --cpu "$worker_cpu" \
+            --output target/s3-benchmark/profile 2>&1 | tee target/s3-benchmark/run.log
+      - name: Summarize matched S3 observations
+        run: |
+          python - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/s3-benchmark/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("S3 profile is incomplete")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Version-pinned S3 Parquet projection\n\n")
+              summary.write("| Arm | Verified drain | S3 response bytes | Peak RSS |\n")
+              summary.write("|-----|----------------|-------------------|----------|\n")
+              for arm, medians in result["summary"]["medians"].items():
+                  drain = medians["verified_drain_seconds"] * 1000
+                  s3 = medians["s3_response_bytes"]
+                  rss = medians["worker_peak_rss_bytes"] / 2**20
+                  summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {rss:.2f} MiB |\n")
+          PYTHON
+      - name: Retain raw S3 benchmark evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: benchmark-kafka-history-${{ github.run_id }}-${{ github.run_attempt }}
-          path: target/benchmark-results/kafka-history
+          name: benchmark-batch-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/s3-benchmark/**/*.json
+            target/s3-benchmark/**/*.csv
+            target/s3-benchmark/**/*.log
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 30
+
   batch-parquet:
     name: Batch ${{ matrix.input_format }} connector (${{ matrix.profile }})
     needs: [prepare, build]

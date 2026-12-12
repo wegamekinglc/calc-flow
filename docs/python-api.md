@@ -367,7 +367,10 @@ tuple as `ConnectorCapability` entries. Each entry pairs its
 `(provider, name, version)` identity and `source`/`sink`/`both` kind with a
 `ConnectorCapabilities` value (`delivery`, `replay`, `watermark`,
 `transaction`, and the `snapshot`/`polling`/`cdc`/`lookup` flags), the
-declared formats, and an options schema.
+declared formats, an options schema, and the `finite_read` and `finite_write`
+flags. The inventory includes identities registered in either the finite or
+streaming lifecycle. When an identity supports both, the streaming
+descriptor supplies the capability metadata.
 
 The session ID is stable for one runtime. Revision equals the number of
 successful registration records. The native bundle advances it by three across
