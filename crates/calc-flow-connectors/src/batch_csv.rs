@@ -379,6 +379,13 @@ impl CsvFrames {
         Ok(self.eof && self.pending.is_empty())
     }
 
+    fn fits_directly(&self, state: &ReadRecordResult, consumed: usize) -> bool {
+        *state == ReadRecordResult::Record
+            && self.pending.is_empty()
+            && consumed > 0
+            && consumed <= self.bytes - self.batch.len()
+    }
+
     // True means a complete record fit directly in this frame. Only
     // fragmented and lookahead records need the second buffer.
     fn read_record(&mut self, input: &mut impl BufRead, sender: &BatchSender) -> Result<bool> {
@@ -401,11 +408,7 @@ impl CsvFrames {
             if consumed > self.bytes - self.pending.len() {
                 return Err(failure("read", "CSV record exceeds max_batch_bytes"));
             }
-            if state == ReadRecordResult::Record
-                && self.pending.is_empty()
-                && consumed > 0
-                && consumed <= self.bytes - self.batch.len()
-            {
+            if self.fits_directly(&state, consumed) {
                 self.batch.extend_from_slice(&available[..consumed]);
                 input.consume(consumed);
                 return Ok(true);
