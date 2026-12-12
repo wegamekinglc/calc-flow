@@ -27,6 +27,7 @@ thread_local! {
     pub(super) static PROJECTED_GROUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROJECTED_COUNT_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMMITTED_ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static RETIRE_RUN_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RETIRED_IDENTITY_LOCATORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static BULK_IDENTITY_RUN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PREFIX_BUCKET_VISITS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
@@ -1596,18 +1597,20 @@ impl ColumnarState {
             }
             #[cfg(test)]
             RETIRED_IDENTITY_LOCATORS.set(RETIRED_IDENTITY_LOCATORS.get() + identity_count);
-            for &locator in &rows[..identity_count] {
+            for span in rows[..identity_count].chunk_by(|a, b| a.run == b.run) {
                 retire_from_run(
                     &mut self.right_runs,
                     &mut self.run_bytes,
-                    locator.run,
+                    span[0].run,
                     |run| {
-                        let has_payload = run.has_payload(locator);
-                        if run.drop_identity(locator) {
-                            retired += 1;
-                            if !has_payload {
-                                self.right_rows -= 1;
-                                self.right_identity_only -= 1;
+                        for &locator in span {
+                            let has_payload = run.has_payload(locator);
+                            if run.drop_identity(locator) {
+                                retired += 1;
+                                if !has_payload {
+                                    self.right_rows -= 1;
+                                    self.right_identity_only -= 1;
+                                }
                             }
                         }
                     },
@@ -1638,20 +1641,22 @@ impl ColumnarState {
             if payload_count == 0 && !rows.is_empty() {
                 continue;
             }
-            for &locator in &rows[..payload_count] {
+            for span in rows[..payload_count].chunk_by(|a, b| a.run == b.run) {
                 retire_from_run(
                     &mut self.right_runs,
                     &mut self.run_bytes,
-                    locator.run,
+                    span[0].run,
                     |run| {
-                        let has_identity = run.has_identity(locator);
-                        if run.drop_payload(locator) {
-                            retired += 1;
-                            self.right_payloads -= 1;
-                            if has_identity {
-                                self.right_identity_only += 1;
-                            } else {
-                                self.right_rows -= 1;
+                        for &locator in span {
+                            let has_identity = run.has_identity(locator);
+                            if run.drop_payload(locator) {
+                                retired += 1;
+                                self.right_payloads -= 1;
+                                if has_identity {
+                                    self.right_identity_only += 1;
+                                } else {
+                                    self.right_rows -= 1;
+                                }
                             }
                         }
                     },
@@ -2039,6 +2044,8 @@ fn retire_from_run(
     id: u64,
     retire: impl FnOnce(&mut Run),
 ) {
+    #[cfg(test)]
+    RETIRE_RUN_LOOKUPS.set(RETIRE_RUN_LOOKUPS.get() + 1);
     let std::collections::btree_map::Entry::Occupied(mut entry) = runs.entry(id) else {
         unreachable!("retained ASOF right run");
     };

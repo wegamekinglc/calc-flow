@@ -525,7 +525,7 @@ pipeline over session edges after each input event. Logical task reservations
 identify morsel workers and failure origins, and sink emission provides
 backpressure through a bounded edge. Pipeline completion releases the reservations.
 
-A managed checkpoint job can use one operator driver for three to eight prepared
+A managed checkpoint job can use one operator driver for two to eight prepared
 computed Expression nodes with exact connecting schemas. This path requires one
 Tokio worker, one source advertising at most 64 rows per batch, a Generated
 watermark policy with a zero emission interval, and one ordinary sink. The driver
@@ -566,6 +566,15 @@ is signalled before joining preparation tasks. Each task returns its physical
 receiver, including on cancellation or a contained panic, to the retained operator
 frame. The supervisor publishes the original result and converges before that
 frame releases the receivers, so resulting edge errors remain secondary.
+
+For an inner Join with flat, non-nullable output, the run path can plan all
+output ranges before the first send and gather one range at a time. It uses
+this path when the matches exceed the smaller of the edge row limit and
+64,000 rows. Each range must fit the byte limit and any Arrow offset bounds.
+An uncertain charge, a computed product or terminal packing keeps eager
+materialization. The Join commits input state and output sequence numbers
+only after every send succeeds. The queue and downstream consumers can still
+retain previously delivered batches.
 
 In a checkpoint-enabled job, an operator removes only barrier-arrived
 ingresses from receive selection; their post-barrier traffic remains in the
@@ -1123,6 +1132,14 @@ publishes them in a batch before an await or callback finalization.
 The call counters cover synchronous row kernels and owned entity lanes;
 dedicated indicator workers retain their existing work observations. Fallback
 counters describe actual entity-lane decisions and synchronous bridge fallback.
+
+An otherwise eligible indicator plan can use the typed state table when an
+input column is Boolean. For these plans the managed envelope keeps the
+original indicator version so a runner can resume a prior checkpoint.
+Restoring a row snapshot with retained state keeps the indicator worker and
+its recurrence state for subsequent batches and checkpoints. With no emitted
+rows and no state segments, the operator can still use the typed table. A
+layout 7 snapshot resumes on that table, including rows waiting for a watermark.
 
 Retained history keeps Scalar and Arrow blocks in event order. A shared
 descriptor-cost policy chooses the representation for Rows, Duration, and

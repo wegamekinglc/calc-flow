@@ -590,13 +590,8 @@ impl RunCore {
             }
         };
         let delivery = {
-            #[cfg(feature = "benchmark-internals")]
-            let _emit = context.job().join_cpu_trace().stage(
-                &operator.name,
-                "run_emit",
-                prepared.matched_rows(),
-            );
-            emit_prepared(&mut prepared, context, output).await
+            let layout = run_output_context(operator, context.output_budget());
+            prepared.emit(&self.state, layout, context, output).await
         };
         if let Err(error) = delivery {
             self.keys.rollback(cut);
@@ -660,6 +655,7 @@ impl RunCore {
         #[cfg(feature = "benchmark-internals")]
         drop(route_span);
         let mut output = run_output_context(operator, context.output_budget());
+        output.defer_fanout = true;
         if operator.spec.join_type == super::StreamJoinType::LeftAnti && plan.incoming_is_left {
             output.anti_left = Some(super::runs::AntiInput {
                 batch: source.0,
@@ -871,18 +867,6 @@ fn retained_left_record(
         &RecordBatchOptions::new().with_row_count(Some(record.num_rows())),
     )
     .map_err(|error| operator_error(&operator.name, &format!("hot history: {error}")))
-}
-
-async fn emit_prepared(
-    prepared: &mut PreparedRuns,
-    context: &StreamOperatorContext<'_>,
-    output: &mut dyn StreamCollector,
-) -> Result<()> {
-    for batch in prepared.drain_outputs() {
-        context.check_cancelled()?;
-        output.emit("output", batch).await?;
-    }
-    Ok(())
 }
 
 fn route(

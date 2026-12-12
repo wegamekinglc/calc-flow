@@ -2554,3 +2554,35 @@ fn test_typed_uint64_compares_with_old_arrow_rows_in_both_directions() {
         }
     }
 }
+
+#[test]
+fn test_stream_perf_partial_eviction_charges_each_run_once_per_column() {
+    let declaration = spec(0, 256, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut source = state(&declaration, &pool);
+    for start in [0_i64, 32] {
+        let rows = (start..start + 32)
+            .map(|t| (1, t, t, None))
+            .collect::<Vec<_>>();
+        admit(&mut source, 1, &record(&rows)).unwrap();
+    }
+    super::state::RETIRE_RUN_LOOKUPS.set(0);
+    let expired = source.evict(super::Progress {
+        left_watermark: Some(48),
+        right_watermark: Some(48),
+        ..super::Progress::default()
+    });
+    assert_eq!((expired.identities, expired.payloads), (48, 48));
+    assert_eq!(super::state::RETIRE_RUN_LOOKUPS.get(), 4);
+    let saved = source.capture(1 << 20).unwrap();
+    let restored = ColumnarState::restore(
+        "asof-columnar-test",
+        &declaration,
+        &[input_schema(), input_schema()],
+        &pool,
+        &saved,
+    )
+    .unwrap();
+    assert_eq!(restored.right_payload_rows(), 16);
+    assert_eq!(restored.persistent_bytes(), source.persistent_bytes());
+}
