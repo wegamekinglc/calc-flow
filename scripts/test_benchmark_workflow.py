@@ -285,7 +285,12 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "needs: prepare",
             "ref: ${{ needs.prepare.outputs.head }}",
             "apache/kafka:3.9.0",
-            "--partitions 2",
+            '--partitions "$KAFKA_BENCH_PARTITIONS"',
+            "profile: paired",
+            "profile: ordinary",
+            "profile: single",
+            "KAFKA_BENCH_PARTITIONS",
+            '--profile "$KAFKA_BENCH_PROFILE"',
             "kafka_ready_benchmark",
             "benchmarks.connectors.kafka_ready.run",
             "if: always()",
@@ -656,6 +661,23 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
+
+    def test_finite_clickhouse_is_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  batch-clickhouse:\n", suite)
+        job = suite.split("  batch-clickhouse:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("clickhouse/clickhouse-server:24.12", job)
+        self.assertIn("--example batch_clickhouse_benchmark", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("-m benchmarks.connectors.batch_clickhouse.run", job)
+        self.assertIn('taskset -c "$observer"', job)
+        self.assertIn("benchmark-batch-clickhouse-${{ github.run_id }}", job)
+        for extension in ("json", "csv", "log"):
+            self.assertIn(f"target/batch-clickhouse-benchmark/**/*.{extension}", job)
 
     def test_large_shard_budgets_cover_complete_measurements(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
