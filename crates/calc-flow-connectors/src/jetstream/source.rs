@@ -196,10 +196,7 @@ impl Source {
         let consumer_info = consumer.cached_info();
         let identity = Identity::new(&self.settings, stream.cached_info(), consumer_info);
         let durable = resume.map_or(Ok(0), |cursor| identity.sequence(cursor))?;
-        let floor = resume_floor(consumer_info, durable)?;
-        if !terminal || floor != durable {
-            validate_retained(stream.cached_info(), next_sequence(floor)?)?;
-        }
+        let floor = validated_floor(stream.cached_info(), consumer_info, durable, terminal)?;
         *self.ack.state.lock().await = Some(AckState {
             identity: identity.clone(),
             durable: floor,
@@ -496,6 +493,20 @@ fn validate_delivery(config: &consumer::Config) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn validated_floor(
+    stream: &stream::Info,
+    consumer: &consumer::Info,
+    durable: u64,
+    terminal: bool,
+) -> Result<u64> {
+    let floor = resume_floor(consumer, durable)?;
+    // Settled terminal positions have no future tail to consume.
+    if !terminal || floor != durable {
+        validate_retained(stream, next_sequence(floor)?)?;
+    }
+    Ok(floor)
 }
 
 fn resume_floor(info: &consumer::Info, durable: u64) -> Result<u64> {
