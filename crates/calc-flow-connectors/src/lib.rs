@@ -50,6 +50,8 @@ mod ndjson_stdout;
 pub use ndjson_stdout::register_ndjson_stdout_connector;
 #[cfg(feature = "mysql")]
 pub mod mysql;
+#[cfg(feature = "mysql-cdc")]
+pub use mysql::register_mysql_cdc_connector;
 #[cfg(feature = "mysql")]
 pub use mysql::{MySqlSinkFactory, MySqlSourceFactory, register_mysql_connectors};
 mod options;

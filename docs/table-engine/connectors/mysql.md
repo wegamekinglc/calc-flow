@@ -108,6 +108,88 @@ The example uses plaintext for the loopback service. Release deployments
 use verified TLS by default. Use `await plan.collect_async()` in an async
 application.
 
+## Managed binlog CDC
+
+The optional `mysql-cdc` source captures a consistent InnoDB snapshot and
+continues from its exact MySQL binlog position. Enable the Rust `mysql-cdc`
+feature and call `register_mysql_cdc_connector`, or build the Python wheel
+with `--features connector-mysql-cdc`. Python uses the existing Project and
+StreamingRunner APIs.
+
+```json
+{
+  "binding": "input",
+  "connector": {
+    "provider": "calc-flow-connectors",
+    "name": "mysql-cdc",
+    "version": "1.0.0"
+  },
+  "watermark": { "policy": "disabled" },
+  "schema": [
+    { "name": "op", "data_type": "string", "nullable": false },
+    { "name": "before_id", "data_type": "uint64", "nullable": true },
+    { "name": "before_value", "data_type": "string", "nullable": true },
+    { "name": "after_id", "data_type": "uint64", "nullable": true },
+    { "name": "after_value", "data_type": "string", "nullable": true }
+  ],
+  "options": {
+    "table": "orders",
+    "primary_key": "id",
+    "value_column": "body",
+    "replication_server_id": 34001,
+    "max_batch_rows": 4096,
+    "max_batch_bytes": 4194304,
+    "timeout_seconds": 15
+  },
+  "secrets": {
+    "url": { "resolver": "environment", "key": "CALC_FLOW_MYSQL_CDC_URL" },
+    "tls_ca": { "resolver": "environment", "key": "CALC_FLOW_MYSQL_CDC_CA" }
+  }
+}
+```
+
+Use MySQL 8.4 and an InnoDB table with exactly two visible columns in physical
+order. The first is a `BIGINT UNSIGNED` primary key. The second is
+`TEXT NOT NULL` with collation `utf8mb4_0900_ai_ci`. Select the database in
+the URL and supply the public CA bundle as PEM text. Use a replication
+server ID unique among active readers. The reader needs `SELECT` on the
+table and server permissions for the global read lock and replication.
+
+The admitted binlog profile is ROW with CRC32, FULL row images, FULL column
+metadata, and Zstandard transaction compression. Use a dedicated source
+binary log for the supported single-table workload. An incompatible event,
+DDL, another table map, an unavailable file, or rotation stops the read.
+Transactions are capped at 64 emitted row changes, 256 inner events, and
+64 KiB expanded data. Each initial or live image value is capped at
+256 UTF-8 bytes. The row, byte, and deadline options also bound the whole
+initial snapshot before it emits any rows.
+
+| Field          | Arrow type | Nullable |
+|----------------|------------|----------|
+| `op`           | `string`   | false    |
+| `before_id`    | `uint64`   | true     |
+| `before_value` | `string`   | true     |
+| `after_id`     | `uint64`   | true     |
+| `after_value`  | `string`   | true     |
+
+`snapshot` and `insert` populate the after image, `delete` populates the
+before image, and `update` has both. Initial rows follow primary-key order.
+Live rows follow transaction order. The initial image, including an empty
+image, has one cursor. Live changes and their cursor become eligible together
+after a complete transaction ends in XID. Recovery verifies the server and
+table and resumes the persisted file offset. Use managed checkpoint storage
+and a compatible sink when restart consistency is required. Keep binlog
+filenames unique and append-only across the checkpoint lineage. Start a
+new lineage after a binary log reset or restoration of an earlier MySQL
+backup.
+
+For the local combined Rust coverage command, enable the real CDC fixture
+with `CALC_FLOW_MYSQL_CDC_TEST_URL`, `CALC_FLOW_MYSQL_CDC_WRITER_URL`, and
+`CALC_FLOW_MYSQL_CDC_TEST_CA_PEM`. CI provisions an isolated TLS fixture.
+
+The twice-daily native benchmark verifies the snapshot, recovered commit and
+both physical cuts independently. [Benchmark and evidence](../../../benchmarks/connectors/mysql_managed_cdc/README.md)
+
 ## Native initial snapshot cut proof
 
 Trusted Rust callers can use

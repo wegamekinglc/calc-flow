@@ -5,12 +5,12 @@ use std::{future::poll_fn, time::Duration};
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use calc_flow::{ConnectorIdentity, ProjectSourceBinding, Result, SecretResolver};
 use datafusion::physical_plan::SendableRecordBatchStream;
-use mysql_async::{Conn, Row, prelude::Queryable};
+use mysql_async::{Conn, Row, SslOpts, prelude::Queryable};
 
 use super::{
     batch::{SnapshotConnection, ordered_snapshot_stream, select_columns},
     config::{BatchConfig, identifier},
-    connect, database, endpoint, fail, identity, require_innodb,
+    connect_using_ssl, database, endpoint, fail, identity, require_innodb,
     source::load_schema,
     start_snapshot,
 };
@@ -74,8 +74,17 @@ impl MySqlSnapshotCut {
     ) -> Result<Self> {
         let config = validate_binding(binding)?;
         let url = endpoint(secrets)?;
-        let mut snapshot = connect_bounded(&config, &url).await?;
-        let mut lock = connect_bounded(&config, &url).await?;
+        let ssl = config.connection.tls.then(SslOpts::default);
+        Self::open_config(config, &url, ssl).await
+    }
+
+    pub(super) async fn open_config(
+        config: BatchConfig,
+        url: &str,
+        ssl: Option<SslOpts>,
+    ) -> Result<Self> {
+        let mut snapshot = connect_bounded(&config, url, ssl.clone()).await?;
+        let mut lock = connect_bounded(&config, url, ssl).await?;
         let limit = cut_limit(&config);
         let capture = tokio::time::timeout(limit, capture(&mut snapshot, &mut lock, &config))
             .await
@@ -89,6 +98,38 @@ impl MySqlSnapshotCut {
             query: capture.query,
             config,
         })
+    }
+
+    #[cfg(feature = "mysql-cdc")]
+    pub(super) async fn verify_cdc_layout(
+        &mut self,
+        primary_key: &str,
+        value_column: &str,
+    ) -> Result<()> {
+        if self.primary_key != [primary_key] {
+            return Err(fail(
+                "schema",
+                "CDC requires the declared single-column primary key",
+            ));
+        }
+        let columns: Vec<PhysicalColumn> = database(
+            "schema",
+            self.config.connection.timeout,
+            self.snapshot.conn().exec(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME, EXTRA \
+                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
+                 ORDER BY ORDINAL_POSITION LIMIT 3",
+                (&self.config.connection.table,),
+            ),
+        )
+        .await?;
+        if !exact_cdc_columns(&columns, primary_key, value_column) {
+            return Err(fail(
+                "schema",
+                "CDC requires exactly the visible unsigned BIGINT primary key followed by NOT NULL utf8mb4_0900_ai_ci TEXT",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the binary log position captured while writers were frozen.
@@ -172,8 +213,33 @@ struct Capture {
     query: String,
 }
 
-async fn connect_bounded(config: &BatchConfig, url: &str) -> Result<SnapshotConnection> {
-    let mut conn = SnapshotConnection::new(connect(url, &config.connection, config.bytes).await?);
+#[cfg(feature = "mysql-cdc")]
+type PhysicalColumn = (String, String, String, Option<String>, String);
+
+#[cfg(feature = "mysql-cdc")]
+fn exact_cdc_columns(columns: &[PhysicalColumn], primary_key: &str, value_column: &str) -> bool {
+    let [primary, value] = columns else {
+        return false;
+    };
+    let valid = |column: &PhysicalColumn, name: &str, type_name: &str, collation: Option<&str>| {
+        column.0 == name
+            && column.1 == type_name
+            && column.2 == "NO"
+            && column.3.as_deref() == collation
+            && column.4.is_empty()
+    };
+    valid(primary, primary_key, "bigint unsigned", None)
+        && valid(value, value_column, "text", Some("utf8mb4_0900_ai_ci"))
+}
+
+async fn connect_bounded(
+    config: &BatchConfig,
+    url: &str,
+    ssl: Option<SslOpts>,
+) -> Result<SnapshotConnection> {
+    let mut conn = SnapshotConnection::new(
+        connect_using_ssl(url, &config.connection, config.bytes, ssl).await?,
+    );
     let version = conn.conn().server_version();
     if (version.0, version.1) != (8, 4) {
         return Err(fail("open", "snapshot cut requires MySQL 8.4"));

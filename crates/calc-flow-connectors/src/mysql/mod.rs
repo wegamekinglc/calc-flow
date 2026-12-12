@@ -14,6 +14,10 @@
 //! ```
 
 mod batch;
+#[cfg(feature = "mysql-cdc")]
+mod cdc;
+#[cfg(feature = "mysql-cdc")]
+pub use cdc::register_mysql_cdc_connector;
 mod config;
 mod sink;
 pub mod snapshot_cut;
@@ -81,6 +85,15 @@ fn endpoint(secrets: &dyn SecretResolver) -> Result<String> {
 }
 
 async fn connect(url: &str, config: &ConnectionConfig, bytes: u64) -> Result<Conn> {
+    connect_using_ssl(url, config, bytes, config.tls.then(SslOpts::default)).await
+}
+
+async fn connect_using_ssl(
+    url: &str,
+    config: &ConnectionConfig,
+    bytes: u64,
+    ssl: Option<SslOpts>,
+) -> Result<Conn> {
     // Feature unification may enable both rustls providers. Respect an
     // embedding application's provider, and select ring when none is set.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -90,7 +103,7 @@ async fn connect(url: &str, config: &ConnectionConfig, bytes: u64) -> Result<Con
     }
     let opts = OptsBuilder::from_opts(opts)
         .prefer_socket(false).socket(None::<String>).secure_auth(true)
-        .ssl_opts(config.tls.then(SslOpts::default))
+        .ssl_opts(ssl)
         .max_allowed_packet(Some(usize::try_from(bytes).unwrap_or(usize::MAX)))
         .init(vec!["SET time_zone = '+00:00'", "SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'"]);
     database("open", config.timeout, Conn::new(opts)).await

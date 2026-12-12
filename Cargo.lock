@@ -670,12 +670,14 @@ dependencies = [
  "calc-flow",
  "chrono",
  "clap",
+ "crc32fast",
  "csv-core",
  "datafusion",
  "flate2",
  "futures-util",
  "hex",
  "mysql_async",
+ "mysql_common",
  "object_store",
  "parquet",
  "pgwire-replication",
@@ -701,6 +703,8 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots",
+ "zstd",
+ "zstd-safe",
 ]
 
 [[package]]

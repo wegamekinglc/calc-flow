@@ -31,6 +31,11 @@ def connector_environment() -> dict[str, str]:
 
 
 class RustCoverageRunnerTests(unittest.TestCase):
+    def test_combined_plan_includes_managed_mysql_with_tls_fixture(self) -> None:
+        commands = coverage_commands(mysql_cdc=True)
+        mysql = next(command for command in commands if "mysql_connector" in command)
+        self.assertIn("mysql_cdc_managed", mysql)
+
     def test_compile_phase_builds_the_run_phase_package_selections(self) -> None:
         commands = coverage_commands(no_run=True)
         run_commands = coverage_commands()

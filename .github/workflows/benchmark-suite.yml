@@ -1548,6 +1548,80 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  mysql-managed-cdc:
+    name: Managed MySQL CDC snapshot and recovery
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - name: Prepare independent Arrow and SQL observers
+        run: |
+          mkdir -p target/mysql-managed-cdc-benchmark
+          uv venv --python 3.13 target/mysql-managed-cdc-venv
+          uv pip sync --python target/mysql-managed-cdc-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          if ! command -v mysql; then
+            sudo apt-get update -qq
+            sudo apt-get install -y mysql-client
+          fi
+      - name: Build the optimized managed connector worker
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_TARGET_DIR: target/mysql-managed-cdc-build
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features mysql-cdc --example mysql_managed_cdc_benchmark \
+            2>&1 | tee target/mysql-managed-cdc-benchmark/build.log
+      - name: Start isolated TLS MySQL fixture
+        run: |
+          bash benchmarks/connectors/mysql_managed_cdc/prepare-fixture.sh \
+            "$RUNNER_TEMP/cf-managed-mysql-benchmark" cf-managed-mysql-benchmark
+      - name: Run the fixed managed MySQL CDC benchmark
+        shell: bash
+        run: |
+          read -r engine observer service <<< "$(python - <<'PY'
+          import os
+          engine, observer, *remaining = sorted(os.sched_getaffinity(0))
+          print(engine, observer, ",".join(map(str, remaining)))
+          PY
+          )"
+          if [ -n "$service" ]; then
+            docker update --cpuset-cpus "$service" "$CALC_FLOW_MYSQL_CDC_CONTAINER"
+          fi
+          timeout 600s target/mysql-managed-cdc-venv/bin/python \
+            -m benchmarks.connectors.mysql_managed_cdc.run \
+            --binary target/mysql-managed-cdc-build/release/examples/mysql_managed_cdc_benchmark \
+            --output target/mysql-managed-cdc-benchmark/profile \
+            --cpu "$engine" --observer-cpu "$observer" \
+            2>&1 | tee target/mysql-managed-cdc-benchmark/run.log
+          cat target/mysql-managed-cdc-benchmark/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Collect MySQL fixture logs and stop the service
+        if: always()
+        run: |
+          if [ -n "${CALC_FLOW_MYSQL_CDC_CONTAINER:-}" ]; then
+            docker logs "$CALC_FLOW_MYSQL_CDC_CONTAINER" > target/mysql-managed-cdc-benchmark/mysql.log 2>&1
+            docker rm --force "$CALC_FLOW_MYSQL_CDC_CONTAINER"
+          fi
+      - name: Retain the managed connector evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-mysql-managed-cdc-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/mysql-managed-cdc-benchmark/
+          if-no-files-found: error
+          retention-days: 30
+
   stream-parquet-parts:
     name: Streaming Parquet part grouping
     needs: prepare

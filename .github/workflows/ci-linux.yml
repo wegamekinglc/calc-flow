@@ -232,10 +232,21 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+      - name: Start the verified TLS MySQL CDC fixture
+        run: |
+          bash benchmarks/connectors/mysql_managed_cdc/prepare-fixture.sh \
+            "$RUNNER_TEMP/cf-managed-mysql-test" cf-managed-mysql-test
       - name: Run gated MySQL connector tests
         run: >-
-          cargo test -p calc-flow-connectors --features mysql
-          --test mysql_connector --test mysql_snapshot_cut -- --ignored --test-threads=1
+          cargo test -p calc-flow-connectors --features mysql-cdc
+          --test mysql_connector --test mysql_snapshot_cut --test mysql_cdc_managed
+          -- --ignored --test-threads=1
+      - name: Stop the verified TLS MySQL CDC fixture
+        if: always()
+        run: |
+          if [ -n "${CALC_FLOW_MYSQL_CDC_CONTAINER:-}" ]; then
+            docker rm --force "$CALC_FLOW_MYSQL_CDC_CONTAINER"
+          fi
 
   connector-containers-ch:
     name: Connector containers (ClickHouse)
@@ -809,6 +820,10 @@ jobs:
           sudo swapon /coverage.swap
           swapon --show
           free -m
+      - name: Start the verified TLS MySQL CDC coverage fixture
+        run: |
+          bash benchmarks/connectors/mysql_managed_cdc/prepare-fixture.sh \
+            "$RUNNER_TEMP/cf-managed-mysql-coverage" cf-managed-mysql-coverage
       - name: Compile instrumented Rust targets
         timeout-minutes: 60
         run: |
@@ -832,6 +847,12 @@ jobs:
       - name: Enforce combined Rust and connector line coverage
         timeout-minutes: 30
         run: python3.13 scripts/run_rust_coverage.py --no-clean
+      - name: Stop the MySQL CDC coverage fixture
+        if: always()
+        run: |
+          if [ -n "${CALC_FLOW_MYSQL_CDC_CONTAINER:-}" ]; then
+            docker rm --force "$CALC_FLOW_MYSQL_CDC_CONTAINER"
+          fi
       - name: Upload Rust coverage report
         if: ${{ always() && hashFiles('rust-lcov.info') != '' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

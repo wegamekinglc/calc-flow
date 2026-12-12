@@ -856,6 +856,37 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertEqual(job.count("if: matrix.profile == 'snapshot-cut'"), 3)
         self.assertIn("-${{ github.run_attempt }}-${{ matrix.profile }}", job)
 
+    def test_mysql_managed_cdc_runs_in_scheduled_benchmark_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  mysql-managed-cdc:\n", suite)
+        job = re.split(
+            r"\n  [\w-]+:\n", suite.split("  mysql-managed-cdc:\n", 1)[1], maxsplit=1
+        )[0]
+        for required in (
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "--require-hashes benchmarks/requirements.lock",
+            "--features mysql-cdc",
+            "--example mysql_managed_cdc_benchmark",
+            "bash benchmarks/connectors/mysql_managed_cdc/prepare-fixture.sh",
+            "-m benchmarks.connectors.mysql_managed_cdc.run",
+            "--output target/mysql-managed-cdc-benchmark/profile",
+            "--observer-cpu",
+            "if: always()",
+            "path: target/mysql-managed-cdc-benchmark/",
+        ):
+            self.assertIn(required, job)
+        fixture = (
+            ROOT / "benchmarks/connectors/mysql_managed_cdc/prepare-fixture.sh"
+        ).read_text(encoding="utf-8")
+        for variable in (
+            "CALC_FLOW_MYSQL_CDC_BENCH_URL",
+            "CALC_FLOW_MYSQL_CDC_BENCH_SQL_URL",
+            "CALC_FLOW_MYSQL_CDC_BENCH_TLS_CA",
+        ):
+            self.assertIn(variable, fixture)
+
     def test_batch_mysql_collect_runs_in_scheduled_benchmark_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
