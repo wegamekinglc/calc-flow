@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 import unittest
@@ -139,6 +140,38 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             recovery.index("sudo fallocate"),
         )
 
+    def test_mysql_binlog_driver_resolves_service_port_in_measurement_step(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n",
+            workflow.split("  mysql-binlog-driver:\n", 1)[1],
+            maxsplit=1,
+        )[0]
+        definition, steps = job.split("    steps:\n", 1)
+        port = "${{ job.services.mysql.ports['3306'] }}"
+        self.assertIn("          - 3306/tcp\n", definition)
+        self.assertNotIn("job.services.", definition)
+        measurement = steps.split(
+            "- name: Verify commit semantics and measure absolute driver timings", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertRegex(
+            measurement,
+            r"(?m)^        env:\n          CALC_FLOW_MYSQL_BINLOG_TEST_URL:"
+            rf" mysql://[^\n]+@127\.0\.0\.1:{re.escape(port)}/",
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['outer_wall_clock_budget_seconds']}s "
+            "python -m scripts.benchmark_mysql_binlog_driver",
+            measurement,
+        )
+
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
             "project"
@@ -241,7 +274,12 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "needs: prepare",
             "ref: ${{ needs.prepare.outputs.head }}",
             "apache/kafka:3.9.0",
-            "--partitions 2",
+            '--partitions "$KAFKA_BENCH_PARTITIONS"',
+            "profile: paired",
+            "profile: ordinary",
+            "profile: single",
+            "KAFKA_BENCH_PARTITIONS",
+            '--profile "$KAFKA_BENCH_PROFILE"',
             "kafka_ready_benchmark",
             "benchmarks.connectors.kafka_ready.run",
             "if: always()",
@@ -612,6 +650,23 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
+
+    def test_finite_clickhouse_is_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  batch-clickhouse:\n", suite)
+        job = suite.split("  batch-clickhouse:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("clickhouse/clickhouse-server:24.12", job)
+        self.assertIn("--example batch_clickhouse_benchmark", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("-m benchmarks.connectors.batch_clickhouse.run", job)
+        self.assertIn('taskset -c "$observer"', job)
+        self.assertIn("benchmark-batch-clickhouse-${{ github.run_id }}", job)
+        for extension in ("json", "csv", "log"):
+            self.assertIn(f"target/batch-clickhouse-benchmark/**/*.{extension}", job)
 
     def test_large_shard_budgets_cover_complete_measurements(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

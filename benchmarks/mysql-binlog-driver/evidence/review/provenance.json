@@ -1,0 +1,23 @@
+{
+  "argv": [
+    "target/mysql-binlog-benchmark/release/calc-flow-mysql-binlog-driver-probe"
+  ],
+  "binary_sha256": "62e681f4a52eb147f23e5f9fc125e569354aab1a938d9455cf194a98474df096",
+  "git_sha": "7782cce01c840fee296fdce967a756fdeda77571",
+  "git_tracked_status": "",
+  "machine": "x86_64",
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "runner_cpu_affinity_count": 32,
+  "runner_cpu_count": 32,
+  "runtime_url_env": "CALC_FLOW_MYSQL_BINLOG_TEST_URL",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.95.0\nLLVM version: 22.1.2",
+  "source_sha256": {
+    "benchmarks/mysql-binlog-driver/plan.json": "35275dfb43510a85d8cf6f3ff589e01ab6d11587ee28d471fea06e6d73e2a7d8",
+    "benchmarks/mysql-binlog-driver/probe/Cargo.lock": "56e089bf9a82996092d4dc53bd8ec805b879bdbca730f4fd3854d533198e2e0d",
+    "benchmarks/mysql-binlog-driver/probe/Cargo.toml": "18d4aaa0509e44cad93a2f5c80930a359e1b6ddb4f7901baf3496ccebcac2b05",
+    "benchmarks/mysql-binlog-driver/probe/src/main.rs": "27b806fa7e6a9a29f6dcb75adfe010a9c35098e02c0418131a8921f4b920c8e1",
+    "benchmarks/mysql-binlog-driver/probe/src/measure.rs": "0a72e68d64a03c6285d2a8ec18514a3d3092699b4f29ab7431ead9e05f9bfe0b",
+    "benchmarks/mysql-binlog-driver/probe/src/verify.rs": "ce1ced0da0616f72a8f91f7ec8adfa13270b643e5af8ce222b8e3bccb8a70b79",
+    "scripts/benchmark_mysql_binlog_driver.py": "134ab2deb34c0230fae899348d55167ff4deb6c58b0ef925e84248887d22b31d"
+  }
+}
