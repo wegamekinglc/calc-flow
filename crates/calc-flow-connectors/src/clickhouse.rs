@@ -8,9 +8,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::options::{positive_option, required_string, u64_option};
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
     ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, ConnectorCapabilities,
@@ -22,6 +25,9 @@ use calc_flow::{
     WatermarkSupport,
 };
 use serde_json::Value;
+use tokio::task::{JoinError, JoinHandle};
+
+mod arrow_stream;
 
 mod finite;
 
@@ -121,8 +127,45 @@ pub enum ChSourceMode {
     IncrementalQuery,
 }
 
+/// `ClickHouse` data-page transport. Cursor metadata always uses `JSONEachRow`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ChReadFormat {
+    /// The default row-oriented JSON transport.
+    #[default]
+    JsonEachRow,
+    /// Uncompressed Arrow IPC stream data pages for a bounded snapshot.
+    ArrowStream,
+}
+
+impl ChReadFormat {
+    fn from_options(options: &JsonMap) -> Result<Self> {
+        match options.get("read_format").and_then(Value::as_str) {
+            Some("json_each_row") => Ok(Self::JsonEachRow),
+            Some("arrow_stream") => Ok(Self::ArrowStream),
+            None if !options.contains_key("read_format") => Ok(Self::default()),
+            _ => Err(CalcFlowError::InvalidArgument {
+                field: "read_format".into(),
+                message: "expected json_each_row or arrow_stream".into(),
+            }),
+        }
+    }
+
+    fn query_suffix(self) -> &'static str {
+        match self {
+            Self::JsonEachRow => "FORMAT JSONEachRow",
+            Self::ArrowStream => {
+                "SETTINGS output_format_arrow_compression_method = 'none', \
+                output_format_arrow_string_as_string = 1, \
+                output_format_arrow_low_cardinality_as_dictionary = 0 FORMAT ArrowStream"
+            }
+        }
+    }
+}
+
 impl ClickHouseSourceConfig {
     /// Parses the source configuration from connector options.
+    ///
+    /// Use [`ClickHouseSource::from_options`] to select the data-page format.
     ///
     /// # Errors
     ///
@@ -136,64 +179,117 @@ impl ClickHouseSourceConfig {
             });
         }
         let table = ch_identifier(&required_string(options, "table")?)?;
-        let mode = parse_source_mode(options)?;
-        let cursor_column = ch_identifier(&required_string(options, "cursor_column")?)?;
-        let tie_breaker_column = ch_identifier(&required_string(options, "tie_breaker_column")?)?;
-        if cursor_column == tie_breaker_column {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "tie_breaker_column".into(),
-                message: "tie-breaker column must differ from cursor column".into(),
-            });
-        }
-        let tie_breaker_unique = match options.get("tie_breaker_unique") {
-            Some(Value::Bool(true)) => true,
-            Some(Value::Bool(false)) | None => {
-                return Err(CalcFlowError::InvalidArgument {
-                    field: "tie_breaker_unique".into(),
-                    message: "an explicit true uniqueness assertion is required".into(),
-                });
-            }
-            Some(_) => {
-                return Err(CalcFlowError::InvalidArgument {
-                    field: "tie_breaker_unique".into(),
-                    message: "option must be a boolean".into(),
-                });
-            }
-        };
-        let columns = parse_column_list(options)?;
-        if columns.is_empty() {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "columns".into(),
-                message: "ClickHouse sources require a frozen Arrow schema".into(),
-            });
-        }
-        if !columns.iter().any(|field| field.name == cursor_column)
-            || !columns.iter().any(|field| field.name == tie_breaker_column)
-        {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "columns".into(),
-                message: "frozen schema must include cursor and tie-breaker columns".into(),
-            });
-        }
-        crate::arrow_schema::schema_from_spec(&columns)?;
-        let max_batch_rows = positive_option(options, "max_batch_rows", 8192)?;
-        let max_batch_bytes = positive_option(options, "max_batch_bytes", 64 * 1024 * 1024)?;
-        let query_timeout_seconds = positive_option(options, "query_timeout_seconds", 30)?;
+        let (cursor_column, tie_breaker_column) = parse_source_cursor(options)?;
+        let columns = source_columns(options, &cursor_column, &tie_breaker_column)?;
+        let config =
+            Self::transport_options(options, table, cursor_column, tie_breaker_column, columns)?;
+        config.output_schema(ChReadFormat::JsonEachRow)?;
+        Ok(config)
+    }
+
+    fn transport_options(
+        options: &JsonMap,
+        table: String,
+        cursor_column: String,
+        tie_breaker_column: String,
+        columns: Vec<ArrowFieldSpec>,
+    ) -> Result<Self> {
         Ok(Self {
             table,
-            mode,
+            mode: parse_source_mode(options)?,
             cursor_column,
             tie_breaker_column,
-            tie_breaker_unique,
+            tie_breaker_unique: true,
             columns,
-            max_batch_rows,
-            max_batch_bytes,
+            max_batch_rows: positive_option(options, "max_batch_rows", 8192)?,
+            max_batch_bytes: positive_option(options, "max_batch_bytes", 64 * 1024 * 1024)?,
             poll_interval: Duration::from_millis(
                 u64_option(options, "poll_interval_ms")?.unwrap_or(500),
             ),
-            query_timeout: Duration::from_secs(query_timeout_seconds),
+            query_timeout: Duration::from_secs(positive_option(
+                options,
+                "query_timeout_seconds",
+                30,
+            )?),
         })
     }
+
+    fn output_schema(&self, read_format: ChReadFormat) -> Result<SchemaRef> {
+        let schema = crate::arrow_schema::schema_from_spec(&self.columns)?;
+        if read_format == ChReadFormat::ArrowStream {
+            self.validate_arrow_schema(&schema)?;
+        }
+        Ok(schema)
+    }
+
+    fn validate_arrow_schema(&self, schema: &arrow::datatypes::Schema) -> Result<()> {
+        if self.mode != ChSourceMode::Snapshot {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "read_format".into(),
+                message: "arrow_stream requires snapshot mode".into(),
+            });
+        }
+        for field in schema.fields() {
+            arrow_stream::validate_column(field)?;
+        }
+        for name in [&self.cursor_column, &self.tie_breaker_column] {
+            let valid = schema.field_with_name(name).is_ok_and(|field| {
+                !field.is_nullable() && arrow_stream::is_integer(field.data_type())
+            });
+            if !valid {
+                return Err(CalcFlowError::InvalidArgument {
+                    field: format!("columns.{name}"),
+                    message: "ArrowStream cursor fields require a non-null integer".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_source_cursor(options: &JsonMap) -> Result<(String, String)> {
+    let cursor = ch_identifier(&required_string(options, "cursor_column")?)?;
+    let tie = ch_identifier(&required_string(options, "tie_breaker_column")?)?;
+    if cursor == tie {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "tie_breaker_column".into(),
+            message: "tie-breaker column must differ from cursor column".into(),
+        });
+    }
+    require_unique_cursor(options)?;
+    Ok((cursor, tie))
+}
+
+fn require_unique_cursor(options: &JsonMap) -> Result<()> {
+    let detail = match options.get("tie_breaker_unique") {
+        Some(Value::Bool(true)) => return Ok(()),
+        Some(Value::Bool(false)) | None => "an explicit true uniqueness assertion is required",
+        Some(_) => "option must be a boolean",
+    };
+    Err(CalcFlowError::InvalidArgument {
+        field: "tie_breaker_unique".into(),
+        message: detail.into(),
+    })
+}
+
+fn source_columns(options: &JsonMap, cursor: &str, tie: &str) -> Result<Vec<ArrowFieldSpec>> {
+    let columns = parse_column_list(options)?;
+    if columns.is_empty() {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "columns".into(),
+            message: "ClickHouse sources require a frozen Arrow schema".into(),
+        });
+    }
+    if ![cursor, tie]
+        .into_iter()
+        .all(|name| columns.iter().any(|field| field.name == name))
+    {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "columns".into(),
+            message: "frozen schema must include cursor and tie-breaker columns".into(),
+        });
+    }
+    Ok(columns)
 }
 
 fn parse_source_mode(options: &JsonMap) -> Result<ChSourceMode> {
@@ -225,10 +321,19 @@ fn parse_column_list(options: &JsonMap) -> Result<Vec<ArrowFieldSpec>> {
     Ok(fields)
 }
 
+type DecodeResult = Result<Vec<RecordBatch>>;
+
+struct SourcePage {
+    records: Vec<RecordBatch>,
+    cursor: (String, String),
+}
+
 /// The `ClickHouse` source over the HTTP interface.
 pub struct ClickHouseSource {
     capabilities: SourceCapabilities,
     config: ClickHouseSourceConfig,
+    read_format: ChReadFormat,
+    pending_decode: Option<JoinHandle<DecodeResult>>,
     client: reqwest::Client,
     /// Snapshot upper bound fixed at open; rows above it stay out.
     upper_bound: Option<(String, String)>,
@@ -243,13 +348,27 @@ pub struct ClickHouseSource {
 }
 
 impl ClickHouseSource {
-    /// Builds the source.
+    /// Builds a source that reads `JSONEachRow` data pages.
     ///
     /// # Errors
     ///
     /// Returns the configuration error.
     pub fn new(config: ClickHouseSourceConfig) -> Result<Self> {
-        let schema = SourceSchema::Exact(crate::arrow_schema::schema_from_spec(&config.columns)?);
+        Self::build(config, ChReadFormat::JsonEachRow)
+    }
+
+    /// Builds the source from connector options, including an optional data-page format.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration or an incompatible source schema.
+    pub fn from_options(options: &JsonMap) -> Result<Self> {
+        let config = ClickHouseSourceConfig::from_options(options)?;
+        Self::build(config, ChReadFormat::from_options(options)?)
+    }
+
+    fn build(config: ClickHouseSourceConfig, read_format: ChReadFormat) -> Result<Self> {
+        let schema = SourceSchema::Exact(config.output_schema(read_format)?);
         let capabilities = SourceCapabilities {
             replay_positioning: calc_flow::ReplayPositioning::ExactPauseReportAndSeek,
             delivery: calc_flow::SourceDeliveryCapability::Lossless,
@@ -265,6 +384,8 @@ impl ClickHouseSource {
         Ok(Self {
             capabilities,
             config,
+            read_format,
+            pending_decode: None,
             client,
             upper_bound: None,
             cursor_type: None,
@@ -293,6 +414,7 @@ impl ClickHouseSource {
         cursor: Option<Cursor>,
         secrets: &dyn SecretResolver,
     ) -> Result<()> {
+        self.discard_decode().await;
         let url = resolve_clickhouse_url(secrets, "url")?;
         self.endpoint_url = Some(url.clone());
         self.initialize(cursor.as_ref(), &url).await
@@ -307,9 +429,24 @@ impl ClickHouseSource {
             && self.upper_bound.is_none()
             && !self.exhausted
         {
-            self.upper_bound = self.query_upper_bound(url).await?;
-            self.exhausted = self.upper_bound.is_none();
+            self.open_snapshot(url).await?;
         }
+        Ok(())
+    }
+
+    async fn open_snapshot(&mut self, url: &str) -> Result<()> {
+        let bound = self.query_upper_bound(url).await?;
+        if bound.is_none() && self.read_format == ChReadFormat::ArrowStream {
+            let (sql, params) = self.build_query(0)?;
+            if self.fetch_arrow_page(url, &sql, &params).await?.is_some() {
+                return Err(fail(
+                    "open",
+                    "ArrowStream returned rows for an empty snapshot",
+                ));
+            }
+        }
+        self.exhausted = bound.is_none();
+        self.upper_bound = bound;
         Ok(())
     }
 
@@ -365,7 +502,7 @@ impl ClickHouseSource {
             let name = row.get("name").and_then(Value::as_str);
             let data_type = row.get("type").and_then(Value::as_str);
             if let (Some(name), Some(data_type)) = (name, data_type) {
-                validate_cursor_type(data_type)?;
+                self.validate_server_cursor(data_type)?;
                 types.insert(name.to_string(), data_type.to_string());
             }
         }
@@ -378,6 +515,21 @@ impl ClickHouseSource {
             ));
         }
         Ok(())
+    }
+
+    fn validate_server_cursor(&self, data_type: &str) -> Result<()> {
+        if self.read_format == ChReadFormat::ArrowStream
+            && !matches!(
+                data_type,
+                "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"
+            )
+        {
+            return Err(fail(
+                "open",
+                "ArrowStream cursor columns require ClickHouse integer types",
+            ));
+        }
+        validate_cursor_type(data_type)
     }
 
     async fn query_upper_bound(&self, url: &str) -> Result<Option<(String, String)>> {
@@ -408,6 +560,24 @@ impl ClickHouseSource {
         sql: &str,
         params: &[(String, String)],
     ) -> Result<Vec<Value>> {
+        let bytes = self.query_body(url, sql, params).await?;
+        std::str::from_utf8(&bytes)
+            .map_err(|_| fail("read", "ClickHouse response is not UTF-8"))?
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                serde_json::from_str(line)
+                    .map_err(|error| fail("read", &format!("invalid JSONEachRow: {error}")))
+            })
+            .collect()
+    }
+
+    async fn query_body(
+        &self,
+        url: &str,
+        sql: &str,
+        params: &[(String, String)],
+    ) -> Result<Vec<u8>> {
         let mut response = self
             .client
             .post(url)
@@ -444,18 +614,10 @@ impl ClickHouseSource {
             }
             bytes.extend_from_slice(&chunk);
         }
-        std::str::from_utf8(&bytes)
-            .map_err(|_| fail("read", "ClickHouse response is not UTF-8"))?
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                serde_json::from_str(line)
-                    .map_err(|error| fail("read", &format!("invalid JSONEachRow: {error}")))
-            })
-            .collect()
+        Ok(bytes)
     }
 
-    fn build_query(&self) -> Result<(String, Vec<(String, String)>)> {
+    fn build_query(&self, max_rows: u64) -> Result<(String, Vec<(String, String)>)> {
         let selection = self
             .config
             .columns
@@ -500,8 +662,10 @@ impl ClickHouseSource {
         }
         let _ = write!(
             sql,
-            " ORDER BY {}, {} LIMIT {} FORMAT JSONEachRow",
-            self.config.cursor_column, self.config.tie_breaker_column, self.config.max_batch_rows
+            " ORDER BY {}, {} LIMIT {max_rows} {}",
+            self.config.cursor_column,
+            self.config.tie_breaker_column,
+            self.read_format.query_suffix(),
         );
         Ok((sql, params))
     }
@@ -510,30 +674,32 @@ impl ClickHouseSource {
         if self.exhausted {
             return Ok(None);
         }
-        let (sql, params) = self.build_query()?;
-        let rows = self.query_rows(url, &sql, &params).await?;
-        if rows.is_empty() {
-            if self.config.mode == ChSourceMode::Snapshot {
-                self.exhausted = true;
-                return Ok(None);
-            }
-            tokio::time::sleep(self.config.poll_interval).await;
-            return Ok(Some(SourceEvent::Idle));
+        if let Some(page) = self.fetch_page(url).await? {
+            return self.accept_page(page).map(Some);
         }
-        let batch = self.decode_rows(&rows)?;
-        let cursor = self.cursor_from_last_row(&rows)?;
-        if self.config.mode == ChSourceMode::Snapshot
-            && (rows.len() as u64) < self.config.max_batch_rows
-        {
+        if self.config.mode == ChSourceMode::Snapshot {
             self.exhausted = true;
+            return Ok(None);
         }
-        Ok(Some(SourceEvent::Data { batch, cursor }))
+        tokio::time::sleep(self.config.poll_interval).await;
+        Ok(Some(SourceEvent::Idle))
     }
 
-    fn decode_rows(&mut self, rows: &[Value]) -> Result<Batch> {
-        if rows.is_empty() {
-            return Err(fail("read", "cannot decode an empty row set"));
+    async fn fetch_page(&mut self, url: &str) -> Result<Option<SourcePage>> {
+        let (sql, params) = self.build_query(self.config.max_batch_rows)?;
+        match self.read_format {
+            ChReadFormat::JsonEachRow => {
+                self.decode_json_page(&self.query_rows(url, &sql, &params).await?)
+            }
+            ChReadFormat::ArrowStream => self.fetch_arrow_page(url, &sql, &params).await,
         }
+    }
+
+    fn decode_json_page(&self, rows: &[Value]) -> Result<Option<SourcePage>> {
+        let Some(last) = rows.last() else {
+            return Ok(None);
+        };
+        let cursor = self.json_cursor(last)?;
         let json = rows
             .iter()
             .map(serde_json::to_string)
@@ -546,43 +712,129 @@ impl ClickHouseSource {
                 &DecodeBounds::new(self.config.max_batch_rows, self.config.max_batch_bytes)?,
                 &self.config.columns,
             )?;
-        let records = decoded.table_payload()?.batches().to_vec();
-        self.sequence = self
+        Ok(Some(SourcePage {
+            records: decoded.table_payload()?.batches().to_vec(),
+            cursor,
+        }))
+    }
+
+    async fn fetch_arrow_page(
+        &mut self,
+        url: &str,
+        sql: &str,
+        params: &[(String, String)],
+    ) -> Result<Option<SourcePage>> {
+        self.discard_decode().await;
+        let raw = self.query_body(url, sql, params).await?;
+        let SourceSchema::Exact(schema) = &self.capabilities.schema else {
+            return Err(fail(
+                "read",
+                "ArrowStream requires an exact declared schema",
+            ));
+        };
+        let schema = Arc::clone(schema);
+        let max_rows = self.capabilities.max_batch_rows;
+        let records = self
+            .decode_response(move || arrow_stream::decode(raw, &schema, max_rows))
+            .await?;
+        let Some(last) = records.last() else {
+            return Ok(None);
+        };
+        let cursor = arrow_stream::cursor_values(
+            last,
+            &self.config.cursor_column,
+            &self.config.tie_breaker_column,
+        )?;
+        Ok(Some(SourcePage { records, cursor }))
+    }
+
+    async fn decode_response(
+        &mut self,
+        decode: impl FnOnce() -> DecodeResult + Send + 'static,
+    ) -> DecodeResult {
+        debug_assert!(self.pending_decode.is_none());
+        self.pending_decode = Some(tokio::task::spawn_blocking(decode));
+        self.wait_for_decode()
+            .await
+            .expect("decode task was registered")
+            .map_err(|error| fail("read", &error.to_string()))?
+    }
+
+    async fn wait_for_decode(&mut self) -> Option<std::result::Result<DecodeResult, JoinError>> {
+        // Keep the handle in the source while waiting so dropping this future
+        // leaves the job available to the next lifecycle call.
+        let result = self.pending_decode.as_mut()?.await;
+        self.pending_decode = None;
+        Some(result)
+    }
+
+    async fn discard_decode(&mut self) {
+        let _ = self.wait_for_decode().await;
+    }
+
+    fn accept_page(&mut self, page: SourcePage) -> Result<SourceEvent> {
+        let sequence = self
             .sequence
             .checked_add(1)
             .ok_or_else(|| fail("read", "source sequence exhausted"))?;
+        let page_number = self
+            .page
+            .checked_add(1)
+            .ok_or_else(|| fail("cursor", "cursor page exhausted"))?;
+        let cursor = self.make_cursor(&page.cursor, page_number)?;
+        let batch = self.make_batch(page.records, sequence)?;
+        self.sequence = sequence;
+        self.page = page_number;
+        (self.cursor_value, self.tie_breaker_value) = page.cursor;
+        if self.config.mode == ChSourceMode::Snapshot
+            && batch.num_rows() < self.capabilities.max_batch_rows
+        {
+            self.exhausted = true;
+        }
+        Ok(SourceEvent::Data { batch, cursor })
+    }
+
+    fn make_batch(&self, records: Vec<RecordBatch>, sequence: u64) -> Result<Batch> {
         let metadata = BatchMetadata::new(
             "clickhouse",
-            self.sequence,
+            sequence,
             BTreeMap::from([(
                 "table".to_string(),
                 Value::String(self.config.table.clone()),
             )]),
         )
         .map_err(|error| fail("read", &error.to_string()))?;
-        Batch::table(records, metadata).map_err(|error| fail("read", &error.to_string()))
+        let batch =
+            Batch::table(records, metadata).map_err(|error| fail("read", &error.to_string()))?;
+        if self.read_format == ChReadFormat::ArrowStream
+            && batch.estimated_bytes()? > self.capabilities.max_batch_bytes
+        {
+            return Err(fail(
+                "read",
+                "ClickHouse ArrowStream batch exceeds max_batch_bytes",
+            ));
+        }
+        Ok(batch)
     }
 
-    fn cursor_from_last_row(&mut self, rows: &[Value]) -> Result<Cursor> {
-        let last = rows.last().expect("caller checked non-empty");
-        let cursor = required_json_cursor(
-            last.get(self.config.cursor_column.as_str()),
-            "cursor column",
-        )?;
-        let tie_breaker = required_json_cursor(
-            last.get(self.config.tie_breaker_column.as_str()),
-            "tie-breaker column",
-        )?;
-        self.cursor_value.clone_from(&cursor);
-        self.tie_breaker_value.clone_from(&tie_breaker);
-        self.page = self
-            .page
-            .checked_add(1)
-            .ok_or_else(|| fail("cursor", "cursor page exhausted"))?;
+    fn json_cursor(&self, row: &Value) -> Result<(String, String)> {
+        Ok((
+            required_json_cursor(row.get(self.config.cursor_column.as_str()), "cursor column")?,
+            required_json_cursor(
+                row.get(self.config.tie_breaker_column.as_str()),
+                "tie-breaker column",
+            )?,
+        ))
+    }
+
+    fn make_cursor(&self, (cursor, tie_breaker): &(String, String), page: u64) -> Result<Cursor> {
         let mut payload = BTreeMap::from([
-            ("cursor".to_string(), Value::String(cursor)),
-            ("tie_breaker".to_string(), Value::String(tie_breaker)),
-            ("page".to_string(), Value::from(self.page)),
+            ("cursor".to_string(), Value::String(cursor.clone())),
+            (
+                "tie_breaker".to_string(),
+                Value::String(tie_breaker.clone()),
+            ),
+            ("page".to_string(), Value::from(page)),
         ]);
         if let Some((upper_cursor, upper_tie_breaker)) = &self.upper_bound {
             payload.insert("upper_cursor".into(), Value::String(upper_cursor.clone()));
@@ -591,7 +843,7 @@ impl ClickHouseSource {
                 Value::String(upper_tie_breaker.clone()),
             );
         }
-        Cursor::unbound(self.page.to_be_bytes().to_vec(), payload)
+        Cursor::unbound(page.to_be_bytes().to_vec(), payload)
     }
 }
 
@@ -670,6 +922,7 @@ impl StreamSource for ClickHouseSource {
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
+        self.discard_decode().await;
         let url = self.endpoint_url.clone().ok_or_else(|| {
             fail(
                 "open",
@@ -690,6 +943,7 @@ impl StreamSource for ClickHouseSource {
     }
 
     async fn close(&mut self) -> Result<()> {
+        self.discard_decode().await;
         Ok(())
     }
 }
@@ -736,7 +990,10 @@ impl ConnectorSourceFactory for ClickHouseSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        ClickHouseSourceConfig::from_options(options).map(drop)
+        let config = ClickHouseSourceConfig::from_options(options)?;
+        config
+            .output_schema(ChReadFormat::from_options(options)?)
+            .map(drop)
     }
 
     async fn open(
@@ -744,11 +1001,9 @@ impl ConnectorSourceFactory for ClickHouseSourceFactory {
         options: &JsonMap,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = ClickHouseSourceConfig::from_options(options)?;
+        let source = ClickHouseSource::from_options(options)?;
         let endpoint_url = resolve_clickhouse_url(secrets, "url")?;
-        Ok(Box::new(
-            ClickHouseSource::new(config)?.with_endpoint(endpoint_url),
-        ))
+        Ok(Box::new(source.with_endpoint(endpoint_url)))
     }
 }
 
@@ -834,6 +1089,7 @@ fn clickhouse_connector_descriptor() -> ConnectorDescriptor {
         config_schema: JsonMap::from([
             ("table".to_string(), serde_json::json!("string")),
             ("mode".to_string(), serde_json::json!("string")),
+            ("read_format".to_string(), serde_json::json!("string")),
             ("cursor_column".to_string(), serde_json::json!("string")),
             (
                 "tie_breaker_column".to_string(),
@@ -866,7 +1122,7 @@ fn clickhouse_connector_descriptor() -> ConnectorDescriptor {
 /// Returns the registry conflict error when a connector slot is already
 /// occupied.
 pub fn register_clickhouse_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
-    let finite = std::sync::Arc::new(finite::SnapshotFactory::new());
+    let finite = Arc::new(finite::SnapshotFactory::new());
     if registry
         .snapshot()
         .resolve_finite_source(&connector_identity())
@@ -878,8 +1134,8 @@ pub fn register_clickhouse_connectors(registry: &mut ConnectorRegistry) -> Resul
     registry.register_connector(
         clickhouse_connector_descriptor(),
         ConnectorFactories::both(
-            std::sync::Arc::new(ClickHouseSourceFactory::new()),
-            std::sync::Arc::new(ClickHouseSinkFactory::new()),
+            Arc::new(ClickHouseSourceFactory::new()),
+            Arc::new(ClickHouseSinkFactory::new()),
         ),
     )?;
     registry.register_finite_source(finite)
@@ -889,8 +1145,8 @@ pub fn register_clickhouse_connectors(registry: &mut ConnectorRegistry) -> Resul
 mod tests {
     use super::*;
 
-    fn config() -> ClickHouseSourceConfig {
-        ClickHouseSourceConfig::from_options(&BTreeMap::from([
+    fn config_options() -> JsonMap {
+        BTreeMap::from([
             ("table".into(), serde_json::json!("events")),
             ("mode".into(), serde_json::json!("snapshot")),
             ("cursor_column".into(), serde_json::json!("updated_at")),
@@ -904,8 +1160,106 @@ mod tests {
                     {"name": "label", "data_type": "string", "nullable": false}
                 ]),
             ),
-        ]))
-        .unwrap()
+        ])
+    }
+
+    fn config() -> ClickHouseSourceConfig {
+        ClickHouseSourceConfig::from_options(&config_options()).unwrap()
+    }
+
+    #[test]
+    fn snapshot_data_pages_opt_in_to_arrow_stream() {
+        let mut options = config_options();
+        options.insert("read_format".into(), serde_json::json!("arrow_stream"));
+        options.insert(
+            "columns".into(),
+            serde_json::json!([
+                {"name": "updated_at", "data_type": "int64", "nullable": false},
+                {"name": "id", "data_type": "uint64", "nullable": false}
+            ]),
+        );
+        let mut source = ClickHouseSource::from_options(&options).unwrap();
+        source.cursor_type = Some("Int64".into());
+        source.tie_breaker_type = Some("UInt64".into());
+        let (sql, _) = source.build_query(source.config.max_batch_rows).unwrap();
+        assert!(sql.ends_with("FORMAT ArrowStream"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_arrow_decode_is_settled_by_close_and_reopen() {
+        let mut source = ClickHouseSource::new(config()).unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        {
+            let mut decode = Box::pin(source.decode_response(move || {
+                started.send(()).unwrap();
+                let _ = held.blocking_recv();
+                Ok(Vec::new())
+            }));
+            tokio::select! {
+                result = waiting => result.unwrap(),
+                _ = &mut decode => panic!("decode finished before being released"),
+            }
+        }
+
+        assert_waits_for_decode(source.close()).await;
+        assert_waits_for_decode(source.open(None)).await;
+        release.send(()).unwrap();
+        source.close().await.unwrap();
+        assert_eq!(source.page, 0);
+        assert_eq!(source.sequence, 0);
+        assert!(source.pending_decode.is_none());
+    }
+
+    async fn assert_waits_for_decode(future: impl Future<Output = Result<()>>) {
+        let mut future = std::pin::pin!(future);
+        let pending = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(future.as_mut().poll(context).is_pending())
+        })
+        .await;
+        assert!(pending, "the lifecycle call must wait for the held decoder");
+    }
+
+    #[tokio::test]
+    async fn cancelled_arrow_http_does_not_advance_the_source_cursor() {
+        let mut options = config_options();
+        options.insert("read_format".into(), serde_json::json!("arrow_stream"));
+        options.insert(
+            "columns".into(),
+            serde_json::json!([
+                {"name": "updated_at", "data_type": "int64", "nullable": false},
+                {"name": "id", "data_type": "uint64", "nullable": false}
+            ]),
+        );
+        let mut source = ClickHouseSource::from_options(&options).unwrap();
+        source.cursor_type = Some("Int64".into());
+        source.tie_breaker_type = Some("UInt64".into());
+        source.upper_bound = Some(("3".into(), "5".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (connected, waiting) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            connected.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        {
+            let request = source.fetch_batch(&url);
+            tokio::pin!(request);
+            tokio::select! {
+                _ = &mut request => panic!("request finished while the response was withheld"),
+                result = tokio::time::timeout(Duration::from_secs(5), waiting) => {
+                    result.unwrap().unwrap();
+                }
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(source.page, 0);
+        assert_eq!(source.sequence, 0);
+        assert!(source.cursor_value.is_empty());
+        assert_eq!(source.upper_bound, Some(("3".into(), "5".into())));
     }
 
     #[test]
@@ -917,7 +1271,7 @@ mod tests {
         source.tie_breaker_value = "7".into();
         source.upper_bound = Some(("2026-01-02 00:00:00.000".into(), "99".into()));
 
-        let (sql, params) = source.build_query().unwrap();
+        let (sql, params) = source.build_query(source.config.max_batch_rows).unwrap();
         assert!(!sql.contains("OR 1"));
         assert!(sql.contains("{cursor:DateTime64(3, 'UTC')}"));
         assert!(sql.contains("{upper_tie_breaker:Int64}"));
@@ -929,13 +1283,14 @@ mod tests {
     fn snapshot_cursor_persists_bound_and_uses_monotonic_page_order() {
         let mut source = ClickHouseSource::new(config()).unwrap();
         source.upper_bound = Some(("2026-01-02".into(), "9".into()));
-        let cursor = source
-            .cursor_from_last_row(&[serde_json::json!({
+        let values = source
+            .json_cursor(&serde_json::json!({
                 "updated_at": "2026-01-01",
                 "id": 7,
                 "label": "event"
-            })])
+            }))
             .unwrap();
+        let cursor = source.make_cursor(&values, 1).unwrap();
         assert_eq!(cursor.order(), 1_u64.to_be_bytes());
         assert_eq!(
             cursor.payload()["upper_tie_breaker"],
@@ -963,14 +1318,16 @@ mod tests {
 
     #[test]
     fn explicit_schema_decodes_numeric_json_without_nulling_values() {
-        let mut source = ClickHouseSource::new(config()).unwrap();
-        let batch = source
-            .decode_rows(&[serde_json::json!({
+        let source = ClickHouseSource::new(config()).unwrap();
+        let page = source
+            .decode_json_page(&[serde_json::json!({
                 "updated_at": "2026-01-01",
                 "id": 7,
                 "label": "event"
             })])
+            .unwrap()
             .unwrap();
+        let batch = source.make_batch(page.records, 1).unwrap();
         let record = &batch.table_payload().unwrap().batches()[0];
         let ids = record
             .column(1)

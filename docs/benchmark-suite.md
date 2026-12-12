@@ -140,6 +140,11 @@ decode throughput side by side in the step log and uploads
 Its cold Kafka build stays off the Rust shard's timed path, and it carries no
 regression verdict.
 
+The [ClickHouse snapshot format profile](../benchmarks/connectors/clickhouse_arrow/README.md)
+compares interleaved JSONEachRow and ArrowStream reads of the same bounded
+snapshot. It independently verifies all output rows and archives process
+CPU, RSS, and response body counts in `benchmark-clickhouse-arrow-*` artifacts.
+
 The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
 measures an absolute batch collection with independently verified Arrow
 output. Its raw samples, source and fixture hashes, and process measurements

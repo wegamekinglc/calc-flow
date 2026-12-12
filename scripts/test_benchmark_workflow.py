@@ -243,6 +243,24 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         lock = (ROOT / "benchmarks/requirements.lock").read_text(encoding="utf-8")
         self.assertIn(f"--python-version {version}", lock.splitlines()[1])
 
+    def test_clickhouse_arrow_is_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  clickhouse-arrow:\n", suite)
+        job = suite.split("  clickhouse-arrow:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("clickhouse/clickhouse-server:24.12", job)
+        self.assertIn("--example clickhouse_arrow_benchmark", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("-m benchmarks.connectors.clickhouse_arrow.run", job)
+        self.assertIn('taskset -c "$observer"', job)
+        self.assertIn("name: benchmark-clickhouse-arrow-${{ github.run_id }}", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.json", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.csv", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.log", job)
+
     def test_finance_python_dependencies_use_a_python_39_hash_lock(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
