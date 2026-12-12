@@ -25,6 +25,10 @@ struct UnprunedFactory(Arc<dyn FiniteSourceFactory>);
 
 #[async_trait]
 impl FiniteSourceFactory for UnprunedFactory {
+    fn provides_local_snapshot(&self) -> bool {
+        self.0.provides_local_snapshot()
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         self.0.descriptor()
     }
@@ -262,4 +266,25 @@ async fn run_arm(
         std::process::exit(73);
     }
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_scan_control_compiles_with_the_snapshot_sink() -> BenchResult<()> {
+        for path in ["input.parquet", "input.csv", "input.ndjson", "input.ipc"] {
+            let input = Path::new(path);
+            let format = input_format(input)?;
+            let spec = project(input, Path::new("output.parquet"), 1, 3, format);
+            compile_batch_connector_project(
+                &serde_json::from_value(spec)?,
+                &ProviderRegistry::default(),
+                &UdfRegistry::default().snapshot(),
+                &connectors("baseline", format)?,
+            )?;
+        }
+        Ok(())
+    }
 }
