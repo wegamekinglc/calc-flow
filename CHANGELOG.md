@@ -9,9 +9,10 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
-- 2026-12-12: Add opt-in Confluent-wire Avro decoding for flat Kafka
-  streaming records with exact Arrow projection, bounded schema lookups,
-  and explicit reader defaults. See the [Kafka guide](docs/table-engine/connectors/kafka.md#confluent-wire-avro-source).
+- 2026-12-12: Collect finite ClickHouse sources from compiled batch projects.
+  The Rust reader captures an upper composite key and pages through a bounded,
+  exact Arrow schema on ordinary append tables. See
+  [finite ClickHouse collection](docs/table-engine/connectors/clickhouse.md#finite-batch-collection).
 
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
@@ -22,6 +23,10 @@ measurements. Use the current guides for supported behavior.
 - 2026-12-12: Add opt-in row and byte targets for streaming Parquet file
   parts. The file sink groups adjacent batches in the same checkpoint epoch,
   preserving the order and the publication contract.
+
+- 2026-12-12: Add opt-in Confluent-wire Avro decoding for flat Kafka
+  streaming records with exact Arrow projection, bounded schema lookups,
+  and explicit reader defaults. See the [Kafka guide](docs/table-engine/connectors/kafka.md#confluent-wire-avro-source).
 
 - 2026-12-12: Add opt-in multi-row prepared inserts to the ordinary PostgreSQL
   append sink. Each write still commits in one transaction.
