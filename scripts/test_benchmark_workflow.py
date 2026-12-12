@@ -11,12 +11,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_finite_postgresql_snapshots_run_in_the_scheduled_suite(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  postgres-batch:\n", 1)[1]
+        for expected in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "postgres:16",
+            "postgres_batch_benchmark",
+            "benchmarks.connectors.postgres_batch.run",
+            "if: always()",
+        ):
+            self.assertIn(expected, job)
+
     def test_postgres_append_runs_with_service_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
         self.assertIn("  postgres-append:\n", suite)
-        job = suite.split("  postgres-append:\n", 1)[1]
+        append = suite.split("  postgres-append:\n", 1)[1]
+        job = append.split("  postgres-batch:\n", 1)[0]
         self.assertIn("needs: prepare", job)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
         self.assertIn("image: postgres:16", job)

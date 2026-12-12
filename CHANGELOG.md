@@ -9,6 +9,9 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Add finite PostgreSQL collection through a native repeatable-read
+  cursor with projected columns and bounded fetches.
+
 - 2026-12-12: Collect finite ClickHouse sources from compiled batch projects.
   The Rust reader captures an upper composite key and pages through a bounded,
   exact Arrow schema on ordinary append tables. See

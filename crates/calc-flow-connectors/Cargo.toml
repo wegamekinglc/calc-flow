@@ -52,6 +52,8 @@ websocket = [
 ]
 postgresql = [
     "dep:chrono",
+    "dep:datafusion",
+    "dep:futures-util",
     "dep:hex",
     "dep:postgres-types",
     "dep:pgwire-replication",
@@ -170,6 +172,10 @@ required-features = ["file"]
 [[example]]
 name = "16_kafka_source"
 required-features = ["file", "kafka"]
+
+[[example]]
+name = "postgres_batch_benchmark"
+required-features = ["postgresql"]
 
 [[example]]
 name = "17_postgresql_source"

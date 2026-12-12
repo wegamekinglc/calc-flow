@@ -1234,3 +1234,90 @@ jobs:
             target/postgres-append-benchmark/**/*.csv
           if-no-files-found: error
           retention-days: 30
+
+  postgres-batch:
+    name: PostgreSQL finite snapshot connector
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CALC_FLOW_PG_BENCH_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare independent PostgreSQL client
+        shell: bash
+        run: |
+          mkdir -p target/postgres-batch-benchmark
+          lscpu --json > target/postgres-batch-benchmark/host-cpu.json
+          if ! command -v psql >/dev/null; then
+            timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+            timeout 5m sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+      - name: Build optimized PostgreSQL snapshot worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/postgres-batch-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features postgresql --example postgres_batch_benchmark \
+            2>&1 | tee target/postgres-batch-benchmark/build.log
+      - name: Measure finite PostgreSQL with external readback
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer" python -m benchmarks.connectors.postgres_batch.run \
+            --binary target/postgres-batch-build/release/examples/postgres_batch_benchmark \
+            --psql "$(command -v psql)" --cpus "$engine" \
+            --output target/postgres-batch-benchmark/profile \
+            2>&1 | tee target/postgres-batch-benchmark/run.log
+      - name: Publish finite PostgreSQL profile timings
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("target/postgres-batch-benchmark/profile/results.json")
+          report = json.loads(path.read_text())
+          if report["status"] != "complete":
+              raise ValueError("PostgreSQL snapshot profile was incomplete")
+          medians = report["medians"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Finite PostgreSQL snapshot\n\n")
+              summary.write(f"- First visible: {medians['first_visible_seconds'] * 1000:.2f} ms\n")
+              summary.write(f"- Verified drain: {medians['verified_drain_seconds'] * 1000:.2f} ms\n")
+          PY
+      - name: Retain raw PostgreSQL batch results and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-postgres-batch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/postgres-batch-benchmark/**/*.json
+            target/postgres-batch-benchmark/**/*.log
+            target/postgres-batch-benchmark/**/*.csv
+          if-no-files-found: error
+          retention-days: 30
