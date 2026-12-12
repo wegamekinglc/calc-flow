@@ -1117,15 +1117,27 @@ def _connector_project_document(
         raise ValueError("checkpoint_directory requires stream connector bindings")
     if (allowed_lateness_micros, late_policy) != (0, "error"):
         raise ValueError("to_project lateness options require a streaming declaration")
+    return _batch_connector_project_document(
+        program,
+        runtime,
+        cast("Mapping[str, _BatchFileSource] | None", sources),
+        cast("Mapping[str, ParquetSink] | None", sinks),
+    )
+
+
+def _batch_connector_project_document(
+    program: Program,
+    runtime: Runtime,
+    sources: Mapping[str, _BatchFileSource] | None,
+    sinks: Mapping[str, ParquetSink] | None,
+) -> dict[str, object]:
     from calc_flow.io import _bound_document
 
     project, _ = _bound_document(
         program,
         runtime,
-        {}
-        if sources is None
-        else dict(cast("Mapping[str, _BatchFileSource]", sources)),
-        None if sinks is None else dict(cast("Mapping[str, ParquetSink]", sinks)),
+        {} if sources is None else dict(sources),
+        None if sinks is None else dict(sinks),
     )
     return project
 
