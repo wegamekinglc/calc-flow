@@ -1,0 +1,11 @@
+{
+  "cpu_seconds": 0.03,
+  "decode_median_ms": 0.009335,
+  "decode_p95_ms": 0.012442699999999998,
+  "kind": "absolute_bounded_mysql_zstd_expansion",
+  "median_ms": 4.0985745,
+  "p95_ms": 4.9336746,
+  "peak_rss_kib": 9764.0,
+  "samples": 10,
+  "worker_wall_clock_seconds": 1.0684795849956572
+}

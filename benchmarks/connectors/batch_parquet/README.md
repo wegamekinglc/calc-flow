@@ -22,7 +22,10 @@ The `benchmark-batch-parquet-native-*` and `benchmark-batch-parquet-python-*`
 artifacts retain raw timings, per-process logs, usage, output-verification
 evidence and provenance for 30 days. Each job also publishes its medians in
 the run summary. The scheduled suite's revision-comparison gate continues to
-consume its existing shard artifacts.
+consume its existing shard artifacts. The same workflow runs the
+[finite CSV profiles](../batch_csv/README.md),
+[finite NDJSON profiles](../batch_ndjson/README.md), and
+[finite Arrow IPC profiles](../batch_ipc/README.md) on separate runners.
 
 ## Reproduce on Linux
 
