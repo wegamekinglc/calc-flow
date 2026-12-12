@@ -111,6 +111,15 @@ class MySqlCli:
         )
 
 
+@dataclass(frozen=True)
+class _Measurement:
+    client: MySqlCli
+    binary: Path
+    output: Path
+    cpus: str
+    deadline: float
+
+
 def independent_oracle(client: MySqlCli, output: Path, deadline: float) -> pa.Table:
     sizes = client.execute(FIXTURE_SIZES_SQL, deadline)
     if sizes != f"{ROWS}\t{ROWS * PAYLOAD_BYTES}":
@@ -215,7 +224,7 @@ def run(client: MySqlCli, binary: Path, output: Path, cpus: str) -> None:
         "samples": [],
     }
     try:
-        measure(client, binary, output, cpus, deadline, report)
+        measure(_Measurement(client, binary, output, cpus, deadline), report)
         remaining(deadline)
         verify_identity(binary, report["environment"])
         report["status"] = "complete"
@@ -239,15 +248,10 @@ def record_fixture(path: Path) -> None:
         artifact.write(";\n")
 
 
-def measure(
-    client: MySqlCli,
-    binary: Path,
-    output: Path,
-    cpus: str,
-    deadline: float,
-    report: dict,
-) -> None:
-    work_deadline = deadline - 5
+def measure(workload: _Measurement, report: dict) -> None:
+    client = workload.client
+    output = workload.output
+    work_deadline = workload.deadline - 5
     report["mysql_server"] = client.execute("SELECT VERSION()", work_deadline)
     report["mysql_client"] = command_output(
         (client.argv[0], "--version"), timeout=remaining(work_deadline)
@@ -262,11 +266,15 @@ def measure(
         report["fixture_sha256"] = sha256_file(fixture)
         report["oracle_sha256"] = sha256_file(output / "oracle.tsv")
         report["warmup"] = sample(
-            binary, cpus, output / "warmup", expected, work_deadline
+            workload.binary, workload.cpus, output / "warmup", expected, work_deadline
         )
         for index in range(SAMPLES):
             observation = sample(
-                binary, cpus, output / f"run-{index}", expected, work_deadline
+                workload.binary,
+                workload.cpus,
+                output / f"run-{index}",
+                expected,
+                work_deadline,
             )
             report["samples"].append(observation)
         report["medians"] = {
@@ -280,7 +288,7 @@ def measure(
             )
         }
     finally:
-        client.execute(DROP_SQL, deadline)
+        client.execute(DROP_SQL, workload.deadline)
 
 
 def main() -> None:
