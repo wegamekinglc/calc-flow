@@ -29,6 +29,8 @@ use tokio::task::{JoinError, JoinHandle};
 
 mod arrow_stream;
 
+mod finite;
+
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
 
@@ -1200,13 +1202,23 @@ fn clickhouse_connector_descriptor() -> ConnectorDescriptor {
 /// Returns the registry conflict error when a connector slot is already
 /// occupied.
 pub fn register_clickhouse_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
+    let finite = Arc::new(finite::SnapshotFactory::new());
+    if registry
+        .snapshot()
+        .resolve_finite_source(&connector_identity())
+        .is_ok()
+    {
+        // Report the occupied slot before changing either streaming direction.
+        return registry.register_finite_source(finite);
+    }
     registry.register_connector(
         clickhouse_connector_descriptor(),
         ConnectorFactories::both(
             Arc::new(ClickHouseSourceFactory::new()),
             Arc::new(ClickHouseSinkFactory::new()),
         ),
-    )
+    )?;
+    registry.register_finite_source(finite)
 }
 
 #[cfg(test)]

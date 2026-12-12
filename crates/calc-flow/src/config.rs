@@ -1,6 +1,11 @@
 mod asof;
+mod finite;
+mod finite_validation;
 mod late_output;
 mod native_static;
+
+pub use finite::BatchConnectorPlan;
+pub use finite_validation::{compile_batch_connector_project, validate_batch_connector_project};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -472,7 +477,10 @@ pub fn validate_project(
     providers: &ProviderRegistry,
     udfs: &UdfRegistrySnapshot,
 ) -> ValidationReport {
-    let issues = semantic_issues(project, providers, udfs, CompileMode::Batch);
+    let mut issues = semantic_issues(project, providers, udfs, CompileMode::Batch);
+    if issues.is_empty() {
+        issues.extend(finite_registry_required(project));
+    }
     if !issues.is_empty() {
         return ValidationReport {
             valid: false,
@@ -523,6 +531,9 @@ pub fn compile_project(
     if let Some(first) = issues.first() {
         return Err(validation_error(first));
     }
+    if let Some(issue) = finite_registry_required(project) {
+        return Err(validation_error(&issue));
+    }
     let plan = validated_project_builder(project, providers, CompileMode::Batch)?
         .compile_batch(udfs)?
         .with_static_input_specs(project.static_inputs.clone())?;
@@ -537,6 +548,21 @@ pub fn compile_project(
         return Err(validation_error(first));
     }
     Ok(plan)
+}
+
+fn finite_registry_required(project: &ProjectSpec) -> Option<ValidationIssue> {
+    let path = if !project.sources.is_empty() {
+        "sources"
+    } else if !project.sinks.is_empty() {
+        "sinks"
+    } else {
+        return None;
+    };
+    Some(issue(
+        path,
+        "finite_registry_required",
+        "batch connector bindings require compile_batch_connector_project and a connector registry",
+    ))
 }
 
 /// Compiles a strict, data-only project into a continuous stream plan.
@@ -1935,6 +1961,7 @@ fn semantic_issues(
     validate_edges(project, &mut issues);
     if mode == CompileMode::Batch {
         validate_sources(project, &mut issues);
+        finite_validation::validate_batch_connector_bindings(project, &mut issues);
     }
     issues
 }
@@ -1942,13 +1969,6 @@ fn semantic_issues(
 fn validate_runtime(project: &ProjectSpec, mode: CompileMode, issues: &mut Vec<ValidationIssue>) {
     match (&project.runtime, mode) {
         (RuntimeSpec::Batch(options), CompileMode::Batch) => {
-            if !project.sources.is_empty() || !project.sinks.is_empty() {
-                issues.push(issue(
-                    "runtime.mode",
-                    "mixed_runtime_inputs",
-                    "batch projects reject connector source and sink bindings",
-                ));
-            }
             validate_run_options(options, issues);
         }
         (RuntimeSpec::Stream(options), CompileMode::Stream) => {
@@ -2976,30 +2996,34 @@ fn validate_ports(ports: &[PortSpec], path: &str, issues: &mut Vec<ValidationIss
                 "only table ports may declare an Arrow schema",
             ));
         }
-        let mut field_names = BTreeSet::new();
-        for (field_index, field) in port.schema.iter().enumerate() {
-            let field_base = format!("{base}.schema[{field_index}]");
-            if !field_names.insert(field.name.as_str()) {
-                issues.push(issue(
-                    format!("{field_base}.name"),
-                    "duplicate_field",
-                    format!("duplicate Arrow field {:?}", field.name),
-                ));
-            }
-            if !is_port_identifier(&field.name) {
-                issues.push(issue(
-                    format!("{field_base}.name"),
-                    "invalid_field",
-                    "Arrow field name must be a portable SQL identifier",
-                ));
-            }
-            if arrow_data_type(&field.data_type).is_none() {
-                issues.push(issue(
-                    format!("{field_base}.data_type"),
-                    "unsupported_arrow_type",
-                    format!("unsupported Arrow type {:?}", field.data_type),
-                ));
-            }
+        validate_arrow_fields(&port.schema, &format!("{base}.schema"), issues);
+    }
+}
+
+fn validate_arrow_fields(schema: &[ArrowFieldSpec], path: &str, issues: &mut Vec<ValidationIssue>) {
+    let mut field_names = BTreeSet::new();
+    for (field_index, field) in schema.iter().enumerate() {
+        let field_base = format!("{path}[{field_index}]");
+        if !field_names.insert(field.name.as_str()) {
+            issues.push(issue(
+                format!("{field_base}.name"),
+                "duplicate_field",
+                format!("duplicate Arrow field {:?}", field.name),
+            ));
+        }
+        if !is_port_identifier(&field.name) {
+            issues.push(issue(
+                format!("{field_base}.name"),
+                "invalid_field",
+                "Arrow field name must be a portable SQL identifier",
+            ));
+        }
+        if arrow_data_type(&field.data_type).is_none() {
+            issues.push(issue(
+                format!("{field_base}.data_type"),
+                "unsupported_arrow_type",
+                format!("unsupported Arrow type {:?}", field.data_type),
+            ));
         }
     }
 }
@@ -3110,9 +3134,14 @@ fn validate_source_coverage<'a>(
                 .data_sources
                 .iter()
                 .map(|source| source.input.as_str())
+                .chain(project.sources.iter().map(|source| source.binding.as_str()))
                 .collect::<BTreeSet<_>>(),
-            project.data_sources.len(),
-            "data_sources",
+            project.data_sources.len() + project.sources.len(),
+            if project.sources.is_empty() {
+                "data_sources"
+            } else {
+                "sources"
+            },
         ),
         CompileMode::Stream => (
             project

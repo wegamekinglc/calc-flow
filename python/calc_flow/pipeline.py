@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import field
 from threading import RLock
 from types import MappingProxyType
-from typing import Any, Literal, Union, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, Union, cast
 from uuid import uuid4
 
 from typing_extensions import TypeAlias, Unpack
@@ -43,6 +43,11 @@ from calc_flow.options import (
     _execution_options,
 )
 from calc_flow.store import _copy_json_value, _run_blocking
+
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+_BatchResult = TypeVar("_BatchResult")
 
 JSONValue: TypeAlias = Union[
     None, bool, int, float, str, list["JSONValue"], dict[str, "JSONValue"]
@@ -638,9 +643,24 @@ class Runtime:
             raise TypeError("project_json must be a string")
         return BatchExecutionPlan(self._inner.compile_project(project_json))
 
-    def compile_batch_project(self, project_json: str) -> BatchExecutionPlan:
-        """Compile one canonical project-v3 batch document."""
-        return self.compile_project(project_json)
+    def compile_batch_project(
+        self, project_json: str
+    ) -> BatchExecutionPlan | BatchConnectorPlan:
+        """Compile a canonical batch project, including finite connector bindings."""
+        if not isinstance(project_json, str):
+            raise TypeError("project_json must be a string")
+        plan = self._inner.compile_batch_project(project_json)
+        if isinstance(plan, _native._BatchConnectorPlan):
+            return BatchConnectorPlan(plan)
+        return BatchExecutionPlan(plan)
+
+    def compile_batch_connector_project(self, project_json: str) -> BatchConnectorPlan:
+        """Compile a finite connector project without opening its endpoints."""
+        if not isinstance(project_json, str):
+            raise TypeError("project_json must be a string")
+        return BatchConnectorPlan(
+            self._inner.compile_batch_connector_project(project_json)
+        )
 
     def compile_stream_project(
         self,
@@ -687,6 +707,78 @@ class Runtime:
         return StreamExecutionPlan(
             self._inner._compile_stream_graph_project(project_json, delivery)
         )
+
+
+async def _await_batch_operation(
+    native: asyncio.Future[_BatchResult], cancellation: _native._ExecutionCancellation
+) -> _BatchResult:
+    try:
+        return await asyncio.shield(native)
+    except asyncio.CancelledError as cancelled:
+        if native.done():
+            return native.result()
+        cancellation.cancel()
+        # Wait for native cleanup even if the caller cancels again.
+        while not native.done():
+            try:
+                await asyncio.wait({native})
+            except asyncio.CancelledError:
+                continue
+        if not native.cancelled():
+            native.exception()
+        raise cancelled
+
+
+class BatchConnectorPlan:
+    """A compiled batch project that owns finite connector declarations."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: _native._BatchConnectorPlan) -> None:
+        self._inner = inner
+
+    @property
+    def fingerprint(self) -> str:
+        """Return the fingerprint of the project and its physical bindings."""
+        return self._inner.fingerprint
+
+    async def collect_async(
+        self, *, options: _native.ExecutionOptions | RunOptions | None = None
+    ) -> dict[str, pa.Table]:
+        """Collect the sole output under its physical name."""
+        native, cancellation = self._inner.collect(
+            options=_execution_options(options, "collect_async")
+        )
+        batch = await _await_batch_operation(native, cancellation)
+        return {self._inner.output: batch.to_pyarrow()}
+
+    def collect(
+        self, *, options: _native.ExecutionOptions | RunOptions | None = None
+    ) -> dict[str, pa.Table]:
+        """Collect the sole output from a synchronous caller."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self.collect_async(options=options))
+        raise RuntimeError(
+            "collect() cannot run inside an event loop; use collect_async()"
+        )
+
+    async def write_async(
+        self,
+        operation_id: str,
+        *,
+        options: _native.ExecutionOptions | RunOptions | None = None,
+    ) -> dict[str, object]:
+        """Publish the bound target and return its completion receipt."""
+        native, cancellation = self._inner.write(
+            operation_id, options=_execution_options(options, "write_async")
+        )
+        return await _await_batch_operation(native, cancellation)
+
+    async def verify_async(self, operation_id: str) -> dict[str, object]:
+        """Read the receipt of an already published operation."""
+        return await self._inner.verify(operation_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -742,26 +834,7 @@ class BatchExecutionPlan:
             native, cancellation = self._inner._execute_async_cancellable(
                 copied, options=execution
             )
-            try:
-                return await asyncio.shield(native)
-            except asyncio.CancelledError as cancelled:
-                native_completed = native.done()
-                if native_completed:
-                    return native.result()
-                cancellation.cancel()
-                # Cancellation precedence: once the handler passes the
-                # terminal-at-entry check, the caller's CancelledError wins
-                # over any native outcome observed during the drain. A native
-                # failure landing mid-drain is retrieved below (so asyncio
-                # never reports it as unretrieved) and then discarded.
-                while not native.done():
-                    try:
-                        await asyncio.wait({native})
-                    except asyncio.CancelledError:
-                        continue
-                if native.done() and not native.cancelled():
-                    native.exception()
-                raise cancelled
+            return await _await_batch_operation(native, cancellation)
 
         return execute()
 

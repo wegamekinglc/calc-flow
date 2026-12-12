@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from calc_flow._native_array import ArrayExecutionOptions
     from calc_flow.compute import TableData
     from calc_flow.config import ProjectDocument
+    from calc_flow.io import ParquetSink, ParquetSource
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
     from calc_flow.session import StreamSession
     from calc_flow.stream import StreamInput, StreamOutput, StreamResults
@@ -918,7 +919,7 @@ class Program:
 
     def collect(
         self,
-        inputs: Mapping[str, TableData | NativeArray],
+        inputs: Mapping[str, TableData | NativeArray | ParquetSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -927,13 +928,31 @@ class Program:
     ) -> dict[str, pa.Table]:
         """Execute a fresh plan and return Arrow tables by declaration name."""
         self._require_engine("sql")
-        from calc_flow.compute import _collect
+        from calc_flow.compute import _collect, _require_blocking
+        from calc_flow.io import _has_parquet_source
 
-        return _collect(self, inputs, runtime, options, portability=portability)
+        if _has_parquet_source(inputs):
+            import asyncio
+
+            _require_blocking("collect")
+
+            async def collect() -> dict[str, pa.Table]:
+                return await self.collect_async(
+                    inputs, runtime=runtime, options=options, portability=portability
+                )
+
+            return asyncio.run(collect())
+        return _collect(
+            self,
+            cast("Mapping[str, TableData | NativeArray]", inputs),
+            runtime,
+            options,
+            portability=portability,
+        )
 
     def collect_async(
         self,
-        inputs: Mapping[str, TableData | NativeArray],
+        inputs: Mapping[str, TableData | NativeArray | ParquetSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -947,10 +966,48 @@ class Program:
         """
         self._require_engine("sql")
         from calc_flow.compute import _collect_async
+        from calc_flow.io import _collect_parquet_async, _has_parquet_source
 
-        return _collect_async(self, inputs, runtime, options, portability)
+        if _has_parquet_source(inputs):
+            return _collect_parquet_async(
+                self,
+                cast("Mapping[str, ParquetSource]", inputs),
+                runtime,
+                options,
+                portability,
+            )
+        return _collect_async(
+            self,
+            cast("Mapping[str, TableData | NativeArray]", inputs),
+            runtime,
+            options,
+            portability,
+        )
 
-    def to_project(
+    def write_async(  # noqa: PLR0913 — preserve independent execution keywords
+        self,
+        sources: Mapping[str, ParquetSource],
+        sinks: Mapping[str, ParquetSink],
+        /,
+        *,
+        operation_id: str,
+        runtime: Runtime | None = None,
+        options: ExecutionOptions | RunOptions | None = None,
+        portability: PortabilityRequest | None = None,
+    ) -> Awaitable[dict[str, object]]:
+        """Publish one finite connector output and return its receipt.
+
+        Save the operation ID before calling so the compiled project can verify
+        the publication after a retry or restart.
+        """
+        self._require_engine("sql")
+        from calc_flow.io import _write_parquet_async
+
+        return _write_parquet_async(
+            self, (sources, sinks), operation_id, runtime, (options, portability)
+        )
+
+    def to_project(  # noqa: PLR0913 — preserve the stream export keywords
         self,
         runtime: Runtime | None = None,
         /,
@@ -958,20 +1015,42 @@ class Program:
         mode: CompileMode | None = None,
         allowed_lateness_micros: int = 0,
         late_policy: LatePolicy = "error",
+        sources: Mapping[str, ParquetSource] | None = None,
+        sinks: Mapping[str, ParquetSink] | None = None,
     ) -> ProjectDocument:
         """Export a strict native project; logical aliases stay in Python.
 
         Global lateness options configure unmarked rolling/cross-section stages;
         each DISTINCT window preserves its local persistent late policy.
+        Batch connector bindings are supplied by declaration name.
         """
         from calc_flow.config import ProjectDocument
         from calc_flow.symbolic.lower import lower_program_document
 
+        selected_mode = self._selected_mode(mode)
+        selected_runtime = _selected_runtime(runtime)
+        if sources is not None or sinks is not None:
+            if selected_mode != "batch":
+                raise ValueError("to_project connector declarations require batch mode")
+            if allowed_lateness_micros != 0 or late_policy != "error":
+                raise ValueError(
+                    "to_project lateness options require a streaming declaration"
+                )
+            from calc_flow.io import _bound_document
+
+            project, _ = _bound_document(
+                self,
+                selected_runtime,
+                {} if sources is None else dict(sources),
+                None if sinks is None else dict(sinks),
+            )
+            return ProjectDocument.model_validate(project)
+
         return ProjectDocument.model_validate(
             lower_program_document(
                 self,
-                _selected_runtime(runtime),
-                self._selected_mode(mode),
+                selected_runtime,
+                selected_mode,
                 allowed_lateness_micros=allowed_lateness_micros,
                 late_policy=late_policy,
             )
