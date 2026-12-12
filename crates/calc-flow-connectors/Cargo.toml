@@ -12,7 +12,7 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
-s3 = ["file", "dep:object_store", "dep:reqwest", "dep:url", "parquet?/async"]
+s3 = ["file", "dep:object_store", "dep:reqwest", "dep:serde", "dep:url", "parquet?/async"]
 file = [
     "arrow/ipc",
     "dep:csv-core",
@@ -250,6 +250,10 @@ required-features = ["file"]
 
 [[example]]
 name = "batch_s3_benchmark"
+required-features = ["s3"]
+
+[[example]]
+name = "stream_s3_benchmark"
 required-features = ["s3"]
 
 [[example]]

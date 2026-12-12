@@ -65,6 +65,10 @@ impl VersionedReader {
         })
     }
 
+    pub(super) fn stamp(&self) -> (u64, &str) {
+        (self.length, &self.etag)
+    }
+
     pub(super) async fn metadata(&mut self) -> Result<ArrowReaderMetadata> {
         let metadata = ArrowReaderMetadata::load_async(self, ArrowReaderOptions::default())
             .await
