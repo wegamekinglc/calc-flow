@@ -1,0 +1,16 @@
+{
+  "format_version": 1,
+  "kind": "absolute_bounded_mysql_committed_changes",
+  "baseline": null,
+  "case": "admit_single_table_transaction_at_its_xid",
+  "samples": 10,
+  "warmups": 1,
+  "verified_changes": 24,
+  "row_change_limit": 64,
+  "max_physical_payload_bytes": 262144,
+  "max_advertised_decoded_bytes": 65536,
+  "outer_wall_clock_budget_seconds": 120,
+  "worker_wall_clock_budget_seconds": 90,
+  "retained_measurement": "Inner event scan through typed changes and XID gate; end-to-end TLS and bounded expansion retained separately",
+  "build_outside_acquisition_budget": true
+}

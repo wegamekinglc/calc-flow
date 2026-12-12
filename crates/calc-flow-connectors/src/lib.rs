@@ -59,6 +59,14 @@ pub mod parquet;
 mod tls_test_support;
 
 #[cfg(feature = "file")]
+mod batch_csv;
+#[cfg(feature = "file")]
+mod batch_file;
+#[cfg(feature = "file")]
+mod batch_ipc;
+#[cfg(feature = "file")]
+mod batch_ndjson;
+#[cfg(feature = "file")]
 mod batch_parquet;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
@@ -168,6 +176,10 @@ fn file_connector_descriptor() -> ConnectorDescriptor {
         config_schema: JsonMap::from([
             ("path".to_string(), serde_json::json!("string")),
             ("format".to_string(), serde_json::json!("string")),
+            (
+                "parquet_row_group_replay".to_string(),
+                serde_json::json!("boolean"),
+            ),
             ("header".to_string(), serde_json::json!("boolean")),
             ("schema".to_string(), serde_json::json!("array")),
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
@@ -214,7 +226,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        FileSourceConfig::from_options(options).map(drop)
+        FileSource::from_options(options).map(drop)
     }
 
     async fn open(
@@ -222,8 +234,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = FileSourceConfig::from_options(options)?;
-        Ok(Box::new(FileSource::new(config)?))
+        Ok(Box::new(FileSource::from_options(options)?))
     }
 }
 
@@ -360,6 +371,9 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
     registry.register_format(FormatDescriptor {
         identity: FormatIdentity::new(parquet::IDENTITY, parquet::IDENTITY_VERSION)?,
     })?;
+    registry.register_format(FormatDescriptor {
+        identity: FormatIdentity::new(batch_ipc::IDENTITY, "1")?,
+    })?;
     registry.register_connector(
         file_connector_descriptor(),
         ConnectorFactories::both(
@@ -367,7 +381,7 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
             Arc::new(FileSinkFactory::new()),
         ),
     )?;
-    registry.register_finite_source(Arc::new(batch_parquet::ParquetSourceFactory::new()))?;
+    registry.register_finite_source(Arc::new(batch_file::FileBatchSourceFactory::new()))?;
     registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))
 }
 

@@ -52,7 +52,7 @@ if TYPE_CHECKING:
         NativeStreamSink,
         NativeStreamSource,
         ParquetSink,
-        ParquetSource,
+        _BatchFileSource,
     )
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
     from calc_flow.runtime import StreamingJob
@@ -948,7 +948,7 @@ class Program:
 
     def collect(
         self,
-        inputs: Mapping[str, TableData | NativeArray | ParquetSource],
+        inputs: Mapping[str, TableData | NativeArray | _BatchFileSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -958,9 +958,9 @@ class Program:
         """Execute a fresh plan and return Arrow tables by declaration name."""
         self._require_engine("sql")
         from calc_flow.compute import _collect, _require_blocking
-        from calc_flow.io import _has_parquet_source
+        from calc_flow.io import _has_file_source
 
-        if _has_parquet_source(inputs):
+        if _has_file_source(inputs):
             import asyncio
 
             _require_blocking("collect")
@@ -981,7 +981,7 @@ class Program:
 
     def collect_async(
         self,
-        inputs: Mapping[str, TableData | NativeArray | ParquetSource],
+        inputs: Mapping[str, TableData | NativeArray | _BatchFileSource],
         /,
         *,
         runtime: Runtime | None = None,
@@ -995,12 +995,12 @@ class Program:
         """
         self._require_engine("sql")
         from calc_flow.compute import _collect_async
-        from calc_flow.io import _collect_parquet_async, _has_parquet_source
+        from calc_flow.io import _collect_file_async, _has_file_source
 
-        if _has_parquet_source(inputs):
-            return _collect_parquet_async(
+        if _has_file_source(inputs):
+            return _collect_file_async(
                 self,
-                cast("Mapping[str, ParquetSource]", inputs),
+                cast("Mapping[str, _BatchFileSource]", inputs),
                 runtime,
                 options,
                 portability,
@@ -1015,7 +1015,7 @@ class Program:
 
     def write_async(  # noqa: PLR0913 — preserve independent execution keywords
         self,
-        sources: Mapping[str, ParquetSource],
+        sources: Mapping[str, _BatchFileSource],
         sinks: Mapping[str, ParquetSink],
         /,
         *,
@@ -1044,7 +1044,7 @@ class Program:
         mode: CompileMode | None = None,
         allowed_lateness_micros: int = 0,
         late_policy: LatePolicy = "error",
-        sources: Mapping[str, ParquetSource | NativeStreamSource] | None = None,
+        sources: Mapping[str, _BatchFileSource | NativeStreamSource] | None = None,
         sinks: Mapping[str, ParquetSink | NativeStreamSink] | None = None,
         checkpoint_directory: str | os.PathLike[str] | None = None,
     ) -> ProjectDocument:
@@ -1088,7 +1088,7 @@ def _connector_project_document(
     runtime: Runtime,
     mode: CompileMode,
     connectors: tuple[
-        Mapping[str, ParquetSource | NativeStreamSource] | None,
+        Mapping[str, _BatchFileSource | NativeStreamSource] | None,
         Mapping[str, ParquetSink | NativeStreamSink] | None,
     ],
     stream_options: tuple[str | os.PathLike[str] | None, int, LatePolicy],
@@ -1122,8 +1122,10 @@ def _connector_project_document(
     project, _ = _bound_document(
         program,
         runtime,
-        {} if sources is None else cast("Mapping[str, ParquetSource]", sources),
-        cast("Mapping[str, ParquetSink] | None", sinks),
+        {}
+        if sources is None
+        else dict(cast("Mapping[str, _BatchFileSource]", sources)),
+        None if sinks is None else dict(cast("Mapping[str, ParquetSink]", sinks)),
     )
     return project
 

@@ -1,0 +1,1152 @@
+{
+  "elapsed_wall_seconds": 10.119612169000902,
+  "environment": {
+    "binary": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/release/examples/batch_parquet_benchmark",
+    "dirty_paths": [
+      " M .github/workflows/benchmark-suite.yml",
+      " M CHANGELOG.md",
+      " M Cargo.lock",
+      " M benchmarks/connectors/batch_parquet/README.md",
+      " M benchmarks/connectors/batch_parquet/python_worker.py",
+      " M benchmarks/connectors/batch_parquet/run.py",
+      " M crates/calc-flow-connectors/Cargo.toml",
+      " M crates/calc-flow-connectors/examples/batch_parquet_benchmark.rs",
+      " M crates/calc-flow-connectors/src/batch_parquet.rs",
+      " M crates/calc-flow-connectors/src/batch_parquet/read.rs",
+      " M crates/calc-flow-connectors/src/batch_parquet/write.rs",
+      " M crates/calc-flow-connectors/src/lib.rs",
+      " M docs/benchmark-suite.md",
+      " M docs/table-engine/connectors/file.md",
+      " M python/calc_flow/io.py",
+      " M python/calc_flow/symbolic/program.py",
+      " M scripts/test_benchmark_workflow.py",
+      "?? benchmarks/connectors/batch_csv/",
+      "?? crates/calc-flow-connectors/src/batch_csv.rs",
+      "?? crates/calc-flow-connectors/src/batch_file.rs",
+      "?? crates/calc-flow-connectors/tests/finite_csv.rs",
+      "?? python/tests/test_batch_csv.py"
+    ],
+    "host": {
+      "machine": "x86_64",
+      "node": "chengli-i9",
+      "processor": "",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "system": "Linux",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026"
+    },
+    "numpy": "2.5.5",
+    "pyarrow": "24.0.0",
+    "python": "3.14.4",
+    "python_candidate": null,
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "sha256": {
+      "binary": "dc99895c29f74a02817037008359c71a554c97f4a975bc0550f496cad8987c6b",
+      "fixture": "3128cee80513362186a941568ea6ec66f790e8ccf49ca6f8f8d7ebf31ebc7e09",
+      "harness": "4b7eab3b962d1d6b3ff3c2760f5d4bb2485ff554752e5f4f44a48a762fdccf78",
+      "lockfile": "15a742944eef5c32690851a6ccdfcc6c9468b22b9a689561bb8d9fea4c57d69a",
+      "source_manifest": "7cca2f593cbb7f5c25c5c4b3c3b1219a2f1ac8df405a48dfdd0706f9a03347a3"
+    },
+    "workspace_checkout": "058ad1def4c6890f594eecca5db71242fd11fb1b"
+  },
+  "parameters": {
+    "absolute_python_samples": null,
+    "budget_seconds": 600,
+    "cache": "preloaded (same fixture, warmup before measured pairs)",
+    "compression": null,
+    "control": "same binary and writer, source pushdown disabled",
+    "engine_cpus": "22",
+    "expected_rows": 2048,
+    "fixture_bytes": 60057373,
+    "input_format": "csv",
+    "input_rows": 65536,
+    "observer_cpus": [
+      24
+    ],
+    "pairs_per_round": 10,
+    "payload_bytes_per_row": 896,
+    "per_invocation_seconds": 12,
+    "poll_interval_seconds": 0.002,
+    "rounds": 2,
+    "row_groups": null,
+    "rows_per_group": null,
+    "seed": 837,
+    "selection": {
+      "lower_inclusive": 32768,
+      "upper_exclusive": 40960
+    },
+    "verification": "Python CSV oracle and independent PyArrow schema and row readback",
+    "workload": "csv filter + projection + publication"
+  },
+  "recovery_probe": {
+    "fault_exit_code": 73,
+    "published_sha256": "523aaed5fdd52c99843c3ff0c521ca2605cf1e6310d11534e5cfa798e8bf3ad7",
+    "receipt": {
+      "binding": "output",
+      "bytes": 39440,
+      "compile_seconds": 0.002170384,
+      "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+      "operation_id": "batch-parquet-benchmark",
+      "read_chars": 67893,
+      "rows": 2048,
+      "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/recovery/published.parquet",
+      "write_seconds": 0.000791319
+    },
+    "source_unavailable_during_verification": true,
+    "verified_in_fresh_process": true
+  },
+  "rounds": [
+    [
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.16129947200533934,
+          "engine_cpu_seconds": 0.15,
+          "engine_peak_rss_bytes": 73609216,
+          "first_visible_seconds": 0.15926956699695438,
+          "launch_monotonic_seconds": 89335.372405359,
+          "published_bytes": 39440,
+          "published_sha256": "d9ee2e3206077ee7933fd3812e5a1583ec6ebe21e1f2b0d1b30252a8f940de5f",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002080654,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-0-baseline/published.parquet",
+            "write_seconds": 0.156587595
+          },
+          "rows_per_second": 12696.87975130016,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.14068892499199137,
+          "engine_cpu_seconds": 0.12000000000000001,
+          "engine_peak_rss_bytes": 70955008,
+          "first_visible_seconds": 0.1393054289947031,
+          "launch_monotonic_seconds": 89335.541934559,
+          "published_bytes": 39440,
+          "published_sha256": "b86938a6a6ec1640f8e068a247251e5b4420509cd738d6fa947b4f6ae0224979",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002611881,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-0-candidate/published.parquet",
+            "write_seconds": 0.135324044
+          },
+          "rows_per_second": 14556.938295722859,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.15546261599229183,
+          "engine_cpu_seconds": 0.13999999999999999,
+          "engine_peak_rss_bytes": 73240576,
+          "first_visible_seconds": 0.1520250609901268,
+          "launch_monotonic_seconds": 89335.863217534,
+          "published_bytes": 39440,
+          "published_sha256": "4404ddfd1f4732bfc9bfcd4f4b85b3ba7fa1ef5828f0be4a1bcd223c236a3675",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002024145,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-1-baseline/published.parquet",
+            "write_seconds": 0.150199437
+          },
+          "rows_per_second": 13173.585089431044,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.16562726501433644,
+          "engine_cpu_seconds": 0.14,
+          "engine_peak_rss_bytes": 70791168,
+          "first_visible_seconds": 0.16289567200874444,
+          "launch_monotonic_seconds": 89335.69013789,
+          "published_bytes": 39440,
+          "published_sha256": "15c305c2910b8cdb615cc53ec90afa15f5e15d10dcec1b9aa28ccae70b230959",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002254212,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-1-candidate/published.parquet",
+            "write_seconds": 0.159704377
+          },
+          "rows_per_second": 12365.113919032161,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.14960129599785432,
+          "engine_cpu_seconds": 0.12,
+          "engine_peak_rss_bytes": 72994816,
+          "first_visible_seconds": 0.14801410300424322,
+          "launch_monotonic_seconds": 89336.026582636,
+          "published_bytes": 39440,
+          "published_sha256": "33dcf457bd5043f98638f6aae6e2a4cfa3cd90186d74c35bdeba90435531f77d",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002012174,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-2-baseline/published.parquet",
+            "write_seconds": 0.144696834
+          },
+          "rows_per_second": 13689.720976945104,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.13622132599994075,
+          "engine_cpu_seconds": 0.12,
+          "engine_peak_rss_bytes": 71536640,
+          "first_visible_seconds": 0.1333667449944187,
+          "launch_monotonic_seconds": 89336.185366613,
+          "published_bytes": 39440,
+          "published_sha256": "9d4394b0132f09221ce81193c0bcbb6c7c28712aeab089783f10d1cdc81251ae",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002198953,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-2-candidate/published.parquet",
+            "write_seconds": 0.127119312
+          },
+          "rows_per_second": 15034.356661605914,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.18917394000163767,
+          "engine_cpu_seconds": 0.16999999999999998,
+          "engine_peak_rss_bytes": 73457664,
+          "first_visible_seconds": 0.18763334400136955,
+          "launch_monotonic_seconds": 89336.475021912,
+          "published_bytes": 39440,
+          "published_sha256": "263a6306c19b702b960ca86bf97b395dd1e66a759dd805eeeae2d2b22d6a8d21",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002282906,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-3-baseline/published.parquet",
+            "write_seconds": 0.1847753
+          },
+          "rows_per_second": 10826.015464827082,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.14252629000111483,
+          "engine_cpu_seconds": 0.12000000000000001,
+          "engine_peak_rss_bytes": 71266304,
+          "first_visible_seconds": 0.13987530900340062,
+          "launch_monotonic_seconds": 89336.326711635,
+          "published_bytes": 39440,
+          "published_sha256": "6f348f5dae390a7f4aca883d2934234d1145e8c16041c5e5c83950baa6fadaf3",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.003543195,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-3-candidate/published.parquet",
+            "write_seconds": 0.1339457
+          },
+          "rows_per_second": 14369.27881855327,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.1742001300008269,
+          "engine_cpu_seconds": 0.14,
+          "engine_peak_rss_bytes": 73146368,
+          "first_visible_seconds": 0.17120301599788945,
+          "launch_monotonic_seconds": 89336.674242796,
+          "published_bytes": 39440,
+          "published_sha256": "0ad7a950c919af789b5cb46b49f35325d02f59dac30259f64dbb90814d597e75",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00224579,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-4-baseline/published.parquet",
+            "write_seconds": 0.166315785
+          },
+          "rows_per_second": 11756.592833715327,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.1765109050029423,
+          "engine_cpu_seconds": 0.16,
+          "engine_peak_rss_bytes": 71020544,
+          "first_visible_seconds": 0.17468534600629937,
+          "launch_monotonic_seconds": 89336.854162758,
+          "published_bytes": 39440,
+          "published_sha256": "497d8ca79bee195d24c19c475593ea2c441e3c6fae5d359585b7a0e80b8c09b0",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.003076105,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-4-candidate/published.parquet",
+            "write_seconds": 0.166429727
+          },
+          "rows_per_second": 11602.68256494329,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.19817031899583526,
+          "engine_cpu_seconds": 0.17,
+          "engine_peak_rss_bytes": 73592832,
+          "first_visible_seconds": 0.19484840700170025,
+          "launch_monotonic_seconds": 89337.202193815,
+          "published_bytes": 39440,
+          "published_sha256": "99dc22693dd0397a66cd41ae348780f9b894639ab77aec1c96f1187a63c40a0b",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002880215,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-5-baseline/published.parquet",
+            "write_seconds": 0.192478963
+          },
+          "rows_per_second": 10334.544599703857,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.15898283100978006,
+          "engine_cpu_seconds": 0.14,
+          "engine_peak_rss_bytes": 71102464,
+          "first_visible_seconds": 0.15652535700064618,
+          "launch_monotonic_seconds": 89337.038103209,
+          "published_bytes": 39440,
+          "published_sha256": "5a827db709b612305c60b8653d6d0174cd2d757d5eb22c5f1682c74eaa7e7e0a",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00298054,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-5-candidate/published.parquet",
+            "write_seconds": 0.152402669
+          },
+          "rows_per_second": 12881.89414537482,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.20671562700590584,
+          "engine_cpu_seconds": 0.15000000000000002,
+          "engine_peak_rss_bytes": 73134080,
+          "first_visible_seconds": 0.2049155709974002,
+          "launch_monotonic_seconds": 89337.407825858,
+          "published_bytes": 39440,
+          "published_sha256": "274396c2cd9e5bec01d19d5753419a7de84e8de396fffeead075610c297e1a7a",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002207818,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-6-baseline/published.parquet",
+            "write_seconds": 0.202038964
+          },
+          "rows_per_second": 9907.330324579132,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.15305544500006363,
+          "engine_cpu_seconds": 0.12,
+          "engine_peak_rss_bytes": 71151616,
+          "first_visible_seconds": 0.15146941000421066,
+          "launch_monotonic_seconds": 89337.622697937,
+          "published_bytes": 39440,
+          "published_sha256": "5527a84bdf34cce4a05e771e5ef0bb545655cc82a3aaf6e88796d3becfe1f1cb",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002526649,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-6-candidate/published.parquet",
+            "write_seconds": 0.148159688
+          },
+          "rows_per_second": 13380.771915688127,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.17077726099523716,
+          "engine_cpu_seconds": 0.13,
+          "engine_peak_rss_bytes": 73236480,
+          "first_visible_seconds": 0.16638055500516202,
+          "launch_monotonic_seconds": 89337.999868792,
+          "published_bytes": 39440,
+          "published_sha256": "aed73db2ecb74562b38e752149bde1b037e93c606844523eafa8f218e1badabb",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002325345,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-7-baseline/published.parquet",
+            "write_seconds": 0.160466222
+          },
+          "rows_per_second": 11992.228872069316,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.21162292499502655,
+          "engine_cpu_seconds": 0.18,
+          "engine_peak_rss_bytes": 71294976,
+          "first_visible_seconds": 0.20822985599806998,
+          "launch_monotonic_seconds": 89337.783036415,
+          "published_bytes": 39440,
+          "published_sha256": "919fbbaf7a76512d2c62cb82caa4ea86414353cd4784d451361be40e4913b9fd",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.004483592,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-7-candidate/published.parquet",
+            "write_seconds": 0.197548958
+          },
+          "rows_per_second": 9677.590459767678,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.15628648399433587,
+          "engine_cpu_seconds": 0.11,
+          "engine_peak_rss_bytes": 73310208,
+          "first_visible_seconds": 0.14752465099445544,
+          "launch_monotonic_seconds": 89338.176657669,
+          "published_bytes": 39440,
+          "published_sha256": "2b8a41809ab48fcda45c04cc6cfe9aab1b918344b486188ec6c04a5ee8dc3949",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002218876,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-8-baseline/published.parquet",
+            "write_seconds": 0.142547963
+          },
+          "rows_per_second": 13104.140215184721,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.1500030799943488,
+          "engine_cpu_seconds": 0.13,
+          "engine_peak_rss_bytes": 71368704,
+          "first_visible_seconds": 0.1482600659946911,
+          "launch_monotonic_seconds": 89338.335371349,
+          "published_bytes": 39440,
+          "published_sha256": "76cb1bb49fb5307ac5e8128452cdbfdbc32c377e257667c692d3ab6c710bc587",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002037222,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-8-candidate/published.parquet",
+            "write_seconds": 0.146041129
+          },
+          "rows_per_second": 13653.052991159622,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.20853622899448965,
+          "engine_cpu_seconds": 0.18,
+          "engine_peak_rss_bytes": 72896512,
+          "first_visible_seconds": 0.206952773994999,
+          "launch_monotonic_seconds": 89338.658239312,
+          "published_bytes": 39440,
+          "published_sha256": "1ee1801f8e47c9e3c5fcf803f592da8ca0985fd931c47fff56d700e768d7121e",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002720625,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-9-baseline/published.parquet",
+            "write_seconds": 0.198618715
+          },
+          "rows_per_second": 9820.835496426456,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.15795702699688263,
+          "engine_cpu_seconds": 0.13,
+          "engine_peak_rss_bytes": 71409664,
+          "first_visible_seconds": 0.1555329900002107,
+          "launch_monotonic_seconds": 89338.492889712,
+          "published_bytes": 39440,
+          "published_sha256": "49fb3b61daba9824bd9b16e38d315895c846e6dddb3e11c3cc13fcfdeaa4d7e5",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002054522,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-0-pair-9-candidate/published.parquet",
+            "write_seconds": 0.152441546
+          },
+          "rows_per_second": 12965.551700592709,
+          "verified_ordered_rows": 2048
+        }
+      }
+    ],
+    [
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.1697712210007012,
+          "engine_cpu_seconds": 0.14,
+          "engine_peak_rss_bytes": 73453568,
+          "first_visible_seconds": 0.1682904469926143,
+          "launch_monotonic_seconds": 89339.107779115,
+          "published_bytes": 39440,
+          "published_sha256": "10798cf3fe3576231e8b8d48a4855e0250b155f49ecb169633a06c9d0f9a00f4",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002466225,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-0-baseline/published.parquet",
+            "write_seconds": 0.163280256
+          },
+          "rows_per_second": 12063.293106618708,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.22544716199627146,
+          "engine_cpu_seconds": 0.15,
+          "engine_peak_rss_bytes": 71000064,
+          "first_visible_seconds": 0.22257437399821356,
+          "launch_monotonic_seconds": 89338.874836765,
+          "published_bytes": 39440,
+          "published_sha256": "f7dcf2de7449bf6db54750b2d2099f7840a85a1c43612a565d6c58efec217f52",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.003394242,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-0-candidate/published.parquet",
+            "write_seconds": 0.214687596
+          },
+          "rows_per_second": 9084.168467083524,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.17168736399617046,
+          "engine_cpu_seconds": 0.14,
+          "engine_peak_rss_bytes": 73842688,
+          "first_visible_seconds": 0.16966938800760545,
+          "launch_monotonic_seconds": 89339.28488522,
+          "published_bytes": 39440,
+          "published_sha256": "6d268c519eda526db4c99fc154205480405eac103d070ccb36b1baa024e39b01",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.003083848,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-1-baseline/published.parquet",
+            "write_seconds": 0.163747146
+          },
+          "rows_per_second": 11928.658885144752,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.17007975500018802,
+          "engine_cpu_seconds": 0.13,
+          "engine_peak_rss_bytes": 71041024,
+          "first_visible_seconds": 0.16613617801340297,
+          "launch_monotonic_seconds": 89339.46684144,
+          "published_bytes": 39440,
+          "published_sha256": "347b4db1bd46915c66178c0faa6754c1b4a56a47583ba6ab1e08bb339716522d",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002638781,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-1-candidate/published.parquet",
+            "write_seconds": 0.160180147
+          },
+          "rows_per_second": 12041.409631603337,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.147557070988114,
+          "engine_cpu_seconds": 0.12,
+          "engine_peak_rss_bytes": 73945088,
+          "first_visible_seconds": 0.14470243899268098,
+          "launch_monotonic_seconds": 89339.824328322,
+          "published_bytes": 39440,
+          "published_sha256": "5798ef99a7119919eabcc0046da55ba3e0db68530aa6db85da9c64b198f26aa4",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002100593,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-2-baseline/published.parquet",
+            "write_seconds": 0.139984821
+          },
+          "rows_per_second": 13879.375527621922,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.17344868599320762,
+          "engine_cpu_seconds": 0.13999999999999999,
+          "engine_peak_rss_bytes": 71684096,
+          "first_visible_seconds": 0.1720182169956388,
+          "launch_monotonic_seconds": 89339.641395878,
+          "published_bytes": 39440,
+          "published_sha256": "030d5db7d11ef39e3b52062833afa53b9c4acee3d5cf246238c53d2b34c4408f",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002100335,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-2-candidate/published.parquet",
+            "write_seconds": 0.170227518
+          },
+          "rows_per_second": 11807.526752207285,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.26606179199006874,
+          "engine_cpu_seconds": 0.16,
+          "engine_peak_rss_bytes": 73490432,
+          "first_visible_seconds": 0.26322806799726095,
+          "launch_monotonic_seconds": 89339.977335582,
+          "published_bytes": 39440,
+          "published_sha256": "24810194ca69a6d895060005c1b09b7cb62530f3152b37e525fb807c6855aebc",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.003096455,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-3-baseline/published.parquet",
+            "write_seconds": 0.257566155
+          },
+          "rows_per_second": 7697.459994843774,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.15726624900707975,
+          "engine_cpu_seconds": 0.12,
+          "engine_peak_rss_bytes": 70897664,
+          "first_visible_seconds": 0.15575641300529242,
+          "launch_monotonic_seconds": 89340.251772747,
+          "published_bytes": 39440,
+          "published_sha256": "c4e8ff345baf12b8b2f9d889591ad7f835d10e9dd0c5db91392f1ef25e2e2cae",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002865646,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-3-candidate/published.parquet",
+            "write_seconds": 0.151941775
+          },
+          "rows_per_second": 13022.50173149233,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.16969216099823825,
+          "engine_cpu_seconds": 0.13999999999999999,
+          "engine_peak_rss_bytes": 73338880,
+          "first_visible_seconds": 0.16815698699792847,
+          "launch_monotonic_seconds": 89340.575048253,
+          "published_bytes": 39440,
+          "published_sha256": "3c5d9920c21a8b9abdfbbd71379d0f7cb3396cb0b0a5dba7e740509d89b60de6",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002077791,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-4-baseline/published.parquet",
+            "write_seconds": 0.16302661
+          },
+          "rows_per_second": 12068.913425065419,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.14919988399196882,
+          "engine_cpu_seconds": 0.13,
+          "engine_peak_rss_bytes": 71000064,
+          "first_visible_seconds": 0.14746075299626682,
+          "launch_monotonic_seconds": 89340.41853962,
+          "published_bytes": 39440,
+          "published_sha256": "23c91aabf6b891ce1a3ea67915996b497625862da6f148dd5fae5765db093f30",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002070497,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-4-candidate/published.parquet",
+            "write_seconds": 0.143729315
+          },
+          "rows_per_second": 13726.552227817017,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.1626412580080796,
+          "engine_cpu_seconds": 0.13999999999999999,
+          "engine_peak_rss_bytes": 72708096,
+          "first_visible_seconds": 0.1587094300048193,
+          "launch_monotonic_seconds": 89340.750096063,
+          "published_bytes": 39440,
+          "published_sha256": "a8fcbe389966905ce191199c8788eae2c5ad78036be2e622d1c7c5d122773e5b",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.00248885,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-5-baseline/published.parquet",
+            "write_seconds": 0.15820208
+          },
+          "rows_per_second": 12592.130834958622,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.1782839819934452,
+          "engine_cpu_seconds": 0.15000000000000002,
+          "engine_peak_rss_bytes": 71266304,
+          "first_visible_seconds": 0.17586656699131709,
+          "launch_monotonic_seconds": 89340.922327128,
+          "published_bytes": 39440,
+          "published_sha256": "26ed052d9d24f9f5f184d07033340b6c7e89137acec6c90d17b3146545d2d0c0",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002196317,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-5-candidate/published.parquet",
+            "write_seconds": 0.172290935
+          },
+          "rows_per_second": 11487.291102098543,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.2554145729955053,
+          "engine_cpu_seconds": 0.13999999999999999,
+          "engine_peak_rss_bytes": 73240576,
+          "first_visible_seconds": 0.2537628290010616,
+          "launch_monotonic_seconds": 89341.277818203,
+          "published_bytes": 39440,
+          "published_sha256": "163a3cb4dc79c81e244585e874bdc4812652df5f6b61a20fc70b7189d2f5deb2",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002093077,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-6-baseline/published.parquet",
+            "write_seconds": 0.249715132
+          },
+          "rows_per_second": 8018.336526303219,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.16416015500726644,
+          "engine_cpu_seconds": 0.13,
+          "engine_peak_rss_bytes": 71266304,
+          "first_visible_seconds": 0.16049457900226116,
+          "launch_monotonic_seconds": 89341.108366823,
+          "published_bytes": 39440,
+          "published_sha256": "cdfebf04eafd4f9a721555e2868a0e1dc08f37bd025b894acd097028c1364a53",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002679859,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-6-candidate/published.parquet",
+            "write_seconds": 0.15565677
+          },
+          "rows_per_second": 12475.6217482211,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.20399300499411765,
+          "engine_cpu_seconds": 0.18000000000000002,
+          "engine_peak_rss_bytes": 73199616,
+          "first_visible_seconds": 0.20246279198909178,
+          "launch_monotonic_seconds": 89341.540946883,
+          "published_bytes": 39440,
+          "published_sha256": "dfc58f5a22100243ec434118195ffc4197980f232b1f764d4b71e2696a7f6a1a",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002601214,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-7-baseline/published.parquet",
+            "write_seconds": 0.199139278
+          },
+          "rows_per_second": 10039.559935200014,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.16050700200139545,
+          "engine_cpu_seconds": 0.13999999999999999,
+          "engine_peak_rss_bytes": 71049216,
+          "first_visible_seconds": 0.15894858799583744,
+          "launch_monotonic_seconds": 89341.754799214,
+          "published_bytes": 39440,
+          "published_sha256": "5fbe94cb8f7655ff1534e147639644aea60a29906aefbb299842c379281881bc",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002306285,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-7-candidate/published.parquet",
+            "write_seconds": 0.144479249
+          },
+          "rows_per_second": 12759.567959422697,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.17955221999727655,
+          "engine_cpu_seconds": 0.16,
+          "engine_peak_rss_bytes": 73633792,
+          "first_visible_seconds": 0.17677664800430648,
+          "launch_monotonic_seconds": 89342.073942912,
+          "published_bytes": 39440,
+          "published_sha256": "b8ae739898ce930173f953ed852333d0a55f16dfa59c0451424b18045710ae2a",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002314198,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-8-baseline/published.parquet",
+            "write_seconds": 0.171374153
+          },
+          "rows_per_second": 11406.152483277923,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.14303703600307927,
+          "engine_cpu_seconds": 0.12,
+          "engine_peak_rss_bytes": 71311360,
+          "first_visible_seconds": 0.1411226229975,
+          "launch_monotonic_seconds": 89341.923342945,
+          "published_bytes": 39440,
+          "published_sha256": "44f3b5622832da1f4f901fb13d5a1ff7c9e8c2c4bf29489ff18750b482fe37a8",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002160167,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-8-candidate/published.parquet",
+            "write_seconds": 0.137291598
+          },
+          "rows_per_second": 14317.970067248256,
+          "verified_ordered_rows": 2048
+        }
+      },
+      {
+        "baseline": {
+          "arm": "baseline",
+          "drain_seconds": 0.17900879400258418,
+          "engine_cpu_seconds": 0.15000000000000002,
+          "engine_peak_rss_bytes": 73793536,
+          "first_visible_seconds": 0.17511852900497615,
+          "launch_monotonic_seconds": 89342.259360582,
+          "published_bytes": 39440,
+          "published_sha256": "59c3dad2060d06869a014338fd4d7f395c02c925218f9feb5fe8b0bb042ee85f",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002297629,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-9-baseline/published.parquet",
+            "write_seconds": 0.166832726
+          },
+          "rows_per_second": 11440.77871375657,
+          "verified_ordered_rows": 2048
+        },
+        "candidate": {
+          "arm": "candidate",
+          "drain_seconds": 0.15311401200597174,
+          "engine_cpu_seconds": 0.13,
+          "engine_peak_rss_bytes": 71286784,
+          "first_visible_seconds": 0.1486958500026958,
+          "launch_monotonic_seconds": 89342.446044535,
+          "published_bytes": 39440,
+          "published_sha256": "d79b13fb92de2fa51b3e9016704a898b09951f80fbe8b2ea17a2d73451bb0217",
+          "receipt": {
+            "binding": "output",
+            "bytes": 39440,
+            "compile_seconds": 0.002163575,
+            "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+            "operation_id": "batch-parquet-benchmark",
+            "read_chars": 60057544,
+            "rows": 2048,
+            "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/round-1-pair-9-candidate/published.parquet",
+            "write_seconds": 0.143717401
+          },
+          "rows_per_second": 13375.653692100524,
+          "verified_ordered_rows": 2048
+        }
+      }
+    ]
+  ],
+  "status": "complete",
+  "summary": {
+    "medians": {
+      "baseline": {
+        "drain_seconds": 0.17294374699849868,
+        "engine_cpu_seconds": 0.14,
+        "engine_peak_rss_bytes": 73324544.0,
+        "first_visible_seconds": 0.17043620200274745,
+        "rows_per_second": 11842.62585943004,
+        "worker_compile_seconds": 0.0022902675,
+        "worker_read_chars": 60057544.0,
+        "worker_write_seconds": 0.1650314655
+      },
+      "candidate": {
+        "drain_seconds": 0.15846992900333134,
+        "engine_cpu_seconds": 0.13,
+        "engine_peak_rss_bytes": 71208960.0,
+        "first_visible_seconds": 0.1561408850029693,
+        "rows_per_second": 12923.722922983765,
+        "worker_compile_seconds": 0.0024164670000000003,
+        "worker_read_chars": 60057544.0,
+        "worker_write_seconds": 0.152172222
+      }
+    },
+    "paired_round_intervals": [
+      {
+        "coverage": 0.978515625,
+        "high": 6.538323671684898,
+        "low": -24.658602553881902,
+        "median": -10.860783520222933
+      },
+      {
+        "coverage": 0.978515625,
+        "high": 17.546848030874273,
+        "low": -35.72796059285338,
+        "median": -13.270898138069697
+      }
+    ],
+    "verdict": "inconclusive",
+    "worker_requested_bytes_reduced": false
+  },
+  "warmup": [
+    {
+      "arm": "baseline",
+      "drain_seconds": 0.1619117129885126,
+      "engine_cpu_seconds": 0.13,
+      "engine_peak_rss_bytes": 73224192,
+      "first_visible_seconds": 0.1584233879984822,
+      "launch_monotonic_seconds": 89335.049280595,
+      "published_bytes": 39440,
+      "published_sha256": "d0d75caccf3a81af7cce71bdd19395bf7eedeee0e635faaec5308ba41e9557b1",
+      "receipt": {
+        "binding": "output",
+        "bytes": 39440,
+        "compile_seconds": 0.002141101,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60057544,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/warmup-baseline/published.parquet",
+        "write_seconds": 0.15632049
+      },
+      "rows_per_second": 12648.868708746864,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "candidate",
+      "drain_seconds": 0.14587563500390388,
+      "engine_cpu_seconds": 0.11,
+      "engine_peak_rss_bytes": 71262208,
+      "first_visible_seconds": 0.14441522699780762,
+      "launch_monotonic_seconds": 89335.219441521,
+      "published_bytes": 39440,
+      "published_sha256": "2fae609e1e9af3eb714a8341599615ca3671553b413243ec23b0f7b3255439d9",
+      "receipt": {
+        "binding": "output",
+        "bytes": 39440,
+        "compile_seconds": 0.001963328,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60057544,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-csv/calc-flow/target/batch-csv-evidence/native/warmup-candidate/published.parquet",
+        "write_seconds": 0.140669347
+      },
+      "rows_per_second": 14039.356195057468,
+      "verified_ordered_rows": 2048
+    }
+  ]
+}

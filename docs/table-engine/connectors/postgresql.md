@@ -12,6 +12,28 @@ Use [the source example](#python-source-example) to read into Parquet, or
 [the sink example](#python-sink-example) to write from Parquet. Both use
 `pipe(order_totals)` with overloaded Python expressions.
 
+## Finite batch snapshots
+
+Use the `postgresql` connector in a batch project's `sources` with an exact
+Arrow `schema`, a lowercase `table` name and the `url` secret reference.
+Omit `format` and use `mode: "snapshot"` or omit `mode`. The finite plan owns
+one read-only, repeatable-read transaction and fetches projected columns
+through a server cursor. Concurrent row commits after the snapshot begins
+are outside the result. The reader preserves the order emitted by PostgreSQL,
+which may vary between snapshots. The table remains protected against schema-rewriting
+operations for the lifetime of the transaction.
+
+Use `collect` or `collect_async` on the compiled finite connector plan. Each run
+opens a fresh snapshot without a durable replay identity. The local atomic
+Parquet publisher requires a local file snapshot identity. Use the streaming
+PostgreSQL connector for incremental polling and logical change capture.
+
+`max_batch_rows` defaults to 8,192 and accepts 1 through 65,536. The source
+checks both retained PostgreSQL row data and decoded Arrow output against
+`max_batch_bytes`, which defaults to 8 MiB and accepts up to 256 MiB.
+An individual wire message can arrive before its size can be checked.
+The plan's separate row and memory budgets bound collection.
+
 ## Python source example
 
 Run [17_postgresql_source.py](../../../examples/17_postgresql_source.py).
