@@ -1,4 +1,4 @@
-use super::{FileFormat, FileSource, FileSourceConfig};
+use super::{FileFormat, FileSource, FileSourceConfig, grouped};
 use async_trait::async_trait;
 use calc_flow::{
     Cursor, Result, SourceCapabilities, SourceEvent, SourceHistoryContext, SourceHistoryLimits,
@@ -17,11 +17,16 @@ const CONTRACT: &str = "file_frozen_v1";
 struct ReplayFactory {
     config: FileSourceConfig,
     limits: SourceHistoryLimits,
+    parquet_row_group_replay: bool,
 }
 
 impl SourceHistoryReplayFactory for ReplayFactory {
     fn create(&self, history: SourceHistoryContext) -> Result<Box<dyn StreamSource>> {
-        let mut source = FrozenFileSource::with_limits(self.config.clone(), self.limits)?;
+        let mut source = FrozenFileSource::construct(
+            self.config.clone(),
+            self.limits,
+            self.parquet_row_group_replay,
+        )?;
         let manifest =
             history
                 .manifest()
@@ -57,9 +62,29 @@ impl FrozenFileSource {
     /// # Errors
     /// Returns a configuration error for invalid history or decode limits.
     pub fn with_limits(config: FileSourceConfig, limits: SourceHistoryLimits) -> Result<Self> {
+        Self::construct(config, limits, false)
+    }
+
+    /// Constructs an archived Parquet source that can seek inside row groups.
+    ///
+    /// # Errors
+    /// Returns a configuration error for a non-Parquet format, invalid
+    /// history or decode limits, or an invalid schema.
+    pub fn with_parquet_row_group_replay(
+        config: FileSourceConfig,
+        limits: SourceHistoryLimits,
+    ) -> Result<Self> {
+        Self::construct(config, limits, true)
+    }
+
+    fn construct(
+        config: FileSourceConfig,
+        limits: SourceHistoryLimits,
+        parquet_row_group_replay: bool,
+    ) -> Result<Self> {
         SourceHistorySpec::new(CONTRACT, limits)?;
         Ok(Self {
-            inner: FileSource::new(config)?,
+            inner: FileSource::with_replay_mode(config, parquet_row_group_replay)?,
             limits,
         })
     }
@@ -68,6 +93,9 @@ impl FrozenFileSource {
         let (format, header) = match self.inner.config.format {
             FileFormat::Csv { header } => ("csv", header),
             FileFormat::JsonLines => ("json", false),
+            FileFormat::Parquet if self.inner.parquet_row_group_replay => {
+                ("parquet_row_groups", false)
+            }
             FileFormat::Parquet => ("parquet", false),
         };
         json!({
@@ -104,6 +132,19 @@ impl FrozenFileSource {
     }
 
     fn validate_history_configuration(&self, history: &SourceHistoryManifestEntry) -> Result<()> {
+        if self.inner.parquet_row_group_replay
+            && history
+                .inline_metadata
+                .get("configuration")
+                .and_then(|value| value.get("format"))
+                == Some(&json!("parquet"))
+        {
+            return Err(FileSource::fail(
+                "open",
+                &self.inner.config.path,
+                grouped::LEGACY_MIGRATION,
+            ));
+        }
         if history.contract != CONTRACT
             || history.format_version != calc_flow::SOURCE_HISTORY_FORMAT_VERSION
             || history.inline_metadata.len() != 2
@@ -179,6 +220,7 @@ impl StreamSource for FrozenFileSource {
         Some(Arc::new(ReplayFactory {
             config: self.inner.config.clone(),
             limits: self.limits,
+            parquet_row_group_replay: self.inner.parquet_row_group_replay,
         }))
     }
 
