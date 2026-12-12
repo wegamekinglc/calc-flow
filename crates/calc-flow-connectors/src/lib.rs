@@ -168,6 +168,10 @@ fn file_connector_descriptor() -> ConnectorDescriptor {
         config_schema: JsonMap::from([
             ("path".to_string(), serde_json::json!("string")),
             ("format".to_string(), serde_json::json!("string")),
+            (
+                "parquet_row_group_replay".to_string(),
+                serde_json::json!("boolean"),
+            ),
             ("header".to_string(), serde_json::json!("boolean")),
             ("schema".to_string(), serde_json::json!("array")),
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
@@ -214,7 +218,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        FileSourceConfig::from_options(options).map(drop)
+        FileSource::from_options(options).map(drop)
     }
 
     async fn open(
@@ -222,8 +226,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = FileSourceConfig::from_options(options)?;
-        Ok(Box::new(FileSource::new(config)?))
+        Ok(Box::new(FileSource::from_options(options)?))
     }
 }
 
