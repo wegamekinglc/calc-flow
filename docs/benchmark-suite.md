@@ -99,6 +99,13 @@ The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
 
+The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
+case runs in a separate job on the same twice-daily schedule against a pinned
+loopback S3 service. It validates overwrite and deletion semantics before
+measuring. An external HTTP observer records version IDs, byte ranges, and
+response sizes. PyArrow checks each projected result against the original
+object fixture.
+
 The 10M-row engine and Rust shards each have a 360-minute job budget. Other
 measurement shards have 180 minutes. These budgets include dependency setup,
 measurements and artifact retention. The Rust budget covers cold builds and

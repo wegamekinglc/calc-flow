@@ -1,0 +1,70 @@
+{
+  "format_version": 3,
+  "id": "batch-s3-projection",
+  "name": "batch-s3-projection",
+  "runtime": {
+    "mode": "batch",
+    "options": {
+      "max_rows": 65536,
+      "timeout_seconds": 15
+    }
+  },
+  "graph": {
+    "name": "batch-s3-projection",
+    "nodes": [
+      {
+        "id": "selected",
+        "operator": {
+          "kind": "expression",
+          "select": [
+            "id"
+          ]
+        }
+      }
+    ]
+  },
+  "sources": [
+    {
+      "binding": "input",
+      "connector": {
+        "provider": "calc-flow-connectors",
+        "name": "s3",
+        "version": "1.0.0"
+      },
+      "format": {
+        "name": "parquet",
+        "version": "1"
+      },
+      "schema": [
+        {
+          "name": "id",
+          "data_type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "payload",
+          "data_type": "string",
+          "nullable": false
+        }
+      ],
+      "options": {
+        "bucket": "calc-flow-test-117041f128fb41df",
+        "key": "parquet/records.parquet",
+        "version_id": "cddef0fa-169b-4ea0-8899-f61309dba2af",
+        "endpoint": "http://127.0.0.1:44973",
+        "max_batch_rows": 2048,
+        "max_batch_bytes": 16777216
+      },
+      "secrets": {
+        "access_key_id": {
+          "resolver": "environment",
+          "key": "S3_TEST_ACCESS_KEY_ID"
+        },
+        "secret_access_key": {
+          "resolver": "environment",
+          "key": "S3_TEST_SECRET_ACCESS_KEY"
+        }
+      }
+    }
+  ]
+}

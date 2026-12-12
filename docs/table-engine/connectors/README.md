@@ -19,7 +19,11 @@ limits.
 | [HTTP](http.md)                    | `connector-http`           | [20_http_source.py](../../../examples/20_http_source.py)                     | Source-only connector                                                   |
 | [WebSocket](websocket.md)          | `connector-websocket`      | [21_websocket_source.py](../../../examples/21_websocket_source.py)           | Source-only connector                                                   |
 
-Every supported connector direction has a standalone Python example. Each
+For finite queries from a single pinned object version, see the
+[S3 Parquet batch source](s3.md). It uses the optional `connector-s3`
+Python build feature and accepts a data-only project binding.
+
+The streaming connectors above have standalone Python examples. Each
 builds an order-total pipeline with Python expressions, exports it to a
 stream project, and connects native transports to that graph. All examples
 filter out nonpositive quantities and project `id` and `total`.
