@@ -1,0 +1,29 @@
+{
+  "binding": "output",
+  "connector": {
+    "provider": "calc-flow-connectors",
+    "name": "s3",
+    "version": "1.0.0"
+  },
+  "format": {
+    "name": "parquet",
+    "version": "1"
+  },
+  "options": {
+    "bucket": "calc-flow-multi-7aa8cf79492f4e23",
+    "endpoint": "http://127.0.0.1:44867",
+    "prefix": "run-0-0-direct",
+    "lineage": "manifest-benchmark"
+  },
+  "secrets": {
+    "access_key_id": {
+      "resolver": "environment",
+      "key": "S3_TEST_ACCESS_KEY_ID"
+    },
+    "secret_access_key": {
+      "resolver": "environment",
+      "key": "S3_TEST_SECRET_ACCESS_KEY"
+    }
+  },
+  "delivery": "exactly_once"
+}

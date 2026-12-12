@@ -9,6 +9,15 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Add opt-in [multipart staging](docs/table-engine/connectors/s3.md#opt-in-multipart-staging)
+  to the S3 Parquet transactional sink.
+
+- 2026-12-12: Publish [S3 Parquet stream epochs](docs/table-engine/connectors/s3.md#transactional-parquet-output)
+  through conditional manifests that name immutable part versions.
+
+- 2026-12-12: Resume [S3 Parquet streams](docs/table-engine/connectors/s3.md)
+  at a checkpointed row group and offset using the pinned object version.
+
 - 2026-12-12: Add optional finite [S3 Parquet reads](docs/table-engine/connectors/s3.md)
   pinned to an immutable object version. The native reader projects columns
   through bounded byte ranges and supports data-only batch projects from

@@ -5,7 +5,7 @@ use calc_flow::{
     JsonMap, ProjectSourceBinding, Result, SecretReference, SecretResolver, SecretResolverKind,
 };
 use object_store::RetryConfig;
-use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path;
 use url::{Host, Url};
 
@@ -36,9 +36,13 @@ pub(super) struct Options {
 }
 
 pub(super) struct Locator {
-    bucket: String,
+    origin: Origin,
     pub(super) key: Path,
     pub(super) version: String,
+}
+
+pub(super) struct Origin {
+    bucket: String,
     region: String,
     endpoint: Option<Url>,
 }
@@ -73,14 +77,14 @@ fn validate_options(binding: &ProjectSourceBinding) -> Result<()> {
         .as_ref()
         .is_some_and(|format| format.name == "parquet" && format.version == "1")
     {
-        return Err(invalid("format", "finite S3 bindings require parquet/1"));
+        return Err(invalid("format", "S3 bindings require parquet/1"));
     }
     let fields = &binding.options;
     if let Some(name) = fields
         .keys()
         .find(|name| !OPTIONS.iter().any(|(allowed, _)| name == allowed))
     {
-        return Err(invalid(name, "unsupported finite S3 option"));
+        return Err(invalid(name, "unsupported S3 option"));
     }
     Ok(())
 }
@@ -89,7 +93,7 @@ fn validate_schema(binding: &ProjectSourceBinding) -> Result<()> {
     if binding.schema.is_empty() {
         return Err(invalid(
             "schema",
-            "finite S3 Parquet requires a declared input schema",
+            "S3 Parquet requires a declared input schema",
         ));
     }
     let unique = binding
@@ -105,17 +109,15 @@ fn validate_schema(binding: &ProjectSourceBinding) -> Result<()> {
 
 impl Locator {
     fn parse(options: &JsonMap) -> Result<Self> {
-        let endpoint = options
-            .get("endpoint")
-            .map(|_| endpoint(options))
-            .transpose()?;
         Ok(Self {
-            bucket: bucket(options)?.into(),
+            origin: Origin::parse(options)?,
             key: key(options)?,
             version: version(options)?.into(),
-            endpoint,
-            region: region(options)?.into(),
         })
+    }
+
+    pub(super) fn origin(&self) -> (&str, &str, Option<&str>) {
+        self.origin.identity()
     }
 
     pub(super) fn client(
@@ -123,6 +125,49 @@ impl Locator {
         binding: &ProjectSourceBinding,
         secrets: &dyn SecretResolver,
     ) -> Result<AmazonS3> {
+        self.origin
+            .client(secrets, binding.secrets.contains_key(SESSION_TOKEN))
+    }
+}
+
+impl Origin {
+    pub(super) fn parse(options: &JsonMap) -> Result<Self> {
+        let endpoint = options
+            .get("endpoint")
+            .map(|_| endpoint(options))
+            .transpose()?;
+        Ok(Self {
+            bucket: bucket(options)?.into(),
+            endpoint,
+            region: region(options)?.into(),
+        })
+    }
+
+    pub(super) fn identity(&self) -> (&str, &str, Option<&str>) {
+        (
+            &self.bucket,
+            &self.region,
+            self.endpoint.as_ref().map(Url::as_str),
+        )
+    }
+
+    pub(super) fn client(
+        &self,
+        secrets: &dyn SecretResolver,
+        session_token: bool,
+    ) -> Result<AmazonS3> {
+        let (builder, transport) = self.builder(secrets, session_token)?;
+        builder
+            .with_http_connector(transport)
+            .build()
+            .map_err(|_| failure("open", "could not configure the S3 client"))
+    }
+
+    pub(super) fn builder(
+        &self,
+        secrets: &dyn SecretResolver,
+        session_token: bool,
+    ) -> Result<(AmazonS3Builder, PinnedHttp)> {
         let [access, secret] = REQUIRED_SECRETS;
         let allow_http = self
             .endpoint
@@ -138,17 +183,15 @@ impl Locator {
                 max_retries: 0,
                 ..RetryConfig::default()
             })
-            .with_http_connector(PinnedHttp::new(allow_http)?)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_allow_http(allow_http);
-        if binding.secrets.contains_key(SESSION_TOKEN) {
+        if session_token {
             builder = builder.with_token(credential(secrets, SESSION_TOKEN)?);
         }
         if let Some(endpoint) = &self.endpoint {
             builder = builder.with_endpoint(endpoint.as_str());
         }
-        builder
-            .build()
-            .map_err(|_| failure("open", "could not configure the S3 client"))
+        Ok((builder, PinnedHttp::new(allow_http)?))
     }
 }
 

@@ -367,7 +367,7 @@ pub fn register_format_codecs(registry: &mut ConnectorRegistry) -> Result<()> {
 /// Registers the built-in file connectors and their format codecs into
 /// one trusted registry (feature `file`).
 ///
-/// With the `s3` feature, this also registers a finite S3 Parquet source.
+/// With the `s3` feature, this also registers S3 Parquet sources and a transactional sink.
 /// An occupied S3 source slot fails before the file and format registrations.
 ///
 /// # Errors
@@ -382,7 +382,10 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
     registry.register_finite_source(Arc::new(batch_file::FileBatchSourceFactory::new()))?;
     registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))?;
     #[cfg(feature = "s3")]
-    registry.register_finite_source(Arc::new(batch_s3::S3ParquetSourceFactory::new()))?;
+    {
+        batch_s3::register_stream(registry)?;
+        registry.register_finite_source(Arc::new(batch_s3::S3ParquetSourceFactory::new()))?;
+    }
     Ok(())
 }
 

@@ -20,9 +20,9 @@ limits.
 | [HTTP](http.md)                    | `connector-http`           | [20_http_source.py](../../../examples/20_http_source.py)                     | Source-only connector                                                   |
 | [WebSocket](websocket.md)          | `connector-websocket`      | [21_websocket_source.py](../../../examples/21_websocket_source.py)           | Source-only connector                                                   |
 
-For finite queries from a single pinned object version, see the
-[S3 Parquet batch source](s3.md). It uses the optional `connector-s3`
-Python build feature and accepts a data-only project binding.
+The [S3 Parquet source](s3.md) reads one pinned object version in batch or
+stream projects. Streaming checkpoints resume inside a row group. Enable it
+with the optional `connector-s3` Python build feature.
 
 The standalone Python examples build an order-total pipeline with Python
 expressions, export it to a stream project, and connect native transports to
