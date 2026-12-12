@@ -98,7 +98,7 @@ def supervise(argv: list[str]) -> int:
     signal.signal(signal.SIGINT, cancel)
     owner = psutil.Process()
     # This wrapper receives argv only from the connector scheduler.
-    # nosemgrep: dangerous-subprocess-use-audit, rule-subprocess-call
+    # nosemgrep: dangerous-subprocess-use-audit, python_exec_rule-subprocess-call
     root = subprocess.Popen(argv)  # nosec B603
     while cancelled is None and root.poll() is None:
         time.sleep(POLL_SECONDS)
