@@ -1176,7 +1176,7 @@ fn is_transient_transport_error(error: &KafkaError) -> bool {
     )
 }
 
-fn retryable_offset_lookup(error: &rdkafka::error::KafkaError) -> bool {
+fn retryable_offset_lookup(error: &KafkaError) -> bool {
     use rdkafka::types::RDKafkaErrorCode;
 
     is_transient_transport_error(error)
