@@ -93,6 +93,70 @@ docker stop calc-flow-example-ch
 The `--rm` option removes its container data on stop; the setup above can
 recreate it.
 
+## Finite batch collection
+
+Build the Python wheel with `--features connector-clickhouse` to bind a
+ClickHouse table to a finite batch project. Use the existing compiled
+project API and supply the endpoint through the `url` secret slot.
+The binding has a top-level exact Arrow schema and uses the same connector
+identity as the streaming source.
+
+```json
+{
+  "binding": "input",
+  "connector": {
+    "provider": "calc-flow-connectors",
+    "name": "clickhouse",
+    "version": "2.0.0"
+  },
+  "secrets": {
+    "url": {"resolver": "environment", "key": "CH_BATCH_URL"}
+  },
+  "options": {
+    "table": "orders",
+    "append_only": true,
+    "cursor_column": "seq",
+    "tie_breaker_column": "id",
+    "tie_breaker_unique": true,
+    "max_batch_rows": 8192,
+    "max_batch_bytes": 67108864
+  },
+  "schema": [
+    {"name": "seq", "data_type": "uint64", "nullable": false},
+    {"name": "id", "data_type": "uint64", "nullable": false},
+    {"name": "amount", "data_type": "float64", "nullable": true}
+  ]
+}
+```
+
+Use an ordinary `Memory` or `MergeTree` table. The two non-null integer
+cursor fields must jointly identify each row. Keep captured rows unchanged
+and visible for the entire run, with new rows appending at strictly higher
+composite keys. Each run captures the current upper composite key before
+scanning. Two scans in the same run share that key. A fresh run captures a
+new key. Updates, deletes, table replacement, and inserts below the upper
+key fall outside the append-only contract.
+
+The connector checks declared fields against the server catalog, including
+nullability. Supported scalar fields are integers, booleans, floats,
+`string`, `date32`, `timestamp[ms]`, `timestamp[us]`, and
+`timestamp[us, UTC]` with compatible ClickHouse types. The native
+JSONEachRow reader sets a page row limit and enforces the byte bound on
+the response and decoded batch. The connector forces server overflows to
+return errors and disables query caching and implicit limits or offsets.
+A scan that ends before the captured key returns an error. A cancelled
+collection drops its active HTTP request. The existing project collect row, memory, and timeout
+bounds also apply.
+
+```python
+import calc_flow as cf
+
+plan = cf.Runtime().compile_batch_project(project_json)
+output = plan.collect()["output"]
+```
+
+See the [finite ClickHouse benchmark](../../../benchmarks/connectors/batch_clickhouse/README.md).
+
 ## Project configuration
 
 These bindings also apply to graphs exported from Python expressions; follow

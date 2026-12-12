@@ -139,6 +139,11 @@ compares interleaved JSONEachRow and ArrowStream reads of the same bounded
 snapshot. It independently verifies all output rows and archives process
 CPU, RSS, and response body counts in `benchmark-clickhouse-arrow-*` artifacts.
 
+The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
+measures an absolute batch collection with independently verified Arrow
+output. Its raw samples, source and fixture hashes, and process measurements
+are retained in `benchmark-batch-clickhouse-*` artifacts.
+
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|
 | Calc Flow SQL 1T / 4T    | Yes         | Yes         | Yes         | Yes         | Yes     | Yes      | Through 1M    |

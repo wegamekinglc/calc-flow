@@ -29,6 +29,8 @@ use tokio::task::{JoinError, JoinHandle};
 
 mod arrow_stream;
 
+mod finite;
+
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
 
@@ -532,8 +534,9 @@ impl ClickHouseSource {
 
     async fn query_upper_bound(&self, url: &str) -> Result<Option<(String, String)>> {
         let sql = format!(
-            "SELECT {} AS cursor, {} AS tie_breaker FROM {} \
-             ORDER BY {} DESC, {} DESC LIMIT 1 FORMAT JSONEachRow",
+            "SELECT snapshot_source.{} AS cursor, snapshot_source.{} AS tie_breaker \
+             FROM {} AS snapshot_source \
+             ORDER BY snapshot_source.{} DESC, snapshot_source.{} DESC LIMIT 1 FORMAT JSONEachRow",
             self.config.cursor_column,
             self.config.tie_breaker_column,
             self.config.table,
@@ -1119,13 +1122,23 @@ fn clickhouse_connector_descriptor() -> ConnectorDescriptor {
 /// Returns the registry conflict error when a connector slot is already
 /// occupied.
 pub fn register_clickhouse_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
+    let finite = Arc::new(finite::SnapshotFactory::new());
+    if registry
+        .snapshot()
+        .resolve_finite_source(&connector_identity())
+        .is_ok()
+    {
+        // Report the occupied slot before changing either streaming direction.
+        return registry.register_finite_source(finite);
+    }
     registry.register_connector(
         clickhouse_connector_descriptor(),
         ConnectorFactories::both(
             Arc::new(ClickHouseSourceFactory::new()),
             Arc::new(ClickHouseSinkFactory::new()),
         ),
-    )
+    )?;
+    registry.register_finite_source(finite)
 }
 
 #[cfg(test)]

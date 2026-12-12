@@ -5,7 +5,7 @@
 //! Projects select connectors by data-only identity, and factories resolve
 //! exclusively through the snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,6 +14,7 @@ use crate::connector::capability::{
     ConnectorDescriptor, ConnectorIdentity, ConnectorKind, FormatDescriptor, FormatIdentity,
     validate_connector_options,
 };
+use crate::connector::finite::{FiniteSinkFactory, FiniteSourceFactory};
 use crate::connector::secret::SecretResolver;
 use crate::continuous::{StreamSink, StreamSource, TransactionalStreamSink};
 use crate::json::JsonMap;
@@ -293,6 +294,8 @@ fn validate_factory_identities(
 #[derive(Default)]
 pub struct ConnectorRegistry {
     connectors: BTreeMap<ConnectorIdentity, RegisteredConnector>,
+    finite_sources: BTreeMap<ConnectorIdentity, Arc<dyn FiniteSourceFactory>>,
+    finite_sinks: BTreeMap<ConnectorIdentity, Arc<dyn FiniteSinkFactory>>,
     formats: BTreeMap<FormatIdentity, FormatDescriptor>,
     registered_secret_resolver: Option<Arc<dyn SecretResolver>>,
 }
@@ -314,6 +317,8 @@ impl std::fmt::Debug for ConnectorRegistry {
                     })
                     .collect::<Vec<String>>(),
             )
+            .field("finite_sources", &self.finite_sources.keys())
+            .field("finite_sinks", &self.finite_sinks.keys())
             .field(
                 "formats",
                 &self
@@ -360,6 +365,7 @@ impl ConnectorRegistry {
                 key: occupied,
             });
         }
+        self.validate_finite_slot(&descriptor.identity)?;
         validate_factory_shape(descriptor.kind, &factories)?;
         validate_factory_identities(&descriptor, &factories)?;
         self.connectors.insert(
@@ -379,6 +385,63 @@ impl ConnectorRegistry {
                 registered.provider == identity.provider && registered.name == identity.name
             })
             .map(ConnectorIdentity::to_string)
+    }
+
+    /// Registers a finite source for one connector identity.
+    ///
+    /// A matching stream factory may be registered independently.
+    /// # Errors
+    /// Returns a conflict when this direction is registered or another version
+    /// occupies the connector slot, or an invalid argument for a sink descriptor.
+    pub fn register_finite_source(&mut self, factory: Arc<dyn FiniteSourceFactory>) -> Result<()> {
+        let descriptor = factory.descriptor();
+        let identity = &descriptor.identity;
+        if descriptor.kind == ConnectorKind::Sink {
+            return Err(invalid_finite_direction("source"));
+        }
+        self.validate_finite_slot(identity)?;
+        if self.finite_sources.contains_key(identity) {
+            return Err(finite_conflict("finite source connector", identity));
+        }
+        self.finite_sources.insert(identity.clone(), factory);
+        Ok(())
+    }
+
+    /// Registers a finite sink for one connector identity.
+    ///
+    /// A matching stream factory may be registered independently.
+    /// # Errors
+    /// Returns a conflict when this direction is registered or another version
+    /// occupies the connector slot, or an invalid argument for a source descriptor.
+    pub fn register_finite_sink(&mut self, factory: Arc<dyn FiniteSinkFactory>) -> Result<()> {
+        let descriptor = factory.descriptor();
+        let identity = &descriptor.identity;
+        if descriptor.kind == ConnectorKind::Source {
+            return Err(invalid_finite_direction("sink"));
+        }
+        self.validate_finite_slot(identity)?;
+        if self.finite_sinks.contains_key(identity) {
+            return Err(finite_conflict("finite sink connector", identity));
+        }
+        self.finite_sinks.insert(identity.clone(), factory);
+        Ok(())
+    }
+
+    fn validate_finite_slot(&self, identity: &ConnectorIdentity) -> Result<()> {
+        let occupied = self
+            .connectors
+            .keys()
+            .chain(self.finite_sources.keys())
+            .chain(self.finite_sinks.keys())
+            .find(|registered| {
+                registered.provider == identity.provider
+                    && registered.name == identity.name
+                    && registered.version != identity.version
+            });
+        if let Some(occupied) = occupied {
+            return Err(finite_conflict("connector", occupied));
+        }
+        Ok(())
     }
 
     /// Registers one format codec descriptor.
@@ -435,9 +498,25 @@ impl ConnectorRegistry {
                     })
                     .collect(),
             ),
+            finite_sources: Arc::new(self.finite_sources.clone()),
+            finite_sinks: Arc::new(self.finite_sinks.clone()),
             formats: Arc::new(self.formats.clone()),
             registered_secret_resolver: self.registered_secret_resolver.clone(),
         }
+    }
+}
+
+fn invalid_finite_direction(direction: &str) -> CalcFlowError {
+    CalcFlowError::InvalidArgument {
+        field: "connector.kind".into(),
+        message: format!("finite {direction} factory requires a matching descriptor direction"),
+    }
+}
+
+fn finite_conflict(resource: &str, identity: &ConnectorIdentity) -> CalcFlowError {
+    CalcFlowError::Conflict {
+        resource: resource.into(),
+        key: identity.to_string(),
     }
 }
 
@@ -454,6 +533,8 @@ type SnapshotConnectorMap = Arc<BTreeMap<ConnectorIdentity, SnapshotConnector>>;
 #[derive(Clone)]
 pub struct ConnectorRegistrySnapshot {
     connectors: SnapshotConnectorMap,
+    finite_sources: Arc<BTreeMap<ConnectorIdentity, Arc<dyn FiniteSourceFactory>>>,
+    finite_sinks: Arc<BTreeMap<ConnectorIdentity, Arc<dyn FiniteSinkFactory>>>,
     formats: Arc<BTreeMap<FormatIdentity, FormatDescriptor>>,
     registered_secret_resolver: Option<Arc<dyn SecretResolver>>,
 }
@@ -505,6 +586,49 @@ impl ConnectorRegistrySnapshot {
                     identity.provider, identity.name, identity.version
                 ),
             })
+    }
+
+    /// Resolves one registered finite source without opening it.
+    /// # Errors
+    /// Returns a not-found error when this identity lacks a finite source.
+    pub fn resolve_finite_source(
+        &self,
+        identity: &ConnectorIdentity,
+    ) -> Result<Arc<dyn FiniteSourceFactory>> {
+        self.finite_sources
+            .get(identity)
+            .cloned()
+            .ok_or_else(|| CalcFlowError::NotFound {
+                resource: "finite source connector".into(),
+                key: identity.to_string(),
+            })
+    }
+
+    /// Resolves one registered finite sink without opening it.
+    /// # Errors
+    /// Returns a not-found error when this identity lacks a finite sink.
+    pub fn resolve_finite_sink(
+        &self,
+        identity: &ConnectorIdentity,
+    ) -> Result<Arc<dyn FiniteSinkFactory>> {
+        self.finite_sinks
+            .get(identity)
+            .cloned()
+            .ok_or_else(|| CalcFlowError::NotFound {
+                resource: "finite sink connector".into(),
+                key: identity.to_string(),
+            })
+    }
+
+    /// Lists identities with finite factories in deterministic order.
+    pub fn finite_identities(&self) -> Vec<ConnectorIdentity> {
+        self.finite_sources
+            .keys()
+            .chain(self.finite_sinks.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Resolves one format descriptor.
