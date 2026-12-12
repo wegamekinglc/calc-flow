@@ -2295,7 +2295,7 @@ mod tests {
     #[ignore = "opt-in transactional sink cancellation benchmark"]
     async fn benchmark_next_epoch_cancellation_cleanup() {
         const SAMPLES: usize = 10;
-        const BUDGET: Duration = Duration::from_secs(600);
+        const BUDGET: Duration = Duration::from_mins(10);
         let started = std::time::Instant::now();
         let samples = tokio::time::timeout(BUDGET, async {
             let _ = next_epoch_cancellation_case().await;
