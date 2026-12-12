@@ -668,8 +668,11 @@ class ReleaseConfigTests(unittest.TestCase):
         # core crate must not run with RUST_TEST_THREADS forced to one.
         self.assertNotIn("RUST_TEST_THREADS", rust_job)
 
-        python_job = windows_ci.split("  python-tests:\n", 1)[1]
+        python_job = windows_ci.split("  python-tests:\n", 1)[1].split(
+            "  clippy:\n", 1
+        )[0]
         self.assertIn("runs-on: windows-latest", python_job)
+        self.assertIn("    timeout-minutes: 60\n", python_job)
         self.assertIn('CARGO_PROFILE_DEV_DEBUG: "0"', python_job)
         self.assertIn("uv run pytest", python_job)
 
