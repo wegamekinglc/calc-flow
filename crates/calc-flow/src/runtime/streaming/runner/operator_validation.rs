@@ -17,7 +17,7 @@ use crate::{
         RuntimeStreamNode,
     },
     runtime::streaming::operator_task::restored_ingress_progress,
-    state::v4::{OperatorV4, V4Manifest, V4OpaqueAdapter, V4Store},
+    state::v4::{OperatorV4, V4Handle, V4Manifest, V4OpaqueAdapter, V4Store},
 };
 
 pub(crate) struct Checks {
@@ -178,6 +178,17 @@ fn restore_progress(
     Ok((snapshot, progress))
 }
 
+fn check_sql_budget(
+    sql: &mut SnapshotSqlOperator,
+    blocks: &[V4Handle],
+    budget: Option<StateBudget>,
+) -> Result<()> {
+    if let Some(budget) = budget {
+        sql.set_state_budget(budget)?;
+    }
+    sql.check_recovery_segment_budget(blocks.iter().map(|b| (b.segment_id(), b.byte_len())))
+}
+
 fn validate_sql(
     sql: &mut SnapshotSqlOperator,
     entry: &OperatorV4,
@@ -187,10 +198,7 @@ fn validate_sql(
     let OperatorV4::Opaque { blocks, .. } = entry else {
         return Ok(OperatorStateValidation::Failed);
     };
-    if let Some(budget) = budget {
-        sql.set_state_budget(budget)?;
-    }
-    sql.check_recovery_segment_budget(blocks.iter().map(|b| (b.segment_id(), b.byte_len())))?;
+    check_sql_budget(sql, blocks, budget)?;
     let (snapshot, _) = load()?;
     let _envelope = sql.reserve_recovery_envelope(&snapshot)?;
     sql.prepare_restore(&snapshot, &|| Ok(()))?;
