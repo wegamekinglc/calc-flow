@@ -19,6 +19,7 @@ pub(in crate::operator::sql) enum UnaryKind {
     Not,
     IsNull,
     IsNotNull,
+    Sqrt,
 }
 
 #[derive(Debug, PartialEq)]
@@ -93,7 +94,19 @@ pub(super) fn output_work(projection: &Projection) -> Option<usize> {
         .expr
         .iter()
         .try_fold(0_usize, |total, expression| {
-            total.checked_add(projection_nodes(expression, projection.input.schema(), 0)?)
+            let schema = projection.input.schema();
+            // Restrict fallible SQRT to the final result, after aggregation.
+            // Keep DataFusion's actual expression for type and error semantics.
+            let nodes = match unalias(expression) {
+                Expr::ScalarFunction(function) if is_sqrt(&function.func) => {
+                    let [arg] = function.args.as_slice() else {
+                        return None;
+                    };
+                    projection_nodes(arg, schema, 1)?.checked_add(1)?
+                }
+                _ => projection_nodes(expression, schema, 0)?,
+            };
+            total.checked_add(nodes)
         })?;
     match projection.input.as_ref() {
         LogicalPlan::Filter(filter) => nodes.checked_add(projection_nodes(
@@ -508,8 +521,21 @@ fn describe_case(
     })
 }
 
+fn is_sqrt(function: &datafusion::logical_expr::ScalarUDF) -> bool {
+    function.inner().as_ref().type_id()
+        == datafusion::functions::math::sqrt()
+            .inner()
+            .as_ref()
+            .type_id()
+}
+
 fn unary(expression: &dyn PhysicalExpr) -> Option<(UnaryKind, &dyn PhysicalExpr)> {
-    if let Some(expr) = expression.downcast_ref::<NegativeExpr>() {
+    if let Some(expr) = expression.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>() {
+        let [arg] = expr.args() else {
+            return None;
+        };
+        is_sqrt(expr.fun()).then_some((UnaryKind::Sqrt, arg.as_ref()))
+    } else if let Some(expr) = expression.downcast_ref::<NegativeExpr>() {
         Some((UnaryKind::Negative, expr.arg().as_ref()))
     } else if let Some(expr) = expression.downcast_ref::<NotExpr>() {
         Some((UnaryKind::Not, expr.arg().as_ref()))

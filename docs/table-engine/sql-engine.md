@@ -110,7 +110,11 @@ over Arrow `Int32` columns use compact state and produce nullable `Float64`.
 A nonempty retained `Int32` AVG lineage resumes in retained mode. Rolling back
 a newly compact `Int32` AVG lineage to a release predating this support requires
 replay.
-Unsupported aggregate shapes can use retained-history execution, which
+A top-level `SQRT` of an eligible aggregate such as `SQRT(SUM(value))` can
+use compact state. DataFusion evaluates the final projection on each prefix,
+including null and negative inputs. Existing retained state continues in
+retained mode. An older reader that lacks this compact projection requires
+replay. Unsupported aggregate shapes can use retained-history execution, which
 runs the query again over accepted input. The output includes earlier groups
 even if they were untouched in the current batch. If a downstream append
 operator consumes these results, it sees those repeated groups as new rows.

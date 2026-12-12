@@ -3572,15 +3572,15 @@ impl PairAccumulator {
             .since_rebuild
             .checked_add(1)
             .ok_or_else(|| internal_error("rolling pair rebuild counter overflowed"))?;
-        let retained = history.clone().count();
+        let retained = (u64::from(self.since_rebuild) >= cadence).then(|| history.clone().count());
         let finite = history.filter_map(|sample| {
             sample.filter(|(left, right)| left.is_finite() && right.is_finite())
         });
-        if u64::from(self.since_rebuild) >= cadence {
-            self.family.rebuild(finite.clone());
+        if let Some(retained) = retained {
+            self.family.rebuild(finite);
             self.since_rebuild = 0;
             self.n_prev = u64::try_from(retained).unwrap_or(u64::MAX);
-        } else if self.family.is_non_finite() {
+        } else if self.family.is_non_finite() || self.family.loses_dispersion(self.finite_count) {
             self.family.rebuild(finite);
         }
         Ok(())

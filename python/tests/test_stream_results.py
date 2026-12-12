@@ -1716,3 +1716,21 @@ def test_stream_rejects_invalid_iterable_value_by_logical_input() -> None:
         assert results.job.status()["task_count"] == 0
 
     asyncio.run(run())
+
+
+def test_stream_compact_sqrt_sum_keeps_exact_prefix_and_nulls() -> None:
+    schema = pa.schema([("value", pa.float64())])
+    source = cf.table_input("events", schema=schema)
+    query = source.sql("SELECT SQRT(SUM(value)) AS root FROM input")
+    config = cf.StreamRuntimeConfig(
+        sql_compact_state_budget=cf.StateBudget(1, 16 << 20)
+    )
+
+    async def run(parts: list[float | None]) -> list[float | None]:
+        feed = _Feed([pa.table({"value": [v]}, schema=schema) for v in parts])
+        async with query.stream(feed, config=config) as results:
+            return [table["root"][0].as_py() async for table in results]
+
+    assert asyncio.run(run([None, 4.0, 5.0])) == [None, 2.0, 3.0]
+    with pytest.raises(cf.StreamingRuntimeError):
+        asyncio.run(run([4.0, -5.0]))

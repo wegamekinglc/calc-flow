@@ -87,8 +87,7 @@ fn sample(input: ArrayView<'_>, index: usize) -> Option<f64> {
 }
 
 fn history_charge(capacity: usize) -> Result<usize> {
-    capacity
-        .checked_mul(16)
+    super::rolling_mean::history_bytes(capacity)
         .and_then(|bytes| bytes.checked_add(64))
         .ok_or_else(|| {
             invalid(

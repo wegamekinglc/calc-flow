@@ -931,3 +931,19 @@ def test_datafusion_avg_only_rewrite_keeps_sticky_nan_policy() -> None:
     values = result["mean"].to_pylist()
     assert values[0] == 1.0
     assert all(math.isnan(value) for value in values[1:])
+
+
+def test_dispersion_after_scale_jump_at_batch_boundary() -> None:
+    for left, right in [(1e9, 1.0), (0.0, 1e9)]:
+        values = [(left, left)] * 6 + [(right, right), (right + 1, right + 1)]
+        for window in (rows(2), duration(2)):
+            actual = _execute(_program(window), values, list(range(8)))
+            assert actual["variance"][-1] == 0.25
+            assert actual["stddev"][-1] == 0.5
+            assert actual["covariance"][-1] == 0.25
+            assert math.isclose(actual["correlation"][-1], 1.0)
+
+    values = [(1.0, 1e12)] * 6 + [(4.0, 5.0), (6.0, 1.0)]
+    actual = _execute(_program(rows(2)), values, list(range(8)))
+    assert actual["covariance"][-1] == -2.0
+    assert math.isclose(actual["correlation"][-1], -1.0)

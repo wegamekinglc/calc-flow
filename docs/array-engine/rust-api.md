@@ -213,7 +213,12 @@ output buffers outlive the input borrow, reset and state drop.
 The default retained-state limit is 256 MiB. `state_bytes()` charges 64 bytes
 plus 16 per allocated mean history slot, including spare capacity, or 24 bytes
 for EWMA. Rolling standard deviation charges its state plus allocated history
-capacity. Construction allocates no window-sized history, even for
+capacity. Above 512 slots both kernels additionally charge four machine
+words per 256-slot page, including the last partial page. The 64-bit charge
+for a 513-slot mean is 8,368 bytes. Small pushes share unchanged pages while
+admission reserves the full logical candidate. Checkpoint bytes retain the
+same logical sample order. Allow for the page charge when restoring with
+a tight state limit. Construction allocates no window-sized history, even for
 `u64::MAX`. `reset()` releases history, resets counters and retains options and
 limits.
 These logical charges exclude allocator and object overhead and do not measure

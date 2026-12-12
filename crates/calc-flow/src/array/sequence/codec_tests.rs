@@ -368,3 +368,38 @@ fn test_sequence_fingerprint_matches_independent_canonical_payload_sha256() {
         "c95a2b00976e4d9c0459e57dad55ced7b0dd7d7a5181bbb3644e4b2522565736"
     );
 }
+
+#[test]
+fn test_sequence_mean_crosses_page_boundary_and_restores_under_exact_charge() {
+    let spec = SequenceSpec::new(
+        ArrayDType::Float64,
+        KernelOptions::Mean(crate::array::RollingMeanOptions::new(513).unwrap()),
+    )
+    .unwrap();
+    let execution = ArrayExecutionOptions::default();
+    let mut state = SequenceState::new(&spec, ArrayStateOptions::default()).unwrap();
+    step(&mut state, view(&[1.0; 512])).unwrap();
+    assert_eq!(state.state_bytes(), 64 + 512 * 16);
+    step(&mut state, view(&[2.0])).unwrap();
+    let charge = 64 + 513 * 16 + 3 * 4 * size_of::<usize>();
+    assert_eq!(state.state_bytes(), charge);
+    let bytes = encode(&spec, &state, &execution, 0, &mut || Ok(())).unwrap();
+    let limits = |limit| RestoreLimits {
+        state: ArrayStateOptions::default().with_max_state_bytes(limit),
+        execution: &execution,
+        old: 0,
+        captures: 0,
+        encoded: bytes.len(),
+    };
+    assert!(decode(&spec, &bytes, &limits(charge - 1), &mut || Ok(())).is_err());
+    let mut restored = decode(&spec, &bytes, &limits(charge), &mut || Ok(())).unwrap();
+    assert_eq!(restored.state_bytes(), charge);
+    let next = view(&[3.0, 4.0]);
+    assert!(step(&mut restored, next).is_err());
+    assert_eq!(restored.state_bytes(), charge);
+    let mut restored = decode(&spec, &bytes, &limits(charge + 16), &mut || Ok(())).unwrap();
+    assert_eq!(
+        bits(&step(&mut state, next).unwrap()),
+        bits(&step(&mut restored, next).unwrap())
+    );
+}
