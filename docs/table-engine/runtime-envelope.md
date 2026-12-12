@@ -567,6 +567,15 @@ receiver, including on cancellation or a contained panic, to the retained operat
 frame. The supervisor publishes the original result and converges before that
 frame releases the receivers, so resulting edge errors remain secondary.
 
+For an inner Join with flat, non-nullable output, the run path can plan all
+output ranges before the first send and gather one range at a time. It uses
+this path when the matches exceed the smaller of the edge row limit and
+64,000 rows. Each range must fit the byte limit and any Arrow offset bounds.
+An uncertain charge, a computed product or terminal packing keeps eager
+materialization. The Join commits input state and output sequence numbers
+only after every send succeeds. The queue and downstream consumers can still
+retain previously delivered batches.
+
 In a checkpoint-enabled job, an operator removes only barrier-arrived
 ingresses from receive selection; their post-barrier traffic remains in the
 bounded edge or its bounded ingress preparation stage while other live ingresses
