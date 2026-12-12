@@ -213,13 +213,31 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         job = workflow.split("  mysql-bounded-binlog:\n", 1)[1].split("  decode:\n", 1)[
             0
         ]
-        self.assertIn("profile: [raw, zstd]", job)
+        self.assertIn("profile: [raw, zstd, changes]", job)
         self.assertIn('--profile "$PROFILE"', job)
         plan = json.loads(
             (ROOT / "benchmarks/mysql-binlog-driver/bounded-zstd-plan.json").read_text()
         )
         self.assertEqual(plan["samples"], 10)
         self.assertEqual(plan["max_window_log"], 21)
+        self.assertIsNone(plan["baseline"])
+
+    def test_bounded_mysql_binlog_schedules_xid_gate_replay_and_isolated_grants(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  mysql-bounded-binlog:\n", 1)[1].split("  decode:\n", 1)[
+            0
+        ]
+        self.assertIn('if [[ "$PROFILE" == changes ]]', job)
+        self.assertIn("bounded-changes-account.mysql.txt", job)
+        plan = json.loads(
+            (
+                ROOT / "benchmarks/mysql-binlog-driver/bounded-changes-plan.json"
+            ).read_text()
+        )
+        self.assertEqual(plan["samples"], 10)
+        self.assertEqual(plan["verified_changes"], 24)
         self.assertIsNone(plan["baseline"])
 
     def test_bounded_mysql_binlog_fixture_grants_only_the_probe_table(self):

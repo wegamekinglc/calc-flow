@@ -17,27 +17,26 @@ from scripts.toolkit import linear_percentile, sha256_file, write_json
 PROFILE = ROOT / "benchmarks/mysql-binlog-driver"
 PLAN = PROFILE / "bounded-plan.json"
 ZSTD_PLAN = PROFILE / "bounded-zstd-plan.json"
+CHANGES_PLAN = PROFILE / "bounded-changes-plan.json"
 BOUNDED_SOURCES = (
     PLAN,
     PROFILE / "setup-tls.sh",
     PROFILE / "bounded-account.mysql.txt",
+    PROFILE / "bounded-changes-account.mysql.txt",
     PROFILE / "probe/src/bounded.rs",
     *sorted((PROFILE / "probe/src/bounded").glob("*.rs")),
+    *sorted((PROFILE / "probe/src/bounded/fixtures").glob("*.bin")),
     Path(__file__).resolve(),
 )
 
 
 def verified_samples(raw, plan):
     bounded = raw["bounded"]
-    if len(bounded["samples"]) != plan["samples"]:
-        raise ValueError("bounded probe sample count differs from the fixed plan")
-    if bounded["admitted_warmups"] != plan["warmups"]:
-        raise ValueError("bounded probe warmup count differs from the fixed plan")
-    if bounded["decoded_limit"] != plan["max_advertised_decoded_bytes"]:
-        raise ValueError("unexpected decoded-byte admission bound")
-    if bounded["raw_limit"] != plan["max_physical_payload_bytes"]:
-        raise ValueError("unexpected physical packet bound")
-    validate_proofs(raw, plan)
+    validate_shape(bounded, plan)
+    validate_session(raw)
+    if "row_change_limit" in plan:
+        return verified_changes(bounded, plan)
+    validate_rejection(bounded, plan)
     samples = bounded["samples"]
     reference = samples[0]
     if not all(valid_admission(sample, reference, plan) for sample in samples):
@@ -47,7 +46,18 @@ def verified_samples(raw, plan):
     return samples
 
 
-def validate_proofs(raw, plan):
+def validate_shape(bounded, plan):
+    if len(bounded["samples"]) != plan["samples"]:
+        raise ValueError("bounded probe sample count differs from the fixed plan")
+    if bounded["admitted_warmups"] != plan["warmups"]:
+        raise ValueError("bounded probe warmup count differs from the fixed plan")
+    if bounded["decoded_limit"] != plan["max_advertised_decoded_bytes"]:
+        raise ValueError("unexpected decoded-byte admission bound")
+    if bounded["raw_limit"] != plan["max_physical_payload_bytes"]:
+        raise ValueError("unexpected physical packet bound")
+
+
+def validate_session(raw):
     tls = raw["tls"]
     if tls != {
         "first_authentication": "full",
@@ -55,7 +65,12 @@ def validate_proofs(raw, plan):
         "untrusted_ca_rejected": True,
     }:
         raise ValueError("missing full TLS authentication or certificate check")
-    bounded = raw["bounded"]
+    idle = raw["bounded"]["idle"]
+    if not idle["pending_read_cancelled"] or not idle["server_connection_gone"]:
+        raise ValueError("idle binlog dump did not stop")
+
+
+def validate_rejection(bounded, plan):
     rejected = bounded["rejected"]
     if (
         rejected["verified_rows"] != plan["oversized_proof_rows"]
@@ -64,9 +79,37 @@ def validate_proofs(raw, plan):
         or rejected["decoded_bytes"] <= bounded["decoded_limit"]
     ):
         raise ValueError("missing pre-expansion oversized transaction rejection")
-    idle = bounded["idle"]
-    if not idle["pending_read_cancelled"] or not idle["server_connection_gone"]:
-        raise ValueError("idle binlog dump did not stop")
+
+
+def verified_changes(bounded, plan):
+    controls = {
+        "missing_xid_unchanged": True,
+        "replayed_after_drop": True,
+        "row_budget_unchanged": True,
+        "oversized_rows": plan["row_change_limit"] + 1,
+        "outer_ddl_rejected": True,
+    }
+    if (
+        bounded["controls"] != controls
+        or bounded["row_change_limit"] != plan["row_change_limit"]
+    ):
+        raise ValueError("incorrect partial, oversized transaction, or DDL behavior")
+    samples = bounded["samples"]
+    if not all(matches_changes(sample, bounded, plan) for sample in samples):
+        raise ValueError("unverified committed change sample")
+    return samples
+
+
+def matches_changes(sample, bounded, plan):
+    return (
+        sample["auth"] == "fast"
+        and sample["verified_changes"] == plan["verified_changes"]
+        and sample["verified_sha256"] == bounded["oracle_changes_sha256"]
+        and 0 < sample["decoded_bytes"] <= plan["max_advertised_decoded_bytes"]
+        and 0 < sample["inner_elapsed_ns"] <= sample["elapsed_ns"]
+        and sample["end"] == bounded["oracle_cut"]
+        and sample["end"] > 0
+    )
 
 
 def verify_expansion(bounded, samples, max_window_log):
@@ -218,8 +261,11 @@ def signal_group(group, signum):
 
 
 def run(binary, output, cpu, profile):
-    plan_path = ZSTD_PLAN if profile == "zstd" else PLAN
-    mode = "--bounded-zstd" if profile == "zstd" else "--bounded"
+    plan_path, mode = {
+        "raw": (PLAN, "--bounded"),
+        "zstd": (ZSTD_PLAN, "--bounded-zstd"),
+        "changes": (CHANGES_PLAN, "--bounded-changes"),
+    }[profile]
     plan = json.loads(plan_path.read_text())
     output.mkdir(parents=True, exist_ok=False)
     identity = seal(binary, cpu, mode, plan_path)
@@ -255,6 +301,12 @@ def summarize(samples, plan, elapsed, resources):
             decode_median_ms=linear_percentile(decode_times, 0.5),
             decode_p95_ms=linear_percentile(decode_times, 0.95),
         )
+    if "row_change_limit" in plan:
+        inner_times = [sample["inner_elapsed_ns"] / 1_000_000 for sample in samples]
+        report.update(
+            inner_median_ms=linear_percentile(inner_times, 0.5),
+            inner_p95_ms=linear_percentile(inner_times, 0.95),
+        )
     return report
 
 
@@ -263,7 +315,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cpu", type=int, required=True)
-    parser.add_argument("--profile", choices=("raw", "zstd"), default="raw")
+    parser.add_argument("--profile", choices=("raw", "zstd", "changes"), default="raw")
     args = parser.parse_args()
     run(args.binary.resolve(strict=True), args.output.resolve(), args.cpu, args.profile)
 
