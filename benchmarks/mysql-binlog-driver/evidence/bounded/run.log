@@ -1,0 +1,1 @@
+{"cpu_seconds": 0.02, "kind": "absolute_raw_mysql_binlog_diagnostic", "median_ms": 16.8469415, "p95_ms": 27.200595599999993, "peak_rss_kib": 9504.0, "samples": 10, "worker_wall_clock_seconds": 1.7753694870043546}

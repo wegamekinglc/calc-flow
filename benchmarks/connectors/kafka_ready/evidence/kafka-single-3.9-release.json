@@ -1,0 +1,146 @@
+{
+  "absolute": [
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.04,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.585450011,
+      "first_visible_seconds": 0.5363825249951333,
+      "peak_rss_kib": 54528.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.5948650959908264,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.060000000000000005,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.595240024,
+      "first_visible_seconds": 0.5421744490013225,
+      "peak_rss_kib": 54548.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.6064484079979593,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.05,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.689908081,
+      "first_visible_seconds": 0.542259607987944,
+      "peak_rss_kib": 54072.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.701010212986148,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.05,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.692022396,
+      "first_visible_seconds": 0.5430741089949152,
+      "peak_rss_kib": 54160.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.7032394150010077,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.04,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.709059702,
+      "first_visible_seconds": 0.5592033030115999,
+      "peak_rss_kib": 54140.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.7210611440095818,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.05,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.603722333,
+      "first_visible_seconds": 0.554297126000165,
+      "peak_rss_kib": 53632.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.6140505240036873,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.05,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.693588926,
+      "first_visible_seconds": 0.5479919600038556,
+      "peak_rss_kib": 54204.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.7072131900058594,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.06,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.712213687,
+      "first_visible_seconds": 0.5410361740068765,
+      "peak_rss_kib": 54124.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.7209219710057369,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.04,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.68737675,
+      "first_visible_seconds": 0.541825231994153,
+      "peak_rss_kib": 53864.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.6981361319922144,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    },
+    {
+      "batches": 1024,
+      "cpu_seconds": 0.04,
+      "delivery": "at_least_once",
+      "elapsed_seconds": 0.5775605,
+      "first_visible_seconds": 0.5394181340088835,
+      "peak_rss_kib": 54420.0,
+      "rows": 1024,
+      "verified_drain_seconds": 0.5890916450007353,
+      "verified_sha256": "9c63909c6ed25eb26b47deed9d3c79acfdceaa310e8d75b9655c7cc1a6cbdf83"
+    }
+  ],
+  "elapsed_seconds": 8.683933966007316,
+  "engine_cpu": "18",
+  "kcat": "kcat - Apache Kafka producer and consumer tool\nhttps://github.com/edenhill/kcat\nCopyright (c) 2014-2021, Magnus Edenhill\nVersion 1.7.1 (JSON, Transactions, IncrementalAssign, librdkafka 2.13.0 builtin.features=gzip,snappy,ssl,sasl,regex,lz4,sasl_gssapi,sasl_plain,sasl_scram,plugins,zstd,sasl_oauthbearer,http,oidc)",
+  "observer_cpus": [
+    21
+  ],
+  "partitions": 1,
+  "profile": "single",
+  "revision": "0d5394023ad55201d83572f7c8af2b6e4d8add06",
+  "rounds": [],
+  "rows_per_partition": 1024,
+  "sha256": {
+    "batching": "a0465d2f1e1d693676a1344665b35479cb55ae8746ce7dd56bc5190f8079e376",
+    "binary": "006cee00c735a28947876d6a0ce040172a456355b65d4de86ca5c42bfe1fbdbf",
+    "entry": "a22c35d83293ffe629adc588a7caab435102f4ac36bdb5379775625d8a3d35a9",
+    "harness": "c6554500e6bf94e86525b46c85b5da9bab2a1f24b66b058e91e03882489a6592",
+    "lockfile": "166e74b0f0019cc69cc81eecdc9840c8f3b8ce778bdcf820a04d4fc7d3d5f226",
+    "worker": "cb9e9cb6e9a39227c574546363f62a739652b0738c62009c2e5bf54bd65c39de"
+  },
+  "status": "complete",
+  "summary": {
+    "medians": {
+      "single": {
+        "batches": 1024.0,
+        "cpu_seconds": 0.05,
+        "first_visible_seconds": 0.5422170284946333,
+        "peak_rss_kib": 54150.0,
+        "verified_drain_seconds": 0.6995731724891812
+      }
+    }
+  },
+  "topic": "cf-kafka-ready-single-safety"
+}

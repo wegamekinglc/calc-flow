@@ -42,6 +42,12 @@ On this page:
 - [Local reproduction](#local-reproduction)
 - [Performance-plan diagnostics](#performance-plan-diagnostics)
 
+The scheduled MySQL bounded binlog profile runs a standalone TLS probe for
+raw transaction admission. The isolated fixture verifies both a permitted
+Zstandard frame and an oversized advertised decoded payload against SQL and
+the existing binlog driver before recording absolute latency.
+See [the bounded MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md).
+
 ## Feature measurement scope
 
 The complete inventory below belongs to scheduled or explicitly requested broad
@@ -80,6 +86,16 @@ matrix includes overhead, small, standard and nightly scales.
 The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
+
+The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md),
+[streaming row-group recovery](../benchmarks/connectors/stream_s3/README.md), and
+[transactional output recovery](../benchmarks/connectors/s3_manifest_sink/README.md)
+cases share a twice-daily job against a pinned loopback S3 service. The service
+tests cover overwrite, deletion, and managed checkpoint recovery. An external
+HTTP observer records version IDs, byte ranges, and response sizes. PyArrow
+checks the projected IDs and the recovered suffix against the original object
+fixture. The output case drops a successful manifest response and independently
+reads the committed part versions.
 
 The 10M-row engine and Rust shards each have a 360-minute job budget. Other
 measurement shards have 180 minutes. These budgets include dependency setup,
@@ -133,6 +149,11 @@ decode throughput side by side in the step log and uploads
 `decode-throughput/run.log` as the `benchmark-decode-throughput-*` artifact.
 Its cold Kafka build stays off the Rust shard's timed path, and it carries no
 regression verdict.
+
+The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
+measures an absolute batch collection with independently verified Arrow
+output. Its raw samples, source and fixture hashes, and process measurements
+are retained in `benchmark-batch-clickhouse-*` artifacts.
 
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|
@@ -208,15 +229,14 @@ be handed to unittest discovery. The preparation inventory also accounts for
 the Rust release workflow's existing verifier tests. Neither check is waived
 to make a failed preparation job pass.
 
-The [S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
-[row-group recovery](../benchmarks/connectors/stream_s3/README.md), and
-[transactional output recovery](../benchmarks/connectors/s3_manifest_sink/README.md)
-cases share a daily job against a pinned loopback S3 service. The service
-tests cover overwrite, deletion, and managed checkpoint recovery. An external
-HTTP observer records version IDs, byte ranges, and response sizes. PyArrow
-checks the projected IDs and the recovered suffix against the original
-object fixture. The output case loses a successful manifest response and
-follows the committed part versions independently.
+
+The [Parquet row-group replay benchmark](../benchmarks/connectors/parquet_replay/README.md)
+runs on a separate Linux runner on the same schedule. Two optimized workers
+use the same source and saved cursor. The control reads through the prefix;
+the candidate seeks to the saved row group and offset. Independent PyArrow
+readback checks every ordered suffix row in each timed process. The job
+retains paired observations and provenance without changing the consolidated
+regression gate.
 
 ## Inputs, correctness and timing boundaries
 
