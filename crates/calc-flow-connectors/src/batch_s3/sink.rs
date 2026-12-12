@@ -134,6 +134,14 @@ pub(super) struct Factory(pub(super) ConnectorDescriptor);
 
 #[async_trait]
 impl ConnectorSinkFactory for Factory {
+    fn write_descriptor(&self) -> ConnectorDescriptor {
+        let mut descriptor = self.0.clone();
+        descriptor.config_schema = OPTIONS
+            .into_iter()
+            .map(|(name, kind)| (name.into(), kind.into()))
+            .collect();
+        descriptor
+    }
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.0
     }

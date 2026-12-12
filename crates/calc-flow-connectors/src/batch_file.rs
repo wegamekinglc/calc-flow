@@ -102,6 +102,10 @@ impl FileBatchSourceFactory {
 
 #[async_trait]
 impl FiniteSourceFactory for FileBatchSourceFactory {
+    fn provides_local_snapshot(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.0
     }

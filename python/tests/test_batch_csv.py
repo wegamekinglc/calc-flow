@@ -88,7 +88,10 @@ def test_csv_accepts_headerless_input_and_project_round_trip(tmp_path):
     assert plan.collect()["output"].to_pydict() == {"id": [10, 20]}
 
 
-def test_csv_publishes_and_verifies_a_parquet_file(tmp_path):
+@pytest.mark.parametrize(
+    "options", [None, cf.RunOptions(datafusion=cf.DataFusionConfig(batch_size=1024))]
+)
+def test_csv_publishes_and_verifies_a_parquet_file(tmp_path, options):
     source = tmp_path / "records.csv"
     target = tmp_path / "selected.parquet"
     source.write_text("id,message\n1,first\n2,second\n", encoding="utf-8")
@@ -99,9 +102,11 @@ def test_csv_publishes_and_verifies_a_parquet_file(tmp_path):
 
     async def publish():
         receipt = await program.write_async(
-            sources, sinks, operation_id="csv-test", runtime=runtime
+            sources, sinks, operation_id="csv-test", runtime=runtime, options=options
         )
-        project = program.to_project(runtime, sources=sources, sinks=sinks)
+        project = program.to_project(
+            runtime, sources=sources, sinks=sinks, options=options
+        )
         reloaded = runtime.compile_batch_project(project.canonical_json())
         recovered = await reloaded.verify_async("csv-test")
         assert recovered["content_digest"] == receipt["content_digest"]
@@ -110,3 +115,22 @@ def test_csv_publishes_and_verifies_a_parquet_file(tmp_path):
     import pyarrow.parquet as pq
 
     assert pq.read_table(target).to_pydict() == {"id": [1, 2]}
+
+
+def test_csv_partial_frame_retains_one_quoted_lookahead(tmp_path):
+    path = tmp_path / "partial.csv"
+    rows = [f'{i},"{"x" * 580}\nquoted"' for i in range(18)]
+    path.write_text("id,message\n" + "\r\n".join(rows), encoding="utf-8")
+    source = cf.io.csv_source(path, max_batch_rows=5, max_batch_bytes=1024)
+    result = _csv_program("id").collect({"records": source})["selected"]
+    assert result["id"].to_pylist() == list(range(18))
+
+
+def test_export_rejects_unproven_portability():
+    options = cf.RunOptions(
+        portability=cf.PortabilityRequest(
+            comparison="final_relation", history="event_window", cutoff="closed_window"
+        )
+    )
+    with pytest.raises(cf.CompileError, match="portability"):
+        _csv_program("id").to_project(options=options)

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow_json::ReaderBuilder;
 use arrow_json::reader::Decoder;
 use async_trait::async_trait;
@@ -212,7 +212,8 @@ impl NdjsonPartition {
 
 struct NdjsonReader<'a> {
     line: Vec<u8>,
-    decoder: Decoder,
+    projected: SchemaRef,
+    decoder: Option<Decoder>,
     layout: row::Layout<'a>,
     rows: usize,
     bytes: usize,
@@ -222,14 +223,19 @@ struct NdjsonReader<'a> {
 
 impl<'a> NdjsonReader<'a> {
     fn new(options: &'a SourceOptions, projected: &SchemaRef) -> Result<Self> {
-        let decoder = ReaderBuilder::new(Arc::clone(projected))
-            .with_batch_size(options.batch_rows)
-            .with_strict_mode(true)
-            .build_decoder()
-            .map_err(|error| failure("read", error))?;
+        let decoder = (!projected.fields().is_empty())
+            .then(|| {
+                ReaderBuilder::new(Arc::clone(projected))
+                    .with_batch_size(options.batch_rows)
+                    .with_strict_mode(true)
+                    .build_decoder()
+                    .map_err(|error| failure("read", error))
+            })
+            .transpose()?;
         Ok(Self {
             line: Vec::new(),
             decoder,
+            projected: Arc::clone(projected),
             layout: row::Layout::new(&options.schema, projected),
             rows: 0,
             bytes: 0,
@@ -271,15 +277,16 @@ impl<'a> NdjsonReader<'a> {
                 format_args!("invalid NDJSON at line {line_number}: {error}"),
             )
         })?;
-        let consumed = self
-            .decoder
-            .decode(validated)
-            .map_err(|error| failure("read", error))?;
-        if consumed != validated.len() {
-            return Err(failure(
-                "read",
-                "NDJSON decoder did not consume a complete line",
-            ));
+        if let Some(decoder) = &mut self.decoder {
+            let consumed = decoder
+                .decode(validated)
+                .map_err(|error| failure("read", error))?;
+            if consumed != validated.len() {
+                return Err(failure(
+                    "read",
+                    "NDJSON decoder did not consume a complete line",
+                ));
+            }
         }
         self.rows += 1;
         self.bytes += self.line.len();
@@ -290,10 +297,18 @@ impl<'a> NdjsonReader<'a> {
         if sender.is_closed() {
             return Ok(false);
         }
-        let batch = self
-            .decoder
-            .flush()
-            .map_err(|error| failure("read", error))?;
+        let batch = if let Some(decoder) = &mut self.decoder {
+            decoder.flush().map_err(|error| failure("read", error))?
+        } else if self.rows == 0 {
+            None
+        } else {
+            // Constant expressions need the validated row count only.
+            let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
+            Some(
+                RecordBatch::try_new_with_options(self.projected.clone(), Vec::new(), &options)
+                    .map_err(|error| failure("read", error))?,
+            )
+        };
         self.rows = 0;
         self.bytes = 0;
         match batch {

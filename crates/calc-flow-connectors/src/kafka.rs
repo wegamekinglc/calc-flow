@@ -2782,8 +2782,27 @@ impl Default for KafkaSourceFactory {
     }
 }
 
+const SINK_ONLY_OPTIONS: &[&str] = &[
+    "ledger_topic",
+    "pipeline",
+    "output",
+    "max_epoch_rows",
+    "max_epoch_bytes",
+];
+
 #[async_trait]
 impl ConnectorSourceFactory for KafkaSourceFactory {
+    fn read_descriptor(&self) -> ConnectorDescriptor {
+        let mut result = self.descriptor.clone();
+        result
+            .config_schema
+            .retain(|key, _| !SINK_ONLY_OPTIONS.contains(&key.as_str()));
+        result
+            .formats
+            .push(FormatIdentity::new(avro::FORMAT, IDENTITY_VERSION).expect("avro identity"));
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }
@@ -2885,6 +2904,26 @@ impl Default for KafkaSinkFactory {
 
 #[async_trait]
 impl ConnectorSinkFactory for KafkaSinkFactory {
+    fn write_descriptor(&self) -> ConnectorDescriptor {
+        const SHARED: &[&str] = &[
+            "bootstrap_servers",
+            "security_protocol",
+            "ssl_ca_location",
+            "sasl_mechanism",
+            "sasl_username",
+            "topic",
+            "format",
+        ];
+        let mut result = self.descriptor.clone();
+        result.config_schema.retain(|key, _| {
+            SHARED.contains(&key.as_str()) || SINK_ONLY_OPTIONS.contains(&key.as_str())
+        });
+        result
+            .formats
+            .retain(|format| matches!(format.name.as_ref(), json_lines::IDENTITY | csv::IDENTITY));
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }

@@ -82,6 +82,10 @@ impl ParquetSinkFactory {
 
 #[async_trait]
 impl FiniteSinkFactory for ParquetSinkFactory {
+    fn requires_local_snapshot(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.0
     }

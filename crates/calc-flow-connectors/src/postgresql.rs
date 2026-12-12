@@ -1845,8 +1845,25 @@ impl Default for PostgresSourceFactory {
     }
 }
 
+const SINK_ONLY_OPTIONS: &[&str] = &[
+    "conflict_columns",
+    "pipeline",
+    "output",
+    "append_statement_rows",
+    "max_epoch_rows",
+    "max_epoch_bytes",
+];
+
 #[async_trait]
 impl ConnectorSourceFactory for PostgresSourceFactory {
+    fn read_descriptor(&self) -> ConnectorDescriptor {
+        let mut result = self.descriptor.clone();
+        result
+            .config_schema
+            .retain(|key, _| !SINK_ONLY_OPTIONS.contains(&key.as_str()));
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }
@@ -1913,6 +1930,15 @@ impl Default for PostgresSinkFactory {
 
 #[async_trait]
 impl ConnectorSinkFactory for PostgresSinkFactory {
+    fn write_descriptor(&self) -> ConnectorDescriptor {
+        const SHARED: &[&str] = &["table", "mode"];
+        let mut result = self.descriptor.clone();
+        result.config_schema.retain(|key, _| {
+            SHARED.contains(&key.as_str()) || SINK_ONLY_OPTIONS.contains(&key.as_str())
+        });
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }

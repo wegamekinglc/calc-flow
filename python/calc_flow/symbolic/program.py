@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         _BatchFileSource,
         _FiniteSource,
     )
+    from calc_flow.options import DataFusionConfig
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
     from calc_flow.runtime import StreamingJob
     from calc_flow.session import StreamSession
@@ -1043,6 +1044,7 @@ class Program:
         /,
         *,
         mode: CompileMode | None = None,
+        options: ExecutionOptions | RunOptions | None = None,
         allowed_lateness_micros: int = 0,
         late_policy: LatePolicy = "error",
         sources: Mapping[str, _FiniteSource | NativeStreamSource] | None = None,
@@ -1054,37 +1056,52 @@ class Program:
         Global lateness options configure unmarked rolling/cross-section stages;
         each DISTINCT window preserves its local persistent late policy.
         Supply connector bindings by declaration name and a checkpoint directory
-        for a managed stream project.
+        for a managed stream project. For finite verification, reuse the
+        same options as write_async. Only the DataFusion plan settings are
+        persisted. Execution limits apply to individual calls.
         """
         from calc_flow.config import ProjectDocument
         from calc_flow.symbolic.lower import lower_program_document
 
         selected_mode = self._selected_mode(mode)
         selected_runtime = _selected_runtime(runtime)
-        if sources is not None or sinks is not None:
+        from calc_flow.compute import _collect_options
+        from calc_flow.symbolic.query_analysis import _gate
+
+        if options is not None and selected_mode != "batch":
+            raise ValueError("to_project options require a batch declaration")
+        _, datafusion, portability = _collect_options(options, None, "to_project")
+        with selected_runtime._registration_lock:
+            if portability is not None:
+                _gate(self, selected_runtime, portability)
+            if sources is not None or sinks is not None:
+                return ProjectDocument.model_validate(
+                    _connector_project_document(
+                        self,
+                        selected_runtime,
+                        selected_mode,
+                        (sources, sinks),
+                        (checkpoint_directory, allowed_lateness_micros, late_policy),
+                        datafusion,
+                    )
+                )
+            if checkpoint_directory is not None:
+                raise ValueError(
+                    "checkpoint_directory requires stream connector bindings"
+                )
             return ProjectDocument.model_validate(
-                _connector_project_document(
+                lower_program_document(
                     self,
                     selected_runtime,
                     selected_mode,
-                    (sources, sinks),
-                    (checkpoint_directory, allowed_lateness_micros, late_policy),
+                    allowed_lateness_micros=allowed_lateness_micros,
+                    late_policy=late_policy,
+                    datafusion=datafusion,
                 )
             )
-        if checkpoint_directory is not None:
-            raise ValueError("checkpoint_directory requires stream connector bindings")
-        return ProjectDocument.model_validate(
-            lower_program_document(
-                self,
-                selected_runtime,
-                selected_mode,
-                allowed_lateness_micros=allowed_lateness_micros,
-                late_policy=late_policy,
-            )
-        )
 
 
-def _connector_project_document(
+def _connector_project_document(  # noqa: PLR0913
     program: Program,
     runtime: Runtime,
     mode: CompileMode,
@@ -1093,6 +1110,7 @@ def _connector_project_document(
         Mapping[str, ParquetSink | NativeStreamSink] | None,
     ],
     stream_options: tuple[str | os.PathLike[str] | None, int, LatePolicy],
+    datafusion: DataFusionConfig | None,
 ) -> dict[str, Any]:
     sources, sinks = connectors
     checkpoint_directory, allowed_lateness_micros, late_policy = stream_options
@@ -1123,6 +1141,7 @@ def _connector_project_document(
         runtime,
         cast("Mapping[str, _FiniteSource] | None", sources),
         cast("Mapping[str, ParquetSink] | None", sinks),
+        datafusion,
     )
 
 
@@ -1131,6 +1150,7 @@ def _batch_connector_project_document(
     runtime: Runtime,
     sources: Mapping[str, _FiniteSource] | None,
     sinks: Mapping[str, ParquetSink] | None,
+    datafusion: DataFusionConfig | None,
 ) -> dict[str, object]:
     from calc_flow.io import _bound_document
 
@@ -1139,6 +1159,7 @@ def _batch_connector_project_document(
         runtime,
         {} if sources is None else dict(sources),
         None if sinks is None else dict(sinks),
+        datafusion=datafusion,
     )
     return project
 

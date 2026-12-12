@@ -18,6 +18,7 @@ pub(super) struct Layout<'schema> {
     indices: HashMap<&'schema str, usize>,
     projected_keys: Option<Vec<Option<Vec<u8>>>>,
     seen: Vec<bool>,
+    required: Vec<usize>,
     projected: Vec<u8>,
 }
 
@@ -45,6 +46,12 @@ impl<'schema> Layout<'schema> {
             schema,
             indices,
             projected_keys,
+            required: schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, field)| (!field.is_nullable()).then_some(index))
+                .collect(),
             seen: vec![false; schema.fields().len()],
             projected: Vec::new(),
         }
@@ -55,8 +62,10 @@ impl<'schema> Layout<'schema> {
         bytes: &'record [u8],
     ) -> serde_json::Result<&'record [u8]> {
         self.seen.fill(false);
-        self.projected.clear();
-        self.projected.push(b'{');
+        if self.projected_keys.is_some() {
+            self.projected.clear();
+            self.projected.push(b'{');
+        }
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
         deserializer.deserialize_map(RowVisitor(self))?;
         deserializer.end()?;
@@ -70,13 +79,8 @@ impl<'schema> Layout<'schema> {
     }
 
     fn validate_required_fields(&self) -> serde_json::Result<()> {
-        if let Some((field, _)) = self
-            .schema
-            .fields()
-            .iter()
-            .zip(&self.seen)
-            .find(|(field, seen)| !field.is_nullable() && !**seen)
-        {
+        if let Some(&index) = self.required.iter().find(|&&index| !self.seen[index]) {
+            let field = self.schema.field(index);
             return Err(serde_json::Error::custom(format_args!(
                 "missing required field {:?}",
                 field.name()
@@ -211,6 +215,11 @@ fn other_value_matches(data_type: &DataType, value: &str) -> bool {
 
 fn temporal_value_matches(data_type: &DataType, value: &str) -> bool {
     if value.starts_with('"') {
+        // RawValue has already checked JSON syntax. The common unescaped
+        // ISO form can be validated without decoding a new String.
+        if !value.contains('\\') {
+            return temporal_string_matches(data_type, &value[1..value.len() - 1]);
+        }
         return serde_json::from_str::<String>(value)
             .is_ok_and(|text| temporal_string_matches(data_type, &text));
     }

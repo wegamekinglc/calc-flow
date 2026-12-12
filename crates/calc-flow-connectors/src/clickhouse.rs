@@ -1063,8 +1063,24 @@ impl Default for ClickHouseSourceFactory {
     }
 }
 
+const SINK_ONLY_OPTIONS: &[&str] = &[
+    "pipeline",
+    "output",
+    "retry_deduplicated",
+    "max_block_rows",
+    "max_block_bytes",
+];
+
 #[async_trait]
 impl ConnectorSourceFactory for ClickHouseSourceFactory {
+    fn read_descriptor(&self) -> ConnectorDescriptor {
+        let mut result = self.descriptor.clone();
+        result
+            .config_schema
+            .retain(|key, _| !SINK_ONLY_OPTIONS.contains(&key.as_str()));
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }
@@ -1109,6 +1125,15 @@ impl Default for ClickHouseSinkFactory {
 
 #[async_trait]
 impl ConnectorSinkFactory for ClickHouseSinkFactory {
+    fn write_descriptor(&self) -> ConnectorDescriptor {
+        const SHARED: &[&str] = &["table"];
+        let mut result = self.descriptor.clone();
+        result.config_schema.retain(|key, _| {
+            SHARED.contains(&key.as_str()) || SINK_ONLY_OPTIONS.contains(&key.as_str())
+        });
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }

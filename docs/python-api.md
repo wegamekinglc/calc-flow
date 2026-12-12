@@ -98,6 +98,12 @@ result = orders_output.collect(orders, options=options)
 | `restore`              | `session`, where `True` resumes the highest complete session epoch                            |
 | `portability`          | `Program.collect/collect_async`, `Program.stream`, and `Program.compile_batch/compile_stream` |
 
+For local file publication, `Program.write_async` accepts `execution`,
+`datafusion`, and `portability`. Pass the same options to a batch
+`Program.to_project` export. It checks the portability request and saves
+the DataFusion settings. Execution limits apply only to the write.
+Stream exports reject the `options` keyword when it has a non-None value.
+
 `Program.execute` accepts the options for the lifecycle it dispatches.
 `ArrayExpr.collect_array` accepts `ExecutionOptions` and
 `ArrayExecutionOptions` through its own arguments.
@@ -371,6 +377,16 @@ declared formats, an options schema, and the `finite_read` and `finite_write`
 flags. The inventory includes identities registered in either the finite or
 streaming lifecycle. When an identity supports both, the streaming
 descriptor supplies the capability metadata.
+
+For a specific operation, use the `finite_read`, `finite_write`,
+`stream_read`, or `stream_write` prefix with `_formats` and
+`_options_schema`. For example, file `finite_read_formats` includes Arrow
+IPC and `finite_write_formats` contains only Parquet. An unavailable
+direction has empty metadata. Some connectors use no named format.
+Factories with a shared schema can supply it in both directions.
+The original `formats` and `options_schema` remain the registration overview.
+For Kafka, select the source-only `avro` format through `options.format`.
+The top-level binding format cannot select Avro.
 
 The session ID is stable for one runtime. Revision equals the number of
 successful registration records. The native bundle advances it by three across
@@ -843,9 +859,14 @@ table-engine/connectors/README.md).
 
 Batch `Program` declarations can use `calc_flow.io.parquet_source`,
 `csv_source`, `ndjson_source`, or `ipc_source` for local input. Bind sources
-by logical name in `collect` and `collect_async`, or use `write_async` with
-a `parquet_sink` and a stable operation ID for direct publication. Export both bindings with
-`Program.to_project(sources=..., sinks=...)`. When reloaded with
+by logical name in `collect` and `collect_async`. For bounded Kafka input use
+[`cf.io.kafka_history_source`](table-engine/connectors/kafka.md) with
+`start_offsets` for the selected partitions.
+
+For direct local publication, call `write_async` with a `parquet_sink`
+and a stable operation ID. Export both bindings with
+`Program.to_project(sources=..., sinks=..., options=options)`, using the
+options from the write. When reloaded with
 `Runtime.compile_batch_project`, the connector plan reports physical output
 names. See [batch Parquet and receipts](table-engine/connectors/file.md#batch-parquet).
 

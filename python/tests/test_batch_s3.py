@@ -107,6 +107,12 @@ def test_runtime_capabilities_include_file_metadata() -> None:
     assert file.kind == "both" and file.finite_read and file.finite_write
     assert file.capabilities.replay == "replayable_exact"
     assert "json" in file.formats
+    assert "arrow_ipc" in file.finite_read_formats
+    assert "arrow_ipc" not in file.stream_read_formats
+    assert "header" in file.finite_read_options_schema
+    assert file.finite_write_formats == ("parquet",)
+    assert file.finite_write_options_schema["max_row_group_bytes"] == "u64"
+    assert "max_row_group_bytes" not in file.options_schema
 
 
 def test_runtime_capabilities_include_http_metadata_when_enabled() -> None:
@@ -322,3 +328,58 @@ def test_compiled_project_opts_into_multipart_staging(tmp_path: Path) -> None:
         "GET", f"{fixture['bucket']}/{quote(part['key'])}?{query}", output=downloaded
     )
     assert pq.ParquetFile(downloaded).read()["payload"].to_pylist() == values
+
+
+def test_finite_s3_cannot_publish_local_receipt(tmp_path: Path) -> None:
+    runtime = cf.Runtime()
+    if not any(
+        item.name == "s3" and item.finite_read
+        for item in runtime.capabilities().connectors
+    ):
+        pytest.skip("requires connector-s3")
+    doc = _project(
+        {
+            "endpoint": "http://127.0.0.1:9000",
+            "bucket": "records",
+            "key": "in.parquet",
+            "version_id": "v1",
+        }
+    )
+    doc["sinks"] = [
+        {
+            "binding": "output",
+            "connector": {
+                "provider": "calc-flow-connectors",
+                "name": "file",
+                "version": "2.0.0",
+            },
+            "format": {"name": "parquet", "version": "1"},
+            "delivery": "best_effort",
+            "options": {"path": str(tmp_path / "out.parquet")},
+        }
+    ]
+    with pytest.raises(cf.ConfigError, match="local file snapshot"):
+        runtime.compile_batch_connector_project(json.dumps(doc))
+
+
+@pytest.mark.parametrize(
+    ("name", "read_only", "write_only"),
+    [
+        ("mysql", "cursor_columns", "max_epoch_rows"),
+        ("postgresql", "publication", "append_statement_rows"),
+        ("clickhouse", "read_format", "retry_deduplicated"),
+        ("kafka", "descriptor_set", "ledger_topic"),
+    ],
+)
+def test_stream_options_are_directional(name, read_only, write_only):
+    enabled = {item.name: item for item in cf.Runtime().capabilities().connectors}
+    if name not in enabled:
+        pytest.skip(f"{name} disabled")
+    item = enabled[name]
+    assert read_only in item.stream_read_options_schema
+    assert write_only not in item.stream_read_options_schema
+    assert read_only not in item.stream_write_options_schema
+    assert write_only in item.stream_write_options_schema
+    if name == "kafka":
+        assert {"protobuf", "custom"} <= set(item.stream_read_formats)
+        assert set(item.stream_write_formats) == {"json", "csv"}

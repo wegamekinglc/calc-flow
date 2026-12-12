@@ -34,14 +34,22 @@ fn registered_connectors(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     for identity in identities {
         let descriptor = connector_descriptor(&snapshot, &identity).map_err(to_py_err)?;
         let dict = connector_to_dict(py, &identity, &descriptor)?;
-        dict.set_item(
-            "finite_read",
-            snapshot.resolve_finite_source(&identity).is_ok(),
-        )?;
-        dict.set_item(
-            "finite_write",
-            snapshot.resolve_finite_sink(&identity).is_ok(),
-        )?;
+        let read = snapshot.resolve_finite_source(&identity).ok();
+        let write = snapshot.resolve_finite_sink(&identity).ok();
+        dict.set_item("finite_read", read.is_some())?;
+        dict.set_item("finite_write", write.is_some())?;
+        if let Some(factory) = read {
+            set_payload_fields(&dict, "finite_read_", factory.descriptor())?;
+        }
+        if let Some(factory) = write {
+            set_payload_fields(&dict, "finite_write_", factory.descriptor())?;
+        }
+        if let Ok(factory) = snapshot.resolve_source(&identity) {
+            set_payload_fields(&dict, "stream_read_", &factory.read_descriptor())?;
+        }
+        if let Ok(factory) = snapshot.resolve_sink(&identity) {
+            set_payload_fields(&dict, "stream_write_", &factory.write_descriptor())?;
+        }
         result.push(dict);
     }
     Ok(result)
@@ -83,7 +91,7 @@ fn connector_to_dict<'py>(
         "capabilities",
         capabilities_to_dict(py, descriptor.capabilities)?,
     )?;
-    set_payload_fields(&dict, descriptor)?;
+    set_payload_fields(&dict, "", descriptor)?;
     Ok(dict)
 }
 
@@ -98,6 +106,7 @@ fn set_identity_fields(
 
 fn set_payload_fields(
     dict: &Bound<'_, PyDict>,
+    prefix: &str,
     descriptor: &calc_flow::ConnectorDescriptor,
 ) -> PyResult<()> {
     let formats: Vec<String> = descriptor
@@ -105,13 +114,13 @@ fn set_payload_fields(
         .iter()
         .map(|f| f.name.to_string())
         .collect();
-    dict.set_item("formats", formats)?;
+    dict.set_item(format!("{prefix}formats"), formats)?;
     let options: Value = serde_json::to_value(&descriptor.config_schema)
         .map_err(|e| calc_flow::CalcFlowError::Internal {
             message: e.to_string(),
         })
         .map_err(to_py_err)?;
-    dict.set_item("options_schema", options.to_string())
+    dict.set_item(format!("{prefix}options_schema"), options.to_string())
 }
 
 fn kind_str(kind: calc_flow::ConnectorKind) -> String {

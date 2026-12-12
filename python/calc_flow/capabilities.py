@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import field as dataclass_field
 from dataclasses import fields, replace
 from typing import Any, Literal
 
@@ -1270,6 +1271,22 @@ class ConnectorCapability:
     options_schema: Mapping[str, object]
     finite_read: bool = False
     finite_write: bool = False
+    finite_read_formats: tuple[str, ...] = ()
+    finite_read_options_schema: Mapping[str, object] = dataclass_field(
+        default_factory=dict
+    )
+    finite_write_formats: tuple[str, ...] = ()
+    finite_write_options_schema: Mapping[str, object] = dataclass_field(
+        default_factory=dict
+    )
+    stream_read_formats: tuple[str, ...] = ()
+    stream_read_options_schema: Mapping[str, object] = dataclass_field(
+        default_factory=dict
+    )
+    stream_write_formats: tuple[str, ...] = ()
+    stream_write_options_schema: Mapping[str, object] = dataclass_field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         if type(self.provider) is not str or not self.provider:
@@ -1339,6 +1356,26 @@ def connector_capabilities(
                 ),
                 finite_read=bool(registration.get("finite_read", False)),
                 finite_write=bool(registration.get("finite_write", False)),
+                finite_read_formats=tuple(registration.get("finite_read_formats", ())),
+                finite_read_options_schema=_parse_options_schema(
+                    registration.get("finite_read_options_schema")
+                ),
+                finite_write_formats=tuple(
+                    registration.get("finite_write_formats", ())
+                ),
+                finite_write_options_schema=_parse_options_schema(
+                    registration.get("finite_write_options_schema")
+                ),
+                stream_read_formats=tuple(registration.get("stream_read_formats", ())),
+                stream_read_options_schema=_parse_options_schema(
+                    registration.get("stream_read_options_schema")
+                ),
+                stream_write_formats=tuple(
+                    registration.get("stream_write_formats", ())
+                ),
+                stream_write_options_schema=_parse_options_schema(
+                    registration.get("stream_write_options_schema")
+                ),
             )
         )
     return tuple(sorted(parsed, key=lambda c: (c.provider, c.name, c.version)))
