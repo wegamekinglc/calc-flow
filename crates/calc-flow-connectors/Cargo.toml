@@ -55,6 +55,7 @@ http = [
     "reqwest/query",
     "reqwest/stream",
 ]
+jetstream = ["dep:async-nats", "dep:futures-util", "fixed-json"]
 fixed-json = ["serde_json/raw_value"]
 websocket = [
     "dep:futures-util",
@@ -82,6 +83,7 @@ postgresql = [
 ]
 
 [dependencies]
+async-nats = { version = "=0.53.0", default-features = false, features = ["jetstream", "ring", "server_2_10"], optional = true }
 mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"], optional = true }
 calc-flow = { path = "../calc-flow", version = "=2026.12.5" }
 arrow = { version = "=60.2.0", default-features = false }
@@ -250,6 +252,10 @@ required-features = ["kafka"]
 [[example]]
 name = "native_ndjson_poc"
 required-features = ["websocket"]
+
+[[example]]
+name = "jetstream_source_benchmark"
+required-features = ["jetstream"]
 
 [[example]]
 name = "batch_parquet_benchmark"

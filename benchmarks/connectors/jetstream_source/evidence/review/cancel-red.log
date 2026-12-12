@@ -1,0 +1,29 @@
+   Compiling rusty-fork v0.3.1
+   Compiling tinytemplate v1.2.1
+   Compiling calc-flow-connectors v2026.12.5 (/home/wegamekinglc/.codex/worktrees/connector-jetstream-source/calc-flow/crates/calc-flow-connectors)
+   Compiling criterion v0.8.2
+   Compiling proptest v1.11.0
+   Compiling calc-flow v2026.12.5 (/home/wegamekinglc/.codex/worktrees/connector-jetstream-source/calc-flow/crates/calc-flow)
+    Finished `test` profile [unoptimized] target(s) in 5m 09s
+     Running unittests src/lib.rs (target/debug/deps/calc_flow-679d58e5041afb08)
+
+running 1 test
+test config::deferred_source_tests::cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle ... FAILED
+
+failures:
+
+---- config::deferred_source_tests::cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle stdout ----
+
+thread 'config::deferred_source_tests::cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle' (1274054) panicked at crates/calc-flow/src/config.rs:1392:9:
+assertion `left == right` failed
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    config::deferred_source_tests::cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3511 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p calc-flow --lib`

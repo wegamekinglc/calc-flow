@@ -1751,3 +1751,81 @@ jobs:
             target/postgres-batch-benchmark/**/*.csv
           if-no-files-found: error
           retention-days: 30
+
+  jetstream-source:
+    name: Managed JetStream source
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Download and verify isolated NATS service and CLI
+        shell: bash
+        run: |
+          mkdir -p target/benchmark-results/jetstream-source
+          curl --fail --location --retry 3 --max-time 30 \
+            https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-linux-amd64.tar.gz \
+            --output target/nats-server-v2.15.3-linux-amd64.tar.gz
+          curl --fail --location --retry 3 --max-time 30 \
+            https://github.com/nats-io/natscli/releases/download/v0.5.2/nats-0.5.2-linux-amd64.zip \
+            --output target/nats-0.5.2-linux-amd64.zip
+          sha256sum -c <<'SHA256'
+          32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797  target/nats-server-v2.15.3-linux-amd64.tar.gz
+          9dddf92072bba154c11a08165718fb6ee42af1f25ce4f1bb284d2fc141abcff2  target/nats-0.5.2-linux-amd64.zip
+          SHA256
+          tar -xzf target/nats-server-v2.15.3-linux-amd64.tar.gz -C target nats-server-v2.15.3-linux-amd64/nats-server
+          python -m zipfile -e target/nats-0.5.2-linux-amd64.zip target
+          chmod +x target/nats-0.5.2-linux-amd64/nats
+      - name: Build optimized JetStream worker and broker tests
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/jetstream-release
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features jetstream --example jetstream_source_benchmark \
+            2>&1 | tee target/benchmark-results/jetstream-source/build.log
+          cargo test --release --locked --no-run -p calc-flow-connectors --no-default-features \
+            --features jetstream --test jetstream_connector
+      - name: Verify acknowledgement semantics and measure JetStream collection
+        shell: bash
+        env:
+          CALC_FLOW_JETSTREAM_TEST_URL: nats://127.0.0.1:14222
+          CARGO_TARGET_DIR: target/jetstream-release
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          target/nats-server-v2.15.3-linux-amd64/nats-server \
+            -js -a 127.0.0.1 -p 14222 -sd target/jetstream-store \
+            > target/benchmark-results/jetstream-source/server.log 2>&1 &
+          broker_pid=$!
+          trap 'kill "$broker_pid" 2>/dev/null || true; wait "$broker_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..25}; do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/14222' 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          cargo test --release --locked -p calc-flow-connectors --no-default-features \
+            --features jetstream --test jetstream_connector -- --test-threads=1 \
+            2>&1 | tee target/benchmark-results/jetstream-source/broker-tests.log
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.jetstream_source.run \
+            --binary target/jetstream-release/release/examples/jetstream_source_benchmark \
+            --nats target/nats-0.5.2-linux-amd64/nats --server "$CALC_FLOW_JETSTREAM_TEST_URL" \
+            --cpu "$engine" --output target/benchmark-results/jetstream-source/profile \
+            2>&1 | tee target/benchmark-results/jetstream-source/run.log
+          cat target/benchmark-results/jetstream-source/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain JetStream observations with source provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-jetstream-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/jetstream-source
+          if-no-files-found: error
+          retention-days: 90

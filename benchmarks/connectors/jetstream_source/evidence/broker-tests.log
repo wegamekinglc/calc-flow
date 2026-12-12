@@ -1,0 +1,14 @@
+    Blocking waiting for file lock on artifact directory
+   Compiling calc-flow-connectors v2026.12.5 (/home/wegamekinglc/.codex/worktrees/connector-jetstream-source/calc-flow/crates/calc-flow-connectors)
+    Finished `test` profile [unoptimized] target(s) in 19.23s
+     Running tests/jetstream_connector.rs (target/debug/deps/jetstream_connector-b261706e5eeb5871)
+
+running 6 tests
+test jetstream_rejects_inline_credentials_and_plaintext_token_binding ... ok
+test jetstream_registers_only_a_source ... ok
+test managed::jetstream_runner_rejects_unmanaged_direct_and_project_bindings_before_io ... ok
+test jetstream_rejects_a_deleted_tail_sequence_even_with_older_rows_retained ... ok
+test managed::compiled_project_acks_checkpoints_and_replays_the_unacknowledged_message ... ok
+test acknowledgement_follows_the_durable_cursor ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s

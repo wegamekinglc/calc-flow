@@ -47,6 +47,19 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
+    def test_jetstream_benchmark_uses_verified_loopback_service(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  jetstream-source:\n", 1)[1], maxsplit=1
+        )[0]
+        self.assertIn("sha256sum -c", job)
+        self.assertIn("-js -a 127.0.0.1 -p 14222", job)
+        self.assertIn("--test jetstream_connector -- --test-threads=1", job)
+        self.assertIn("python -m benchmarks.connectors.jetstream_source.run", job)
+        self.assertIn("path: target/benchmark-results/jetstream-source", job)
+
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"
