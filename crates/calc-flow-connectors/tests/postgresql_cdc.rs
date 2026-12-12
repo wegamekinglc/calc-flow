@@ -458,3 +458,153 @@ async fn next_data(source: &mut dyn calc_flow::StreamSource) -> calc_flow::Batch
         }
     }
 }
+
+#[cfg(feature = "file")]
+mod project {
+    use super::*;
+    use calc_flow::{
+        ConnectorRegistry, ManagedCheckpointRuntime, ProviderRegistry, StreamRequirements,
+        StreamingRunner, UdfRegistry, compile_stream_project,
+    };
+    use std::path::Path;
+
+    async fn start(root: &Path) -> calc_flow::StreamingJob {
+        let mut registry = ConnectorRegistry::new();
+        calc_flow_connectors::register_file_connectors(&mut registry).unwrap();
+        calc_flow_connectors::register_postgresql_connectors(&mut registry).unwrap();
+        let mut options = cdc_options();
+        options.insert("slot_policy".into(), json!("create_with_snapshot"));
+        let document = json!({
+            "format_version":3,"id":"cdc-cut","name":"cdc-cut",
+            "runtime":{"mode":"stream","options":{}},
+            "graph":{"name":"cdc-cut","nodes":[
+                {"id":"project","operator":{"kind":"expression","select":["operation"]}}
+            ]},
+            "sources":[{"binding":"input","watermark":{"policy":"disabled"},
+                "connector":{"provider":"calc-flow-connectors","name":"postgresql","version":"2.0.0"},
+                "options":options,
+                "secrets":{"url":{"resolver":"environment","key":"CALC_FLOW_PG_TEST_URL"}}}],
+            "sinks":[{"binding":"output",
+                "connector":{"provider":"calc-flow-connectors","name":"file","version":"2.0.0"},
+                "format":{"name":"parquet","version":"1"},"delivery":"exactly_once",
+                "options":{"path":root,"output":"out"}}],
+        });
+        let plan = compile_stream_project(
+            &serde_json::from_value(document).unwrap(),
+            &ProviderRegistry::default(),
+            &UdfRegistry::new().snapshot(),
+            &registry.snapshot(),
+            &StreamRequirements::default(),
+        )
+        .unwrap();
+        StreamingRunner::new(
+            plan,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            ManagedCheckpointRuntime::new(root.join("state")).unwrap(),
+        )
+        .unwrap()
+        .start()
+        .await
+        .unwrap()
+    }
+
+    async fn checkpoint_and_cancel(root: &Path, job: calc_flow::StreamingJob, epoch: u64) -> u64 {
+        let path = root.join("out");
+        let first = path.join(format!(".staging/epoch={epoch}/part-0000.parquet"));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !first.exists() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            job.trigger_checkpoint().await.unwrap();
+        })
+        .await
+        .unwrap();
+        let _outcome = job.cancel().await;
+        let manifest = std::fs::read(path.join(format!("epoch={epoch}/manifest.json"))).unwrap();
+        serde_json::from_slice::<Value>(&manifest).unwrap()["rows"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "container-backed; PostgreSQL must use wal_level=logical"]
+    async fn project_checkpoints_only_complete_snapshots_and_transactions() {
+        if !containers_enabled() {
+            return;
+        }
+        let (client, connection) =
+            tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+                .await
+                .unwrap();
+        let driver = tokio::spawn(connection);
+        prepare_cdc_snapshot(&client).await;
+        client
+            .batch_execute(
+                "INSERT INTO cdc_orders SELECT i,'snapshot' FROM generate_series(4,300) i",
+            )
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rows = checkpoint_and_cancel(root, start(root).await, 1).await;
+        assert_eq!(rows, 300);
+        client
+            .batch_execute("INSERT INTO cdc_orders SELECT i,'live' FROM generate_series(301,600) i")
+            .await
+            .unwrap();
+        let rows = checkpoint_and_cancel(root, start(root).await, 2).await;
+        assert_eq!(rows, 300);
+        cleanup_cdc_snapshot(&client).await;
+        drop(client);
+        driver.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "container-backed; PostgreSQL must use wal_level=logical"]
+    async fn project_empty_snapshot_resumes_and_acknowledges_shutdown() {
+        if !containers_enabled() {
+            return;
+        }
+        let (client, connection) =
+            tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+                .await
+                .unwrap();
+        let driver = tokio::spawn(connection);
+        prepare_cdc_snapshot(&client).await;
+        client
+            .batch_execute("DELETE FROM cdc_orders")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = start(root).await;
+        tokio::time::timeout(Duration::from_secs(20), job.trigger_checkpoint())
+            .await
+            .unwrap()
+            .unwrap();
+        let _outcome = job.cancel().await;
+        wait_for_inactive_slot(&client, "calc_flow_cdc_orders").await;
+        client
+            .batch_execute("INSERT INTO cdc_orders VALUES (1,'live')")
+            .await
+            .unwrap();
+        let job = start(root).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !root.join("out/.staging/epoch=2/part-0000.parquet").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let outcome = job.shutdown().await;
+            assert_eq!(outcome.state, calc_flow::JobState::Completed, "{outcome:?}");
+        })
+        .await
+        .unwrap();
+        let manifest = std::fs::read(root.join("out/epoch=2/manifest.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&manifest).unwrap()["rows"],
+            1
+        );
+        cleanup_cdc_snapshot(&client).await;
+        drop(client);
+        driver.await.unwrap().unwrap();
+    }
+}

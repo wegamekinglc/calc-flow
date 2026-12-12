@@ -314,20 +314,25 @@ impl PostgresCdcSource {
             .map(|column| column.pg.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let rows = client
+        let fetch = limit.saturating_add(1);
+        let mut rows = client
             .query(
                 &format!(
                     "SELECT {selection} FROM {} ORDER BY ctid LIMIT $1 OFFSET $2",
                     self.config.table
                 ),
-                &[&limit, &offset],
+                &[&fetch, &offset],
             )
             .await
             .map_err(|error| cdc_error("snapshot", safe_replication_error(&error.to_string())))?;
-        if rows.is_empty() {
+        // Even an empty relation needs one cursor carrying the snapshot LSN.
+        if rows.is_empty() && self.sequence != 0 {
             self.finish_snapshot().await?;
             return Ok(None);
         }
+        let page_size = usize::try_from(limit).unwrap_or(usize::MAX);
+        let complete = rows.len() <= page_size;
+        rows.truncate(page_size);
         self.snapshot_offset = self
             .snapshot_offset
             .checked_add(u64::try_from(rows.len()).unwrap_or(u64::MAX))
@@ -365,7 +370,7 @@ impl PostgresCdcSource {
                 "decoded snapshot batch exceeds max_batch_bytes",
             ));
         }
-        let cursor = cdc_cursor(self.slot(), lsn, self.snapshot_offset, true)?;
+        let cursor = cdc_cursor(self.slot(), lsn, self.snapshot_offset, complete, complete)?;
         Ok(Some(SourceEvent::Data { batch, cursor }))
     }
 
@@ -805,7 +810,13 @@ impl PostgresCdcSource {
                 ]),
             )?;
             let batch = Batch::table(vec![record], metadata)?;
-            let cursor = cdc_cursor(self.slot(), end_lsn, batch_index, false)?;
+            let cursor = cdc_cursor(
+                self.slot(),
+                end_lsn,
+                batch_index,
+                true,
+                batch_index == batch_count,
+            )?;
             self.pending_events
                 .push_back(SourceEvent::Data { batch, cursor });
         }
@@ -919,6 +930,10 @@ impl CdcCheckpointGate {
 
 #[async_trait]
 impl SourceCheckpointGate for CdcCheckpointGate {
+    fn accepts_cursor(&self, cursor: &Cursor) -> bool {
+        complete_cut(cursor)
+    }
+
     async fn wait_ready(&self) -> Result<()> {
         while !self.ready.load(Ordering::Acquire) {
             let notified = self.notify.notified();
@@ -947,15 +962,29 @@ impl DurableCursorAcknowledger for CdcAcknowledger {
         }
         if lsn > *current {
             *current = lsn;
-            self.durable_lsn_tx
-                .send(lsn)
-                .map_err(|_| cdc_error("acknowledge", "replication source is closed"))?;
+            // A terminal checkpoint can publish after the replication task
+            // has stopped. Recovery starts at this same durable cursor.
+            self.durable_lsn_tx.send_replace(lsn);
         }
         Ok(())
     }
 }
 
+fn complete_cut(cursor: &Cursor) -> bool {
+    // Historical manifests predate the explicit cut marker.
+    cursor
+        .payload()
+        .get("cut_complete")
+        .is_none_or(|value| value == &Value::Bool(true))
+}
+
 fn cursor_lsn(cursor: &Cursor, slot: &str) -> Result<u64> {
+    if !complete_cut(cursor) {
+        return Err(cdc_error(
+            "cursor",
+            "cannot resume a partial snapshot or transaction",
+        ));
+    }
     if cursor.payload().get("slot").and_then(Value::as_str) != Some(slot) {
         return Err(cdc_error(
             "cursor",
@@ -977,7 +1006,13 @@ fn cursor_lsn(cursor: &Cursor, slot: &str) -> Result<u64> {
     Ok(lsn)
 }
 
-fn cdc_cursor(slot: &str, lsn: u64, suffix: u64, snapshot_complete: bool) -> Result<Cursor> {
+fn cdc_cursor(
+    slot: &str,
+    lsn: u64,
+    suffix: u64,
+    snapshot_complete: bool,
+    cut_complete: bool,
+) -> Result<Cursor> {
     let mut order = Vec::with_capacity(16);
     order.extend_from_slice(&lsn.to_be_bytes());
     order.extend_from_slice(&suffix.to_be_bytes());
@@ -986,6 +1021,7 @@ fn cdc_cursor(slot: &str, lsn: u64, suffix: u64, snapshot_complete: bool) -> Res
         BTreeMap::from([
             ("slot".into(), Value::String(slot.to_string())),
             ("commit_lsn".into(), Value::from(lsn)),
+            ("cut_complete".into(), Value::Bool(cut_complete)),
             (
                 "initial_snapshot_complete".into(),
                 Value::Bool(snapshot_complete),
@@ -2431,9 +2467,10 @@ mod tests {
 
     #[test]
     fn cdc_cursor_orders_snapshot_pages_before_later_wal() {
-        let first = cdc_cursor("orders_slot", 9, 1, true).unwrap();
-        let second = cdc_cursor("orders_slot", 9, 2, true).unwrap();
-        let wal = cdc_cursor("orders_slot", 10, 0, false).unwrap();
+        let first = cdc_cursor("orders_slot", 9, 1, false, false).unwrap();
+        assert!(cursor_lsn(&first, "orders_slot").is_err());
+        let second = cdc_cursor("orders_slot", 9, 2, true, true).unwrap();
+        let wal = cdc_cursor("orders_slot", 10, 0, true, true).unwrap();
         assert!(first.order() < second.order());
         assert!(second.order() < wal.order());
         assert_eq!(cursor_lsn(&second, "orders_slot").unwrap(), 9);

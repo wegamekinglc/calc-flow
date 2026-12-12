@@ -108,6 +108,7 @@ pub(crate) trait OrdinaryStreamSink: Send {
 
 #[async_trait]
 pub(crate) trait TransactionalStreamSink: Send {
+    fn set_checkpoint_lineage(&mut self, _identity: [u8; 16]) {}
     async fn open(&mut self) -> Result<()>;
     async fn settle_open(&mut self) -> Result<()> {
         Ok(())
@@ -152,6 +153,12 @@ pub(crate) struct OrdinarySinkBinding {
 }
 
 impl OrdinarySinkBinding {
+    pub(super) fn set_checkpoint_lineage(&mut self, identity: [u8; 16]) {
+        if let SinkImplementation::Transactional(sink) = &mut self.sink {
+            sink.set_checkpoint_lineage(identity);
+        }
+    }
+
     pub(crate) fn new(sink: Box<dyn OrdinaryStreamSink>) -> Self {
         Self {
             sink: SinkImplementation::Ordinary(sink),

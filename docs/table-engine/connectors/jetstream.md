@@ -33,6 +33,14 @@ schema. A message is one checkpoint position. Pack multiple rows in one
 message when the publisher wants higher throughput under the single pending
 credit.
 
+The connector accepts one outstanding message at a time. With periodic
+checkpoints alone, the next message waits for the next durable checkpoint.
+The default Python Project interval is 30 seconds. Choose an interval that
+matches your storage and latency requirements or explicitly await
+`job.trigger_checkpoint_async()` when the application observes progress.
+The [JetStream benchmark](../../../benchmarks/connectors/jetstream_source/README.md)
+triggers a checkpoint for every delivered message of 128 rows.
+
 ## Project source options
 
 | Option            | Meaning                                                    |
@@ -58,7 +66,10 @@ and consumer instances. A restored reader rejects a broker ACK floor ahead
 of the checkpoint and any gap in the expected retained sequences. If the
 checkpoint was published just before the broker ACK, recovery waits for the
 pending sequence and applies the ACK using the recovered durable position.
-An unacknowledged newer message remains eligible for redelivery at restart.
+Terminal recovery also reconciles an outstanding ACK without starting a
+data pump or delivering rows again. Keep the consumer and the broker
+available until reconciliation succeeds. An unacknowledged newer message
+remains eligible for redelivery on an ordinary restart.
 
 Keep retention long enough for the oldest expected unread position and do
 not replace, reset, or share the active consumer. A sink's delivery guarantee

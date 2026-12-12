@@ -261,6 +261,9 @@ pub(crate) trait StreamSource: Send {
         })
     }
 
+    async fn recover_terminal_ack(&mut self, _cursor: Cursor) -> Result<()> {
+        Ok(())
+    }
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()>;
 
     /// May block indefinitely and need not be cancellation-safe for reuse.
@@ -310,6 +313,10 @@ pub(crate) trait DurableCursorAcknowledger: Send + Sync {
 #[async_trait]
 pub(crate) trait SourceCheckpointGate: Send + Sync {
     async fn wait_ready(&self) -> Result<()>;
+
+    fn accepts_cursor(&self, _cursor: &Cursor) -> bool {
+        true
+    }
 }
 
 /// Test-only oracle populated at the FR10A slot-commit linearization point.
@@ -596,6 +603,16 @@ impl SourceBinding {
             }
         }
         self.source.open(self.resume_cursor.clone()).await
+    }
+
+    pub(super) async fn recover_terminal_ack(
+        &mut self,
+        id: &str,
+        entry: &crate::CursorManifestEntry,
+    ) -> Result<()> {
+        self.source
+            .recover_terminal_ack(Cursor::from_manifest_entry(id, entry)?)
+            .await
     }
 
     pub(crate) fn bind_resume_cursor(&mut self, binding_id: &str) -> Result<()> {
@@ -986,13 +1003,44 @@ impl SourceProgress {
                 message: "source cannot report an exact replayable checkpoint cut".into(),
             });
         }
-        if let Some(gate) = &self.checkpoint_gate {
-            tokio::select! {
-                biased;
-                () = cancellation.cancelled() => return Err(source_checkpoint_cancelled()),
-                ready = gate.wait_ready() => ready?,
+        loop {
+            if let Some(gate) = &self.checkpoint_gate {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return Err(source_checkpoint_cancelled()),
+                    ready = gate.wait_ready() => ready?,
+                    () = self.acceptance.drain.cancelled() => {
+                        let cut = self.wait_for_terminal_cut(cancellation).await?;
+                        self.acceptance.request_checkpoint_pause(epoch)?;
+                        return Ok(cut);
+                    }
+                }
+            }
+            let cut = self.paused_cut(epoch, cancellation).await?;
+            if self.accepts_cut(&cut) {
+                return Ok(cut);
+            }
+            // An in-flight batch entered after the gate opened. Let the pump
+            // finish that transaction before sampling a new cut.
+            self.acceptance.finish_checkpoint(epoch)?;
+            if cut.ended {
+                return Err(incomplete_cut());
             }
         }
+    }
+
+    fn accepts_cut(&self, cut: &SourceCheckpointCut) -> bool {
+        match (&self.checkpoint_gate, &cut.cursor) {
+            (Some(gate), Some(cursor)) => gate.accepts_cursor(cursor),
+            _ => true,
+        }
+    }
+
+    async fn paused_cut(
+        &self,
+        epoch: Epoch,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<SourceCheckpointCut> {
         self.acceptance.request_checkpoint_pause(epoch)?;
         loop {
             let progressed = self.acceptance.checkpoint_changed.notified();
@@ -1005,7 +1053,10 @@ impl SourceProgress {
                 }
                 processing = acceptance.processing.lock() => processing,
             };
-            let settled = !matches!(*self.acceptance.state.lock(), SourceAcceptState::Slotted);
+            let settled = !matches!(
+                *self.acceptance.state.lock(),
+                SourceAcceptState::Slotted | SourceAcceptState::Draining { retain_slot: true }
+            );
             if settled {
                 let snapshot = self.snapshot.lock().clone();
                 drop(processing);
@@ -1036,12 +1087,17 @@ impl SourceProgress {
             let changed = self.acceptance.checkpoint_changed.notified();
             let snapshot = self.snapshot.lock().clone();
             if snapshot.ended {
-                return Ok(SourceCheckpointCut {
+                let cut = SourceCheckpointCut {
                     history: self.history.clone(),
                     cursor: snapshot.latest_observed_cursor.or(snapshot.durable_cursor),
                     next_sequence: snapshot.next_sequence,
                     ended: true,
-                });
+                };
+                return if self.accepts_cut(&cut) {
+                    Ok(cut)
+                } else {
+                    Err(incomplete_cut())
+                };
             }
             tokio::select! {
                 biased;
@@ -1075,6 +1131,12 @@ impl SourceProgress {
                 .load(Ordering::Acquire),
             errors: std::mem::take(&mut *self.acceptance.close_failures.lock()),
         }
+    }
+}
+
+fn incomplete_cut() -> CalcFlowError {
+    CalcFlowError::CheckpointMismatch {
+        message: "source stopped within an incomplete checkpoint group".into(),
     }
 }
 

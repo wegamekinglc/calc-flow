@@ -171,6 +171,16 @@ explicit durable slot policy:
 The exported snapshot and `pgoutput` start LSN form one gap-free boundary.
 Large transactions may produce several bounded batches, but checkpoint
 admission remains closed until the transaction's final batch is accepted. A
+project binding also forwards the source's checkpoint gate and sends
+replication feedback only after durable publication. An empty initial snapshot
+delivers a typed zero-row batch to persist its LSN. If the replication task
+has stopped before terminal publication, the checkpoint retains the LSN
+even though the slot's `confirmed_flush_lsn` can lag. Check retained WAL
+before retiring the slot. A shutdown that
+interrupts a multi-batch cut cannot publish that partial cursor. Resume
+from the last complete checkpoint. Older checkpoints do not identify
+partial cuts, so reconcile historical jobs that stopped in the middle of
+a snapshot or transaction with the source before resuming. A
 transactional sink uses `"mode": "transactional"` plus stable `pipeline` and
 `output` options; it writes the epoch ledger and target rows in the same
 database transaction. `append` and `upsert` remain at-least-once modes.

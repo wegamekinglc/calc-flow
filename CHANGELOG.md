@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Preserve atomic PostgreSQL CDC cuts in project runners, verify
+  transactional Parquet part digests, and recover exact S3 object keys.
+  MySQL CDC now supports auto-increment keys, bounds replication reads,
+  and resumes without taking another global read lock.
+
 - 2026-12-12: Add opt-in [multipart staging](docs/table-engine/connectors/s3.md#opt-in-multipart-staging)
   to the S3 Parquet transactional sink.
 

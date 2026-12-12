@@ -72,14 +72,15 @@ impl Source {
 
     async fn restore(&self, cursor: &Cursor) -> Result<Position> {
         let position = Position::decode(cursor, self.config.identity(&self.endpoint))?;
-        let live = self.capture().await?;
-        if live.position().server_uuid() != position.server_uuid {
-            return Err(fail(
-                "open",
-                "the saved position belongs to a different MySQL instance",
-            ));
-        }
-        live.close().await?;
+        MySqlSnapshotCut::validate_resume(
+            &self.config.snapshot_config(),
+            &self.endpoint.url,
+            self.endpoint.snapshot_tls(),
+            &position.server_uuid,
+            &self.config.primary_key,
+            &self.config.value_column,
+        )
+        .await?;
         Ok(position)
     }
 
@@ -137,7 +138,11 @@ fn publish(
 impl Reading {
     async fn next(&mut self, config: &CdcConfig, endpoint: &Endpoint) -> Result<SourceEvent> {
         loop {
-            let event = self.feed.next().await?;
+            // The server emits heartbeats even during business inactivity.
+            // Bound a whole packet, including a stalled header or body.
+            let event = tokio::time::timeout(config.timeout, self.feed.next())
+                .await
+                .map_err(|_| fail("read", "MySQL replication event or heartbeat timed out"))??;
             match event.kind {
                 EventKind::Heartbeat => return Ok(SourceEvent::Idle),
                 EventKind::TransactionPayload => return self.commit(&event, config, endpoint),
@@ -186,7 +191,7 @@ impl Reading {
             max_events: MAX_EVENTS,
         };
         let changes = decode_transaction(&event.bytes, &target)?;
-        let mut rows = EventBatch::default();
+        let mut rows = EventBatch::for_changes(&changes);
         rows.append_changes(&changes, config)?;
         let mut next = self.position.clone();
         next.offset = event.end_position;

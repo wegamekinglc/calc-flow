@@ -383,6 +383,13 @@ pub trait StreamSource: Send {
         false
     }
 
+    /// Reconciles a durable broker acknowledgement after terminal recovery.
+    /// This hook runs without opening a data pump. Implementations must be
+    /// idempotent and release temporary resources before returning.
+    async fn recover_terminal_ack(&mut self, _cursor: &Cursor) -> Result<()> {
+        Ok(())
+    }
+
     /// Declares optional immutable managed input history before any I/O.
     fn history_spec(&self) -> Option<crate::SourceHistorySpec> {
         None
@@ -465,6 +472,12 @@ pub trait SourceCheckpointGate: Send + Sync {
     /// Waits until a checkpoint can cut the source without splitting its
     /// current external transaction or initial consistent snapshot.
     async fn wait_ready(&self) -> Result<()>;
+
+    /// Rechecks the actual accepted cursor after admission pauses. This covers
+    /// in-flight batches and terminal cuts that can race with readiness.
+    fn accepts_cursor(&self, _cursor: &Cursor) -> bool {
+        true
+    }
 }
 
 struct SourceAdapter<S> {
@@ -497,6 +510,11 @@ impl<S: StreamSource> InternalStreamSource for SourceAdapter<S> {
 
     async fn prepare_history(&mut self, history: crate::SourceHistoryContext) -> Result<()> {
         self.source.prepare_history(history).await
+    }
+    async fn recover_terminal_ack(&mut self, cursor: InternalCursor) -> Result<()> {
+        self.source
+            .recover_terminal_ack(&Cursor { inner: cursor })
+            .await
     }
     async fn open(&mut self, cursor: Option<InternalCursor>) -> Result<()> {
         self.source.open(cursor.map(|inner| Cursor { inner })).await
@@ -591,6 +609,12 @@ struct SourceCheckpointGateAdapter {
 impl InternalSourceCheckpointGate for SourceCheckpointGateAdapter {
     async fn wait_ready(&self) -> Result<()> {
         self.inner.wait_ready().await
+    }
+
+    fn accepts_cursor(&self, cursor: &InternalCursor) -> bool {
+        self.inner.accepts_cursor(&Cursor {
+            inner: cursor.clone(),
+        })
     }
 }
 
@@ -739,6 +763,9 @@ impl SinkRecovery {
 /// Async transactional sink lifecycle.
 #[async_trait]
 pub trait TransactionalStreamSink: Send {
+    /// Supplies a stable, opaque identity for an unpublished first epoch.
+    /// Recovered durable evidence takes precedence over this initial identity.
+    fn set_checkpoint_lineage(&mut self, _identity: [u8; 16]) {}
     /// Opens connector resources.
     async fn open(&mut self) -> Result<()>;
     /// Waits for any non-cancellable open work before release of job ownership.
@@ -793,6 +820,9 @@ struct TransactionalSinkAdapter<S> {
 
 #[async_trait]
 impl<S: TransactionalStreamSink> InternalTransactionalStreamSink for TransactionalSinkAdapter<S> {
+    fn set_checkpoint_lineage(&mut self, identity: [u8; 16]) {
+        self.sink.set_checkpoint_lineage(identity);
+    }
     async fn open(&mut self) -> Result<()> {
         self.sink.open().await
     }

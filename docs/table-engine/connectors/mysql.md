@@ -150,7 +150,9 @@ StreamingRunner APIs.
 
 Use MySQL 8.4 and an InnoDB table with exactly two visible columns in physical
 order. The first is a `BIGINT UNSIGNED` primary key. The second is
-`TEXT NOT NULL` with collation `utf8mb4_0900_ai_ci`. Select the database in
+`TEXT NOT NULL` with collation `utf8mb4_0900_ai_ci`. The key may use
+`AUTO_INCREMENT`. No other column extras are supported. Use a nonempty
+password and `caching_sha2_password`. Select the database in
 the URL and supply the public CA bundle as PEM text. Use a replication
 server ID unique among active readers. The reader needs `SELECT` on the
 table and server permissions for the global read lock and replication.
@@ -162,7 +164,12 @@ DDL, another table map, an unavailable file, or rotation stops the read.
 Transactions are capped at 64 emitted row changes, 256 inner events, and
 64 KiB expanded data. Each initial or live image value is capped at
 256 UTF-8 bytes. The row, byte, and deadline options also bound the whole
-initial snapshot before it emits any rows.
+initial snapshot before it emits any rows. During replication,
+`timeout_seconds` bounds the wait for each complete packet, including
+heartbeats on an idle connection. Reopen a timed-out source from its last
+durable checkpoint. Recovery checks the server UUID, binary log and
+schema using one session without acquiring another global read lock.
+The initial snapshot still requires that lock.
 
 | Field          | Arrow type | Nullable |
 |----------------|------------|----------|

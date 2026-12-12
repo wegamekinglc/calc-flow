@@ -2141,7 +2141,7 @@ async fn run_job_driver(
         mut plan,
         morsel_worker_limit: _,
         mut sources,
-        sinks,
+        mut sinks,
         progress: prepared_progress,
         delivery_mode: _,
         delivery_proofs: _,
@@ -2217,6 +2217,27 @@ async fn run_job_driver(
     };
     if let Some(checkpoint) = checkpoint.as_ref() {
         core.runtime_status.lock().checkpoint = Some(checkpoint.status.clone());
+        if checkpoint.managed {
+            // Before the first manifest exists a restart must recognize its
+            // own abandoned preparations without exposing the storage path.
+            for (output, bindings) in &mut sinks {
+                for sink in bindings {
+                    let mut digest = Sha256::new();
+                    for part in [
+                        checkpoint.manifest_root.as_os_str().as_encoded_bytes(),
+                        plan.fingerprint.as_bytes(),
+                        output.as_bytes(),
+                        sink.sink_id.as_str().as_bytes(),
+                    ] {
+                        digest.update(part);
+                        digest.update([0]);
+                    }
+                    let mut id = [0; 16];
+                    id.copy_from_slice(&digest.finalize()[..16]);
+                    sink.binding.set_checkpoint_lineage(id);
+                }
+            }
+        }
     }
     if let Err(error) = source_history::configure(
         checkpoint.as_ref(),
@@ -2315,9 +2336,9 @@ async fn run_job_driver(
                         ));
                     }
                 }
-                drop(sources);
                 return core.prepare_driver_report(
-                    recover_terminal_manifest_v4(launch_id, &core, checkpoint, sinks).await,
+                    recover_terminal_manifest_v4(launch_id, &core, checkpoint, sources, sinks)
+                        .await,
                 );
             }
             Ok(false) => {}
@@ -2913,10 +2934,43 @@ async fn restore_v4_terminal_snapshot(
     }
 }
 
+async fn recover_terminal_acks(
+    sources: &mut BTreeMap<String, SourceBinding>,
+    checkpoint: &OpenedCheckpointRuntime,
+    cancellation: &CancellationToken,
+) -> crate::Result<()> {
+    let selected = checkpoint
+        .selected_v4
+        .as_ref()
+        .expect("terminal v4 manifest was selected");
+    let reconcile = async {
+        for (id, binding) in sources {
+            if let Some(cursor) = selected
+                .manifest
+                .sources
+                .get(id)
+                .and_then(|entry| entry.cursor.as_ref())
+            {
+                binding.recover_terminal_ack(id, cursor).await?;
+            }
+        }
+        Ok(())
+    };
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(CalcFlowError::Cancelled { run_id: "terminal-ack".into() }),
+        result = tokio::time::timeout(checkpoint.config.checkpoint_timeout, reconcile) =>
+            result.unwrap_or_else(|_| Err(CalcFlowError::CheckpointMismatch {
+                message: "terminal source acknowledgement timed out".into(),
+            })),
+    }
+}
+
 async fn recover_terminal_manifest_v4(
     launch_id: LaunchId,
     core: &Arc<JobCore>,
     checkpoint: &OpenedCheckpointRuntime,
+    mut sources: BTreeMap<String, SourceBinding>,
     sinks: BTreeMap<String, Vec<ValidatedOrdinarySink>>,
 ) -> DriverReport {
     let recovery_timer = core.metrics.timer();
@@ -2927,9 +2981,12 @@ async fn recover_terminal_manifest_v4(
         return finish_failed_launch(launch_id, failures, &mut resources, &mut supervisor).await;
     }
     let (_, mut opened_sinks) = opened_connector_bindings(std::mem::take(&mut resources));
-    if let Err(error) =
-        recover_opened_sinks_v4(&mut opened_sinks, checkpoint, &core.launch_cancel).await
-    {
+    let recovery = async {
+        recover_opened_sinks_v4(&mut opened_sinks, checkpoint, &core.launch_cancel).await?;
+        recover_terminal_acks(&mut sources, checkpoint, &core.launch_cancel).await
+    }
+    .await;
+    if let Err(error) = recovery {
         let mut resources = connector_resources(BTreeMap::new(), opened_sinks);
         let mut supervisor = TaskSupervisor::new(core.launch_cancel.clone());
         return finish_failed_launch(

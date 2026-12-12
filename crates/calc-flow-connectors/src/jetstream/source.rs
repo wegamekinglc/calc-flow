@@ -191,13 +191,12 @@ impl Source {
         }
     }
 
-    async fn initialize(&self, resume: Option<&Cursor>) -> Result<Active> {
+    async fn initialize(&self, resume: Option<&Cursor>, terminal: bool) -> Result<Active> {
         let (stream, consumer) = self.connect().await?;
         let consumer_info = consumer.cached_info();
         let identity = Identity::new(&self.settings, stream.cached_info(), consumer_info);
         let durable = resume.map_or(Ok(0), |cursor| identity.sequence(cursor))?;
-        let floor = resume_floor(consumer_info, durable)?;
-        validate_retained(stream.cached_info(), next_sequence(floor)?)?;
+        let floor = validated_floor(stream.cached_info(), consumer_info, durable, terminal)?;
         *self.ack.state.lock().await = Some(AckState {
             identity: identity.clone(),
             durable: floor,
@@ -283,11 +282,15 @@ impl StreamSource for Source {
         true
     }
 
+    async fn recover_terminal_ack(&mut self, cursor: &Cursor) -> Result<()> {
+        self.initialize(Some(cursor), true).await.map(drop)
+    }
+
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
         if self.active.is_some() {
             return Err(fail("open", "JetStream source is already open"));
         }
-        self.active = Some(self.initialize(cursor.as_ref()).await?);
+        self.active = Some(self.initialize(cursor.as_ref(), false).await?);
         Ok(())
     }
 
@@ -310,7 +313,9 @@ impl StreamSource for Source {
 
     async fn close(&mut self) -> Result<()> {
         self.active = None;
-        *self.ack.state.lock().await = None;
+        // Terminal publication follows pump shutdown. The coordinator owns
+        // the last pending ACK until it publishes or abandons the checkpoint.
+        self.ack = Arc::new(Acknowledger::default());
         Ok(())
     }
 }
@@ -488,6 +493,20 @@ fn validate_delivery(config: &consumer::Config) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn validated_floor(
+    stream: &stream::Info,
+    consumer: &consumer::Info,
+    durable: u64,
+    terminal: bool,
+) -> Result<u64> {
+    let floor = resume_floor(consumer, durable)?;
+    // Settled terminal positions have no future tail to consume.
+    if !terminal || floor != durable {
+        validate_retained(stream, next_sequence(floor)?)?;
+    }
+    Ok(floor)
 }
 
 fn resume_floor(info: &consumer::Info, durable: u64) -> Result<u64> {
