@@ -7,6 +7,9 @@
 //! same transaction as the data. Connection credentials arrive only
 //! through the secret resolver as a `postgresql://…` URL.
 
+mod append;
+mod finite;
+
 use async_trait::async_trait;
 use calc_flow::{
     ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, ConnectorCapabilities,
@@ -458,29 +461,7 @@ impl PostgresSource {
 
     async fn load_columns(&mut self) -> std::result::Result<(), tokio_postgres::Error> {
         let client = self.client.as_ref().expect("connection established");
-        let rows = client
-            .query(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull \
-                 FROM pg_attribute a \
-                 JOIN pg_class c ON c.oid = a.attrelid \
-                 WHERE c.oid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
-                 ORDER BY a.attnum",
-                &[&self.config.table],
-            )
-            .await?;
-        self.columns = rows
-            .iter()
-            .map(|row| {
-                let name: String = row.get(0);
-                let type_name: String = row.get(1);
-                let nullable: bool = row.get(2);
-                PgColumn {
-                    data_type: parse_pg_type(&type_name),
-                    name,
-                    nullable,
-                }
-            })
-            .collect();
+        self.columns = fetch_columns(client, &self.config.table).await?;
         Ok(())
     }
 
@@ -887,6 +868,35 @@ fn cursor_cell_to_string(
     }
 }
 
+async fn fetch_columns(
+    client: &Client,
+    table: &str,
+) -> std::result::Result<Vec<PgColumn>, tokio_postgres::Error> {
+    let rows = client
+        .query(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull \
+                 FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 WHERE c.oid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY a.attnum",
+            &[&table],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let name: String = row.get(0);
+            let type_name: String = row.get(1);
+            let nullable: bool = row.get(2);
+            PgColumn {
+                data_type: parse_pg_type(&type_name),
+                name,
+                nullable,
+            }
+        })
+        .collect())
+}
+
 fn redact_url_error(message: &str) -> String {
     message
         .split_whitespace()
@@ -1010,30 +1020,52 @@ impl PostgresSinkConfig {
     /// Returns [`CalcFlowError::InvalidArgument`] naming the offending
     /// option.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
-        if options.contains_key("url_key") {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "options".into(),
-                message: "the connection URL must use a secret reference".into(),
-            });
-        }
-        let mode = parse_sink_mode(options)?;
-        let conflict_columns = parse_conflict_columns(options)?;
-        if mode == PgSinkMode::Upsert && conflict_columns.is_empty() {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "conflict_columns".into(),
-                message: "upsert mode requires at least one explicit conflict column".into(),
-            });
-        }
-        Ok(Self {
-            table: pg_identifier(&required_string(options, "table")?)?,
+        Self::parse(options).map(|(config, _)| config)
+    }
+
+    fn parse(options: &JsonMap) -> Result<(Self, usize)> {
+        let (mode, conflict_columns) = sink_mode_and_conflicts(options)?;
+        let statement_rows = append::statement_rows(options, mode)?;
+        let table = pg_identifier(&required_string(options, "table")?)?;
+        let pipeline = required_string(options, "pipeline")?;
+        let output = required_string(options, "output")?;
+        let (max_epoch_rows, max_epoch_bytes) = parse_epoch_limits(options)?;
+        let config = Self {
+            table,
             mode,
             conflict_columns,
-            pipeline: required_string(options, "pipeline")?,
-            output: required_string(options, "output")?,
-            max_epoch_rows: positive_sink_bound(options, "max_epoch_rows", 8192)?,
-            max_epoch_bytes: positive_sink_bound(options, "max_epoch_bytes", 64 * 1024 * 1024)?,
-        })
+            pipeline,
+            output,
+            max_epoch_rows,
+            max_epoch_bytes,
+        };
+        Ok((config, statement_rows))
     }
+}
+
+fn parse_epoch_limits(options: &JsonMap) -> Result<(u64, u64)> {
+    Ok((
+        positive_sink_bound(options, "max_epoch_rows", 8192)?,
+        positive_sink_bound(options, "max_epoch_bytes", 64 * 1024 * 1024)?,
+    ))
+}
+
+fn sink_mode_and_conflicts(options: &JsonMap) -> Result<(PgSinkMode, Vec<String>)> {
+    if options.contains_key("url_key") {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "options".into(),
+            message: "the connection URL must use a secret reference".into(),
+        });
+    }
+    let mode = parse_sink_mode(options)?;
+    let conflict_columns = parse_conflict_columns(options)?;
+    if mode == PgSinkMode::Upsert && conflict_columns.is_empty() {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "conflict_columns".into(),
+            message: "upsert mode requires at least one explicit conflict column".into(),
+        });
+    }
+    Ok((mode, conflict_columns))
 }
 
 fn positive_sink_bound(options: &JsonMap, key: &str, default: u64) -> Result<u64> {
@@ -1187,6 +1219,7 @@ fn decode_evidence_rows(
 /// The ordinary at-least-once `PostgreSQL` append/upsert sink.
 pub struct PostgresSink {
     config: PostgresSinkConfig,
+    append_statement_rows: usize,
     client: Option<Client>,
     connection_driver: Option<ConnectionDriver>,
     pending_url: Option<String>,
@@ -1208,10 +1241,17 @@ impl PostgresSink {
         }
         Ok(Self {
             config,
+            append_statement_rows: 1,
             client: None,
             connection_driver: None,
             pending_url: None,
         })
+    }
+
+    fn single_row_sql(&self, names: &[String]) -> Result<Option<String>> {
+        (self.append_statement_rows == 1 || names.is_empty())
+            .then(|| compile_insert_sql(&self.config, names))
+            .transpose()
     }
 
     fn with_endpoint(mut self, endpoint_url: String) -> Self {
@@ -1235,9 +1275,7 @@ impl StreamSink for PostgresSink {
         Ok(())
     }
 
-    // This method validates the complete Arrow-to-PostgreSQL row contract
-    // before mutating the pending transaction buffer.
-    // #lizard forgives
+    // The transaction spans every record batch and statement in this write.
     async fn write(&mut self, batch: &Batch) -> Result<()> {
         let payload = batch
             .table_payload()
@@ -1248,7 +1286,7 @@ impl StreamSink for PostgresSink {
             .iter()
             .map(|field| pg_identifier(field.name()))
             .collect::<Result<Vec<_>>>()?;
-        let sql = compile_insert_sql(&self.config, &names)?;
+        let single_row = self.single_row_sql(&names)?;
         let client = self
             .client
             .as_mut()
@@ -1257,21 +1295,18 @@ impl StreamSink for PostgresSink {
             .transaction()
             .await
             .map_err(|error| fail("write", &error.to_string()))?;
-        for record in payload.batches() {
-            for row in 0..record.num_rows() {
-                let values = (0..names.len())
-                    .map(|column| crate::database_types::cell_value(record.column(column), row))
-                    .collect::<Result<Vec<_>>>()?;
-                let params = values
-                    .iter()
-                    .map(|value| value as &(dyn ToSql + Sync))
-                    .collect::<Vec<_>>();
-                transaction
-                    .execute(&sql, &params)
-                    .await
-                    .map_err(|error| fail("write", &error.to_string()))?;
-            }
-        }
+        if let Some(sql) = single_row {
+            write_single_rows(&transaction, &sql, names.len(), payload.batches()).await
+        } else {
+            append::write_groups(
+                &transaction,
+                &self.config.table,
+                &names,
+                payload.batches(),
+                self.append_statement_rows,
+            )
+            .await
+        }?;
         transaction
             .commit()
             .await
@@ -1281,6 +1316,30 @@ impl StreamSink for PostgresSink {
     async fn close(&mut self) -> Result<()> {
         settle_connection(&mut self.client, &mut self.connection_driver).await
     }
+}
+
+async fn write_single_rows(
+    transaction: &tokio_postgres::Transaction<'_>,
+    sql: &str,
+    width: usize,
+    records: &[arrow::record_batch::RecordBatch],
+) -> Result<()> {
+    for record in records {
+        for row in 0..record.num_rows() {
+            let values = (0..width)
+                .map(|column| crate::database_types::cell_value(record.column(column), row))
+                .collect::<Result<Vec<_>>>()?;
+            let params = values
+                .iter()
+                .map(|value| value as &(dyn ToSql + Sync))
+                .collect::<Vec<_>>();
+            transaction
+                .execute(sql, &params)
+                .await
+                .map_err(|error| fail("write", &error.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The transactional `PostgreSQL` sink with the epoch ledger.
@@ -1876,11 +1935,11 @@ impl ConnectorSinkFactory for PostgresSinkFactory {
         options: &JsonMap,
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSink>> {
-        let config = PostgresSinkConfig::from_options(options)?;
+        let (config, append_statement_rows) = PostgresSinkConfig::parse(options)?;
         let endpoint_url = resolve_connection_url(secrets, "url")?;
-        Ok(Box::new(
-            PostgresSink::new(config)?.with_endpoint(endpoint_url),
-        ))
+        let mut sink = PostgresSink::new(config)?.with_endpoint(endpoint_url);
+        sink.append_statement_rows = append_statement_rows;
+        Ok(Box::new(sink))
     }
 
     async fn open_transactional(
@@ -1930,6 +1989,10 @@ fn postgresql_connector_descriptor() -> ConnectorDescriptor {
             ("conflict_columns".to_string(), serde_json::json!("array")),
             ("pipeline".to_string(), serde_json::json!("string")),
             ("output".to_string(), serde_json::json!("string")),
+            (
+                "append_statement_rows".to_string(),
+                serde_json::json!("u64"),
+            ),
             ("max_epoch_rows".to_string(), serde_json::json!("u64")),
             ("max_epoch_bytes".to_string(), serde_json::json!("u64")),
             ("slot".to_string(), serde_json::json!("string")),
@@ -1948,13 +2011,23 @@ fn postgresql_connector_descriptor() -> ConnectorDescriptor {
 ///
 /// Returns the registry conflict error when the connector slot is occupied.
 pub fn register_postgresql_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
+    let finite = std::sync::Arc::new(finite::SnapshotFactory::new());
+    if registry
+        .snapshot()
+        .resolve_finite_source(&connector_identity())
+        .is_ok()
+    {
+        // Report the occupied slot without changing the stream registration.
+        return registry.register_finite_source(finite);
+    }
     registry.register_connector(
         postgresql_connector_descriptor(),
         ConnectorFactories::both(
             std::sync::Arc::new(PostgresSourceFactory::new()),
             std::sync::Arc::new(PostgresSinkFactory::new()),
         ),
-    )
+    )?;
+    registry.register_finite_source(finite)
 }
 
 #[cfg(test)]

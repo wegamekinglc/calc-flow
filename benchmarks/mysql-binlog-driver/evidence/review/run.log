@@ -1,0 +1,2 @@
+MySQL binlog plain: 3.638 ms median, 3.993 ms p95 (10 samples)
+MySQL binlog compressed: 3.337 ms median, 3.981 ms p95 (10 samples)

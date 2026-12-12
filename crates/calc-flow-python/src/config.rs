@@ -8,8 +8,13 @@ use pyo3::{
     types::{PyAny, PyBool, PyList, PyMapping},
 };
 
-use crate::arrow_compat::ArrowSchema;
 use crate::pipeline::{PyExecutionPlan, PyStreamExecutionPlan};
+use crate::{arrow_compat::ArrowSchema, batch_connector::PyBatchConnectorPlan};
+
+enum CompiledBatchProject {
+    Graph(Arc<calc_flow::BatchExecutionPlan>),
+    Connectors(PyBatchConnectorPlan),
+}
 
 const CLEARED_RUNTIME_MESSAGE: &str = "Runtime has been cleared by garbage collection";
 
@@ -615,6 +620,18 @@ impl PyRuntime {
         let project = calc_flow::import_project_json(project_json.as_bytes())
             .map_err(crate::error::to_py_err)?;
         let report = match &project.runtime {
+            calc_flow::RuntimeSpec::Batch(_)
+                if !project.sources.is_empty() || !project.sinks.is_empty() =>
+            {
+                py.detach(|| {
+                    calc_flow::validate_batch_connector_project(
+                        &project,
+                        &runtime.providers,
+                        &runtime.udfs,
+                        &runtime.connectors,
+                    )
+                })
+            }
             calc_flow::RuntimeSpec::Batch(_) => {
                 calc_flow::validate_project(&project, &runtime.providers, &runtime.udfs)
             }
@@ -681,6 +698,61 @@ impl PyRuntime {
         ))
     }
 
+    fn compile_batch_project(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        project_json: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let runtime = slf.snapshot()?;
+        let compiled = py
+            .detach(|| {
+                let project = calc_flow::import_project_json(project_json.as_bytes())?;
+                if project.sources.is_empty() && project.sinks.is_empty() {
+                    calc_flow::compile_project(&project, &runtime.providers, &runtime.udfs)
+                        .map(|plan| CompiledBatchProject::Graph(Arc::new(plan)))
+                } else {
+                    calc_flow::compile_batch_connector_project(
+                        &project,
+                        &runtime.providers,
+                        &runtime.udfs,
+                        &runtime.connectors,
+                    )
+                    .map(|plan| CompiledBatchProject::Connectors(PyBatchConnectorPlan::new(plan)))
+                }
+            })
+            .map_err(crate::error::to_py_err)?;
+        match compiled {
+            CompiledBatchProject::Graph(plan) => {
+                let owner = slf.into_pyobject(py)?.into_any().unbind();
+                Py::new(
+                    py,
+                    PyExecutionPlan::new_with_owner(plan, runtime.tokio, owner),
+                )
+                .map(Py::into_any)
+            }
+            CompiledBatchProject::Connectors(plan) => Py::new(py, plan).map(Py::into_any),
+        }
+    }
+
+    fn compile_batch_connector_project(
+        &self,
+        py: Python<'_>,
+        project_json: &str,
+    ) -> PyResult<PyBatchConnectorPlan> {
+        let runtime = self.snapshot()?;
+        py.detach(|| {
+            let project = calc_flow::import_project_json(project_json.as_bytes())?;
+            calc_flow::compile_batch_connector_project(
+                &project,
+                &runtime.providers,
+                &runtime.udfs,
+                &runtime.connectors,
+            )
+            .map(PyBatchConnectorPlan::new)
+        })
+        .map_err(crate::error::to_py_err)
+    }
+
     fn compile_stream_project(
         slf: PyRef<'_, Self>,
         py: Python<'_>,
@@ -700,6 +772,27 @@ impl PyRuntime {
                     &runtime.udfs,
                     &runtime.connectors,
                     &requirements,
+                )
+            })
+            .map_err(crate::error::to_py_err)?;
+        let owner = slf.into_pyobject(py)?.into_any().unbind();
+        Ok(PyStreamExecutionPlan::new(plan, owner))
+    }
+
+    fn _compile_stream_connector_results(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        project_json: &str,
+    ) -> PyResult<PyStreamExecutionPlan> {
+        let runtime = slf.snapshot()?;
+        let plan = py
+            .detach(|| {
+                let project = calc_flow::import_project_json(project_json.as_bytes())?;
+                calc_flow::compile_stream_connector_results(
+                    &project,
+                    &runtime.providers,
+                    &runtime.udfs,
+                    &runtime.connectors,
                 )
             })
             .map_err(crate::error::to_py_err)?;

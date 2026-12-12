@@ -1,0 +1,4664 @@
+{
+  "status": "complete",
+  "rounds": [
+    [
+      {
+        "full": {
+          "first_visible_seconds": 0.19190218100266065,
+          "verified_drain_seconds": 0.19467936200089753,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 78700544,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.056228759000077844,
+          "verified_drain_seconds": 0.05901442700996995,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68173824,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.05446171900257468,
+          "verified_drain_seconds": 0.05723114300053567,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 67727360,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.17295637298957445,
+          "verified_drain_seconds": 0.1757595550006954,
+          "worker_cpu_seconds": 0.04,
+          "worker_peak_rss_bytes": 78934016,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.1697314799966989,
+          "verified_drain_seconds": 0.1757182519941125,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 78225408,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.060740397006156854,
+          "verified_drain_seconds": 0.0637378660030663,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 67932160,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.06748001200321596,
+          "verified_drain_seconds": 0.07034084900806192,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 68333568,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.22933183699205983,
+          "verified_drain_seconds": 0.23457084399706218,
+          "worker_cpu_seconds": 0.07,
+          "worker_peak_rss_bytes": 78675968,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.22061157200369053,
+          "verified_drain_seconds": 0.22731997800292447,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 78651392,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.05313855801068712,
+          "verified_drain_seconds": 0.05591350900067482,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68050944,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.05158628699427936,
+          "verified_drain_seconds": 0.054577685994445346,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68472832,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.1811564389936393,
+          "verified_drain_seconds": 0.18612599199695978,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 78909440,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.2604301279934589,
+          "verified_drain_seconds": 0.26529491099063307,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 79187968,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.05199899000581354,
+          "verified_drain_seconds": 0.05474279000191018,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68104192,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.059594577993266284,
+          "verified_drain_seconds": 0.062338203002582304,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 67506176,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.17299537299550138,
+          "verified_drain_seconds": 0.17574347100162413,
+          "worker_cpu_seconds": 0.04,
+          "worker_peak_rss_bytes": 79310848,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.19837321499653626,
+          "verified_drain_seconds": 0.20337345900770742,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 78872576,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.05528309899091255,
+          "verified_drain_seconds": 0.058172531993477605,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68104192,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.12746742500166874,
+          "verified_drain_seconds": 0.13042448200576473,
+          "worker_cpu_seconds": 0.08,
+          "worker_peak_rss_bytes": 68300800,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.259418633999303,
+          "verified_drain_seconds": 0.26250844199967105,
+          "worker_cpu_seconds": 0.12,
+          "worker_peak_rss_bytes": 79233024,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "projected": {
+          "first_visible_seconds": 0.05027738300850615,
+          "verified_drain_seconds": 0.05321440899570007,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 67883008,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.19943856200552545,
+          "verified_drain_seconds": 0.2070173940010136,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 78782464,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.21224884600087535,
+          "verified_drain_seconds": 0.2154389240022283,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 79187968,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.047449015008169226,
+          "verified_drain_seconds": 0.05017284900532104,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68157440,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.05259345399099402,
+          "verified_drain_seconds": 0.05539590900298208,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 67670016,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.20427083800313994,
+          "verified_drain_seconds": 0.2074612410069676,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 78766080,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.33422294100455474,
+          "verified_drain_seconds": 0.3390516049985308,
+          "worker_cpu_seconds": 0.07,
+          "worker_peak_rss_bytes": 78843904,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.06486020299780648,
+          "verified_drain_seconds": 0.06762013099796604,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 67670016,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.05036621600447688,
+          "verified_drain_seconds": 0.05310086101235356,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68632576,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.22770046000368893,
+          "verified_drain_seconds": 0.23251643200637773,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 78721024,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.3144364379986655,
+          "verified_drain_seconds": 0.31936302699614316,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 78983168,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.05260821699630469,
+          "verified_drain_seconds": 0.05566507899493445,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68292608,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.04983861399523448,
+          "verified_drain_seconds": 0.05256133999500889,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 68190208,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.17677802799153142,
+          "verified_drain_seconds": 0.18162328499602154,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 79200256,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.17788004000613,
+          "verified_drain_seconds": 0.18303613099851646,
+          "worker_cpu_seconds": 0.06,
+          "worker_peak_rss_bytes": 79183872,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.05162759299855679,
+          "verified_drain_seconds": 0.05429580398777034,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 68554752,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      },
+      {
+        "projected": {
+          "first_visible_seconds": 0.05017393299203832,
+          "verified_drain_seconds": 0.052932767997845076,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 68354048,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        },
+        "full": {
+          "first_visible_seconds": 0.16921645500406157,
+          "verified_drain_seconds": 0.17412062200310174,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 78700544,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        }
+      },
+      {
+        "full": {
+          "first_visible_seconds": 0.17130762099986896,
+          "verified_drain_seconds": 0.1779714060103288,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 79392768,
+          "s3_response_bytes": 50926006,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=32863-6363710",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6396566-12727413",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12760267-19091109",
+              "response_bytes": 6330843
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19123967-25454814",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25487675-31818522",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31851379-38182226",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38215080-44545927",
+              "response_bytes": 6330848
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44578783-50909625",
+              "response_bytes": 6330843
+            }
+          ]
+        },
+        "projected": {
+          "first_visible_seconds": 0.05329702200833708,
+          "verified_drain_seconds": 0.05603725300170481,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 67907584,
+          "s3_response_bytes": 279232,
+          "verified_rows": 65536,
+          "http_requests": [
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=50907370-50923753",
+              "response_bytes": 16384
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=4-32862",
+              "response_bytes": 32859
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=6363711-6396565",
+              "response_bytes": 32855
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=12727414-12760266",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=19091110-19123966",
+              "response_bytes": 32857
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=25454815-25487674",
+              "response_bytes": 32860
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=31818523-31851378",
+              "response_bytes": 32856
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=38182227-38215079",
+              "response_bytes": 32853
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+              "range": "bytes=44545928-44578782",
+              "response_bytes": 32855
+            }
+          ]
+        }
+      }
+    ]
+  ],
+  "parameters": {
+    "worker_cpu": "26",
+    "observer_cpus": [
+      28
+    ],
+    "input_rows": 65536,
+    "rows_per_group": 8192,
+    "rounds": 2,
+    "pairs_per_round": 10,
+    "budget_seconds": 600,
+    "invocation_seconds": 20
+  },
+  "environment": {
+    "git_sha": "9ae326078bd8ec544f7175c56334542662ef8694",
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "service": "rustfs 1.0.0\nbuild time   : 2026-09-16 07:46:30 +00:00\nbuild profile: release\nbuild os     : linux-x86_64\nrust version : rustc 1.98.1 (48a229cea 2026-09-01)\nrust channel : stable-x86_64-unknown-linux-gnu\ngit branch   : \ngit commit   : d47f54bfb2f39f48bd1adda334bd27e151fe85b8\ngit tag      : 1.0.0\ngit status   :",
+    "host": {
+      "system": "Linux",
+      "node": "chengli-i9",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026",
+      "machine": "x86_64",
+      "processor": ""
+    },
+    "python": "3.13.18",
+    "pyarrow": "24.0.0",
+    "sha256": {
+      "worker": "6c3fde74e3385764c5e377d5bcddc22ad1fad948a38d393806d88ab2fd5181ac",
+      "service": "a2dedb783bdf1ff6c97a25a0a07230e6488b3b63cef4eb80a2ab4c94006002bd",
+      "source_manifest": "fa750e39922962035eb0281667a05c995cdc8c7721f804fd5edc6fec7f3f157b",
+      "project": "a7640ce8ecff68aae0aebbc9b4f17f8ecb4e3961df1d2c30f66926e2f9f4ea79"
+    }
+  },
+  "fixture": {
+    "endpoint": "http://127.0.0.1:19354",
+    "bucket": "calc-flow-test-e6613de40b8c49de",
+    "key": "parquet/records.parquet",
+    "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+    "removed_version_id": "697b8177-c818-43bb-86ee-69e096fed9cc",
+    "latest_version_id": "0ef372a5-1fb0-4e77-bdb2-623bb196fe77",
+    "sha256": "dab1560d89b8235199aa8cf57c241be6bab16e472bd50e85d8f406bee61bdb20",
+    "bytes": 50923754
+  },
+  "warmup": {
+    "full": {
+      "first_visible_seconds": 0.21647697099251673,
+      "verified_drain_seconds": 0.22122548500192352,
+      "worker_cpu_seconds": 0.06,
+      "worker_peak_rss_bytes": 78786560,
+      "s3_response_bytes": 50926006,
+      "verified_rows": 65536,
+      "http_requests": [
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=50907370-50923753",
+          "response_bytes": 16384
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=4-32862",
+          "response_bytes": 32859
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=32863-6363710",
+          "response_bytes": 6330848
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=6363711-6396565",
+          "response_bytes": 32855
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=6396566-12727413",
+          "response_bytes": 6330848
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=12727414-12760266",
+          "response_bytes": 32853
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=12760267-19091109",
+          "response_bytes": 6330843
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=19091110-19123966",
+          "response_bytes": 32857
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=19123967-25454814",
+          "response_bytes": 6330848
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=25454815-25487674",
+          "response_bytes": 32860
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=25487675-31818522",
+          "response_bytes": 6330848
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=31818523-31851378",
+          "response_bytes": 32856
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=31851379-38182226",
+          "response_bytes": 6330848
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=38182227-38215079",
+          "response_bytes": 32853
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=38215080-44545927",
+          "response_bytes": 6330848
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=44545928-44578782",
+          "response_bytes": 32855
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=44578783-50909625",
+          "response_bytes": 6330843
+        }
+      ]
+    },
+    "projected": {
+      "first_visible_seconds": 0.0507359219918726,
+      "verified_drain_seconds": 0.051598715988802724,
+      "worker_cpu_seconds": 0.0,
+      "worker_peak_rss_bytes": 68026368,
+      "s3_response_bytes": 279232,
+      "verified_rows": 65536,
+      "http_requests": [
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=50907370-50923753",
+          "response_bytes": 16384
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=4-32862",
+          "response_bytes": 32859
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=6363711-6396565",
+          "response_bytes": 32855
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=12727414-12760266",
+          "response_bytes": 32853
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=19091110-19123966",
+          "response_bytes": 32857
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=25454815-25487674",
+          "response_bytes": 32860
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=31818523-31851378",
+          "response_bytes": 32856
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=38182227-38215079",
+          "response_bytes": 32853
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "ddac41c6-8654-4067-83f2-10f085196023",
+          "range": "bytes=44545928-44578782",
+          "response_bytes": 32855
+        }
+      ]
+    }
+  },
+  "summary": {
+    "paired_drain_intervals": [
+      {
+        "median": -69.84965411932387,
+        "low": -75.40316979972808,
+        "high": -63.72723648241057,
+        "coverage": 0.978515625
+      },
+      {
+        "median": -73.79645238690527,
+        "low": -80.05609470621468,
+        "high": -69.59994319518216,
+        "coverage": 0.978515625
+      }
+    ],
+    "medians": {
+      "full": {
+        "first_visible_seconds": 0.19890588850103086,
+        "verified_drain_seconds": 0.2051954265043605,
+        "worker_cpu_seconds": 0.06,
+        "worker_peak_rss_bytes": 78891008.0,
+        "s3_response_bytes": 50926006.0
+      },
+      "projected": {
+        "first_visible_seconds": 0.052873387503495906,
+        "verified_drain_seconds": 0.055789293997804634,
+        "worker_cpu_seconds": 0.01,
+        "worker_peak_rss_bytes": 68130816.0,
+        "s3_response_bytes": 279232.0
+      }
+    },
+    "projected_transfer_reduced": true
+  },
+  "elapsed_wall_seconds": 16.200390506986878
+}

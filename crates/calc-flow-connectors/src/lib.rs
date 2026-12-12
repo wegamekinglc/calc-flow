@@ -58,6 +58,18 @@ pub mod parquet;
 #[cfg(all(test, any(feature = "websocket", feature = "postgresql")))]
 mod tls_test_support;
 
+#[cfg(feature = "file")]
+mod batch_csv;
+#[cfg(feature = "file")]
+mod batch_file;
+#[cfg(feature = "file")]
+mod batch_ipc;
+#[cfg(feature = "file")]
+mod batch_ndjson;
+#[cfg(feature = "file")]
+mod batch_parquet;
+#[cfg(feature = "s3")]
+mod batch_s3;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 #[cfg(feature = "clickhouse")]
@@ -166,11 +178,17 @@ fn file_connector_descriptor() -> ConnectorDescriptor {
         config_schema: JsonMap::from([
             ("path".to_string(), serde_json::json!("string")),
             ("format".to_string(), serde_json::json!("string")),
+            (
+                "parquet_row_group_replay".to_string(),
+                serde_json::json!("boolean"),
+            ),
             ("header".to_string(), serde_json::json!("boolean")),
             ("schema".to_string(), serde_json::json!("array")),
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
             ("max_batch_bytes".to_string(), serde_json::json!("u64")),
             ("max_file_bytes".to_string(), serde_json::json!("u64")),
+            ("target_part_rows".to_string(), serde_json::json!("u64")),
+            ("target_part_bytes".to_string(), serde_json::json!("u64")),
             // Sink-side option naming the output directory under `path`.
             ("output".to_string(), serde_json::json!("string")),
         ]),
@@ -210,7 +228,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        FileSourceConfig::from_options(options).map(drop)
+        FileSource::from_options(options).map(drop)
     }
 
     async fn open(
@@ -218,8 +236,7 @@ impl ConnectorSourceFactory for FileSourceFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSource>> {
-        let config = FileSourceConfig::from_options(options)?;
-        Ok(Box::new(FileSource::new(config)?))
+        Ok(Box::new(FileSource::from_options(options)?))
     }
 }
 
@@ -299,7 +316,7 @@ impl ConnectorSinkFactory for FileSinkFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        FileSinkConfig::from_options(options).map(drop)
+        TransactionalParquetSink::validate_options(options)
     }
 
     async fn open(
@@ -307,8 +324,10 @@ impl ConnectorSinkFactory for FileSinkFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSink>> {
-        let config = FileSinkConfig::from_options(options)?;
-        Ok(Box::new(OrdinaryParquetSink::new(config, Epoch::INITIAL)?))
+        Ok(Box::new(OrdinaryParquetSink {
+            inner: TransactionalParquetSink::from_options(options)?,
+            epoch: Epoch::INITIAL,
+        }))
     }
 
     async fn open_transactional(
@@ -316,8 +335,9 @@ impl ConnectorSinkFactory for FileSinkFactory {
         options: &JsonMap,
         _secrets: &dyn SecretResolver,
     ) -> Result<Option<Box<dyn TransactionalStreamSink>>> {
-        let config = FileSinkConfig::from_options(options)?;
-        Ok(Some(Box::new(TransactionalParquetSink::new(config)?)))
+        Ok(Some(Box::new(TransactionalParquetSink::from_options(
+            options,
+        )?)))
     }
 }
 
@@ -343,15 +363,36 @@ pub fn register_format_codecs(registry: &mut ConnectorRegistry) -> Result<()> {
 /// Registers the built-in file connectors and their format codecs into
 /// one trusted registry (feature `file`).
 ///
+/// With the `s3` feature, this also registers S3 Parquet sources and a transactional sink.
+/// An occupied S3 source slot fails before the file and format registrations.
+///
 /// # Errors
 ///
 /// Returns the registry conflict error when a connector slot or format
 /// identity is already occupied.
 #[cfg(feature = "file")]
 pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
+    #[cfg(feature = "s3")]
+    batch_s3::preflight_registration(registry)?;
+    register_file_stream(registry)?;
+    registry.register_finite_source(Arc::new(batch_file::FileBatchSourceFactory::new()))?;
+    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))?;
+    #[cfg(feature = "s3")]
+    {
+        batch_s3::register_stream(registry)?;
+        registry.register_finite_source(Arc::new(batch_s3::S3ParquetSourceFactory::new()))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "file")]
+fn register_file_stream(registry: &mut ConnectorRegistry) -> Result<()> {
     register_format_codecs(registry)?;
     registry.register_format(FormatDescriptor {
         identity: FormatIdentity::new(parquet::IDENTITY, parquet::IDENTITY_VERSION)?,
+    })?;
+    registry.register_format(FormatDescriptor {
+        identity: FormatIdentity::new(batch_ipc::IDENTITY, "1")?,
     })?;
     registry.register_connector(
         file_connector_descriptor(),

@@ -108,6 +108,7 @@ async fn recovery_case(rows: u64, cuts: u64, idle_right: bool, projection: Proje
         true,
         Some(&gates),
         &ReplayObservation {
+            parquet_groups: false,
             rows: None,
             idle_right,
             projection,
@@ -155,6 +156,7 @@ async fn recovery_case(rows: u64, cuts: u64, idle_right: bool, projection: Proje
         true,
         None,
         &ReplayObservation {
+            parquet_groups: false,
             rows: Some(replay_count.clone()),
             idle_right: false,
             projection,

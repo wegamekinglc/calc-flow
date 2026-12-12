@@ -67,19 +67,21 @@ pub use batch::{
     TableBatch,
 };
 pub use config::{
-    ArrowFieldSpec, CompiledProjectSource, ConnectorRef, DataSourceSpec, DeliveryRequest, EdgeSpec,
-    FormatRef, NodeSpec, OperatorSpec, PROJECT_FORMAT_VERSION, PipelineSpec, PortSpec,
-    PositionSpec, ProjectSinkBinding, ProjectSourceBinding, ProjectSpec, ProjectWatermarkPolicy,
-    RunOptions, RuntimeSpec, StateConfig, StreamRunOptions, ValidationIssue, ValidationReport,
-    compile_project, compile_stream_project, compile_stream_project_graph, project_json_schema,
-    validate_project,
+    ArrowFieldSpec, BatchConnectorPlan, CompiledProjectSource, ConnectorRef, DataSourceSpec,
+    DeliveryRequest, EdgeSpec, FormatRef, NodeSpec, OperatorSpec, PROJECT_FORMAT_VERSION,
+    PipelineSpec, PortSpec, PositionSpec, ProjectSinkBinding, ProjectSourceBinding, ProjectSpec,
+    ProjectWatermarkPolicy, RunOptions, RuntimeSpec, StateConfig, StreamRunOptions,
+    ValidationIssue, ValidationReport, compile_batch_connector_project, compile_project,
+    compile_stream_connector_results, compile_stream_project, compile_stream_project_graph,
+    project_json_schema, validate_batch_connector_project, validate_project,
 };
 pub use connector::{
     ConnectorCapabilities, ConnectorDescriptor, ConnectorError, ConnectorFactories,
     ConnectorIdentity, ConnectorKind, ConnectorOperation, ConnectorRegistry,
     ConnectorRegistrySnapshot, ConnectorSinkFactory, ConnectorSourceFactory, DecodeBounds,
     DeliveryCapability, DeliveryParticipant, DeliveryProof, EnvironmentSecretResolver,
-    FormatDecoder, FormatDescriptor, FormatEncoder, FormatIdentity, ParticipantRole,
+    FiniteSinkFactory, FiniteSourceFactory, FiniteWriteContext, FiniteWriteReceipt, FormatDecoder,
+    FormatDescriptor, FormatEncoder, FormatIdentity, OpenedFiniteSource, ParticipantRole,
     ReplayCapability, SecretHandle, SecretReference, SecretResolver, SecretResolverKind,
     TransactionSupport, WatermarkSupport, validate_connector_options, validate_delivery_guarantee,
 };

@@ -1111,7 +1111,7 @@ impl StreamingRunner {
         checkpoints: Option<ManagedCheckpointRuntime>,
     ) -> Result<Self> {
         if let Some((project_sources, project_sinks)) = plan.take_project_bindings() {
-            if !sources.is_empty() || !sinks.is_empty() {
+            if !sources.is_empty() || (!project_sinks.is_empty() && !sinks.is_empty()) {
                 return Err(safe_error(CalcFlowError::InvalidArgument {
                     field: "bindings".into(),
                     message: "project-v3 plans own their connector bindings; external bindings must be empty"
@@ -1119,7 +1119,20 @@ impl StreamingRunner {
                 }));
             }
             sources = project_sources;
-            sinks = project_sinks;
+            if project_sinks.is_empty() {
+                if sinks
+                    .values()
+                    .flatten()
+                    .any(|sink| sink.delivery() != &SinkDelivery::Ordinary)
+                {
+                    return Err(safe_error(CalcFlowError::InvalidArgument {
+                        field: "sinks".into(),
+                        message: "project connector results require ordinary host sinks".into(),
+                    }));
+                }
+            } else {
+                sinks = project_sinks;
+            }
         }
         validate_binding_shapes(&plan, &sources, &sinks).map_err(safe_error)?;
         Ok(Self {

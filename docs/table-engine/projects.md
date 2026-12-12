@@ -6,10 +6,28 @@ Use the [shared project guide](../projects-guide.md) for project-v3
 serialization and storage. This guide describes the table graph, SQL
 configuration, and source and sink bindings stored in a project.
 
+- [Batch Parquet bindings](#batch-projects-and-connector-bindings)
 - [Connectors, watermarks and delivery](#stream-projects-and-connector-bindings)
 - [SQL aggregate output](#sql-aggregate-output)
 - [Late output](#late-side-output-projects), [union and event windows](#union-and-event-time-windows),
   and [backward ASOF](#bounded-backward-asof-join)
+
+## Batch projects and connector bindings
+
+A batch Parquet project uses `runtime.mode = "batch"` with an exact table
+schema in `sources[].schema`. The source and optional sink select the
+`calc-flow-connectors/file/2.0.0` connector and the `parquet/1` format. A
+source replaces the inline `data_sources` entry for its physical input.
+Omit `watermark` and use `delivery = "best_effort"` for a finite sink.
+
+Export the bindings from Python with
+`program.to_project(sources=sources, sinks=sinks)`. The export maps logical
+names to physical bindings. Compile the canonical project with
+`Runtime.compile_batch_project` in Python or
+`compile_batch_connector_project` with a connector registry snapshot in
+Rust. Compilation checks project bindings without opening the connector.
+The [file guide](connectors/file.md#batch-parquet) describes collection and
+publication with an operation ID.
 
 ## Stream projects and connector bindings
 
@@ -18,6 +36,10 @@ source/sink bindings, watermark policies, delivery requirements, and state
 configuration. Compile it with `compile_stream_project(project)` and start
 `StreamingRunner(plan)`. The plan supplies the registered connector factories
 and managed state settings.
+
+In an exact Arrow schema, `decimal128(precision, scale)` declares a fixed-point
+field. Precision ranges from 1 to 38 and scale ranges from zero to the precision.
+The connector must support that Arrow type for the selected format.
 
 A source binding's `watermark` selects `{"policy": "source_provided"}`,
 `{"policy": "disabled"}`, or `{"policy": "bounded_out_of_orderness"}` with

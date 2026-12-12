@@ -86,6 +86,13 @@ The opt-in requires all of the following:
   composed of row-local append expressions. Project preflight checks this
   before the connector opens.
 
+For single-message delivery across multiple partitions, the source resolves
+every partition's starting offset before emitting data. It uses
+`options.auto_offset_reset` to select the earliest or latest offsets and reports
+idleness while a broker is temporarily unavailable. The first cursor includes
+partitions that have yet to deliver a message. A saved cursor resumes from its
+explicit offsets.
+
 The source waits for the first message using its normal poll timeout and
 then polls only for immediately available messages. A group is bounded by
 the message count, `options.max_batch_rows`, and `options.max_batch_bytes`.

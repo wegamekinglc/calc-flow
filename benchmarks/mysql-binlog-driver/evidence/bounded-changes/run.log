@@ -1,0 +1,1 @@
+{"cpu_seconds": 0.02, "inner_median_ms": 0.005714, "inner_p95_ms": 0.0105129, "kind": "absolute_bounded_mysql_committed_changes", "median_ms": 6.6877055, "p95_ms": 7.657842800000001, "peak_rss_kib": 8520.0, "samples": 10, "worker_wall_clock_seconds": 0.9181842810066883}

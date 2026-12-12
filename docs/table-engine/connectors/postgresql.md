@@ -12,6 +12,28 @@ Use [the source example](#python-source-example) to read into Parquet, or
 [the sink example](#python-sink-example) to write from Parquet. Both use
 `pipe(order_totals)` with overloaded Python expressions.
 
+## Finite batch snapshots
+
+Use the `postgresql` connector in a batch project's `sources` with an exact
+Arrow `schema`, a lowercase `table` name and the `url` secret reference.
+Omit `format` and use `mode: "snapshot"` or omit `mode`. The finite plan owns
+one read-only, repeatable-read transaction and fetches projected columns
+through a server cursor. Concurrent row commits after the snapshot begins
+are outside the result. The reader preserves the order emitted by PostgreSQL,
+which may vary between snapshots. The table remains protected against schema-rewriting
+operations for the lifetime of the transaction.
+
+Use `collect` or `collect_async` on the compiled finite connector plan. Each run
+opens a fresh snapshot without a durable replay identity. The local atomic
+Parquet publisher requires a local file snapshot identity. Use the streaming
+PostgreSQL connector for incremental polling and logical change capture.
+
+`max_batch_rows` defaults to 8,192 and accepts 1 through 65,536. The source
+checks both retained PostgreSQL row data and decoded Arrow output against
+`max_batch_bytes`, which defaults to 8 MiB and accepts up to 256 MiB.
+An individual wire message can arrive before its size can be checked.
+The plan's separate row and memory budgets bound collection.
+
 ## Python source example
 
 Run [17_postgresql_source.py](../../../examples/17_postgresql_source.py).
@@ -158,6 +180,38 @@ when it opens. Older ledger rows have no such hashes. Recovery of an epoch
 recorded by an older version fails closed because its payload cannot be
 authenticated. Reconcile that epoch against the target table and durable
 checkpoint before resuming; do not remove the ledger row to force a replay.
+
+### Ordinary append statement size
+
+Ordinary append defaults to one parameterized INSERT per row. To group
+nearby rows into one prepared INSERT, set an explicit statement size:
+
+```json
+{
+  "options": {
+    "table": "orders_out",
+    "mode": "append",
+    "pipeline": "orders",
+    "output": "warehouse",
+    "append_statement_rows": 256
+  }
+}
+```
+
+`append_statement_rows` accepts integers from 1 through 1,024. The sink
+also caps each statement at 65,535 parameters and uses an 8 MiB budget
+for the estimated buffer of converted values. A row that exceeds the budget
+uses a single-row statement. All statements for one `write(Batch)` share
+one transaction, so failure in a later statement rolls back the entire
+batch and preserves prior successful writes.
+
+Use grouping only if the destination accepts one statement for multiple
+rows. Statement-level triggers, transition tables, defaults based on
+`statement_timestamp()`, and other statement-scoped behavior observe
+different boundaries. Grouping is available in append mode.
+
+See the [benchmark report](../../../benchmarks/connectors/postgres_append/README.md)
+for the paired native connector comparison.
 
 See the [connector overview](README.md) for shared delivery, secret,
 and recovery rules.

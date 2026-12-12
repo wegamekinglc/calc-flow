@@ -1,0 +1,20 @@
+{
+  "kind": "absolute_driver_diagnostics",
+  "profiles": [
+    {
+      "median_ms": 3.637542,
+      "mode": "plain",
+      "p95_ms": 3.9933140999999996,
+      "samples": 10,
+      "verified_changes_per_sample": 768
+    },
+    {
+      "median_ms": 3.3371195,
+      "mode": "compressed",
+      "p95_ms": 3.9806620999999995,
+      "samples": 10,
+      "verified_changes_per_sample": 768
+    }
+  ],
+  "worker_wall_clock_seconds": 0.9499176450044615
+}

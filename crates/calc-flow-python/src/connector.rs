@@ -3,6 +3,8 @@
 //! Exposes the connectors compiled into this wheel as data-only
 //! descriptors; the Python layer never constructs factory objects.
 
+use std::collections::BTreeSet;
+
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
@@ -23,20 +25,50 @@ fn registered_connectors(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     )
     .map_err(to_py_err)?;
     let snapshot = registry.snapshot();
-    let mut result = Vec::new();
-    for identity in snapshot.identities() {
-        let descriptor = match snapshot.resolve_source(&identity) {
-            Ok(factory) => factory.descriptor().clone(),
-            Err(calc_flow::CalcFlowError::NotFound { .. }) => snapshot
-                .resolve_sink(&identity)
-                .map_err(to_py_err)?
-                .descriptor()
-                .clone(),
-            Err(error) => return Err(to_py_err(error)),
-        };
-        result.push(connector_to_dict(py, &identity, &descriptor)?);
+    let identities = snapshot
+        .identities()
+        .into_iter()
+        .chain(snapshot.finite_identities())
+        .collect::<BTreeSet<_>>();
+    let mut result = Vec::with_capacity(identities.len());
+    for identity in identities {
+        let descriptor = connector_descriptor(&snapshot, &identity).map_err(to_py_err)?;
+        let dict = connector_to_dict(py, &identity, &descriptor)?;
+        dict.set_item(
+            "finite_read",
+            snapshot.resolve_finite_source(&identity).is_ok(),
+        )?;
+        dict.set_item(
+            "finite_write",
+            snapshot.resolve_finite_sink(&identity).is_ok(),
+        )?;
+        result.push(dict);
     }
     Ok(result)
+}
+
+fn connector_descriptor(
+    snapshot: &calc_flow::ConnectorRegistrySnapshot,
+    identity: &calc_flow::ConnectorIdentity,
+) -> calc_flow::Result<calc_flow::ConnectorDescriptor> {
+    snapshot
+        .resolve_source(identity)
+        .map(|factory| factory.descriptor().clone())
+        .or_else(|_| {
+            snapshot
+                .resolve_sink(identity)
+                .map(|factory| factory.descriptor().clone())
+        })
+        .or_else(|_| {
+            snapshot
+                .resolve_finite_source(identity)
+                .map(|factory| factory.descriptor().clone())
+        })
+        .or_else(|_| {
+            snapshot
+                .resolve_finite_sink(identity)
+                .map(|factory| factory.descriptor().clone())
+        })
 }
 
 fn connector_to_dict<'py>(

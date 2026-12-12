@@ -2,10 +2,167 @@
 
 [Documentation](../../README.md) / [Connectors](README.md) / File
 
-Read finite files or directory snapshots as CSV, JSON Lines, or Parquet,
-and write Parquet output through an atomic epoch sink.
+Bind local Parquet, CSV, NDJSON, and Arrow IPC files to finite batch plans. The
+streaming connector reads CSV, JSON Lines, and Parquet and publishes Parquet
+through an atomic epoch sink.
 
 Identity: `calc-flow-connectors/file/2.0.0`.
+
+## Batch Parquet
+
+A batch `Program` can bind a local Parquet file or a directory of Parquet
+files by logical input name. Declare the exact input Arrow schema with
+`table_input`. Use `cf.io.parquet_source(path)` for the input and
+`cf.io.parquet_sink(path)` for an output. The finite plan supports a single
+table source and one table output with a chain of row-local filters and
+projections. It reads selected columns and can skip row groups using
+supported integer comparisons. The input is read in file and row-group
+order by one reader. `max_batch_bytes` also caps the scan's retained
+metadata and the uncompressed size of each projected row group. If a
+selected group exceeds that bound, increase the limit or rewrite the
+input with smaller row groups. The sink writes in Rust and returns a
+receipt with the output name, row count, size, and content digest.
+
+Use `program.collect_async(sources)` to receive the named Arrow table, or
+`program.write_async(sources, sinks, operation_id=...)` to publish directly.
+The target parent must exist, and publication creates the file only if it is
+available for that operation. Persist the operation ID before starting a
+write that must be checked after restart. The exported project's
+`Runtime.compile_batch_project(...)` plan exposes
+`await plan.verify_async(operation_id)` to read the already published
+receipt. A retry with changed inputs or plan is a conflict. Batch project
+targets use `best_effort` as their delivery setting and report publish
+completion through the receipt. The writer checks the run deadline before
+publication. An already-started blocking file read can finish after a
+cancelled call returns. A process exit before publication can leave a
+`.calc-flow-parquet-*` staging file next to the target. Remove that file
+after confirming the owning process has stopped.
+
+Run [batch_parquet.py](../../../examples/batch_parquet.py) with the default
+wheel. The example checks collected rows, the exported project's
+publication receipt, and the published file independently.
+
+```bash
+uv run --no-sync python examples/batch_parquet.py
+```
+
+## Batch CSV
+
+A batch program can bind a local CSV file or a directory of CSV files using
+`cf.io.csv_source(path)`. Declare an exact schema with `table_input`. The
+reader checks that the header matches the declared names and order. Set
+`header=False` for headerless input. Directories are scanned in sorted file
+order, and empty files contribute zero rows.
+
+The Rust scanner consumes complete CSV records, including quoted line breaks,
+commas, and doubled quotes. It checks record shape and UTF-8 even when a query
+projects fewer columns. Values are converted to Arrow only for columns used by
+the query. Use `max_batch_rows` and `max_batch_bytes` to size batches. A
+single raw record or an output batch beyond the byte budget returns an error.
+
+```python
+import calc_flow as cf
+
+orders = cf.table_input("orders", schema=[cf.Field("id", "int64")])
+program = cf.Program("orders", mode="batch", outputs={"ids": orders.select("id")})
+sources = {"orders": cf.io.csv_source("orders.csv")}
+
+ids = program.collect(sources)["ids"]
+```
+
+To publish instead of collecting a table, pass the same CSV source and a
+`parquet_sink` to `Program.write_async`. The sink verifies that the input
+snapshot still describes the files used in the query. Use a target outside
+the source directory and retain the operation ID to verify publication later.
+
+Project-v3 uses the same `calc-flow-connectors/file/2.0.0` identity with the
+`csv/1` format reference on the source.
+
+## Batch NDJSON
+
+Bind a local newline-delimited JSON file or directory to a batch program
+with `cf.io.ndjson_source(path)`. Use `table_input` to declare the exact
+Arrow schema. A directory may contain `.ndjson` and `.jsonl` files, read in
+sorted order. Blank lines and empty files contribute zero rows.
+
+Use one UTF-8 JSON object per line. Field order is flexible. The reader
+rejects unknown fields, duplicate field names, and absent or null required
+fields. A missing nullable field produces null. The reader validates
+primitive types, integer ranges, and temporal strings across the object
+before converting the selected values with Arrow.
+
+`max_batch_rows` limits the number of rows emitted at once. `max_batch_bytes`
+limits each raw line, the total raw bytes in one batch, and the emitted Arrow
+batch size. Newline bytes count toward the raw line limit. Projection still
+validates the complete JSON object before converting the requested fields.
+
+```python
+import calc_flow as cf
+
+orders = cf.table_input("orders", schema=[cf.Field("id", "int64")])
+program = cf.Program("orders", mode="batch", outputs={"ids": orders.select("id")})
+sources = {"orders": cf.io.ndjson_source("orders.ndjson")}
+
+ids = program.collect(sources)["ids"]
+```
+
+Use `Program.write_async` with a `parquet_sink` to publish a target from the
+same NDJSON snapshot. Put the target outside the source directory. The
+Project-v3 source uses `calc-flow-connectors/file/2.0.0` with `json/1`.
+
+## Batch Arrow IPC
+
+Use `cf.io.ipc_source(path)` to bind a local Arrow IPC file or a directory
+of `.arrow` files. A single file may also use the `.ipc` extension. Directory
+entries must be regular files and are scanned in sorted filename order. The
+source uses the `arrow_ipc/1` format reference with
+`calc-flow-connectors/file/2.0.0`.
+
+Declare the exact input schema with `table_input`. The file schema must match
+the Project-v3 Arrow field names, order, types, and nullability without
+additional schema or field metadata. This profile supports uncompressed V5
+Arrow IPC file framing, native byte order, and the flat Project-v3 table
+types. Write those files with `pyarrow.ipc.new_file` and
+`pyarrow.ipc.IpcWriteOptions(compression=None)`. An Arrow IPC stream,
+dictionary layout, or compressed body returns an execution error.
+
+`max_batch_rows` defaults to 8,192 rows and `max_batch_bytes` defaults to
+64 MiB. The scanner checks both against each complete physical record batch
+before decoding, including unselected fields. Write smaller record batches
+or raise the appropriate limit when a batch exceeds it. The file footer and
+individual record metadata also have fixed caps of 8 MiB and 1 MiB,
+respectively. The Rust scanner reads each uncompressed record body into one
+bounded Arrow buffer and constructs arrays only for requested columns.
+An empty physical record batch adds zero rows and scanning continues. A
+schema-only file returns an empty table with the projected declared schema.
+
+```python
+import calc_flow as cf
+
+orders = cf.table_input("orders", schema=[cf.Field("id", "int64")])
+program = cf.Program("orders", mode="batch", outputs={"ids": orders.select("id")})
+sources = {"orders": cf.io.ipc_source("orders.arrow")}
+
+ids = program.collect(sources)["ids"]
+```
+
+Use the same input binding with `Program.write_async` and a `parquet_sink` for
+direct publication with an operation receipt. Keep the output outside the
+input directory so publication leaves the source snapshot unchanged.
+
+## Group small streaming writes
+
+For a streaming Parquet sink with managed checkpoints, set `target_part_rows` or
+`target_part_bytes` in `sinks[].options` to group consecutive batches
+with the same schema into one part. The byte target accounts for retained
+Arrow buffers. A single batch above a configured target gets its own
+part. The row target defaults to 65,536 when only a byte target is set,
+and the byte target defaults to 64 MiB when only a row target is set.
+The sink accepts up to 1,000,000 target rows and 256 MiB per target part.
+
+Pending rows flush at each checkpoint boundary before the manifest is prepared.
+Publication and recovery still use the same epoch directory and part inventory.
+When the options are omitted, each accepted batch creates one part.
 
 ## Python example
 
@@ -40,6 +197,38 @@ CSV and Parquet inputs must fit the configured file and batch bounds; JSON
 Lines can advance in bounded row chunks.
 The source skips zero-row CSV and Parquet files after checking compatibility
 with any configured schema, then continues reading the snapshot.
+
+
+## Parquet row-group replay
+
+Set `"format": "parquet"` and `"parquet_row_group_replay": true` in a file
+source's options to read a file in bounded Arrow batches and resume inside its
+row groups. The source preserves file order and row order. It records the
+absolute row, the row-group position, and a SHA-256 snapshot identity in each
+cursor. On restart it validates the exact input membership, content, schema
+declaration, and read limits before seeking past previously consumed rows.
+Future batches keep the same boundaries and sequence numbers as a continuous
+run. Empty Parquet files still have their schemas checked.
+
+`max_batch_rows` controls output batch size independently of the Parquet
+writer's row-group size. An Arrow batch that exceeds `max_batch_bytes` fails
+before admission. `max_file_bytes` bounds each stored file and each row
+group's uncompressed Parquet bytes. The local source hashes the full raw
+snapshot at open with bounded scratch space. Reading resumes with direct
+file access and skips decoding earlier row groups. On close, the source
+cancels a running snapshot hash and settles discovery, footer reads, and
+batch decoding before returning.
+
+For managed jobs that must recover after the original files change or
+disappear, construct a Rust source with
+`FrozenFileSource::with_parquet_row_group_replay` and use explicit source
+bindings. It reads
+checksum-verified managed history and retains one compressed file buffer
+charged to the history limit while decoding bounded batches.
+
+Existing Parquet jobs keep the default file-boundary cursor behavior. Resume
+an existing legacy checkpoint with `parquet_row_group_replay` omitted or
+set to `false`. Start a new checkpoint lineage to enable row-group replay.
 
 ## Project configuration
 

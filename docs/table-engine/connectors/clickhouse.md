@@ -93,6 +93,70 @@ docker stop calc-flow-example-ch
 The `--rm` option removes its container data on stop; the setup above can
 recreate it.
 
+## Finite batch collection
+
+Build the Python wheel with `--features connector-clickhouse` to bind a
+ClickHouse table to a finite batch project. Use the existing compiled
+project API and supply the endpoint through the `url` secret slot.
+The binding has a top-level exact Arrow schema and uses the same connector
+identity as the streaming source.
+
+```json
+{
+  "binding": "input",
+  "connector": {
+    "provider": "calc-flow-connectors",
+    "name": "clickhouse",
+    "version": "2.0.0"
+  },
+  "secrets": {
+    "url": {"resolver": "environment", "key": "CH_BATCH_URL"}
+  },
+  "options": {
+    "table": "orders",
+    "append_only": true,
+    "cursor_column": "seq",
+    "tie_breaker_column": "id",
+    "tie_breaker_unique": true,
+    "max_batch_rows": 8192,
+    "max_batch_bytes": 67108864
+  },
+  "schema": [
+    {"name": "seq", "data_type": "uint64", "nullable": false},
+    {"name": "id", "data_type": "uint64", "nullable": false},
+    {"name": "amount", "data_type": "float64", "nullable": true}
+  ]
+}
+```
+
+Use an ordinary `Memory` or `MergeTree` table. The two non-null integer
+cursor fields must jointly identify each row. Keep captured rows unchanged
+and visible for the entire run, with new rows appending at strictly higher
+composite keys. Each run captures the current upper composite key before
+scanning. Two scans in the same run share that key. A fresh run captures a
+new key. Updates, deletes, table replacement, and inserts below the upper
+key fall outside the append-only contract.
+
+The connector checks declared fields against the server catalog, including
+nullability. Supported scalar fields are integers, booleans, floats,
+`string`, `date32`, `timestamp[ms]`, `timestamp[us]`, and
+`timestamp[us, UTC]` with compatible ClickHouse types. The native
+JSONEachRow reader sets a page row limit and enforces the byte bound on
+the response and decoded batch. The connector forces server overflows to
+return errors and disables query caching and implicit limits or offsets.
+A scan that ends before the captured key returns an error. A cancelled
+collection drops its active HTTP request. The existing project collect row, memory, and timeout
+bounds also apply.
+
+```python
+import calc_flow as cf
+
+plan = cf.Runtime().compile_batch_project(project_json)
+output = plan.collect()["output"]
+```
+
+See the [finite ClickHouse benchmark](../../../benchmarks/connectors/batch_clickhouse/README.md).
+
 ## Project configuration
 
 These bindings also apply to graphs exported from Python expressions; follow
@@ -119,6 +183,42 @@ beyond the last accepted `(cursor, tie_breaker)` pair.
   }
 }
 ```
+
+### ArrowStream snapshot pages
+
+Set `"mode": "snapshot"` and `"read_format": "arrow_stream"` in source
+options to receive native Arrow record batches. Omitting `read_format` or
+selecting `"json_each_row"` uses JSONEachRow. Cursor catalog queries and the
+startup upper bound use JSONEachRow for either page format. The ArrowStream
+route requires two non-null integer cursor columns and retains the same
+ordered checkpoint position. In Rust, use `ClickHouseSource::from_options`
+to select the data-page format. `ClickHouseSource::new(config)` uses JSONEachRow.
+
+The result must match the declared field names, order, types, and
+nullability. The ArrowStream profile admits signed and unsigned 8-, 16-,
+32-, and 64-bit integers, `bool`, `float32`, `float64`, `string`, `date32`,
+`timestamp[ms]`, `timestamp[us]`, and `timestamp[us, UTC]` where the server
+emits the corresponding Arrow type. For example, a declared
+`timestamp[us, UTC]` field can read a `DateTime64(6, 'UTC')` column. Use the
+physical column's nullable flag in each declared field.
+
+Declare an exact fixed-point payload as `decimal128(38, 6)` for a matching
+`Nullable(Decimal(38, 6))` column. Precision must be between 1 and 38 and
+scale between zero and the precision. ArrowStream checks the physical Arrow
+type, precision and scale. JSONEachRow requests quoted decimals and rejects
+values with excess precision or scale before Arrow conversion. Nullable
+decimal columns preserve nulls. JSONEachRow also requests quoted decimal
+cursor values when capturing the snapshot upper bound and reading data pages.
+Use integer cursor columns for the ArrowStream profile.
+
+Both the HTTP response and the emitted Arrow batch obey `max_batch_bytes`.
+The IPC decoder checks the cumulative record rows against `max_batch_rows`
+and requires complete, uncompressed V5 stream framing with at most 1 MiB
+of metadata per message. A cancelled read leaves the accepted cursor
+unchanged. The source retains the blocking decode until it finishes,
+discards its result, and then closes, reopens, or requests the next page.
+
+See the [ClickHouse ArrowStream format](https://clickhouse.com/docs/reference/formats/Arrow/ArrowStream).
 
 Source and sink bindings require the `url` secret slot. A sink may set
 `"retry_deduplicated": true` with stable `pipeline` and `output` options. It

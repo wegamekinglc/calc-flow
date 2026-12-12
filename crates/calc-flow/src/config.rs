@@ -1,6 +1,11 @@
 mod asof;
+mod finite;
+mod finite_validation;
 mod late_output;
 mod native_static;
+
+pub use finite::BatchConnectorPlan;
+pub use finite_validation::{compile_batch_connector_project, validate_batch_connector_project};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -247,6 +252,17 @@ pub struct ArrowFieldSpec {
     pub nullable: bool,
 }
 
+impl ArrowFieldSpec {
+    /// Converts a portable declaration into an exact Arrow field.
+    ///
+    /// # Errors
+    /// Returns an invalid argument error when the declared type is outside the
+    /// portable project schema vocabulary.
+    pub fn to_arrow_field(&self) -> Result<Field> {
+        field_from_spec(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeSpec {
@@ -461,7 +477,10 @@ pub fn validate_project(
     providers: &ProviderRegistry,
     udfs: &UdfRegistrySnapshot,
 ) -> ValidationReport {
-    let issues = semantic_issues(project, providers, udfs, CompileMode::Batch);
+    let mut issues = semantic_issues(project, providers, udfs, CompileMode::Batch);
+    if issues.is_empty() {
+        issues.extend(finite_registry_required(project));
+    }
     if !issues.is_empty() {
         return ValidationReport {
             valid: false,
@@ -512,6 +531,9 @@ pub fn compile_project(
     if let Some(first) = issues.first() {
         return Err(validation_error(first));
     }
+    if let Some(issue) = finite_registry_required(project) {
+        return Err(validation_error(&issue));
+    }
     let plan = validated_project_builder(project, providers, CompileMode::Batch)?
         .compile_batch(udfs)?
         .with_static_input_specs(project.static_inputs.clone())?;
@@ -528,6 +550,21 @@ pub fn compile_project(
     Ok(plan)
 }
 
+fn finite_registry_required(project: &ProjectSpec) -> Option<ValidationIssue> {
+    let path = if !project.sources.is_empty() {
+        "sources"
+    } else if !project.sinks.is_empty() {
+        "sinks"
+    } else {
+        return None;
+    };
+    Some(issue(
+        path,
+        "finite_registry_required",
+        "batch connector bindings require compile_batch_connector_project and a connector registry",
+    ))
+}
+
 /// Compiles a strict, data-only project into a continuous stream plan.
 ///
 /// # Errors
@@ -541,6 +578,48 @@ pub fn compile_stream_project(
     connectors: &ConnectorRegistrySnapshot,
     requirements: &StreamRequirements,
 ) -> Result<StreamExecutionPlan> {
+    compile_bound_stream_project(project, providers, udfs, connectors, requirements, false)
+}
+
+/// Compiles a stream project whose outputs drain to host result sinks.
+///
+/// The project owns every dynamic source. The runner must supply one or
+/// more ordinary sinks for every output.
+///
+/// # Errors
+/// Rejects incomplete source bindings, explicit project sinks, and invalid
+/// graph, format, or connector declarations.
+#[doc(hidden)]
+pub fn compile_stream_connector_results(
+    project: &ProjectSpec,
+    providers: &ProviderRegistry,
+    udfs: &UdfRegistrySnapshot,
+    connectors: &ConnectorRegistrySnapshot,
+) -> Result<StreamExecutionPlan> {
+    if project.sources.is_empty() || !project.sinks.is_empty() {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "bindings".into(),
+            message: "connector results require project sources and host result sinks".into(),
+        });
+    }
+    compile_bound_stream_project(
+        project,
+        providers,
+        udfs,
+        connectors,
+        &StreamRequirements::default(),
+        true,
+    )
+}
+
+fn compile_bound_stream_project(
+    project: &ProjectSpec,
+    providers: &ProviderRegistry,
+    udfs: &UdfRegistrySnapshot,
+    connectors: &ConnectorRegistrySnapshot,
+    requirements: &StreamRequirements,
+    result_sinks: bool,
+) -> Result<StreamExecutionPlan> {
     let issues = semantic_issues(project, providers, udfs, CompileMode::Stream);
     if let Some(first) = issues.first() {
         return Err(validation_error(first));
@@ -549,6 +628,16 @@ pub fn compile_stream_project(
     let plan = validated_project_builder(project, providers, CompileMode::Stream)?
         .compile_stream(udfs, &requirements)?
         .with_static_input_specs(project.static_inputs.clone())?;
+    bind_stream_project_connectors(project, connectors, &requirements, plan, result_sinks)
+}
+
+fn bind_stream_project_connectors(
+    project: &ProjectSpec,
+    connectors: &ConnectorRegistrySnapshot,
+    requirements: &StreamRequirements,
+    plan: StreamExecutionPlan,
+    result_sinks: bool,
+) -> Result<StreamExecutionPlan> {
     let mut coverage = Vec::new();
     validate_source_coverage(
         project,
@@ -556,11 +645,13 @@ pub fn compile_stream_project(
         CompileMode::Stream,
         &mut coverage,
     );
-    validate_sink_coverage(project, plan.sink_binding_ids(), &mut coverage);
+    if !result_sinks {
+        validate_sink_coverage(project, plan.sink_binding_ids(), &mut coverage);
+    }
     if let Some(first) = coverage.first() {
         return Err(validation_error(first));
     }
-    let connector_issues = validate_project_connectors(project, connectors, &requirements, &plan);
+    let connector_issues = validate_project_connectors(project, connectors, requirements, &plan);
     if let Some(first) = connector_issues.first() {
         return Err(validation_error(first));
     }
@@ -1928,6 +2019,7 @@ fn semantic_issues(
     validate_edges(project, &mut issues);
     if mode == CompileMode::Batch {
         validate_sources(project, &mut issues);
+        finite_validation::validate_batch_connector_bindings(project, &mut issues);
     }
     issues
 }
@@ -1935,13 +2027,6 @@ fn semantic_issues(
 fn validate_runtime(project: &ProjectSpec, mode: CompileMode, issues: &mut Vec<ValidationIssue>) {
     match (&project.runtime, mode) {
         (RuntimeSpec::Batch(options), CompileMode::Batch) => {
-            if !project.sources.is_empty() || !project.sinks.is_empty() {
-                issues.push(issue(
-                    "runtime.mode",
-                    "mixed_runtime_inputs",
-                    "batch projects reject connector source and sink bindings",
-                ));
-            }
             validate_run_options(options, issues);
         }
         (RuntimeSpec::Stream(options), CompileMode::Stream) => {
@@ -2969,30 +3054,34 @@ fn validate_ports(ports: &[PortSpec], path: &str, issues: &mut Vec<ValidationIss
                 "only table ports may declare an Arrow schema",
             ));
         }
-        let mut field_names = BTreeSet::new();
-        for (field_index, field) in port.schema.iter().enumerate() {
-            let field_base = format!("{base}.schema[{field_index}]");
-            if !field_names.insert(field.name.as_str()) {
-                issues.push(issue(
-                    format!("{field_base}.name"),
-                    "duplicate_field",
-                    format!("duplicate Arrow field {:?}", field.name),
-                ));
-            }
-            if !is_port_identifier(&field.name) {
-                issues.push(issue(
-                    format!("{field_base}.name"),
-                    "invalid_field",
-                    "Arrow field name must be a portable SQL identifier",
-                ));
-            }
-            if arrow_data_type(&field.data_type).is_none() {
-                issues.push(issue(
-                    format!("{field_base}.data_type"),
-                    "unsupported_arrow_type",
-                    format!("unsupported Arrow type {:?}", field.data_type),
-                ));
-            }
+        validate_arrow_fields(&port.schema, &format!("{base}.schema"), issues);
+    }
+}
+
+fn validate_arrow_fields(schema: &[ArrowFieldSpec], path: &str, issues: &mut Vec<ValidationIssue>) {
+    let mut field_names = BTreeSet::new();
+    for (field_index, field) in schema.iter().enumerate() {
+        let field_base = format!("{path}[{field_index}]");
+        if !field_names.insert(field.name.as_str()) {
+            issues.push(issue(
+                format!("{field_base}.name"),
+                "duplicate_field",
+                format!("duplicate Arrow field {:?}", field.name),
+            ));
+        }
+        if !is_port_identifier(&field.name) {
+            issues.push(issue(
+                format!("{field_base}.name"),
+                "invalid_field",
+                "Arrow field name must be a portable SQL identifier",
+            ));
+        }
+        if arrow_data_type(&field.data_type).is_none() {
+            issues.push(issue(
+                format!("{field_base}.data_type"),
+                "unsupported_arrow_type",
+                format!("unsupported Arrow type {:?}", field.data_type),
+            ));
         }
     }
 }
@@ -3103,9 +3192,14 @@ fn validate_source_coverage<'a>(
                 .data_sources
                 .iter()
                 .map(|source| source.input.as_str())
+                .chain(project.sources.iter().map(|source| source.binding.as_str()))
                 .collect::<BTreeSet<_>>(),
-            project.data_sources.len(),
-            "data_sources",
+            project.data_sources.len() + project.sources.len(),
+            if project.sources.is_empty() {
+                "data_sources"
+            } else {
+                "sources"
+            },
         ),
         CompileMode::Stream => (
             project
@@ -3287,8 +3381,24 @@ struct ParsedArrowFieldType {
     dictionary_ordered: Option<bool>,
 }
 
+fn supported_decimal128(precision: u8, scale: i8) -> bool {
+    (1..=38).contains(&precision) && u8::try_from(scale).is_ok_and(|scale| scale <= precision)
+}
+
+fn decimal128_data_type(value: &str) -> Option<DataType> {
+    let (precision, scale) = value
+        .strip_prefix("decimal128(")?
+        .strip_suffix(')')?
+        .split_once(", ")?;
+    let precision: u8 = precision.parse().ok()?;
+    let scale: i8 = scale.parse().ok()?;
+    supported_decimal128(precision, scale).then_some(DataType::Decimal128(precision, scale))
+}
+
 fn parse_arrow_field_type(value: &str) -> Option<ParsedArrowFieldType> {
-    if let Some(data_type) = primitive_arrow_data_type(value) {
+    if let Some(data_type) =
+        primitive_arrow_data_type(value).or_else(|| decimal128_data_type(value))
+    {
         return Some(ParsedArrowFieldType {
             data_type,
             dictionary_ordered: None,
@@ -3364,6 +3474,10 @@ fn canonical_primitive_arrow_type(data_type: &DataType) -> Option<&'static str> 
 }
 
 pub(crate) fn canonical_arrow_field_type(field: &Field) -> Option<String> {
+    if let DataType::Decimal128(precision, scale) = *field.data_type() {
+        return supported_decimal128(precision, scale)
+            .then(|| format!("decimal128({precision}, {scale})"));
+    }
     let DataType::Dictionary(index, value) = field.data_type() else {
         return canonical_primitive_arrow_type(field.data_type()).map(str::to_owned);
     };
@@ -3637,6 +3751,25 @@ mod tests {
                 &mut issues,
             );
             assert!(issues.is_empty(), "{data_type}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_decimal128_is_a_portable_exact_schema_type() {
+        let spelling = "decimal128(38, 6)";
+        let field = field_from_spec(&ArrowFieldSpec {
+            name: "value".into(),
+            data_type: spelling.into(),
+            nullable: true,
+        })
+        .unwrap();
+        assert_eq!(field.data_type(), &super::DataType::Decimal128(38, 6));
+        assert_eq!(
+            canonical_arrow_field_type(&field).as_deref(),
+            Some(spelling)
+        );
+        for invalid in ["decimal128(0, 0)", "decimal128(39, 1)", "decimal128(3, 4)"] {
+            assert!(super::arrow_data_type(invalid).is_none(), "{invalid}");
         }
     }
 
