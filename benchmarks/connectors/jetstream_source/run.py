@@ -13,6 +13,7 @@ import statistics
 import subprocess  # nosec B404
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import NoReturn
@@ -126,17 +127,22 @@ def add_consumer(cli: list[str], stream: str, consumer: str) -> None:
     )
 
 
+@dataclass(frozen=True)
+class _StreamFixture:
+    stream: str
+    expected: list[int]
+    messages: int
+
+
 def sample(
     args: argparse.Namespace,
     cli: list[str],
-    stream: str,
+    fixture: _StreamFixture,
     consumer: str,
     folder: Path,
-    expected: list[int],
-    plan: dict,
 ) -> dict:
     folder.mkdir()
-    add_consumer(cli, stream, consumer)
+    add_consumer(cli, fixture.stream, consumer)
     output = folder / "rows.txt"
     usage = folder / "usage.csv"
     command = [
@@ -150,19 +156,21 @@ def sample(
         str(usage),
         str(args.binary),
         args.server,
-        stream,
+        fixture.stream,
         consumer,
         str(folder / "managed"),
-        str(plan["messages"]),
+        str(fixture.messages),
         str(output),
     ]
     started = time.monotonic()
     values = worker_call(command, folder)
     wall_seconds = time.monotonic() - started
     actual = [int(row) for row in output.read_text(encoding="utf-8").splitlines()]
-    observer = json.loads(nats(cli, "consumer", "info", stream, consumer, "--json"))
+    observer = json.loads(
+        nats(cli, "consumer", "info", fixture.stream, consumer, "--json")
+    )
     write_json(folder / "observer.json", observer)
-    verify_observation(actual, expected, observer, plan["messages"])
+    verify_observation(actual, fixture.expected, observer, fixture.messages)
     user, system, rss = usage.read_text(encoding="utf-8").strip().split(",")
     return {
         **values,
@@ -222,19 +230,18 @@ def measure_stream(
     try:
         expected = publish_fixture(cli, stream, subject, plan)
         write_json(args.output / "fixture.json", expected)
+        fixture = _StreamFixture(stream, expected, plan["messages"])
         for index in range(plan["warmups"]):
             name = f"WARMUP_{index}"
-            sample(args, cli, stream, name, args.output / name, expected, plan)
+            sample(args, cli, fixture, name, args.output / name)
         return {
             "samples": [
                 sample(
                     args,
                     cli,
-                    stream,
+                    fixture,
                     f"SAMPLE_{index}",
                     args.output / f"SAMPLE_{index}",
-                    expected,
-                    plan,
                 )
                 for index in range(plan["samples"])
             ]
