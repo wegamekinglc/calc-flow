@@ -45,6 +45,28 @@ pub(super) struct EventBatch {
 }
 
 impl EventBatch {
+    pub(super) fn for_changes(changes: &[Change]) -> Self {
+        let len = changes.len();
+        let images = |get: fn(&Change) -> Option<&Image>| {
+            let bytes = changes
+                .iter()
+                .filter_map(get)
+                .map(|image| image.text.len())
+                .sum();
+            ImageColumns {
+                id: UInt64Builder::with_capacity(len),
+                value: StringBuilder::with_capacity(len, bytes),
+            }
+        };
+        Self {
+            op: StringBuilder::with_capacity(len, 6 * len),
+            before: images(|row| row.before.as_ref()),
+            after: images(|row| row.after.as_ref()),
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
     pub(super) fn append_snapshot(&mut self, page: &RecordBatch, config: &CdcConfig) -> Result<()> {
         let ids = page.column(0).as_any().downcast_ref::<UInt64Array>();
         let values = page.column(1).as_any().downcast_ref::<StringArray>();

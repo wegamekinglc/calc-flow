@@ -1060,11 +1060,9 @@ fn build_project_runtime_sources(
         )?;
         let factory = connectors.resolve_source(&identity)?;
         let capabilities = source_capabilities(factory.as_ref(), binding, options)?;
-        let acknowledger = factory
-            .requires_managed_checkpoints(&binding.options)
-            .then(|| Arc::new(DeferredAcknowledger(OnceLock::new())));
         let source = DeferredProjectSource {
-            acknowledger,
+            managed: factory.requires_managed_checkpoints(&binding.options),
+            coordination: Arc::default(),
             factory,
             binding: binding.clone(),
             secrets: ProjectBindingSecretResolver::new(
@@ -1121,6 +1119,7 @@ fn build_project_runtime_sinks(
             (_, TransactionSupport::PreCommitCommit) => RuntimeSinkBinding::transactional(
                 &sink_id,
                 DeferredProjectTransactionalSink {
+                    lineage: None,
                     factory,
                     options: binding.options.clone(),
                     secrets,
@@ -1130,6 +1129,7 @@ fn build_project_runtime_sinks(
             (_, TransactionSupport::LedgerIdempotent) => RuntimeSinkBinding::epoch_idempotent(
                 &sink_id,
                 DeferredProjectTransactionalSink {
+                    lineage: None,
                     factory,
                     options: binding.options.clone(),
                     secrets,
@@ -1141,6 +1141,7 @@ fn build_project_runtime_sinks(
             (_, TransactionSupport::RetryDeduplicated) => RuntimeSinkBinding::epoch_idempotent(
                 &sink_id,
                 DeferredProjectTransactionalSink {
+                    lineage: None,
                     factory,
                     options: binding.options.clone(),
                     secrets,
@@ -1270,24 +1271,56 @@ impl SecretResolver for ProjectBindingSecretResolver {
     }
 }
 
-struct DeferredAcknowledger(OnceLock<Arc<dyn DurableCursorAcknowledger>>);
+// The runner samples both handles before opening connector resources. Publish
+// them together only after open succeeds, independently of storage requirements.
+#[derive(Default)]
+struct DeferredCoordination(OnceLock<SourceHandles>);
+
+struct SourceHandles {
+    gate: Option<Arc<dyn crate::SourceCheckpointGate>>,
+    ack: Option<Arc<dyn DurableCursorAcknowledger>>,
+}
+
+impl DeferredCoordination {
+    fn handles(&self) -> Result<&SourceHandles> {
+        self.0.get().ok_or_else(|| CalcFlowError::Internal {
+            message: "project source checkpoint handles are not initialized".into(),
+        })
+    }
+}
 
 #[async_trait]
-impl DurableCursorAcknowledger for DeferredAcknowledger {
+impl DurableCursorAcknowledger for DeferredCoordination {
     async fn acknowledge(&self, cursor: &Cursor) -> Result<()> {
-        self.0
-            .get()
-            .ok_or_else(|| CalcFlowError::Internal {
-                message: "project source acknowledger is not initialized".into(),
-            })?
-            .acknowledge(cursor)
-            .await
+        if let Some(ack) = &self.handles()?.ack {
+            ack.acknowledge(cursor).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl crate::SourceCheckpointGate for DeferredCoordination {
+    async fn wait_ready(&self) -> Result<()> {
+        if let Some(gate) = &self.handles()?.gate {
+            gate.wait_ready().await?;
+        }
+        Ok(())
+    }
+
+    fn accepts_cursor(&self, cursor: &Cursor) -> bool {
+        self.0.get().is_some_and(|handles| {
+            handles
+                .gate
+                .as_ref()
+                .is_none_or(|gate| gate.accepts_cursor(cursor))
+        })
     }
 }
 
 struct DeferredProjectSource {
-    acknowledger: Option<Arc<DeferredAcknowledger>>,
-
+    coordination: Arc<DeferredCoordination>,
+    managed: bool,
     factory: Arc<dyn ConnectorSourceFactory>,
     binding: ProjectSourceBinding,
     secrets: ProjectBindingSecretResolver,
@@ -1302,13 +1335,30 @@ impl StreamSource for DeferredProjectSource {
     }
 
     fn requires_managed_checkpoints(&self) -> bool {
-        self.acknowledger.is_some()
+        self.managed
     }
 
     fn durable_cursor_acknowledger(&self) -> Option<Arc<dyn DurableCursorAcknowledger>> {
-        self.acknowledger
-            .clone()
-            .map(|acknowledger| acknowledger as Arc<dyn DurableCursorAcknowledger>)
+        Some(self.coordination.clone())
+    }
+
+    fn checkpoint_gate(&self) -> Option<Arc<dyn crate::SourceCheckpointGate>> {
+        Some(self.coordination.clone())
+    }
+
+    async fn recover_terminal_ack(&mut self, cursor: &Cursor) -> Result<()> {
+        if !self.managed {
+            return Ok(());
+        }
+        let project = CompiledProjectSource {
+            binding: &self.binding,
+            capabilities: &self.capabilities,
+        };
+        self.factory
+            .open_compiled_project_source(project, &self.secrets)
+            .await?
+            .recover_terminal_ack(cursor)
+            .await
     }
 
     async fn open(&mut self, cursor: Option<Cursor>) -> Result<()> {
@@ -1324,14 +1374,22 @@ impl StreamSource for DeferredProjectSource {
             let _cleanup = source.close().await;
             return Err(error);
         }
-        // The coordinator owns the proxy throughout startup. Publish the live
-        // handle only after the source has opened.
-        if let Some(acknowledger) = &self.acknowledger {
-            let handle = source.durable_cursor_acknowledger();
-            if let Err(error) = install_project_acknowledger(acknowledger, handle) {
-                let _cleanup = source.close().await;
-                return Err(error);
-            }
+        let handles = SourceHandles {
+            ack: source.durable_cursor_acknowledger(),
+            gate: source.checkpoint_gate(),
+        };
+        if self.managed && handles.ack.is_none() {
+            let _cleanup = source.close().await;
+            return Err(CalcFlowError::InvalidArgument {
+                field: "sources".into(),
+                message: "managed project source did not supply an acknowledgement handle".into(),
+            });
+        }
+        if self.coordination.0.set(handles).is_err() {
+            let _cleanup = source.close().await;
+            return Err(CalcFlowError::Internal {
+                message: "project source checkpoint handles were initialized twice".into(),
+            });
         }
         self.inner = Some(source);
         Ok(())
@@ -1353,22 +1411,6 @@ impl StreamSource for DeferredProjectSource {
             None => Ok(()),
         }
     }
-}
-
-fn install_project_acknowledger(
-    deferred: &DeferredAcknowledger,
-    acknowledger: Option<Arc<dyn DurableCursorAcknowledger>>,
-) -> Result<()> {
-    let acknowledger = acknowledger.ok_or_else(|| CalcFlowError::InvalidArgument {
-        field: "sources".into(),
-        message: "managed project source did not supply an acknowledgement handle".into(),
-    })?;
-    deferred
-        .0
-        .set(acknowledger)
-        .map_err(|_| CalcFlowError::Internal {
-            message: "project source acknowledger was initialized twice".into(),
-        })
 }
 
 #[cfg(test)]
@@ -1431,7 +1473,8 @@ mod deferred_source_tests {
     async fn cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle() {
         let connection = Arc::new(());
         let mut source = DeferredProjectSource {
-            acknowledger: Some(Arc::new(DeferredAcknowledger(OnceLock::new()))),
+            coordination: Arc::default(),
+            managed: true,
             factory: Arc::new(ConnectingFactory(Arc::downgrade(&connection))),
             binding: serde_json::from_value(json!({
                 "binding": "input",
@@ -1499,6 +1542,7 @@ impl StreamSink for DeferredProjectSink {
 }
 
 struct DeferredProjectTransactionalSink {
+    lineage: Option<[u8; 16]>,
     factory: Arc<dyn ConnectorSinkFactory>,
     options: JsonMap,
     secrets: ProjectBindingSecretResolver,
@@ -1515,8 +1559,12 @@ impl DeferredProjectTransactionalSink {
 
 #[async_trait]
 impl TransactionalStreamSink for DeferredProjectTransactionalSink {
+    fn set_checkpoint_lineage(&mut self, identity: [u8; 16]) {
+        self.lineage = Some(identity);
+    }
+
     async fn open(&mut self) -> Result<()> {
-        let sink = self
+        let mut sink = self
             .factory
             .open_transactional(&self.options, &self.secrets)
             .await?
@@ -1524,6 +1572,9 @@ impl TransactionalStreamSink for DeferredProjectTransactionalSink {
                 message: "connector declared transaction support without a transactional factory"
                     .into(),
             })?;
+        if let Some(identity) = self.lineage {
+            sink.set_checkpoint_lineage(identity);
+        }
         self.inner = Some(sink);
         self.inner()?.open().await
     }

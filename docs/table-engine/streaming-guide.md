@@ -1877,7 +1877,8 @@ invalidate semantically compatible state.
 
 Checkpoint-enabled finite jobs publish a terminal checkpoint after final operator
 output. A restart from that manifest returns the same terminal epoch without reopening
-ended sources or writing final output twice. Run the proof:
+ended sources or writing final output twice. Connectors such as JetStream
+can still contact the broker to finish a durable acknowledgement. Run the proof
 
 ```bash
 uv run --no-sync python examples/08_streaming_recovery.py

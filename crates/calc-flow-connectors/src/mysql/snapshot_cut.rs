@@ -106,30 +106,42 @@ impl MySqlSnapshotCut {
         primary_key: &str,
         value_column: &str,
     ) -> Result<()> {
-        if self.primary_key != [primary_key] {
-            return Err(fail(
-                "schema",
-                "CDC requires the declared single-column primary key",
-            ));
-        }
-        let columns: Vec<PhysicalColumn> = database(
-            "schema",
-            self.config.connection.timeout,
-            self.snapshot.conn().exec(
-                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME, EXTRA \
-                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
-                 ORDER BY ORDINAL_POSITION LIMIT 3",
-                (&self.config.connection.table,),
-            ),
+        check_cdc_layout(
+            self.snapshot.conn(),
+            &self.config,
+            &self.primary_key,
+            primary_key,
+            value_column,
         )
-        .await?;
-        if !exact_cdc_columns(&columns, primary_key, value_column) {
+        .await
+    }
+
+    /// Revalidate the server and relation at an existing cut. A fresh global
+    /// read lock is necessary only to pair a new read view with a log offset.
+    #[cfg(feature = "mysql-cdc")]
+    pub(super) async fn validate_resume(
+        config: &BatchConfig,
+        url: &str,
+        ssl: SslOpts,
+        expected_uuid: &str,
+        primary_key: &str,
+        value_column: &str,
+    ) -> Result<()> {
+        let mut session = connect_bounded(config, url, Some(ssl)).await?;
+        let conn = session.conn();
+        let limit = cut_limit(config);
+        let uuid = server_uuid(conn, limit).await?;
+        if uuid != expected_uuid {
             return Err(fail(
-                "schema",
-                "CDC requires exactly the visible unsigned BIGINT primary key followed by NOT NULL utf8mb4_0900_ai_ci TEXT",
+                "open",
+                "the saved position belongs to a different MySQL instance",
             ));
         }
-        Ok(())
+        let status = database("open", limit, conn.query_first("SHOW BINARY LOG STATUS")).await?;
+        position_from_status(uuid, status)?;
+        let (_, keys, _) = anchor(conn, config, limit).await?;
+        check_cdc_layout(conn, config, &keys, primary_key, value_column).await?;
+        session.disconnect().await
     }
 
     /// Returns the binary log position captured while writers were frozen.
@@ -217,6 +229,40 @@ struct Capture {
 type PhysicalColumn = (String, String, String, Option<String>, String);
 
 #[cfg(feature = "mysql-cdc")]
+async fn check_cdc_layout(
+    conn: &mut Conn,
+    config: &BatchConfig,
+    actual_key: &[String],
+    primary_key: &str,
+    value_column: &str,
+) -> Result<()> {
+    if actual_key != [primary_key] {
+        return Err(fail(
+            "schema",
+            "CDC requires the declared single-column primary key",
+        ));
+    }
+    let columns: Vec<PhysicalColumn> = database(
+            "schema",
+            config.connection.timeout,
+            conn.exec(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME, EXTRA \
+                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
+                 ORDER BY ORDINAL_POSITION LIMIT 3",
+                (&config.connection.table,),
+            ),
+        )
+        .await?;
+    if !exact_cdc_columns(&columns, primary_key, value_column) {
+        return Err(fail(
+            "schema",
+            "CDC requires exactly the visible unsigned BIGINT primary key followed by NOT NULL utf8mb4_0900_ai_ci TEXT",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mysql-cdc")]
 fn exact_cdc_columns(columns: &[PhysicalColumn], primary_key: &str, value_column: &str) -> bool {
     let [primary, value] = columns else {
         return false;
@@ -226,7 +272,7 @@ fn exact_cdc_columns(columns: &[PhysicalColumn], primary_key: &str, value_column
             && column.1 == type_name
             && column.2 == "NO"
             && column.3.as_deref() == collation
-            && column.4.is_empty()
+            && (column.4.is_empty() || (name == primary_key && column.4 == "auto_increment"))
     };
     valid(primary, primary_key, "bigint unsigned", None)
         && valid(value, value_column, "text", Some("utf8mb4_0900_ai_ci"))
@@ -290,18 +336,22 @@ async fn acquire(conn: &mut Conn, limit: Duration) -> Result<()> {
     .await
 }
 
-async fn capture_position(
-    lock: &mut Conn,
-    snapshot: &mut Conn,
-    limit: Duration,
-) -> Result<MySqlSnapshotPosition> {
+async fn server_uuid(lock: &mut Conn, limit: Duration) -> Result<String> {
     let details = database::<Option<(String, u8, String)>>(
         "open",
         limit,
         lock.query_first("SELECT @@GLOBAL.server_uuid, @@GLOBAL.log_bin, @@GLOBAL.binlog_format"),
     )
     .await?;
-    let server_uuid = configured_server(details)?;
+    configured_server(details)
+}
+
+async fn capture_position(
+    lock: &mut Conn,
+    snapshot: &mut Conn,
+    limit: Duration,
+) -> Result<MySqlSnapshotPosition> {
+    let server_uuid = server_uuid(lock, limit).await?;
     let observed_uuid: Option<String> = database(
         "open",
         limit,
@@ -443,4 +493,30 @@ async fn load_primary_key(
             )),
         })
         .collect()
+}
+
+#[cfg(all(test, feature = "mysql-cdc"))]
+mod layout_tests {
+    #[test]
+    fn admits_auto_increment_only_on_the_unsigned_primary_key() {
+        let mut columns = [
+            (
+                "id".into(),
+                "bigint unsigned".into(),
+                "NO".into(),
+                None,
+                "auto_increment".into(),
+            ),
+            (
+                "body".into(),
+                "text".into(),
+                "NO".into(),
+                Some("utf8mb4_0900_ai_ci".into()),
+                String::new(),
+            ),
+        ];
+        assert!(super::exact_cdc_columns(&columns, "id", "body"));
+        columns[1].4 = "VIRTUAL GENERATED".into();
+        assert!(!super::exact_cdc_columns(&columns, "id", "body"));
+    }
 }

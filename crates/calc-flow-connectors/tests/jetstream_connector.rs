@@ -110,6 +110,9 @@ async fn acknowledgement_follows_the_durable_cursor() {
         .open(&options, &EnvironmentSecretResolver)
         .await
         .unwrap();
+    recovered.recover_terminal_ack(&second).await.unwrap();
+    assert_eq!(observer.info().await.unwrap().ack_floor.stream_sequence, 2);
+    recovered.recover_terminal_ack(&second).await.unwrap();
     recovered.open(Some(second)).await.unwrap();
     assert_eq!(observer.info().await.unwrap().ack_floor.stream_sequence, 2);
     recovered.close().await.unwrap();
@@ -413,11 +416,14 @@ mod managed {
         assert_eq!(received(&mut rows).await, [2]);
         let _outcome = job.cancel().await;
         assert_eq!(observer.info().await.unwrap().ack_floor.stream_sequence, 1);
-        let job = managed_job(&url, &name, sink, directory.path()).await;
+        let job = managed_job(&url, &name, sink.clone(), directory.path()).await;
         assert_eq!(received(&mut rows).await, [2]);
-        job.trigger_checkpoint().await.unwrap();
+        let outcome = job.shutdown().await;
+        assert_eq!(outcome.state, calc_flow::JobState::Completed, "{outcome:?}");
         assert_eq!(observer.info().await.unwrap().ack_floor.stream_sequence, 2);
-        let _outcome = job.cancel().await;
+        let terminal = managed_job(&url, &name, sink, directory.path()).await;
+        assert_eq!(terminal.wait().await.state, calc_flow::JobState::Completed);
+        assert!(rows.try_recv().is_err());
         context.delete_stream(&name).await.unwrap();
     }
 }

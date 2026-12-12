@@ -1462,6 +1462,7 @@ async fn test_file_recovery_rejects_unlisted_epoch_entries_without_mutating_outp
             } else {
                 "out/.staging/epoch=1"
             });
+            sink.close().await.unwrap();
             let extra = epoch_dir.join(entry_name);
             if entry_name == "unexpected-directory" {
                 std::fs::create_dir(&extra).unwrap();
@@ -1506,6 +1507,7 @@ async fn test_file_recovery_rejects_evidence_identity_mismatch_without_mutation(
             if committed {
                 sink.commit(Epoch::INITIAL, &evidence).await.unwrap();
             }
+            sink.close().await.unwrap();
             evidence.insert(
                 field.into(),
                 if field == "epoch" {
@@ -1628,4 +1630,84 @@ fn flattened_part_values(directory: &Path, parts: &Value) -> Vec<i64> {
                 })
         })
         .collect()
+}
+
+#[tokio::test]
+async fn test_file_rejects_replaced_parts_and_foreign_lineage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = Harness::sink(dir.path(), "out");
+    sink.open().await.unwrap();
+    sink.begin_epoch(Epoch::INITIAL).await.unwrap();
+    sink.write(&sample_batch(2)).await.unwrap();
+    let proof = sink.pre_commit(Epoch::INITIAL).await.unwrap();
+    sink.commit(Epoch::INITIAL, &proof).await.unwrap();
+    sink.close().await.unwrap();
+
+    let mut other = Harness::sink(dir.path(), "out");
+    other.open().await.unwrap();
+    assert!(
+        other.begin_epoch(Epoch::INITIAL).await.is_err(),
+        "foreign lineage occupied epoch"
+    );
+    let part = dir.path().join("out/epoch=1/part-0000.parquet");
+    let mut bytes = std::fs::read(&part).unwrap();
+    bytes[4] ^= 1;
+    std::fs::write(part, bytes).unwrap();
+    let recovery = calc_flow::SinkRecovery::from_parts(
+        Epoch::INITIAL,
+        true,
+        calc_flow::SinkDelivery::Transactional,
+        proof.clone(),
+    );
+    assert!(other.recover(&recovery).await.is_err());
+    other.close().await.unwrap();
+    assert!(sink.commit(Epoch::INITIAL, &proof).await.is_err());
+}
+
+#[tokio::test]
+async fn test_foreign_begin_preserves_unpublished_durable_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Harness::sink(dir.path(), "out");
+    writer.open().await.unwrap();
+    writer.begin_epoch(Epoch::INITIAL).await.unwrap();
+    writer.write(&sample_batch(2)).await.unwrap();
+    let mut competing = Harness::sink(dir.path(), "out");
+    competing.open().await.unwrap();
+    assert!(competing.begin_epoch(Epoch::INITIAL).await.is_err());
+    competing.abort(Epoch::INITIAL, None).await.unwrap();
+    let proof = writer.pre_commit(Epoch::INITIAL).await.unwrap();
+    let mut wrong = proof.clone();
+    wrong.insert("rows".into(), json!(3));
+    assert!(writer.commit(Epoch::INITIAL, &wrong).await.is_err());
+    writer.close().await.unwrap();
+
+    let mut other = Harness::sink(dir.path(), "out");
+    other.open().await.unwrap();
+    assert!(other.begin_epoch(Epoch::INITIAL).await.is_err());
+    let recovery = calc_flow::SinkRecovery::from_parts(
+        Epoch::INITIAL,
+        true,
+        calc_flow::SinkDelivery::Transactional,
+        proof,
+    );
+    other.recover(&recovery).await.unwrap();
+    assert!(dir.path().join("out/epoch=1/part-0000.parquet").exists());
+}
+
+#[tokio::test]
+async fn first_epoch_can_restart_before_durable_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    for rows in [1, 2] {
+        let mut writer = Harness::sink(dir.path(), "out");
+        writer.set_checkpoint_lineage([7; 16]);
+        writer.open().await.unwrap();
+        writer.begin_epoch(Epoch::INITIAL).await.unwrap();
+        writer.write(&sample_batch(rows)).await.unwrap();
+        let proof = writer.pre_commit(Epoch::INITIAL).await.unwrap();
+        if rows == 2 {
+            writer.commit(Epoch::INITIAL, &proof).await.unwrap();
+            assert_eq!(proof["rows"], 2);
+        }
+        writer.close().await.unwrap();
+    }
 }

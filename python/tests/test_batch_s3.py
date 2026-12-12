@@ -167,13 +167,16 @@ def test_compiled_stream_s3_writes_the_pinned_rows(tmp_path: Path) -> None:
     not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
     reason="requires a versioned S3 fixture and the connector-s3 build",
 )
-def test_compiled_project_publishes_an_s3_parquet_manifest(tmp_path: Path) -> None:
+@pytest.mark.parametrize("segment", ["plain", "10%", "中文", "a~b"])
+def test_compiled_project_publishes_an_s3_parquet_manifest(
+    tmp_path: Path, segment: str
+) -> None:
     fixture = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
     document = _project(fixture)
     document["runtime"] = {"mode": "stream", "options": {}}
     document["sources"][0]["options"]["max_batch_bytes"] = 65_536
     document["sources"][0]["watermark"] = {"policy": "disabled"}
-    prefix = f"project-smoke/{tmp_path.parent.name}/{tmp_path.name}"
+    prefix = f"project-smoke/{segment}/{tmp_path.parent.name}/{tmp_path.name}"
     document["sinks"] = [
         {
             "binding": "output",
@@ -190,9 +193,9 @@ def test_compiled_project_publishes_an_s3_parquet_manifest(tmp_path: Path) -> No
         }
     ]
     document["state"] = {"root": str(tmp_path / "state"), "retention": 2}
-    plan = cf.Runtime().compile_stream_project(json.dumps(document))
 
     async def run() -> None:
+        plan = cf.Runtime().compile_stream_project(json.dumps(document))
         job = await cf.StreamingRunner(plan).start_async()
         try:
             result = await asyncio.wait_for(job.wait_async(), 30)
@@ -203,6 +206,7 @@ def test_compiled_project_publishes_an_s3_parquet_manifest(tmp_path: Path) -> No
             await job.cancel_async()
 
     asyncio.run(run())
+    asyncio.run(run())  # Reopen the durable epoch and read its exact object keys.
     manifest_path = tmp_path / "manifest.json"
     request(
         "GET",
@@ -262,7 +266,7 @@ def test_compiled_project_opts_into_multipart_staging(tmp_path: Path) -> None:
             },
         }
     ]
-    prefix = f"multipart-smoke/{tmp_path.parent.name}/{tmp_path.name}"
+    prefix = f"multipart-smoke/中文~10%/{tmp_path.parent.name}/{tmp_path.name}"
     document["sinks"] = [
         {
             "binding": "output",
@@ -294,9 +298,9 @@ def test_compiled_project_opts_into_multipart_staging(tmp_path: Path) -> None:
         }
     ]
     document["state"] = {"root": str(tmp_path / "state"), "retention": 2}
-    plan = cf.Runtime().compile_stream_project(json.dumps(document))
 
     async def run() -> None:
+        plan = cf.Runtime().compile_stream_project(json.dumps(document))
         job = await cf.StreamingRunner(plan).start_async()
         try:
             result = await asyncio.wait_for(job.wait_async(), 30)
@@ -306,6 +310,7 @@ def test_compiled_project_opts_into_multipart_staging(tmp_path: Path) -> None:
         finally:
             await job.cancel_async()
 
+    asyncio.run(run())
     asyncio.run(run())
     manifest_path = tmp_path / "manifest.json"
     request(

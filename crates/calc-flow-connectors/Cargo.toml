@@ -24,6 +24,7 @@ mysql-cdc = [
 ]
 s3 = ["file", "dep:object_store", "dep:quick-xml", "dep:reqwest", "dep:serde", "dep:url", "parquet?/async"]
 file = [
+    "dep:uuid",
     "arrow/ipc",
     "dep:csv-core",
     "dep:datafusion",

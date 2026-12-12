@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
@@ -18,6 +19,8 @@ use calc_flow::{
     Epoch, FormatEncoder, JsonMap, Result, SinkRecovery, TransactionalStreamSink,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::options::{required_string, u64_option};
 use crate::parquet::ParquetCodec;
@@ -86,6 +89,9 @@ pub struct TransactionalParquetSink {
     epoch: Option<Epoch>,
     part: u32,
     parts: Vec<String>,
+    lineage: Uuid,
+    writer: Arc<OnceLock<std::fs::File>>,
+    proofs: Vec<Value>,
     rows: u64,
     pending: Option<PendingFileOperation>,
     buffer: Option<PartBuffer>,
@@ -171,6 +177,9 @@ impl TransactionalParquetSink {
             epoch: None,
             part: 0,
             parts: Vec::new(),
+            lineage: Uuid::new_v4(),
+            writer: Arc::default(),
+            proofs: Vec::new(),
             rows: 0,
             pending: None,
             buffer: None,
@@ -225,15 +234,6 @@ impl TransactionalParquetSink {
         Ok(path)
     }
 
-    async fn write_single_part(&mut self, epoch: Epoch, batch: &Batch) -> Result<()> {
-        let encoded = self.codec.encode(batch)?;
-        let path = self.reserve_part(epoch, batch.num_rows())?;
-        self.blocking(path.clone(), "write", move || {
-            std::fs::write(&path, encoded).map_err(Self::map_io("write", path))
-        })
-        .await
-    }
-
     async fn buffer_part(&mut self, epoch: Epoch, batch: &Batch) -> Result<()> {
         let buffer = self.buffer.as_ref().expect("part grouping is enabled");
         let records = batch.table_payload()?.batches();
@@ -258,11 +258,23 @@ impl TransactionalParquetSink {
     async fn stage_part(&mut self, epoch: Epoch, batch: Batch) -> Result<()> {
         let path = self.reserve_part(epoch, batch.num_rows())?;
         let codec = self.codec.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
         self.blocking(path.clone(), "write", move || {
             let encoded = codec.encode(&batch)?;
-            std::fs::write(&path, encoded).map_err(Self::map_io("write", path))
+            let proof = part_proof(encoded.len(), Sha256::digest(&encoded));
+            std::fs::write(&path, encoded).map_err(Self::map_io("write", path))?;
+            let _ = send.send(proof);
+            Ok(())
         })
-        .await
+        .await?;
+        self.proofs.push(receive.await.map_err(|_| {
+            Self::fail(
+                "write",
+                &self.config.output_dir(),
+                "part evidence unavailable",
+            )
+        })?);
+        Ok(())
     }
 
     fn identity() -> ConnectorIdentity {
@@ -301,12 +313,39 @@ impl TransactionalParquetSink {
         F: FnOnce() -> Result<()> + Send + 'static,
     {
         self.settle_pending().await?;
+        // Detached blocking work must retain the output lock even when
+        // its async caller is cancelled and the sink is dropped.
+        let writer = self.writer.clone();
         self.pending = Some(PendingFileOperation {
-            task: tokio::task::spawn_blocking(work),
+            task: tokio::task::spawn_blocking(move || {
+                let _writer = writer;
+                work()
+            }),
             path,
             operation,
         });
         self.settle_pending().await
+    }
+
+    async fn claim_writer(&mut self) -> Result<()> {
+        if self.writer.get().is_some() {
+            return Ok(());
+        }
+        let path = self.config.staging_root().join("writer.lock");
+        let writer = self.writer.clone();
+        self.blocking(path.clone(), "claim", move || {
+            let file = std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(Self::map_io("claim", path.clone()))?;
+            file.try_lock()
+                .map_err(|error| Self::fail("claim", &path, &error.to_string()))?;
+            let _ = writer.set(file);
+            Ok(())
+        })
+        .await
     }
 
     fn manifest_evidence(&self, epoch: Epoch, parts: &[String], rows: u64) -> JsonMap {
@@ -326,8 +365,14 @@ impl TransactionalParquetSink {
                 ),
             ),
             ("rows".to_string(), Value::from(rows)),
+            ("lineage".into(), Value::String(self.lineage.to_string())),
+            ("part_proofs".into(), Value::Array(self.proofs.clone())),
         ])
     }
+}
+
+fn part_proof(size: usize, digest: sha2::digest::Output<Sha256>) -> Value {
+    serde_json::json!({"bytes":size, "sha256":format!("{digest:x}")})
 }
 
 fn write_manifest(staging: &Path, evidence: &JsonMap) -> std::result::Result<(), CalcFlowError> {
@@ -387,42 +432,13 @@ fn sync_directory(directory: &Path) -> std::result::Result<(), CalcFlowError> {
 /// renames the staged directory into place atomically.
 fn commit_staged(staging: &Path, final_dir: &Path, evidence: &JsonMap) -> Result<()> {
     if final_dir.exists() {
-        replay_committed_epoch(staging, final_dir, evidence)
-    } else {
-        rename_staged_epoch(staging, final_dir)
+        return validate_recovery_directory(final_dir, evidence);
     }
-}
-
-fn replay_committed_epoch(staging: &Path, final_dir: &Path, evidence: &JsonMap) -> Result<()> {
-    let committed = read_manifest(final_dir).ok_or_else(|| {
-        TransactionalParquetSink::fail(
-            "commit",
-            final_dir,
-            "committed epoch is missing its manifest",
-        )
-    })?;
-    if committed != *evidence {
-        return Err(TransactionalParquetSink::fail(
-            "commit",
-            final_dir,
-            "committed epoch manifest disagrees with the replayed pre-commit evidence",
-        ));
-    }
-    if staging.exists() {
-        std::fs::remove_dir_all(staging).map_err(TransactionalParquetSink::map_io(
-            "commit",
-            staging.to_path_buf(),
-        ))?;
-    }
-    Ok(())
-}
-
-fn rename_staged_epoch(staging: &Path, final_dir: &Path) -> Result<()> {
-    if !staging.exists() {
+    if read_manifest(staging).as_ref() != Some(evidence) {
         return Err(TransactionalParquetSink::fail(
             "commit",
             staging,
-            "staged epoch is missing; nothing to commit",
+            "staged manifest is missing or disagrees with the commit evidence",
         ));
     }
     std::fs::rename(staging, final_dir).map_err(TransactionalParquetSink::map_io(
@@ -476,13 +492,29 @@ fn validate_recovery_directory(directory: &Path, evidence: &JsonMap) -> Result<(
                 "epoch manifest has no part inventory",
             )
         })?;
-    parts
-        .iter()
-        .try_for_each(|part| validate_recovery_part(directory, part))?;
+    let proofs = match (evidence.get("lineage"), evidence.get("part_proofs")) {
+        // A legacy recovery can only check the original inventory.
+        (None, None) => None,
+        (Some(Value::String(owner)), Some(Value::Array(proofs)))
+            if Uuid::parse_str(owner).is_ok() && proofs.len() == parts.len() =>
+        {
+            Some(proofs)
+        }
+        _ => {
+            return Err(TransactionalParquetSink::fail(
+                "recover",
+                directory,
+                "invalid manifest part evidence",
+            ));
+        }
+    };
+    for (index, part) in parts.iter().enumerate() {
+        validate_recovery_part(directory, part, proofs.map(|items| &items[index]))?;
+    }
     validate_recovery_inventory(directory, parts)
 }
 
-fn validate_recovery_part(directory: &Path, part: &Value) -> Result<()> {
+fn validate_recovery_part(directory: &Path, part: &Value, proof: Option<&Value>) -> Result<()> {
     let name = part
         .as_str()
         .filter(|name| {
@@ -497,12 +529,34 @@ fn validate_recovery_part(directory: &Path, part: &Value) -> Result<()> {
                 "epoch manifest has an invalid part name",
             )
         })?;
-    if !directory.join(name).is_file() {
+    let path = directory.join(name);
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
         return Err(TransactionalParquetSink::fail(
             "recover",
             directory,
             "epoch is missing a prepared Parquet part",
         ));
+    }
+    if let Some(expected) = proof {
+        let io = || TransactionalParquetSink::map_io("recover", path.clone());
+        let mut file = std::fs::File::open(&path).map_err(io())?;
+        let mut digest = Sha256::new();
+        let bytes = std::io::copy(&mut file, &mut digest).map_err(io())?;
+        if usize::try_from(bytes)
+            .ok()
+            .map(|len| part_proof(len, digest.finalize()))
+            .as_ref()
+            != Some(expected)
+        {
+            return Err(TransactionalParquetSink::fail(
+                "recover",
+                &path,
+                "Parquet part differs from its manifest digest",
+            ));
+        }
     }
     Ok(())
 }
@@ -534,6 +588,10 @@ fn validate_recovery_inventory(directory: &Path, parts: &[Value]) -> Result<()> 
 
 #[async_trait]
 impl TransactionalStreamSink for TransactionalParquetSink {
+    fn set_checkpoint_lineage(&mut self, identity: [u8; 16]) {
+        self.lineage = Uuid::from_bytes(identity);
+    }
+
     async fn open(&mut self) -> Result<()> {
         let staging_root = self.config.staging_root();
         self.blocking(staging_root.clone(), "open", move || {
@@ -552,22 +610,51 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         self.settle_pending().await?;
         let staging = self.config.staging_dir(epoch);
         let staging_root = self.config.staging_root();
-        self.epoch = Some(epoch);
+        self.claim_writer().await?;
+        let lineage = self.lineage.to_string();
+        let committed = self.config.final_dir(epoch);
         self.part = 0;
         self.parts.clear();
+        self.proofs.clear();
         self.rows = 0;
         if let Some(buffer) = &mut self.buffer {
             buffer.reset();
         }
         self.blocking(staging.clone(), "begin_epoch", move || {
+            if committed
+                .try_exists()
+                .map_err(Self::map_io("begin_epoch", committed.clone()))?
+            {
+                return Err(Self::fail(
+                    "begin_epoch",
+                    &committed,
+                    "epoch already committed; use the owning checkpoint to recover",
+                ));
+            }
             if staging.exists() {
+                let prepared = staging
+                    .join("manifest.json")
+                    .try_exists()
+                    .map_err(Self::map_io("begin_epoch", staging.clone()))?;
+                if prepared
+                    && read_manifest(&staging).and_then(|mut m| m.remove("lineage"))
+                        != Some(Value::String(lineage))
+                {
+                    return Err(Self::fail(
+                        "begin_epoch",
+                        &staging,
+                        "prepared epoch belongs to another checkpoint lineage",
+                    ));
+                }
                 std::fs::remove_dir_all(&staging)
                     .map_err(Self::map_io("begin_epoch", staging.clone()))?;
             }
             std::fs::create_dir_all(&staging).map_err(Self::map_io("begin_epoch", staging_root))?;
             Ok(())
         })
-        .await
+        .await?;
+        self.epoch = Some(epoch);
+        Ok(())
     }
 
     async fn write(&mut self, batch: &Batch) -> Result<()> {
@@ -582,7 +669,7 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         if self.buffer.is_some() {
             self.buffer_part(epoch, batch).await
         } else {
-            self.write_single_part(epoch, batch).await
+            self.stage_part(epoch, batch.clone()).await
         }
     }
 
@@ -603,14 +690,20 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         }
         self.flush_part(epoch).await?;
         let staging = self.config.staging_dir(epoch);
-        for part in 0..self.parts.len() {
-            let path = staging.join(&self.parts[part]);
-            self.blocking(path.clone(), "pre_commit", move || sync_file(&path))
-                .await?;
+        if self.proofs.len() != self.parts.len() {
+            return Err(Self::fail(
+                "pre_commit",
+                &staging,
+                "incomplete Parquet part evidence",
+            ));
         }
+        let parts = self.parts.clone();
         let evidence = self.manifest_evidence(epoch, &self.parts, self.rows);
         let evidence_for_manifest = evidence.clone();
         self.blocking(staging.clone(), "pre_commit", move || {
+            for name in parts {
+                sync_file(&staging.join(name))?;
+            }
             write_manifest(&staging, &evidence_for_manifest)
         })
         .await?;
@@ -620,6 +713,7 @@ impl TransactionalStreamSink for TransactionalParquetSink {
     async fn commit(&mut self, epoch: Epoch, pre_commit: &JsonMap) -> Result<()> {
         let staging = self.config.staging_dir(epoch);
         let final_dir = self.config.final_dir(epoch);
+        self.claim_writer().await?;
         let evidence = pre_commit.clone();
         self.blocking(final_dir.clone(), "commit", move || {
             commit_staged(&staging, &final_dir, &evidence)
@@ -629,9 +723,13 @@ impl TransactionalStreamSink for TransactionalParquetSink {
 
     async fn abort(&mut self, epoch: Epoch, _pre_commit: Option<&JsonMap>) -> Result<()> {
         let pending = self.settle_pending().await;
+        if self.epoch != Some(epoch) {
+            return pending;
+        }
         let staging = self.config.staging_dir(epoch);
         self.epoch = None;
         self.parts.clear();
+        self.proofs.clear();
         self.rows = 0;
         if let Some(buffer) = &mut self.buffer {
             buffer.reset();
@@ -650,11 +748,16 @@ impl TransactionalStreamSink for TransactionalParquetSink {
     }
 
     async fn recover(&mut self, recovery: &SinkRecovery) -> Result<()> {
+        self.claim_writer().await?;
         let epoch = recovery.epoch();
         let output = self.config.output.clone();
         let staging = self.config.staging_dir(epoch);
         let final_dir = self.config.final_dir(epoch);
         let evidence = recovery.pre_commit().clone();
+        let owner = evidence
+            .get("lineage")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok());
         self.blocking(final_dir.clone(), "recover", move || {
             if evidence.is_empty() && !final_dir.exists() && !staging.exists() {
                 return Ok(());
@@ -665,14 +768,23 @@ impl TransactionalStreamSink for TransactionalParquetSink {
                 &staging
             };
             validate_recovery_identity(directory, &evidence, epoch, &output)?;
-            validate_recovery_directory(directory, &evidence)?;
+            if directory == &staging {
+                validate_recovery_directory(directory, &evidence)?;
+            }
             commit_staged(&staging, &final_dir, &evidence)
         })
-        .await
+        .await?;
+        if let Some(owner) = owner {
+            self.lineage = owner;
+        }
+        Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
-        self.settle_pending().await
+        let result = self.settle_pending().await;
+        self.epoch = None;
+        self.writer = Arc::default();
+        result
     }
 }
 
@@ -701,6 +813,7 @@ mod tests {
         })
         .unwrap();
         sink.open().await.unwrap();
+        sink.begin_epoch(Epoch::INITIAL).await.unwrap();
         let staging = sink.config.staging_dir(Epoch::INITIAL);
         let worker_staging = staging.clone();
         let (release, released) = mpsc::channel();

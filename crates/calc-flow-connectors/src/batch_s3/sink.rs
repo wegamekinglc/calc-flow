@@ -441,7 +441,8 @@ impl Sink {
     }
 
     async fn verify_part(&self, part: &Part) -> Result<SchemaRef> {
-        let key = Path::from(part.key.as_str());
+        let key = Path::parse(&part.key)
+            .map_err(|_| failure("recover", "invalid S3 manifest part key"))?;
         let bytes = self
             .store
             .read(&key, &part.object, self.config.max_part_bytes)
