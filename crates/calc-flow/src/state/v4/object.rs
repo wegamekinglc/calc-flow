@@ -80,6 +80,11 @@ impl V4Handle {
         self.byte_len
     }
 
+    /// Returns the lowercase SHA-256 of the verified stored object.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
     pub(crate) fn validate(&self, manifest_epoch: u64) -> Result<()> {
         validate_portable_identifier("checkpoint-v4 handle owner", &self.owner)?;
         validate_object_id(&self.object_id)?;

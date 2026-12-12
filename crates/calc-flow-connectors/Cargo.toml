@@ -199,6 +199,10 @@ name = "24_mysql_sink"
 required-features = ["file", "mysql"]
 
 [[example]]
+name = "clickhouse_arrow_benchmark"
+required-features = ["clickhouse"]
+
+[[example]]
 name = "25_clickhouse_sink"
 required-features = ["file", "clickhouse"]
 

@@ -96,10 +96,14 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "calc-flow-mysql-binlog-driver-probe"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "futures-util",
  "mysql_async",
+ "mysql_common",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
