@@ -1702,11 +1702,16 @@ async fn reserve_pump_slot<'a>(
         () = launch_cancel.cancelled() => Ok(PumpReservation::Cancelled),
         () = cancellation.cancelled() => Ok(PumpReservation::Cancelled),
         () = acceptance.drain.cancelled() => Ok(PumpReservation::Draining),
-        permit = slot.reserve() => permit
-            .map(PumpReservation::Permit)
-            .map_err(|_| CalcFlowError::Internal {
+        permit = slot.reserve() => match permit {
+            Ok(permit) => Ok(PumpReservation::Permit(permit)),
+            // The receiver can close after select checks cancellation.
+            Err(_) if cancellation.is_cancelled() || launch_cancel.is_cancelled() => {
+                Ok(PumpReservation::Cancelled)
+            }
+            Err(_) => Err(CalcFlowError::Internal {
                 message: "source prefetch slot closed before pump convergence".into(),
             }),
+        },
     }
 }
 
@@ -1796,6 +1801,7 @@ async fn run_source_task(
         {
             Ok(())
         }
+        Err(CalcFlowError::EdgeClosed { .. }) if inputs.cancellation.is_cancelled() => Ok(()),
         Err(error) => {
             failure_signal.cancel_siblings();
             Err(error)
@@ -2171,7 +2177,10 @@ async fn send_edge(
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Ok(false),
-        result = output.send(message) => result.map(|()| true),
+        result = output.send(message) => match result {
+            Err(CalcFlowError::EdgeClosed { .. }) if cancellation.is_cancelled() => Ok(false),
+            result => result.map(|()| true),
+        },
     }
 }
 

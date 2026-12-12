@@ -281,6 +281,14 @@ name = "native_ndjson_poc"
 required-features = ["websocket"]
 
 [[example]]
+name = "connector_benchmark"
+required-features = ["kafka"]
+
+[[example]]
+name = "local_source_benchmark"
+required-features = ["clickhouse", "file", "http", "websocket"]
+
+[[example]]
 name = "jetstream_source_benchmark"
 required-features = ["jetstream"]
 

@@ -1,0 +1,121 @@
+{
+  "versions": {
+    "calcflow_baseline": "6c08f33a72f63d0d270c03461042969a03d27b30",
+    "risingwave": "3.1.2 (f9581c23da)",
+    "arroyo": "0.16.0",
+    "kafka": "3.9.0"
+  },
+  "scenarios": {
+    "kafka": {
+      "direction": "source and sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": "native",
+      "blocker": null
+    },
+    "file-source": {
+      "direction": "source",
+      "calcflow": "local file",
+      "risingwave": "posix_fs opt-in",
+      "arroyo": "filesystem",
+      "blocker": null,
+      "builtin": "local"
+    },
+    "file-sink": {
+      "direction": "sink",
+      "calcflow": "local Parquet",
+      "risingwave": "filesystem opt-in",
+      "arroyo": "filesystem",
+      "blocker": null,
+      "builtin": "local",
+      "notes": "Calc Flow and RisingWave publish with the bounded Parquet fixture. Arroyo 0.16.0 only staged output after the file source ended, so that path has no committed-drain result."
+    },
+    "postgres-cdc": {
+      "direction": "source",
+      "calcflow": "native logical replication",
+      "risingwave": "native CDC",
+      "arroyo": "Debezium over Kafka",
+      "blocker": "Isolated PostgreSQL 18.7 with wal_level=logical started, but the RisingWave 3.1.2 binary distribution could not load com.risingwave.java.binding.Binding. Arroyo also needs a Debezium/Kafka bridge."
+    },
+    "postgres-sink": {
+      "direction": "sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": "Kafka Connect bridge",
+      "blocker": "The local RisingWave 3.1.2 JDBC sink cannot load the Java connector binding. Arroyo also needs a Kafka Connect destination with its own measured resources."
+    },
+    "mysql-cdc": {
+      "direction": "source",
+      "calcflow": null,
+      "risingwave": "native CDC",
+      "arroyo": "Debezium over Kafka",
+      "blocker": "Calc Flow MySQL uses snapshots or monotonic polling and has no binlog CDC."
+    },
+    "mysql-sink": {
+      "direction": "sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": "Kafka Connect bridge",
+      "blocker": "Isolated MySQL 8.4.13 started, but the RisingWave 3.1.2 JDBC validation could not load the Java connector binding. Arroyo also needs a Kafka Connect destination."
+    },
+    "clickhouse-source": {
+      "direction": "source",
+      "calcflow": "native query",
+      "risingwave": null,
+      "arroyo": null,
+      "blocker": "Neither peer exposes a native ClickHouse query source in the connector inventory."
+    },
+    "clickhouse-sink": {
+      "direction": "sink",
+      "calcflow": "native",
+      "risingwave": "native",
+      "arroyo": null,
+      "blocker": null,
+      "builtin": "local"
+    },
+    "http-poll": {
+      "direction": "source",
+      "calcflow": "polling HTTP",
+      "risingwave": null,
+      "arroyo": "polling_http",
+      "blocker": null,
+      "builtin": "local"
+    },
+    "websocket": {
+      "direction": "source",
+      "calcflow": "native",
+      "risingwave": null,
+      "arroyo": "native",
+      "blocker": null,
+      "builtin": "local"
+    },
+    "postgres-snapshot": {
+      "direction": "source",
+      "calcflow": "repeatable-read snapshot",
+      "risingwave": "CDC initial backfill",
+      "arroyo": "Debezium snapshot over Kafka",
+      "blocker": "RisingWave CDC initial backfill needs the same Java connector distribution as postgres-cdc. Compare bounded initial rows separately from continuous WAL updates."
+    },
+    "postgres-poll": {
+      "direction": "source",
+      "calcflow": "composite cursor polling",
+      "risingwave": null,
+      "arroyo": null,
+      "blocker": "Peer CDC tracks a different change boundary from query polling."
+    },
+    "mysql-snapshot": {
+      "direction": "source",
+      "calcflow": "InnoDB snapshot",
+      "risingwave": "CDC initial backfill",
+      "arroyo": "Debezium snapshot over Kafka",
+      "blocker": "The isolated MySQL 8.4.13 service worked, but RisingWave CDC could not load the Java connector binding. A bounded initial backfill needs separate visibility criteria from continuous binlog changes."
+    },
+    "mysql-poll": {
+      "direction": "source",
+      "calcflow": "monotonic query polling",
+      "risingwave": null,
+      "arroyo": null,
+      "blocker": "Peer binlog CDC tracks a different change boundary from query polling."
+    }
+  }
+}

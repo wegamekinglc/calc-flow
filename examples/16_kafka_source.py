@@ -1,6 +1,8 @@
 """Consume a prepared Kafka JSON topic with the native source connector.
 
 Prepare the two sample orders described in examples/README.md before running.
+For a high-throughput variant, see the consumer fetch queue tuning example
+in docs/table-engine/connectors/kafka.md.
 """
 
 from __future__ import annotations

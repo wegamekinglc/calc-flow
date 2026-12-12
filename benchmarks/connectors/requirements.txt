@@ -1,0 +1,5 @@
+confluent-kafka==2.16.2
+psutil==7.2.2
+psycopg[binary]==3.3.10
+websockets==15.0.1
+pyarrow==24.0.0

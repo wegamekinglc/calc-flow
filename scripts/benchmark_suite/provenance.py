@@ -14,6 +14,11 @@ def harness_sha256() -> str:
         *ROOT.glob("scripts/benchmark_suite/*.mjs"),
         *ROOT.glob("benchmarks/engine_*.py"),
         *ROOT.glob("benchmarks/report_operator_*.py"),
+        *(
+            file
+            for file in (ROOT / "benchmarks/connectors").iterdir()
+            if file.suffix in {".py", ".json", ".sh", ".sql", ".toml", ".txt"}
+        ),
         ROOT / "benchmarks/finance_python_rolling_runner.py",
         ROOT / "benchmarks/native_memory_profile.py",
         ROOT / "benchmarks/finance-python-requirements.lock",

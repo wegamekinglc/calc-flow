@@ -1,0 +1,12 @@
+disable-telemetry = true
+default-checkpoint-interval = "5s"
+[api]
+bind-address = "127.0.0.1"
+[controller]
+bind-address = "127.0.0.1"
+[admin]
+bind-address = "127.0.0.1"
+[worker]
+bind-address = "127.0.0.1"
+[pipeline]
+worker-heartbeat-timeout = "120s"

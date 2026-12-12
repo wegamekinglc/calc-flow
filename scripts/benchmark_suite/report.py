@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from benchmarks import report_operator_cases as report_operators
 from scripts.benchmark_suite.catalog import (
     CAPABILITIES,
+    CONNECTOR_FAMILY,
     CROSS_SECTION_FAMILY,
     INTERVAL_MAX_ROWS,
     INTERVAL_SCOPE,
@@ -316,6 +317,7 @@ def build_report(
         *_result_tables(cases, rows, metrics, baseline, rust_baseline),
         *_variant_sections(cases),
         *_report_operator_section(cases),
+        *_connector_section(cases),
         *_cross_section_rss_section(rss),
         *_finding_section("Confirmed performance regressions", regressions),
         *_finding_section("Resource budget exceeded", resource_errors),
@@ -564,6 +566,16 @@ def _variant_sections(cases: list[dict]) -> list[str]:
 
 def _format_case(case: dict) -> tuple[list[object], str | None, dict | None]:
     metric = case.get("kind") == "metric"
+    if case.get("family") == CONNECTOR_FAMILY and case["status"] in (
+        "blocked",
+        "unsupported",
+    ):
+        row = _result_row(case, None)
+        row[-1] = case["status"]
+        problem = (
+            f"{case['id']}: {case['reason']}" if case.get("deployment_gap") else None
+        )
+        return row, problem, None
     if case["status"] == "ok":
         try:
             if metric:
@@ -577,6 +589,54 @@ def _format_case(case: dict) -> tuple[list[object], str | None, dict | None]:
     invalid = {**case, "status": "error"}
     row = _metric_row(invalid) if metric else _result_row(invalid, None)
     return row, f"{case['id']}: {problem}", None
+
+
+def _connector_section(cases: list[dict]) -> list[str]:
+    connectors = [case for case in cases if case.get("family") == CONNECTOR_FAMILY]
+    if not connectors:
+        return []
+    rows = []
+    for case in connectors:
+        detail = case.get("reason", case.get("error", ""))
+        raw = [sample["result"] for sample in case.get("connector_samples", ())]
+        rows.append(
+            [
+                case["id"],
+                case["status"],
+                case.get("encoding", "—"),
+                case.get("durability", "—"),
+                _connector_metric(raw, "first_visible_seconds"),
+                _connector_metric(raw, "engine_peak_rss_bytes", 2**20),
+                detail,
+            ]
+        )
+    return [
+        "",
+        "## Connector comparisons",
+        "",
+        "Same fixture and CPU budget within each scenario, with two independent "
+        "drains per measured engine. The timing table reports medians; "
+        "these connector rows are informational coverage and peer references. "
+        "CPU samples and exact timing boundaries are retained with the raw artifacts.",
+        "",
+        table(
+            [
+                "Case",
+                "Status",
+                "Encoding",
+                "Durability",
+                "First ID (s)",
+                "Peak engine RSS (MiB)",
+                "Detail",
+            ],
+            rows,
+        ),
+    ]
+
+
+def _connector_metric(samples: list[dict], key: str, scale: int = 1) -> str:
+    values = [sample[key] for sample in samples if sample.get(key) is not None]
+    return f"{statistics.median(values) / scale:.3f}" if values else "—"
 
 
 def _metric_row(case: dict) -> list[object]:

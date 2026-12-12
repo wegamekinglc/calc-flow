@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 
 from benchmarks import report_operator_cases as report_operators
+from scripts.benchmark_suite.connector_catalog import CONNECTOR_FAMILY, connector_cases
 
 ROW_SCALES = tuple(10**power for power in range(1, 8))
 LEGACY_SCALES = ("overhead", "small", "standard", "nightly")
@@ -13,7 +14,13 @@ CROSS_SECTION_FAMILY = "cross-section-order"
 CROSS_SECTION_ROWS = 1_280_000
 FIRST_PARENT_FAMILIES = frozenset(("rust", CROSS_SECTION_FAMILY))
 CATALOG_FAMILIES = frozenset(
-    ("engines", "warm", report_operators.SHARD_FAMILY, CROSS_SECTION_FAMILY)
+    (
+        "engines",
+        "warm",
+        report_operators.SHARD_FAMILY,
+        CROSS_SECTION_FAMILY,
+        CONNECTOR_FAMILY,
+    )
 )
 SQL_CASES = (
     "projection",
@@ -371,7 +378,10 @@ def shards() -> list[dict]:
             "family": CROSS_SECTION_FAMILY,
             "rows": CROSS_SECTION_ROWS,
         },
-        *({"id": family, "family": family} for family in ("rust", "lifecycle")),
+        *(
+            {"id": family, "family": family}
+            for family in ("rust", "lifecycle", CONNECTOR_FAMILY)
+        ),
     ]
 
 
@@ -383,6 +393,8 @@ def get_shard(identifier: str) -> dict:
 
 
 def shard_cases(shard: dict) -> list[dict]:
+    if shard["family"] == CONNECTOR_FAMILY:
+        return connector_cases()
     if shard["family"] == CROSS_SECTION_FAMILY:
         return [
             {

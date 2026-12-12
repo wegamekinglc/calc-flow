@@ -174,6 +174,7 @@ jobs:
           scripts.test_benchmark_workflow scripts.test_benchmark_normalize
           scripts.test_sparse_changelog_ci
           scripts.test_benchmark_aggregate scripts.test_benchmark_process
+          scripts.test_benchmark_connectors
           scripts.test_benchmark_diagnostics
           scripts.test_benchmark_refs
           scripts.test_benchmark_rust
@@ -663,7 +664,7 @@ jobs:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-        if: matrix.family == 'rust'
+        if: matrix.family == 'rust' || matrix.family == 'connectors'
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         if: matrix.family == 'rust'
         with:
@@ -773,7 +774,48 @@ jobs:
         run: |
           mkdir -p target/benchmark-results
           lscpu --json > target/benchmark-results/host-cpu.json
+      - name: Install scheduled connector dependencies
+        if: matrix.family == 'connectors'
+        shell: bash
+        run: |
+          mkdir -p target/benchmark-results/connectors
+          uv pip install --python target/benchmark-venv/bin/python \
+            -r benchmarks/connectors/requirements.txt
+          uv python install 3.12
+          python312=$(uv python find --managed-python 3.12)
+          python312_lib=$(dirname "$(dirname "$python312")")/lib
+          test -f "$python312_lib/libpython3.12.so.1.0"
+          echo "LD_LIBRARY_PATH=$python312_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          bash benchmarks/connectors/install-scheduled-tools.sh \
+            target/connector-tools "$GITHUB_ENV" \
+            2>&1 | tee target/benchmark-results/connectors/dependencies.log
+          target/benchmark-venv/bin/python -m unittest scripts.test_benchmark_connector_cleanup
+      - name: Build native connector adapters
+        if: matrix.family == 'connectors'
+        shell: bash
+        run: |
+          if ! dpkg-query -W -f='${Status}' libcurl4-openssl-dev 2>/dev/null \
+            | grep -qx 'install ok installed'; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y libcurl4-openssl-dev
+          fi
+          cargo build --locked --release -p calc-flow-connectors \
+            --features kafka,clickhouse,file,http,websocket \
+            --example connector_benchmark --example local_source_benchmark \
+            2>&1 | tee target/benchmark-results/connectors/native-build.log
+          echo "CALC_FLOW_BENCH_BIN=$GITHUB_WORKSPACE/target/release/examples/connector_benchmark" >> "$GITHUB_ENV"
+          echo "CALC_FLOW_LOCAL_BENCH_BIN=$GITHUB_WORKSPACE/target/release/examples/local_source_benchmark" >> "$GITHUB_ENV"
+      - name: Run scheduled connector cases
+        if: matrix.family == 'connectors'
+        env:
+          EXPECTED_BASE: ${{ needs.prepare.outputs.base }}
+          EXPECTED_HEAD: ${{ needs.prepare.outputs.head }}
+        run: >-
+          target/benchmark-venv/bin/python -m scripts.benchmark_suite connectors
+          --baseline-sha "$EXPECTED_BASE" --candidate-sha "$EXPECTED_HEAD"
+          --output target/benchmark-results/connectors
       - name: Run all cases and compare versions on this runner
+        if: matrix.family != 'connectors'
         env:
           BENCHMARK_SHARD: ${{ matrix.id }}
           FINANCE_PYTHON_PYTHON: target/finance-python-venv/bin/python
@@ -794,6 +836,9 @@ jobs:
             target/benchmark-results/**/*.jsonl
             target/benchmark-results/**/*.log
             target/benchmark-results/**/*.md
+            target/benchmark-results/connectors/**/*.csv
+            target/benchmark-results/connectors/**/*.ndjson
+            target/benchmark-results/connectors/**/*.properties
             !target/benchmark-results/**/site/**
           if-no-files-found: error
           retention-days: 30

@@ -619,3 +619,7 @@ three-minute acquisition reserves 45 seconds to close workers. The run artifact
 contains the registered inputs, release manifests, resource observations,
 per-request correctness and timings, partial pairs on interruption and the
 verdict for a complete comparison.
+
+Use the [connector comparison harness](connectors/README.md) for local
+Kafka pipeline comparisons across Calc Flow, Arroyo and RisingWave, and
+for the directional connector support matrix.

@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use arrow::datatypes::SchemaRef;
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow_json::reader::Decoder;
 use calc_flow::{
     Batch, BatchMetadata, CalcFlowError, ConnectorError, JsonMap, ProjectSourceBinding,
     ProjectWatermarkPolicy, Result, SourceEvent,
@@ -15,6 +16,8 @@ use rdkafka::error::KafkaError;
 use rdkafka::message::{BorrowedMessage, Message};
 use serde_json::json;
 
+use crate::fixed_json::{self, GroupLayout};
+
 use super::{
     KafkaDecoder, KafkaOffsetReset, KafkaSourceConfig, POLL_TIMEOUT, connector_failure,
     decode_failure, is_transient_transport_error, kafka_cursor, schema_from_spec,
@@ -22,6 +25,8 @@ use super::{
 
 pub(super) const MESSAGE_LIMIT_OPTION: &str = "max_messages_per_batch";
 const MAX_MESSAGE_LIMIT: u64 = 1024;
+// Arrow reserves tape space from the row limit and field count up front.
+const MAX_SPECULATIVE_ROWS: usize = 1024;
 
 pub(super) fn message_limit(options: &JsonMap) -> Result<usize> {
     let Some(value) = options.get(MESSAGE_LIMIT_OPTION) else {
@@ -45,12 +50,90 @@ pub(super) fn option_error(message: &str) -> CalcFlowError {
     }
 }
 
+type Received<'a> = std::result::Result<BorrowedMessage<'a>, KafkaError>;
 type PolledRecord = std::result::Result<DecodedRecord, ConnectorError>;
+
+struct FixedBudget {
+    rows: usize,
+    bytes: usize,
+    input: usize,
+}
+
+impl FixedBudget {
+    fn admit(&mut self, payload: &[u8], layout: &GroupLayout, schema: &SchemaRef) -> Option<usize> {
+        self.input = self.input.checked_sub(payload.len())?;
+        let rows = fixed_json::validate_json(payload, schema).ok()?;
+        // The ordinary fixed decoder rejects empty frames. Other codecs can
+        // emit zero-row messages through the ordinary admission path.
+        if rows == 0 {
+            return None;
+        }
+        self.rows = self.rows.checked_sub(rows)?;
+        self.bytes = self
+            .bytes
+            .checked_sub(layout.byte_upper_bound(rows, payload.len())?)?;
+        Some(rows)
+    }
+}
+
+fn fixed_position(
+    message: &BorrowedMessage<'_>,
+    config: &KafkaSourceConfig,
+    next_offsets: &BTreeMap<i32, i64>,
+) -> Option<(i32, i64, i64)> {
+    let partition = message.partition();
+    let offset = message.offset();
+    let next_offset = offset.checked_add(1)?;
+    if message.topic() != config.topic
+        || offset < 0
+        || config.partitions.binary_search(&partition).is_err()
+        || next_offsets
+            .get(&partition)
+            .is_some_and(|next| offset < *next)
+    {
+        return None;
+    }
+    Some((partition, offset, next_offset))
+}
+
+fn decode_fixed_message(decoder: &mut Decoder, payload: &[u8], rows: usize) -> Option<()> {
+    let expected_rows = decoder.len() + rows;
+    (decoder.decode(payload).ok()? == payload.len()
+        && !decoder.has_partial_record()
+        && decoder.len() == expected_rows)
+        .then_some(())
+}
+
+fn admit_fixed(
+    candidate: Option<&Received<'_>>,
+    config: &KafkaSourceConfig,
+    next_offsets: &BTreeMap<i32, i64>,
+    budget: &mut FixedBudget,
+    layout: &GroupLayout,
+    schema: &SchemaRef,
+    decoder: &mut Decoder,
+) -> Option<(i32, i64, i64, usize)> {
+    let message = candidate?.as_ref().ok()?;
+    let (partition, offset, next_offset) = fixed_position(message, config, next_offsets)?;
+    let payload = message.payload().unwrap_or_default();
+    let rows = budget.admit(payload, layout, schema)?;
+    decode_fixed_message(decoder, payload, rows)?;
+    Some((partition, offset, next_offset, rows))
+}
+
+fn complete_fixed_record(decoder: &mut Decoder, byte_budget: usize) -> Option<RecordBatch> {
+    let record = decoder.flush().ok()??;
+    (record.get_array_memory_size() <= byte_budget).then_some(record)
+}
 
 pub(super) struct ReadyBatching {
     limit: usize,
     schema: SchemaRef,
     max_ingress_bytes: usize,
+    fixed_layout: Option<GroupLayout>,
+    // The Arrow decoder is Send but not Sync. KafkaSource remains Sync, and
+    // exclusive access to batching lets us reuse the tape without locking.
+    fixed_decoder: Mutex<Option<Decoder>>,
     // Only emitted records advance these values. The consumer can be one
     // record ahead while a decoded record waits for the next group.
     next_offsets: BTreeMap<i32, i64>,
@@ -60,7 +143,12 @@ pub(super) struct ReadyBatching {
 }
 
 impl ReadyBatching {
-    pub(super) fn new(config: &KafkaSourceConfig, options: &JsonMap, limit: usize) -> Result<Self> {
+    pub(super) fn new(
+        config: &KafkaSourceConfig,
+        options: &JsonMap,
+        limit: usize,
+        fixed_json_schema: Option<&SchemaRef>,
+    ) -> Result<Self> {
         if !options.contains_key("partitions")
             || config.partitions.iter().any(|partition| *partition < 0)
         {
@@ -74,10 +162,17 @@ impl ReadyBatching {
         if config.auto_offset_reset != KafkaOffsetReset::Earliest {
             return Err(option_error("requires auto_offset_reset to be earliest"));
         }
+        let schema = match fixed_json_schema {
+            Some(schema) => Arc::clone(schema),
+            None => schema_from_spec(&config.schema)?,
+        };
+        let fixed_layout = fixed_json_schema.and_then(GroupLayout::new);
         Ok(Self {
             limit,
-            schema: schema_from_spec(&config.schema)?,
+            schema,
             max_ingress_bytes: usize::MAX,
+            fixed_layout,
+            fixed_decoder: Mutex::new(None),
             next_offsets: BTreeMap::new(),
             sequence: 0,
             pending: None,
@@ -121,26 +216,104 @@ impl ReadyBatching {
         }
         let schema = Arc::clone(&self.schema);
         let decode = |received| decode_polled(received, decoder, config, &schema);
-        let first = if let Some(record) = self.pending.take() {
-            Ok(record)
-        } else {
-            let Ok(received) = tokio::time::timeout(POLL_TIMEOUT, consumer.recv()).await else {
-                return Ok(SourceEvent::Idle);
-            };
-            let Some(first) = decode(received) else {
-                return Ok(SourceEvent::Idle);
-            };
-            first
-        };
 
         // recv is cancellation-safe while pending. Once a record is consumed,
         // finish admission in this same poll, including all ready-only reads.
-        self.collect(config, first, || {
+        let mut ready = std::iter::from_fn(|| {
             match pin!(consumer.recv()).poll(&mut Context::from_waker(Waker::noop())) {
-                Poll::Ready(received) => decode(received),
+                Poll::Ready(received) => Some(received),
                 Poll::Pending => None,
             }
         })
+        .fuse();
+        if let Some(record) = self.pending.take() {
+            return self.collect(config, Ok(record), || ready.next().and_then(decode));
+        }
+        let Ok(first) = tokio::time::timeout(POLL_TIMEOUT, consumer.recv()).await else {
+            return Ok(SourceEvent::Idle);
+        };
+        if self.fixed_layout.is_none() {
+            let Some(first) = decode(first) else {
+                return Ok(SourceEvent::Idle);
+            };
+            return self.collect(config, first, || ready.next().and_then(decode));
+        }
+        let mut buffered = Vec::with_capacity(self.limit);
+        buffered.push(first);
+        if let Some(event) = self.try_fixed_group(config, &mut buffered, &mut ready) {
+            return event;
+        }
+
+        // The speculative prefix fit both per-message and cumulative budgets.
+        // Only its last message can cause deferral during replay. On a decode
+        // failure the source stops at the bad offset and can reopen at the cut.
+        let mut replay = buffered.into_iter().chain(ready);
+        let Some(first) = replay.next().and_then(decode) else {
+            return Ok(SourceEvent::Idle);
+        };
+        self.collect(config, first, || replay.next().and_then(decode))
+    }
+
+    fn try_fixed_group<'a>(
+        &mut self,
+        config: &KafkaSourceConfig,
+        buffered: &mut Vec<Received<'a>>,
+        ready: &mut impl Iterator<Item = Received<'a>>,
+    ) -> Option<Result<SourceEvent>> {
+        let max_rows = usize::try_from(config.max_batch_rows)
+            .unwrap_or(usize::MAX)
+            .min(MAX_SPECULATIVE_ROWS);
+        let max_bytes = usize::try_from(config.max_batch_bytes).unwrap_or(usize::MAX);
+        let layout = self.fixed_layout.as_ref()?;
+        let decoder_slot = self
+            .fixed_decoder
+            .get_mut()
+            .expect("decoder is never locked");
+        let mut decoder = decoder_slot
+            .take()
+            .or_else(|| fixed_json::group_decoder(&self.schema, max_rows))?;
+        let mut next_offsets = self.next_offsets.clone();
+        let mut sequence = self.sequence;
+        let mut coordinates = Vec::with_capacity(self.limit);
+        let byte_budget = max_bytes.min(self.max_ingress_bytes);
+        let mut budget = FixedBudget {
+            rows: max_rows,
+            bytes: byte_budget,
+            // Cap speculative tape input independently of output size.
+            input: max_bytes.min(8 * 1024 * 1024),
+        };
+        loop {
+            let (partition, offset, next_offset, rows) = admit_fixed(
+                buffered.last(),
+                config,
+                &next_offsets,
+                &mut budget,
+                layout,
+                &self.schema,
+                &mut decoder,
+            )?;
+            sequence = sequence.checked_add(1)?;
+            next_offsets.insert(partition, next_offset);
+            coordinates.push(json!([partition, offset, rows]));
+            if coordinates.len() == self.limit {
+                break;
+            }
+            let Some(message) = ready.next() else {
+                break;
+            };
+            buffered.push(message);
+        }
+
+        let record = complete_fixed_record(&mut decoder, byte_budget)?;
+        *decoder_slot = Some(decoder);
+        let event = group_event(
+            &config.topic,
+            &next_offsets,
+            sequence,
+            coordinates,
+            vec![record],
+        );
+        Some(self.publish(event, next_offsets, sequence))
     }
 
     fn collect(
@@ -185,20 +358,24 @@ impl ReadyBatching {
 
         // Construct the complete event before publishing the new cursor state.
         // Any materialization failure keeps the whole group behind that cut.
-        let event = group
-            .into_event(&config.topic, &next_offsets, sequence)
-            .map_err(|_| connector_failure("poll", "could not assemble admitted Kafka records"));
-        match event {
-            Ok(event) => {
-                self.next_offsets = next_offsets;
-                self.sequence = sequence;
-                Ok(event)
-            }
-            Err(error) => {
-                self.failure = Some(error.clone());
-                Err(error.into())
-            }
-        }
+        let event = group.into_event(&config.topic, &next_offsets, sequence);
+        self.publish(event, next_offsets, sequence)
+    }
+
+    fn publish(
+        &mut self,
+        event: Result<SourceEvent>,
+        next_offsets: BTreeMap<i32, i64>,
+        sequence: u64,
+    ) -> Result<SourceEvent> {
+        let Ok(event) = event else {
+            let error = connector_failure("poll", "could not assemble admitted Kafka records");
+            self.failure = Some(error.clone());
+            return Err(error.into());
+        };
+        self.next_offsets = next_offsets;
+        self.sequence = sequence;
+        Ok(event)
     }
 
     fn validate_candidate(
@@ -222,7 +399,7 @@ impl ReadyBatching {
 }
 
 fn decode_polled(
-    received: std::result::Result<BorrowedMessage<'_>, KafkaError>,
+    received: Received<'_>,
     decoder: &KafkaDecoder,
     config: &KafkaSourceConfig,
     schema: &SchemaRef,
@@ -377,18 +554,28 @@ impl ReadyGroup {
             coordinates.push(json!([record.partition, record.offset, record.rows]));
             batches.extend_from_slice(record.batch.table_payload()?.batches());
         }
-        let metadata = BatchMetadata::new(
-            "kafka",
-            sequence,
-            BTreeMap::from([
-                ("topic".into(), json!(topic)),
-                ("messages".into(), json!(coordinates)),
-            ]),
-        )?;
-        let batch = Batch::table(batches, metadata)?;
-        let cursor = kafka_cursor(next_offsets, sequence)?;
-        Ok(SourceEvent::Data { batch, cursor })
+        group_event(topic, next_offsets, sequence, coordinates, batches)
     }
+}
+
+fn group_event(
+    topic: &str,
+    next_offsets: &BTreeMap<i32, i64>,
+    sequence: u64,
+    coordinates: Vec<serde_json::Value>,
+    batches: Vec<RecordBatch>,
+) -> Result<SourceEvent> {
+    let metadata = BatchMetadata::new(
+        "kafka",
+        sequence,
+        BTreeMap::from([
+            ("topic".into(), json!(topic)),
+            ("messages".into(), serde_json::Value::Array(coordinates)),
+        ]),
+    )?;
+    let batch = Batch::table(batches, metadata)?;
+    let cursor = kafka_cursor(next_offsets, sequence)?;
+    Ok(SourceEvent::Data { batch, cursor })
 }
 
 #[cfg(test)]
@@ -409,7 +596,7 @@ mod tests {
             ),
         ]);
         let config = KafkaSourceConfig::from_options(&options).unwrap();
-        let batching = ReadyBatching::new(&config, &options, 2).unwrap();
+        let batching = ReadyBatching::new(&config, &options, 2, None).unwrap();
         (config, batching)
     }
 

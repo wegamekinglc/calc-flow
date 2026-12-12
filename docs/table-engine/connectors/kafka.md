@@ -158,12 +158,12 @@ explicit offsets.
 The source waits for the first message using its normal poll timeout and
 then polls only for immediately available messages. A group is bounded by
 the message count, `options.max_batch_rows`, and `options.max_batch_bytes`.
-The connector byte bound sums the Arrow array memory sizes of the decoded
-record batches. Groups also obey the compiled project's ingress row and
-byte limits, using the runtime's batch byte estimate. Each message goes
-through the selected decoder independently. To use the fixed JSON decoder
-with batching, set both options and keep the matching schema required by
-the compiled source binding.
+The connector byte bound accounts for the Arrow array memory size of
+each message decoded on its own. Groups also obey the compiled project's
+ingress row and byte limits, using the runtime's batch byte estimate.
+With fixed JSON decoding, a ready group can share one Arrow RecordBatch
+across messages. Individual decoding handles groups close to a limit and
+locates any invalid message so the source can emit the valid prefix.
 A record that fits on its own but would exceed the current group's row or
 byte bound becomes the first record of the next group.
 
@@ -216,16 +216,42 @@ requires it to match the same fields, types, nullability, and ordering.
 The wire format identity is
 `{"name": "json", "version": "1"}`.
 
-Each Kafka record value must contain at least one JSON object and is decoded
-independently within `max_batch_rows` and `max_batch_bytes`. Omitted nullable
-fields become null. Unknown fields and missing or null required fields fail
-decoding.
+Each Kafka record value must contain at least one JSON object and fit
+`max_batch_rows` and `max_batch_bytes`. Omitted nullable fields become null.
+Unknown fields and missing or null required fields fail decoding.
 JSON numbers for integer columns must use integer notation and fit the declared
 type. Record decode errors report the topic, partition, and offset.
 
 Project source bindings and Rust callers using `KafkaSourceFactory` can
 select this option. `KafkaSourceConfig::from_options` and direct `KafkaSource`
 constructors use the legacy decoder for `json`. Kafka sinks reject the option.
+
+## Consumer fetch queue tuning
+
+For a high-throughput compiled source, set these fields in the source's
+`options` alongside its bootstrap servers, topic and explicit schema:
+
+```json
+{
+  "format": "json",
+  "fixed_json_schema": true,
+  "max_messages_per_batch": 1024,
+  "fetch.queue.backoff.ms": 50,
+  "queued.max.messages.kbytes": 65536
+}
+```
+
+Ready-message batching still requires explicit partitions, matching schemas,
+disabled watermarks, and a row-local append graph. Fetch queue options are also
+available for ordinary consumers opened through `KafkaSourceFactory`.
+
+`fetch.queue.backoff.ms` accepts 0–300,000 ms. Dropping the backoff can increase
+the fetch request rate and CPU usage. `queued.max.messages.kbytes` accepts
+1–2,097,151 KiB and sets the prefetch queue threshold per consumer. Responses may
+exceed the threshold. Omitting either field leaves its librdkafka default in
+effect (1,000 ms and 65,536 KiB, respectively, with librdkafka 2.12.1).
+Changing project options changes the checkpoint fingerprint. Use a new
+checkpoint lineage when switching an existing project to this configuration.
 
 ## Confluent-wire Avro source
 
@@ -612,11 +638,27 @@ setting it to `0`, arms no watermark timer and publishes the watermark after
 every record batch that advances the observed `event_time` maximum instead. See
 [stream projects](../projects.md#stream-projects-and-connector-bindings).
 
+Within each transaction, the sink can enqueue multiple Kafka records before
+waiting for delivery acknowledgments. It applies backpressure at 128 queued
+records or 8 MiB of unacknowledged payload per sink. A single record larger
+than the window is admitted on its own if the existing producer and epoch
+limits allow it. Pre-commit waits for every delivery acknowledgment before
+producing checkpoint evidence. A failed acknowledgment prevents commit.
+
+`max_epoch_rows` and `max_epoch_bytes` still bound the staged transaction
+independently of the acknowledgment window. For high-throughput workloads,
+size the epoch row bound for the number of rows handled by one runner between
+checkpoints.
+
 The ledger topic must be dedicated, have exactly one partition, and use only
 `cleanup.policy=compact`. Calc Flow derives the transactional ID from pipeline
 and output identity; a project cannot supply it. Recovery validates the exact
 prepared record bytes, target topic, wire format, and Arrow schema identity,
-then checks the committed epoch marker before replay. Older markers lack the
+then checks the committed epoch marker before replay. Older project
+checkpoints that omitted the prepared segment can still settle an epoch
+whose marker matches the durable evidence. A canonical empty segment can
+be reconstructed from its checksum. Replay of a nonempty uncommitted
+epoch requires the prepared bytes. Older markers lack the
 topic and schema identity and cannot authenticate a recovery attempt. Reconcile
 the pending epoch against the target topic and durable checkpoint before
 starting a fresh sink identity and ledger; do not delete the old marker to
