@@ -1,0 +1,41 @@
+{
+  "argv": [
+    "target/zstd-probe-build/release/calc-flow-mysql-binlog-driver-probe",
+    "--bounded-zstd"
+  ],
+  "binary_sha256": "a44a4cd891fb771c3740fb15eef0e177269ac4e37c7151544fcf20effefd2f4c",
+  "ca_sha256": "9497969fe44275bb3ca9cb4de64b1e90192e56849fe3e506d9d5f2a1004e07b1",
+  "git_sha": "939d41f697ee5bf8394e3aca7561a0442cf94e9a",
+  "git_tracked_status": "",
+  "machine": "x86_64",
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "runner_cpu_affinity": [
+    21
+  ],
+  "runner_cpu_affinity_count": 1,
+  "runner_cpu_count": 32,
+  "runtime_url_env": "CALC_FLOW_MYSQL_BINLOG_TEST_URL",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.95.0\nLLVM version: 22.1.2",
+  "source_sha256": {
+    "benchmarks/mysql-binlog-driver/bounded-account.mysql.txt": "b6b5815b395835905e74d080215033be44fb1695cf58df0b5c4c14a00d8dc233",
+    "benchmarks/mysql-binlog-driver/bounded-plan.json": "f4978209258f3f4be49068451d645586590470de4aadc8243174abb3d83bcc0e",
+    "benchmarks/mysql-binlog-driver/bounded-zstd-plan.json": "b7bc464dc49654c6db281671215e6d3ec50e4f0d658862f22502f3fa719a3873",
+    "benchmarks/mysql-binlog-driver/plan.json": "35275dfb43510a85d8cf6f3ff589e01ab6d11587ee28d471fea06e6d73e2a7d8",
+    "benchmarks/mysql-binlog-driver/probe/Cargo.lock": "2e2ef82eff6d5a2ec342126b6e63dba4e7447acf696065eb500bedbf262ff56e",
+    "benchmarks/mysql-binlog-driver/probe/Cargo.toml": "2e546772cbe245f15350bbd1709177e44ee256d4cd25eb85e18dead472542eac",
+    "benchmarks/mysql-binlog-driver/probe/src/bounded.rs": "bfec4c2d733382a4aec010830e9ff95aecd4ee209439e13584f4bec131213dc0",
+    "benchmarks/mysql-binlog-driver/probe/src/bounded/connect.rs": "f5b6357fd2dbc866d09a6f48a6d3606f635bc0daa4e70478362fa08169dfcaa7",
+    "benchmarks/mysql-binlog-driver/probe/src/bounded/decompress.rs": "b236566cd1a090bb62fff2a98bed8e3d580c53e9b24c7781ddd28ed1b13fc93a",
+    "benchmarks/mysql-binlog-driver/probe/src/bounded/event.rs": "10f9d56970271a760d7f23988f199e10689f0a7789b5b97acd740085c366684f",
+    "benchmarks/mysql-binlog-driver/probe/src/bounded/observe.rs": "6977805bf3cd7bb877390c5206fec68bec0145a1077a45a70f593427c892dd45",
+    "benchmarks/mysql-binlog-driver/probe/src/bounded/wire.rs": "db93ac38f842adcd3afc02c1b45c74fd7fbafcbdd7dc74bb5774156979cbe849",
+    "benchmarks/mysql-binlog-driver/probe/src/bounded/zstd_profile.rs": "bf2bb053c0cbcd68a0f3ae77f31a2dd352bca2a7029bc4906bdbaa8a6035b7d8",
+    "benchmarks/mysql-binlog-driver/probe/src/main.rs": "fdeea7792dfdb5e27cafcbf2c6ff242dce63e246dbebee08a1bb7e1d70f5e316",
+    "benchmarks/mysql-binlog-driver/probe/src/measure.rs": "0a72e68d64a03c6285d2a8ec18514a3d3092699b4f29ab7431ead9e05f9bfe0b",
+    "benchmarks/mysql-binlog-driver/probe/src/verify.rs": "1dc5de14d03a155354264b8119b53d1204b35fb9f371b0879cb1f7b117491e14",
+    "benchmarks/mysql-binlog-driver/setup-tls.sh": "1030849bafcfb3da153399763348a612e421c5b6ca8b547db953074f35195dbc",
+    "scripts/benchmark_mysql_binlog_driver.py": "134ab2deb34c0230fae899348d55167ff4deb6c58b0ef925e84248887d22b31d",
+    "scripts/benchmark_mysql_bounded_binlog.py": "6baf6e0559632600c00531f756b480f289b8d1207666df88f2765c3090c1f5a7"
+  },
+  "worker_cpu": 16
+}

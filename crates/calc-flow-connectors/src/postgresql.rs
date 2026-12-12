@@ -8,6 +8,7 @@
 //! through the secret resolver as a `postgresql://…` URL.
 
 mod append;
+mod finite;
 
 use async_trait::async_trait;
 use calc_flow::{
@@ -460,29 +461,7 @@ impl PostgresSource {
 
     async fn load_columns(&mut self) -> std::result::Result<(), tokio_postgres::Error> {
         let client = self.client.as_ref().expect("connection established");
-        let rows = client
-            .query(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull \
-                 FROM pg_attribute a \
-                 JOIN pg_class c ON c.oid = a.attrelid \
-                 WHERE c.oid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
-                 ORDER BY a.attnum",
-                &[&self.config.table],
-            )
-            .await?;
-        self.columns = rows
-            .iter()
-            .map(|row| {
-                let name: String = row.get(0);
-                let type_name: String = row.get(1);
-                let nullable: bool = row.get(2);
-                PgColumn {
-                    data_type: parse_pg_type(&type_name),
-                    name,
-                    nullable,
-                }
-            })
-            .collect();
+        self.columns = fetch_columns(client, &self.config.table).await?;
         Ok(())
     }
 
@@ -887,6 +866,35 @@ fn cursor_cell_to_string(
         Type::UUID => value!(uuid::Uuid),
         _ => String::new(),
     }
+}
+
+async fn fetch_columns(
+    client: &Client,
+    table: &str,
+) -> std::result::Result<Vec<PgColumn>, tokio_postgres::Error> {
+    let rows = client
+        .query(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull \
+                 FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 WHERE c.oid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY a.attnum",
+            &[&table],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let name: String = row.get(0);
+            let type_name: String = row.get(1);
+            let nullable: bool = row.get(2);
+            PgColumn {
+                data_type: parse_pg_type(&type_name),
+                name,
+                nullable,
+            }
+        })
+        .collect())
 }
 
 fn redact_url_error(message: &str) -> String {
@@ -2003,13 +2011,23 @@ fn postgresql_connector_descriptor() -> ConnectorDescriptor {
 ///
 /// Returns the registry conflict error when the connector slot is occupied.
 pub fn register_postgresql_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
+    let finite = std::sync::Arc::new(finite::SnapshotFactory::new());
+    if registry
+        .snapshot()
+        .resolve_finite_source(&connector_identity())
+        .is_ok()
+    {
+        // Report the occupied slot without changing the stream registration.
+        return registry.register_finite_source(finite);
+    }
     registry.register_connector(
         postgresql_connector_descriptor(),
         ConnectorFactories::both(
             std::sync::Arc::new(PostgresSourceFactory::new()),
             std::sync::Arc::new(PostgresSinkFactory::new()),
         ),
-    )
+    )?;
+    registry.register_finite_source(finite)
 }
 
 #[cfg(test)]

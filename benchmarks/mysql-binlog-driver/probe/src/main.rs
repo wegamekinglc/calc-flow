@@ -209,14 +209,23 @@ async fn execute(opts: &Opts) -> Outcome<Value> {
 async fn main() -> Outcome<()> {
     let options = disposable_options()?;
     // The benchmark flag selects a fixed diagnostic. Settings use explicit environment variables.
-    let bounded = std::env::args().any(|arg| arg == "--bounded"); // nosemgrep: args
-    let result = if bounded {
+    let mode = std::env::args().nth(1); // nosemgrep: args
+    let result = if let Some(measurement) = bounded_mode(mode.as_deref()) {
         let ca = std::env::var_os("CALC_FLOW_MYSQL_BINLOG_CA")
             .ok_or("set CALC_FLOW_MYSQL_BINLOG_CA to the fixture CA")?;
-        bounded::execute(&options, std::path::Path::new(&ca)).await?
+        bounded::execute(&options, std::path::Path::new(&ca), measurement).await?
     } else {
         execute(&options).await?
     };
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
+}
+
+fn bounded_mode(mode: Option<&str>) -> Option<bounded::Measurement> {
+    match mode {
+        Some("--bounded") => Some(bounded::Measurement::Raw),
+        Some("--bounded-zstd") => Some(bounded::Measurement::Zstd),
+        Some("--bounded-changes") => Some(bounded::Measurement::Changes),
+        _ => None,
+    }
 }

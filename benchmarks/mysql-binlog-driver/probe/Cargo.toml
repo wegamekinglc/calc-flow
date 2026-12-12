@@ -15,6 +15,9 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 futures-util = "=0.3.32"
 mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "binlog"] }
 serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+zstd = { version = "=0.13.6", default-features = false }
+zstd-safe = { version = "=7.4.2", default-features = false }
 tokio = { version = "=1.53.3", features = ["io-util", "macros", "net", "rt", "time"] }
 
 [lints.rust]
