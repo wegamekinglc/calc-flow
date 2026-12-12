@@ -15,5 +15,8 @@ GRANT CREATE, DROP, INSERT, UPDATE, DELETE, SELECT ON calcflow.calc_flow_managed
 GRANT CREATE, DROP, INSERT, UPDATE, DELETE, SELECT ON calcflow.cdc_managed_orders TO 'cf_cdc_writer'@'%';
 GRANT CREATE, DROP, INSERT, UPDATE, DELETE, SELECT ON calcflow.cdc_managed_empty TO 'cf_cdc_writer'@'%';
 GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'cf_cdc_writer'@'%';
+-- Let the fixture rotate its own binlog without granting RELOAD to either client.
+CREATE PROCEDURE calcflow.rotate_cdc_binlog() SQL SECURITY DEFINER FLUSH BINARY LOGS;
+GRANT EXECUTE ON PROCEDURE calcflow.rotate_cdc_binlog TO 'cf_cdc_writer'@'%';
 -- DROP TABLE preserves these grants for the tables created by each caller.
 DROP TABLE calcflow.calc_flow_managed_cdc_bench, calcflow.cdc_managed_orders, calcflow.cdc_managed_empty;

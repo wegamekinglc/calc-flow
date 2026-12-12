@@ -2,6 +2,9 @@
 
 #![cfg(all(feature = "mysql-cdc", feature = "file"))]
 
+#[path = "mysql_cdc_managed/rotation.rs"]
+mod rotation;
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -80,7 +83,7 @@ fn project(table: &str, output_root: &Path) -> ProjectSpec {
     .unwrap()
 }
 
-async fn start(project: &ProjectSpec, state: &Path) -> StreamingJob {
+fn runner(project: &ProjectSpec, state: &Path) -> StreamingRunner {
     let mut registry = ConnectorRegistry::new();
     register_mysql_cdc_connector(&mut registry).unwrap();
     register_file_connectors(&mut registry).unwrap();
@@ -104,9 +107,10 @@ async fn start(project: &ProjectSpec, state: &Path) -> StreamingJob {
         ..StreamRuntimeConfig::default()
     })
     .unwrap()
-    .start()
-    .await
-    .unwrap()
+}
+
+async fn start(project: &ProjectSpec, state: &Path) -> StreamingJob {
+    runner(project, state).start().await.unwrap()
 }
 
 async fn writer() -> Conn {
@@ -316,26 +320,24 @@ async fn initial_rows(writer: &mut Conn) -> Cut {
     observed_cut(writer).await
 }
 
-async fn transaction(writer: &mut Conn, changes: &[&str]) -> Cut {
+async fn begin_transaction(writer: &mut Conn, changes: &[&str]) {
     writer.query_drop("START TRANSACTION").await.unwrap();
     for &sql in changes {
         writer.query_drop(sql).await.unwrap();
     }
+}
+
+async fn transaction(writer: &mut Conn, changes: &[&str]) -> Cut {
+    begin_transaction(writer, changes).await;
     writer.query_drop("COMMIT").await.unwrap();
     observed_cut(writer).await
 }
 
-async fn first_transaction(writer: &mut Conn) {
-    transaction(
-        writer,
-        &[
-            "INSERT INTO cdc_managed_orders VALUES (3,'insert-one')",
-            "UPDATE cdc_managed_orders SET body='updated' WHERE id=1",
-            "DELETE FROM cdc_managed_orders WHERE id=2",
-        ],
-    )
-    .await;
-}
+const FIRST_TRANSACTION: &[&str] = &[
+    "INSERT INTO cdc_managed_orders VALUES (3,'insert-one')",
+    "UPDATE cdc_managed_orders SET body='updated' WHERE id=1",
+    "DELETE FROM cdc_managed_orders WHERE id=2",
+];
 
 async fn second_transaction(writer: &mut Conn) -> Cut {
     transaction(
@@ -423,7 +425,7 @@ async fn committed_prefix(
     let bytes = std::fs::read(&checkpoint).unwrap();
     assert_eq!(checkpoint_cut(&bytes, RESTORE_TABLE), initial_cut);
     assert_eq!(changes(&epoch_dir(output, epoch)), snapshot_rows());
-    first_transaction(writer).await;
+    transaction(writer, FIRST_TRANSACTION).await;
     wait_for_rows(&first, 5).await;
     let next = epoch.next().unwrap();
     let staging = output
@@ -537,6 +539,15 @@ async fn reject_table_drop() {
     assert_eq!(after_ddl.file, initial_cut.file);
     assert!(after_ddl.offset > initial_cut.offset);
 
+    assert_source_failure(&job, epoch).await;
+    let next = epoch.next().unwrap();
+    assert_eq!(std::fs::read(checkpoint).unwrap(), saved);
+    assert!(!checkpoint_file(&state, next).exists());
+    assert_eq!(changes(&epoch_dir(&output, epoch)), snapshot_rows());
+    assert!(!epoch_dir(&output, next).exists());
+}
+
+async fn assert_source_failure(job: &StreamingJob, epoch: Epoch) {
     let outcome = job.wait().await;
     assert_eq!(outcome.state, JobState::Failed, "{outcome:?}");
     assert_eq!(outcome.completed_epoch, Some(epoch));
@@ -548,10 +559,4 @@ async fn reject_table_drop() {
         }),
         "{outcome:?}"
     );
-
-    let next = epoch.next().unwrap();
-    assert_eq!(std::fs::read(checkpoint).unwrap(), saved);
-    assert!(!checkpoint_file(&state, next).exists());
-    assert_eq!(changes(&epoch_dir(&output, epoch)), snapshot_rows());
-    assert!(!epoch_dir(&output, next).exists());
 }

@@ -160,7 +160,7 @@ table and server permissions for the global read lock and replication.
 The admitted binlog profile is ROW with CRC32, FULL row images, FULL column
 metadata, and Zstandard transaction compression. Use a dedicated source
 binary log for the supported single-table workload. An incompatible event,
-DDL, another table map, an unavailable file, or rotation stops the read.
+DDL, another table map, or an unavailable file stops the read.
 Transactions are capped at 64 emitted row changes, 256 inner events, and
 64 KiB expanded data. Each initial or live image value is capped at
 256 UTF-8 bytes. The row, byte, and deadline options also bound the whole
@@ -170,6 +170,29 @@ heartbeats on an idle connection. Reopen a timed-out source from its last
 durable checkpoint. Recovery checks the server UUID, binary log and
 schema using one session without acquiring another global read lock.
 The initial snapshot still requires that lock.
+
+### Following binlog rotation
+
+By default the reader stops when the binlog rotates. For a new project,
+set `"follow_rotation": true` in the source `options` to continue between
+complete transactions. The reader accepts only a physical rotation to
+byte 4 of the next file with the same basename and a consecutive six-digit
+suffix. It opens a fresh TLS dump and verifies the original server UUID,
+requested file and offset, and binlog v4 format with CRC32. A gap, a
+rotation inside a transaction, a changed identity, or a failed verification
+stops the source. It never seeks to the latest file.
+
+Rotation and heartbeats leave the checkpoint cursor unchanged. Keep the
+previous file and every intervening file until the first transaction in
+a later file has a durable checkpoint. A restart before that checkpoint
+reads the same rotations again. The version 1 cursor advances its sequence
+once per committed transaction, even across multiple rotations.
+
+Existing projects can keep their checkpoints by leaving the option omitted.
+Adding or changing the option changes the project fingerprint. Use a new
+checkpoint lineage for that change and plan for a fresh initial snapshot.
+
+### Change records
 
 | Field          | Arrow type | Nullable |
 |----------------|------------|----------|

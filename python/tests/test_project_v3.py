@@ -51,6 +51,14 @@ class TestNativeConnectorEnumeration:
 
 
 class TestConnectorCapabilities:
+    def test_mysql_cdc_exposes_optional_rotation_in_stream_options(self) -> None:
+        connectors = connector_capabilities(registered_connectors())
+        cdc = next((c for c in connectors if c.name == "mysql-cdc"), None)
+        if cdc is None:
+            pytest.skip("requires the connector-mysql-cdc wheel feature")
+        assert cdc.options_schema["follow_rotation"] == "boolean"
+        assert cdc.stream_read_options_schema["follow_rotation"] == "boolean"
+
     def test_builds_from_native_data(self) -> None:
         native = registered_connectors()
         parsed = connector_capabilities(native)
