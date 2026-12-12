@@ -63,6 +63,8 @@ mod batch_csv;
 #[cfg(feature = "file")]
 mod batch_file;
 #[cfg(feature = "file")]
+mod batch_ipc;
+#[cfg(feature = "file")]
 mod batch_ndjson;
 #[cfg(feature = "file")]
 mod batch_parquet;
@@ -368,6 +370,9 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
     register_format_codecs(registry)?;
     registry.register_format(FormatDescriptor {
         identity: FormatIdentity::new(parquet::IDENTITY, parquet::IDENTITY_VERSION)?,
+    })?;
+    registry.register_format(FormatDescriptor {
+        identity: FormatIdentity::new(batch_ipc::IDENTITY, "1")?,
     })?;
     registry.register_connector(
         file_connector_descriptor(),

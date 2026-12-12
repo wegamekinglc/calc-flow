@@ -170,6 +170,12 @@ Python profile measures the installed release wheel's public API. Both
 retain independent verification results and process measurements in
 `benchmark-batch-ndjson-*` artifacts.
 
+The [finite Arrow IPC connector profiles](../benchmarks/connectors/batch_ipc/README.md)
+compare projected decode with decoding all columns and measure publication
+through the installed Python release wheel. PyArrow verifies both the IPC
+input and the published Parquet rows. The jobs retain verified samples,
+resource observations, and provenance in `benchmark-batch-ipc-*` artifacts.
+
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|
 | Calc Flow SQL 1T / 4T    | Yes         | Yes         | Yes         | Yes         | Yes     | Yes      | Through 1M    |

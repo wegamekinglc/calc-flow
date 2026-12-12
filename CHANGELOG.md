@@ -26,6 +26,11 @@ measurements. Use the current guides for supported behavior.
   or publish them to Parquet. See
   [Batch NDJSON](docs/table-engine/connectors/file.md#batch-ndjson).
 
+- 2026-12-12: Bind local Arrow IPC files to batch programs with `io.ipc_source`.
+  The native scanner bounds the footer, record metadata, and complete record
+  bodies, then decodes projected columns from uncompressed batches. See
+  [Batch Arrow IPC](docs/table-engine/connectors/file.md#batch-arrow-ipc).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and

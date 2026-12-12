@@ -39,6 +39,7 @@ async def write(input_path: str, target: str, start: int, stop: int) -> dict:
     )
     describe_source = {
         ".csv": cf.io.csv_source,
+        ".ipc": cf.io.ipc_source,
         ".ndjson": cf.io.ndjson_source,
         ".parquet": cf.io.parquet_source,
     }[Path(input_path).suffix]

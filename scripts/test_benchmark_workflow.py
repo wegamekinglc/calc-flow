@@ -729,7 +729,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         connector = suite.split("  batch-parquet:\n", 1)[1].split("  summary:\n", 1)[0]
         self.assertIn("needs: [prepare, build]", connector)
         self.assertIn("profile: [native, python]", connector)
-        self.assertIn("input_format: [parquet, csv, ndjson]", connector)
+        self.assertIn("input_format: [parquet, csv, ndjson, ipc]", connector)
         self.assertIn("fail-fast: false", connector)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", connector)
         self.assertIn("--require-hashes benchmarks/requirements.lock", connector)

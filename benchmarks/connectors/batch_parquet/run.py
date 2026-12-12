@@ -14,6 +14,7 @@ import statistics
 import subprocess  # nosec B404
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from scripts.toolkit import sha256_file as sha256
 
 ROW_GROUPS = 8
 ROWS_PER_GROUP = 8192
+IPC_ROWS_PER_BATCH = 2048
 PAYLOAD_BYTES = 896
 GROUP = 4
 ROWS = ROW_GROUPS * ROWS_PER_GROUP
@@ -79,32 +81,63 @@ def source_manifest(package: Path | None = None) -> dict[str, str]:
     return {path.as_posix(): sha256(path) for path in paths if path.is_file()}
 
 
-def fixture(path: Path) -> None:
-    """Write the same narrow selection into an independently generated wide file."""
-    # The fixed seed makes the synthetic payload reproducible.
+def fixture_batches() -> Iterator[pa.RecordBatch]:
+    """Generate the same ordered wide data for Parquet and IPC."""
     random_bytes = random.Random(SEED)  # nosec B311
     alphabet = bytes(33 + (value % 94) for value in range(256))
     offsets = np.arange(0, PAYLOAD_BYTES * (ROWS_PER_GROUP + 1), PAYLOAD_BYTES, "int32")
     group_index = np.arange(ROWS_PER_GROUP, dtype="int64") % 4
     quantities = pa.array(group_index, mask=group_index == 2)
+    for offset in range(0, ROWS, ROWS_PER_GROUP):
+        ids = np.arange(offset, offset + ROWS_PER_GROUP, dtype="int64")
+        payload = random_bytes.randbytes(ROWS_PER_GROUP * PAYLOAD_BYTES).translate(
+            alphabet
+        )
+        text = pa.Array.from_buffers(
+            pa.string(),
+            ROWS_PER_GROUP,
+            [None, pa.py_buffer(offsets), pa.py_buffer(payload)],
+        )
+        yield pa.record_batch(
+            [pa.array(ids), quantities, pa.array(ids / 4), text], schema=SCHEMA
+        )
+
+
+def fixture(path: Path) -> None:
     with pq.ParquetWriter(
         path, SCHEMA, compression="snappy", use_dictionary=False
     ) as writer:
-        for offset in range(0, ROWS, ROWS_PER_GROUP):
-            ids = np.arange(offset, offset + ROWS_PER_GROUP, dtype="int64")
-            payload = random_bytes.randbytes(ROWS_PER_GROUP * PAYLOAD_BYTES).translate(
-                alphabet
-            )
-            text = pa.Array.from_buffers(
-                pa.string(),
-                ROWS_PER_GROUP,
-                [None, pa.py_buffer(offsets), pa.py_buffer(payload)],
-            )
-            writer.write_batch(
-                pa.record_batch(
-                    [pa.array(ids), quantities, pa.array(ids / 4), text], schema=SCHEMA
-                )
-            )
+        for batch in fixture_batches():
+            writer.write_batch(batch)
+
+
+def ipc_fixture(path: Path) -> None:
+    options = pa.ipc.IpcWriteOptions(metadata_version=pa.ipc.MetadataVersion.V5)
+    with (
+        path.open("wb") as file,
+        pa.ipc.new_file(file, SCHEMA, options=options) as writer,
+    ):
+        writer.write_batch(pa.RecordBatch.from_pylist([], schema=SCHEMA))
+        for batch in fixture_batches():
+            for offset in range(0, batch.num_rows, IPC_ROWS_PER_BATCH):
+                writer.write_batch(batch.slice(offset, IPC_ROWS_PER_BATCH))
+
+
+def ipc_expected(path: Path) -> list[tuple[int, float]]:
+    with pa.memory_map(str(path)) as source:
+        table = pa.ipc.open_file(source).read_all()
+    if table.num_rows != ROWS or not table.schema.equals(SCHEMA):
+        raise ValueError(
+            "generated IPC fixture differs from its declared schema or row count"
+        )
+    return [
+        (row, price)
+        for row, quantity, price in zip(
+            *(table.column(name).to_pylist() for name in ("id", "quantity", "price")),
+            strict=True,
+        )
+        if START <= row < STOP and quantity is not None and quantity > 2
+    ]
 
 
 def csv_fixture(path: Path) -> None:
@@ -493,6 +526,36 @@ def collect_native(
     report["summary"] = pairs_summary(report["rounds"])
 
 
+def format_parameters(input_format: str) -> dict[str, object]:
+    parameters: dict[str, object] = {
+        "input_format": input_format,
+        "row_groups": None,
+        "rows_per_group": None,
+        "ipc_rows_per_batch": None,
+        "compression": None,
+        "workload": f"{input_format} filter + projection + publication",
+        "verification": "independent PyArrow schema and ordered row readback",
+    }
+    if input_format == "parquet":
+        parameters.update(
+            row_groups=ROW_GROUPS, rows_per_group=ROWS_PER_GROUP, compression="snappy"
+        )
+    elif input_format == "csv":
+        parameters["verification"] = (
+            "Python CSV oracle and independent PyArrow schema and row readback"
+        )
+    elif input_format == "ndjson":
+        parameters["verification"] = (
+            "Python JSON oracle and independent PyArrow schema and row readback"
+        )
+    elif input_format == "ipc":
+        parameters.update(
+            ipc_rows_per_batch=IPC_ROWS_PER_BATCH,
+            verification="independent PyArrow IPC input and Parquet output readback",
+        )
+    return parameters
+
+
 def new_report(measurement, native, python_identity, source_path, binary_hash):
     input_format = measurement.input_path.suffix[1:]
     return {
@@ -500,8 +563,7 @@ def new_report(measurement, native, python_identity, source_path, binary_hash):
         "parameters": {
             "seed": SEED,
             "input_rows": ROWS,
-            "row_groups": ROW_GROUPS if input_format == "parquet" else None,
-            "rows_per_group": ROWS_PER_GROUP if input_format == "parquet" else None,
+            **format_parameters(input_format),
             "payload_bytes_per_row": PAYLOAD_BYTES,
             "selection": {"lower_inclusive": START, "upper_exclusive": STOP},
             "expected_rows": len(expected_rows()),
@@ -515,24 +577,12 @@ def new_report(measurement, native, python_identity, source_path, binary_hash):
             "poll_interval_seconds": POLL_SECONDS,
             "engine_cpus": measurement.cpus,
             "observer_cpus": sorted(os.sched_getaffinity(0)),
-            "input_format": input_format,
-            "compression": "snappy" if input_format == "parquet" else None,
             "cache": "preloaded (same fixture, warmup before measured pairs)",
-            "workload": f"{input_format} filter + projection + publication",
             "control": (
                 "same binary and writer, source pushdown disabled"
                 if python_identity is None
                 else "absolute Python public API, no version comparison"
             ),
-            "verification": {
-                "parquet": "independent PyArrow schema and ordered row readback",
-                "csv": (
-                    "Python CSV oracle and independent PyArrow schema and row readback"
-                ),
-                "ndjson": (
-                    "Python JSON oracle and independent PyArrow schema and row readback"
-                ),
-            }[input_format],
         },
         "environment": {
             "host": platform.uname()._asdict(),
@@ -578,6 +628,7 @@ def prepare_fixture(measurement: Measurement) -> None:
         "parquet": (fixture, None),
         "csv": (csv_fixture, csv_expected),
         "ndjson": (ndjson_fixture, ndjson_expected),
+        "ipc": (ipc_fixture, ipc_expected),
     }[input_format]
     generate(measurement.input_path)
     if oracle is not None and oracle(measurement.input_path) != measurement.expected:
@@ -635,7 +686,7 @@ def main() -> None:
     )
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument(
-        "--input-format", choices=("parquet", "csv", "ndjson"), default="parquet"
+        "--input-format", choices=("parquet", "csv", "ndjson", "ipc"), default="parquet"
     )
     parser.add_argument("--cpus", default=str(min(os.sched_getaffinity(0))))
     args = parser.parse_args()

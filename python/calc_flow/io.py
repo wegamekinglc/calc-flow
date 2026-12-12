@@ -21,10 +21,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CsvSource",
+    "IpcSource",
     "NdjsonSource",
     "ParquetSink",
     "ParquetSource",
     "csv_source",
+    "ipc_source",
     "ndjson_source",
     "parquet_sink",
     "parquet_source",
@@ -72,6 +74,23 @@ class CsvSource:
 
 
 @dataclass(frozen=True, slots=True)
+class IpcSource:
+    """An ordered local Arrow IPC file or directory with an exact Arrow schema."""
+
+    path: str
+    max_batch_rows: int | None = None
+    max_batch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        _check_limits(
+            "IpcSource",
+            max_batch_rows=self.max_batch_rows,
+            max_batch_bytes=self.max_batch_bytes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class NdjsonSource:
     """An ordered local newline-delimited JSON file or directory snapshot."""
 
@@ -88,8 +107,8 @@ class NdjsonSource:
         )
 
 
-_BatchFileSource = Union[CsvSource, NdjsonSource, ParquetSource]
-_FILE_SOURCE_TYPES = (CsvSource, NdjsonSource, ParquetSource)
+_BatchFileSource = Union[CsvSource, IpcSource, NdjsonSource, ParquetSource]
+_FILE_SOURCE_TYPES = (CsvSource, IpcSource, NdjsonSource, ParquetSource)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +138,17 @@ def csv_source(
 ) -> CsvSource:
     """Declare a local CSV file or directory for finite batch execution."""
     return CsvSource(_path(path), header, max_batch_rows, max_batch_bytes)
+
+
+def ipc_source(
+    path: str | os.PathLike[str],
+    /,
+    *,
+    max_batch_rows: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> IpcSource:
+    """Declare local uncompressed Arrow IPC V5 files for finite batch execution."""
+    return IpcSource(_path(path), max_batch_rows, max_batch_bytes)
 
 
 def ndjson_source(
@@ -178,6 +208,8 @@ def _has_file_source(inputs: object) -> bool:
 def _file_format(descriptor: _BatchFileSource | ParquetSink) -> str:
     if isinstance(descriptor, CsvSource):
         return "csv"
+    if isinstance(descriptor, IpcSource):
+        return "arrow_ipc"
     if isinstance(descriptor, NdjsonSource):
         return "json"
     return "parquet"
