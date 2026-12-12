@@ -869,7 +869,16 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
-        job = workflow.split("  batch-mysql:\n", 1)[1].split("  summary:\n", 1)[0]
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  batch-mysql:\n", 1)[1], maxsplit=1
+        )[0]
+        self.assertIn(
+            "if ! command -v mysql; then\n"
+            "            sudo apt-get update\n"
+            "            sudo apt-get install -y --no-install-recommends mysql-client\n"
+            "          fi",
+            job,
+        )
         for evidence in (
             "image: mysql:8.4",
             "fail-fast: false",
