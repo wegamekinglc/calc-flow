@@ -1,0 +1,3 @@
+Created topic cf-finite-kafka-reviewed-20261212.
+one-partition: 1213.058 ms median, 1315.381 ms p95
+two-partitions: 2357.048 ms median, 2897.767 ms p95

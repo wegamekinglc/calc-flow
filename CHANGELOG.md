@@ -65,6 +65,11 @@ measurements. Use the current guides for supported behavior.
   group after validating the input snapshot. See
   [Parquet row-group replay](docs/table-engine/connectors/file.md#parquet-row-group-replay).
 
+- 2026-12-12: Collect finite JSON history from Kafka using explicit partition
+  starts and committed broker end positions. The native source rejects
+  unavailable retained data and compacted topics.
+  See [Finite Kafka history](docs/table-engine/connectors/kafka.md#finite-kafka-history).
+
 - 2026-12-12: Add opt-in row and byte targets for streaming Parquet file
   parts. The file sink groups adjacent batches in the same checkpoint epoch,
   preserving the order and the publication contract.

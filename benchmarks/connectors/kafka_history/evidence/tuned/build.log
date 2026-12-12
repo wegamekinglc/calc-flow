@@ -1,0 +1,29 @@
+   Compiling calc-flow-connectors v2026.12.5 (/home/wegamekinglc/.codex/worktrees/connector-batch-kafka/calc-flow/crates/calc-flow-connectors)
+warning: function `check_identity` is never used
+  --> crates/calc-flow-connectors/src/evidence.rs:24:15
+   |
+24 | pub(crate) fn check_identity(
+   |               ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `check_rows` is never used
+  --> crates/calc-flow-connectors/src/evidence.rs:82:15
+   |
+82 | pub(crate) fn check_rows(evidence: &JsonMap, actual_rows: u64) -> Result<(), String> {
+   |               ^^^^^^^^^^
+
+warning: function `required_str` is never used
+  --> crates/calc-flow-connectors/src/options.rs:28:15
+   |
+28 | pub(crate) fn required_str<'a>(options: &'a JsonMap, key: &str) -> Result<&'a str> {
+   |               ^^^^^^^^^^^^
+
+warning: function `bool_option` is never used
+  --> crates/calc-flow-connectors/src/options.rs:83:15
+   |
+83 | pub(crate) fn bool_option(options: &JsonMap, key: &str) -> Result<Option<bool>> {
+   |               ^^^^^^^^^^^
+
+warning: `calc-flow-connectors` (lib) generated 4 warnings
+    Finished `release` profile [optimized] target(s) in 37.68s

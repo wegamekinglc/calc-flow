@@ -182,6 +182,7 @@ jobs:
           scripts.test_benchmark_rust_migrations
           scripts.test_benchmark_dependency_migrations
           scripts.test_benchmark_worker
+          scripts.test_benchmark_kafka_history
           scripts.test_benchmark_pytest
       - name: Test benchmark and performance support scripts
         timeout-minutes: 5
@@ -360,6 +361,71 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  kafka-history:
+    name: Finite Kafka history
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      kafka:
+        image: mirror.gcr.io/apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the isolated fixture and independent Kafka client
+        shell: bash
+        env:
+          KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}
+        run: |
+          mkdir -p target/benchmark-results/kafka-history
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
+          topic="cf-kafka-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for attempt in {1..15}; do
+            if timeout 10s docker exec "$KAFKA_HISTORY_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:9092 --create \
+              --topic "$topic" --partitions 2 --replication-factor 1 --config cleanup.policy=delete; then
+              printf 'KAFKA_HISTORY_TOPIC=%s\n' "$topic" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Build the optimized Kafka history worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-history-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features kafka --example kafka_history_benchmark \
+            2>&1 | tee target/benchmark-results/kafka-history/build.log
+      - name: Verify and measure Kafka history collection
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run \
+            --binary target/kafka-history-build/release/examples/kafka_history_benchmark \
+            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_HISTORY_TOPIC" \
+            --cpu "$engine" --output target/benchmark-results/kafka-history/profile \
+            2>&1 | tee target/benchmark-results/kafka-history/run.log
+          cat target/benchmark-results/kafka-history/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain Kafka history fixture, raw observations and provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/kafka-history
+          if-no-files-found: error
+          retention-days: 90
   kafka-avro:
     name: Kafka Confluent Avro and fixed JSON
     needs: prepare

@@ -38,6 +38,7 @@ use crate::options::{required_string, u64_option};
 use crate::protobuf::{self, ProtobufCodec};
 
 mod avro;
+mod finite;
 mod ready_batch;
 
 use ready_batch::{MESSAGE_LIMIT_OPTION, ReadyBatching, message_limit};
@@ -2786,6 +2787,28 @@ pub fn register_kafka_connectors_with_decoders(
     registry: &mut ConnectorRegistry,
     decoders: KafkaDecoderRegistry,
 ) -> Result<()> {
+    let identity = connector_identity();
+    let snapshot = registry.snapshot();
+    let history = Arc::new(finite::HistoryFactory::new());
+    if snapshot.resolve_finite_source(&identity).is_ok() {
+        return registry.register_finite_source(history);
+    }
+    if let Some(occupied) = snapshot
+        .identities()
+        .into_iter()
+        .chain(
+            snapshot
+                .finite_identities()
+                .into_iter()
+                .filter(|existing| existing.version != identity.version),
+        )
+        .find(|existing| existing.provider == identity.provider && existing.name == identity.name)
+    {
+        return Err(CalcFlowError::Conflict {
+            resource: "connector".into(),
+            key: occupied.to_string(),
+        });
+    }
     registry.register_format(FormatDescriptor {
         identity: FormatIdentity::new(protobuf::IDENTITY, protobuf::IDENTITY_VERSION)?,
     })?;
@@ -2795,7 +2818,8 @@ pub fn register_kafka_connectors_with_decoders(
             Arc::new(KafkaSourceFactory::new().with_decoders(decoders)),
             Arc::new(KafkaSinkFactory::new()),
         ),
-    )
+    )?;
+    registry.register_finite_source(history)
 }
 
 #[cfg(test)]
