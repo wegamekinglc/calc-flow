@@ -92,7 +92,7 @@ fn admitted(
     plan: &StreamRuntimePlanParts,
     restores: &BTreeMap<String, OperatorRestoreState>,
 ) -> bool {
-    (3..=8).contains(&plan.nodes.len())
+    (2..=8).contains(&plan.nodes.len())
         && plan.edges.len() == plan.nodes.len() + 1
         && plan.source_routes.len() == 1
         && plan.sink_routes.len() == 1
