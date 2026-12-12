@@ -561,28 +561,60 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
-    def test_s3_runs_live_connector_checks_and_retains_all_profiles(self):
+    def test_s3_profiles_run_independently_with_live_checks_and_raw_evidence(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
-        job = suite.split("  batch-s3:\n", 1)[1].split("  batch-parquet:\n", 1)[0]
-        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
-        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
-        self.assertIn("sha256sum --check", job)
-        self.assertIn("--address 127.0.0.1:19354", job)
-        self.assertIn("--test finite_s3 --test stream_s3 --test s3_manifest_sink", job)
-        self.assertIn("benchmarks.connectors.batch_s3.run", job)
-        self.assertIn("benchmarks.connectors.stream_s3.run", job)
-        self.assertIn("benchmarks.connectors.stream_s3.verify_ranges", job)
-        self.assertIn("--example stream_s3_benchmark", job)
-        self.assertIn("--output target/s3-benchmark/stream", job)
-        self.assertIn("benchmarks.connectors.s3_manifest_sink.run", job)
-        self.assertIn("--example s3_manifest_sink_benchmark", job)
-        self.assertIn("--output target/s3-benchmark/manifest-sink", job)
-        self.assertIn("benchmarks.connectors.s3_multipart_sink.run", job)
-        self.assertIn("--output target/s3-benchmark/multipart-sink", job)
-        self.assertIn("benchmark-batch-s3-${{ github.run_id }}", job)
-        self.assertIn("target/s3-benchmark/**/*.json", job)
+        remainder = suite.split("  batch-s3:\n", 1)[1]
+        job = re.split(r"\n  [a-z][a-z0-9-]*:\n", remainder, maxsplit=1)[0]
+        header, steps = job.split("    steps:\n", 1)
+        self.assertIn("fail-fast: false", header)
+        self.assertEqual(
+            re.findall(r"^          - profile: ([a-z-]+)$", header, re.MULTILINE),
+            ["batch", "stream", "manifest-sink", "multipart-sink"],
+        )
+        for profile, driver, worker, live_test, output in (
+            ("batch", "batch_s3", "batch_s3_benchmark", "finite_s3", "profile"),
+            ("stream", "stream_s3", "stream_s3_benchmark", "stream_s3", "stream"),
+            (
+                "manifest-sink",
+                "s3_manifest_sink",
+                "s3_manifest_sink_benchmark",
+                "s3_manifest_sink",
+                "manifest-sink",
+            ),
+            (
+                "multipart-sink",
+                "s3_multipart_sink",
+                "s3_manifest_sink_benchmark",
+                "s3_manifest_sink",
+                "multipart-sink",
+            ),
+        ):
+            self.assertIn(
+                f"- profile: {profile}\n"
+                f"            driver: {driver}\n"
+                f"            worker: {worker}\n"
+                f"            live_test: {live_test}\n"
+                f"            output: {output}\n",
+                header,
+            )
+        for required in (
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "--require-hashes benchmarks/requirements.lock",
+            "sha256sum --check",
+            "--address 127.0.0.1:19354",
+            "cargo test --release --locked -p calc-flow-connectors --features s3",
+            '--test "$S3_LIVE_TEST"',
+            '-m "benchmarks.connectors.$S3_DRIVER.run"',
+            'if [ "$S3_PROFILE" = stream ]; then',
+            "benchmarks.connectors.stream_s3.verify_ranges",
+            "if: always()",
+            "benchmark-batch-s3-${{ matrix.profile }}-",
+            "target/s3-benchmark/**/*.json",
+            "target/s3-benchmark/**/*.xml",
+        ):
+            self.assertIn(required, steps)
 
     def test_large_shard_budgets_cover_complete_measurements(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

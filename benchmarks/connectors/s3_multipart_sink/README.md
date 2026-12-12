@@ -2,8 +2,10 @@
 
 The [daily benchmark suite](../../../.github/workflows/benchmark-suite.yml)
 runs this profile at 06:00 and 18:00 Asia/Shanghai against versioned RustFS
-1.0.0. Both arms encode the same six Arrow binary rows, each 1 MiB, and
-publish one epoch manifest. The direct arm uses conditional single PUTs.
+1.0.0. The multipart profile runs in its own GitHub Actions matrix job. Its
+artifact includes the raw samples and the independent XML response for the
+unrelated upload. Both arms encode the same six Arrow binary rows, each 1 MiB,
+and publish one epoch manifest. The direct arm uses conditional single PUTs.
 The multipart arm uses one 5 MiB upload part and a final short part, then
 conditionally completes the upload. An independent PyArrow reader follows
 each manifest's exact part version, verifies its ETag, length and SHA-256,
