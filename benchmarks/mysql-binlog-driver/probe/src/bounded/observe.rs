@@ -6,9 +6,11 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{
-    DECODED_LIMIT, RAW_LIMIT,
+    DECODED_LIMIT, Measurement, RAW_LIMIT, changes_profile,
     connect::{self, Connection},
+    decompress,
     event::{self, Frame},
+    zstd_profile::{self, Expansion},
 };
 use crate::{Image, OPERATION_LIMIT, Outcome, Position, cut, require};
 
@@ -18,17 +20,22 @@ const SMALL: (u64, usize, usize) = (1, 16, 1024);
 const LARGE: (u64, usize, usize) = (1000, 128, 4096);
 const SETUP_LIMIT: Duration = Duration::from_secs(90);
 
-pub(crate) async fn execute(opts: &Opts, ca_path: &Path) -> Outcome<Value> {
+pub(crate) async fn execute(opts: &Opts, ca_path: &Path, mode: Measurement) -> Outcome<Value> {
     let config = Arc::new(connect::tls(&std::fs::read(ca_path)?)?);
-    timeout(SETUP_LIMIT, run(opts, ca_path, config)).await?
+    timeout(SETUP_LIMIT, run(opts, ca_path, config, mode)).await?
 }
 
-async fn run(opts: &Opts, ca_path: &Path, config: Arc<ClientConfig>) -> Outcome<Value> {
+async fn run(
+    opts: &Opts,
+    ca_path: &Path,
+    config: Arc<ClientConfig>,
+    mode: Measurement,
+) -> Outcome<Value> {
     let initial_auth = confirm_tls(opts, &config).await?;
     let oracle = oracle_opts(opts, ca_path);
     let mut writer = timeout(OPERATION_LIMIT, Conn::new(oracle.clone())).await??;
     let server = server_name(&mut writer).await?;
-    let proofs = run_fixture(opts, &oracle, &config, &mut writer).await?;
+    let proofs = run_fixture(opts, &oracle, &config, &mut writer, mode).await?;
     writer.disconnect().await?;
     Ok(
         json!({"server":server,"tls":{"wrong_identity_rejected":true,"untrusted_ca_rejected":true,"first_authentication":initial_auth},"bounded":proofs}),
@@ -40,9 +47,18 @@ async fn run_fixture(
     oracle: &Opts,
     config: &Arc<ClientConfig>,
     writer: &mut Conn,
+    mode: Measurement,
 ) -> Outcome<Value> {
-    writer.query_drop(format!("CREATE TABLE {TABLE} (id BIGINT UNSIGNED PRIMARY KEY, payload TEXT NOT NULL) ENGINE=InnoDB")).await?;
-    let checked = profile(opts, oracle, config, writer).await;
+    let before_ddl = if mode == Measurement::Changes {
+        Some(cut(writer).await?)
+    } else {
+        None
+    };
+    writer.query_drop(format!("CREATE TABLE {TABLE} (id BIGINT UNSIGNED PRIMARY KEY, payload TEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")).await?;
+    let checked = match before_ddl {
+        Some(cut) => changes_profile::profile(opts, oracle, config, writer, cut).await,
+        None => profile(opts, oracle, config, writer, mode).await,
+    };
     let cleanup = writer.query_drop(format!("DROP TABLE {TABLE}")).await;
     let proofs = checked?;
     cleanup?;
@@ -216,20 +232,49 @@ async fn profile(
     oracle: &Opts,
     tls: &Arc<ClientConfig>,
     writer: &mut Conn,
+    mode: Measurement,
 ) -> Outcome<Value> {
     let small = seed(writer, oracle, SMALL).await?;
     let large = seed(writer, oracle, LARGE).await?;
-    let rejected = sample(opts, tls, &large, true).await?;
+    let oracle_digest = expansion_oracle(oracle, &small, mode).await?;
+    let rejected = sample(opts, tls, &large, true, mode, None).await?;
     let idle = idle_cancel(opts, tls, writer, &large.end).await?;
-    sample(opts, tls, &small, false).await?;
-    let mut samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-        samples.push(sample(opts, tls, &small, false).await?);
-    }
+    let samples = record_samples(opts, tls, &small, mode, oracle_digest.as_deref()).await?;
     Ok(
         json!({"raw_limit":RAW_LIMIT,"decoded_limit":DECODED_LIMIT,"admitted_warmups":1,
-        "rejected":rejected,"idle":idle,"samples":samples}),
+        "rejected":rejected,"idle":idle,"samples":samples,"oracle_decoded_sha256":oracle_digest}),
     )
+}
+
+async fn record_samples(
+    opts: &Opts,
+    tls: &Arc<ClientConfig>,
+    fixture: &Fixture,
+    mode: Measurement,
+    oracle_digest: Option<&str>,
+) -> Outcome<Vec<Value>> {
+    sample(opts, tls, fixture, false, mode, oracle_digest).await?;
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        samples.push(sample(opts, tls, fixture, false, mode, oracle_digest).await?);
+    }
+    Ok(samples)
+}
+
+async fn expansion_oracle(
+    oracle: &Opts,
+    fixture: &Fixture,
+    mode: Measurement,
+) -> Outcome<Option<String>> {
+    if mode == Measurement::Raw {
+        return Ok(None);
+    }
+    timeout(
+        OPERATION_LIMIT,
+        zstd_profile::oracle(oracle, &fixture.start, fixture.decoded_bytes),
+    )
+    .await?
+    .map(Some)
 }
 
 async fn sample(
@@ -237,8 +282,11 @@ async fn sample(
     tls: &Arc<ClientConfig>,
     fixture: &Fixture,
     reject: bool,
+    mode: Measurement,
+    oracle_digest: Option<&str>,
 ) -> Outcome<Value> {
-    let (observed, elapsed, auth) = measure(opts, tls, &fixture.start).await?;
+    let (observed, elapsed, auth) = measure(opts, tls, &fixture.start, mode).await?;
+    observed.verify_expansion(oracle_digest, fixture.decoded_bytes)?;
     if !reject {
         require(
             auth == "fast",
@@ -256,31 +304,43 @@ async fn sample(
     Ok(
         json!({"elapsed_ns":elapsed,"verified_rows":fixture.rows,"event_bytes":observed.wire_bytes,
         "decoded_bytes":observed.decoded_bytes,"decoded_limit_rejection":observed.over_limit,
-        "auth":auth,"payload_crc32":observed.payload_crc32,"end":observed.end}),
+        "auth":auth,"payload_crc32":observed.payload_crc32,"end":observed.end,
+        "zstd":observed.expansion.as_ref().map(Expansion::evidence)}),
     )
 }
 
-async fn measure(
+pub(super) async fn measure(
     opts: &Opts,
     tls: &Arc<ClientConfig>,
     cut: &Position,
+    mode: Measurement,
 ) -> Outcome<(Observation, u128, &'static str)> {
     let begin = Instant::now();
     let mut connection = open(opts, tls).await?;
     timeout(OPERATION_LIMIT, connection.start(cut)).await??;
-    let observed = timeout(OPERATION_LIMIT, transaction(&mut connection, cut)).await??;
+    let observed = timeout(OPERATION_LIMIT, transaction(&mut connection, cut, mode)).await??;
     Ok((observed, begin.elapsed().as_nanos(), connection.auth))
 }
 
-struct Observation {
+pub(super) struct Observation {
     wire_bytes: usize,
     decoded_bytes: u64,
-    end: u32,
-    over_limit: bool,
+    pub(super) end: u32,
+    pub(super) over_limit: bool,
+    pub(super) inner: Option<Vec<u8>>,
     payload_crc32: Option<u32>,
+    expansion: Option<Expansion>,
 }
 
 impl Observation {
+    fn verify_expansion(&self, oracle: Option<&str>, decoded: u64) -> Outcome<()> {
+        match (&self.expansion, oracle) {
+            (Some(expansion), Some(expected)) => expansion.verify(expected, decoded),
+            (None, None) => Ok(()),
+            _ => Err("unexpected expansion or missing independent byte oracle".into()),
+        }
+    }
+
     fn matches_fixture(&self, fixture: &Fixture) -> bool {
         u64::from(self.end) == fixture.end.1
             && self.wire_bytes == fixture.wire_bytes
@@ -288,19 +348,23 @@ impl Observation {
     }
 }
 
-async fn transaction(connection: &mut Connection, cut: &Position) -> Outcome<Observation> {
+async fn transaction(
+    connection: &mut Connection,
+    cut: &Position,
+    mode: Measurement,
+) -> Outcome<Observation> {
     preamble(connection, cut).await?;
     let mut position = cut.1;
     for _ in 0..8 {
         let bytes = connection.next_packet().await?;
-        if let Some(observed) = admit(event::frame(&bytes)?, &mut position)? {
+        if let Some(observed) = admit(event::frame(&bytes)?, &mut position, mode)? {
             return Ok(observed);
         }
     }
     Err("transaction payload did not arrive within the fixed event count".into())
 }
 
-fn admit(frame: Frame<'_>, position: &mut u64) -> Outcome<Option<Observation>> {
+fn admit(frame: Frame<'_>, position: &mut u64, mode: Measurement) -> Outcome<Option<Observation>> {
     match frame.kind {
         27 => Ok(None),
         33 | 34 => {
@@ -309,7 +373,7 @@ fn admit(frame: Frame<'_>, position: &mut u64) -> Outcome<Option<Observation>> {
         }
         event::TRANSACTION_PAYLOAD => {
             advance_position(position, &frame)?;
-            inspect(frame).map(Some)
+            inspect(frame, mode).map(Some)
         }
         _ => Err(format!(
             "unexpected event before transaction payload: {}",
@@ -328,7 +392,7 @@ fn advance_position(position: &mut u64, frame: &Frame<'_>) -> Outcome<()> {
     Ok(())
 }
 
-fn inspect(frame: Frame<'_>) -> Outcome<Observation> {
+fn inspect(frame: Frame<'_>, mode: Measurement) -> Outcome<Observation> {
     let payload = event::payload(frame.body)?;
     let over_limit = payload.decoded > DECODED_LIMIT;
     Ok(Observation {
@@ -336,7 +400,20 @@ fn inspect(frame: Frame<'_>) -> Outcome<Observation> {
         decoded_bytes: payload.decoded,
         end: frame.end,
         over_limit,
+        inner: if !over_limit && mode == Measurement::Changes {
+            Some(decompress::decode(
+                payload.raw,
+                payload.decoded,
+                usize::try_from(DECODED_LIMIT)?,
+                zstd_profile::MAX_WINDOW_LOG,
+            )?)
+        } else {
+            None
+        },
         payload_crc32: (!over_limit).then(|| crc32fast::hash(payload.raw)),
+        expansion: (!over_limit && mode == Measurement::Zstd)
+            .then(|| zstd_profile::expand(&payload))
+            .transpose()?,
     })
 }
 
@@ -372,7 +449,7 @@ fn check_fde(fde: Frame<'_>) -> Outcome<()> {
     )
 }
 
-async fn idle_cancel(
+pub(super) async fn idle_cancel(
     opts: &Opts,
     tls: &Arc<ClientConfig>,
     writer: &mut Conn,

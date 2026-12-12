@@ -46,7 +46,13 @@ The scheduled MySQL bounded binlog profile runs a standalone TLS probe for
 raw transaction admission. The isolated fixture verifies both a permitted
 Zstandard frame and an oversized advertised decoded payload against SQL and
 the existing binlog driver before recording absolute latency.
-See [the bounded MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md).
+The companion expansion profile independently verifies the complete decoded
+bytes and records Zstandard decode time separately from the complete replay.
+See [the raw MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md) and
+[the bounded Zstandard profile](../benchmarks/mysql-binlog-driver/bounded-zstd.md).
+The committed changes profile verifies inner row images and an XID-gated
+file position against independently observed MySQL changes.
+See [the committed changes profile](../benchmarks/mysql-binlog-driver/bounded-changes.md).
 
 ## Feature measurement scope
 
@@ -153,10 +159,35 @@ decode throughput side by side in the step log and uploads
 Its cold Kafka build stays off the Rust shard's timed path, and it carries no
 regression verdict.
 
+The [ClickHouse snapshot format profile](../benchmarks/connectors/clickhouse_arrow/README.md)
+compares interleaved JSONEachRow and ArrowStream reads of the same bounded
+snapshot. It independently verifies all output rows and archives process
+CPU, RSS, and response body counts in `benchmark-clickhouse-arrow-*` artifacts.
+
 The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
 measures an absolute batch collection with independently verified Arrow
 output. Its raw samples, source and fixture hashes, and process measurements
 are retained in `benchmark-batch-clickhouse-*` artifacts.
+
+The [finite CSV connector profiles](../benchmarks/connectors/batch_csv/README.md)
+run in the same schedule. The native profile compares Arrow projection with
+full materialization on a shared CSV fixture. The installed Python wheel
+profile measures publication through `Program.write_async`. Both verify every
+published result independently and upload raw timings and provenance in
+`benchmark-batch-csv-*` artifacts.
+
+The [finite NDJSON connector profiles](../benchmarks/connectors/batch_ndjson/README.md)
+use the same schedule and Parquet publication boundary. The native profile
+compares early JSON column projection with materializing all fields. The
+Python profile measures the installed release wheel's public API. Both
+retain independent verification results and process measurements in
+`benchmark-batch-ndjson-*` artifacts.
+
+The [finite Arrow IPC connector profiles](../benchmarks/connectors/batch_ipc/README.md)
+compare projected decode with decoding all columns and measure publication
+through the installed Python release wheel. PyArrow verifies both the IPC
+input and the published Parquet rows. The jobs retain verified samples,
+resource observations, and provenance in `benchmark-batch-ipc-*` artifacts.
 
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|

@@ -633,6 +633,7 @@ dependencies = [
  "calc-flow",
  "chrono",
  "clap",
+ "csv-core",
  "datafusion",
  "flate2",
  "futures-util",
