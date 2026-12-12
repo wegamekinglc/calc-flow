@@ -91,7 +91,7 @@ impl FormatDecoder for ParquetCodec {
 /// Unlike the text codecs — where the explicit schema drives parsing —
 /// a Parquet file is already typed, so both the column names and the
 /// data types must agree.
-fn verify_stored_schema(
+pub(crate) fn verify_stored_schema(
     identity: &FormatIdentity,
     stored: &arrow::datatypes::SchemaRef,
     schema: &[ArrowFieldSpec],

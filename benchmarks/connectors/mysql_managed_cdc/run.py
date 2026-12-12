@@ -338,21 +338,18 @@ def sample(workload: Workload, output: Path, uuid: str) -> dict:
     if initial != [(key, f"initial-{key}") for key in range(SNAPSHOT_ROWS)]:
         raise ValueError("SQL fixture differs from the declared initial rows")
     started = time.monotonic()
-    snapshot, change, receipt = drive(workload, output, uuid)
-    return completed_sample(
-        workload, output, initial, snapshot, change, receipt, started
-    )
+    worker_result = drive(workload, output, uuid)
+    return completed_sample(workload, output, initial, worker_result, started)
 
 
 def completed_sample(
     workload: Workload,
     output: Path,
     initial: list[tuple[int, str]],
-    snapshot: dict,
-    changes: dict,
-    receipt: dict,
+    worker_result: tuple[dict, dict, dict],
     started: float,
 ) -> dict:
+    snapshot, changes, receipt = worker_result
     verify_snapshot(output / "snapshot.arrow", initial)
     verify_arrow(output / "changes.arrow", list(CHANGE_ROWS))
     if read_sql(workload, output / "after.tsv") != sql_after(initial):

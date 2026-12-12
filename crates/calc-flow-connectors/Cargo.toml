@@ -22,7 +22,17 @@ mysql-cdc = [
     "tokio/io-util",
     "tokio/net",
 ]
-file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
+file = [
+    "arrow/ipc",
+    "dep:csv-core",
+    "dep:datafusion",
+    "dep:futures-util",
+    "dep:parquet",
+    "dep:serde",
+    "dep:sha2",
+    "dep:tempfile",
+    "serde_json/raw_value",
+]
 kafka = [
     "dep:hex",
     "dep:prost",
@@ -52,6 +62,8 @@ websocket = [
 ]
 postgresql = [
     "dep:chrono",
+    "dep:datafusion",
+    "dep:futures-util",
     "dep:hex",
     "dep:postgres-types",
     "dep:pgwire-replication",
@@ -77,6 +89,7 @@ tempfile = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 bytes = "=1.12.1"
+csv-core = { version = "=0.1.13", optional = true }
 # Selects the pure-Rust backend for parquet's gzip codec; the direct
 # flate2 dependency keeps feature unification on rust_backend.
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
@@ -176,6 +189,10 @@ name = "16_kafka_source"
 required-features = ["file", "kafka"]
 
 [[example]]
+name = "postgres_batch_benchmark"
+required-features = ["postgresql"]
+
+[[example]]
 name = "17_postgresql_source"
 required-features = ["file", "postgresql"]
 
@@ -214,6 +231,10 @@ required-features = ["mysql"]
 [[example]]
 name = "24_mysql_sink"
 required-features = ["file", "mysql"]
+
+[[example]]
+name = "clickhouse_arrow_benchmark"
+required-features = ["clickhouse"]
 
 [[example]]
 name = "25_clickhouse_sink"

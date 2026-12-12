@@ -358,6 +358,8 @@ impl ClickHouseSource {
         Self {
             capabilities: self.capabilities.clone(),
             config: self.config.clone(),
+            read_format: self.read_format,
+            pending_decode: None,
             client: self.client.clone(),
             upper_bound: self.upper_bound.clone(),
             cursor_type: self.cursor_type.clone(),

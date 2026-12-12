@@ -634,6 +634,7 @@ dependencies = [
  "chrono",
  "clap",
  "crc32fast",
+ "csv-core",
  "datafusion",
  "flate2",
  "futures-util",

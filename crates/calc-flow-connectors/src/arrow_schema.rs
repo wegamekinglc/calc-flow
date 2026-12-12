@@ -1,7 +1,7 @@
 //! Shared Arrow helpers for the format codecs.
 //!
 //! Schema conversion accepts exactly the data-only `ArrowFieldSpec`
-//! vocabulary mirrored from the core crate; an unknown type string fails
+//! vocabulary provided by the core crate; an unknown type string fails
 //! closed instead of guessing. Bounded assembly wraps decoded record
 //! batches into immutable [`Batch`] values after enforcing the row and
 //! byte limits of one decode expansion.
@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use calc_flow::{
     ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, ConnectorError, ConnectorIdentity,
@@ -31,12 +31,15 @@ pub fn schema_from_spec(fields: &[ArrowFieldSpec]) -> Result<SchemaRef> {
                 message: "schema field names must not be empty".into(),
             });
         }
-        let data_type =
-            arrow_data_type(&field.data_type).ok_or_else(|| CalcFlowError::InvalidArgument {
-                field: format!("schema field {}", field.name),
-                message: format!("unsupported data type {:?}", field.data_type),
-            })?;
-        converted.push(Field::new(&field.name, data_type, field.nullable));
+        let invalid_type = || CalcFlowError::InvalidArgument {
+            field: format!("schema field {}", field.name),
+            message: format!("unsupported data type {:?}", field.data_type),
+        };
+        let converted_field = field.to_arrow_field().map_err(|_| invalid_type())?;
+        if matches!(converted_field.data_type(), DataType::Dictionary(..)) {
+            return Err(invalid_type());
+        }
+        converted.push(converted_field);
     }
     Ok(Arc::new(Schema::new(converted)))
 }
@@ -112,30 +115,4 @@ pub fn bounded_table_batch(
         })?;
     let metadata = BatchMetadata::new(source, sequence, BTreeMap::new())?;
     Batch::table(batches, metadata)
-}
-
-fn arrow_data_type(value: &str) -> Option<DataType> {
-    Some(match value {
-        "bool" => DataType::Boolean,
-        "date32" => DataType::Date32,
-        "date64" => DataType::Date64,
-        "float32" => DataType::Float32,
-        "float64" => DataType::Float64,
-        "int8" => DataType::Int8,
-        "int16" => DataType::Int16,
-        "int32" => DataType::Int32,
-        "int64" => DataType::Int64,
-        "large_string" => DataType::LargeUtf8,
-        "string" => DataType::Utf8,
-        "time32[s]" => DataType::Time32(TimeUnit::Second),
-        "time64[us]" => DataType::Time64(TimeUnit::Microsecond),
-        "timestamp[ms]" => DataType::Timestamp(TimeUnit::Millisecond, None),
-        "timestamp[us]" => DataType::Timestamp(TimeUnit::Microsecond, None),
-        "timestamp[us, UTC]" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-        "uint8" => DataType::UInt8,
-        "uint16" => DataType::UInt16,
-        "uint32" => DataType::UInt32,
-        "uint64" => DataType::UInt64,
-        _ => return None,
-    })
 }
