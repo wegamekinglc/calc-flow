@@ -20,8 +20,8 @@ budget includes fixture and warmup; build and service startup are reported
 separately. This is an end-to-end comparison on an uninterrupted bounded
 fixture with at-least-once delivery.
 
-The Complete benchmark suite runs this profile at 06:00 and 18:00
-Asia/Shanghai and retains its raw observations and worker logs for 30 days.
+The Complete benchmark suite runs all three profiles at 06:00 and 18:00
+Asia/Shanghai and retains their raw observations and worker logs for 30 days.
 
 ## Local release result
 
@@ -44,3 +44,33 @@ The intervals were [−62.11%, −8.02%] and [−60.55%, +95.06%].
 The paired latency result was inconclusive.
 
 [Raw measurements and artifact identities](evidence/kafka-3.9-release.json)
+
+## Ordinary multi-partition delivery
+
+The ordinary profile uses the same fixture and independent reader with the
+default one-message cap. It exercises initialization of every partition cursor
+before data is emitted. The profile records absolute latency with one warmup
+and ten workers. Every timed worker independently verified 2,048 rows, for
+20,480 verified rows across the run. Each worker delivered 2,048 batches.
+First visibility and verified drain had medians of 51.59 ms and 112.56 ms.
+The run records the revision and source hashes of the optimized worker.
+
+[Raw ordinary measurements and artifact identities](evidence/kafka-ordinary-3.9-release.json)
+
+## Saved-cursor follow-up
+
+A timed follow-up measures the startup path after adding explicit stale-cursor
+rejection and timeout recovery. Both absolute profiles use the same independent
+consumer with ten workers each. The single-partition fixture has 1,024 rows
+per process and the two-partition fixture has 2,048. All 30,720 rows across
+the two profiles matched exactly. Different partition assignments are separate
+workloads.
+
+| Median               | One partition | Two partitions |
+|----------------------|--------------:|---------------:|
+| First visible output |     542.22 ms |       51.33 ms |
+| Verified drain       |     699.57 ms |      121.93 ms |
+| Delivered batches    |         1,024 |          2,048 |
+
+[Raw single-partition measurements](evidence/kafka-single-3.9-release.json) ·
+[Raw two-partition follow-up measurements](evidence/kafka-ordinary-safety-3.9-release.json)
