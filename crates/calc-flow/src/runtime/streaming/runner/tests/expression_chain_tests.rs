@@ -487,3 +487,43 @@ fn assert_physical_chain(observer: &Observer) {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_stream_perf_two_computed_stages_resume_without_an_interior_queue() {
+    let directory = tempfile::tempdir().unwrap();
+    let observer = Observer::start();
+    let stages = &STAGES[..2];
+    let (job, mut receive) = start(directory.path(), true, stages, BUDGET.max_rows).await;
+    assert_output(&mut receive, 1, [4, 0]).await;
+    assert_output(&mut receive, 2, [6, -2]).await;
+    let epoch = tokio::time::timeout(TIMEOUT, job.trigger_checkpoint())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(epoch, Epoch::INITIAL);
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, job.cancel())
+            .await
+            .unwrap()
+            .state,
+        JobState::Cancelled
+    );
+    drop(job);
+    let (restored, mut receive) = start(directory.path(), false, stages, BUDGET.max_rows).await;
+    assert_output(&mut receive, 3, [8, -4]).await;
+    assert_output(&mut receive, 4, [10, -6]).await;
+    let outcome = tokio::time::timeout(TIMEOUT, restored.wait())
+        .await
+        .unwrap();
+    assert_eq!(outcome.state, JobState::Completed, "{outcome:?}");
+    assert_eq!(outcome.completed_epoch, Some(epoch.next().unwrap()));
+    assert!(receive.try_recv().is_err());
+    assert_eq!(
+        observer
+            .snapshot()
+            .get("add.output->scale.input")
+            .cloned()
+            .unwrap_or_default(),
+        Counts::default()
+    );
+}
