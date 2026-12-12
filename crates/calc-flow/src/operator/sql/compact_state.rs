@@ -547,12 +547,12 @@ impl IncrementalSql {
 
     async fn export_keyed_async(
         &self,
-        slots: Option<Vec<usize>>,
+        slots: Option<&[usize]>,
         name: &str,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<PaidNativeStateRecords> {
-        let (descriptor, reservation) = self.prepare_keyed_export(slots.as_deref(), name)?;
-        let rows = self.keyed_export_rows(slots.as_deref(), name)?;
+        let (descriptor, reservation) = self.prepare_keyed_export(slots, name)?;
+        let rows = self.keyed_export_rows(slots, name)?;
         let mut cursor = export::ScalarExportCursor::new(rows, descriptor, reservation, name);
         loop {
             if cursor.step(&mut check)? {
@@ -584,8 +584,7 @@ impl IncrementalSql {
         name: &str,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PaidNativeStateRecords> {
-        let mut slots = self.dirty.slots().to_vec();
-        slots.sort_unstable();
+        let slots = self.dirty.ordered_slots();
         self.export_keyed(Some(&slots), name, &mut || check())
     }
 
@@ -595,9 +594,8 @@ impl IncrementalSql {
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<PaidNativeStateRecords> {
         if self.keyed_sum.is_some() || self.keyed_state.is_some() {
-            let mut slots = self.dirty.slots().to_vec();
-            slots.sort_unstable();
-            return self.export_keyed_async(Some(slots), name, check).await;
+            let slots = self.dirty.ordered_slots();
+            return self.export_keyed_async(Some(&slots), name, check).await;
         }
         let mut cursor = export::ExportCursor::dirty(self, name)?;
         loop {

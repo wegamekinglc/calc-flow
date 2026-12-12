@@ -29,7 +29,9 @@ use std::{
     sync::Arc,
 };
 
+mod delivery;
 mod projected;
+use delivery::PlannedOutput;
 
 const OUTPUT_CHUNK_ROWS: usize = 64_000;
 const RUN_OWNER_BYTES: usize = size_of::<Run>() + size_of::<LiveRun>() + 64;
@@ -1001,6 +1003,7 @@ pub(super) struct RunOutputContext<'a> {
     pub(super) product: Option<HotProjection>,
     pub(super) join_type: StreamJoinType,
     pub(super) pack_terminal_equi: bool,
+    pub(super) defer_fanout: bool,
     pub(super) anti_left: Option<AntiInput<'a>>,
     left_width: usize,
     budget: EdgeBudget,
@@ -1021,6 +1024,7 @@ impl<'a> RunOutputContext<'a> {
             product: None,
             join_type: StreamJoinType::Inner,
             pack_terminal_equi: false,
+            defer_fanout: false,
             anti_left: None,
             left_width,
             budget,
@@ -1046,6 +1050,7 @@ pub(super) struct PreparedRuns {
     row_ids: std::ops::Range<u64>,
     output_sequences: std::ops::Range<u64>,
     outputs: Vec<Vec<Batch>>,
+    planned: Option<Box<PlannedOutput>>,
     update: Option<SideUpdate>,
     next_run: u64,
 }
@@ -1087,6 +1092,9 @@ impl PreparedRuns {
             witnesses,
             ..
         } = self;
+        if self.planned.is_some() {
+            return Err(run_error("cannot commit undelivered Join ranges"));
+        }
         if outputs.is_empty() && row_ids.is_empty() {
             return Ok(outputs);
         }
@@ -1553,8 +1561,18 @@ impl RunState {
             update.is_none(),
             output.pack_terminal_equi,
         );
-        let (mut outputs, mut next_output) =
-            self.materialize_outputs(prepared, &output, pack, check)?;
+        let planned = if !pack && output.can_defer_fanout(matches.count) {
+            PlannedOutput::prepare(&prepared, self, &output, check)?
+        } else {
+            None
+        };
+        let (mut outputs, mut next_output, planned) = if let Some(mut plan) = planned {
+            plan.pieces = prepared;
+            (Vec::new(), plan.next_output, Some(plan))
+        } else {
+            let (outputs, next) = self.materialize_outputs(prepared, &output, pack, check)?;
+            (outputs, next, None)
+        };
         if let Some(input) = output.anti_left {
             let batches = input.materialize(self, &matches.absent_ids, &output, check)?;
             if !batches.is_empty() {
@@ -1571,6 +1589,7 @@ impl RunState {
             row_ids: self.next_row_id(incoming_side)..next_row_id,
             output_sequences: self.next_output..next_output,
             outputs,
+            planned,
             update,
             next_run,
         })
@@ -1844,17 +1863,8 @@ impl Prepared {
         if self.probe.len() == 0 {
             return Ok(Vec::new());
         }
-        let opposite_side = if self.incoming_is_left {
-            JoinSide::Right
-        } else {
-            JoinSide::Left
-        };
-        let mut payloads = RunPayloads {
-            side: &state.sides[opposite_side.index()],
-            by_id: BTreeMap::new(),
-            last: None,
-        };
-        let ranges = self.ranges(output, &mut payloads, check)?;
+        let mut payloads = self.payloads(state);
+        let (ranges, _) = self.ranges(output, &mut payloads, check)?;
         // Check planned ranges here; byte-budget splits are counted after materialization.
         first_sequence
             .map(|start| next_output_sequence(start, ranges.len()))
@@ -1887,7 +1897,7 @@ impl Prepared {
         output: &RunOutputContext<'_>,
         payloads: &mut RunPayloads<'_>,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Vec<std::ops::Range<usize>>> {
+    ) -> Result<(Vec<std::ops::Range<usize>>, bool)> {
         let schema = output.schema;
         let budget = output.budget;
         // Final Arrow measurement includes validity buffers for nullable product columns.
@@ -1903,10 +1913,13 @@ impl Prepared {
                     OutputChunkErrors::STREAM_JOIN.over_budget_row(row_bytes, budget.max_bytes)
                 );
             }
-            return Ok((0..self.probe.len())
-                .step_by(per_chunk)
-                .map(|start| start..(start + per_chunk).min(self.probe.len()))
-                .collect());
+            return Ok((
+                (0..self.probe.len())
+                    .step_by(per_chunk)
+                    .map(|start| start..(start + per_chunk).min(self.probe.len()))
+                    .collect(),
+                true,
+            ));
         }
         let terminal = schema.fields().iter().try_fold(0usize, |total, field| {
             total.checked_add(crate::operator::row_cost::terminal_offset_width(
@@ -1915,6 +1928,7 @@ impl Prepared {
         });
         let terminal = terminal.ok_or_else(|| run_error("output terminal charge overflowed"))?;
         let mut ranges = Vec::new();
+        let mut fits = true;
         let mut start = 0usize;
         let mut bytes = terminal;
         let side = payloads.side;
@@ -1943,11 +1957,12 @@ impl Prepared {
             bytes = bytes
                 .checked_add(row)
                 .ok_or_else(|| run_error("output chunk charge overflowed"))?;
+            fits &= bytes <= budget.max_bytes && i32::try_from(bytes).is_ok();
         }
         if start < self.probe.len() {
             ranges.push(start..self.probe.len());
         }
-        Ok(ranges)
+        Ok((ranges, fits))
     }
 
     fn pair_charge(

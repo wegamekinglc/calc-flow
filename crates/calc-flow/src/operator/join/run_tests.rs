@@ -1695,3 +1695,124 @@ fn test_dense_routing_retains_only_key_groups_for_compact_input() {
     eprintln!("Compact Join morsel routing {allocations:?}");
     assert!(allocations.bytes_current <= i64::try_from(rows * size_of::<GroupId>()).unwrap() + 256);
 }
+
+#[test]
+fn test_stream_perf_fanout_prepares_ranges_before_delivery() {
+    let (mut state, right) = fanout_state(5);
+    let schema = output_schema();
+    let mut output =
+        RunOutputContext::new(&schema, Some(&[1, 3]), 2, EdgeBudget::new(2, 1024).unwrap());
+    output.defer_fanout = true;
+    let prepared = state
+        .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(prepared.matched_rows(), 5);
+    assert!(prepared.outputs().iter().all(Vec::is_empty));
+    assert_eq!(state.next_output_sequence(), 0);
+    assert_eq!(state.rows(JoinSide::Right), 0);
+}
+
+#[derive(Default)]
+struct RangeCollector {
+    batches: Vec<Batch>,
+    reject: Option<usize>,
+}
+
+#[async_trait::async_trait]
+impl crate::StreamCollector for RangeCollector {
+    async fn emit(&mut self, port: &str, batch: Batch) -> crate::Result<()> {
+        assert_eq!(port, "output");
+        if self.reject == Some(self.batches.len()) {
+            return Err(crate::CalcFlowError::Cancelled {
+                run_id: "test".into(),
+            });
+        }
+        self.batches.push(batch);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_run_delivery_refusal_retains_frontiers_and_order_on_retry() {
+    let (mut state, _) = fanout_state(5);
+    let schema = output_schema();
+    let mut output =
+        RunOutputContext::new(&schema, Some(&[1, 3]), 2, EdgeBudget::new(2, 1024).unwrap());
+    output.defer_fanout = true;
+    let right = || fanout_input(1, 100, true);
+    let job = crate::StreamJobContext::new(
+        1,
+        "join",
+        crate::JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = crate::StreamOperatorContext::new(&job, "join", None);
+    let prepare = |state: &mut RunState| {
+        state
+            .prepare_batch(JoinSide::Right, vec![right()], output, &mut || Ok(()))
+            .unwrap()
+    };
+    let mut refused = prepare(&mut state);
+    assert!(refused.outputs().iter().all(Vec::is_empty));
+    let mut sink = RangeCollector {
+        reject: Some(1),
+        ..RangeCollector::default()
+    };
+    assert!(
+        refused
+            .emit(&state, output, &context, &mut sink)
+            .await
+            .is_err()
+    );
+    assert!(refused.commit(&mut state).is_err());
+    assert_eq!(sequences(&sink.batches), [0]);
+    assert_eq!(state.next_output_sequence(), 0);
+    assert_eq!(state.rows(JoinSide::Right), 0);
+    let mut retry = prepare(&mut state);
+    let mut sink = RangeCollector::default();
+    retry
+        .emit(&state, output, &context, &mut sink)
+        .await
+        .unwrap();
+    retry.commit(&mut state).unwrap();
+    assert_eq!(sequences(&sink.batches), [0, 1, 2]);
+    assert_eq!(
+        sink.batches
+            .iter()
+            .flat_map(|batch| values(batch, 0))
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4]
+    );
+    assert_eq!(state.next_output_sequence(), 3);
+    assert_eq!(state.rows(JoinSide::Right), 1);
+}
+
+#[test]
+fn test_run_fanout_rejects_late_oversized_utf8_before_delivery() {
+    let (mut state, _) = fanout_state(2);
+    let group = GroupId::new(0).unwrap();
+    let source = RecordBatch::try_from_iter(vec![
+        ("key", Arc::new(Int64Array::from(vec![1, 1])) as ArrayRef),
+        (
+            "payload",
+            Arc::new(StringArray::from(vec!["ok", "x".repeat(128).as_str()])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        DataType::Utf8,
+        false,
+    )]));
+    let right = incoming(&source, vec![group; 2], &[10; 2], &[0, 1], vec![true; 2], 2);
+    let mut output = RunOutputContext::new(&schema, Some(&[3]), 2, EdgeBudget::new(2, 64).unwrap());
+    output.defer_fanout = true;
+    let before = state.snapshot().fingerprint();
+    let error = state
+        .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("output row"), "{error}");
+    assert_eq!(before, state.snapshot().fingerprint());
+}
