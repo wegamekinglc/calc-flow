@@ -809,7 +809,7 @@ jobs:
           retention-days: 30
 
   batch-parquet:
-    name: Batch Parquet connector (${{ matrix.profile }})
+    name: Batch ${{ matrix.input_format }} connector (${{ matrix.profile }})
     needs: [prepare, build]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -817,6 +817,7 @@ jobs:
       fail-fast: false
       matrix:
         profile: [native, python]
+        input_format: [parquet, csv]
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -878,7 +879,7 @@ jobs:
           if sha256_file(Path(_native.__file__)) != manifest["native_sha256"]:
               raise ValueError("connector benchmark loaded an unexpected native module")
           PY
-      - name: Build optimized native Parquet worker
+      - name: Build optimized native file worker
         if: matrix.profile == 'native'
         shell: bash
         env:
@@ -891,20 +892,26 @@ jobs:
       - name: Measure native pushdown against full-scan control
         if: matrix.profile == 'native'
         shell: bash
+        env:
+          CONNECTOR_INPUT_FORMAT: ${{ matrix.input_format }}
         run: |
           taskset -c "$CONNECTOR_OBSERVER_CPU" target/benchmark-venv/bin/python \
             -m benchmarks.connectors.batch_parquet.run \
             --binary target/connector-bench-build/release/examples/batch_parquet_benchmark \
             --output target/connector-benchmark/profile \
+            --input-format "$CONNECTOR_INPUT_FORMAT" \
             --cpus "$CONNECTOR_ENGINE_CPU" 2>&1 | tee target/connector-benchmark/run.log
       - name: Measure publication through installed Python release wheel
         if: matrix.profile == 'python'
         shell: bash
+        env:
+          CONNECTOR_INPUT_FORMAT: ${{ matrix.input_format }}
         run: |
           taskset -c "$CONNECTOR_OBSERVER_CPU" target/benchmark-venv/bin/python \
             -m benchmarks.connectors.batch_parquet.run \
             --python target/benchmark-venv/bin/python \
             --output target/connector-benchmark/profile \
+            --input-format "$CONNECTOR_INPUT_FORMAT" \
             --cpus "$CONNECTOR_ENGINE_CPU" 2>&1 | tee target/connector-benchmark/run.log
       - name: Publish connector profile timings
         env:
@@ -922,7 +929,8 @@ jobs:
           medians = result["summary"]["medians"]
           rows = medians.items() if profile == "native" else [("Python release wheel", medians)]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write("## Batch Parquet connector\n\n")
+              input_format = result["parameters"]["input_format"].upper()
+              summary.write(f"## Batch {input_format} connector\n\n")
               summary.write("| Run | First visible | Verified drain | Peak RSS |\n")
               summary.write("|-----|---------------|----------------|----------|\n")
               for label, row in rows:
@@ -935,7 +943,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: benchmark-batch-parquet-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: benchmark-batch-${{ matrix.input_format }}-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/connector-benchmark/**/*.json
             target/connector-benchmark/**/*.log

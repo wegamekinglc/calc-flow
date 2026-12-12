@@ -721,7 +721,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
 
-    def test_batch_parquet_profiles_are_measured_in_scheduled_collection(self):
+    def test_batch_file_profiles_are_measured_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
@@ -729,6 +729,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         connector = suite.split("  batch-parquet:\n", 1)[1].split("  summary:\n", 1)[0]
         self.assertIn("needs: [prepare, build]", connector)
         self.assertIn("profile: [native, python]", connector)
+        self.assertIn("input_format: [parquet, csv]", connector)
         self.assertIn("fail-fast: false", connector)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", connector)
         self.assertIn("--require-hashes benchmarks/requirements.lock", connector)
@@ -741,8 +742,12 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("os.sched_getaffinity(0)", connector)
         self.assertIn('taskset -c "$CONNECTOR_OBSERVER_CPU"', connector)
         self.assertIn('--cpus "$CONNECTOR_ENGINE_CPU"', connector)
+        self.assertEqual(connector.count('--input-format "$CONNECTOR_INPUT_FORMAT"'), 2)
         self.assertIn("if: always()", connector)
-        self.assertIn("benchmark-batch-parquet-${{ matrix.profile }}-", connector)
+        self.assertIn(
+            "benchmark-batch-${{ matrix.input_format }}-${{ matrix.profile }}-",
+            connector,
+        )
         for suffix in ("json", "log", "csv"):
             self.assertIn(f"target/connector-benchmark/**/*.{suffix}", connector)
         summary = suite.split("  summary:\n", 1)[1]

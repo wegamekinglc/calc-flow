@@ -12,7 +12,7 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
-file = ["dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
+file = ["dep:csv-core", "dep:datafusion", "dep:futures-util", "dep:parquet", "dep:sha2", "dep:tempfile"]
 kafka = [
     "dep:hex",
     "dep:prost",
@@ -65,6 +65,7 @@ tempfile = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 bytes = "=1.12.1"
+csv-core = { version = "=0.1.13", optional = true }
 # Selects the pure-Rust backend for parquet's gzip codec; the direct
 # flate2 dependency keeps feature unification on rust_backend.
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }

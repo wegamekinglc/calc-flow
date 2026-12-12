@@ -23,9 +23,10 @@ use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::{
+use super::parquet_path;
+use crate::batch_file::{
     DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, MAX_BYTE_LIMIT, MAX_ROW_LIMIT, bounded_option,
-    failure, invalid, parquet_path, read::source_identity,
+    failure, invalid, source_identity,
 };
 
 const OPERATION: &str = "calc-flow.batch.parquet.v1.operation";
@@ -249,7 +250,7 @@ impl WriteRequest {
 
     fn check_source(&self, expected_identity: &str) -> Result<()> {
         if expected_identity != source_identity(&self.source)?.1 {
-            return Err(failure("write", "Parquet input changed during the run"));
+            return Err(failure("write", "file input changed during the run"));
         }
         Ok(())
     }
@@ -261,7 +262,7 @@ impl WriteRequest {
         if source_identity != self.source_snapshot {
             return Err(failure(
                 "write",
-                "Parquet input changed after the source snapshot opened",
+                "file input changed after the source snapshot opened",
             ));
         }
         if target == source_path || target.starts_with(&source_path) {

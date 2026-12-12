@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Awaitable, Mapping
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Union
 
 from calc_flow._compat import dataclass
 from calc_flow.symbolic.types import require_positive_int
@@ -19,7 +19,14 @@ if TYPE_CHECKING:
     from calc_flow.symbolic.program import Program
     from calc_flow.symbolic.query_analysis import PortabilityRequest
 
-__all__ = ["ParquetSink", "ParquetSource", "parquet_sink", "parquet_source"]
+__all__ = [
+    "CsvSource",
+    "ParquetSink",
+    "ParquetSource",
+    "csv_source",
+    "parquet_sink",
+    "parquet_source",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +50,29 @@ class ParquetSource:
 
 
 @dataclass(frozen=True, slots=True)
+class CsvSource:
+    """An ordered local CSV file or directory with a declared table schema."""
+
+    path: str
+    header: bool = True
+    max_batch_rows: int | None = None
+    max_batch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        if type(self.header) is not bool:
+            raise TypeError("CsvSource.header must be a bool")
+        _check_limits(
+            "CsvSource",
+            max_batch_rows=self.max_batch_rows,
+            max_batch_bytes=self.max_batch_bytes,
+        )
+
+
+_BatchFileSource = Union[CsvSource, ParquetSource]
+
+
+@dataclass(frozen=True, slots=True)
 class ParquetSink:
     """A local Parquet target published after its writer closes."""
 
@@ -57,6 +87,18 @@ class ParquetSink:
             max_row_group_rows=self.max_row_group_rows,
             max_row_group_bytes=self.max_row_group_bytes,
         )
+
+
+def csv_source(
+    path: str | os.PathLike[str],
+    /,
+    *,
+    header: bool = True,
+    max_batch_rows: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> CsvSource:
+    """Declare a local CSV file or directory for finite batch execution."""
+    return CsvSource(_path(path), header, max_batch_rows, max_batch_bytes)
 
 
 def parquet_source(
@@ -84,9 +126,9 @@ def parquet_sink(
 def _path(value: str | os.PathLike[str]) -> str:
     path = os.fspath(value)
     if not isinstance(path, str):
-        raise TypeError("Parquet path must be a text path")
+        raise TypeError("File path must be a text path")
     if not path:
-        raise ValueError("Parquet path must not be empty")
+        raise ValueError("File path must not be empty")
     return path
 
 
@@ -96,15 +138,16 @@ def _check_limits(owner: str, **limits: int | None) -> None:
             require_positive_int(value, f"{owner}.{name}")
 
 
-def _has_parquet_source(inputs: object) -> bool:
+def _has_file_source(inputs: object) -> bool:
     return isinstance(inputs, Mapping) and any(
-        isinstance(value, ParquetSource) for value in inputs.values()
+        isinstance(value, (CsvSource, ParquetSource)) for value in inputs.values()
     )
 
 
 def _connector_binding(
-    descriptor: ParquetSource | ParquetSink, binding: str
+    descriptor: _BatchFileSource | ParquetSink, binding: str
 ) -> dict[str, object]:
+    name = "csv" if isinstance(descriptor, CsvSource) else "parquet"
     return {
         "binding": binding,
         "connector": {
@@ -112,7 +155,7 @@ def _connector_binding(
             "name": "file",
             "version": "2.0.0",
         },
-        "format": {"name": "parquet", "version": "1"},
+        "format": {"name": name, "version": "1"},
         "options": {
             key: value for key, value in asdict(descriptor).items() if value is not None
         },
@@ -121,7 +164,7 @@ def _connector_binding(
 
 def _validate_bindings(
     program: Program,
-    sources: Mapping[str, ParquetSource],
+    sources: Mapping[str, _BatchFileSource],
     sinks: Mapping[str, ParquetSink] | None,
 ):
     from calc_flow.compute import _check_input_names, _input_kind
@@ -131,11 +174,11 @@ def _validate_bindings(
     expected = {_node_name(value._node): value for value in program.inputs}
     _check_input_names(sources, expected, "sources", _input_kind)
     for name, source in sources.items():
-        if not isinstance(source, ParquetSource) or not isinstance(
+        if not isinstance(source, (CsvSource, ParquetSource)) or not isinstance(
             expected[name], TableExpr
         ):
             raise TypeError(
-                f"sources.{name}: expected a Parquet source for a table input"
+                f"sources.{name}: expected a finite file source for a table input"
             )
     if sinks is not None:
         _check_input_names(sinks, dict(program.outputs), "sinks", lambda _: "sink")
@@ -164,7 +207,7 @@ def _sink_bindings(
 def _bound_document(
     program: Program,
     runtime: Runtime,
-    sources: Mapping[str, ParquetSource],
+    sources: Mapping[str, _BatchFileSource],
     sinks: Mapping[str, ParquetSink] | None,
     *,
     datafusion: DataFusionConfig | None = None,
@@ -206,7 +249,7 @@ def _bound_document(
 def _compile_program(
     program: Program,
     runtime: Runtime,
-    sources: Mapping[str, ParquetSource],
+    sources: Mapping[str, _BatchFileSource],
     sinks: Mapping[str, ParquetSink] | None,
     planning: tuple[DataFusionConfig | None, PortabilityRequest | None],
 ) -> tuple[BatchConnectorPlan, dict[str, str]]:
@@ -222,9 +265,9 @@ def _compile_program(
         return runtime.compile_batch_connector_project(_canonical(project)), outputs
 
 
-def _collect_parquet_async(
+def _collect_file_async(
     program: Program,
-    sources: Mapping[str, ParquetSource],
+    sources: Mapping[str, _BatchFileSource],
     runtime: Runtime | None,
     options: ExecutionOptions | RunOptions | None,
     portability: PortabilityRequest | None,
@@ -255,7 +298,7 @@ def _collect_parquet_async(
 
 def _write_parquet_async(
     program: Program,
-    bindings: tuple[Mapping[str, ParquetSource], Mapping[str, ParquetSink]],
+    bindings: tuple[Mapping[str, _BatchFileSource], Mapping[str, ParquetSink]],
     operation_id: str,
     runtime: Runtime | None,
     run_options: tuple[ExecutionOptions | RunOptions | None, PortabilityRequest | None],

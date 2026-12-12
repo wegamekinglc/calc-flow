@@ -45,6 +45,38 @@ publication receipt, and the published file independently.
 uv run --no-sync python examples/batch_parquet.py
 ```
 
+## Batch CSV
+
+A batch program can bind a local CSV file or a directory of CSV files using
+`cf.io.csv_source(path)`. Declare an exact schema with `table_input`. The
+reader checks that the header matches the declared names and order. Set
+`header=False` for headerless input. Directories are scanned in sorted file
+order, and empty files contribute zero rows.
+
+The Rust scanner consumes complete CSV records, including quoted line breaks,
+commas, and doubled quotes. It checks record shape and UTF-8 even when a query
+projects fewer columns. Values are converted to Arrow only for columns used by
+the query. Use `max_batch_rows` and `max_batch_bytes` to size batches. A
+single raw record or an output batch beyond the byte budget returns an error.
+
+```python
+import calc_flow as cf
+
+orders = cf.table_input("orders", schema=[cf.Field("id", "int64")])
+program = cf.Program("orders", mode="batch", outputs={"ids": orders.select("id")})
+sources = {"orders": cf.io.csv_source("orders.csv")}
+
+ids = program.collect(sources)["ids"]
+```
+
+To publish instead of collecting a table, pass the same CSV source and a
+`parquet_sink` to `Program.write_async`. The sink verifies that the input
+snapshot still describes the files used in the query. Use a target outside
+the source directory and retain the operation ID to verify publication later.
+
+Project-v3 uses the same `calc-flow-connectors/file/2.0.0` identity with the
+`csv/1` format reference on the source.
+
 ## Group small streaming writes
 
 For a streaming Parquet sink with managed checkpoints, set `target_part_rows` or
