@@ -22,6 +22,11 @@ pub struct OpenedFiniteSource {
 /// Validates and opens a source for one finite scan.
 #[async_trait]
 pub trait FiniteSourceFactory: Send + Sync {
+    /// Whether every successful open identifies the local input snapshot.
+    fn provides_local_snapshot(&self) -> bool {
+        false
+    }
+
     /// Describes the registered connector and its options.
     fn descriptor(&self) -> &ConnectorDescriptor;
 
@@ -45,6 +50,11 @@ pub trait FiniteSourceFactory: Send + Sync {
 /// Validates and publishes the output of one finite run.
 #[async_trait]
 pub trait FiniteSinkFactory: Send + Sync {
+    /// Whether publication requires an input snapshot from a local file.
+    fn requires_local_snapshot(&self) -> bool {
+        false
+    }
+
     /// Describes the registered connector and its options.
     fn descriptor(&self) -> &ConnectorDescriptor;
 

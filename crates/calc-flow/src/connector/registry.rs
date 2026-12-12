@@ -23,6 +23,11 @@ use crate::{CalcFlowError, CompiledProjectSource, Result};
 /// Opens source connectors for one registered identity.
 #[async_trait]
 pub trait ConnectorSourceFactory: Send + Sync {
+    /// Formats and options for this direction, scoped from the shared registration.
+    fn read_descriptor(&self) -> ConnectorDescriptor {
+        self.descriptor().clone()
+    }
+
     /// The data-only descriptor this factory registers.
     fn descriptor(&self) -> &ConnectorDescriptor;
 
@@ -124,6 +129,11 @@ pub trait ConnectorSourceFactory: Send + Sync {
 /// Opens sink connectors for one registered identity.
 #[async_trait]
 pub trait ConnectorSinkFactory: Send + Sync {
+    /// Formats and options for this direction, scoped from the shared registration.
+    fn write_descriptor(&self) -> ConnectorDescriptor {
+        self.descriptor().clone()
+    }
+
     /// The data-only descriptor this factory registers.
     fn descriptor(&self) -> &ConnectorDescriptor;
 

@@ -85,6 +85,17 @@ impl BatchConnectorPlan {
         let source_schema = binding_schema(source)?;
         let source_factory = source_factory(source, registry)?;
         let sink = sink_factory(project, registry)?;
+        if let Some((_, target)) = &sink
+            && target.requires_local_snapshot()
+            && !source_factory.provides_local_snapshot()
+        {
+            return Err(CalcFlowError::Compile {
+                message: format!(
+                    "sinks[0] requires a local file snapshot, which source {} cannot provide",
+                    source_factory.descriptor().identity
+                ),
+            });
+        }
         let plan = Self {
             fingerprint: plan_fingerprint(project, graph)?,
             stages,

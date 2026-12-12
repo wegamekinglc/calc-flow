@@ -140,3 +140,19 @@ def test_ndjson_validates_temporal_values_in_unselected_fields(tmp_path):
     path.write_text('{"id": 1, "event_time": "invalid date"}\n', encoding="utf-8")
     with pytest.raises(cf.ExecutionError, match="does not match the declared type"):
         program.collect(sources)
+
+
+def test_constant_projection_validates_skipped_values_and_counts_rows(tmp_path):
+    records = cf.table_input(
+        "records", schema=[cf.Field("id", "int64", nullable=False)]
+    )
+    program = cf.Program(
+        "constants", mode="batch", outputs={"out": records.select(one=cf.lit(1))}
+    )
+    path = tmp_path / "constant.ndjson"
+    source = cf.io.ndjson_source(path, max_batch_rows=2)
+    path.write_text('{"id":1}\n\n{"id":2}\n{"id":3}', encoding="utf-8")
+    assert program.collect({"records": source})["out"]["one"].to_pylist() == [1, 1, 1]
+    path.write_text('{"id":1}\n\n{"id":"bad"}', encoding="utf-8")
+    with pytest.raises(cf.ExecutionError, match="line 3"):
+        program.collect({"records": source})

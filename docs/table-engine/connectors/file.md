@@ -24,7 +24,11 @@ input with smaller row groups. The sink writes in Rust and returns a
 receipt with the output name, row count, size, and content digest.
 
 Use `program.collect_async(sources)` to receive the named Arrow table, or
-`program.write_async(sources, sinks, operation_id=...)` to publish directly.
+`program.write_async(sources, sinks, operation_id=..., options=options)`
+to publish directly. The Parquet sink needs a local file snapshot for its
+receipt. Compilation rejects incompatible sources such as MySQL and S3.
+Export with `program.to_project(sources=sources, sinks=sinks, options=options)`
+to preserve the DataFusion plan settings used for verification.
 The target parent must exist, and publication creates the file only if it is
 available for that operation. Persist the operation ID before starting a
 write that must be checked after restart. The exported project's

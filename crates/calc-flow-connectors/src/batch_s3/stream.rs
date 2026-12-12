@@ -45,6 +45,11 @@ struct Factory(ConnectorDescriptor);
 
 #[async_trait]
 impl ConnectorSourceFactory for Factory {
+    fn read_descriptor(&self) -> ConnectorDescriptor {
+        let mut descriptor = self.0.clone();
+        descriptor.config_schema = S3ParquetSourceFactory::new().0.config_schema;
+        descriptor
+    }
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.0
     }

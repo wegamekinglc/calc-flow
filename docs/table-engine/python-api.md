@@ -133,21 +133,22 @@ independent wrapper for the other lifecycle. Opposite-mode execution raises
 hypothetical diagnostics. Compilation, export, and execution use the
 Program's mode.
 
-| Method                                                                                                                       | Result and input contract                                                      |
-|------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------|
-| `table_expr.collect(inputs, /, *, runtime=None, options=None)`                                                               | One Arrow table; one table root accepts data directly, otherwise use a mapping |
-| `array_expr.collect_array(inputs, /, *, runtime, options=None, array_options=None)`                                          | One NativeArray from native array/table roots; explicit registered Runtime     |
-| `program.collect(inputs, /, *, runtime=None, options=None, portability=None)`                                                | `dict[str, pyarrow.Table]` in logical output order. Supply an input mapping.   |
-| `cf.Program(name, mode=...)`                                                                                                 | Require `"batch"` or `"stream"`; legacy engine is an exclusive alias           |
-| `program.execute(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`                  | Named Arrow tables in batch mode or owned `StreamOutput` events in stream mode |
-| `table_expr.collect_async(...)` / `program.collect_async(...)`                                                               | Awaitable forms of the same contracts                                          |
-| `table_expr.stream(inputs, /, *, runtime=None, options=None, config=None, watermarks=None)`                                  | Owned async iterator of Arrow tables                                           |
-| `program.stream(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`                   | Owned async iterator of named `StreamOutput` events. Supply an input mapping.  |
-| `program.analyze(runtime=None, /, *, mode=None, options=None)`                                                               | Immutable analysis result. Defaults to the Program's mode.                     |
-| `program.explain(runtime=None, /, *, mode=None, options=None)`                                                               | Deterministic explanation text                                                 |
-| `program.compile_batch(runtime=None, /, *, options=None, portability=None)`                                                  | Explicit batch execution plan                                                  |
-| `program.compile_stream(runtime=None, /, *, options=None, allowed_lateness_micros=0, late_policy="error", portability=None)` | Explicit stream plan for a runner                                              |
-| `program.to_project(runtime=None, /, *, mode=None, allowed_lateness_micros=0, late_policy="error")`                          | Validated, data-only project-v3 document for the selected mode                 |
+| Method                                                                                                                                                                 | Result and input contract                                                      |
+|------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------|
+| `table_expr.collect(inputs, /, *, runtime=None, options=None)`                                                                                                         | One Arrow table; one table root accepts data directly, otherwise use a mapping |
+| `array_expr.collect_array(inputs, /, *, runtime, options=None, array_options=None)`                                                                                    | One NativeArray from native array/table roots; explicit registered Runtime     |
+| `program.collect(inputs, /, *, runtime=None, options=None, portability=None)`                                                                                          | `dict[str, pyarrow.Table]` in logical output order. Supply an input mapping.   |
+| `cf.Program(name, mode=...)`                                                                                                                                           | Require `"batch"` or `"stream"`; legacy engine is an exclusive alias           |
+| `program.execute(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`                                                            | Named Arrow tables in batch mode or owned `StreamOutput` events in stream mode |
+| `table_expr.collect_async(...)` / `program.collect_async(...)`                                                                                                         | Awaitable forms of the same contracts                                          |
+| `table_expr.stream(inputs, /, *, runtime=None, options=None, config=None, watermarks=None)`                                                                            | Owned async iterator of Arrow tables                                           |
+| `program.stream(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`                                                             | Owned async iterator of named `StreamOutput` events. Supply an input mapping.  |
+| `program.analyze(runtime=None, /, *, mode=None, options=None)`                                                                                                         | Immutable analysis result. Defaults to the Program's mode.                     |
+| `program.explain(runtime=None, /, *, mode=None, options=None)`                                                                                                         | Deterministic explanation text                                                 |
+| `program.compile_batch(runtime=None, /, *, options=None, portability=None)`                                                                                            | Explicit batch execution plan                                                  |
+| `program.compile_stream(runtime=None, /, *, options=None, allowed_lateness_micros=0, late_policy="error", portability=None)`                                           | Explicit stream plan for a runner                                              |
+| `program.write_async(sources, sinks, /, *, operation_id, runtime=None, options=None, portability=None)`                                                                | Awaitable local Parquet publication receipt                                    |
+| `program.to_project(runtime=None, /, *, mode=None, options=None, allowed_lateness_micros=0, late_policy="error", sources=None, sinks=None, checkpoint_directory=None)` | Validated, data-only project-v3 document for the selected mode                 |
 
 `BatchExecutionPlan.external_inputs` and `.external_outputs` are deterministic
 tuples of physical binding names. Use them when executing a reloaded project;

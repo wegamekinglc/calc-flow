@@ -229,6 +229,17 @@ impl Default for FileSourceFactory {
 #[cfg(feature = "file")]
 #[async_trait]
 impl ConnectorSourceFactory for FileSourceFactory {
+    fn read_descriptor(&self) -> ConnectorDescriptor {
+        let mut result = self.descriptor.clone();
+        result.config_schema.retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "output" | "target_part_bytes" | "target_part_rows"
+            )
+        });
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }
@@ -317,6 +328,20 @@ impl StreamSink for OrdinaryParquetSink {
 #[cfg(feature = "file")]
 #[async_trait]
 impl ConnectorSinkFactory for FileSinkFactory {
+    fn write_descriptor(&self) -> ConnectorDescriptor {
+        let mut result = self.descriptor.clone();
+        result
+            .formats
+            .retain(|format| format.name.as_ref() == "parquet");
+        result.config_schema.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "path" | "output" | "target_part_bytes" | "target_part_rows"
+            )
+        });
+        result
+    }
+
     fn descriptor(&self) -> &ConnectorDescriptor {
         &self.descriptor
     }
