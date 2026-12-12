@@ -47,6 +47,22 @@ struct Prepared {
     credit: WorkCredit,
     _guard: OwnedSemaphorePermit,
 }
+fn requires_indicator_worker(snapshot: &OperatorStateSnapshot) -> bool {
+    let version = snapshot
+        .inline_metadata
+        .get("state_layout_version")
+        .and_then(serde_json::Value::as_u64);
+    // Without retained rows or prior emissions there is no recurrence
+    // to migrate. The selected decoder still validates the full snapshot.
+    let empty_rows = snapshot.segments.is_empty()
+        && snapshot
+            .inline_metadata
+            .get("next_output_sequence")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0);
+    !empty_rows && version != Some(u64::from(ROLLING_STATE_TABLE_LAYOUT_VERSION))
+}
+
 impl RollingOperator {
     // Row checkpoints carry RSI, ATR and MACD recurrences that a table
     // cannot reconstruct from retained values. Resume them on the worker
@@ -61,19 +77,7 @@ impl RollingOperator {
         {
             return Ok(None);
         }
-        let version = snapshot
-            .inline_metadata
-            .get("state_layout_version")
-            .and_then(serde_json::Value::as_u64);
-        // Without retained rows or prior emissions there is no recurrence
-        // to migrate. The selected decoder still validates the full snapshot.
-        let empty_rows = snapshot.segments.is_empty()
-            && snapshot
-                .inline_metadata
-                .get("next_output_sequence")
-                .and_then(serde_json::Value::as_u64)
-                == Some(0);
-        let worker = !empty_rows && version != Some(u64::from(ROLLING_STATE_TABLE_LAYOUT_VERSION));
+        let worker = requires_indicator_worker(snapshot);
         if worker == self.indicator_resources.is_some() {
             return Ok(None);
         }

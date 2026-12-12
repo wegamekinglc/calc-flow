@@ -61,6 +61,58 @@ impl PlannedOutput {
             next_output,
         })))
     }
+
+    async fn emit_ranges(
+        &self,
+        state: &RunState,
+        layout: &RunOutputContext<'_>,
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
+        let mut sequence = self.metadata.sequence();
+        for (piece, ranges) in self.pieces.iter().zip(&self.ranges) {
+            let mut payloads = piece.payloads(state);
+            for range in ranges {
+                context.check_cancelled()?;
+                let batch = {
+                    #[cfg(feature = "benchmark-internals")]
+                    let _span = context.job().join_cpu_trace().stage(
+                        &state.name,
+                        "run_materialize",
+                        range.len(),
+                    );
+                    self.gather(piece, layout, &mut payloads, range.clone(), sequence)?
+                };
+                context.check_cancelled()?;
+                #[cfg(feature = "benchmark-internals")]
+                let _emit =
+                    context
+                        .job()
+                        .join_cpu_trace()
+                        .stage(&state.name, "run_emit", range.len());
+                output.emit("output", batch).await?;
+                sequence += 1;
+            }
+        }
+        debug_assert_eq!(sequence, self.next_output);
+        Ok(())
+    }
+
+    fn gather(
+        &self,
+        piece: &Prepared,
+        layout: &RunOutputContext<'_>,
+        payloads: &mut RunPayloads<'_>,
+        range: Range<usize>,
+        sequence: u64,
+    ) -> Result<Batch> {
+        let record = piece.record_range(self.metadata.source(), layout, payloads, range)?;
+        let batch = Batch::table(vec![record], self.metadata.with_sequence(sequence))?;
+        if batch.estimated_bytes()? > layout.budget.max_bytes {
+            return Err(run_error("planned Join chunk exceeded its byte bound"));
+        }
+        Ok(batch)
+    }
 }
 
 impl Prepared {
@@ -87,41 +139,7 @@ impl PreparedRuns {
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
         if let Some(plan) = &self.planned {
-            let mut sequence = self.output_sequences.start;
-            for (piece, ranges) in plan.pieces.iter().zip(&plan.ranges) {
-                let mut payloads = piece.payloads(state);
-                for range in ranges {
-                    context.check_cancelled()?;
-                    let batch = {
-                        #[cfg(feature = "benchmark-internals")]
-                        let _span = context.job().join_cpu_trace().stage(
-                            &state.name,
-                            "run_materialize",
-                            range.len(),
-                        );
-                        let record = piece.record_range(
-                            &state.name,
-                            &layout,
-                            &mut payloads,
-                            range.clone(),
-                        )?;
-                        Batch::table(vec![record], plan.metadata.with_sequence(sequence))?
-                    };
-                    if batch.estimated_bytes()? > layout.budget.max_bytes {
-                        return Err(run_error("planned Join chunk exceeded its byte bound"));
-                    }
-                    context.check_cancelled()?;
-                    #[cfg(feature = "benchmark-internals")]
-                    let _emit =
-                        context
-                            .job()
-                            .join_cpu_trace()
-                            .stage(&state.name, "run_emit", range.len());
-                    output.emit("output", batch).await?;
-                    sequence += 1;
-                }
-            }
-            debug_assert_eq!(sequence, self.output_sequences.end);
+            plan.emit_ranges(state, &layout, context, output).await?;
             self.planned = None;
             return Ok(());
         }
