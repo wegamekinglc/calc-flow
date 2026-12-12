@@ -6,14 +6,15 @@ use datafusion::arrow::datatypes::SchemaRef;
 
 use super::{opaque_preload_bytes, restored_output_frontier_value};
 use crate::{
-    CalcFlowError, OperatorMetadata, OperatorStateValidation, Result, SnapshotSqlOperator,
-    StateBudget, StreamAsofJoinOperator, StreamAsofJoinSpec, StreamRuntimeConfig,
+    CalcFlowError, IngressProgressSnapshot, OperatorMetadata, OperatorStateSnapshot,
+    OperatorStateValidation, Result, SnapshotSqlOperator, StateBudget, StreamAsofJoinOperator,
+    StreamAsofJoinSpec, StreamRuntimeConfig,
     pipeline::{
         CompiledStreamOperator, OUTPUT_FRONTIER_METADATA_KEY_V1, OperatorCheckpointCapability,
         RuntimeStreamNode,
     },
     runtime::streaming::operator_task::restored_ingress_progress,
-    state::v4::{V4Manifest, V4OpaqueAdapter, V4Store},
+    state::v4::{OperatorV4, V4Manifest, V4OpaqueAdapter, V4Store},
 };
 
 pub(crate) struct Checks {
@@ -122,6 +123,28 @@ impl Check {
         if matches!(self.decoder, Decoder::NotCovered) {
             return Ok(OperatorStateValidation::NotCovered);
         }
+        let (snapshot, progress) = self.load_snapshot(store, manifest, id)?;
+        match self.decoder {
+            Decoder::SnapshotSql(mut sql) => validate_sql(&mut sql, &snapshot, budget),
+            Decoder::Asof {
+                name,
+                left,
+                right,
+                spec,
+            } => {
+                let mut asof = StreamAsofJoinOperator::new(name, left, right, *spec)?;
+                validate_asof(&mut asof, &manifest.operators[id], &snapshot, &progress)
+            }
+            Decoder::NotCovered => unreachable!("unsupported operators skip loading"),
+        }
+    }
+
+    fn load_snapshot(
+        &self,
+        store: &mut V4Store,
+        manifest: &V4Manifest,
+        id: &str,
+    ) -> Result<(OperatorStateSnapshot, IngressProgressSnapshot)> {
         let entry = &manifest.operators[id];
         let raw = V4OpaqueAdapter::restore(store, manifest, id)?;
         let mut snapshot = self.capability.decode_snapshot(id, raw)?;
@@ -133,38 +156,44 @@ impl Check {
                 .remove(OUTPUT_FRONTIER_METADATA_KEY_V1),
         )?;
         if frontier != entry.output_frontier() {
-            return Ok(OperatorStateValidation::Failed);
+            return Err(CalcFlowError::CheckpointMismatch {
+                message: format!("checkpoint operator {id:?} has inconsistent output frontiers"),
+            });
         }
         let progress = restored_ingress_progress(&self.ingresses, entry.progress(), frontier)?;
-        match self.decoder {
-            Decoder::SnapshotSql(mut sql) => {
-                if let Some(budget) = budget {
-                    sql.set_state_budget(budget)?;
-                }
-                let _envelope = sql.reserve_recovery_envelope(&snapshot)?;
-                sql.prepare_restore(&snapshot, &|| Ok(()))?;
-            }
-            Decoder::Asof {
-                name,
-                left,
-                right,
-                spec,
-            } => {
-                let mut asof = StreamAsofJoinOperator::new(name, left, right, *spec)?;
-                let Some(bytes) = opaque_preload_bytes(entry)? else {
-                    return Ok(OperatorStateValidation::Failed);
-                };
-                // Startup attaches the preload reservation to the segments.
-                let preload = asof.reserve_checkpoint_preload([bytes])?;
-                let _segments = (!snapshot.segments.is_empty()).then_some(preload);
-                if snapshot.inline_metadata.contains_key("source_replay") {
-                    asof.validate_replay_envelope(&snapshot)?;
-                    return Ok(OperatorStateValidation::NotCovered);
-                }
-                asof.validate_native_restore(&snapshot, &progress, frontier)?;
-            }
-            Decoder::NotCovered => unreachable!("unsupported operators skip loading"),
-        }
-        Ok(OperatorStateValidation::Passed)
+        Ok((snapshot, progress))
     }
+}
+
+fn validate_sql(
+    sql: &mut SnapshotSqlOperator,
+    snapshot: &OperatorStateSnapshot,
+    budget: Option<StateBudget>,
+) -> Result<OperatorStateValidation> {
+    if let Some(budget) = budget {
+        sql.set_state_budget(budget)?;
+    }
+    let _envelope = sql.reserve_recovery_envelope(snapshot)?;
+    sql.prepare_restore(snapshot, &|| Ok(()))?;
+    Ok(OperatorStateValidation::Passed)
+}
+
+fn validate_asof(
+    asof: &mut StreamAsofJoinOperator,
+    entry: &OperatorV4,
+    snapshot: &OperatorStateSnapshot,
+    progress: &IngressProgressSnapshot,
+) -> Result<OperatorStateValidation> {
+    let Some(bytes) = opaque_preload_bytes(entry)? else {
+        return Ok(OperatorStateValidation::Failed);
+    };
+    // Startup attaches the preload reservation to the segments.
+    let preload = asof.reserve_checkpoint_preload([bytes])?;
+    let _segments = (!snapshot.segments.is_empty()).then_some(preload);
+    if snapshot.inline_metadata.contains_key("source_replay") {
+        asof.validate_replay_envelope(snapshot)?;
+        return Ok(OperatorStateValidation::NotCovered);
+    }
+    asof.validate_native_restore(snapshot, progress, entry.output_frontier())?;
+    Ok(OperatorStateValidation::Passed)
 }
