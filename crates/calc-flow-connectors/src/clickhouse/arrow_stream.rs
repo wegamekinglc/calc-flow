@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow::array::{AsArray, types::Decimal128Type};
 use arrow::buffer::Buffer;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::ipc::convert::try_fb_to_schema;
@@ -24,6 +25,7 @@ pub(super) fn validate_column(field: &Field) -> Result<()> {
         field.data_type(),
         DataType::Boolean
             | DataType::Date32
+            | DataType::Decimal128(..)
             | DataType::Float32
             | DataType::Float64
             | DataType::Utf8
@@ -137,18 +139,49 @@ fn schema_error() -> CalcFlowError {
 fn validate_flat_field(field: IpcField<'_>, expected: &Field) -> Result<()> {
     let flat = matches!(
         field.type_type(),
-        Type::Bool | Type::Date | Type::FloatingPoint | Type::Int | Type::Timestamp | Type::Utf8
+        Type::Bool
+            | Type::Date
+            | Type::Decimal
+            | Type::FloatingPoint
+            | Type::Int
+            | Type::Timestamp
+            | Type::Utf8
     );
     if !flat || field.name() != Some(expected.name().as_str()) || extra_layout(field) {
         return Err(schema_error());
     }
-    if let Some(timestamp) = field.type_as_timestamp() {
-        let DataType::Timestamp(_, timezone) = expected.data_type() else {
-            return Err(schema_error());
-        };
-        if timestamp.timezone() != timezone.as_deref() {
-            return Err(schema_error());
-        }
+    validate_field_parameters(field, expected.data_type())
+}
+
+fn validate_field_parameters(field: IpcField<'_>, expected: &DataType) -> Result<()> {
+    match field.type_type() {
+        Type::Decimal => validate_decimal_parameters(field, expected),
+        Type::Timestamp => validate_timestamp_parameters(field, expected),
+        _ => Ok(()),
+    }
+}
+
+fn validate_decimal_parameters(field: IpcField<'_>, expected: &DataType) -> Result<()> {
+    let DataType::Decimal128(precision, scale) = *expected else {
+        return Err(schema_error());
+    };
+    let decimal = field.type_as_decimal().ok_or_else(schema_error)?;
+    if decimal.bitWidth() != 128
+        || decimal.precision() != i32::from(precision)
+        || decimal.scale() != i32::from(scale)
+    {
+        return Err(schema_error());
+    }
+    Ok(())
+}
+
+fn validate_timestamp_parameters(field: IpcField<'_>, expected: &DataType) -> Result<()> {
+    let DataType::Timestamp(_, timezone) = expected else {
+        return Err(schema_error());
+    };
+    let timestamp = field.type_as_timestamp().ok_or_else(schema_error)?;
+    if timestamp.timezone() != timezone.as_deref() {
+        return Err(schema_error());
     }
     Ok(())
 }
@@ -184,7 +217,7 @@ impl Frame<'_> {
             .ok_or_else(|| read_error("ClickHouse ArrowStream response exceeds max_batch_rows"))?;
         validate_nodes(record, schema)?;
         validate_buffers(record, schema, self.body.len())?;
-        RecordBatchDecoder::try_new(
+        let decoded = RecordBatchDecoder::try_new(
             &self.body,
             record,
             Arc::clone(schema),
@@ -192,8 +225,21 @@ impl Frame<'_> {
             &MetadataVersion::V5,
         )
         .and_then(RecordBatchDecoder::read_record_batch)
-        .map_err(read_error)
+        .map_err(read_error)?;
+        validate_decimal_values(&decoded)?;
+        Ok(decoded)
     }
+}
+
+fn validate_decimal_values(batch: &RecordBatch) -> Result<()> {
+    for column in batch.columns() {
+        if let Some(decimal) = column.as_primitive_opt::<Decimal128Type>() {
+            decimal
+                .validate_decimal_precision(decimal.precision())
+                .map_err(|_| read_error("ArrowStream decimal exceeds declared precision"))?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_nodes(record: IpcBatch<'_>, schema: &Schema) -> Result<()> {

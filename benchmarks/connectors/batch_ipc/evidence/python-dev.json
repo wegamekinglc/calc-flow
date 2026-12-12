@@ -1,0 +1,326 @@
+{
+  "absolute_samples": [
+    {
+      "arm": "python",
+      "drain_seconds": 0.17731038400961552,
+      "engine_cpu_seconds": 0.18,
+      "engine_peak_rss_bytes": 271376384,
+      "first_visible_seconds": 0.1762827470083721,
+      "launch_monotonic_seconds": 91136.792698379,
+      "published_bytes": 39440,
+      "published_sha256": "f8012fe7fd6929a483b33229442da818426514c903a70b711891db5c2e640748",
+      "receipt": {
+        "api_seconds": 0.035970131008070894,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-0/published.parquet"
+      },
+      "rows_per_second": 11550.36695362939,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.17873232800047845,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 271683584,
+      "first_visible_seconds": 0.1777017429994885,
+      "launch_monotonic_seconds": 91136.9997832,
+      "published_bytes": 39440,
+      "published_sha256": "d7f02b46ca01030bb054655fe3bb5f13903597b92aaf363eccfe8609a3af37ea",
+      "receipt": {
+        "api_seconds": 0.03881295600149315,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-1/published.parquet"
+      },
+      "rows_per_second": 11458.475491879219,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.19135335499595385,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 272670720,
+      "first_visible_seconds": 0.19024690899823327,
+      "launch_monotonic_seconds": 91137.210453903,
+      "published_bytes": 39440,
+      "published_sha256": "3e2f9fb142b3b8a2d2b365c5f5d381ad2259f2812283f8897eed29259552c77f",
+      "receipt": {
+        "api_seconds": 0.049074904003646225,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-2/published.parquet"
+      },
+      "rows_per_second": 10702.712790394005,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.17927945000701584,
+      "engine_cpu_seconds": 0.18000000000000002,
+      "engine_peak_rss_bytes": 272666624,
+      "first_visible_seconds": 0.17822057100420352,
+      "launch_monotonic_seconds": 91137.431563369,
+      "published_bytes": 39440,
+      "published_sha256": "f2c27009c50a7a6197e5c07a3eb6d5d277c2ed44d94f6f1dc5b549de4ec446c1",
+      "receipt": {
+        "api_seconds": 0.03852441199705936,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-3/published.parquet"
+      },
+      "rows_per_second": 11423.506709329231,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.19033457899058703,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 272719872,
+      "first_visible_seconds": 0.18935138599772472,
+      "launch_monotonic_seconds": 91137.640672908,
+      "published_bytes": 39440,
+      "published_sha256": "3f2a8d9b3217951329c7c958f8e92dee76cf1a3375f317434c75459ca23cc7b2",
+      "receipt": {
+        "api_seconds": 0.03867874399293214,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-4/published.parquet"
+      },
+      "rows_per_second": 10759.999632548554,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.18878928800404537,
+      "engine_cpu_seconds": 0.18,
+      "engine_peak_rss_bytes": 272629760,
+      "first_visible_seconds": 0.1876983289985219,
+      "launch_monotonic_seconds": 91137.860990131,
+      "published_bytes": 39440,
+      "published_sha256": "fe756fa911d5f9eecca4bd7a14e85c54e1f218890f07b3158710913790aed371",
+      "receipt": {
+        "api_seconds": 0.04708515199308749,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-5/published.parquet"
+      },
+      "rows_per_second": 10848.073117136368,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.18077878101030365,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 273211392,
+      "first_visible_seconds": 0.17976169200846925,
+      "launch_monotonic_seconds": 91138.081668377,
+      "published_bytes": 39440,
+      "published_sha256": "8dbf1d49dc30a72e416d6104143584b83e8325badeef5b98ca381e95a86c39f6",
+      "receipt": {
+        "api_seconds": 0.04146766099438537,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-6/published.parquet"
+      },
+      "rows_per_second": 11328.763190870683,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.1853003220021492,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 272752640,
+      "first_visible_seconds": 0.1843371900031343,
+      "launch_monotonic_seconds": 91138.298597187,
+      "published_bytes": 39440,
+      "published_sha256": "b711300d62db0b4dfdf72feaea58e38150480467c20d9f98f2c7bfa04d7761b0",
+      "receipt": {
+        "api_seconds": 0.04086434200871736,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-7/published.parquet"
+      },
+      "rows_per_second": 11052.328338513338,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.19122147400048561,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 269434880,
+      "first_visible_seconds": 0.19019872100034263,
+      "launch_monotonic_seconds": 91138.515755097,
+      "published_bytes": 39440,
+      "published_sha256": "e36a992f982955f71126f27dbae799cd443878ed16f32b58492e0ac310ea63d9",
+      "receipt": {
+        "api_seconds": 0.04518227599328384,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-8/published.parquet"
+      },
+      "rows_per_second": 10710.094202049708,
+      "verified_ordered_rows": 2048
+    },
+    {
+      "arm": "python",
+      "drain_seconds": 0.1877589329960756,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 271712256,
+      "first_visible_seconds": 0.1866923959896667,
+      "launch_monotonic_seconds": 91138.736917885,
+      "published_bytes": 39440,
+      "published_sha256": "8ca7891a0e04a1dfa69c6731a5a034ef594b9c840783f44b5e3fb7529bd1651b",
+      "receipt": {
+        "api_seconds": 0.040732452005613595,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/python-9/published.parquet"
+      },
+      "rows_per_second": 10907.603528204998,
+      "verified_ordered_rows": 2048
+    }
+  ],
+  "elapsed_wall_seconds": 3.217644300995744,
+  "environment": {
+    "binary": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-wheel-final-installed/calc_flow/_native.cpython-314-x86_64-linux-gnu.so",
+    "dirty_paths": [],
+    "host": {
+      "machine": "x86_64",
+      "node": "chengli-i9",
+      "processor": "",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "system": "Linux",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026"
+    },
+    "numpy": "2.5.5",
+    "pyarrow": "24.0.0",
+    "python": "3.14.4",
+    "python_candidate": {
+      "interpreter": "/usr/bin/python3",
+      "native_module": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-wheel-final-installed/calc_flow/_native.cpython-314-x86_64-linux-gnu.so",
+      "sha256": {
+        "interpreter": "52e0a13e60a981d8c4b6478be2ba5176f69da07948a056bf49cf6f077e30cb41",
+        "native_module": "762fc5972861d18badb27db51f399473db2d20f0c0c93f2116c004e45adb617b",
+        "worker": "f7c18c7902c79fef8d5e69cec8dd6802cf60195b33555d49a11270df63e01605"
+      },
+      "version": "Python 3.14.4"
+    },
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "sha256": {
+      "binary": "762fc5972861d18badb27db51f399473db2d20f0c0c93f2116c004e45adb617b",
+      "fixture": "f98b76586b48acfaf55c19a1dfb07187818f814163c00067f40f654ddddb1478",
+      "harness": "4bca47322c6981092cea2e989200b08f75eebffe06a1dae25e20c0d9b5f1143c",
+      "lockfile": "15a742944eef5c32690851a6ccdfcc6c9468b22b9a689561bb8d9fea4c57d69a",
+      "source_manifest": "acbb6fe459296364e3f34776e1cc4e4ac4eb1fbe1829d9f86fa5b44c73064815"
+    },
+    "workspace_checkout": "843784da40bf4265144ab0742b7de9293788fa58"
+  },
+  "parameters": {
+    "absolute_python_samples": 10,
+    "budget_seconds": 600,
+    "cache": "preloaded (same fixture, warmup before measured pairs)",
+    "compression": null,
+    "control": "absolute Python public API, no version comparison",
+    "engine_cpus": "16",
+    "expected_rows": 2048,
+    "fixture_bytes": 60575178,
+    "input_format": "ipc",
+    "input_rows": 65536,
+    "ipc_rows_per_batch": 2048,
+    "observer_cpus": [
+      22
+    ],
+    "pairs_per_round": null,
+    "payload_bytes_per_row": 896,
+    "per_invocation_seconds": 12,
+    "poll_interval_seconds": 0.002,
+    "rounds": null,
+    "row_groups": null,
+    "rows_per_group": null,
+    "seed": 837,
+    "selection": {
+      "lower_inclusive": 32768,
+      "upper_exclusive": 40960
+    },
+    "verification": "independent PyArrow IPC input and Parquet output readback",
+    "workload": "ipc filter + projection + publication"
+  },
+  "rounds": [],
+  "status": "complete",
+  "summary": {
+    "medians": {
+      "drain_seconds": 0.1865296274991124,
+      "engine_cpu_seconds": 0.19,
+      "engine_peak_rss_bytes": 272648192.0,
+      "first_visible_seconds": 0.1855147929964005,
+      "rows_per_second": 10979.965933359168,
+      "worker_api_seconds": 0.04079839700716548,
+      "worker_read_chars": 60752799.0
+    }
+  },
+  "warmup": [
+    {
+      "arm": "python",
+      "drain_seconds": 0.1783520549943205,
+      "engine_cpu_seconds": 0.18,
+      "engine_peak_rss_bytes": 272625664,
+      "first_visible_seconds": 0.17629823699826375,
+      "launch_monotonic_seconds": 91136.581846367,
+      "published_bytes": 39440,
+      "published_sha256": "41b04a02d431e5812af1c2c49e91182d46e6ecccb2b83af79a476d90a8b89aa4",
+      "receipt": {
+        "api_seconds": 0.040274002996739,
+        "binding": "selected",
+        "bytes": 39440,
+        "content_digest": "c2ab31334044a2e0c09faa2194483b2458115424dc5fcf6d74858498b339db8e",
+        "operation_id": "batch-parquet-benchmark",
+        "read_chars": 60752799,
+        "rows": 2048,
+        "target": "/home/wegamekinglc/.codex/worktrees/connector-batch-ipc/calc-flow/target/ipc-python-evidence/warmup-python/published.parquet"
+      },
+      "rows_per_second": 11482.906659332953,
+      "verified_ordered_rows": 2048
+    }
+  ]
+}

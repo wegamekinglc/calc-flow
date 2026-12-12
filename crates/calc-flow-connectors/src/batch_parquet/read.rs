@@ -1,18 +1,14 @@
 use std::collections::BTreeSet;
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{BufReader, Read, Take};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
-use calc_flow::{
-    ConnectorDescriptor, ConnectorKind, FiniteSourceFactory, OpenedFiniteSource,
-    ProjectSourceBinding, Result, SecretResolver,
-};
+use calc_flow::{OpenedFiniteSource, ProjectSourceBinding, Result};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::execution::TaskContext;
@@ -30,11 +26,12 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 
-use super::{
-    DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, MAX_BYTE_LIMIT, MAX_ROW_LIMIT, bounded_option,
-    failure, invalid, parquet_path,
-};
+use super::parquet_path;
 use crate::arrow_schema::schema_from_spec;
+use crate::batch_file::{
+    DEFAULT_BATCH_BYTES, DEFAULT_BATCH_ROWS, FileFormat, FileStamp, MAX_BYTE_LIMIT, MAX_ROW_LIMIT,
+    bounded_option, failure, invalid, open_unchanged, snapshot_identity, snapshot_paths,
+};
 
 #[derive(Debug)]
 struct SourceOptions {
@@ -85,171 +82,19 @@ impl SourceOptions {
     }
 }
 
-pub(crate) struct ParquetSourceFactory(ConnectorDescriptor);
-
-impl ParquetSourceFactory {
-    pub(crate) fn new() -> Self {
-        Self(super::descriptor(
-            ConnectorKind::Source,
-            &[
-                ("path", "string"),
-                ("max_batch_rows", "u64"),
-                ("max_batch_bytes", "u64"),
-            ],
-        ))
-    }
+pub(crate) fn validate(binding: &ProjectSourceBinding) -> Result<()> {
+    SourceOptions::parse(binding).map(drop)
 }
 
-#[async_trait]
-impl FiniteSourceFactory for ParquetSourceFactory {
-    fn descriptor(&self) -> &ConnectorDescriptor {
-        &self.0
-    }
-
-    fn validate(&self, binding: &ProjectSourceBinding) -> Result<()> {
-        SourceOptions::parse(binding).map(drop)
-    }
-
-    async fn open(
-        &self,
-        binding: &ProjectSourceBinding,
-        _secrets: &dyn SecretResolver,
-    ) -> Result<OpenedFiniteSource> {
-        let options = SourceOptions::parse(binding)?;
-        let (table, snapshot) = tokio::task::spawn_blocking(move || ParquetTable::open(options))
-            .await
-            .map_err(|error| failure("open", error))??;
-        Ok(OpenedFiniteSource {
-            provider: Arc::new(table),
-            snapshot: Some(snapshot),
-        })
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct FileStamp {
-    bytes: u64,
-    modified: SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    changed: (i64, i64),
-}
-
-impl FileStamp {
-    fn from_metadata(metadata: &Metadata) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        if !metadata.is_file() {
-            return Err(std::io::Error::other("expected a regular Parquet file"));
-        }
-        Ok(Self {
-            bytes: metadata.len(),
-            modified: metadata.modified()?,
-            #[cfg(unix)]
-            device: metadata.dev(),
-            #[cfg(unix)]
-            inode: metadata.ino(),
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        })
-    }
-
-    fn at(path: &Path) -> std::io::Result<Self> {
-        Self::from_metadata(&std::fs::symlink_metadata(path)?)
-    }
-}
-
-fn snapshot_paths(path: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    let root = std::fs::canonicalize(path)?;
-    if metadata.is_file() {
-        return Ok((root.clone(), vec![root]));
-    }
-    if !metadata.is_dir() {
-        return Err(std::io::Error::other(
-            "input must be a regular file or directory",
-        ));
-    }
-    let files = directory_files(&root)?;
-    Ok((root, files))
-}
-
-fn directory_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let file = entry.path();
-        if !entry.file_type()?.is_file() {
-            return Err(std::io::Error::other(
-                "input directory entries must be regular files",
-            ));
-        }
-        if !file
-            .extension()
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("parquet"))
-        {
-            return Err(std::io::Error::other(
-                "input directory contains a non-Parquet file",
-            ));
-        }
-        files.push(file);
-        if files.len() > 4096 {
-            return Err(std::io::Error::other(
-                "input directory exceeds the 4096 file limit",
-            ));
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-pub(super) fn source_identity(binding: &ProjectSourceBinding) -> Result<(PathBuf, String)> {
+pub(crate) async fn open(binding: &ProjectSourceBinding) -> Result<OpenedFiniteSource> {
     let options = SourceOptions::parse(binding)?;
-    let (root, paths) = snapshot_paths(&options.path).map_err(|error| failure("open", error))?;
-    let stamps = paths
-        .iter()
-        .map(|path| FileStamp::at(path).map_err(|error| failure("open", error)))
-        .collect::<Result<Vec<_>>>()?;
-    let identity = snapshot_identity(&root, paths.iter().zip(&stamps));
-    Ok((root, identity))
-}
-
-fn snapshot_identity<'a>(
-    root: &Path,
-    files: impl IntoIterator<Item = (&'a PathBuf, &'a FileStamp)>,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    let mut hash = |value: &[u8]| {
-        digest.update((value.len() as u64).to_le_bytes());
-        digest.update(value);
-    };
-    hash(b"calc-flow/batch-parquet/input-snapshot/v1");
-    hash(root.as_os_str().as_encoded_bytes());
-    for (file, stamp) in files {
-        hash(file.as_os_str().as_encoded_bytes());
-        hash(&stamp.bytes.to_le_bytes());
-        let (sign, time) = match stamp.modified.duration_since(UNIX_EPOCH) {
-            Ok(time) => (1, time),
-            Err(error) => (0, error.duration()),
-        };
-        hash(&[sign]);
-        hash(&time.as_secs().to_le_bytes());
-        hash(&time.subsec_nanos().to_le_bytes());
-        #[cfg(unix)]
-        for value in [
-            stamp.device.to_le_bytes(),
-            stamp.inode.to_le_bytes(),
-            stamp.changed.0.to_le_bytes(),
-            stamp.changed.1.to_le_bytes(),
-        ] {
-            hash(&value);
-        }
-    }
-    format!("{:x}", digest.finalize())
+    let (table, snapshot) = tokio::task::spawn_blocking(move || ParquetTable::open(options))
+        .await
+        .map_err(|error| failure("open", error))??;
+    Ok(OpenedFiniteSource {
+        provider: Arc::new(table),
+        snapshot: Some(snapshot),
+    })
 }
 
 #[derive(Debug)]
@@ -300,16 +145,6 @@ impl FrozenFile {
     }
 }
 
-fn open_unchanged(path: &Path, stamp: &FileStamp) -> std::io::Result<File> {
-    let file = File::open(path)?;
-    if &FileStamp::from_metadata(&file.metadata()?)? != stamp || &FileStamp::at(path)? != stamp {
-        return Err(std::io::Error::other(
-            "Parquet input changed during the run",
-        ));
-    }
-    Ok(file)
-}
-
 pub(super) struct BoundedReader {
     file: File,
     length: u64,
@@ -358,8 +193,8 @@ struct ParquetTable {
 
 impl ParquetTable {
     fn open(options: SourceOptions) -> Result<(Self, String)> {
-        let (root, paths) =
-            snapshot_paths(&options.path).map_err(|error| failure("open", error))?;
+        let (root, paths) = snapshot_paths(&options.path, FileFormat::Parquet)
+            .map_err(|error| failure("open", error))?;
         let mut files = Vec::with_capacity(paths.len());
         let mut metadata_bytes = 0usize;
         for path in paths {
@@ -373,7 +208,11 @@ impl ParquetTable {
             }
             files.push(file);
         }
-        let identity = snapshot_identity(&root, files.iter().map(|file| (&file.path, &file.stamp)));
+        let identity = snapshot_identity(
+            &root,
+            FileFormat::Parquet.domain(),
+            files.iter().map(|file| (&file.path, &file.stamp)),
+        );
         Ok((
             Self {
                 files: files.into(),

@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "kind": "absolute_bounded_mysql_zstd_expansion",
+  "baseline": null,
+  "candidate": "exact one-frame MySQL transaction expansion under fixed output and Zstandard window bounds",
+  "case": "expand_one_verified_zstd_transaction",
+  "samples": 10,
+  "warmups": 1,
+  "rows": 16,
+  "oversized_proof_rows": 128,
+  "max_physical_payload_bytes": 262144,
+  "max_advertised_decoded_bytes": 65536,
+  "max_window_log": 21,
+  "outer_wall_clock_budget_seconds": 120,
+  "worker_wall_clock_budget_seconds": 90,
+  "retained_measurement": "Zstandard frame extent and window validation through exact output; end-to-end TLS and digest retained separately",
+  "build_outside_acquisition_budget": true
+}
