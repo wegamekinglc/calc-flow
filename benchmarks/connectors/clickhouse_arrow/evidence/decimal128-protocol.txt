@@ -1,0 +1,7 @@
+One optimized candidate executable, Cargo locked, Rust 1.95, ClickHouse feature, LTO off and 16 CGUs.
+Baseline JSONEachRow using exact quoted Decimal128 where declared, candidate ArrowStream with the same startup cursor and durable output receipt.
+Decimal: 16,381 rows, up to 4,096 per page; covers nullable exact fixed point and its verification cost.
+Scalar control: unchanged fixture of 65,533 rows, up to 4,096/page; covers cost of revised format detection and validates backwards benchmark coverage.
+Fixture, bounds, file sink and independent PyArrow/SQL readback equal per pair; 1 warmup per arm, 2 rounds of 10 adjacent paired samples with alternating order per profile.
+Shared local wall budget 600 seconds excluding builds (incremental optimised build estimated 5–10 minutes on host, reported separately).
+Loopback ClickHouse 26.8.61.11 on service CPUs 12–13, engine CPU 16 and observer CPU 22. Use a fresh dedicated fixture per profile.

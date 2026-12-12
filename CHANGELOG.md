@@ -57,6 +57,10 @@ measurements. Use the current guides for supported behavior.
   retaining JSONEachRow by default. See
   [ArrowStream snapshot pages](docs/table-engine/connectors/clickhouse.md#arrowstream-snapshot-pages).
 
+- 2026-12-12: Preserve exact nullable Decimal128 payloads in ClickHouse snapshot
+  ArrowStream and JSONEachRow pages. See the
+  [ClickHouse connector guide](docs/table-engine/connectors/clickhouse.md#arrowstream-snapshot-pages).
+
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the
   compaction threshold. Managed checkpoints keep their established
