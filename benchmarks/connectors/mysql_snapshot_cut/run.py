@@ -183,7 +183,7 @@ def worker(workload: Workload, output: Path) -> Iterator[subprocess.Popen[bytes]
     with (
         (output / "worker.log").open("w", encoding="utf-8") as log,
         subprocess.Popen(  # noqa: S603  # nosec B603  # nosemgrep
-            argv,
+            argv,  # nosemgrep
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -292,7 +292,11 @@ def measure(workload: Workload, report: dict, output: Path) -> None:
         for index in range(SAMPLES):
             report["samples"].append(sample(workload, output / f"run-{index}", uuid))
     finally:
-        workload.mysql.execute(f"DROP TABLE {TABLE}", workload.deadline + 5)
+        # TABLE is the fixed, dedicated benchmark fixture.
+        workload.mysql.execute(  # nosemgrep
+            f"DROP TABLE {TABLE}",  # nosemgrep
+            workload.deadline + 5,
+        )
 
 
 def run(mysql: MySqlCli, binary: Path, output: Path, cpu: str) -> None:

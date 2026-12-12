@@ -140,6 +140,11 @@ an independent SQL query. It reports absolute verified-drain times and
 retains the fixture, raw samples and executable provenance in
 `benchmark-batch-mysql-*` artifacts.
 
+The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
+measures an absolute batch collection with independently verified Arrow
+output. Its raw samples, source and fixture hashes, and process measurements
+are retained in `benchmark-batch-clickhouse-*` artifacts.
+
 | Backend                  | Projection  | Filter      | Group by    | Join        | SMA(20) | Dual SMA | Interval Join |
 |--------------------------|-------------|-------------|-------------|-------------|---------|----------|---------------|
 | Calc Flow SQL 1T / 4T    | Yes         | Yes         | Yes         | Yes         | Yes     | Yes      | Through 1M    |

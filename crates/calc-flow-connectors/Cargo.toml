@@ -33,7 +33,7 @@ kafka = [
     "dep:sha2",
     "fixed-json",
 ]
-clickhouse = ["dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
+clickhouse = ["dep:datafusion", "dep:futures-util", "dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
 http = [
     "dep:reqwest",
     "dep:tracing",
@@ -200,6 +200,10 @@ name = "22_kafka_sink"
 required-features = ["file", "kafka"]
 
 [[example]]
+name = "postgres_append_benchmark"
+required-features = ["postgresql"]
+
+[[example]]
 name = "23_postgresql_sink"
 required-features = ["file", "postgresql"]
 
@@ -220,12 +224,20 @@ name = "websocket_orders"
 required-features = ["websocket"]
 
 [[example]]
+name = "kafka_ready_benchmark"
+required-features = ["kafka"]
+
+[[example]]
 name = "native_ndjson_poc"
 required-features = ["websocket"]
 
 [[example]]
 name = "batch_parquet_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "batch_clickhouse_benchmark"
+required-features = ["clickhouse"]
 
 [[example]]
 name = "stream_parquet_parts_benchmark"

@@ -1,0 +1,25 @@
+{
+  "format_version": 1,
+  "kind": "absolute_driver_diagnostics",
+  "baseline": null,
+  "reason": "Calc Flow has no shipped MySQL binlog reader. The two settings characterize the same pinned driver and do not compare product versions.",
+  "candidate": "mysql_async 0.37.1 with binlog, mysql_common 0.37.3, Rust release build",
+  "cases": [
+    {
+      "name": "plain",
+      "connection_to_change": "File-position restart and full row decoding through a transaction XID"
+    },
+    {
+      "name": "compressed",
+      "connection_to_change": "The same commit-boundary replay and row verification after eager driver decompression of a small valid MySQL frame"
+    }
+  ],
+  "rows_per_operation": 256,
+  "operations": ["insert", "update", "delete"],
+  "samples_per_case": 10,
+  "warmups_per_case": 1,
+  "outer_wall_clock_budget_seconds": 120,
+  "worker_wall_clock_budget_seconds": 90,
+  "retained_measurement": "Connection setup through decoded XID, before close and independent SQL row comparison",
+  "build_budget_seconds": 180
+}
