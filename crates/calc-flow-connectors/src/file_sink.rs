@@ -91,7 +91,7 @@ pub struct TransactionalParquetSink {
     parts: Vec<String>,
     lineage: Uuid,
     writer: Arc<OnceLock<std::fs::File>>,
-    proofs: Vec<Value>,
+    proof: PartProof,
     rows: u64,
     pending: Option<PendingFileOperation>,
     buffer: Option<PartBuffer>,
@@ -179,7 +179,7 @@ impl TransactionalParquetSink {
             parts: Vec::new(),
             lineage: Uuid::new_v4(),
             writer: Arc::default(),
-            proofs: Vec::new(),
+            proof: PartProof::default(),
             rows: 0,
             pending: None,
             buffer: None,
@@ -261,19 +261,21 @@ impl TransactionalParquetSink {
         let (send, receive) = tokio::sync::oneshot::channel();
         self.blocking(path.clone(), "write", move || {
             let encoded = codec.encode(&batch)?;
-            let proof = part_proof(encoded.len(), Sha256::digest(&encoded));
+            let proof = (encoded.len() as u64, Sha256::digest(&encoded));
             std::fs::write(&path, encoded).map_err(Self::map_io("write", path))?;
             let _ = send.send(proof);
             Ok(())
         })
         .await?;
-        self.proofs.push(receive.await.map_err(|_| {
+        let (len, digest) = receive.await.map_err(|_| {
             Self::fail(
                 "write",
                 &self.config.output_dir(),
                 "part evidence unavailable",
             )
-        })?);
+        })?;
+        let name = self.parts.last().expect("part reserved before writing");
+        self.proof.record(name, len, digest);
         Ok(())
     }
 
@@ -366,13 +368,31 @@ impl TransactionalParquetSink {
             ),
             ("rows".to_string(), Value::from(rows)),
             ("lineage".into(), Value::String(self.lineage.to_string())),
-            ("part_proofs".into(), Value::Array(self.proofs.clone())),
+            ("parts_sha256".into(), Value::String(self.proof.hex())),
         ])
     }
 }
 
-fn part_proof(size: usize, digest: sha2::digest::Output<Sha256>) -> Value {
-    serde_json::json!({"bytes":size, "sha256":format!("{digest:x}")})
+// Bind the ordered inventory without adding per-part JSON to the bounded
+// checkpoint. Length prefixes make the byte stream unambiguous.
+#[derive(Default)]
+struct PartProof {
+    digest: Sha256,
+    count: usize,
+}
+
+impl PartProof {
+    fn record(&mut self, name: &str, size: u64, digest: sha2::digest::Output<Sha256>) {
+        self.digest.update((name.len() as u64).to_be_bytes());
+        self.digest.update(name.as_bytes());
+        self.digest.update(size.to_be_bytes());
+        self.digest.update(digest);
+        self.count += 1;
+    }
+
+    fn hex(&self) -> String {
+        format!("{:x}", self.digest.clone().finalize())
+    }
 }
 
 fn write_manifest(staging: &Path, evidence: &JsonMap) -> std::result::Result<(), CalcFlowError> {
@@ -492,13 +512,18 @@ fn validate_recovery_directory(directory: &Path, evidence: &JsonMap) -> Result<(
                 "epoch manifest has no part inventory",
             )
         })?;
-    let proofs = match (evidence.get("lineage"), evidence.get("part_proofs")) {
+    validate_part_proof(directory, evidence, parts)?;
+    validate_recovery_inventory(directory, parts)
+}
+
+fn validate_part_proof(directory: &Path, evidence: &JsonMap, parts: &[Value]) -> Result<()> {
+    let expected = match (evidence.get("lineage"), evidence.get("parts_sha256")) {
         // A legacy recovery can only check the original inventory.
         (None, None) => None,
-        (Some(Value::String(owner)), Some(Value::Array(proofs)))
-            if Uuid::parse_str(owner).is_ok() && proofs.len() == parts.len() =>
+        (Some(Value::String(owner)), Some(Value::String(digest)))
+            if Uuid::parse_str(owner).is_ok() =>
         {
-            Some(proofs)
+            Some(digest)
         }
         _ => {
             return Err(TransactionalParquetSink::fail(
@@ -508,13 +533,27 @@ fn validate_recovery_directory(directory: &Path, evidence: &JsonMap) -> Result<(
             ));
         }
     };
-    for (index, part) in parts.iter().enumerate() {
-        validate_recovery_part(directory, part, proofs.map(|items| &items[index]))?;
+    let mut proof = expected.map(|_| PartProof::default());
+    for part in parts {
+        validate_recovery_part(directory, part, proof.as_mut())?;
     }
-    validate_recovery_inventory(directory, parts)
+    if let (Some(digest), Some(actual)) = (expected, proof)
+        && *digest != actual.hex()
+    {
+        return Err(TransactionalParquetSink::fail(
+            "recover",
+            directory,
+            "Parquet part differs from its manifest digest",
+        ));
+    }
+    Ok(())
 }
 
-fn validate_recovery_part(directory: &Path, part: &Value, proof: Option<&Value>) -> Result<()> {
+fn validate_recovery_part(
+    directory: &Path,
+    part: &Value,
+    proof: Option<&mut PartProof>,
+) -> Result<()> {
     let name = part
         .as_str()
         .filter(|name| {
@@ -540,23 +579,12 @@ fn validate_recovery_part(directory: &Path, part: &Value, proof: Option<&Value>)
             "epoch is missing a prepared Parquet part",
         ));
     }
-    if let Some(expected) = proof {
+    if let Some(accumulator) = proof {
         let io = || TransactionalParquetSink::map_io("recover", path.clone());
         let mut file = std::fs::File::open(&path).map_err(io())?;
         let mut digest = Sha256::new();
         let bytes = std::io::copy(&mut file, &mut digest).map_err(io())?;
-        if usize::try_from(bytes)
-            .ok()
-            .map(|len| part_proof(len, digest.finalize()))
-            .as_ref()
-            != Some(expected)
-        {
-            return Err(TransactionalParquetSink::fail(
-                "recover",
-                &path,
-                "Parquet part differs from its manifest digest",
-            ));
-        }
+        accumulator.record(name, bytes, digest.finalize());
     }
     Ok(())
 }
@@ -615,7 +643,7 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         let committed = self.config.final_dir(epoch);
         self.part = 0;
         self.parts.clear();
-        self.proofs.clear();
+        self.proof = PartProof::default();
         self.rows = 0;
         if let Some(buffer) = &mut self.buffer {
             buffer.reset();
@@ -690,7 +718,7 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         }
         self.flush_part(epoch).await?;
         let staging = self.config.staging_dir(epoch);
-        if self.proofs.len() != self.parts.len() {
+        if self.proof.count != self.parts.len() {
             return Err(Self::fail(
                 "pre_commit",
                 &staging,
@@ -729,7 +757,7 @@ impl TransactionalStreamSink for TransactionalParquetSink {
         let staging = self.config.staging_dir(epoch);
         self.epoch = None;
         self.parts.clear();
-        self.proofs.clear();
+        self.proof = PartProof::default();
         self.rows = 0;
         if let Some(buffer) = &mut self.buffer {
             buffer.reset();

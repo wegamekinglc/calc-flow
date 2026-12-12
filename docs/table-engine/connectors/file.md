@@ -280,8 +280,8 @@ A fresh epoch cannot replace an existing committed directory or discard
 another lineage's prepared manifest. To retry a failed first publication,
 keep the managed checkpoint location, plan and sink identifiers unchanged.
 After publication the checkpoint supplies the identity. New manifests
-record a lineage identifier and the length and SHA-256 digest of each encoded
-part. Recovery and commit replay verify the stored bytes. Older manifests
+record a lineage identifier and one SHA-256 digest covering the ordered
+part names, lengths and individual content hashes. Recovery and commit replay verify the stored bytes. Older manifests
 without these fields retain their inventory-only checks. Keep the original
 checkpoint and output together when upgrading.
 

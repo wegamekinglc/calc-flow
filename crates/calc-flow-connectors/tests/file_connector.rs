@@ -1711,3 +1711,21 @@ async fn first_epoch_can_restart_before_durable_publication() {
         writer.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn many_small_parts_fit_the_runner_precommit_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Harness::sink(dir.path(), "out");
+    writer.open().await.unwrap();
+    writer.begin_epoch(Epoch::INITIAL).await.unwrap();
+    let batch = sample_batch(1);
+    for _ in 0..640 {
+        writer.write(&batch).await.unwrap();
+    }
+    let proof = writer.pre_commit(Epoch::INITIAL).await.unwrap();
+    assert_eq!(proof["parts"].as_array().unwrap().len(), 640);
+    let bytes = serde_json::to_vec(&proof).unwrap().len();
+    assert!(bytes <= 65_536, "precommit needs {bytes} bytes");
+    writer.commit(Epoch::INITIAL, &proof).await.unwrap();
+    writer.commit(Epoch::INITIAL, &proof).await.unwrap();
+}
