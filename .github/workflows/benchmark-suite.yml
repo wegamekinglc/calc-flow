@@ -814,11 +814,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  jetstream-source:
-    name: Managed JetStream source
+  batch-s3:
+    name: Version-pinned S3 Parquet projection
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: target/batch-s3-build
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -826,71 +830,100 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-      - name: Download and verify isolated NATS service and CLI
+      - name: Prepare locked observer and verified S3 service
         shell: bash
         run: |
-          mkdir -p target/benchmark-results/jetstream-source
-          curl --fail --location --retry 3 --max-time 30 \
-            https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-linux-amd64.tar.gz \
-            --output target/nats-server-v2.15.3-linux-amd64.tar.gz
-          curl --fail --location --retry 3 --max-time 30 \
-            https://github.com/nats-io/natscli/releases/download/v0.5.2/nats-0.5.2-linux-amd64.zip \
-            --output target/nats-0.5.2-linux-amd64.zip
-          sha256sum -c <<'SHA256'
-          32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797  target/nats-server-v2.15.3-linux-amd64.tar.gz
-          9dddf92072bba154c11a08165718fb6ee42af1f25ce4f1bb284d2fc141abcff2  target/nats-0.5.2-linux-amd64.zip
-          SHA256
-          tar -xzf target/nats-server-v2.15.3-linux-amd64.tar.gz -C target nats-server-v2.15.3-linux-amd64/nats-server
-          python -m zipfile -e target/nats-0.5.2-linux-amd64.zip target
-          chmod +x target/nats-0.5.2-linux-amd64/nats
-      - name: Build optimized JetStream worker and broker tests
+          mkdir -p target/s3-service/data target/s3-benchmark
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          curl -fsSL --max-time 180 \
+            https://github.com/rustfs/rustfs/releases/download/1.0.0/rustfs-linux-x86_64-gnu-v1.0.0.zip \
+            -o target/s3-service/rustfs.zip
+          printf '%s\n' '2d5059501745682664c3d345b22274b66079c952fbec7e1ce66980ef4515cd42  target/s3-service/rustfs.zip' \
+            | sha256sum --check
+          python - <<'PYTHON'
+          from pathlib import Path
+          from shutil import copyfileobj
+          from zipfile import ZipFile
+
+          directory = Path("target/s3-service")
+          with ZipFile(directory / "rustfs.zip") as archive:
+              (member,) = (name for name in archive.namelist() if Path(name).name == "rustfs")
+              executable = directory / "rustfs"
+              with archive.open(member) as source, executable.open("wb") as target:
+                  copyfileobj(source, target)
+              executable.chmod(0o755)
+          PYTHON
+          lscpu --json > target/s3-benchmark/host-cpu.json
+      - name: Build the optimized worker
         shell: bash
-        env:
-          CARGO_TARGET_DIR: target/jetstream-release
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          cargo build --release --locked -p calc-flow-connectors --no-default-features \
-            --features jetstream --example jetstream_source_benchmark \
-            2>&1 | tee target/benchmark-results/jetstream-source/build.log
-          cargo test --release --locked --no-run -p calc-flow-connectors --no-default-features \
-            --features jetstream --test jetstream_connector
-      - name: Verify acknowledgement semantics and measure JetStream collection
+          cargo build --release --locked -p calc-flow-connectors --features s3 \
+            --example batch_s3_benchmark 2>&1 | tee target/s3-benchmark/build.log
+      - name: Check the live versioned service, then measure matched readbacks
         shell: bash
-        env:
-          CALC_FLOW_JETSTREAM_TEST_URL: nats://127.0.0.1:14222
-          CARGO_TARGET_DIR: target/jetstream-release
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          target/nats-server-v2.15.3-linux-amd64/nats-server \
-            -js -a 127.0.0.1 -p 14222 -sd target/jetstream-store \
-            > target/benchmark-results/jetstream-source/server.log 2>&1 &
-          broker_pid=$!
-          trap 'kill "$broker_pid" 2>/dev/null || true; wait "$broker_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..25}; do
-            if timeout 1 bash -c '</dev/tcp/127.0.0.1/14222' 2>/dev/null; then break; fi
-            sleep 0.2
-          done
-          cargo test --release --locked -p calc-flow-connectors --no-default-features \
-            --features jetstream --test jetstream_connector -- --test-threads=1 \
-            2>&1 | tee target/benchmark-results/jetstream-source/broker-tests.log
-          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
-          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.jetstream_source.run \
-            --binary target/jetstream-release/release/examples/jetstream_source_benchmark \
-            --nats target/nats-0.5.2-linux-amd64/nats --server "$CALC_FLOW_JETSTREAM_TEST_URL" \
-            --cpu "$engine" --output target/benchmark-results/jetstream-source/profile \
-            2>&1 | tee target/benchmark-results/jetstream-source/run.log
-          cat target/benchmark-results/jetstream-source/run.log >> "$GITHUB_STEP_SUMMARY"
-      - name: Retain JetStream observations with source provenance
+          export S3_TEST_ENDPOINT=http://127.0.0.1:19354
+          export S3_TEST_ACCESS_KEY_ID="$(python -c 'import secrets; print(secrets.token_hex(12))')"
+          export S3_TEST_SECRET_ACCESS_KEY="$(python -c 'import secrets; print(secrets.token_hex(20))')"
+          (
+            cd target/s3-service
+            RUSTFS_ACCESS_KEY="$S3_TEST_ACCESS_KEY_ID" RUSTFS_SECRET_KEY="$S3_TEST_SECRET_ACCESS_KEY" \
+              RUSTFS_CONSOLE_ENABLE=false exec ./rustfs server \
+              --address 127.0.0.1:19354 ./data
+          ) > target/s3-service/server.log 2>&1 &
+          service_pid=$!
+          cleanup() {
+            kill "$service_pid" 2>/dev/null || true
+            wait "$service_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused --max-time 20 \
+            "$S3_TEST_ENDPOINT/health" > /dev/null
+          benchmark_python=target/benchmark-venv/bin/python
+          "$benchmark_python" -m benchmarks.connectors.batch_s3.fixture --output target/s3-tests
+          CALC_FLOW_S3_TEST_FIXTURE="$PWD/target/s3-tests/fixture.json" \
+            cargo test --release --locked -p calc-flow-connectors --features s3 \
+              --test finite_s3 2>&1 | tee target/s3-benchmark/live-tests.log
+          read -r worker_cpu observer_cpu < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.batch_s3.run \
+            --binary target/batch-s3-build/release/examples/batch_s3_benchmark \
+            --service target/s3-service/rustfs --cpu "$worker_cpu" \
+            --output target/s3-benchmark/profile 2>&1 | tee target/s3-benchmark/run.log
+      - name: Summarize matched S3 observations
+        run: |
+          python - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/s3-benchmark/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("S3 profile is incomplete")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Version-pinned S3 Parquet projection\n\n")
+              summary.write("| Arm | Verified drain | S3 response bytes | Peak RSS |\n")
+              summary.write("|-----|----------------|-------------------|----------|\n")
+              for arm, medians in result["summary"]["medians"].items():
+                  drain = medians["verified_drain_seconds"] * 1000
+                  s3 = medians["s3_response_bytes"]
+                  rss = medians["worker_peak_rss_bytes"] / 2**20
+                  summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {rss:.2f} MiB |\n")
+          PYTHON
+      - name: Retain raw S3 benchmark evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: benchmark-jetstream-source-${{ github.run_id }}-${{ github.run_attempt }}
-          path: target/benchmark-results/jetstream-source
+          name: benchmark-batch-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/s3-benchmark/**/*.json
+            target/s3-benchmark/**/*.csv
+            target/s3-benchmark/**/*.log
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 30
 
   batch-parquet:
     name: Batch ${{ matrix.input_format }} connector (${{ matrix.profile }})
@@ -1405,3 +1438,81 @@ jobs:
             target/postgres-batch-benchmark/**/*.csv
           if-no-files-found: error
           retention-days: 30
+
+  jetstream-source:
+    name: Managed JetStream source
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Download and verify isolated NATS service and CLI
+        shell: bash
+        run: |
+          mkdir -p target/benchmark-results/jetstream-source
+          curl --fail --location --retry 3 --max-time 30 \
+            https://github.com/nats-io/nats-server/releases/download/v2.15.3/nats-server-v2.15.3-linux-amd64.tar.gz \
+            --output target/nats-server-v2.15.3-linux-amd64.tar.gz
+          curl --fail --location --retry 3 --max-time 30 \
+            https://github.com/nats-io/natscli/releases/download/v0.5.2/nats-0.5.2-linux-amd64.zip \
+            --output target/nats-0.5.2-linux-amd64.zip
+          sha256sum -c <<'SHA256'
+          32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797  target/nats-server-v2.15.3-linux-amd64.tar.gz
+          9dddf92072bba154c11a08165718fb6ee42af1f25ce4f1bb284d2fc141abcff2  target/nats-0.5.2-linux-amd64.zip
+          SHA256
+          tar -xzf target/nats-server-v2.15.3-linux-amd64.tar.gz -C target nats-server-v2.15.3-linux-amd64/nats-server
+          python -m zipfile -e target/nats-0.5.2-linux-amd64.zip target
+          chmod +x target/nats-0.5.2-linux-amd64/nats
+      - name: Build optimized JetStream worker and broker tests
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/jetstream-release
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features jetstream --example jetstream_source_benchmark \
+            2>&1 | tee target/benchmark-results/jetstream-source/build.log
+          cargo test --release --locked --no-run -p calc-flow-connectors --no-default-features \
+            --features jetstream --test jetstream_connector
+      - name: Verify acknowledgement semantics and measure JetStream collection
+        shell: bash
+        env:
+          CALC_FLOW_JETSTREAM_TEST_URL: nats://127.0.0.1:14222
+          CARGO_TARGET_DIR: target/jetstream-release
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          target/nats-server-v2.15.3-linux-amd64/nats-server \
+            -js -a 127.0.0.1 -p 14222 -sd target/jetstream-store \
+            > target/benchmark-results/jetstream-source/server.log 2>&1 &
+          broker_pid=$!
+          trap 'kill "$broker_pid" 2>/dev/null || true; wait "$broker_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..25}; do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/14222' 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          cargo test --release --locked -p calc-flow-connectors --no-default-features \
+            --features jetstream --test jetstream_connector -- --test-threads=1 \
+            2>&1 | tee target/benchmark-results/jetstream-source/broker-tests.log
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.jetstream_source.run \
+            --binary target/jetstream-release/release/examples/jetstream_source_benchmark \
+            --nats target/nats-0.5.2-linux-amd64/nats --server "$CALC_FLOW_JETSTREAM_TEST_URL" \
+            --cpu "$engine" --output target/benchmark-results/jetstream-source/profile \
+            2>&1 | tee target/benchmark-results/jetstream-source/run.log
+          cat target/benchmark-results/jetstream-source/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain JetStream observations with source provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-jetstream-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/jetstream-source
+          if-no-files-found: error
+          retention-days: 90

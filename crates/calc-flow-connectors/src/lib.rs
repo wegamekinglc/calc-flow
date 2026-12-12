@@ -68,6 +68,8 @@ mod batch_ipc;
 mod batch_ndjson;
 #[cfg(feature = "file")]
 mod batch_parquet;
+#[cfg(feature = "s3")]
+mod batch_s3;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 #[cfg(feature = "clickhouse")]
@@ -365,12 +367,27 @@ pub fn register_format_codecs(registry: &mut ConnectorRegistry) -> Result<()> {
 /// Registers the built-in file connectors and their format codecs into
 /// one trusted registry (feature `file`).
 ///
+/// With the `s3` feature, this also registers a finite S3 Parquet source.
+/// An occupied S3 source slot fails before the file and format registrations.
+///
 /// # Errors
 ///
 /// Returns the registry conflict error when a connector slot or format
 /// identity is already occupied.
 #[cfg(feature = "file")]
 pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> {
+    #[cfg(feature = "s3")]
+    batch_s3::preflight_registration(registry)?;
+    register_file_stream(registry)?;
+    registry.register_finite_source(Arc::new(batch_file::FileBatchSourceFactory::new()))?;
+    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))?;
+    #[cfg(feature = "s3")]
+    registry.register_finite_source(Arc::new(batch_s3::S3ParquetSourceFactory::new()))?;
+    Ok(())
+}
+
+#[cfg(feature = "file")]
+fn register_file_stream(registry: &mut ConnectorRegistry) -> Result<()> {
     register_format_codecs(registry)?;
     registry.register_format(FormatDescriptor {
         identity: FormatIdentity::new(parquet::IDENTITY, parquet::IDENTITY_VERSION)?,
@@ -384,9 +401,7 @@ pub fn register_file_connectors(registry: &mut ConnectorRegistry) -> Result<()> 
             Arc::new(FileSourceFactory::new()),
             Arc::new(FileSinkFactory::new()),
         ),
-    )?;
-    registry.register_finite_source(Arc::new(batch_file::FileBatchSourceFactory::new()))?;
-    registry.register_finite_sink(Arc::new(batch_parquet::ParquetSinkFactory::new()))
+    )
 }
 
 /// Resolves the file source factory through one captured snapshot.

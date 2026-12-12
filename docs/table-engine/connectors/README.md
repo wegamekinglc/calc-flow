@@ -20,10 +20,14 @@ limits.
 | [HTTP](http.md)                    | `connector-http`           | [20_http_source.py](../../../examples/20_http_source.py)                     | Source-only connector                                                   |
 | [WebSocket](websocket.md)          | `connector-websocket`      | [21_websocket_source.py](../../../examples/21_websocket_source.py)           | Source-only connector                                                   |
 
-The standalone Python examples
-build an order-total pipeline with Python expressions, exports it to a
-stream project, and connects native transports to that graph. All examples
-filter out nonpositive quantities and project `id` and `total`.
+For finite queries from a single pinned object version, see the
+[S3 Parquet batch source](s3.md). It uses the optional `connector-s3`
+Python build feature and accepts a data-only project binding.
+
+The standalone Python examples build an order-total pipeline with Python
+expressions, export it to a stream project, and connect native transports to
+that graph. All examples filter out nonpositive quantities and project `id`
+and `total`.
 
 The source programs read two sample orders, calculate totals,
 write Parquet, then read the committed output and check `[20.0, 60.0]` in ID

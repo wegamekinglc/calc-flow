@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Add optional finite [S3 Parquet reads](docs/table-engine/connectors/s3.md)
+  pinned to an immutable object version. The native reader projects columns
+  through bounded byte ranges and supports data-only batch projects from
+  Python with the `connector-s3` build feature.
+
 - 2026-12-12: Add finite PostgreSQL collection through a native repeatable-read
   cursor with projected columns and bounded fetches.
 
