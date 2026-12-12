@@ -42,6 +42,12 @@ On this page:
 - [Local reproduction](#local-reproduction)
 - [Performance-plan diagnostics](#performance-plan-diagnostics)
 
+The scheduled MySQL bounded binlog profile runs a standalone TLS probe for
+raw transaction admission. The isolated fixture verifies both a permitted
+Zstandard frame and an oversized advertised decoded payload against SQL and
+the existing binlog driver before recording absolute latency.
+See [the bounded MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md).
+
 ## Feature measurement scope
 
 The complete inventory below belongs to scheduled or explicitly requested broad
@@ -80,6 +86,13 @@ matrix includes overhead, small, standard and nightly scales.
 The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
+
+The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
+case runs in a separate job on the same twice-daily schedule against a pinned
+loopback S3 service. It validates overwrite and deletion semantics before
+measuring. An external HTTP observer records version IDs, byte ranges, and
+response sizes. PyArrow checks each projected result against the original
+object fixture.
 
 The 10M-row engine and Rust shards each have a 360-minute job budget. Other
 measurement shards have 180 minutes. These budgets include dependency setup,
@@ -213,11 +226,14 @@ be handed to unittest discovery. The preparation inventory also accounts for
 the Rust release workflow's existing verifier tests. Neither check is waived
 to make a failed preparation job pass.
 
-The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
-case runs in a separate daily job against a pinned loopback S3 service. It
-validates overwrite and deletion semantics before measuring. An external
-HTTP observer records version IDs, byte ranges, and response sizes, and
-PyArrow checks each projected result against the original object fixture.
+
+The [Parquet row-group replay benchmark](../benchmarks/connectors/parquet_replay/README.md)
+runs on a separate Linux runner on the same schedule. Two optimized workers
+use the same source and saved cursor. The control reads through the prefix;
+the candidate seeks to the saved row group and offset. Independent PyArrow
+readback checks every ordered suffix row in each timed process. The job
+retains paired observations and provenance without changing the consolidated
+regression gate.
 
 ## Inputs, correctness and timing boundaries
 

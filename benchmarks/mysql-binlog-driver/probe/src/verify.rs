@@ -121,7 +121,7 @@ async fn replay_later_transaction(
         .query_drop("INSERT INTO calc_flow_binlog_driver_probe VALUES (7, 'later')")
         .await?;
     let mut reader = stream(opts, committed).await?;
-    let later = timeout(OPERATION_LIMIT, collect_commit(&mut reader)).await??;
+    let later = timeout(OPERATION_LIMIT, collect_commit(&mut reader, TABLE)).await??;
     let server_cut = cut(writer).await?;
     verify_later_commit(&later, committed, &server_cut)?;
     Ok((reader, server_cut, later.rows.len()))

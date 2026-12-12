@@ -252,3 +252,128 @@ async fn file_cursor_sequence_exhaustion_returns_error() {
     }
     live.close().await.unwrap();
 }
+
+fn write_row_groups(path: &Path, first: i64, count: i64) {
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(first..first + count))],
+    )
+    .unwrap();
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(5))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        schema,
+        Some(properties),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+fn row_group_replay(path: &Path) -> FileSource {
+    let options = BTreeMap::from([
+        ("path".into(), json!(path)),
+        ("format".into(), json!("parquet")),
+        ("parquet_row_group_replay".into(), json!(true)),
+        ("max_batch_rows".into(), json!(2)),
+    ]);
+    FileSource::from_options(&options).unwrap()
+}
+
+#[tokio::test]
+async fn parquet_group_cursor_restores_identical_batches_from_inside_a_group() {
+    let directory = tempfile::tempdir().unwrap();
+    write_row_groups(&directory.path().join("00.parquet"), 0, 10);
+    write_row_groups(&directory.path().join("01.parquet"), 10, 3);
+    let mut live = row_group_replay(directory.path());
+    live.open(None).await.unwrap();
+    let (first, cut) = data(&mut live).await;
+    assert_eq!(first.num_rows(), 2);
+    assert_eq!(cut.payload()["row"], json!(2));
+    assert_eq!(cut.payload()["row_group"], json!(0));
+    assert_eq!(cut.payload()["row_in_group"], json!(2));
+
+    let mut restored = row_group_replay(directory.path());
+    restored.open(Some(cut)).await.unwrap();
+    for _ in 0..6 {
+        let (expected, position) = data(&mut live).await;
+        let (batch, cursor) = data(&mut restored).await;
+        assert_batch(&batch, &expected);
+        assert_eq!(cursor, position);
+    }
+    assert!(live.next().await.unwrap().is_none());
+    assert!(restored.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn parquet_group_cursor_rejects_a_changed_snapshot_or_legacy_cursor_at_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("00.parquet");
+    write_row_groups(&file, 0, 2);
+
+    let mut legacy = source(&file, "parquet");
+    legacy.open(None).await.unwrap();
+    let (_, legacy_cut) = data(&mut legacy).await;
+    let mut replay = row_group_replay(&file);
+    let migration = replay.open(Some(legacy_cut)).await.unwrap_err();
+    assert!(migration.to_string().contains("legacy Parquet cursor"));
+
+    replay.open(None).await.unwrap();
+    let (_, cut) = data(&mut replay).await;
+    replay.close().await.unwrap();
+    write_row_groups(&file, 100, 2);
+    let mismatch = replay.open(Some(cut)).await.unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("Parquet input snapshot changed")
+    );
+}
+
+#[tokio::test]
+async fn parquet_group_replay_rejects_modified_cursor_and_enforces_byte_limits() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("00.parquet");
+    write_row_groups(&file, 0, 10);
+    let mut replay = row_group_replay(&file);
+    replay.open(None).await.unwrap();
+    let (_, cut) = data(&mut replay).await;
+
+    let mut payload = cut.payload().clone();
+    payload.insert("row_in_group".into(), json!(3));
+    let invalid = Cursor::unbound(cut.order().to_vec(), payload).unwrap();
+    let error = replay.open(Some(invalid)).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid Parquet row-group cursor coordinates")
+    );
+
+    let config = |field: &str, bound: u64| {
+        let options = BTreeMap::from([
+            ("path".into(), json!(file)),
+            ("format".into(), json!("parquet")),
+            ("parquet_row_group_replay".into(), json!(true)),
+            (field.into(), json!(bound)),
+        ]);
+        FileSourceConfig::from_options(&options).unwrap()
+    };
+    let mut small_file =
+        FileSource::new_with_parquet_row_group_replay(config("max_file_bytes", 4)).unwrap();
+    let error = small_file.open(None).await.unwrap_err();
+    assert!(error.to_string().contains("byte file ceiling"));
+    let mut small_batch =
+        FileSource::new_with_parquet_row_group_replay(config("max_batch_bytes", 8)).unwrap();
+    small_batch.open(None).await.unwrap();
+    let error = small_batch.next().await.unwrap_err();
+    assert!(error.to_string().contains("exceed the 8 byte limit"));
+}
