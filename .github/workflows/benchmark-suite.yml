@@ -122,8 +122,18 @@ jobs:
           scripts.test_write_criterion_provenance
 
   kafka-ready:
-    name: Kafka ready-message batching
+    name: Kafka source (${{ matrix.profile }})
     needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: paired
+            partitions: 2
+          - profile: ordinary
+            partitions: 2
+          - profile: single
+            partitions: 1
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -143,6 +153,7 @@ jobs:
         shell: bash
         env:
           KAFKA_BENCH_CONTAINER: ${{ job.services.kafka.id }}
+          KAFKA_BENCH_PARTITIONS: ${{ matrix.partitions }}
         run: |
           mkdir -p target/kafka-ready-benchmark
           timeout 2m sudo apt-get update -q -o Acquire::Retries=3
@@ -151,7 +162,7 @@ jobs:
           for retry in {1..15}; do
             if timeout 10s docker exec "$KAFKA_BENCH_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
               --bootstrap-server localhost:9092 --create --if-not-exists \
-              --topic "$KAFKA_BENCH_TOPIC" --partitions 2 --replication-factor 1; then
+              --topic "$KAFKA_BENCH_TOPIC" --partitions "$KAFKA_BENCH_PARTITIONS" --replication-factor 1; then
               printf 'KAFKA_BENCH_TOPIC=%s\n' "$KAFKA_BENCH_TOPIC" >> "$GITHUB_ENV"
               exit 0
             fi
@@ -168,20 +179,23 @@ jobs:
           cargo build --release --locked -p calc-flow-connectors --features kafka \
             --example kafka_ready_benchmark \
             2>&1 | tee target/kafka-ready-benchmark/build.log
-      - name: Compare ready batches with independent Kafka readback
+      - name: Measure native delivery with independent Kafka readback
         shell: bash
+        env:
+          KAFKA_BENCH_PROFILE: ${{ matrix.profile }}
         run: |
           read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
           taskset -c "$observer" python -m benchmarks.connectors.kafka_ready.run \
             --binary target/kafka-ready-build/release/examples/kafka_ready_benchmark \
             --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_BENCH_TOPIC" \
-            --cpu "$engine" --output target/kafka-ready-benchmark/profile \
+            --cpu "$engine" --profile "$KAFKA_BENCH_PROFILE" \
+            --output target/kafka-ready-benchmark/profile \
             2>&1 | tee target/kafka-ready-benchmark/run.log
       - name: Retain raw Kafka ready-message measurements
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: benchmark-kafka-ready-${{ github.run_id }}-${{ github.run_attempt }}
+          name: benchmark-kafka-ready-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/kafka-ready-benchmark/**/*.json
             target/kafka-ready-benchmark/**/*.log
@@ -726,6 +740,108 @@ jobs:
             target/connector-benchmark/**/*.json
             target/connector-benchmark/**/*.log
             target/connector-benchmark/**/*.csv
+          if-no-files-found: error
+          retention-days: 30
+
+  batch-clickhouse:
+    name: Finite native ClickHouse snapshot collection
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      clickhouse:
+        image: mirror.gcr.io/clickhouse/clickhouse-server:24.12
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the locked observer
+        run: |
+          mkdir -p target/batch-clickhouse-benchmark
+          uv venv target/batch-clickhouse-venv
+          uv pip sync --python target/batch-clickhouse-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/batch-clickhouse-benchmark/host-cpu.json
+      - name: Build the optimized finite worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/batch-clickhouse-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --locked --release -p calc-flow-connectors --features clickhouse \
+            --example batch_clickhouse_benchmark \
+            2>&1 | tee target/batch-clickhouse-benchmark/build.log
+      - name: Measure complete snapshot collection with independent row verification
+        shell: bash
+        env:
+          CLICKHOUSE_SERVICE: ${{ job.services.clickhouse.id }}
+        run: |
+          read -r engine observer service <<< "$(python - <<'PY'
+          import os
+          engine, observer, *remaining = sorted(os.sched_getaffinity(0))
+          print(engine, observer, ",".join(map(str, remaining)))
+          PY
+          )"
+          if [ -n "$service" ]; then
+            docker update --cpuset-cpus "$service" "$CLICKHOUSE_SERVICE"
+          fi
+          taskset -c "$observer" target/batch-clickhouse-venv/bin/python \
+            -m benchmarks.connectors.batch_clickhouse.run \
+            --binary target/batch-clickhouse-build/release/examples/batch_clickhouse_benchmark \
+            --service-port 8123 --engine-cpu "$engine" \
+            --output target/batch-clickhouse-benchmark/profile \
+            2>&1 | tee target/batch-clickhouse-benchmark/run.log
+      - name: Summarize the verified samples
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(
+              Path("target/batch-clickhouse-benchmark/profile/results.json").read_text()
+          )
+          if result["status"] != "complete":
+              raise ValueError("finite ClickHouse profile did not complete")
+          row = result["medians"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("## Finite ClickHouse collection\n\n")
+              output.write("| Native collect | Verified drain | Worker CPU | Peak RSS |\n")
+              output.write("|----------------|----------------|------------|----------|\n")
+              collect_ms = row["collect_seconds"] * 1000
+              drain_ms = row["verified_drain_seconds"] * 1000
+              cpu_ms = row["engine_cpu_seconds"] * 1000
+              rss_mib = row["engine_peak_rss_bytes"] / 2**20
+              output.write(
+                  f"| {collect_ms:.2f} ms | {drain_ms:.2f} ms | {cpu_ms:.2f} ms | {rss_mib:.2f} MiB |\n"
+              )
+          PY
+      - name: Retain finite ClickHouse observations and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-batch-clickhouse-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/batch-clickhouse-benchmark/**/*.json
+            target/batch-clickhouse-benchmark/**/*.csv
+            target/batch-clickhouse-benchmark/**/*.log
           if-no-files-found: error
           retention-days: 30
 

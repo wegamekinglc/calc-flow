@@ -9,10 +9,10 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
-- 2026-12-12: Read exact JSON values from a durable JetStream pull consumer
-  and acknowledge the broker after a managed checkpoint. Rust and
-  connector-enabled Python can bind the native source in a stream project.
-  See [JetStream source](docs/table-engine/connectors/jetstream.md).
+- 2026-12-12: Collect finite ClickHouse sources from compiled batch projects.
+  The Rust reader captures an upper composite key and pages through a bounded,
+  exact Arrow schema on ordinary append tables. See
+  [finite ClickHouse collection](docs/table-engine/connectors/clickhouse.md#finite-batch-collection).
 
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
@@ -26,6 +26,11 @@ measurements. Use the current guides for supported behavior.
 
 - 2026-12-12: Add opt-in multi-row prepared inserts to the ordinary PostgreSQL
   append sink. Each write still commits in one transaction.
+
+- 2026-12-12: Read exact JSON values from a durable JetStream pull consumer
+  and acknowledge the broker after a managed checkpoint. Rust and
+  connector-enabled Python can bind the native source in a stream project.
+  See [JetStream source](docs/table-engine/connectors/jetstream.md).
 
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the
