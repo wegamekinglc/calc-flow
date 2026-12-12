@@ -219,6 +219,15 @@ be handed to unittest discovery. The preparation inventory also accounts for
 the Rust release workflow's existing verifier tests. Neither check is waived
 to make a failed preparation job pass.
 
+
+The [Parquet row-group replay benchmark](../benchmarks/connectors/parquet_replay/README.md)
+runs on a separate Linux runner on the same schedule. Two optimized workers
+use the same source and saved cursor. The control reads through the prefix;
+the candidate seeks to the saved row group and offset. Independent PyArrow
+readback checks every ordered suffix row in each timed process. The job
+retains paired observations and provenance without changing the consolidated
+regression gate.
+
 ## Inputs, correctness and timing boundaries
 
 Engine comparisons use identical Arrow input bytes within Python 3.13; the
