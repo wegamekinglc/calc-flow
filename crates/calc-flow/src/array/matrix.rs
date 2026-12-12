@@ -177,6 +177,13 @@ fn empty_product<T: Numeric>(plan: Product, check: Check<'_>) -> Result<NativeAr
     T::wrap(values, vec![plan.rows, plan.columns], None)
 }
 
+#[inline]
+fn add_scaled<T: Numeric + From<R>, R: Copy>(totals: &mut [T], factor: T, values: &[R]) {
+    for (total, &element) in totals.iter_mut().zip(values) {
+        *total = *total + factor * T::from(element);
+    }
+}
+
 fn product<T, L: Copy, R: Copy>(
     left: &[L],
     right: &[R],
@@ -205,11 +212,11 @@ where
                     remaining = control::CHECK_INTERVAL;
                 }
                 remaining -= width;
-                let factor = T::from(value);
-                for (total, &element) in values[offset..].iter_mut().zip(&rhs[start..start + width])
-                {
-                    *total = *total + factor * T::from(element);
-                }
+                add_scaled(
+                    &mut values[offset..],
+                    T::from(value),
+                    &rhs[start..start + width],
+                );
             }
         }
     }

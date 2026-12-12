@@ -474,17 +474,21 @@ impl RowsHistory {
         }
     }
 
+    // A growing history has not wrapped. A full ring keeps its
+    // capacity, so both cases can preserve physical indices.
+    fn shared_pages(&self, capacity: usize) -> Option<&[Page]> {
+        match &self.values {
+            Slots::Pages {
+                pages,
+                capacity: old,
+            } if self.start == 0 || *old == capacity => Some(pages),
+            _ => None,
+        }
+    }
+
     fn copy_from(&mut self, source: &Self, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-        let old_capacity = source.values.len();
         if let Slots::Pages { pages, capacity } = &mut self.values {
-            // A growing history has not wrapped. A full ring keeps its
-            // capacity, so both cases can preserve physical indices.
-            let shared = match &source.values {
-                Slots::Pages { pages, .. } if source.start == 0 || old_capacity == *capacity => {
-                    Some(pages.as_slice())
-                }
-                _ => None,
-            };
+            let shared = source.shared_pages(*capacity);
             initialize_pages(pages, *capacity, shared, check)?;
             if shared.is_some() {
                 self.start = source.start;
