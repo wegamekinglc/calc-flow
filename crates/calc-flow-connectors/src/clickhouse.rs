@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::options::{positive_option, required_string, u64_option};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
@@ -150,8 +150,11 @@ impl ChReadFormat {
         }
     }
 
-    fn query_suffix(self) -> &'static str {
+    fn query_suffix(self, quote_decimals: bool) -> &'static str {
         match self {
+            Self::JsonEachRow if quote_decimals => {
+                "SETTINGS output_format_json_quote_decimals = 1 FORMAT JSONEachRow"
+            }
             Self::JsonEachRow => "FORMAT JSONEachRow",
             Self::ArrowStream => {
                 "SETTINGS output_format_arrow_compression_method = 'none', \
@@ -533,10 +536,10 @@ impl ClickHouseSource {
     }
 
     async fn query_upper_bound(&self, url: &str) -> Result<Option<(String, String)>> {
+        let format = ChReadFormat::JsonEachRow.query_suffix(self.has_decimal_cursor());
         let sql = format!(
-            "SELECT snapshot_source.{} AS cursor, snapshot_source.{} AS tie_breaker \
-             FROM {} AS snapshot_source \
-             ORDER BY snapshot_source.{} DESC, snapshot_source.{} DESC LIMIT 1 FORMAT JSONEachRow",
+            "SELECT src.{} AS cursor, src.{} AS tie_breaker FROM {} AS src \
+             ORDER BY src.{} DESC, src.{} DESC LIMIT 1 {format}",
             self.config.cursor_column,
             self.config.tie_breaker_column,
             self.config.table,
@@ -546,10 +549,8 @@ impl ClickHouseSource {
         self.query_rows(url, &sql, &[]).await?.first().map_or_else(
             || Ok(None),
             |row| {
-                Ok(Some((
-                    required_json_cursor(row.get("cursor"), "upper cursor")?,
-                    required_json_cursor(row.get("tie_breaker"), "upper tie-breaker")?,
-                )))
+                self.cursor_pair_from_json(row, "cursor", "tie_breaker")
+                    .map(Some)
             },
         )
     }
@@ -617,6 +618,25 @@ impl ClickHouseSource {
         Ok(bytes)
     }
 
+    fn decimal_columns(&self) -> impl Iterator<Item = (&str, u8, i8)> {
+        let fields = match &self.capabilities.schema {
+            SourceSchema::Exact(schema) => schema.fields().as_ref(),
+            SourceSchema::DynamicOrUnknown => &[],
+        };
+        fields.iter().filter_map(|field| {
+            if let DataType::Decimal128(precision, scale) = *field.data_type() {
+                Some((field.name().as_str(), precision, scale))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn has_decimal_cursor(&self) -> bool {
+        is_decimal_type(self.cursor_type.as_deref())
+            || is_decimal_type(self.tie_breaker_type.as_deref())
+    }
+
     fn build_query(&self, max_rows: u64) -> Result<(String, Vec<(String, String)>)> {
         let selection = self
             .config
@@ -665,7 +685,8 @@ impl ClickHouseSource {
             " ORDER BY {}, {} LIMIT {max_rows} {}",
             self.config.cursor_column,
             self.config.tie_breaker_column,
-            self.read_format.query_suffix(),
+            self.read_format
+                .query_suffix(self.has_decimal_cursor() || self.decimal_columns().next().is_some()),
         );
         Ok((sql, params))
     }
@@ -689,7 +710,9 @@ impl ClickHouseSource {
         let (sql, params) = self.build_query(self.config.max_batch_rows)?;
         match self.read_format {
             ChReadFormat::JsonEachRow => {
-                self.decode_json_page(&self.query_rows(url, &sql, &params).await?)
+                let rows = self.query_rows(url, &sql, &params).await?;
+                self.validate_json_decimals(&rows)?;
+                self.decode_json_page(&rows)
             }
             ChReadFormat::ArrowStream => self.fetch_arrow_page(url, &sql, &params).await,
         }
@@ -699,7 +722,11 @@ impl ClickHouseSource {
         let Some(last) = rows.last() else {
             return Ok(None);
         };
-        let cursor = self.json_cursor(last)?;
+        let cursor = self.cursor_pair_from_json(
+            last,
+            &self.config.cursor_column,
+            &self.config.tie_breaker_column,
+        )?;
         let json = rows
             .iter()
             .map(serde_json::to_string)
@@ -716,6 +743,22 @@ impl ClickHouseSource {
             records: decoded.table_payload()?.batches().to_vec(),
             cursor,
         }))
+    }
+
+    fn validate_json_decimals(&self, rows: &[Value]) -> Result<()> {
+        for (name, precision, scale) in self.decimal_columns() {
+            if rows.iter().any(|row| match row.get(name) {
+                Some(Value::Null) => false,
+                Some(Value::String(value)) => !decimal_text_fits(value, precision, scale),
+                _ => true,
+            }) {
+                return Err(fail(
+                    "read",
+                    &format!("ClickHouse column {name:?} is not an exact quoted decimal"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn fetch_arrow_page(
@@ -817,13 +860,15 @@ impl ClickHouseSource {
         Ok(batch)
     }
 
-    fn json_cursor(&self, row: &Value) -> Result<(String, String)> {
+    fn cursor_pair_from_json(
+        &self,
+        row: &Value,
+        cursor: &str,
+        tie: &str,
+    ) -> Result<(String, String)> {
         Ok((
-            required_json_cursor(row.get(self.config.cursor_column.as_str()), "cursor column")?,
-            required_json_cursor(
-                row.get(self.config.tie_breaker_column.as_str()),
-                "tie-breaker column",
-            )?,
+            checked_json_cursor(row.get(cursor), cursor, self.cursor_type.as_deref())?,
+            checked_json_cursor(row.get(tie), tie, self.tie_breaker_type.as_deref())?,
         ))
     }
 
@@ -845,6 +890,41 @@ impl ClickHouseSource {
         }
         Cursor::unbound(page.to_be_bytes().to_vec(), payload)
     }
+}
+
+fn decimal_text_fits(value: &str, precision: u8, scale: i8) -> bool {
+    let Ok(scale) = usize::try_from(scale) else {
+        return false;
+    };
+    let text = value.strip_prefix('-').unwrap_or(value);
+    let (integer, fraction) = match text.split_once('.') {
+        Some((_, "")) => return false,
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    !integer.is_empty()
+        && integer.bytes().all(|byte| byte.is_ascii_digit())
+        && fraction.bytes().all(|byte| byte.is_ascii_digit())
+        && integer.trim_start_matches('0').len() <= usize::from(precision) - scale
+        && fraction.len() <= scale
+}
+
+fn is_decimal_type(data_type: Option<&str>) -> bool {
+    data_type.is_some_and(|data_type| data_type.starts_with("Decimal"))
+}
+
+fn checked_json_cursor(
+    value: Option<&Value>,
+    field: &str,
+    data_type: Option<&str>,
+) -> Result<String> {
+    if is_decimal_type(data_type) && !matches!(value, Some(Value::String(_))) {
+        return Err(fail(
+            "cursor",
+            &format!("decimal cursor {field:?} is not quoted"),
+        ));
+    }
+    required_json_cursor(value, field)
 }
 
 /// Extracts a plain string from a JSON value without JSON quoting.
@@ -1283,14 +1363,15 @@ mod tests {
     fn snapshot_cursor_persists_bound_and_uses_monotonic_page_order() {
         let mut source = ClickHouseSource::new(config()).unwrap();
         source.upper_bound = Some(("2026-01-02".into(), "9".into()));
-        let values = source
-            .json_cursor(&serde_json::json!({
+        let page = source
+            .decode_json_page(&[serde_json::json!({
                 "updated_at": "2026-01-01",
                 "id": 7,
                 "label": "event"
-            }))
+            })])
+            .unwrap()
             .unwrap();
-        let cursor = source.make_cursor(&values, 1).unwrap();
+        let cursor = source.make_cursor(&page.cursor, 1).unwrap();
         assert_eq!(cursor.order(), 1_u64.to_be_bytes());
         assert_eq!(
             cursor.payload()["upper_tie_breaker"],

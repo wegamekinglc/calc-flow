@@ -18,7 +18,17 @@ impl SecretResolver for LoopbackEndpoint {
     }
 }
 
-fn source_options(format: &str, table: &str) -> Value {
+fn source_options(format: &str, table: &str, with_decimal: bool) -> Value {
+    let mut columns = vec![
+        json!({"name":"seq","data_type":"uint64","nullable":false}),
+        json!({"name":"id","data_type":"uint64","nullable":false}),
+        json!({"name":"quantity","data_type":"int32","nullable":true}),
+        json!({"name":"price","data_type":"float64","nullable":false}),
+        json!({"name":"payload","data_type":"string","nullable":false}),
+    ];
+    if with_decimal {
+        columns.push(json!({"name":"amount","data_type":"decimal128(38, 6)","nullable":true}));
+    }
     json!({
         "mode": "snapshot",
         "read_format": format,
@@ -28,13 +38,7 @@ fn source_options(format: &str, table: &str) -> Value {
         "tie_breaker_unique": true,
         "max_batch_rows": 4096,
         "max_batch_bytes": 16_777_216,
-        "columns": [
-            {"name":"seq","data_type":"uint64","nullable":false},
-            {"name":"id","data_type":"uint64","nullable":false},
-            {"name":"quantity","data_type":"int32","nullable":true},
-            {"name":"price","data_type":"float64","nullable":false},
-            {"name":"payload","data_type":"string","nullable":false}
-        ]
+        "columns": columns
     })
 }
 
@@ -42,15 +46,20 @@ fn source_options(format: &str, table: &str) -> Value {
 async fn main() -> WorkerResult<()> {
     // These arguments select a benchmark format, fixture table, and output path.
     let args = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep: args
-    let [format, table, output] = args.as_slice() else {
-        return Err("expected <read-format> <table> <output-directory>".into());
+    let [format, table, output, profile] = args.as_slice() else {
+        return Err("expected <read-format> <table> <output-directory> <scalar|decimal>".into());
     };
-    run(format, table, Path::new(output)).await
+    let with_decimal = match profile.as_str() {
+        "scalar" => false,
+        "decimal" => true,
+        _ => return Err("expected scalar or decimal profile".into()),
+    };
+    run(format, table, Path::new(output), with_decimal).await
 }
 
-async fn run(format: &str, table: &str, output: &Path) -> WorkerResult<()> {
-    let mut source =
-        ClickHouseSource::from_options(&serde_json::from_value(source_options(format, table))?)?;
+async fn run(format: &str, table: &str, output: &Path, with_decimal: bool) -> WorkerResult<()> {
+    let config = serde_json::from_value(source_options(format, table, with_decimal))?;
+    let mut source = ClickHouseSource::from_options(&config)?;
     let endpoint = LoopbackEndpoint(std::env::var("CALC_FLOW_CLICKHOUSE_ARROW_BENCH_URL")?);
     source.open_with_secrets(None, &endpoint).await?;
     let (rows, pages) = drain(&mut source, &endpoint, output).await?;

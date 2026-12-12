@@ -14,10 +14,30 @@ measurements. Use the current guides for supported behavior.
   columns, and bounds both wire reads and batch memory. See
   [Batch snapshot](docs/table-engine/connectors/mysql.md#batch-snapshot).
 
+- 2026-12-12: Add finite PostgreSQL collection through a native repeatable-read
+  cursor with projected columns and bounded fetches.
+
 - 2026-12-12: Collect finite ClickHouse sources from compiled batch projects.
   The Rust reader captures an upper composite key and pages through a bounded,
   exact Arrow schema on ordinary append tables. See
   [finite ClickHouse collection](docs/table-engine/connectors/clickhouse.md#finite-batch-collection).
+
+- 2026-12-12: Bind local CSV sources to batch programs. The Rust reader keeps
+  complete CSV records together across bounded chunks and converts only the
+  columns used by the query. Collect Arrow tables or publish a Parquet
+  target from the same source. See
+  [Batch CSV](docs/table-engine/connectors/file.md#batch-csv).
+
+- 2026-12-12: Bind newline-delimited JSON files to batch programs. The Rust
+  scanner validates the declared fields in each bounded line and sends only
+  projected values to Arrow conversion. Collect Arrow tables from NDJSON
+  or publish them to Parquet. See
+  [Batch NDJSON](docs/table-engine/connectors/file.md#batch-ndjson).
+
+- 2026-12-12: Bind local Arrow IPC files to batch programs with `io.ipc_source`.
+  The native scanner bounds the footer, record metadata, and complete record
+  bodies, then decodes projected columns from uncompressed batches. See
+  [Batch Arrow IPC](docs/table-engine/connectors/file.md#batch-arrow-ipc).
 
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
@@ -41,6 +61,10 @@ measurements. Use the current guides for supported behavior.
   The Rust source validates exact schemas and bounded IPC frames while
   retaining JSONEachRow by default. See
   [ArrowStream snapshot pages](docs/table-engine/connectors/clickhouse.md#arrowstream-snapshot-pages).
+
+- 2026-12-12: Preserve exact nullable Decimal128 payloads in ClickHouse snapshot
+  ArrowStream and JSONEachRow pages. See the
+  [ClickHouse connector guide](docs/table-engine/connectors/clickhouse.md#arrowstream-snapshot-pages).
 
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the
