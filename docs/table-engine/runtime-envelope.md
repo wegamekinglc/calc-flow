@@ -1124,6 +1124,14 @@ The call counters cover synchronous row kernels and owned entity lanes;
 dedicated indicator workers retain their existing work observations. Fallback
 counters describe actual entity-lane decisions and synchronous bridge fallback.
 
+An otherwise eligible indicator plan can use the typed state table when an
+input column is Boolean. For these plans the managed envelope keeps the
+original indicator version so a runner can resume a prior checkpoint.
+Restoring a row snapshot with retained state keeps the indicator worker and
+its recurrence state for subsequent batches and checkpoints. With no emitted
+rows and no state segments, the operator can still use the typed table. A
+layout 7 snapshot resumes on that table, including rows waiting for a watermark.
+
 Retained history keeps Scalar and Arrow blocks in event order. A shared
 descriptor-cost policy chooses the representation for Rows, Duration, and
 mixed windows; small tails can retain Scalar values without allocating a

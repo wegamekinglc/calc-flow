@@ -1,4 +1,4 @@
-use super::{StateOwner, empty};
+use super::{StateOwner, StreamOperatorContext, empty};
 use crate::operator::rolling::{
     DecodedRollingState, ROLLING_STATE_TABLE_LAYOUT_VERSION, RecordBatch, RollingKernelPlan,
     RollingOperator, RollingSnapshotMetadata, RollingStreamState,
@@ -15,6 +15,7 @@ impl RollingOperator {
     pub(in crate::operator::rolling) fn restore_legacy(
         &mut self,
         snapshot: &OperatorStateSnapshot,
+        context: Option<&StreamOperatorContext<'_>>,
     ) -> Result<()> {
         if empty(snapshot) {
             return StreamOperator::reset(self);
@@ -24,7 +25,7 @@ impl RollingOperator {
                 "Rolling page recovery requires a managed Table checkpoint",
             ));
         }
-        self.restore_legacy_nonempty(snapshot)
+        self.restore_legacy_nonempty(snapshot, context)
     }
 
     pub(crate) fn restore_paged(&mut self, snapshot: &OperatorStateSnapshot) -> Result<()> {
@@ -114,9 +115,16 @@ impl RollingOperator {
         Ok(last)
     }
 
-    fn restore_legacy_nonempty(&mut self, snapshot: &OperatorStateSnapshot) -> Result<()> {
+    fn restore_legacy_nonempty(
+        &mut self,
+        snapshot: &OperatorStateSnapshot,
+        context: Option<&StreamOperatorContext<'_>>,
+    ) -> Result<()> {
         let metadata = state_codec::parse_snapshot_metadata(snapshot)?;
         state_codec::validate_snapshot_metadata(&metadata, &self.compiled, snapshot)?;
+        if self.uses_indicator_envelope() {
+            super::identity(&metadata, context)?;
+        }
         let next_late = crate::operator::late_output::LateOutputSnapshot::restore_sequence(
             self.spec.late_policy,
             metadata.late_output.as_ref(),

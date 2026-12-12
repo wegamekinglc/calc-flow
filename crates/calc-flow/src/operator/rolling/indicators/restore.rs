@@ -6,8 +6,8 @@ use super::{
     resources::{Commit, WorkCredit},
 };
 use crate::operator::rolling::{
-    CompiledRollingSpec, RollingOperator, RollingSnapshotMetadata, RollingStreamState, SchemaRef,
-    StateBudget, StreamOperatorContext,
+    CompiledRollingSpec, ROLLING_STATE_TABLE_LAYOUT_VERSION, RollingOperator,
+    RollingSnapshotMetadata, RollingStreamState, SchemaRef, StateBudget, StreamOperatorContext,
 };
 use crate::{
     CalcFlowError, CancellationToken, OperatorStateSnapshot, Result, StateSegment,
@@ -47,7 +47,57 @@ struct Prepared {
     credit: WorkCredit,
     _guard: OwnedSemaphorePermit,
 }
+fn requires_indicator_worker(snapshot: &OperatorStateSnapshot) -> bool {
+    let version = snapshot
+        .inline_metadata
+        .get("state_layout_version")
+        .and_then(serde_json::Value::as_u64);
+    // Without retained rows or prior emissions there is no recurrence
+    // to migrate. The selected decoder still validates the full snapshot.
+    let empty_rows = snapshot.segments.is_empty()
+        && snapshot
+            .inline_metadata
+            .get("next_output_sequence")
+            .and_then(serde_json::Value::as_u64)
+            == Some(0);
+    !empty_rows && version != Some(u64::from(ROLLING_STATE_TABLE_LAYOUT_VERSION))
+}
+
 impl RollingOperator {
+    // Row checkpoints carry RSI, ATR and MACD recurrences that a table
+    // cannot reconstruct from retained values. Resume them on the worker
+    // that owns that codec. Publish the replacement only after validation.
+    pub(in super::super) fn indicator_restore_target(
+        &self,
+        snapshot: &OperatorStateSnapshot,
+    ) -> Result<Option<Self>> {
+        if !self.uses_indicator_envelope()
+            || !self.compiled.kernel_plan.supports_slab()
+            || empty(snapshot)
+        {
+            return Ok(None);
+        }
+        let worker = requires_indicator_worker(snapshot);
+        if worker == self.indicator_resources.is_some() {
+            return Ok(None);
+        }
+        let schema = self.input_ports[0]
+            .schema()
+            .expect("exact rolling input schema");
+        let mut target = Self::from_compiled(
+            &self.name,
+            Arc::clone(schema),
+            self.spec.clone(),
+            Arc::clone(&self.compiled),
+            worker,
+        )?;
+        target
+            .checkpoint_pending
+            .clone_from(&self.checkpoint_pending);
+        target.set_state_budget(self.state_budget)?;
+        Ok(Some(target))
+    }
+
     pub(in super::super) fn restore_indicators(
         &mut self,
         snapshot: &OperatorStateSnapshot,
