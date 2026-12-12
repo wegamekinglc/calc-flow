@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{MemoryReservation, Result, checked_bytes, df_error, ensure_reservation};
 
 pub(super) struct DirtyGroups {
@@ -17,6 +19,28 @@ impl DirtyGroups {
 
     pub(super) fn slots(&self) -> &[usize] {
         &self.slots
+    }
+
+    /// Preserve insertion order for the next checkpoint while exporting in
+    /// canonical slot order. A dense bitmap costs less to scan than sorting.
+    pub(super) fn ordered_slots(&self) -> Cow<'_, [usize]> {
+        if self.slots.is_sorted() {
+            return Cow::Borrowed(&self.slots);
+        }
+        if self.slots.len() < self.bits.len() {
+            let mut slots = self.slots.clone();
+            slots.sort_unstable();
+            return Cow::Owned(slots);
+        }
+        let mut slots = Vec::with_capacity(self.slots.len());
+        for (index, &word) in self.bits.iter().enumerate() {
+            let mut remaining = word;
+            while remaining != 0 {
+                slots.push(64 * index + remaining.trailing_zeros() as usize);
+                remaining &= remaining - 1;
+            }
+        }
+        Cow::Owned(slots)
     }
 
     pub(super) fn prepare(&self, groups: usize, name: &str) -> Result<Option<Self>> {
@@ -56,8 +80,12 @@ impl DirtyGroups {
     }
 
     pub(super) fn clear(&mut self) {
-        for &slot in &self.slots {
-            self.bits[slot / 64] &= !(1u64 << (slot % 64));
+        if self.slots.len() >= self.bits.len() {
+            self.bits.fill(0);
+        } else {
+            for &slot in &self.slots {
+                self.bits[slot / 64] &= !(1u64 << (slot % 64));
+            }
         }
         self.slots.clear();
     }
@@ -74,6 +102,40 @@ mod tests {
         record_batch::RecordBatch,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn test_stream_perf_checkpoint_reuses_ordered_dirty_slots() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let reservation = MemoryConsumer::new("dirty").register(&pool);
+        let mut dirty = super::DirtyGroups::empty(reservation)
+            .prepare(1024, "sql")
+            .unwrap()
+            .unwrap();
+        for slot in [0, 63, 64, 64, 511, 1023] {
+            dirty.mark(slot);
+        }
+        let ordered = dirty.ordered_slots();
+        assert_eq!(ordered.as_ref(), [0, 63, 64, 511, 1023]);
+        assert_eq!(ordered.as_ptr(), dirty.slots().as_ptr());
+        dirty.clear();
+        for slot in [1023, 511, 64, 63, 0] {
+            dirty.mark(slot);
+        }
+        assert_eq!(dirty.ordered_slots().as_ref(), [0, 63, 64, 511, 1023]);
+        assert_eq!(dirty.slots(), [1023, 511, 64, 63, 0]);
+        dirty.clear();
+        for slot in (0..1024).rev().step_by(3) {
+            dirty.mark(slot);
+        }
+        assert_eq!(
+            dirty.ordered_slots().as_ref(),
+            (0..1024).step_by(3).collect::<Vec<_>>()
+        );
+        dirty.clear();
+        dirty.mark(0);
+        assert_eq!(dirty.ordered_slots().as_ref(), [0]);
+    }
 
     #[tokio::test]
     async fn test_checkpoint_disabled_sql_aggregates_without_allocating_dirty_groups() {
