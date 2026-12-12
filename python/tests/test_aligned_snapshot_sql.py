@@ -117,7 +117,13 @@ def test_aligned_snapshot_resumes_a_partial_v4_cut(tmp_path, leading):
 
         left, right = _Source(p), _Source(q)
         sink = _Sink()
-        resumed = await _runner(left, right, sink, root).start_async()
+        target = _runner(left, right, sink, root)
+        report = await target.validate_operator_state_async(root)
+        assert report.checkpoint.epoch == 1
+        assert list(report.operators.values()) == [cf.OperatorStateValidation.PASSED]
+        assert left.opened_at is right.opened_at is None
+        assert not sink.batches
+        resumed = await target.start_async()
         outcome = await resumed.wait_async()
         assert not outcome.errors, outcome.errors
         assert (left.opened_at, right.opened_at) == cut

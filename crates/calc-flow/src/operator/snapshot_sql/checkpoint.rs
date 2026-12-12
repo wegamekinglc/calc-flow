@@ -19,6 +19,8 @@ use super::{
 use crate::{Batch, DataFusionConfig, JsonMap, OperatorMetadata, OperatorStateSnapshot, Result};
 use crate::{BatchMetadata, StateSegment};
 
+const RESTORED_SEGMENT_OVERHEAD: usize = 512;
+
 #[derive(Clone)]
 pub(crate) struct PreparedSnapshotCapture {
     pub(crate) snapshot: OperatorStateSnapshot,
@@ -180,6 +182,26 @@ impl SnapshotSqlOperator {
             output,
             runtime_config: self.runtime.runtime()?.compact_runtime_config(),
         })
+    }
+
+    /// Every retained disk segment pays at least its length plus the charge in
+    /// `paid_segment`. Row counts and decoded Arrow sizes still require restore.
+    pub(crate) fn check_recovery_segment_budget<'a>(
+        &self,
+        segments: impl Iterator<Item = (&'a str, u64)>,
+    ) -> Result<()> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        // Match the opaque adapter's last value per segment ID.
+        let mut remaining = budget.max_bytes();
+        for length in segments.collect::<BTreeMap<_, _>>().into_values() {
+            remaining = remaining
+                .checked_sub(length)
+                .and_then(|bytes| bytes.checked_sub(RESTORED_SEGMENT_OVERHEAD as u64))
+                .ok_or_else(|| state_error("snapshot_sql segments exceed state byte budget"))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn reserve_recovery_envelope(
@@ -740,7 +762,10 @@ fn paid_segment(
         return Ok(segment.clone());
     }
     reservation
-        .try_grow(add(segment.bytes_arc().capacity(), 512)?)
+        .try_grow(add(
+            segment.bytes_arc().capacity(),
+            RESTORED_SEGMENT_OVERHEAD,
+        )?)
         .map_err(engine_error)?;
     Ok(tag_segment(segment.clone(), pool, Some(reservation)))
 }

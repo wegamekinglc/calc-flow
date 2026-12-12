@@ -1040,3 +1040,28 @@ verify the objects reachable from that same selected manifest. Its typed report
 contains the identity plus the [physical object totals](streaming-guide.md#verify-checkpoint-objects).
 Startup still checks operator restore and connector recovery, including whether
 the source can resume from the saved cursor.
+
+For offline operator decoding, call the following method on the same
+unstarted runner. It includes verified preflight in `report.checkpoint`.
+
+```rust
+let report = runner.validate_operator_state("orders-backup").await?;
+for (id, status) in report.operators {
+    println!("{id} {status:?}");
+}
+```
+
+`OperatorStateValidation::Passed` covers snapshot SQL and native ASOF state
+that an isolated operator accepted. Check for `Failed` on incompatible
+state or budgets and `NotCovered` on all other operators and ASOF source
+replay. Unsupported manifest and opaque operator state versions, identity
+mismatches, inconsistent terminal progress and object integrity failures
+return errors. Object verification streams each referenced file. When the
+manifest proves a node exceeds its byte budget, validation skips loading
+that node's blocks for decoding.
+
+Dropping the Rust future cannot interrupt a running blocking worker. It may
+continue reading and decoding until it finishes and releases the files and
+isolated state. Await completion before modifying the offline copy.
+The check leaves connector positions and transactions for
+[isolated startup](streaming-guide.md#rehearse-a-checkpoint-upgrade).
