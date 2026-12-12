@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Awaitable, Mapping
 from dataclasses import asdict
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Union
 
 from calc_flow._compat import dataclass
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CsvSource",
     "IpcSource",
+    "KafkaHistorySource",
     "NativeStreamSink",
     "NativeStreamSource",
     "NdjsonSource",
@@ -35,6 +37,7 @@ __all__ = [
     "ParquetSource",
     "csv_source",
     "ipc_source",
+    "kafka_history_source",
     "ndjson_source",
     "parquet_sink",
     "parquet_source",
@@ -117,8 +120,54 @@ class NdjsonSource:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class KafkaHistorySource:
+    """Explicit Kafka partition starts with the stable ends frozen per run.
+
+    The bound table supplies the exact schema for JSON record values.
+    """
+
+    bootstrap_servers: str
+    topic: str
+    start_offsets: Mapping[int, int]
+    max_batch_rows: int | None = None
+    max_batch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        _check_limits(
+            "KafkaHistorySource",
+            max_batch_rows=self.max_batch_rows,
+            max_batch_bytes=self.max_batch_bytes,
+        )
+        copied = dict(self.start_offsets)
+        for partition, offset in copied.items():
+            _check_kafka_integer(partition, 2**31 - 1, "partition")
+            _check_kafka_integer(offset, 2**63 - 1, "offset")
+        if not copied:
+            raise ValueError("KafkaHistorySource.start_offsets must not be empty")
+        object.__setattr__(self, "start_offsets", MappingProxyType(copied))
+
+
+def _check_kafka_integer(value: object, maximum: int, name: str) -> None:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not 0 <= value <= maximum
+    ):
+        raise ValueError(
+            f"KafkaHistorySource {name} must be an integer from 0 to {maximum}"
+        )
+
+
 _BatchFileSource = Union[CsvSource, IpcSource, NdjsonSource, ParquetSource]
-_FILE_SOURCE_TYPES = (CsvSource, IpcSource, NdjsonSource, ParquetSource)
+_FiniteSource = Union[_BatchFileSource, KafkaHistorySource]
+_FINITE_SOURCE_TYPES = (
+    CsvSource,
+    IpcSource,
+    KafkaHistorySource,
+    NdjsonSource,
+    ParquetSource,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +208,21 @@ def ipc_source(
 ) -> IpcSource:
     """Declare local uncompressed Arrow IPC V5 files for finite batch execution."""
     return IpcSource(_path(path), max_batch_rows, max_batch_bytes)
+
+
+def kafka_history_source(
+    bootstrap_servers: str,
+    topic: str,
+    /,
+    *,
+    start_offsets: Mapping[int, int],
+    max_batch_rows: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> KafkaHistorySource:
+    """Declare a finite Kafka input over committed values."""
+    return KafkaHistorySource(
+        bootstrap_servers, topic, start_offsets, max_batch_rows, max_batch_bytes
+    )
 
 
 def ndjson_source(
@@ -209,9 +273,9 @@ def _check_limits(owner: str, **limits: int | None) -> None:
             require_positive_int(value, f"{owner}.{name}")
 
 
-def _has_file_source(inputs: object) -> bool:
+def _has_finite_source(inputs: object) -> bool:
     return isinstance(inputs, Mapping) and any(
-        isinstance(value, _FILE_SOURCE_TYPES) for value in inputs.values()
+        isinstance(value, _FINITE_SOURCE_TYPES) for value in inputs.values()
     )
 
 
@@ -226,8 +290,10 @@ def _file_format(descriptor: _BatchFileSource | ParquetSink) -> str:
 
 
 def _connector_binding(
-    descriptor: _BatchFileSource | ParquetSink, binding: str
+    descriptor: _FiniteSource | ParquetSink, binding: str
 ) -> dict[str, object]:
+    if isinstance(descriptor, KafkaHistorySource):
+        return _kafka_binding(descriptor, binding)
     return {
         "binding": binding,
         "connector": {
@@ -242,30 +308,60 @@ def _connector_binding(
     }
 
 
+def _kafka_binding(descriptor: KafkaHistorySource, binding: str) -> dict[str, object]:
+    options = {
+        "bootstrap_servers": descriptor.bootstrap_servers,
+        "topic": descriptor.topic,
+        "start_offsets": {
+            str(partition): offset
+            for partition, offset in descriptor.start_offsets.items()
+        },
+        "max_batch_rows": descriptor.max_batch_rows,
+        "max_batch_bytes": descriptor.max_batch_bytes,
+    }
+    return {
+        "binding": binding,
+        "connector": {
+            "provider": "calc-flow-connectors",
+            "name": "kafka",
+            "version": "2.0.0",
+        },
+        "format": {"name": "json", "version": "1"},
+        "options": {key: value for key, value in options.items() if value is not None},
+    }
+
+
 def _validate_bindings(
     program: Program,
-    sources: Mapping[str, _BatchFileSource],
+    sources: Mapping[str, _FiniteSource],
     sinks: Mapping[str, ParquetSink] | None,
 ):
     from calc_flow.compute import _check_input_names, _input_kind
-    from calc_flow.symbolic.expr import TableExpr
     from calc_flow.symbolic.program import _node_name
 
     expected = {_node_name(value._node): value for value in program.inputs}
     _check_input_names(sources, expected, "sources", _input_kind)
     for name, source in sources.items():
-        if not isinstance(source, _FILE_SOURCE_TYPES) or not isinstance(
-            expected[name], TableExpr
-        ):
-            raise TypeError(
-                f"sources.{name}: expected a finite file source for a table input"
-            )
+        _validate_source(name, source, expected[name], writing=sinks is not None)
     if sinks is not None:
         _check_input_names(sinks, dict(program.outputs), "sinks", lambda _: "sink")
         for name, sink in sinks.items():
             if not isinstance(sink, ParquetSink):
                 raise TypeError(f"sinks.{name}: expected a Parquet sink")
     return expected
+
+
+def _validate_source(
+    name: str, source: object, expression: object, *, writing: bool
+) -> None:
+    from calc_flow.symbolic.expr import TableExpr
+
+    if not isinstance(source, _FINITE_SOURCE_TYPES) or not isinstance(
+        expression, TableExpr
+    ):
+        raise TypeError(f"sources.{name}: expected a finite source for a table input")
+    if writing and isinstance(source, KafkaHistorySource):
+        raise ValueError(f"sources.{name}: Kafka history supports collection only")
 
 
 def _sink_bindings(
@@ -287,7 +383,7 @@ def _sink_bindings(
 def _bound_document(
     program: Program,
     runtime: Runtime,
-    sources: Mapping[str, _BatchFileSource],
+    sources: Mapping[str, _FiniteSource],
     sinks: Mapping[str, ParquetSink] | None,
     *,
     datafusion: DataFusionConfig | None = None,
@@ -329,7 +425,7 @@ def _bound_document(
 def _compile_program(
     program: Program,
     runtime: Runtime,
-    sources: Mapping[str, _BatchFileSource],
+    sources: Mapping[str, _FiniteSource],
     sinks: Mapping[str, ParquetSink] | None,
     planning: tuple[DataFusionConfig | None, PortabilityRequest | None],
 ) -> tuple[BatchConnectorPlan, dict[str, str]]:
@@ -345,9 +441,9 @@ def _compile_program(
         return runtime.compile_batch_connector_project(_canonical(project)), outputs
 
 
-def _collect_file_async(
+def _collect_finite_async(
     program: Program,
-    sources: Mapping[str, _BatchFileSource],
+    sources: Mapping[str, _FiniteSource],
     runtime: Runtime | None,
     options: ExecutionOptions | RunOptions | None,
     portability: PortabilityRequest | None,

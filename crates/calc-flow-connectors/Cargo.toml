@@ -25,11 +25,13 @@ file = [
     "serde_json/raw_value",
 ]
 kafka = [
+    "dep:datafusion",
     "dep:hex",
     "dep:prost",
     "dep:prost-reflect",
     "dep:prost-types",
     "dep:rdkafka",
+    "dep:reqwest",
     "dep:serde",
     "dep:sha2",
     "fixed-json",
@@ -180,6 +182,10 @@ release = false
 [[example]]
 name = "15_file_source"
 required-features = ["file"]
+
+[[example]]
+name = "kafka_history_benchmark"
+required-features = ["kafka"]
 
 [[example]]
 name = "16_kafka_source"

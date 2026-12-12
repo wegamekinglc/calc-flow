@@ -12,6 +12,68 @@ into Parquet, or [22_kafka_sink.py](../../../examples/22_kafka_sink.py) to write
 calculated totals to Kafka. Both compose `pipe(order_totals)` with Python
 operators and export a stream project before adding connector bindings.
 
+## Finite Kafka history
+
+Use a wheel built with `--features connector-kafka` to collect a bounded
+history from named partitions. Each start offset is inclusive. Opening a
+collection records each partition's last stable offset (LSO) and excludes
+that position and newer records from the result.
+
+```python
+import calc_flow as cf
+import pyarrow as pa
+
+schema = pa.schema([pa.field("order_id", pa.int64(), nullable=False)])
+orders = cf.table_input("orders", schema=schema)
+program = cf.Program(
+    "recent-orders",
+    mode="batch",
+    outputs={"ids": orders.select("order_id")},
+)
+
+history = cf.io.kafka_history_source(
+    "127.0.0.1:9092", "orders", start_offsets={0: 20, 1: 0}
+)
+ids = program.collect({"orders": history})["ids"]
+```
+
+The input schema describes the complete JSON record value, including columns
+the query projects away. Each message may hold one JSON object or multiple
+newline-delimited objects. A null value, invalid JSON, or message outside
+the configured row or byte budget fails collection. `max_batch_rows` defaults
+to 8,192, and `max_batch_bytes` defaults to 8 MiB and applies to both the
+Kafka value and the decoded Arrow batch. The collection's own result budgets
+still apply. A binding accepts at most 64 explicitly named partitions. Use
+`ORDER BY` when the output requires a total row order.
+
+The scan uses explicit assignment and `read_committed`. It skips aborted
+transactions, ignores consumer group commits, and fails if a start is outside
+the broker's retained committed interval or the frozen range becomes
+unavailable before a full scan completes. Every collection opens a fresh
+cut. This is one cut per partition, with no atomic cross-partition snapshot.
+
+Cancelling collection drops the active asynchronous configuration request
+and prevents queued scans and offset lookups from starting. A synchronous
+librdkafka metadata lookup that has already started can take up to its
+two-second timeout to finish. The worker checks for cancellation before
+requesting further offsets or fetching more records.
+
+Use an existing topic with effective `cleanup.policy=delete`. The connection
+must be allowed to read the topic and describe its configuration
+(`DescribeConfigs`), and its identity and delete-only cleanup policy must stay stable throughout
+the scan. Use trusted brokers and producers with bounded Kafka record batches.
+librdkafka can decompress transport batches before Calc Flow receives the
+individual values. The connector's row and byte limits apply to values and
+Arrow batches delivered to Calc Flow.
+
+Rust and data-only projects use connector `calc-flow-connectors/kafka/2.0.0`,
+format `json/1`, and an exact binding schema. Set the `bootstrap_servers`,
+`topic`, and `start_offsets` options, with partition IDs as canonical decimal
+object keys. Project bindings also support the existing Kafka TLS and SASL
+options, with the password supplied through the `sasl_password` secret slot.
+This source supports collection. Use a separate write operation to publish
+its result.
+
 ## Python source example
 
 Run [16_kafka_source.py](../../../examples/16_kafka_source.py).
@@ -164,6 +226,61 @@ type. Record decode errors report the topic, partition, and offset.
 Project source bindings and Rust callers using `KafkaSourceFactory` can
 select this option. `KafkaSourceConfig::from_options` and direct `KafkaSource`
 constructors use the legacy decoder for `json`. Kafka sinks reject the option.
+
+## Confluent-wire Avro source
+
+Set `options.format` to `"avro"` with an exact stream source binding schema.
+Copy the same field list to `options.schema`. Omit the separate project
+binding `format` selector. The source accepts one Avro record per Kafka
+message and looks up its writer schema through the registry. Merge these
+fields into the Kafka source options.
+
+```json
+{
+  "format": "avro",
+  "schema": [
+    {"name": "id", "data_type": "int64", "nullable": false},
+    {"name": "region", "data_type": "string", "nullable": true}
+  ],
+  "schema_registry": {
+    "url": "https://registry.example.com",
+    "record_name": "events.Order",
+    "authentication": "bearer",
+    "defaults": {"region": null}
+  }
+}
+```
+
+For bearer authentication, map the source binding's
+`secrets.schema_registry_bearer_token` to a secret reference. Anonymous access
+is the default. The registry uses HTTPS with system trust, with anonymous
+HTTP available on literal loopback. The registry client uses its own
+connection and credentials. Kafka's TLS and SASL options configure the
+broker connection independently.
+
+This beta accepts the five-byte Confluent value envelope with version
+byte zero and a positive big-endian registry schema ID. The registered
+schema must be a flat record with the configured Avro fullname and at
+most 64 fields. Writer fields match by name and Arrow columns appear in
+the binding order. Supported scalar mappings are Avro `boolean` to Arrow
+`bool`, `int` to `int32` or `int64`, `long` to `int64`,
+`float` to `float32`, `double` to `float64`, and `string` to `string`.
+A two-branch union containing `null` requires a nullable Arrow field.
+Both union orders are supported. Primitive names may be strings or objects
+such as `{"type": "long"}`, including inside a union. The decoder consumes
+and discards extra admitted scalar fields, including Avro `bytes`.
+A missing projected field requires an explicit typed reader default in `schema_registry.defaults`.
+Writer defaults only describe writer fields. Each string reader default
+is limited to 1,024 bytes.
+
+The connector validates the complete record before emitting data or advancing
+its cursor. Invalid framing, incompatible fields, unknown schema IDs,
+registry errors, and trailing bytes fail at the topic, partition, and offset.
+Lookup requests have a five-second deadline, a 64 KiB response limit, and a
+source-local cache of up to 32 compiled writer schemas. The wire limit is
+8 MiB or the configured batch byte limit, whichever is lower. The binding
+accepts one Kafka message per batch. Tombstones, containers, schema references,
+logical types, Avro sinks, and ready-message batching are outside this beta.
 
 ## TLS and SASL
 

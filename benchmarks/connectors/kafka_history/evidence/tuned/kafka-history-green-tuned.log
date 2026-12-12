@@ -1,0 +1,40 @@
+warning: function `check_identity` is never used
+  --> crates/calc-flow-connectors/src/evidence.rs:24:15
+   |
+24 | pub(crate) fn check_identity(
+   |               ^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `check_rows` is never used
+  --> crates/calc-flow-connectors/src/evidence.rs:82:15
+   |
+82 | pub(crate) fn check_rows(evidence: &JsonMap, actual_rows: u64) -> Result<(), String> {
+   |               ^^^^^^^^^^
+
+warning: function `required_str` is never used
+  --> crates/calc-flow-connectors/src/options.rs:28:15
+   |
+28 | pub(crate) fn required_str<'a>(options: &'a JsonMap, key: &str) -> Result<&'a str> {
+   |               ^^^^^^^^^^^^
+
+warning: function `bool_option` is never used
+  --> crates/calc-flow-connectors/src/options.rs:83:15
+   |
+83 | pub(crate) fn bool_option(options: &JsonMap, key: &str) -> Result<Option<bool>> {
+   |               ^^^^^^^^^^^
+
+warning: `calc-flow-connectors` (lib) generated 4 warnings
+   Compiling calc-flow-connectors v2026.12.5 (/home/wegamekinglc/.codex/worktrees/connector-batch-kafka/calc-flow/crates/calc-flow-connectors)
+    Finished `release` profile [optimized] target(s) in 30.78s
+     Running tests/kafka_connector.rs (target/kafka-history-build/release/deps/kafka_connector-beb438ebef25395d)
+
+running 6 tests
+test finite_history::finite_kafka_project_validates_explicit_offsets_without_a_broker ... ok
+test finite_history::live::finite_history_fails_when_retention_invalidates_the_frozen_range ... ok
+test finite_history::live::finite_history_ignores_records_at_and_after_the_opened_cut ... ok
+test finite_history::live::finite_history_rejects_compacted_topics_before_reading ... ok
+test finite_history::live::finite_history_rejects_out_of_budget_payload_before_decoding ... ok
+test finite_history::live::finite_history_uses_the_stable_cut_and_finishes_after_aborted_holes ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.84s

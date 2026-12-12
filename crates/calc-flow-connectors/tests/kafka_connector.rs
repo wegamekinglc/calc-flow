@@ -4,6 +4,9 @@
 
 #![cfg(feature = "kafka")]
 
+#[path = "kafka_history/cases.rs"]
+mod finite_history;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -135,6 +138,96 @@ fn compile_ready_batch_project(
         &registry.snapshot(),
         &StreamRequirements::default(),
     )
+}
+
+fn avro_ready_project() -> Value {
+    let mut project = ready_batch_project();
+    let options = project["sources"][0]["options"].as_object_mut().unwrap();
+    options.remove("max_messages_per_batch");
+    options.insert("format".into(), json!("avro"));
+    options.insert(
+        "schema_registry".into(),
+        json!({"url": "http://127.0.0.1:1", "record_name": "events.Order"}),
+    );
+    project
+}
+
+#[test]
+fn kafka_avro_project_preflights_exact_reader_and_registry() {
+    let mut registry = ConnectorRegistry::new();
+    register_kafka_connectors(&mut registry).unwrap();
+    let compile = |project| compile_ready_batch_project(project, &registry);
+    let mut project = avro_ready_project();
+    compile(project.clone()).expect("Avro preflights without contacting either service");
+    let mut batching = project.clone();
+    batching["sources"][0]["options"]["max_messages_per_batch"] = json!(2);
+    let error = compile(batching).unwrap_err().to_string();
+    assert!(
+        error.contains("Avro requires max_messages_per_batch=1"),
+        "{error}"
+    );
+    project["sources"][0]["options"]["schema"][0]["data_type"] = json!("int32");
+    let error = compile(project).unwrap_err().to_string();
+    assert!(
+        error.contains("must match the source binding schema"),
+        "{error}"
+    );
+}
+
+#[test]
+fn kafka_avro_source_rejects_a_second_format_selector_before_open() {
+    let mut registry = ConnectorRegistry::new();
+    calc_flow_connectors::register_format_codecs(&mut registry).unwrap();
+    register_kafka_connectors(&mut registry).unwrap();
+    for name in ["json", "protobuf"] {
+        let mut project = avro_ready_project();
+        project["sources"][0]["format"] = json!({"name": name, "version": "1"});
+        let error = compile_ready_batch_project(project, &registry)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Avro source must omit the binding format"),
+            "{error}"
+        );
+    }
+}
+
+fn registry_bearer_slot() -> Value {
+    json!({"schema_registry_bearer_token": {
+        "resolver": "environment", "key": "CF_TEST_SCHEMA_REGISTRY_TOKEN"
+    }})
+}
+
+#[test]
+fn kafka_avro_secret_is_rejected_on_json_source_before_open() {
+    let mut registry = ConnectorRegistry::new();
+    register_kafka_connectors(&mut registry).unwrap();
+    let mut project = ready_batch_project();
+    project["sources"][0]["secrets"] = registry_bearer_slot();
+    let error = compile_ready_batch_project(project, &registry)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("only allowed on Avro sources"), "{error}");
+
+    let mut avro = avro_ready_project();
+    avro["sources"][0]["options"]["schema_registry"]["url"] =
+        json!("https://registry.example.test");
+    avro["sources"][0]["options"]["schema_registry"]["authentication"] = json!("bearer");
+    avro["sources"][0]["secrets"] = registry_bearer_slot();
+    compile_ready_batch_project(avro, &registry).expect("authenticated Avro source preflights");
+}
+
+#[test]
+fn kafka_avro_secret_is_rejected_on_kafka_sink_before_open() {
+    let mut registry = ConnectorRegistry::new();
+    register_kafka_connectors(&mut registry).unwrap();
+    let mut project = avro_ready_project();
+    project["sinks"][0]["secrets"] = registry_bearer_slot();
+    let error = compile_ready_batch_project(project, &registry)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown_secret_slot"), "{error}");
+    assert!(error.contains("schema_registry_bearer_token"), "{error}");
 }
 
 #[test]
@@ -1490,3 +1583,6 @@ fn transactional_sink_recovery_validates_identity_evidence() {
         .expect_err("missing identity evidence fails closed");
     assert!(error.to_string().contains("transactional ID"), "{error}");
 }
+
+#[path = "kafka_connector/avro_source_tests.rs"]
+mod avro_source_tests;

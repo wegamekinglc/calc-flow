@@ -360,6 +360,33 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             paired,
         )
 
+    def test_finite_kafka_benchmark_uses_an_isolated_delete_policy_topic(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n", workflow.split("  kafka-history:\n", 1)[1], maxsplit=1
+        )[0]
+        definition, steps = job.split("    steps:\n", 1)
+        self.assertNotIn("job.services.", definition)
+        self.assertIn("image: mirror.gcr.io/apache/kafka:3.9.0", definition)
+        self.assertIn("KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}", steps)
+        self.assertIn(
+            "--partitions 2 --replication-factor 1 --config cleanup.policy=delete",
+            steps,
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/connectors/kafka_history/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['wall_clock_budget_seconds']}s "
+            'taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run',
+            steps,
+        )
+        self.assertIn("path: target/benchmark-results/kafka-history", steps)
+
     def test_paired_sql_datafusion_reports_upload_even_after_failure(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"
@@ -410,6 +437,25 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "kafka_ready_benchmark",
             "benchmarks.connectors.kafka_ready.run",
             "if: always()",
+        ):
+            self.assertIn(text, job)
+
+    def test_kafka_avro_wire_comparison_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  kafka-avro:\n", 1)[1].split("  build:\n", 1)[0]
+        for text in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "redpandadata/redpanda@sha256:",
+            "--schema-registry-addr 0.0.0.0:19618",
+            "benchmarks/connectors/kafka_avro/requirements.lock",
+            "kafka_ready_benchmark",
+            "benchmarks.connectors.kafka_avro.run",
+            "target/kafka-avro-benchmark/**/*.json",
+            "if: always()",
+            "retention-days: 30",
         ):
             self.assertIn(text, job)
 
