@@ -2011,12 +2011,22 @@ to an `OperatorStateValidation` value in `operators`.
   need source replay. These nodes still require a recovery rehearsal.
 
 An incompatible runner identity, unsupported manifest or opaque operator
-state version, or failed object verification raises an exception. The check
-reads a stable offline root without opening connectors, acquiring a storage
-lease or writing checkpoints. It discards decoded state and leaves the runner
-available for startup. Concurrent startup or preflight raises `RuntimeError`.
-Cancellation waits for the check to settle. Source cursors and sink transactions
-remain unchecked. Normal preflight, execution and restore do no extra decoding.
+state version, inconsistent terminal progress, or failed object verification
+raises an exception. Startup and validation both require the sources and
+operator inputs to agree on whether all have ended. Individual inputs can
+finish earlier. Object verification still streams every referenced file.
+If the manifest already proves a node exceeds its byte budget, validation
+skips loading its blocks for decoding. Row counts and decoded memory use
+can require a full restore in isolation.
+
+The check reads a stable offline root without opening connectors, acquiring
+a storage lease or writing checkpoints. It discards decoded state and leaves
+the runner available for startup. Concurrent startup or preflight raises
+`RuntimeError`.
+Python cancellation waits for the check to release its resources and the
+runner. A blocking read can delay cancellation. Source cursors and sink
+transactions remain unchecked. Normal preflight, execution and restore do
+no extra decoding.
 
 Keep a verified copy for rollback and use a separate copy for each attempted start.
 Keep the project's plan and participant identities stable, and give the

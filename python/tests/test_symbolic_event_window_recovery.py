@@ -984,11 +984,14 @@ def test_cancelled_preflight_retains_runner_until_operation_settles(
         native = target._inner
         entered = asyncio.Event()
         release = asyncio.Event()
+        reads = []
 
         async def paused_check(root: str):
+            read = asyncio.ensure_future(getattr(native, method)(root))
+            reads.append(read)
             entered.set()
             await release.wait()
-            return await getattr(native, method)(root)
+            return await read
 
         monkeypatch.setattr(
             target,
@@ -1008,6 +1011,9 @@ def test_cancelled_preflight_retains_runner_until_operation_settles(
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(observer, timeout=30)
+        (read,) = reads
+        assert read.done() and not read.cancelled()
+        assert read.exception() is None
         monkeypatch.setattr(target, "_inner", native)
         assert (await target.preflight_checkpoint_async(tmp_path)).epoch == 1
         job = await target.start_async()

@@ -1055,6 +1055,13 @@ for (id, status) in report.operators {
 that an isolated operator accepted. Check for `Failed` on incompatible
 state or budgets and `NotCovered` on all other operators and ASOF source
 replay. Unsupported manifest and opaque operator state versions, identity
-mismatches and object integrity failures return errors. The check discards
-the isolated operators. It leaves connector positions and transactions for
+mismatches, inconsistent terminal progress and object integrity failures
+return errors. Object verification streams each referenced file. When the
+manifest proves a node exceeds its byte budget, validation skips loading
+that node's blocks for decoding.
+
+Dropping the Rust future cannot interrupt a running blocking worker. It may
+continue reading and decoding until it finishes and releases the files and
+isolated state. Await completion before modifying the offline copy.
+The check leaves connector positions and transactions for
 [isolated startup](streaming-guide.md#rehearse-a-checkpoint-upgrade).

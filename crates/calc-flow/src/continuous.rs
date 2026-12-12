@@ -1353,12 +1353,18 @@ impl StreamingRunner {
     /// ASOF source replay and other operators return
     /// [`OperatorStateValidation::NotCovered`]. The check opens no connectors,
     /// takes no lease, writes no state and leaves the runner available for startup.
+    /// Object verification streams the selected files. A known byte-budget
+    /// violation skips loading that operator's blocks for decoding.
+    ///
+    /// Dropping the future does not interrupt a running blocking worker. It
+    /// releases its files and isolated state when the work finishes. Keep the
+    /// offline copy stable until then.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`Self::preflight_verified_checkpoint`] and rejects
-    /// incompatible opaque operator versions. Individual decoder failures are
-    /// reported as [`OperatorStateValidation::Failed`].
+    /// incompatible opaque versions or inconsistent terminal progress.
+    /// Decoder failures are reported as [`OperatorStateValidation::Failed`].
     ///
     /// ```no_run
     /// # use calc_flow::{Result, StreamingRunner};
@@ -1380,7 +1386,7 @@ impl StreamingRunner {
         );
         self.preflight_checkpoint_with(root, move |identity, namespace, manifest| {
             let operators = checks?;
-            operators.validate_versions(manifest)?;
+            operators.validate_manifest(manifest)?;
             let checkpoint = VerifiedCheckpointPreflightReport {
                 identity,
                 verification: verify_objects(namespace, manifest, None)?,

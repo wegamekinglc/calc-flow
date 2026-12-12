@@ -1,5 +1,7 @@
 use std::{
     collections::BTreeMap,
+    fs,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -12,8 +14,10 @@ use calc_flow::{
     NativeWatermarkCapability, OperatorStateValidation, PipelineBuilder, ReplayPositioning, Result,
     SinkBinding, SourceBinding, SourceCapabilities, SourceDeliveryCapability, SourceEvent,
     SourceSchema, StateBudget, StreamRequirements, StreamRuntimeConfig, StreamSink, StreamSource,
-    StreamingRunner, UdfRegistrySnapshot,
+    StreamingRunner, UdfRegistrySnapshot, canonical_json,
 };
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
 
 use super::support::*;
@@ -87,7 +91,7 @@ fn data(values: &[i64], sequence: u64) -> SourceEvent {
 }
 
 async fn runner(
-    root: &std::path::Path,
+    root: &Path,
     p: Source,
     q: Source,
     sink: mpsc::UnboundedSender<Batch>,
@@ -184,11 +188,16 @@ async fn test_managed_eof_updates_repeated_checkpoints_live_and_terminal_restore
         q_tx.send(data(&[1, 1], 3)).unwrap();
         drop(q_tx);
         let (sink, mut output) = mpsc::unbounded_channel();
-        let second = runner(directory.path(), p, q, sink, EdgeBudget::default())
-            .await
-            .start()
+        let resumed = runner(directory.path(), p, q, sink, EdgeBudget::default()).await;
+        let report = resumed
+            .validate_operator_state(directory.path())
             .await
             .unwrap();
+        assert_eq!(
+            report.operators["valuation"],
+            OperatorStateValidation::Passed
+        );
+        let second = resumed.start().await.unwrap();
         assert_batch(
             &output.recv().await.unwrap(),
             &oracle(QUERY, batch(&[&[1, 2]]), batch(&[&[1, 1]])).await,
@@ -253,7 +262,7 @@ async fn test_native_oversized_input_fails_without_partial_snapshot_output() {
     assert!(output.try_recv().is_err());
 }
 
-async fn partial_runner(root: &std::path::Path) -> StreamingRunner {
+async fn partial_runner(root: &Path) -> StreamingRunner {
     let (tx, p) = source();
     tx.send(data(&[1, 2], 1)).unwrap();
     let (_, q) = source();
@@ -306,20 +315,66 @@ async fn test_offline_validation_respects_target_budgets_before_real_restore() {
     );
 }
 
+fn digest(value: &Value) -> String {
+    hex::encode(Sha256::digest(canonical_json(value).unwrap()))
+}
+
+fn write_manifest(path: &Path, mut manifest: Value) -> String {
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("manifest_fingerprint");
+    manifest["manifest_fingerprint"] = json!(digest(&manifest));
+    let bytes = canonical_json(&manifest).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn test_offline_validation_rejects_active_ingress_after_all_sources_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = partial_runner(root).await.start().await.unwrap();
+    assert_eq!(job.wait().await.state, JobState::Completed);
+    let path = root.join("manifests/lineage/manifests/epoch-1.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        manifest["sources"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|s| s["ended"] == true)
+    );
+    let state = &mut manifest["operators"]["valuation"]["progress"]["p"]["state"];
+    assert_eq!(state, "ended");
+    *state = json!("active");
+    let bytes = write_manifest(&path, manifest);
+
+    let target = partial_runner(root).await;
+    target.preflight_verified_checkpoint(root).await.unwrap();
+    let offline = target.validate_operator_state(root).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    let error = target
+        .start()
+        .await
+        .expect_err("startup must reject the inconsistent manifest");
+    assert!(matches!(&error, calc_flow::CalcFlowError::Streaming(inner)
+        if inner.category() == calc_flow::StreamingErrorCategory::CheckpointMismatch));
+    assert!(
+        matches!(&offline, Err(calc_flow::CalcFlowError::CheckpointMismatch { message })
+            if message.contains("source and operator end states disagree")),
+        "offline: {offline:?}, startup: {error:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_offline_validation_detects_incompatible_checksummed_layout() {
-    use calc_flow::canonical_json;
-    use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
-    use std::fs;
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let job = partial_runner(root).await.start().await.unwrap();
     assert_eq!(job.wait().await.state, JobState::Completed);
     let path = root.join("manifests/lineage/manifests/epoch-1.json");
     let manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let digest = |value: &Value| hex::encode(Sha256::digest(canonical_json(value).unwrap()));
     for key in ["__calc_flow_operator_state_version", "snapshot_sql_layout"] {
         let mut edited = manifest.clone();
         let entry = &mut edited["operators"]["valuation"];
@@ -327,13 +382,7 @@ async fn test_offline_validation_detects_incompatible_checksummed_layout() {
         assert!(metadata[key].is_u64());
         metadata[key] = json!(99);
         entry["state_fingerprint"] = json!(digest(metadata));
-        edited
-            .as_object_mut()
-            .unwrap()
-            .remove("manifest_fingerprint");
-        edited["manifest_fingerprint"] = json!(digest(&edited));
-        let bytes = canonical_json(&edited).unwrap();
-        fs::write(&path, &bytes).unwrap();
+        let bytes = write_manifest(&path, edited);
 
         let target = partial_runner(root).await;
         let verified = target.preflight_verified_checkpoint(root).await.unwrap();
