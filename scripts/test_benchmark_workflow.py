@@ -82,6 +82,22 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("if: always()", recovery)
         self.assertNotIn("--benchmark-disable", recovery)
 
+    def test_parquet_replay_is_isolated_and_retains_exact_observations(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = suite.split("  parquet-replay:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("--release --locked -p calc-flow-connectors", job)
+        self.assertIn('taskset -c "$PARQUET_OBSERVER_CPU"', job)
+        self.assertIn('--cpu "$PARQUET_WORKER_CPU"', job)
+        self.assertIn("benchmark-parquet-replay-${{ github.run_id }}", job)
+        self.assertIn("target/parquet-replay/**/*.json", job)
+        self.assertIn("target/parquet-replay/**/*.csv", job)
+        self.assertIn("target/parquet-replay/**/*.log", job)
+
     def test_report_operator_shard_installs_finance_in_schedule_and_recovery(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
@@ -156,6 +172,52 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             measurement,
         )
 
+    def test_bounded_mysql_binlog_uses_verified_tls_and_retains_each_sample(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  mysql-bounded-binlog:\n", 1)[1].split("  decode:\n", 1)[
+            0
+        ]
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/bounded-plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for marker in (
+            "needs: prepare",
+            "setup-tls.sh",
+            "mysql@sha256:",
+            "--require-secure-transport=ON",
+            "--publish 127.0.0.1::3306",
+            "CALC_FLOW_MYSQL_BINLOG_CA",
+            "bounded-account.mysql.txt",
+            "cargo test --release --locked --manifest-path "
+            "benchmarks/mysql-binlog-driver/probe/Cargo.toml",
+            "python -m unittest scripts.test_benchmark_mysql_bounded_binlog",
+            "read -r cpu observer < <(",
+            'taskset -c "$observer" timeout',
+            f"timeout {plan['outer_wall_clock_budget_seconds']}s "
+            "python -m scripts.benchmark_mysql_bounded_binlog",
+            "path: target/benchmark-results/mysql-bounded-binlog",
+            "if: always()",
+        ):
+            self.assertIn(marker, job)
+        self.assertEqual(plan["samples"], 10)
+        self.assertIsNone(plan["baseline"])
+
+    def test_bounded_mysql_binlog_fixture_grants_only_the_probe_table(self):
+        fixture = ROOT / "benchmarks/mysql-binlog-driver/bounded-account.mysql.txt"
+        self.assertTrue(fixture.is_file())
+        statements = fixture.read_text(encoding="utf-8").upper()
+        self.assertIn(
+            "GRANT CREATE, DROP, INSERT, SELECT ON "
+            "CALCFLOW.CALC_FLOW_BOUNDED_BINLOG_PROBE",
+            statements,
+        )
+        self.assertNotIn("GRANT ALL", statements)
+        self.assertNotIn("PROCESS ON", statements)
+
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
             "project"
@@ -180,6 +242,24 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn(f"--python-version {version}", shared)
         lock = (ROOT / "benchmarks/requirements.lock").read_text(encoding="utf-8")
         self.assertIn(f"--python-version {version}", lock.splitlines()[1])
+
+    def test_clickhouse_arrow_is_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  clickhouse-arrow:\n", suite)
+        job = suite.split("  clickhouse-arrow:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("clickhouse/clickhouse-server:24.12", job)
+        self.assertIn("--example clickhouse_arrow_benchmark", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("-m benchmarks.connectors.clickhouse_arrow.run", job)
+        self.assertIn('taskset -c "$observer"', job)
+        self.assertIn("name: benchmark-clickhouse-arrow-${{ github.run_id }}", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.json", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.csv", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.log", job)
 
     def test_finance_python_dependencies_use_a_python_39_hash_lock(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

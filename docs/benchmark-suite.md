@@ -42,6 +42,18 @@ On this page:
 - [Local reproduction](#local-reproduction)
 - [Performance-plan diagnostics](#performance-plan-diagnostics)
 
+The scheduled MySQL bounded binlog profile runs a standalone TLS probe for
+raw transaction admission. The isolated fixture verifies both a permitted
+Zstandard frame and an oversized advertised decoded payload against SQL and
+the existing binlog driver before recording absolute latency.
+See [the bounded MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md).
+
+The [finite MySQL connector profile](../benchmarks/connectors/batch_mysql/README.md)
+uses a separate MySQL 8.4 service and verifies native Arrow results against
+an independent SQL query. It reports absolute verified-drain times and
+retains the fixture, raw samples and executable provenance in
+`benchmark-batch-mysql-*` artifacts.
+
 ## Feature measurement scope
 
 The complete inventory below belongs to scheduled or explicitly requested broad
@@ -134,11 +146,10 @@ decode throughput side by side in the step log and uploads
 Its cold Kafka build stays off the Rust shard's timed path, and it carries no
 regression verdict.
 
-The [finite MySQL connector profile](../benchmarks/connectors/batch_mysql/README.md)
-uses a separate MySQL 8.4 service and verifies native Arrow results against
-an independent SQL query. It reports absolute verified-drain times and
-retains the fixture, raw samples and executable provenance in
-`benchmark-batch-mysql-*` artifacts.
+The [ClickHouse snapshot format profile](../benchmarks/connectors/clickhouse_arrow/README.md)
+compares interleaved JSONEachRow and ArrowStream reads of the same bounded
+snapshot. It independently verifies all output rows and archives process
+CPU, RSS, and response body counts in `benchmark-clickhouse-arrow-*` artifacts.
 
 The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
 measures an absolute batch collection with independently verified Arrow
@@ -218,6 +229,15 @@ guards run with pytest in `warm-10`; they are function-style tests and must not
 be handed to unittest discovery. The preparation inventory also accounts for
 the Rust release workflow's existing verifier tests. Neither check is waived
 to make a failed preparation job pass.
+
+
+The [Parquet row-group replay benchmark](../benchmarks/connectors/parquet_replay/README.md)
+runs on a separate Linux runner on the same schedule. Two optimized workers
+use the same source and saved cursor. The control reads through the prefix;
+the candidate seeks to the saved row group and offset. Independent PyArrow
+readback checks every ordered suffix row in each timed process. The job
+retains paired observations and provenance without changing the consolidated
+regression gate.
 
 ## Inputs, correctness and timing boundaries
 

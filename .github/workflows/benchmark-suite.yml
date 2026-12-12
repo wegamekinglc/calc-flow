@@ -30,6 +30,108 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "2"
 jobs:
+  clickhouse-arrow:
+    name: ClickHouse snapshot ArrowStream versus JSONEachRow
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      clickhouse:
+        image: mirror.gcr.io/clickhouse/clickhouse-server:24.12
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the locked observer
+        run: |
+          mkdir -p target/clickhouse-arrow-benchmark
+          uv venv target/clickhouse-arrow-venv
+          uv pip sync --python target/clickhouse-arrow-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/clickhouse-arrow-benchmark/host-cpu.json
+      - name: Build the optimized snapshot worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/clickhouse-arrow-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --locked --release -p calc-flow-connectors --features clickhouse \
+            --example clickhouse_arrow_benchmark \
+            2>&1 | tee target/clickhouse-arrow-benchmark/build.log
+      - name: Measure paired snapshot reads with independent row verification
+        shell: bash
+        env:
+          CLICKHOUSE_SERVICE: ${{ job.services.clickhouse.id }}
+        run: |
+          read -r engine observer service <<< "$(python - <<'PY'
+          import os
+          engine, observer, *remaining = sorted(os.sched_getaffinity(0))
+          print(engine, observer, ",".join(map(str, remaining)))
+          PY
+          )"
+          if [ -n "$service" ]; then
+            docker update --cpuset-cpus "$service" "$CLICKHOUSE_SERVICE"
+          fi
+          taskset -c "$observer" target/clickhouse-arrow-venv/bin/python \
+            -m benchmarks.connectors.clickhouse_arrow.run \
+            --binary target/clickhouse-arrow-build/release/examples/clickhouse_arrow_benchmark \
+            --service-port 8123 --engine-cpu "$engine" \
+            --output target/clickhouse-arrow-benchmark/profile \
+            2>&1 | tee target/clickhouse-arrow-benchmark/run.log
+      - name: Summarize the verified samples
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(
+              Path("target/clickhouse-arrow-benchmark/profile/results.json").read_text()
+          )
+          if result["status"] != "complete":
+              raise ValueError("ClickHouse connector profile did not complete")
+          summary = result["summary"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("## ClickHouse snapshot formats\n\n")
+              output.write("| Format | Verified drain | Page bytes | Peak RSS |\n")
+              output.write("|--------|----------------|------------|----------|\n")
+              for arm, name in (("baseline", "JSONEachRow"), ("candidate", "ArrowStream")):
+                  row = summary["medians"][arm]
+                  drain = row["verified_drain_seconds"] * 1000
+                  wire = row["page_body_bytes"]
+                  rss = row["engine_peak_rss_bytes"] / 2**20
+                  output.write(f"| {name} | {drain:.2f} ms | {wire:,.0f} | {rss:.2f} MiB |\n")
+              output.write(f"\nPaired verdict `{summary['verdict']}`.\n")
+          PY
+      - name: Retain ClickHouse connector measurements and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-clickhouse-arrow-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/clickhouse-arrow-benchmark/**/*.json
+            target/clickhouse-arrow-benchmark/**/*.csv
+            target/clickhouse-arrow-benchmark/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
   prepare:
     name: Resolve complete benchmark catalog and refs
     runs-on: ubuntu-latest
@@ -257,6 +359,86 @@ jobs:
           path: target/release/build.log
           retention-days: 30
 
+  parquet-replay:
+    name: Streaming Parquet row-group replay
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the locked observer
+        shell: bash
+        run: |
+          mkdir -p target/parquet-replay
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/parquet-replay/host-cpu.json
+          python - <<'OBSERVER'
+          import os
+
+          worker, observer, *_ = sorted(os.sched_getaffinity(0))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"PARQUET_WORKER_CPU={worker}\n")
+              environment.write(f"PARQUET_OBSERVER_CPU={observer}\n")
+          OBSERVER
+      - name: Build the exact optimized replay worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/parquet-replay-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors \
+            --example stream_parquet_replay_benchmark 2>&1 | tee target/parquet-replay/build.log
+      - name: Check matched replay against PyArrow
+        shell: bash
+        run: |
+          taskset -c "$PARQUET_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.parquet_replay.run \
+            --binary target/parquet-replay-build/release/examples/stream_parquet_replay_benchmark \
+            --cpu "$PARQUET_WORKER_CPU" --output target/parquet-replay/profile \
+            2>&1 | tee target/parquet-replay/run.log
+      - name: Publish replay observations
+        run: |
+          python - <<'SUMMARY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/parquet-replay/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("Parquet replay benchmark is incomplete")
+          summary = result["summary"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write(f'## Parquet row-group replay · {summary["verdict"]}\n\n')
+              output.write("| Arm | First batch | Verified drain | Peak RSS |\n")
+              output.write("|-----|-------------|----------------|----------|\n")
+              for name, row in summary["medians"].items():
+                  first = 1_000 * row["first_batch_seconds"]
+                  drain = 1_000 * row["verified_drain_seconds"]
+                  rss = row["worker_peak_rss_bytes"] / 2**20
+                  output.write(f"| {name} | {first:.2f} ms | {drain:.2f} ms | {rss:.2f} MiB |\n")
+          SUMMARY
+      - name: Retain raw Parquet replay evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-parquet-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/parquet-replay/**/*.json
+            target/parquet-replay/**/*.csv
+            target/parquet-replay/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
   suite:
     name: Benchmark ${{ matrix.id }}
     needs: [prepare, build]
@@ -478,6 +660,90 @@ jobs:
         with:
           name: benchmark-mysql-binlog-driver-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/benchmark-results/mysql-binlog-driver
+          if-no-files-found: error
+          retention-days: 90
+
+  mysql-bounded-binlog:
+    name: MySQL verified TLS raw binlog feasibility
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: target/mysql-binlog-benchmark
+      MYSQL_FIXTURE_IMAGE: mysql@sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Build the pinned bounded probe
+        shell: bash
+        run: |
+          mkdir -p target/benchmark-results/mysql-bounded-binlog
+          cargo build --release --locked --manifest-path benchmarks/mysql-binlog-driver/probe/Cargo.toml \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/build.log
+      - name: Verify bounded protocol and process lifecycle
+        shell: bash
+        run: |
+          cargo test --release --locked --manifest-path benchmarks/mysql-binlog-driver/probe/Cargo.toml \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/test.log
+          python -m unittest scripts.test_benchmark_mysql_bounded_binlog \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/collector-test.log
+      - name: Start isolated MySQL with the fixture TLS identity
+        shell: bash
+        run: |
+          fixture_tls="$RUNNER_TEMP/calc-flow-bounded-binlog-tls"
+          bash benchmarks/mysql-binlog-driver/setup-tls.sh "$fixture_tls"
+          mysql_group="$(timeout 180s docker run --rm --entrypoint id "$MYSQL_FIXTURE_IMAGE" -g mysql)"
+          sudo chgrp "$mysql_group" "$fixture_tls/mount" "$fixture_tls/mount/server.key"
+          chmod 750 "$fixture_tls/mount"
+          chmod 640 "$fixture_tls/mount/server.key"
+          chmod 644 "$fixture_tls/mount/ca.pem" "$fixture_tls/mount/server.pem"
+          docker run --detach --name cf-mysql-bounded-binlog --publish 127.0.0.1::3306 \
+            --env MYSQL_ROOT_PASSWORD=bounded-admin-fixture --env MYSQL_DATABASE=calcflow \
+            --mount "type=bind,src=$fixture_tls/mount,dst=/cf/tls,readonly" \
+            "$MYSQL_FIXTURE_IMAGE" --require-secure-transport=ON --server-id=89 \
+            --log-bin=calc-bin --binlog-checksum=CRC32 --binlog-row-image=FULL --binlog-row-metadata=FULL \
+            --ssl-ca=/cf/tls/ca.pem --ssl-cert=/cf/tls/server.pem --ssl-key=/cf/tls/server.key
+          for attempt in {1..30}; do
+            if timeout 5s docker exec --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
+              mysqladmin --host=127.0.0.1 --protocol=TCP --user=root ping; then
+              timeout 10s docker exec -i --env MYSQL_PWD=bounded-admin-fixture cf-mysql-bounded-binlog \
+                mysql --user=root < benchmarks/mysql-binlog-driver/bounded-account.mysql.txt
+              port="$(docker inspect --format '{{(index (index .NetworkSettings.Ports "3306/tcp") 0).HostPort}}' cf-mysql-bounded-binlog)"
+              printf 'CALC_FLOW_MYSQL_BINLOG_CA=%s\n' "$fixture_tls/mount/ca.pem" >> "$GITHUB_ENV"
+              printf 'CALC_FLOW_MYSQL_BINLOG_TEST_URL=mysql://cf_bounded:bounded-fixture@127.0.0.1:%s/calcflow?prefer_socket=false\n' "$port" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Measure admitted raw payload and verify guarded rejection
+        shell: bash
+        run: |
+          read -r cpu observer < <(python -c 'import os; cpus = sorted(os.sched_getaffinity(0)); print(cpus[0], cpus[-1])')
+          taskset -c "$observer" timeout 120s python -m scripts.benchmark_mysql_bounded_binlog \
+            --binary target/mysql-binlog-benchmark/release/calc-flow-mysql-binlog-driver-probe \
+            --cpu "$cpu" --output target/benchmark-results/mysql-bounded-binlog/profile \
+            2>&1 | tee target/benchmark-results/mysql-bounded-binlog/run.log
+          cat target/benchmark-results/mysql-bounded-binlog/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain MySQL diagnostics and stop fixture
+        if: always()
+        shell: bash
+        run: |
+          if docker inspect cf-mysql-bounded-binlog >/dev/null 2>&1; then
+            docker logs cf-mysql-bounded-binlog > target/benchmark-results/mysql-bounded-binlog/server.log 2>&1
+            docker rm --force cf-mysql-bounded-binlog
+          fi
+      - name: Retain raw samples and artifact identities
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-mysql-bounded-binlog-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/mysql-bounded-binlog
           if-no-files-found: error
           retention-days: 90
 

@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "kind": "absolute_raw_mysql_binlog_diagnostic",
+  "baseline": null,
+  "candidate": "standalone TLS-authenticated asynchronous raw MySQL file-position dump",
+  "case": "admit_and_fingerprint_one_verified_zstd_transaction",
+  "connection_to_change": "Verify the TLS and raw bytes boundary before any decoded transaction output",
+  "samples": 10,
+  "warmups": 1,
+  "rows": 16,
+  "oversized_proof_rows": 128,
+  "max_physical_payload_bytes": 262144,
+  "max_advertised_decoded_bytes": 65536,
+  "outer_wall_clock_budget_seconds": 120,
+  "worker_wall_clock_budget_seconds": 90,
+  "retained_measurement": "TCP and verified TLS setup through checksum check, decoded-size admission and raw payload CRC32",
+  "build_outside_acquisition_budget": true
+}
