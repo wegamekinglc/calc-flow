@@ -1351,14 +1351,15 @@ mod tests {
     fn snapshot_cursor_persists_bound_and_uses_monotonic_page_order() {
         let mut source = ClickHouseSource::new(config()).unwrap();
         source.upper_bound = Some(("2026-01-02".into(), "9".into()));
-        let values = source
-            .json_cursor(&serde_json::json!({
+        let page = source
+            .decode_json_page(&[serde_json::json!({
                 "updated_at": "2026-01-01",
                 "id": 7,
                 "label": "event"
-            }))
+            })])
+            .unwrap()
             .unwrap();
-        let cursor = source.make_cursor(&values, 1).unwrap();
+        let cursor = source.make_cursor(&page.cursor, 1).unwrap();
         assert_eq!(cursor.order(), 1_u64.to_be_bytes());
         assert_eq!(
             cursor.payload()["upper_tie_breaker"],
