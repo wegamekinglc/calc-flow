@@ -814,6 +814,117 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  batch-s3:
+    name: Version-pinned S3 Parquet projection
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: target/batch-s3-build
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare locked observer and verified S3 service
+        shell: bash
+        run: |
+          mkdir -p target/s3-service/data target/s3-benchmark
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          curl -fsSL --max-time 180 \
+            https://github.com/rustfs/rustfs/releases/download/1.0.0/rustfs-linux-x86_64-gnu-v1.0.0.zip \
+            -o target/s3-service/rustfs.zip
+          printf '%s\n' '2d5059501745682664c3d345b22274b66079c952fbec7e1ce66980ef4515cd42  target/s3-service/rustfs.zip' \
+            | sha256sum --check
+          python - <<'PYTHON'
+          from pathlib import Path
+          from shutil import copyfileobj
+          from zipfile import ZipFile
+
+          directory = Path("target/s3-service")
+          with ZipFile(directory / "rustfs.zip") as archive:
+              (member,) = (name for name in archive.namelist() if Path(name).name == "rustfs")
+              executable = directory / "rustfs"
+              with archive.open(member) as source, executable.open("wb") as target:
+                  copyfileobj(source, target)
+              executable.chmod(0o755)
+          PYTHON
+          lscpu --json > target/s3-benchmark/host-cpu.json
+      - name: Build the optimized worker
+        shell: bash
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --features s3 \
+            --example batch_s3_benchmark 2>&1 | tee target/s3-benchmark/build.log
+      - name: Check the live versioned service, then measure matched readbacks
+        shell: bash
+        run: |
+          export S3_TEST_ENDPOINT=http://127.0.0.1:19354
+          export S3_TEST_ACCESS_KEY_ID="$(python -c 'import secrets; print(secrets.token_hex(12))')"
+          export S3_TEST_SECRET_ACCESS_KEY="$(python -c 'import secrets; print(secrets.token_hex(20))')"
+          (
+            cd target/s3-service
+            RUSTFS_ACCESS_KEY="$S3_TEST_ACCESS_KEY_ID" RUSTFS_SECRET_KEY="$S3_TEST_SECRET_ACCESS_KEY" \
+              RUSTFS_CONSOLE_ENABLE=false exec ./rustfs server \
+              --address 127.0.0.1:19354 ./data
+          ) > target/s3-service/server.log 2>&1 &
+          service_pid=$!
+          cleanup() {
+            kill "$service_pid" 2>/dev/null || true
+            wait "$service_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused --max-time 20 \
+            "$S3_TEST_ENDPOINT/health" > /dev/null
+          benchmark_python=target/benchmark-venv/bin/python
+          "$benchmark_python" -m benchmarks.connectors.batch_s3.fixture --output target/s3-tests
+          CALC_FLOW_S3_TEST_FIXTURE="$PWD/target/s3-tests/fixture.json" \
+            cargo test --release --locked -p calc-flow-connectors --features s3 \
+              --test finite_s3 2>&1 | tee target/s3-benchmark/live-tests.log
+          read -r worker_cpu observer_cpu < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.batch_s3.run \
+            --binary target/batch-s3-build/release/examples/batch_s3_benchmark \
+            --service target/s3-service/rustfs --cpu "$worker_cpu" \
+            --output target/s3-benchmark/profile 2>&1 | tee target/s3-benchmark/run.log
+      - name: Summarize matched S3 observations
+        run: |
+          python - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/s3-benchmark/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("S3 profile is incomplete")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Version-pinned S3 Parquet projection\n\n")
+              summary.write("| Arm | Verified drain | S3 response bytes | Peak RSS |\n")
+              summary.write("|-----|----------------|-------------------|----------|\n")
+              for arm, medians in result["summary"]["medians"].items():
+                  drain = medians["verified_drain_seconds"] * 1000
+                  s3 = medians["s3_response_bytes"]
+                  rss = medians["worker_peak_rss_bytes"] / 2**20
+                  summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {rss:.2f} MiB |\n")
+          PYTHON
+      - name: Retain raw S3 benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-batch-s3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/s3-benchmark/**/*.json
+            target/s3-benchmark/**/*.csv
+            target/s3-benchmark/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
   batch-parquet:
     name: Batch ${{ matrix.input_format }} connector (${{ matrix.profile }})
     needs: [prepare, build]

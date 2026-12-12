@@ -12,6 +12,7 @@ repository.workspace = true
 [features]
 default = ["file"]
 mysql = ["dep:mysql_async", "dep:chrono", "dep:hex", "dep:sha2", "dep:rustls", "arrow/ipc"]
+s3 = ["file", "dep:object_store", "dep:reqwest", "dep:url", "parquet?/async"]
 file = [
     "arrow/ipc",
     "dep:csv-core",
@@ -33,11 +34,24 @@ kafka = [
     "dep:sha2",
     "fixed-json",
 ]
-clickhouse = ["dep:datafusion", "dep:futures-util", "dep:hex", "dep:reqwest", "dep:serde", "dep:sha2"]
+clickhouse = [
+    "dep:datafusion",
+    "dep:futures-util",
+    "dep:hex",
+    "dep:reqwest",
+    "dep:serde",
+    "dep:sha2",
+    "reqwest/json",
+    "reqwest/query",
+    "reqwest/stream",
+]
 http = [
     "dep:reqwest",
     "dep:tracing",
     "fixed-json",
+    "reqwest/json",
+    "reqwest/query",
+    "reqwest/stream",
 ]
 fixed-json = ["serde_json/raw_value"]
 websocket = [
@@ -74,6 +88,8 @@ arrow-json = "=60.2.0"
 async-trait.workspace = true
 datafusion = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"], optional = true }
+url = { version = "=2.5.9", optional = true }
 hex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 bytes = "=1.12.1"
@@ -87,12 +103,7 @@ chrono = { workspace = true, optional = true }
 postgres-types = { version = "=0.2.14", optional = true }
 futures-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-reqwest = { version = "=0.13.4", default-features = false, features = [
-    "json",
-    "query",
-    "rustls",
-    "stream",
-], optional = true }
+reqwest = { version = "=0.13.4", default-features = false, features = ["rustls"], optional = true }
 serde = { workspace = true, optional = true }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = [
     "connect",
@@ -236,6 +247,10 @@ required-features = ["websocket"]
 [[example]]
 name = "batch_parquet_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "batch_s3_benchmark"
+required-features = ["s3"]
 
 [[example]]
 name = "batch_clickhouse_benchmark"
