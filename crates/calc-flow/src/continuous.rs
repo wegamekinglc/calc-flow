@@ -636,6 +636,10 @@ pub struct SourceBinding {
 }
 
 impl SourceBinding {
+    pub(crate) fn require_natural_eof(&mut self) {
+        self.inner.require_natural_eof = true;
+    }
+
     /// Owns a source connector using the default source-provided watermark policy.
     pub fn new(source: impl StreamSource + 'static) -> Self {
         let requires_managed_checkpoints = source.requires_managed_checkpoints();
