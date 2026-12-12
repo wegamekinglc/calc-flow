@@ -17,6 +17,11 @@ measurements. Use the current guides for supported behavior.
   through bounded byte ranges and supports data-only batch projects from
   Python with the `connector-s3` build feature.
 
+- 2026-12-12: Collect finite ClickHouse sources from compiled batch projects.
+  The Rust reader captures an upper composite key and pages through a bounded,
+  exact Arrow schema on ordinary append tables. See
+  [finite ClickHouse collection](docs/table-engine/connectors/clickhouse.md#finite-batch-collection).
+
 - 2026-12-12: Bind local Parquet inputs and outputs to batch programs.
   The Rust reader pushes down selected columns and supported row-group
   predicates. Python can collect Arrow tables or write a Parquet target and
@@ -26,6 +31,9 @@ measurements. Use the current guides for supported behavior.
 - 2026-12-12: Add opt-in row and byte targets for streaming Parquet file
   parts. The file sink groups adjacent batches in the same checkpoint epoch,
   preserving the order and the publication contract.
+
+- 2026-12-12: Add opt-in multi-row prepared inserts to the ordinary PostgreSQL
+  append sink. Each write still commits in one transaction.
 
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the

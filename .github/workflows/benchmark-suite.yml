@@ -121,6 +121,88 @@ jobs:
           scripts.test_verify_symbolic_milestone_perf
           scripts.test_write_criterion_provenance
 
+  kafka-ready:
+    name: Kafka source (${{ matrix.profile }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: paired
+            partitions: 2
+          - profile: ordinary
+            partitions: 2
+          - profile: single
+            partitions: 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      kafka:
+        image: mirror.gcr.io/apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare broker topic and independent client
+        shell: bash
+        env:
+          KAFKA_BENCH_CONTAINER: ${{ job.services.kafka.id }}
+          KAFKA_BENCH_PARTITIONS: ${{ matrix.partitions }}
+        run: |
+          mkdir -p target/kafka-ready-benchmark
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
+          KAFKA_BENCH_TOPIC="cf-kafka-ready-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for retry in {1..15}; do
+            if timeout 10s docker exec "$KAFKA_BENCH_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:9092 --create --if-not-exists \
+              --topic "$KAFKA_BENCH_TOPIC" --partitions "$KAFKA_BENCH_PARTITIONS" --replication-factor 1; then
+              printf 'KAFKA_BENCH_TOPIC=%s\n' "$KAFKA_BENCH_TOPIC" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Build optimized Kafka ready-message worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-ready-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --features kafka \
+            --example kafka_ready_benchmark \
+            2>&1 | tee target/kafka-ready-benchmark/build.log
+      - name: Measure native delivery with independent Kafka readback
+        shell: bash
+        env:
+          KAFKA_BENCH_PROFILE: ${{ matrix.profile }}
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer" python -m benchmarks.connectors.kafka_ready.run \
+            --binary target/kafka-ready-build/release/examples/kafka_ready_benchmark \
+            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_BENCH_TOPIC" \
+            --cpu "$engine" --profile "$KAFKA_BENCH_PROFILE" \
+            --output target/kafka-ready-benchmark/profile \
+            2>&1 | tee target/kafka-ready-benchmark/run.log
+      - name: Retain raw Kafka ready-message measurements
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-ready-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/kafka-ready-benchmark/**/*.json
+            target/kafka-ready-benchmark/**/*.log
+            target/kafka-ready-benchmark/**/*.csv
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: Release benchmark wheel (${{ matrix.side }})
     needs: prepare
@@ -338,6 +420,66 @@ jobs:
             !target/benchmark-results/**/site/**
           if-no-files-found: error
           retention-days: 30
+
+  mysql-binlog-driver:
+    name: MySQL binlog driver diagnostics
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: calcflow-test
+          MYSQL_ROOT_HOST: '%'
+          MYSQL_DATABASE: calcflow
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "mysqladmin ping -h127.0.0.1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CARGO_TARGET_DIR: target/mysql-binlog-benchmark
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Compile the pinned standalone probe
+        shell: bash
+        run: |
+          mkdir -p target/benchmark-results/mysql-binlog-driver
+          cargo build --release --locked --manifest-path benchmarks/mysql-binlog-driver/probe/Cargo.toml \
+            2>&1 | tee target/benchmark-results/mysql-binlog-driver/build.log
+      - name: Enable the isolated fixture's complete table metadata
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          docker exec --env MYSQL_PWD=calcflow-test "$MYSQL_CONTAINER" mysql --user=root \
+            -e "SET GLOBAL binlog_row_metadata = 'FULL'"
+      - name: Verify commit semantics and measure absolute driver timings
+        env:
+          CALC_FLOW_MYSQL_BINLOG_TEST_URL: mysql://root:calcflow-test@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/calcflow?prefer_socket=false
+        shell: bash
+        run: |
+          timeout 120s python -m scripts.benchmark_mysql_binlog_driver \
+            --binary target/mysql-binlog-benchmark/release/calc-flow-mysql-binlog-driver-probe \
+            --output target/benchmark-results/mysql-binlog-driver/profile \
+            2>&1 | tee target/benchmark-results/mysql-binlog-driver/run.log
+          cat target/benchmark-results/mysql-binlog-driver/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain raw observations and source provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-mysql-binlog-driver-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/mysql-binlog-driver
+          if-no-files-found: error
+          retention-days: 90
 
   decode:
     name: Connector decode throughput (informational)
@@ -647,6 +789,108 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  batch-clickhouse:
+    name: Finite native ClickHouse snapshot collection
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      clickhouse:
+        image: mirror.gcr.io/clickhouse/clickhouse-server:24.12
+        env:
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the locked observer
+        run: |
+          mkdir -p target/batch-clickhouse-benchmark
+          uv venv target/batch-clickhouse-venv
+          uv pip sync --python target/batch-clickhouse-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/batch-clickhouse-benchmark/host-cpu.json
+      - name: Build the optimized finite worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/batch-clickhouse-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --locked --release -p calc-flow-connectors --features clickhouse \
+            --example batch_clickhouse_benchmark \
+            2>&1 | tee target/batch-clickhouse-benchmark/build.log
+      - name: Measure complete snapshot collection with independent row verification
+        shell: bash
+        env:
+          CLICKHOUSE_SERVICE: ${{ job.services.clickhouse.id }}
+        run: |
+          read -r engine observer service <<< "$(python - <<'PY'
+          import os
+          engine, observer, *remaining = sorted(os.sched_getaffinity(0))
+          print(engine, observer, ",".join(map(str, remaining)))
+          PY
+          )"
+          if [ -n "$service" ]; then
+            docker update --cpuset-cpus "$service" "$CLICKHOUSE_SERVICE"
+          fi
+          taskset -c "$observer" target/batch-clickhouse-venv/bin/python \
+            -m benchmarks.connectors.batch_clickhouse.run \
+            --binary target/batch-clickhouse-build/release/examples/batch_clickhouse_benchmark \
+            --service-port 8123 --engine-cpu "$engine" \
+            --output target/batch-clickhouse-benchmark/profile \
+            2>&1 | tee target/batch-clickhouse-benchmark/run.log
+      - name: Summarize the verified samples
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(
+              Path("target/batch-clickhouse-benchmark/profile/results.json").read_text()
+          )
+          if result["status"] != "complete":
+              raise ValueError("finite ClickHouse profile did not complete")
+          row = result["medians"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("## Finite ClickHouse collection\n\n")
+              output.write("| Native collect | Verified drain | Worker CPU | Peak RSS |\n")
+              output.write("|----------------|----------------|------------|----------|\n")
+              collect_ms = row["collect_seconds"] * 1000
+              drain_ms = row["verified_drain_seconds"] * 1000
+              cpu_ms = row["engine_cpu_seconds"] * 1000
+              rss_mib = row["engine_peak_rss_bytes"] / 2**20
+              output.write(
+                  f"| {collect_ms:.2f} ms | {drain_ms:.2f} ms | {cpu_ms:.2f} ms | {rss_mib:.2f} MiB |\n"
+              )
+          PY
+      - name: Retain finite ClickHouse observations and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-batch-clickhouse-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/batch-clickhouse-benchmark/**/*.json
+            target/batch-clickhouse-benchmark/**/*.csv
+            target/batch-clickhouse-benchmark/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
   stream-parquet-parts:
     name: Streaming Parquet part grouping
     needs: prepare
@@ -737,5 +981,94 @@ jobs:
         with:
           name: benchmark-complete-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/benchmark-summary
+          if-no-files-found: error
+          retention-days: 30
+
+  postgres-append:
+    name: PostgreSQL ordinary append connector
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CALC_FLOW_PG_BENCH_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare independent PostgreSQL client
+        shell: bash
+        run: |
+          mkdir -p target/postgres-append-benchmark
+          lscpu --json > target/postgres-append-benchmark/host-cpu.json
+          if ! command -v psql >/dev/null; then
+            timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+            timeout 5m sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+      - name: Build optimized PostgreSQL append worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/postgres-append-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features postgresql --example postgres_append_benchmark \
+            2>&1 | tee target/postgres-append-benchmark/build.log
+      - name: Measure committed PostgreSQL append with external readback
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer" python -m benchmarks.connectors.postgres_append.run \
+            --binary target/postgres-append-build/release/examples/postgres_append_benchmark \
+            --psql "$(command -v psql)" --cpus "$engine" \
+            --output target/postgres-append-benchmark/profile \
+            2>&1 | tee target/postgres-append-benchmark/run.log
+      - name: Publish connector profile timings
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("target/postgres-append-benchmark/profile/results.json")
+          result = json.loads(path.read_text())
+          if result["status"] != "complete":
+              raise ValueError("PostgreSQL benchmark is incomplete")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## PostgreSQL ordinary append\n\n")
+              summary.write("| Run | Verified drain | Verified rows/s |\n")
+              summary.write("|-----|----------------|-----------------|\n")
+              for label, sample in result["summary"]["medians"].items():
+                  drain = sample["verified_drain_seconds"] * 1000
+                  rate = sample["verified_rows_per_second"]
+                  summary.write(f"| {label} | {drain:.2f} ms | {rate:,.0f} |\n")
+          PY
+      - name: Retain raw PostgreSQL append results and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-postgres-append-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/postgres-append-benchmark/**/*.json
+            target/postgres-append-benchmark/**/*.log
+            target/postgres-append-benchmark/**/*.csv
           if-no-files-found: error
           retention-days: 30

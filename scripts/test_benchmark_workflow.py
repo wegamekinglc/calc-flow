@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 import unittest
@@ -10,6 +11,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_postgres_append_runs_with_service_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  postgres-append:\n", suite)
+        job = suite.split("  postgres-append:\n", 1)[1]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("image: postgres:16", job)
+        self.assertIn("--health-cmd pg_isready", job)
+        self.assertIn("--example postgres_append_benchmark", job)
+        self.assertIn("-m benchmarks.connectors.postgres_append.run", job)
+        self.assertIn("--psql", job)
+        self.assertIn("if: always()", job)
+        for suffix in ("json", "log", "csv"):
+            self.assertIn(f"target/postgres-append-benchmark/**/*.{suffix}", job)
+        summary = suite.split("  summary:\n", 1)[1].split("  postgres-append:\n", 1)[0]
+        self.assertIn("needs: [prepare, build, suite]", summary)
+        self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
+
     def test_recovery_mode_does_not_start_standard_diagnostics(self):
         workflow = (ROOT / ".github/workflows/benchmarks.yml").read_text(
             encoding="utf-8"
@@ -101,6 +122,38 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertLess(
             recovery.index("trap stop_monitor EXIT"),
             recovery.index("sudo fallocate"),
+        )
+
+    def test_mysql_binlog_driver_resolves_service_port_in_measurement_step(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = re.split(
+            r"\n  [\w-]+:\n",
+            workflow.split("  mysql-binlog-driver:\n", 1)[1],
+            maxsplit=1,
+        )[0]
+        definition, steps = job.split("    steps:\n", 1)
+        port = "${{ job.services.mysql.ports['3306'] }}"
+        self.assertIn("          - 3306/tcp\n", definition)
+        self.assertNotIn("job.services.", definition)
+        measurement = steps.split(
+            "- name: Verify commit semantics and measure absolute driver timings", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertRegex(
+            measurement,
+            r"(?m)^        env:\n          CALC_FLOW_MYSQL_BINLOG_TEST_URL:"
+            rf" mysql://[^\n]+@127\.0\.0\.1:{re.escape(port)}/",
+        )
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn(
+            f"timeout {plan['outer_wall_clock_budget_seconds']}s "
+            "python -m scripts.benchmark_mysql_binlog_driver",
+            measurement,
         )
 
     def test_dependency_lock_excludes_the_current_workspace_distribution(self):
@@ -195,6 +248,27 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "  sql-datafusion-matrix:\n", 1
         )[0]
         self.assertIn("--warmups 2", paired)
+
+    def test_kafka_ready_batching_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  kafka-ready:\n", 1)[1]
+        for text in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "apache/kafka:3.9.0",
+            '--partitions "$KAFKA_BENCH_PARTITIONS"',
+            "profile: paired",
+            "profile: ordinary",
+            "profile: single",
+            "KAFKA_BENCH_PARTITIONS",
+            '--profile "$KAFKA_BENCH_PROFILE"',
+            "kafka_ready_benchmark",
+            "benchmarks.connectors.kafka_ready.run",
+            "if: always()",
+        ):
+            self.assertIn(text, job)
 
     def test_complete_suite_runs_twice_daily_outside_regular_ci(self):
         linux = (ROOT / ".github/workflows/ci-linux.yml").read_text(encoding="utf-8")
@@ -578,6 +652,23 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("--output target/s3-benchmark/stream", job)
         self.assertIn("benchmark-batch-s3-${{ github.run_id }}", job)
         self.assertIn("target/s3-benchmark/**/*.json", job)
+
+    def test_finite_clickhouse_is_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  batch-clickhouse:\n", suite)
+        job = suite.split("  batch-clickhouse:\n", 1)[1].split("  summary:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("clickhouse/clickhouse-server:24.12", job)
+        self.assertIn("--example batch_clickhouse_benchmark", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("-m benchmarks.connectors.batch_clickhouse.run", job)
+        self.assertIn('taskset -c "$observer"', job)
+        self.assertIn("benchmark-batch-clickhouse-${{ github.run_id }}", job)
+        for extension in ("json", "csv", "log"):
+            self.assertIn(f"target/batch-clickhouse-benchmark/**/*.{extension}", job)
 
     def test_large_shard_budgets_cover_complete_measurements(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(

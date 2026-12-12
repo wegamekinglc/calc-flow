@@ -25,6 +25,8 @@ kafka = [
     "fixed-json",
 ]
 clickhouse = [
+    "dep:datafusion",
+    "dep:futures-util",
     "dep:hex",
     "dep:reqwest",
     "dep:serde",
@@ -194,6 +196,10 @@ name = "22_kafka_sink"
 required-features = ["file", "kafka"]
 
 [[example]]
+name = "postgres_append_benchmark"
+required-features = ["postgresql"]
+
+[[example]]
 name = "23_postgresql_sink"
 required-features = ["file", "postgresql"]
 
@@ -210,6 +216,10 @@ name = "websocket_orders"
 required-features = ["websocket"]
 
 [[example]]
+name = "kafka_ready_benchmark"
+required-features = ["kafka"]
+
+[[example]]
 name = "native_ndjson_poc"
 required-features = ["websocket"]
 
@@ -224,6 +234,10 @@ required-features = ["s3"]
 [[example]]
 name = "stream_s3_benchmark"
 required-features = ["s3"]
+
+[[example]]
+name = "batch_clickhouse_benchmark"
+required-features = ["clickhouse"]
 
 [[example]]
 name = "stream_parquet_parts_benchmark"
