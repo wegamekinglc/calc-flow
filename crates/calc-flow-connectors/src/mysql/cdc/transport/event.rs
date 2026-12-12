@@ -1,3 +1,4 @@
+use super::super::cursor::FIRST_BINLOG_OFFSET;
 use super::{Event, EventKind, MIN_EVENT_BYTES, ProtocolResult};
 
 pub(super) const ROTATE: u8 = 4;
@@ -51,14 +52,36 @@ pub(super) fn check_rotate(packet: &[u8], file: &str, offset: u64) -> ProtocolRe
     if event.kind != ROTATE {
         return Err("expected initial synthetic MySQL binlog rotate");
     }
-    let (position, name) = event
-        .body
-        .split_first_chunk::<8>()
-        .ok_or("truncated MySQL binlog rotate")?;
-    if u64::from_le_bytes(*position) != offset || name != file.as_bytes() || event.end != 0 {
+    let (position, name) = rotate_target(event.body)?;
+    if position != offset || name != file.as_bytes() || event.end != 0 {
         return Err("MySQL binlog rotate differs from the requested position");
     }
     Ok(())
+}
+
+fn rotate_target(body: &[u8]) -> ProtocolResult<(u64, &[u8])> {
+    let (position, name) = body
+        .split_first_chunk::<8>()
+        .ok_or("truncated MySQL binlog rotate")?;
+    Ok((u64::from_le_bytes(*position), name))
+}
+
+pub(super) fn next_file(file: &str, body: &[u8]) -> ProtocolResult<String> {
+    let (offset, name) = rotate_target(body)?;
+    let (stem, suffix) = file
+        .rsplit_once('.')
+        .ok_or("invalid MySQL binlog file name")?;
+    let number = suffix
+        .parse::<u32>()
+        .map_err(|_| "invalid MySQL binlog file number")?;
+    if suffix.len() != 6 || number >= 999_999 {
+        return Err("MySQL binlog file sequence exhausted or invalid");
+    }
+    let expected = format!("{stem}.{:06}", number + 1);
+    if offset != FIRST_BINLOG_OFFSET || name != expected.as_bytes() {
+        return Err("MySQL binlog rotate must start the next consecutive file at byte 4");
+    }
+    Ok(expected)
 }
 
 pub(super) fn check_format(packet: &[u8], offset: u64) -> ProtocolResult<u64> {
@@ -71,7 +94,7 @@ pub(super) fn check_format(packet: &[u8], offset: u64) -> ProtocolResult<u64> {
     if event.end == 0 {
         return Ok(offset);
     }
-    if offset == 4 {
+    if offset == FIRST_BINLOG_OFFSET {
         return physical_end(&event, offset);
     }
     Err("unexpected MySQL binlog format position")
@@ -87,6 +110,7 @@ fn valid_format(event: &Frame<'_>) -> bool {
 const SUPPORTED_EVENTS: [Option<EventKind>; 41] = {
     let mut kinds = [None; 41];
     kinds[2] = Some(EventKind::Query);
+    kinds[4] = Some(EventKind::Rotate);
     kinds[16] = Some(EventKind::Xid);
     kinds[19] = Some(EventKind::TableMap);
     kinds[27] = Some(EventKind::Heartbeat);
@@ -101,9 +125,6 @@ const SUPPORTED_EVENTS: [Option<EventKind>; 41] = {
 };
 
 fn kind(code: u8) -> ProtocolResult<EventKind> {
-    if code == ROTATE {
-        return Err("MySQL binlog file rotated; a new verified file cut is required");
-    }
     SUPPORTED_EVENTS
         .get(usize::from(code))
         .copied()
@@ -190,13 +211,54 @@ mod tests {
     #[test]
     fn test_fake_rotate_requires_the_exact_opened_file_and_offset() {
         let file = "binlog.000012";
-        let mut body = 128_u64.to_le_bytes().to_vec();
-        body.extend(file.as_bytes());
+        let body = rotate_body(128, file);
         let packet = packet(ROTATE, 0, &body);
         assert!(check_rotate(&packet, file, 128).is_ok());
         assert!(check_rotate(&packet, file, 127).is_err());
         assert!(check_rotate(&packet, "binlog.000013", 128).is_err());
         assert!(admit(packet, file, 128).is_err());
+    }
+
+    fn rotate_body(offset: u64, file: &str) -> Vec<u8> {
+        let mut body = offset.to_le_bytes().to_vec();
+        body.extend(file.as_bytes());
+        body
+    }
+
+    #[test]
+    fn test_live_rotate_must_end_at_the_next_physical_position_in_the_old_file() {
+        let file = "mysql-bin.000009";
+        let body = rotate_body(4, "mysql-bin.000010");
+        let end = u32::try_from(128 + MIN_EVENT_BYTES + body.len()).unwrap();
+        let live = packet(ROTATE, end, &body);
+        assert!(check_rotate(&live, "mysql-bin.000010", 4).is_err());
+        assert!(admit(live.clone(), file, 127).is_err());
+        assert!(admit(packet(ROTATE, 0, &body), file, 128).is_err());
+        let event = admit(live, file, 128).unwrap();
+        assert_eq!(event.kind, EventKind::Rotate);
+        assert_eq!(next_file(file, &event.bytes).unwrap(), "mysql-bin.000010");
+    }
+
+    #[test]
+    fn test_rotation_rejects_gaps_rewinds_and_noncanonical_targets() {
+        let file = "binlog.000009";
+        for target in [
+            "binlog.000009",
+            "binlog.000008",
+            "binlog.000011",
+            "other.000010",
+            "binlog.10",
+            "binlog.00001x",
+            "binlog.000010\0",
+        ] {
+            assert!(
+                next_file(file, &rotate_body(4, target)).is_err(),
+                "{target}"
+            );
+        }
+        assert!(next_file(file, &rotate_body(5, "binlog.000010")).is_err());
+        assert!(next_file(file, &[4; 7]).is_err());
+        assert!(next_file("binlog.999999", &rotate_body(4, "binlog.1000000")).is_err());
     }
 
     #[test]
@@ -216,6 +278,7 @@ mod tests {
         );
         assert!(check_format(&packet(FORMAT_DESCRIPTION, end, &fde), 128).is_err());
         fde[57] = 0;
+        assert!(check_format(&packet(FORMAT_DESCRIPTION, end, &fde), 4).is_err());
         assert!(check_format(&packet(FORMAT_DESCRIPTION, 0, &fde), 128).is_err());
 
         let body = b"binlog.000012";

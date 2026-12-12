@@ -8,10 +8,10 @@ use super::{
     super::snapshot_cut::MySqlSnapshotCut,
     batch::{EventBatch, MAX_VALUE_BYTES, schema},
     config::{CdcConfig, Endpoint, MAX_EVENT_BYTES},
-    cursor::Position,
+    cursor::{FIRST_BINLOG_OFFSET, Position},
     decode::{Target, decode_transaction},
     fail,
-    transport::{Event, EventKind, Feed, FeedOptions},
+    transport::{Event, EventKind, Feed, FeedOptions, next_file},
 };
 
 const MAX_CHANGES: usize = 64;
@@ -26,8 +26,9 @@ pub(super) struct Source {
 }
 
 struct Reading {
+    // Private read position. Only publish() can advance the runner's cursor.
     position: Position,
-    feed: Feed,
+    feed: Option<Feed>,
     expects_payload: bool,
 }
 
@@ -84,27 +85,6 @@ impl Source {
         Ok(position)
     }
 
-    async fn connect(&self, position: &Position) -> Result<Feed> {
-        let opts = &self.endpoint.opts;
-        Feed::open(
-            FeedOptions {
-                host: opts.ip_or_hostname(),
-                port: opts.tcp_port(),
-                user: opts.user().expect("validated user"),
-                password: opts.pass().unwrap_or_default(),
-                database: self.endpoint.database(),
-                ca_pem: &self.endpoint.ca,
-                server_id: self.config.server_id,
-                expected_uuid: &position.server_uuid,
-                file: &position.file,
-                offset: position.offset,
-                max_event_bytes: MAX_EVENT_BYTES,
-            },
-            self.config.timeout,
-        )
-        .await
-    }
-
     async fn prepare(&self, cursor: Option<&Cursor>) -> Result<(Reading, Option<SourceEvent>)> {
         let (position, initial) = if let Some(cursor) = cursor {
             (self.restore(cursor).await?, None)
@@ -112,11 +92,11 @@ impl Source {
             let (position, initial) = self.initial_snapshot().await?;
             (position, Some(initial))
         };
-        let feed = self.connect(&position).await?;
+        let feed = Reading::connect(&self.config, &self.endpoint, &position).await?;
         Ok((
             Reading {
                 position,
-                feed,
+                feed: Some(feed),
                 expects_payload: false,
             },
             initial,
@@ -136,15 +116,64 @@ fn publish(
 }
 
 impl Reading {
+    async fn connect(config: &CdcConfig, endpoint: &Endpoint, position: &Position) -> Result<Feed> {
+        let opts = &endpoint.opts;
+        Feed::open(
+            FeedOptions {
+                host: opts.ip_or_hostname(),
+                port: opts.tcp_port(),
+                user: opts.user().expect("validated user"),
+                password: opts.pass().unwrap_or_default(),
+                database: endpoint.database(),
+                ca_pem: &endpoint.ca,
+                server_id: config.server_id,
+                expected_uuid: &position.server_uuid,
+                file: &position.file,
+                offset: position.offset,
+                max_event_bytes: MAX_EVENT_BYTES,
+            },
+            config.timeout,
+        )
+        .await
+    }
+
+    fn rotate(&mut self, body: &[u8], follow: bool) -> Result<()> {
+        if !follow {
+            return Err(fail(
+                "read",
+                "MySQL binlog file rotated; a new verified file cut is required",
+            ));
+        }
+        if self.expects_payload {
+            return Err(fail("read", "MySQL binlog rotated inside a transaction"));
+        }
+        self.position.file = next_file(&self.position.file, body)?;
+        self.position.offset = FIRST_BINLOG_OFFSET;
+        self.feed = None;
+        Ok(())
+    }
+
+    async fn read_event(&mut self, config: &CdcConfig, endpoint: &Endpoint) -> Result<Event> {
+        // Retain the exact target across a cancelled poll. A new dump verifies
+        // TLS, the original server UUID, the requested cut and the file format.
+        let feed = match &mut self.feed {
+            Some(feed) => feed,
+            None => self
+                .feed
+                .insert(Self::connect(config, endpoint, &self.position).await?),
+        };
+        // Bound a whole packet, including a stalled header or body.
+        tokio::time::timeout(config.timeout, feed.next())
+            .await
+            .map_err(|_| fail("read", "MySQL replication event or heartbeat timed out"))?
+    }
+
     async fn next(&mut self, config: &CdcConfig, endpoint: &Endpoint) -> Result<SourceEvent> {
         loop {
-            // The server emits heartbeats even during business inactivity.
-            // Bound a whole packet, including a stalled header or body.
-            let event = tokio::time::timeout(config.timeout, self.feed.next())
-                .await
-                .map_err(|_| fail("read", "MySQL replication event or heartbeat timed out"))??;
+            let event = self.read_event(config, endpoint).await?;
             match event.kind {
                 EventKind::Heartbeat => return Ok(SourceEvent::Idle),
+                EventKind::Rotate => self.rotate(&event.bytes, config.follow_rotation)?,
                 EventKind::TransactionPayload => return self.commit(&event, config, endpoint),
                 kind => self.observe_control(kind)?,
             }
@@ -249,5 +278,32 @@ impl StreamSource for Source {
         self.initial = None;
         self.active = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rotation_cannot_split_a_transaction_or_advance_its_sequence() {
+        let position = Position {
+            file: "binlog.000001".into(),
+            offset: 128,
+            server_uuid: "3e11fa47-71ca-11e1-9e33-c80aa9429562".into(),
+            sequence: 7,
+        };
+        let mut body = 4_u64.to_le_bytes().to_vec();
+        body.extend(b"binlog.000002");
+        for kind in [EventKind::Gtid, EventKind::AnonymousGtid] {
+            let mut reading = Reading {
+                position: position.clone(),
+                feed: None,
+                expects_payload: false,
+            };
+            reading.observe_control(kind).unwrap();
+            assert!(reading.rotate(&body, true).is_err());
+            assert_eq!(reading.position, position);
+        }
     }
 }
