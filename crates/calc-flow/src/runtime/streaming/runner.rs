@@ -2937,7 +2937,7 @@ async fn restore_v4_terminal_snapshot(
 async fn recover_terminal_acks(
     sources: &mut BTreeMap<String, SourceBinding>,
     checkpoint: &OpenedCheckpointRuntime,
-    cancellation: &crate::CancellationToken,
+    cancellation: &CancellationToken,
 ) -> crate::Result<()> {
     let selected = checkpoint
         .selected_v4
