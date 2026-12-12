@@ -54,6 +54,17 @@ measurements. Use the current guides for supported behavior.
   verify the publication by operation ID.
   See [Batch Parquet](docs/table-engine/connectors/file.md#batch-parquet).
 
+- 2026-12-12: Bind native Rust streaming connectors by logical name in
+  Python. Read connector streams through owned Arrow results, or start
+  a managed job that publishes to external sinks. Export stream bindings
+  in project-v3 to resume through the explicit runner.
+  See [native stream connectors](docs/python-api.md#native-stream-connectors).
+
+- 2026-12-12: Read exact JSON values from a durable JetStream pull consumer
+  and acknowledge the broker after a managed checkpoint. Rust and
+  connector-enabled Python can bind the native source in a stream project.
+  See [JetStream source](docs/table-engine/connectors/jetstream.md).
+
 - 2026-12-12: Add opt-in streaming Parquet row-group replay. File sources
   emit bounded Arrow batches and resume at the next row inside the saved
   group after validating the input snapshot. See
@@ -63,10 +74,9 @@ measurements. Use the current guides for supported behavior.
   parts. The file sink groups adjacent batches in the same checkpoint epoch,
   preserving the order and the publication contract.
 
-- 2026-12-12: Read exact JSON values from a durable JetStream pull consumer
-  and acknowledge the broker after a managed checkpoint. Rust and
-  connector-enabled Python can bind the native source in a stream project.
-  See [JetStream source](docs/table-engine/connectors/jetstream.md).
+- 2026-12-12: Add opt-in Confluent-wire Avro decoding for flat Kafka
+  streaming records with exact Arrow projection, bounded schema lookups,
+  and explicit reader defaults. See the [Kafka guide](docs/table-engine/connectors/kafka.md#confluent-wire-avro-source).
 
 - 2026-12-12: Add opt-in multi-row prepared inserts to the ordinary PostgreSQL
   append sink. Each write still commits in one transaction.

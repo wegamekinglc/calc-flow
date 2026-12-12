@@ -138,7 +138,7 @@ def verify_rows(target, expected):
     return hashlib.sha256(json.dumps(groups).encode()).hexdigest()
 
 
-def measure(run, root, arm):
+def measure(run, root, arm, extra=()):
     root.mkdir()
     target = root / "rows.csv"
     usage = root / "usage.csv"
@@ -156,6 +156,7 @@ def measure(run, root, arm):
         run.topic,
         str(root),
         arm,
+        *extra,
     ]
     began = time.monotonic()
     first = invoke(command, root, target, min(began + 30, run.deadline))

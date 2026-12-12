@@ -30,6 +30,7 @@ kafka = [
     "dep:prost-reflect",
     "dep:prost-types",
     "dep:rdkafka",
+    "dep:reqwest",
     "dep:serde",
     "dep:sha2",
     "fixed-json",

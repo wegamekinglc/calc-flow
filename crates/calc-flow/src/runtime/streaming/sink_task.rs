@@ -1169,6 +1169,11 @@ async fn begin_next_checkpoint(
     inputs.epoch_owner.begin(next_epoch);
     match begin_checkpoint_epoch(inputs, task_id).await {
         Ok(()) => SinkLoopStep::Continue,
+        Err((_, CalcFlowError::Cancelled { .. }))
+            if inputs.context.job().cancellation().is_cancelled() =>
+        {
+            SinkLoopStep::Cancelled
+        }
         Err((sink_id, error)) => SinkLoopStep::CheckpointFailed { sink_id, error },
     }
 }
@@ -1831,6 +1836,7 @@ mod tests {
         log: Arc<Mutex<Vec<String>>>,
         closes: Arc<AtomicUsize>,
         segments: BTreeMap<String, Vec<u8>>,
+        next_begin: Option<Arc<Notify>>,
     }
 
     #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2041,6 +2047,12 @@ mod tests {
             self.log
                 .lock()
                 .push(format!("{}:begin:{}", self.id, epoch.as_u64()));
+            if epoch != crate::Epoch::INITIAL
+                && let Some(entered) = &self.next_begin
+            {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
 
@@ -2204,6 +2216,7 @@ mod tests {
                 log: Arc::clone(log),
                 closes: Arc::clone(closes),
                 segments: BTreeMap::new(),
+                next_begin: None,
             })),
         }
     }
@@ -2221,6 +2234,7 @@ mod tests {
                     log: Arc::clone(log),
                     closes: Arc::clone(closes),
                     segments: BTreeMap::new(),
+                    next_begin: None,
                 }),
                 "epoch-ledger",
                 RetentionClass::Unbounded,
@@ -2270,6 +2284,110 @@ mod tests {
         assert_eq!(report.errors.len(), 1);
         assert_eq!(aborts.load(Ordering::SeqCst), 1);
         assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_next_epoch_begin_does_not_fail_the_checkpoint() {
+        let _ = next_epoch_cancellation_case().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "opt-in transactional sink cancellation benchmark"]
+    async fn benchmark_next_epoch_cancellation_cleanup() {
+        const SAMPLES: usize = 10;
+        const BUDGET: Duration = Duration::from_mins(10);
+        let started = std::time::Instant::now();
+        let samples = tokio::time::timeout(BUDGET, async {
+            let _ = next_epoch_cancellation_case().await;
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for _ in 0..SAMPLES {
+                let duration = next_epoch_cancellation_case().await;
+                samples.push(u64::try_from(duration.as_nanos()).unwrap());
+            }
+            samples
+        })
+        .await
+        .expect("next-epoch cancellation benchmark exceeded its budget");
+        println!(
+            "NEXT_EPOCH_CANCEL_BENCHMARK {}",
+            serde_json::json!({
+                "case": "transactional_sink_cancel_during_next_epoch_begin",
+                "warmups": 1,
+                "samples": SAMPLES,
+                "budget_seconds": BUDGET.as_secs(),
+                "cancel_to_join_ns": samples,
+                "elapsed_seconds": started.elapsed().as_secs_f64(),
+                "committed_epoch": 1,
+                "aborted_epoch": 2,
+                "closes": 1,
+            })
+        );
+    }
+
+    async fn next_epoch_cancellation_case() -> Duration {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let sink = ValidatedOrdinarySink {
+            sink_id: "tx".into(),
+            binding: OrdinarySinkBinding::new_transactional(Box::new(RecordingTransactionalSink {
+                id: "tx".into(),
+                log: Arc::clone(&log),
+                closes: Arc::clone(&closes),
+                segments: BTreeMap::new(),
+                next_begin: Some(Arc::clone(&entered)),
+            })),
+        };
+        let (ack_tx, mut ack_rx) = mpsc::channel(1);
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (finalize_tx, mut finalize_rx) = mpsc::channel(1);
+        let epoch = crate::Epoch::INITIAL;
+        let mut harness = harness_with_checkpoint(
+            vec![sink],
+            Some(SinkCheckpointPort {
+                initial_epoch: epoch,
+                acks: ack_tx,
+                commands: command_rx,
+                finalizations: finalize_tx,
+                terminal_ready: None,
+                transaction: None,
+            }),
+        );
+        let (elapsed, report) = tokio::time::timeout(Duration::from_secs(2), async {
+            harness.data.send(true).unwrap();
+            harness
+                .sender
+                .send(StreamMessage::barrier(epoch))
+                .await
+                .unwrap();
+            assert_eq!(ack_rx.recv().await.unwrap().epoch, epoch);
+            command_tx
+                .send(SinkCheckpointCommand::ManifestDurable(epoch))
+                .await
+                .unwrap();
+            assert_eq!(finalize_rx.recv().await.unwrap().epoch, epoch);
+            entered.notified().await;
+            let started = std::time::Instant::now();
+            harness.cancellation.cancel();
+            let report = harness.supervisor.join_all().await;
+            (started.elapsed(), report)
+        })
+        .await
+        .expect("cancellation must settle the next epoch");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            log.lock().as_slice(),
+            [
+                "tx:begin:1",
+                "tx:precommit:1",
+                "tx:commit:1",
+                "tx:begin:2",
+                "tx:abort:2",
+                "tx:close"
+            ]
+        );
+        elapsed
     }
 
     #[tokio::test]
@@ -2897,6 +3015,7 @@ mod tests {
                 log: Arc::clone(&log),
                 closes: Arc::clone(&closes),
                 segments: BTreeMap::from([("connector".into(), b"prepared".to_vec())]),
+                next_begin: None,
             })),
         };
         let mut harness = harness_with_checkpoint(
