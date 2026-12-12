@@ -10,7 +10,8 @@ use datafusion::arrow::{
 };
 
 use super::{
-    ArrayDType, ArrayExecutionOptions, ArrayView, NativeArray, control, elementwise, invalid,
+    ArrayDType, ArrayExecutionOptions, ArrayView, FloatValues, NativeArray, control, elementwise,
+    invalid,
 };
 use crate::Result;
 
@@ -54,11 +55,20 @@ pub(super) fn matmul_checked(
     let plan = Product::new(left, right)?;
     let bytes = elementwise::required_shape_bytes(plan.dtype, plan.len, 2, false)?;
     execution.validate_allocation(plan.len, bytes, 0)?;
-    let result = match plan.dtype {
-        ArrayDType::Float32 => product::<f32>(left, right, plan, check),
-        ArrayDType::Float64 => product::<f64>(left, right, plan, check),
-        ArrayDType::Boolean | ArrayDType::Int32 => {
-            unreachable!("matmul admission accepts only floating operands")
+    let left = left.packed_float().expect("validated floating matrix");
+    let right = right.packed_float().expect("validated floating matrix");
+    let result = match (left, right) {
+        (FloatValues::Float32(a), FloatValues::Float32(b)) => {
+            product::<f32, _, _>(a, b, plan, check)
+        }
+        (FloatValues::Float64(a), FloatValues::Float32(b)) => {
+            product::<f64, _, _>(a, b, plan, check)
+        }
+        (FloatValues::Float32(a), FloatValues::Float64(b)) => {
+            product::<f64, _, _>(a, b, plan, check)
+        }
+        (FloatValues::Float64(a), FloatValues::Float64(b)) => {
+            product::<f64, _, _>(a, b, plan, check)
         }
     };
     control::finish(result, check)
@@ -128,7 +138,6 @@ fn matrix_operand(input: ArrayView<'_>, field: &str) -> Result<[usize; 2]> {
 }
 
 trait Numeric: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
-    fn number(view: ArrayView<'_>, index: usize) -> Self;
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -137,9 +146,6 @@ trait Numeric: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
 }
 
 impl Numeric for f32 {
-    fn number(view: ArrayView<'_>, index: usize) -> Self {
-        view.number32(index).expect("matmul nulls were rejected")
-    }
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -150,9 +156,6 @@ impl Numeric for f32 {
 }
 
 impl Numeric for f64 {
-    fn number(view: ArrayView<'_>, index: usize) -> Self {
-        view.number64(index).expect("matmul nulls were rejected")
-    }
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -162,39 +165,62 @@ impl Numeric for f64 {
     }
 }
 
-fn product<T: Numeric>(
-    left: ArrayView<'_>,
-    right: ArrayView<'_>,
-    plan: Product,
-    check: Check<'_>,
-) -> Result<NativeArray> {
+fn empty_product<T: Numeric>(plan: Product, check: Check<'_>) -> Result<NativeArray> {
     let mut values = Vec::with_capacity(plan.len);
-    let mut work = 0;
-    for index in 0..plan.len {
-        control::checkpoint(index, check)?;
-        values.push(dot::<T>(left, right, plan, index, &mut work, check)?);
+    for start in (0..plan.len).step_by(control::CHECK_INTERVAL) {
+        check()?;
+        values.resize(
+            (start + control::CHECK_INTERVAL).min(plan.len),
+            T::default(),
+        );
     }
     T::wrap(values, vec![plan.rows, plan.columns], None)
 }
 
-fn dot<T: Numeric>(
-    left: ArrayView<'_>,
-    right: ArrayView<'_>,
-    plan: Product,
-    output: usize,
-    work: &mut usize,
-    check: Check<'_>,
-) -> Result<T> {
-    let row = output / plan.columns;
-    let column = output % plan.columns;
-    let mut total = T::default();
-    for inner in 0..plan.inner {
-        control::step(work, check)?;
-        let product = T::number(left, row * plan.inner + inner)
-            * T::number(right, inner * plan.columns + column);
-        total = total + product;
+#[inline]
+fn add_scaled<T: Numeric + From<R>, R: Copy>(totals: &mut [T], factor: T, values: &[R]) {
+    for (total, &element) in totals.iter_mut().zip(values) {
+        *total = *total + factor * T::from(element);
     }
-    Ok(total)
+}
+
+fn product<T, L: Copy, R: Copy>(
+    left: &[L],
+    right: &[R],
+    plan: Product,
+    check: Check<'_>,
+) -> Result<NativeArray>
+where
+    T: Numeric + From<L> + From<R>,
+{
+    // Each output is the accumulator for its own column. No scratch matrix
+    // or conversion buffer is needed, including for mixed operand types.
+    const COLUMNS: usize = 32;
+    if plan.inner == 0 {
+        return empty_product::<T>(plan, check);
+    }
+    let mut values = Vec::with_capacity(plan.len);
+    let mut remaining = 0;
+    for row in left.chunks_exact(plan.inner) {
+        for start in (0..plan.columns).step_by(COLUMNS) {
+            let width = COLUMNS.min(plan.columns - start);
+            let offset = values.len();
+            values.resize(offset + width, T::default());
+            for (&value, rhs) in row.iter().zip(right.chunks_exact(plan.columns)) {
+                if remaining < width {
+                    check()?;
+                    remaining = control::CHECK_INTERVAL;
+                }
+                remaining -= width;
+                add_scaled(
+                    &mut values[offset..],
+                    T::from(value),
+                    &rhs[start..start + width],
+                );
+            }
+        }
+    }
+    T::wrap(values, vec![plan.rows, plan.columns], None)
 }
 
 /// Returns an owned shape alias sharing the input's immutable Arrow storage.

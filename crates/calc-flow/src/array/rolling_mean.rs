@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 
 use super::{
@@ -165,7 +167,7 @@ impl MeanKernel {
         let len = values.len();
         Self {
             history: RowsHistory {
-                values,
+                values: Slots::Flat(values),
                 start: 0,
                 len,
             },
@@ -188,17 +190,13 @@ impl MeanKernel {
     }
 
     pub(super) fn capacity(&self) -> usize {
-        self.history.values.capacity()
+        self.history.values.len()
     }
 
     pub(super) fn try_candidate(capacity: usize) -> Result<Self> {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(capacity)
-            .map_err(|error| invalid("state.peak_bytes", error.to_string()))?;
         Ok(Self {
             history: RowsHistory {
-                values,
+                values: Slots::candidate(capacity)?,
                 start: 0,
                 len: 0,
             },
@@ -212,14 +210,7 @@ impl MeanKernel {
         source: &Self,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        for index in 0..self.capacity() {
-            control::checkpoint(index, check)?;
-            self.history.values.push(None);
-        }
-        for (index, value) in source.history.iter().enumerate() {
-            control::checkpoint(index, check)?;
-            self.history.push(value);
-        }
+        self.history.copy_from(&source.history, check)?;
         self.summary = source.summary;
         self.positions = source.positions;
         check()
@@ -378,8 +369,98 @@ fn arithmetic_error(error: ArithmeticError) -> crate::CalcFlowError {
     )
 }
 
+const PAGE: usize = 256;
+const FLAT_LIMIT: usize = PAGE * 2;
+type Page = Arc<[Option<f64>]>;
+
+/// A logical charge for the entire candidate, even when clean pages are
+/// shared with the committed state. Each Arc has two reference counters.
+pub(super) fn history_bytes(capacity: usize) -> Option<usize> {
+    let data = capacity.checked_mul(size_of::<Option<f64>>())?;
+    if capacity <= FLAT_LIMIT {
+        return Some(data);
+    }
+    let overhead = capacity
+        .div_ceil(PAGE)
+        .checked_mul(size_of::<Page>() + 2 * size_of::<usize>())?;
+    data.checked_add(overhead)
+}
+
+enum Slots {
+    Flat(Vec<Option<f64>>),
+    Pages { pages: Vec<Page>, capacity: usize },
+}
+
+impl Slots {
+    fn candidate(capacity: usize) -> Result<Self> {
+        let failure = |error: std::collections::TryReserveError| {
+            invalid("state.peak_bytes", error.to_string())
+        };
+        if capacity <= FLAT_LIMIT {
+            let mut values = Vec::new();
+            values.try_reserve_exact(capacity).map_err(failure)?;
+            values.resize(capacity, None);
+            return Ok(Self::Flat(values));
+        }
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(capacity.div_ceil(PAGE))
+            .map_err(failure)?;
+        Ok(Self::Pages { pages, capacity })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(values) => values.len(),
+            Self::Pages { capacity, .. } => *capacity,
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Slots {
+    type Output = Option<f64>;
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Flat(values) => &values[index],
+            Self::Pages { pages, .. } => &pages[index / PAGE][index % PAGE],
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Slots {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match self {
+            Self::Flat(values) => &mut values[index],
+            Self::Pages { pages, .. } => &mut Arc::make_mut(&mut pages[index / PAGE])[index % PAGE],
+        }
+    }
+}
+
+fn initialize_pages(
+    pages: &mut Vec<Page>,
+    capacity: usize,
+    shared: Option<&[Page]>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for start in (0..capacity).step_by(PAGE) {
+        control::checkpoint(start, check)?;
+        let len = (capacity - start).min(PAGE);
+        let old = shared.and_then(|v| v.get(start / PAGE));
+        if let Some(page) = old.filter(|p| p.len() == len) {
+            pages.push(page.clone());
+        } else {
+            let mut page = Arc::<[Option<f64>]>::from(&[None; PAGE][..len]);
+            if let Some(old) = old {
+                Arc::make_mut(&mut page)[..old.len()].copy_from_slice(old);
+            }
+            pages.push(page);
+        }
+    }
+    Ok(())
+}
+
 struct RowsHistory {
-    values: Vec<Option<f64>>,
+    values: Slots,
     start: usize,
     len: usize,
 }
@@ -387,10 +468,39 @@ struct RowsHistory {
 impl RowsHistory {
     fn new(capacity: usize) -> Self {
         Self {
-            values: vec![None; capacity],
+            values: Slots::Flat(vec![None; capacity]),
             start: 0,
             len: 0,
         }
+    }
+
+    // A growing history has not wrapped. A full ring keeps its
+    // capacity, so both cases can preserve physical indices.
+    fn shared_pages(&self, capacity: usize) -> Option<&[Page]> {
+        match &self.values {
+            Slots::Pages {
+                pages,
+                capacity: old,
+            } if self.start == 0 || *old == capacity => Some(pages),
+            _ => None,
+        }
+    }
+
+    fn copy_from(&mut self, source: &Self, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        if let Slots::Pages { pages, capacity } = &mut self.values {
+            let shared = source.shared_pages(*capacity);
+            initialize_pages(pages, *capacity, shared, check)?;
+            if shared.is_some() {
+                self.start = source.start;
+                self.len = source.len;
+                return Ok(());
+            }
+        }
+        for (index, value) in source.iter().enumerate() {
+            control::checkpoint(index, check)?;
+            self.push(value);
+        }
+        Ok(())
     }
 
     fn index(&self, offset: usize) -> usize {
@@ -489,6 +599,38 @@ mod tests {
             Err(crate::CalcFlowError::Cancelled { .. })
         ));
         assert_eq!(checks, 3);
+    }
+
+    #[test]
+    fn test_trial_shares_untouched_pages_and_keeps_the_wrapped_original() {
+        let mut kernel = MeanKernel::try_candidate(4 * PAGE).unwrap();
+        kernel
+            .copy_from(&MeanKernel::new(0), &mut || Ok(()))
+            .unwrap();
+        for i in 0..(4 * PAGE) {
+            kernel
+                .history
+                .push(Some(f64::from(u32::try_from(i).unwrap())));
+        }
+        kernel.history.pop_front();
+        let mut trial = MeanKernel::try_candidate(kernel.capacity()).unwrap();
+        trial.copy_from(&kernel, &mut || Ok(())).unwrap();
+        trial.history.push(Some(-1.0));
+        trial.history.pop_front();
+        let (Slots::Pages { pages: old, .. }, Slots::Pages { pages: new, .. }) =
+            (&kernel.history.values, &trial.history.values)
+        else {
+            panic!("expected paged histories")
+        };
+        assert!(!Arc::ptr_eq(&old[0], &new[0]));
+        assert!(
+            old[1..]
+                .iter()
+                .zip(&new[1..])
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        assert_eq!(kernel.history().next(), Some(Some(1.0)));
+        assert_eq!(trial.history().last(), Some(Some(-1.0)));
     }
 
     #[test]

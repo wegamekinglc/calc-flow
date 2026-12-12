@@ -265,3 +265,45 @@ fn descriptor_only_axis_requirements_handle_zero_lanes_and_invalid_descriptors()
         .contains("outputs.output.bytes")
     );
 }
+
+#[test]
+fn matmul_preserves_inner_order_across_tiles_and_promotion() {
+    let left =
+        NativeArray::from_f64(vec![1e20, 1.0, -1e20, 3.0, 2.0, 1.0], vec![2, 3], None).unwrap();
+    let right = NativeArray::from_f32(
+        (1..=35_u16).cycle().take(105).map(f32::from).collect(),
+        vec![3, 35],
+        None,
+    )
+    .unwrap();
+    let product =
+        matrix::matmul(left.view(), right.view(), &ArrayExecutionOptions::default()).unwrap();
+    for index in 0..35_u16 {
+        assert_eq!(product.view().number64(usize::from(index)), Some(0.0));
+        assert_eq!(
+            product.view().number64(35 + usize::from(index)),
+            Some(6.0 * f64::from(index + 1))
+        );
+    }
+}
+
+#[test]
+fn matmul_empty_inner_checks_control_for_narrow_output_rows() {
+    let left = NativeArray::from_f64(vec![], vec![4096, 0], None).unwrap();
+    let right = NativeArray::from_f64(vec![], vec![0, 31], None).unwrap();
+    let mut calls = 0;
+    let result = matrix::matmul_checked(
+        left.view(),
+        right.view(),
+        &ArrayExecutionOptions::default(),
+        &mut || {
+            calls += 1;
+            if calls == 4 {
+                Err(invalid("test.cancel", "cancelled"))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(result.is_err());
+}

@@ -187,6 +187,14 @@ impl<'a> ArrayView<'a> {
         self.rank == 0
     }
 
+    pub(in crate::array) const fn packed_float(&self) -> Option<FloatValues<'a>> {
+        if let Values::Float(values) = self.values {
+            Some(values.values())
+        } else {
+            None
+        }
+    }
+
     pub(super) const fn packed_f64(&self) -> Option<&'a [f64]> {
         if let Values::Float(values) = self.values
             && let FloatValues::Float64(buffer) = values.values()

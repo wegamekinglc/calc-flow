@@ -70,8 +70,8 @@ fn test_owned_mean_cancels_long_history_copy_without_committing_capacity() {
     .unwrap();
     state.process(view(&vec![1.0; 10_000]), &execution).unwrap();
     let bytes = state.state_bytes();
-    // Checks 5 and 6 visit the existing history, after candidate initialization.
-    let result = state.process_checked(view(&[3.0]), &execution, &mut cancel_at(6));
+    // The third check visits the second 4096-slot block of shared pages.
+    let result = state.process_checked(view(&[3.0]), &execution, &mut cancel_at(3));
     assert!(matches!(result, Err(CalcFlowError::Cancelled { .. })));
     assert_eq!(state.state_bytes(), bytes);
     assert_eq!(
@@ -89,7 +89,7 @@ fn test_owned_mean_cancels_long_compensated_rebuild_then_retries() {
     state.process(view(&prefix), &execution).unwrap();
     let bytes = state.state_bytes();
     assert!(matches!(
-        state.process_checked(view(&[-1e155]), &execution, &mut cancel_at(12)),
+        state.process_checked(view(&[-1e155]), &execution, &mut cancel_at(10)),
         Err(CalcFlowError::Cancelled { .. })
     ));
     assert_eq!(state.state_bytes(), bytes);

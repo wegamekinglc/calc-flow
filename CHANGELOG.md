@@ -17,6 +17,10 @@ measurements. Use the current guides for supported behavior.
 - 2026-12-12: Add opt-in [multipart staging](docs/table-engine/connectors/s3.md#opt-in-multipart-staging)
   to the S3 Parquet transactional sink.
 
+- 2026-12-12: Repair rolling dispersion after extreme values leave a
+  window, reuse unchanged native sequence pages and tile array matrix
+  products. Support compact SQL aggregation with a built-in SQRT projection.
+
 - 2026-12-12: Publish [S3 Parquet stream epochs](docs/table-engine/connectors/s3.md#transactional-parquet-output)
   through conditional manifests that name immutable part versions.
 

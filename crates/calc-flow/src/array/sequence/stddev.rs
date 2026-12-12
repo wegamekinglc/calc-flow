@@ -237,8 +237,7 @@ fn empty_kernel() -> MeanKernel {
 }
 
 pub(in crate::array) fn state_charge(capacity: usize) -> Result<usize> {
-    capacity
-        .checked_mul(size_of::<Option<f64>>())
+    crate::array::rolling_mean::history_bytes(capacity)
         .and_then(|bytes| bytes.checked_add(size_of::<RollingStdState>()))
         .ok_or_else(|| {
             invalid(

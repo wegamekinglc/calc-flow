@@ -79,7 +79,13 @@ async fn post_oracle(actual: &Batch, query: &str, dtype: &DataType, parts: &[Par
 #[tokio::test]
 async fn test_postaggregate_casts_release_input_and_restore_exact_prefixes() {
     for dtype in [DataType::Float32, DataType::Float64] {
-        for query in [GLOBAL_CAST, GROUPED_CAST, TRY_CAST] {
+        for query in [
+            GLOBAL_CAST,
+            GROUPED_CAST,
+            TRY_CAST,
+            "SELECT SQRT(SUM(value)) AS root FROM events",
+            "SELECT key, SQRT(COUNT(*)) AS root FROM events GROUP BY key",
+        ] {
             let job = job();
             let context = StreamOperatorContext::new(&job, "float_extrema", None);
             let mut state = operator(&dtype, query);
@@ -239,7 +245,7 @@ async fn test_postaggregate_cast_errors_and_refusal_preserve_state_and_retry() {
 #[tokio::test]
 async fn test_postaggregate_unproven_functions_keep_retained_fallback() {
     let dtype = DataType::Float64;
-    let query = "SELECT SQRT(SUM(value)) AS root FROM events";
+    let query = "SELECT SIN(SUM(value)) AS root FROM events";
     let job = job();
     let context = StreamOperatorContext::new(&job, "float_extrema", None);
     let mut state = operator(&dtype, query);

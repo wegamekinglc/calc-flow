@@ -224,15 +224,8 @@ impl DispersionFamily {
         if centered < 0.0 { 0.0 } else { centered }
     }
 
-    #[expect(clippy::cast_precision_loss, reason = "dispersion reads Float64")]
     fn loses_dispersion(&self, count: u64) -> bool {
-        let squares = self.squares.read();
-        if count == 0 || !squares.is_finite() || squares == 0.0 {
-            return false;
-        }
-        let offsets = self.offsets.read();
-        let centered = squares - (offsets / count as f64) * offsets;
-        centered <= squares.abs() * (64.0 * f64::EPSILON)
+        loses_dispersion(self.offsets, self.squares, count)
     }
 
     #[inline]
@@ -263,7 +256,24 @@ pub(crate) struct PairFamily {
     right_squares: CompensatedSum,
 }
 
+// When the original shift leaves the frame, subtracting two large moments
+// can erase all variation. Refold around a retained sample before reading.
+fn loses_dispersion(offsets: CompensatedSum, squares: CompensatedSum, count: u64) -> bool {
+    let squares = squares.read();
+    if count == 0 || !squares.is_finite() || squares == 0.0 {
+        return false;
+    }
+    let offsets = offsets.read();
+    let centered = squares - (offsets / count_float(count)) * offsets;
+    centered <= squares.abs() * (64.0 * f64::EPSILON)
+}
+
 impl PairFamily {
+    pub(crate) fn loses_dispersion(&self, count: u64) -> bool {
+        loses_dispersion(self.left_offsets, self.left_squares, count)
+            || loses_dispersion(self.right_offsets, self.right_squares, count)
+    }
+
     pub(crate) fn add(&mut self, left: f64, right: f64) {
         let (left_shift, right_shift) = *self.shifts.get_or_insert((left, right));
         let left_offset = left - left_shift;
@@ -567,7 +577,7 @@ impl NumericAccumulator {
         if self.sum.is_non_finite() {
             self.sum.rebuild(finite.clone());
         }
-        if self.dispersion.is_non_finite() {
+        if self.dispersion.is_non_finite() || self.dispersion.loses_dispersion(self.finite_count) {
             self.dispersion.rebuild(finite);
         }
         Ok(())
