@@ -311,6 +311,55 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  stream-bindings:
+    name: Native Python stream connector bindings (informational)
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: benchmark-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/releases/candidate
+      - name: Install locked observer dependencies and exact release wheel
+        run: |
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          wheel="$(target/benchmark-venv/bin/python -c '
+          from pathlib import Path
+          from scripts.benchmark_suite.release import load_release
+          print(load_release(Path("target/releases/candidate/release.json"))["wheel_path"])
+          ')"
+          uv pip install --python target/benchmark-venv/bin/python --no-deps "$wheel"
+      - name: Measure logical binding through verified Parquet publication
+        run: |
+          mkdir -p target/connector-benchmark
+          lscpu --json > target/connector-benchmark/host-cpu.json
+          read -r observer engine < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          test -n "$engine"
+          taskset -c "$observer" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.stream_bindings.run \
+            --cpus "$engine" --output target/connector-benchmark/stream-bindings \
+            --release-manifest target/releases/candidate/release.json
+      - name: Retain paired samples and publication diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-stream-bindings-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/connector-benchmark/**/*.json
+            target/connector-benchmark/**/*.log
+          if-no-files-found: warn
+          retention-days: 30
+
   build:
     name: Release benchmark wheel (${{ matrix.side }})
     needs: prepare
@@ -609,6 +658,152 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  batch-mysql:
+    name: MySQL connector (${{ matrix.profile }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: finite
+            example: batch_mysql_benchmark
+          - profile: snapshot-cut
+            example: mysql_snapshot_cut_benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: calcflow-test
+          MYSQL_DATABASE: calcflow
+          MYSQL_USER: calcflow
+          MYSQL_PASSWORD: calcflow-test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h localhost -pcalcflow-test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CALC_FLOW_MYSQL_BENCH_URL: mysql://calcflow:calcflow-test@127.0.0.1:3306/calcflow
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the independent SQL and Arrow observers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mysql-client
+          mkdir -p target/mysql-benchmark
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          lscpu --json > target/mysql-benchmark/host-cpu.json
+          python - <<'PY'
+          import os
+
+          engine, observer, *_ = sorted(os.sched_getaffinity(0))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"MYSQL_ENGINE_CPU={engine}\n")
+              environment.write(f"MYSQL_OBSERVER_CPU={observer}\n")
+          PY
+      - name: Build optimized MySQL worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/mysql-bench-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          MYSQL_BENCH_EXAMPLE: ${{ matrix.example }}
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features mysql --example "$MYSQL_BENCH_EXAMPLE" 2>&1 | tee target/mysql-benchmark/build.log
+      - name: Measure finite MySQL collection with an independent oracle
+        if: matrix.profile == 'finite'
+        shell: bash
+        run: |
+          taskset -c "$MYSQL_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.batch_mysql.run \
+            --binary target/mysql-bench-build/release/examples/batch_mysql_benchmark \
+            --output target/mysql-benchmark/profile \
+            --cpus "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/run.log
+      - name: Publish the verified drain median
+        if: matrix.profile == 'finite'
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("target/mysql-benchmark/profile/results.json").read_text())
+          if result["status"] != "complete":
+              raise ValueError("MySQL benchmark is incomplete")
+          drain = result["medians"]["verified_drain_seconds"] * 1000
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## Batch MySQL connector\n\nVerified drain median {drain:.2f} ms.\n")
+          PY
+      - name: Grant snapshot reader and independent binlog observer privileges
+        if: matrix.profile == 'snapshot-cut'
+        env:
+          MYSQL_SERVICE_CONTAINER: ${{ job.services.mysql.id }}
+          MYSQL_PWD: calcflow-test
+        run: |
+          docker exec --env MYSQL_PWD -i "$MYSQL_SERVICE_CONTAINER" mysql --user=root <<'SQL'
+          CREATE USER 'snapshot_reader'@'%' IDENTIFIED BY 'calcflow-snapshot';
+          GRANT SELECT ON calcflow.* TO 'snapshot_reader'@'%';
+          GRANT FLUSH_TABLES, REPLICATION CLIENT ON *.* TO 'snapshot_reader'@'%';
+          GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'calcflow'@'%';
+          SQL
+      - name: Measure the MySQL initial snapshot cut and committed change boundary
+        if: matrix.profile == 'snapshot-cut'
+        shell: bash
+        env:
+          CALC_FLOW_MYSQL_SNAPSHOT_URL: mysql://snapshot_reader:calcflow-snapshot@127.0.0.1:3306/calcflow
+        run: |
+          taskset -c "$MYSQL_OBSERVER_CPU" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.mysql_snapshot_cut.run \
+            --binary target/mysql-bench-build/release/examples/mysql_snapshot_cut_benchmark \
+            --output target/mysql-benchmark/snapshot-cut \
+            --cpu "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/snapshot-cut.log
+      - name: Publish the snapshot cut and verified drain medians
+        if: matrix.profile == 'snapshot-cut'
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("target/mysql-benchmark/snapshot-cut/results.json")
+          result = json.loads(path.read_text())
+          if result["status"] != "complete" or len(result["samples"]) != 10:
+              raise ValueError("MySQL snapshot cut benchmark is incomplete")
+          cut = result["medians"]["cut_seconds"] * 1000
+          drain = result["medians"]["verified_drain_seconds"] * 1000
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## MySQL initial snapshot cut\n\n")
+              summary.write(f"Cut median {cut:.2f} ms. Verified drain median {drain:.2f} ms.\n")
+          PY
+      - name: Retain the MySQL connector evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-batch-mysql-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}
+          path: |
+            target/mysql-benchmark/**/*.json
+            target/mysql-benchmark/**/*.log
+            target/mysql-benchmark/**/*.csv
+            target/mysql-benchmark/**/*.mysql.txt
+            target/mysql-benchmark/**/*.tsv
+            target/mysql-benchmark/**/*.arrow
+          if-no-files-found: error
+          retention-days: 30
+
   mysql-binlog-driver:
     name: MySQL binlog driver diagnostics
     needs: prepare
@@ -811,6 +1006,160 @@ jobs:
         with:
           name: benchmark-decode-throughput-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/benchmark-results/decode-throughput/run.log
+          if-no-files-found: error
+          retention-days: 30
+
+  batch-s3:
+    name: S3 Parquet (${{ matrix.profile }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: batch
+            driver: batch_s3
+            worker: batch_s3_benchmark
+            live_test: finite_s3
+            output: profile
+          - profile: stream
+            driver: stream_s3
+            worker: stream_s3_benchmark
+            live_test: stream_s3
+            output: stream
+          - profile: manifest-sink
+            driver: s3_manifest_sink
+            worker: s3_manifest_sink_benchmark
+            live_test: s3_manifest_sink
+            output: manifest-sink
+          - profile: multipart-sink
+            driver: s3_multipart_sink
+            worker: s3_manifest_sink_benchmark
+            live_test: s3_manifest_sink
+            output: multipart-sink
+    env:
+      S3_PROFILE: ${{ matrix.profile }}
+      S3_DRIVER: ${{ matrix.driver }}
+      S3_WORKER: ${{ matrix.worker }}
+      S3_LIVE_TEST: ${{ matrix.live_test }}
+      S3_OUTPUT: ${{ matrix.output }}
+      CARGO_TARGET_DIR: target/batch-s3-build
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare locked observer and verified S3 service
+        shell: bash
+        run: |
+          mkdir -p target/s3-service/data target/s3-benchmark
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          curl -fsSL --max-time 180 \
+            https://github.com/rustfs/rustfs/releases/download/1.0.0/rustfs-linux-x86_64-gnu-v1.0.0.zip \
+            -o target/s3-service/rustfs.zip
+          printf '%s\n' '2d5059501745682664c3d345b22274b66079c952fbec7e1ce66980ef4515cd42  target/s3-service/rustfs.zip' \
+            | sha256sum --check
+          python - <<'PYTHON'
+          from pathlib import Path
+          from shutil import copyfileobj
+          from zipfile import ZipFile
+
+          directory = Path("target/s3-service")
+          with ZipFile(directory / "rustfs.zip") as archive:
+              (member,) = (name for name in archive.namelist() if Path(name).name == "rustfs")
+              executable = directory / "rustfs"
+              with archive.open(member) as source, executable.open("wb") as target:
+                  copyfileobj(source, target)
+              executable.chmod(0o755)
+          PYTHON
+          lscpu --json > target/s3-benchmark/host-cpu.json
+      - name: Build the optimized worker
+        shell: bash
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --features s3 \
+            --example "$S3_WORKER" 2>&1 | tee target/s3-benchmark/build.log
+      - name: Check the live versioned service, then measure matched readbacks
+        shell: bash
+        run: |
+          export S3_TEST_ENDPOINT=http://127.0.0.1:19354
+          export S3_TEST_ACCESS_KEY_ID="$(python -c 'import secrets; print(secrets.token_hex(12))')"
+          export S3_TEST_SECRET_ACCESS_KEY="$(python -c 'import secrets; print(secrets.token_hex(20))')"
+          (
+            cd target/s3-service
+            RUSTFS_ACCESS_KEY="$S3_TEST_ACCESS_KEY_ID" RUSTFS_SECRET_KEY="$S3_TEST_SECRET_ACCESS_KEY" \
+              RUSTFS_CONSOLE_ENABLE=false exec ./rustfs server \
+              --address 127.0.0.1:19354 ./data
+          ) > target/s3-service/server.log 2>&1 &
+          service_pid=$!
+          cleanup() {
+            kill "$service_pid" 2>/dev/null || true
+            wait "$service_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused --max-time 20 \
+            "$S3_TEST_ENDPOINT/health" > /dev/null
+          benchmark_python=target/benchmark-venv/bin/python
+          "$benchmark_python" -m benchmarks.connectors.batch_s3.fixture --output target/s3-tests
+          CALC_FLOW_S3_TEST_FIXTURE="$PWD/target/s3-tests/fixture.json" \
+            cargo test --release --locked -p calc-flow-connectors --features s3 \
+              --test "$S3_LIVE_TEST" 2>&1 | tee target/s3-benchmark/live-tests.log
+          read -r worker_cpu observer_cpu < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          output="target/s3-benchmark/$S3_OUTPUT"
+          taskset -c "$observer_cpu" "$benchmark_python" -m "benchmarks.connectors.$S3_DRIVER.run" \
+            --binary "target/batch-s3-build/release/examples/$S3_WORKER" \
+            --service target/s3-service/rustfs --cpu "$worker_cpu" \
+            --output "$output" 2>&1 | tee target/s3-benchmark/run.log
+          if [ "$S3_PROFILE" = stream ]; then
+            "$benchmark_python" -m benchmarks.connectors.stream_s3.verify_ranges "$output"
+          fi
+      - name: Summarize matched S3 observations
+        run: |
+          python - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          profiles = {
+              "batch": "Version-pinned S3 Parquet projection",
+              "stream": "Version-pinned S3 Parquet row-group recovery",
+              "manifest-sink": "S3 Parquet epoch manifest recovery",
+              "multipart-sink": "S3 Parquet multipart staging",
+          }
+          name = profiles[os.environ["S3_PROFILE"]]
+          path = Path("target/s3-benchmark") / os.environ["S3_OUTPUT"] / "results.json"
+          result = json.loads(path.read_text())
+          if result["status"] != "complete":
+              raise ValueError(f"{name} profile is incomplete")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## {name}\n")
+              summary.write("| Arm | Verified drain | S3 response bytes | S3 PUT bytes | Peak RSS |\n")
+              summary.write("|-----|----------------|-------------------|--------------|----------|\n")
+              for arm, medians in result["summary"]["medians"].items():
+                  drain = medians["verified_drain_seconds"] * 1000
+                  s3 = medians.get("s3_response_bytes", medians.get("get_response_bytes", 0))
+                  puts = medians.get("put_request_bytes", 0)
+                  rss = medians["worker_peak_rss_bytes"] / 2**20
+                  summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {puts:,.0f} | {rss:.2f} MiB |\n")
+          PYTHON
+      - name: Retain raw S3 benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-batch-s3-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/s3-benchmark/**/*.json
+            target/s3-benchmark/**/*.csv
+            target/s3-benchmark/**/*.log
+            target/s3-benchmark/**/*.xml
           if-no-files-found: error
           retention-days: 30
 
@@ -1059,204 +1408,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  stream-parquet-parts:
-    name: Streaming Parquet part grouping
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.head }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version-file: .python-version
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
-      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-      - name: Prepare locked observer
-        run: |
-          uv venv target/benchmark-venv
-          uv pip sync --python target/benchmark-venv/bin/python \
-            --require-hashes benchmarks/requirements.lock
-      - name: Build worker and compare committed output
-        shell: bash
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          mkdir -p target/stream-part-evidence
-          cargo build --release --locked -p calc-flow-connectors \
-            --example stream_parquet_parts_benchmark 2>&1 | tee target/stream-part-evidence/build.log
-          mapfile -t cpus < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep="\n")')
-          taskset -c "${cpus[1]}" target/benchmark-venv/bin/python \
-            -m benchmarks.connectors.stream_parquet_parts.run \
-            --binary target/release/examples/stream_parquet_parts_benchmark \
-            --output target/stream-part-evidence/profile \
-            --engine-cpu "${cpus[0]}" 2>&1 | tee target/stream-part-evidence/run.log
-          {
-            echo '### Streaming Parquet part grouping'
-            echo '```json'
-            cat target/stream-part-evidence/run.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Retain verified results and logs
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: benchmark-stream-parquet-parts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            target/stream-part-evidence/**/*.json
-            target/stream-part-evidence/**/*.csv
-            target/stream-part-evidence/**/*.log
-          if-no-files-found: error
-          retention-days: 30
-
-  batch-mysql:
-    name: MySQL connector (${{ matrix.profile }})
-    needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - profile: finite
-            example: batch_mysql_benchmark
-          - profile: snapshot-cut
-            example: mysql_snapshot_cut_benchmark
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: calcflow-test
-          MYSQL_DATABASE: calcflow
-          MYSQL_USER: calcflow
-          MYSQL_PASSWORD: calcflow-test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd "mysqladmin ping -h localhost -pcalcflow-test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      CALC_FLOW_MYSQL_BENCH_URL: mysql://calcflow:calcflow-test@127.0.0.1:3306/calcflow
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.head }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version-file: .python-version
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
-      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-      - name: Prepare the independent SQL and Arrow observers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mysql-client
-          mkdir -p target/mysql-benchmark
-          uv venv target/benchmark-venv
-          uv pip sync --python target/benchmark-venv/bin/python \
-            --require-hashes benchmarks/requirements.lock
-          lscpu --json > target/mysql-benchmark/host-cpu.json
-          python - <<'PY'
-          import os
-
-          engine, observer, *_ = sorted(os.sched_getaffinity(0))
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
-              environment.write(f"MYSQL_ENGINE_CPU={engine}\n")
-              environment.write(f"MYSQL_OBSERVER_CPU={observer}\n")
-          PY
-      - name: Build optimized MySQL worker
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: target/mysql-bench-build
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-          MYSQL_BENCH_EXAMPLE: ${{ matrix.example }}
-        run: |
-          cargo build --release --locked -p calc-flow-connectors --no-default-features \
-            --features mysql --example "$MYSQL_BENCH_EXAMPLE" 2>&1 | tee target/mysql-benchmark/build.log
-      - name: Measure finite MySQL collection with an independent oracle
-        if: matrix.profile == 'finite'
-        shell: bash
-        run: |
-          taskset -c "$MYSQL_OBSERVER_CPU" target/benchmark-venv/bin/python \
-            -m benchmarks.connectors.batch_mysql.run \
-            --binary target/mysql-bench-build/release/examples/batch_mysql_benchmark \
-            --output target/mysql-benchmark/profile \
-            --cpus "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/run.log
-      - name: Publish the verified drain median
-        if: matrix.profile == 'finite'
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          result = json.loads(Path("target/mysql-benchmark/profile/results.json").read_text())
-          if result["status"] != "complete":
-              raise ValueError("MySQL benchmark is incomplete")
-          drain = result["medians"]["verified_drain_seconds"] * 1000
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write(f"## Batch MySQL connector\n\nVerified drain median {drain:.2f} ms.\n")
-          PY
-      - name: Grant snapshot reader and independent binlog observer privileges
-        if: matrix.profile == 'snapshot-cut'
-        env:
-          MYSQL_SERVICE_CONTAINER: ${{ job.services.mysql.id }}
-          MYSQL_PWD: calcflow-test
-        run: |
-          docker exec --env MYSQL_PWD -i "$MYSQL_SERVICE_CONTAINER" mysql --user=root <<'SQL'
-          CREATE USER 'snapshot_reader'@'%' IDENTIFIED BY 'calcflow-snapshot';
-          GRANT SELECT ON calcflow.* TO 'snapshot_reader'@'%';
-          GRANT FLUSH_TABLES, REPLICATION CLIENT ON *.* TO 'snapshot_reader'@'%';
-          GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'calcflow'@'%';
-          SQL
-      - name: Measure the MySQL initial snapshot cut and committed change boundary
-        if: matrix.profile == 'snapshot-cut'
-        shell: bash
-        env:
-          CALC_FLOW_MYSQL_SNAPSHOT_URL: mysql://snapshot_reader:calcflow-snapshot@127.0.0.1:3306/calcflow
-        run: |
-          taskset -c "$MYSQL_OBSERVER_CPU" target/benchmark-venv/bin/python \
-            -m benchmarks.connectors.mysql_snapshot_cut.run \
-            --binary target/mysql-bench-build/release/examples/mysql_snapshot_cut_benchmark \
-            --output target/mysql-benchmark/snapshot-cut \
-            --cpu "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/snapshot-cut.log
-      - name: Publish the snapshot cut and verified drain medians
-        if: matrix.profile == 'snapshot-cut'
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          path = Path("target/mysql-benchmark/snapshot-cut/results.json")
-          result = json.loads(path.read_text())
-          if result["status"] != "complete" or len(result["samples"]) != 10:
-              raise ValueError("MySQL snapshot cut benchmark is incomplete")
-          cut = result["medians"]["cut_seconds"] * 1000
-          drain = result["medians"]["verified_drain_seconds"] * 1000
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write("## MySQL initial snapshot cut\n\n")
-              summary.write(f"Cut median {cut:.2f} ms. Verified drain median {drain:.2f} ms.\n")
-          PY
-      - name: Retain the MySQL connector evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: benchmark-batch-mysql-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}
-          path: |
-            target/mysql-benchmark/**/*.json
-            target/mysql-benchmark/**/*.log
-            target/mysql-benchmark/**/*.csv
-            target/mysql-benchmark/**/*.mysql.txt
-            target/mysql-benchmark/**/*.tsv
-            target/mysql-benchmark/**/*.arrow
-          if-no-files-found: error
-          retention-days: 30
-
   mysql-managed-cdc:
     name: Managed MySQL CDC snapshot and recovery
     needs: prepare
@@ -1328,6 +1479,58 @@ jobs:
         with:
           name: benchmark-mysql-managed-cdc-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/mysql-managed-cdc-benchmark/
+          if-no-files-found: error
+          retention-days: 30
+
+  stream-parquet-parts:
+    name: Streaming Parquet part grouping
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare locked observer
+        run: |
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+      - name: Build worker and compare committed output
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          mkdir -p target/stream-part-evidence
+          cargo build --release --locked -p calc-flow-connectors \
+            --example stream_parquet_parts_benchmark 2>&1 | tee target/stream-part-evidence/build.log
+          mapfile -t cpus < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0)), sep="\n")')
+          taskset -c "${cpus[1]}" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.stream_parquet_parts.run \
+            --binary target/release/examples/stream_parquet_parts_benchmark \
+            --output target/stream-part-evidence/profile \
+            --engine-cpu "${cpus[0]}" 2>&1 | tee target/stream-part-evidence/run.log
+          {
+            echo '### Streaming Parquet part grouping'
+            echo '```json'
+            cat target/stream-part-evidence/run.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain verified results and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-stream-parquet-parts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/stream-part-evidence/**/*.json
+            target/stream-part-evidence/**/*.csv
+            target/stream-part-evidence/**/*.log
           if-no-files-found: error
           retention-days: 30
 

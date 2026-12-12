@@ -9,6 +9,20 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12: Add opt-in [multipart staging](docs/table-engine/connectors/s3.md#opt-in-multipart-staging)
+  to the S3 Parquet transactional sink.
+
+- 2026-12-12: Publish [S3 Parquet stream epochs](docs/table-engine/connectors/s3.md#transactional-parquet-output)
+  through conditional manifests that name immutable part versions.
+
+- 2026-12-12: Resume [S3 Parquet streams](docs/table-engine/connectors/s3.md)
+  at a checkpointed row group and offset using the pinned object version.
+
+- 2026-12-12: Add optional finite [S3 Parquet reads](docs/table-engine/connectors/s3.md)
+  pinned to an immutable object version. The native reader projects columns
+  through bounded byte ranges and supports data-only batch projects from
+  Python with the `connector-s3` build feature.
+
 - 2026-12-12: Add finite PostgreSQL collection through a native repeatable-read
   cursor with projected columns and bounded fetches.
 
@@ -48,6 +62,12 @@ measurements. Use the current guides for supported behavior.
   predicates. Python can collect Arrow tables or write a Parquet target and
   verify the publication by operation ID.
   See [Batch Parquet](docs/table-engine/connectors/file.md#batch-parquet).
+
+- 2026-12-12: Bind native Rust streaming connectors by logical name in
+  Python. Read connector streams through owned Arrow results, or start
+  a managed job that publishes to external sinks. Export stream bindings
+  in project-v3 to resume through the explicit runner.
+  See [native stream connectors](docs/python-api.md#native-stream-connectors).
 
 - 2026-12-12: Add opt-in streaming Parquet row-group replay. File sources
   emit bounded Arrow batches and resume at the next row inside the saved

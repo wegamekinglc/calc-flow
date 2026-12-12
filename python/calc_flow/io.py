@@ -8,6 +8,12 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Union
 
 from calc_flow._compat import dataclass
+from calc_flow._stream_io import (
+    NativeStreamSink,
+    NativeStreamSource,
+    stream_sink,
+    stream_source,
+)
 from calc_flow.symbolic.types import require_positive_int
 
 if TYPE_CHECKING:
@@ -22,6 +28,8 @@ if TYPE_CHECKING:
 __all__ = [
     "CsvSource",
     "IpcSource",
+    "NativeStreamSink",
+    "NativeStreamSource",
     "NdjsonSource",
     "ParquetSink",
     "ParquetSource",
@@ -30,6 +38,8 @@ __all__ = [
     "ndjson_source",
     "parquet_sink",
     "parquet_source",
+    "stream_sink",
+    "stream_source",
 ]
 
 

@@ -19,7 +19,11 @@ limits.
 | [HTTP](http.md)                    | `connector-http`           | [20_http_source.py](../../../examples/20_http_source.py)                     | Source-only connector                                                   |
 | [WebSocket](websocket.md)          | `connector-websocket`      | [21_websocket_source.py](../../../examples/21_websocket_source.py)           | Source-only connector                                                   |
 
-Every supported connector direction has a standalone Python example. Each
+The [S3 Parquet source](s3.md) reads one pinned object version in batch or
+stream projects. Streaming checkpoints resume inside a row group. Enable it
+with the optional `connector-s3` Python build feature.
+
+The streaming connectors above have standalone Python examples. Each
 builds an order-total pipeline with Python expressions, exports it to a
 stream project, and connects native transports to that graph. All examples
 filter out nonpositive quantities and project `id` and `total`.
@@ -57,10 +61,15 @@ Shared topics on this page:
 ## Connect Python expressions to transports
 
 Declare calculations with the root `calc_flow` expression API and exact source
-schemas. `program.to_project()` exports the native graph and input
-placeholders; complete its source/sink connector bindings, formats, watermarks,
-delivery requirements, and managed state settings before launch. Use the
-physical binding names in the graph document, not `Program.collect` aliases.
+schemas. Bind the native transports by logical program name with
+`calc_flow.io.stream_source` and `calc_flow.io.stream_sink`. Use
+`Program.stream` for live Arrow results or `Program.start_stream_async` for
+external publication with an owned job. See the
+[native stream connector API](../../python-api.md#native-stream-connectors).
+
+When editing connector projects directly, use the physical names in the
+exported graph and complete the project-v3 connector, state, and delivery
+settings before launch.
 See [project export](../../projects-guide.md#export-expressions-and-retain-the-right-names).
 
 Every connector example defines the following function, copied from
