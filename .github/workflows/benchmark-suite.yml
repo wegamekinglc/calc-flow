@@ -1291,6 +1291,87 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  checkpoint-next-epoch-cancel:
+    name: Transactional checkpoint cancellation cleanup
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_TARGET_DIR: target/checkpoint-cancel-build
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - name: Build the optimized checkpoint benchmark
+        shell: bash
+        run: |
+          mkdir -p target/checkpoint-cancel-profile
+          {
+            git rev-parse HEAD HEAD^{tree}
+            rustc --version --verbose
+            lscpu --json
+          } > target/checkpoint-cancel-profile/provenance.txt
+          cargo test --release --locked -p calc-flow --lib --no-run \
+            2>&1 | tee target/checkpoint-cancel-profile/build.log
+          find "$CARGO_TARGET_DIR/release/deps" -maxdepth 1 -type f \
+            -name 'calc_flow-*' -perm -u+x -print0 \
+            | xargs -0 -r sha256sum > target/checkpoint-cancel-profile/binaries.sha256
+          test -s target/checkpoint-cancel-profile/binaries.sha256
+      - name: Measure cancellation through joined cleanup for the next epoch
+        shell: bash
+        run: |
+          timeout 600s cargo test --release --locked -p calc-flow --lib \
+            runtime::streaming::sink_task::tests::benchmark_next_epoch_cancellation_cleanup \
+            -- --exact --ignored --nocapture 2>&1 | tee target/checkpoint-cancel-profile/run.log
+      - name: Publish the verified cancellation median
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import statistics
+          from pathlib import Path
+
+          profile = Path("target/checkpoint-cancel-profile")
+          marker = "NEXT_EPOCH_CANCEL_BENCHMARK "
+          reports = [
+              json.loads(line.partition(marker)[2])
+              for line in (profile / "run.log").read_text(encoding="utf-8").splitlines()
+              if marker in line
+          ]
+          if len(reports) != 1:
+              raise ValueError("expected one checkpoint cancellation benchmark report")
+          result = reports[0]
+          if (
+              result["warmups"] != 1
+              or result["samples"] != 10
+              or len(result["cancel_to_join_ns"]) != 10
+              or any(value <= 0 for value in result["cancel_to_join_ns"])
+              or result["committed_epoch"] != 1
+              or result["aborted_epoch"] != 2
+              or result["closes"] != 1
+              or not 0 < result["elapsed_seconds"] <= 600
+          ):
+              raise ValueError("incomplete checkpoint cancellation benchmark")
+          (profile / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+          median_ms = statistics.median(result["cancel_to_join_ns"]) / 1_000_000
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## Transactional checkpoint cancellation\n\nCancel-to-join median {median_ms:.3f} ms.\n")
+          PY
+      - name: Retain raw timings and build provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-checkpoint-next-epoch-cancel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/checkpoint-cancel-profile
+          if-no-files-found: error
+          retention-days: 30
+
   summary:
     name: Complete benchmark tables and regression gate
     if: always()

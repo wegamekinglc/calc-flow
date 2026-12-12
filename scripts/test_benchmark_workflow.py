@@ -600,6 +600,28 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             ['- cron: "0 22 * * *"', '- cron: "0 10 * * *"'],
         )
 
+    def test_transactional_next_epoch_cancellation_is_scheduled(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  checkpoint-next-epoch-cancel:\n", workflow)
+        job = workflow.split("  checkpoint-next-epoch-cancel:\n", 1)[1].split(
+            "\n  summary:\n", 1
+        )[0]
+        for evidence in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "--locked -p calc-flow --lib --no-run",
+            "benchmark_next_epoch_cancellation_cleanup",
+            "--exact --ignored --nocapture",
+            "NEXT_EPOCH_CANCEL_BENCHMARK ",
+            'len(result["cancel_to_join_ns"]) != 10',
+            "if: always()",
+            "benchmark-checkpoint-next-epoch-cancel-${{ github.run_id }}",
+        ):
+            self.assertIn(evidence, job)
+        self.assertNotIn("workflow_dispatch", job)
+
     def test_scheduled_stream_parquet_parts_preserves_external_evidence(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
