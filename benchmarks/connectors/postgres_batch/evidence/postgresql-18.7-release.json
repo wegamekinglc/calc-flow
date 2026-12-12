@@ -1,0 +1,129 @@
+{
+  "cases": [
+    {
+      "batches": 1,
+      "collect_seconds": 0.019937235,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.02530278700578492,
+      "max_rss_kib": 65816.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.025717361000715755,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.01590398,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.021210207007243298,
+      "max_rss_kib": 65752.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.02160095699946396,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.020214254,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.025532443993142806,
+      "max_rss_kib": 65708.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.025938500999473035,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.016847457,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.021226231998298317,
+      "max_rss_kib": 65780.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.02164889000414405,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.016428933,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.021347899004467763,
+      "max_rss_kib": 65260.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.021752850007032976,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.015736811,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.0193603749939939,
+      "max_rss_kib": 65844.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.021948053006781265,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.018379917,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.023339942010352388,
+      "max_rss_kib": 65208.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.02589469800295774,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.018950506,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.023791806001099758,
+      "max_rss_kib": 65924.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.026396988992928527,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.017083146,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.021304408001014963,
+      "max_rss_kib": 65184.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.02393016499991063,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    },
+    {
+      "batches": 1,
+      "collect_seconds": 0.015143214,
+      "cpu_seconds": 0.0,
+      "first_visible_seconds": 0.019109341999865137,
+      "max_rss_kib": 65536.0,
+      "rows": 2048,
+      "verified_drain_seconds": 0.021791100996779278,
+      "verified_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd"
+    }
+  ],
+  "elapsed_seconds": 0.9271409310022136,
+  "engine": "14",
+  "fixture_sha256": "ff5e2677664b2fdcb4d1a3002d2e96e2a4a092f4076c10944bd23fad3c6ff8fd",
+  "hashes": {
+    "binary": "e42e6feb53d9022ef2829b86c905e0a9c350b7b85e88ecc2c619e85ffceaf7db",
+    "harness": "a222855e6aa30714c727ba33ce070b33fe1e9e0da71641f6e2c9639a12d4546e",
+    "lockfile": "166e74b0f0019cc69cc81eecdc9840c8f3b8ce778bdcf820a04d4fc7d3d5f226",
+    "source": "2e089248b3f559cd108f905183e1a5d86401f6d9f0e257c1e434cd9a0a714466",
+    "worker": "e5a0fc7d47d06d92efb2e4e97530a353e46b28283d84907a5e142d4f42a91b3c"
+  },
+  "input_rows": 4096,
+  "medians": {
+    "collect_seconds": 0.016965301500000002,
+    "cpu_seconds": 0.0,
+    "first_visible_seconds": 0.021326153502741363,
+    "max_rss_kib": 65730.0,
+    "verified_drain_seconds": 0.022939109003345948
+  },
+  "observer": [
+    15
+  ],
+  "postgresql": "18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)",
+  "revision": "5eaf4358c120e48c5e63f005dfe66617f1be7081",
+  "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "status": "complete"
+}

@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from calc_flow._native_array import ArrayExecutionOptions
     from calc_flow.compute import TableData
     from calc_flow.config import ProjectDocument
-    from calc_flow.io import ParquetSink, ParquetSource, _FiniteSource
+    from calc_flow.io import ParquetSink, _BatchFileSource, _FiniteSource
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
     from calc_flow.session import StreamSession
     from calc_flow.stream import StreamInput, StreamOutput, StreamResults
@@ -986,7 +986,7 @@ class Program:
 
     def write_async(  # noqa: PLR0913 — preserve independent execution keywords
         self,
-        sources: Mapping[str, ParquetSource],
+        sources: Mapping[str, _BatchFileSource],
         sinks: Mapping[str, ParquetSink],
         /,
         *,

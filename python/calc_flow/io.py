@@ -21,10 +21,16 @@ if TYPE_CHECKING:
     from calc_flow.symbolic.query_analysis import PortabilityRequest
 
 __all__ = [
+    "CsvSource",
+    "IpcSource",
     "KafkaHistorySource",
+    "NdjsonSource",
     "ParquetSink",
     "ParquetSource",
+    "csv_source",
+    "ipc_source",
     "kafka_history_source",
+    "ndjson_source",
     "parquet_sink",
     "parquet_source",
 ]
@@ -45,6 +51,60 @@ class ParquetSource:
         object.__setattr__(self, "path", _path(self.path))
         _check_limits(
             "ParquetSource",
+            max_batch_rows=self.max_batch_rows,
+            max_batch_bytes=self.max_batch_bytes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CsvSource:
+    """An ordered local CSV file or directory with a declared table schema."""
+
+    path: str
+    header: bool = True
+    max_batch_rows: int | None = None
+    max_batch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        if type(self.header) is not bool:
+            raise TypeError("CsvSource.header must be a bool")
+        _check_limits(
+            "CsvSource",
+            max_batch_rows=self.max_batch_rows,
+            max_batch_bytes=self.max_batch_bytes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IpcSource:
+    """An ordered local Arrow IPC file or directory with an exact Arrow schema."""
+
+    path: str
+    max_batch_rows: int | None = None
+    max_batch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        _check_limits(
+            "IpcSource",
+            max_batch_rows=self.max_batch_rows,
+            max_batch_bytes=self.max_batch_bytes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NdjsonSource:
+    """An ordered local newline-delimited JSON file or directory snapshot."""
+
+    path: str
+    max_batch_rows: int | None = None
+    max_batch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        _check_limits(
+            "NdjsonSource",
             max_batch_rows=self.max_batch_rows,
             max_batch_bytes=self.max_batch_bytes,
         )
@@ -89,7 +149,15 @@ def _check_kafka_integer(value: object, maximum: int, name: str) -> None:
         )
 
 
-_FiniteSource = Union[ParquetSource, KafkaHistorySource]
+_BatchFileSource = Union[CsvSource, IpcSource, NdjsonSource, ParquetSource]
+_FiniteSource = Union[_BatchFileSource, KafkaHistorySource]
+_FINITE_SOURCE_TYPES = (
+    CsvSource,
+    IpcSource,
+    KafkaHistorySource,
+    NdjsonSource,
+    ParquetSource,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,15 +177,27 @@ class ParquetSink:
         )
 
 
-def parquet_source(
+def csv_source(
+    path: str | os.PathLike[str],
+    /,
+    *,
+    header: bool = True,
+    max_batch_rows: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> CsvSource:
+    """Declare a local CSV file or directory for finite batch execution."""
+    return CsvSource(_path(path), header, max_batch_rows, max_batch_bytes)
+
+
+def ipc_source(
     path: str | os.PathLike[str],
     /,
     *,
     max_batch_rows: int | None = None,
     max_batch_bytes: int | None = None,
-) -> ParquetSource:
-    """Declare a finite local Parquet input without accessing the filesystem."""
-    return ParquetSource(_path(path), max_batch_rows, max_batch_bytes)
+) -> IpcSource:
+    """Declare local uncompressed Arrow IPC V5 files for finite batch execution."""
+    return IpcSource(_path(path), max_batch_rows, max_batch_bytes)
 
 
 def kafka_history_source(
@@ -135,6 +215,28 @@ def kafka_history_source(
     )
 
 
+def ndjson_source(
+    path: str | os.PathLike[str],
+    /,
+    *,
+    max_batch_rows: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> NdjsonSource:
+    """Declare a local NDJSON file or directory for finite batch execution."""
+    return NdjsonSource(_path(path), max_batch_rows, max_batch_bytes)
+
+
+def parquet_source(
+    path: str | os.PathLike[str],
+    /,
+    *,
+    max_batch_rows: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> ParquetSource:
+    """Declare a finite local Parquet input without accessing the filesystem."""
+    return ParquetSource(_path(path), max_batch_rows, max_batch_bytes)
+
+
 def parquet_sink(
     path: str | os.PathLike[str],
     /,
@@ -149,9 +251,9 @@ def parquet_sink(
 def _path(value: str | os.PathLike[str]) -> str:
     path = os.fspath(value)
     if not isinstance(path, str):
-        raise TypeError("Parquet path must be a text path")
+        raise TypeError("File path must be a text path")
     if not path:
-        raise ValueError("Parquet path must not be empty")
+        raise ValueError("File path must not be empty")
     return path
 
 
@@ -163,9 +265,18 @@ def _check_limits(owner: str, **limits: int | None) -> None:
 
 def _has_finite_source(inputs: object) -> bool:
     return isinstance(inputs, Mapping) and any(
-        isinstance(value, (ParquetSource, KafkaHistorySource))
-        for value in inputs.values()
+        isinstance(value, _FINITE_SOURCE_TYPES) for value in inputs.values()
     )
+
+
+def _file_format(descriptor: _BatchFileSource | ParquetSink) -> str:
+    if isinstance(descriptor, CsvSource):
+        return "csv"
+    if isinstance(descriptor, IpcSource):
+        return "arrow_ipc"
+    if isinstance(descriptor, NdjsonSource):
+        return "json"
+    return "parquet"
 
 
 def _connector_binding(
@@ -180,7 +291,7 @@ def _connector_binding(
             "name": "file",
             "version": "2.0.0",
         },
-        "format": {"name": "parquet", "version": "1"},
+        "format": {"name": _file_format(descriptor), "version": "1"},
         "options": {
             key: value for key, value in asdict(descriptor).items() if value is not None
         },
@@ -235,7 +346,7 @@ def _validate_source(
 ) -> None:
     from calc_flow.symbolic.expr import TableExpr
 
-    if not isinstance(source, (ParquetSource, KafkaHistorySource)) or not isinstance(
+    if not isinstance(source, _FINITE_SOURCE_TYPES) or not isinstance(
         expression, TableExpr
     ):
         raise TypeError(f"sources.{name}: expected a finite source for a table input")
@@ -353,7 +464,7 @@ def _collect_finite_async(
 
 def _write_parquet_async(
     program: Program,
-    bindings: tuple[Mapping[str, ParquetSource], Mapping[str, ParquetSink]],
+    bindings: tuple[Mapping[str, _BatchFileSource], Mapping[str, ParquetSink]],
     operation_id: str,
     runtime: Runtime | None,
     run_options: tuple[ExecutionOptions | RunOptions | None, PortabilityRequest | None],

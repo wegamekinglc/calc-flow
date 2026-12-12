@@ -11,12 +11,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
+    def test_finite_postgresql_snapshots_run_in_the_scheduled_suite(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  postgres-batch:\n", 1)[1]
+        for expected in (
+            "needs: prepare",
+            "ref: ${{ needs.prepare.outputs.head }}",
+            "postgres:16",
+            "postgres_batch_benchmark",
+            "benchmarks.connectors.postgres_batch.run",
+            "if: always()",
+        ):
+            self.assertIn(expected, job)
+
     def test_postgres_append_runs_with_service_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
         self.assertIn("  postgres-append:\n", suite)
-        job = suite.split("  postgres-append:\n", 1)[1]
+        append = suite.split("  postgres-append:\n", 1)[1]
+        job = append.split("  postgres-batch:\n", 1)[0]
         self.assertIn("needs: prepare", job)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
         self.assertIn("image: postgres:16", job)
@@ -206,6 +222,40 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertEqual(plan["samples"], 10)
         self.assertIsNone(plan["baseline"])
 
+    def test_bounded_mysql_binlog_also_schedules_the_zstandard_expansion(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  mysql-bounded-binlog:\n", 1)[1].split("  decode:\n", 1)[
+            0
+        ]
+        self.assertIn("profile: [raw, zstd, changes]", job)
+        self.assertIn('--profile "$PROFILE"', job)
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/bounded-zstd-plan.json").read_text()
+        )
+        self.assertEqual(plan["samples"], 10)
+        self.assertEqual(plan["max_window_log"], 21)
+        self.assertIsNone(plan["baseline"])
+
+    def test_bounded_mysql_binlog_schedules_xid_gate_replay_and_isolated_grants(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  mysql-bounded-binlog:\n", 1)[1].split("  decode:\n", 1)[
+            0
+        ]
+        self.assertIn('if [[ "$PROFILE" == changes ]]', job)
+        self.assertIn("bounded-changes-account.mysql.txt", job)
+        plan = json.loads(
+            (
+                ROOT / "benchmarks/mysql-binlog-driver/bounded-changes-plan.json"
+            ).read_text()
+        )
+        self.assertEqual(plan["samples"], 10)
+        self.assertEqual(plan["verified_changes"], 24)
+        self.assertIsNone(plan["baseline"])
+
     def test_bounded_mysql_binlog_fixture_grants_only_the_probe_table(self):
         fixture = ROOT / "benchmarks/mysql-binlog-driver/bounded-account.mysql.txt"
         self.assertTrue(fixture.is_file())
@@ -242,6 +292,37 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn(f"--python-version {version}", shared)
         lock = (ROOT / "benchmarks/requirements.lock").read_text(encoding="utf-8")
         self.assertIn(f"--python-version {version}", lock.splitlines()[1])
+
+    def test_clickhouse_arrow_is_in_scheduled_collection(self):
+        suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("  clickhouse-arrow:\n", suite)
+        job = suite.split("  clickhouse-arrow:\n", 1)[1].split("  prepare:\n", 1)[0]
+        self.assertIn("needs: prepare", job)
+        self.assertIn("ref: ${{ needs.prepare.outputs.head }}", job)
+        self.assertIn("clickhouse/clickhouse-server:24.12", job)
+        self.assertIn("fail-fast: false", job)
+        self.assertIn("profile: [scalar, decimal]", job)
+        self.assertIn("CLICKHOUSE_PROFILE: ${{ matrix.profile }}", job)
+        self.assertIn("--example clickhouse_arrow_benchmark", job)
+        self.assertIn("--require-hashes benchmarks/requirements.lock", job)
+        self.assertIn("-m benchmarks.connectors.clickhouse_arrow.run", job)
+        self.assertNotIn("for profile in scalar decimal", job)
+        self.assertIn('--profile "$CLICKHOUSE_PROFILE"', job)
+        self.assertIn(
+            '--output "target/clickhouse-arrow-benchmark/$CLICKHOUSE_PROFILE"', job
+        )
+        self.assertIn('profile = os.environ["CLICKHOUSE_PROFILE"]', job)
+        self.assertIn('taskset -c "$observer"', job)
+        self.assertIn(
+            "name: benchmark-clickhouse-arrow-${{ matrix.profile }}-"
+            "${{ github.run_id }}",
+            job,
+        )
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.json", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.csv", job)
+        self.assertIn("target/clickhouse-arrow-benchmark/**/*.log", job)
 
     def test_finance_python_dependencies_use_a_python_39_hash_lock(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
@@ -696,7 +777,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         summary = suite.split("  summary:\n", 1)[1]
         self.assertIn("needs: [prepare, build, suite]", summary)
 
-    def test_batch_parquet_profiles_are_measured_in_scheduled_collection(self):
+    def test_batch_file_profiles_are_measured_in_scheduled_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
         )
@@ -704,6 +785,7 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         connector = suite.split("  batch-parquet:\n", 1)[1].split("  summary:\n", 1)[0]
         self.assertIn("needs: [prepare, build]", connector)
         self.assertIn("profile: [native, python]", connector)
+        self.assertIn("input_format: [parquet, csv, ndjson, ipc]", connector)
         self.assertIn("fail-fast: false", connector)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", connector)
         self.assertIn("--require-hashes benchmarks/requirements.lock", connector)
@@ -716,8 +798,12 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("os.sched_getaffinity(0)", connector)
         self.assertIn('taskset -c "$CONNECTOR_OBSERVER_CPU"', connector)
         self.assertIn('--cpus "$CONNECTOR_ENGINE_CPU"', connector)
+        self.assertEqual(connector.count('--input-format "$CONNECTOR_INPUT_FORMAT"'), 2)
         self.assertIn("if: always()", connector)
-        self.assertIn("benchmark-batch-parquet-${{ matrix.profile }}-", connector)
+        self.assertIn(
+            "benchmark-batch-${{ matrix.input_format }}-${{ matrix.profile }}-",
+            connector,
+        )
         for suffix in ("json", "log", "csv"):
             self.assertIn(f"target/connector-benchmark/**/*.{suffix}", connector)
         summary = suite.split("  summary:\n", 1)[1]
