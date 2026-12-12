@@ -64,3 +64,29 @@ Keep retention long enough for the oldest expected unread position and do
 not replace, reset, or share the active consumer. A sink's delivery guarantee
 still depends on the sink and its recovery protocol. The broker ACK covers
 source durability.
+
+## Publishing batches and choosing checkpoint timing
+
+One outstanding message means the checkpoint interval can limit throughput.
+For an existing stream on the subject `orders.created` with one non-null
+Int64 field `id`, publish both rows in one broker message as follows.
+
+```bash
+printf '%s\n' '{"id":1}' '{"id":2}' |
+  nats pub orders.created --jetstream --force-stdin
+```
+
+The source delivers both rows together. The job can acknowledge that position
+after a periodic checkpoint. The project default is 30 seconds. A directly
+constructed `StreamRuntimeConfig` defaults to 60 seconds.
+
+To request a checkpoint sooner, call the running job after the batch has
+reached the sink. A request made before delivery can cover an earlier position.
+
+```python
+async def checkpoint_after_delivery(job):
+    return await job.trigger_checkpoint_async()
+```
+
+The [JetStream benchmark](../../../benchmarks/connectors/jetstream_source/README.md)
+records manual and periodic checkpoint measurements separately.

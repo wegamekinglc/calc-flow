@@ -53,6 +53,8 @@ jobs:
           BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: git diff --check "$BASE_SHA" "$HEAD_SHA"
+      - name: Check agent guidance and mirror policies
+        run: python -m unittest scripts.test_codex_agents
       - name: Check spec references
         run: python scripts/check_spec_references.py
 

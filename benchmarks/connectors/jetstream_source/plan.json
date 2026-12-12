@@ -2,6 +2,13 @@
   "kind": "absolute_native_source",
   "baseline": null,
   "reason": "The parent release provides no JetStream source with durable broker acknowledgement.",
+  "checkpoint_policy": "manual",
+  "periodic": {
+    "checkpoint_policy": "periodic",
+    "interval_seconds": 30,
+    "samples": 2,
+    "messages": 1
+  },
   "messages": 4,
   "rows_per_message": 128,
   "warmups": 1,

@@ -12,7 +12,7 @@ Historical `rolling/*.json` reports use Git LFS. Install Git LFS and run
 `git lfs pull --include='benchmarks/rolling/*.json'` to inspect them locally.
 
 The Python scale shards and separate 10-to-10M engine and warm-state matrices
-are part of the complete 21-shard scheduled and manual suite. Native
+are part of the complete 23-shard scheduled and manual suite. Native
 streaming in the cross-library table starts from an already-ready runner with
 empty rolling state; runner startup and EOF/shutdown are outside its timer.
 Source/task/channel, rolling, watermarks and Arrow output remain included.
@@ -22,6 +22,18 @@ cross-section operators are checked against independent oracles before timing
 is accepted. The report includes new average, 64/256-row argmax, 64-row unique
 count, cross-section mean, ten-second tumbling sum, and backward ASOF cases.
 Unsupported library/scenario combinations remain explicit cells.
+
+For comparisons, record the physical plan, partitions, worker count and
+whether input building and output collection are timed. The Rust runtime
+uses DataFusion 56 and the Python reference uses DataFusion 55. A difference
+between the two timings alone cannot isolate binding overhead. The pinned
+TA-Lib engine cases cover `sma20` and `dual_sma`. NumPy is also used for
+independent array checks.
+
+Keep [RisingWave materialized view reads](risingwave/README.md) and the
+[Arroyo end-to-end comparison](arroyo-alignment/dal-591/README.md) separate
+from in-process computation. Report the transport, durable checkpoint
+policy and observation point alongside each result.
 
 The [report operator shard](../docs/benchmark-suite.md#report-operator-comparisons)
 measures 60 individual operators at 64,000 rows across 178 cells. Each case
@@ -37,6 +49,11 @@ DataFusion cover all fourteen stream scenarios at scales from 10 to 10 million
 rows. SQL argmax returns the lag of the oldest tied maximum. The cross-library
 ASOF fixture uses zero tolerance. Its SQL adapters use a left equality join
 with a sequence tiebreaker, and the Polars adapter sets zero tolerance explicitly.
+A separate untimed boundary test compares a two-microsecond inclusive
+tolerance across native SQL, Polars and Python DataFusion 55. It covers
+missing keys, equal timestamps, an earlier match and expiry. The Python
+DataFusion query ranks a bounded range join. Native SQL resolves duplicate
+right timestamps before its backward ASOF join.
 See the
 [operator semantics](../docs/benchmark-suite.md#inputs-correctness-and-timing-boundaries)
 for timing, frame and reference-algorithm details.

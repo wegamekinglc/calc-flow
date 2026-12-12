@@ -43,8 +43,10 @@ newline-delimited objects. A null value, invalid JSON, or message outside
 the configured row or byte budget fails collection. `max_batch_rows` defaults
 to 8,192, and `max_batch_bytes` defaults to 8 MiB and applies to both the
 Kafka value and the decoded Arrow batch. The collection's own result budgets
-still apply. A binding accepts at most 64 explicitly named partitions. Use
-`ORDER BY` when the output requires a total row order.
+still apply. A binding accepts at most 64 explicitly named partitions. For a
+total order, collect the result and call Arrow's `Table.sort_by` with a
+deterministic tiebreaker. The finite connector plan does not accept a
+SQL `ORDER BY` stage.
 
 The scan uses explicit assignment and `read_committed`. It skips aborted
 transactions, ignores consumer group commits, and fails if a start is outside

@@ -12,8 +12,9 @@ use arrow::array::Int64Array;
 use async_trait::async_trait;
 use calc_flow::{
     Batch, CalcFlowError, EnvironmentSecretResolver, ManagedCheckpointRuntime, ProjectSpec,
-    ProviderRegistry, SinkBinding, SourceBinding, StreamRequirements, StreamSink, StreamingJob,
-    StreamingRunner, UdfRegistry, WatermarkPolicy, compile_stream_project_graph,
+    ProviderRegistry, SinkBinding, SourceBinding, StreamRequirements, StreamRuntimeConfig,
+    StreamSink, StreamingJob, StreamingRunner, UdfRegistry, WatermarkPolicy,
+    compile_stream_project_graph,
 };
 use calc_flow_connectors::jetstream_source;
 use clap::{Arg, Command, value_parser};
@@ -90,6 +91,11 @@ fn cli() -> clap::ArgMatches {
                 .value_parser(value_parser!(usize)),
         )
         .arg(Arg::new("output").required(true))
+        .arg(
+            Arg::new("periodic-seconds")
+                .long("periodic-seconds")
+                .value_parser(value_parser!(u64).range(1..=60)),
+        )
         .get_matches()
 }
 
@@ -130,6 +136,7 @@ async fn acknowledge_batches(
     job: &StreamingJob,
     rx: &mut mpsc::Receiver<Vec<i64>>,
     messages: usize,
+    interval: Option<Duration>,
 ) -> MeasureResult<Vec<i64>> {
     let mut ids = Vec::new();
     for _ in 0..messages {
@@ -137,7 +144,16 @@ async fn acknowledge_batches(
             .await?
             .ok_or("source ended before delivering all messages")?;
         ids.extend(batch);
-        tokio::time::timeout(Duration::from_secs(5), job.trigger_checkpoint()).await??;
+        if let Some(period) = interval {
+            tokio::time::timeout(period * 2, async {
+                while job.status().checkpoint.last_completed_epoch.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), job.trigger_checkpoint()).await??;
+        }
     }
     Ok(ids)
 }
@@ -157,10 +173,23 @@ async fn main() -> MeasureResult<()> {
     let messages = *args
         .get_one::<usize>("messages")
         .expect("required message count");
-    let runner = runner(&args, tx)?;
+    let interval = args
+        .get_one::<u64>("periodic-seconds")
+        .copied()
+        .map(Duration::from_secs);
+    let mut runner = runner(&args, tx)?;
+    if let Some(checkpoint_interval) = interval {
+        if messages != 1 {
+            return Err("periodic profile expects one broker message".into());
+        }
+        runner = runner.with_runtime_config(StreamRuntimeConfig {
+            checkpoint_interval,
+            ..StreamRuntimeConfig::default()
+        })?;
+    }
     let started = Instant::now();
     let job = runner.start().await?;
-    let run = acknowledge_batches(&job, &mut rx, messages).await;
+    let run = acknowledge_batches(&job, &mut rx, messages, interval).await;
     let collect_seconds = started.elapsed().as_secs_f64();
     let _outcome = job.cancel().await;
     write_result(argument(&args, "output"), run?)?;

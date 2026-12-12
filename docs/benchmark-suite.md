@@ -93,11 +93,16 @@ scheduled inventory or its verdict calculation.
 ## Complete inventory
 
 The catalog is executable: `python -m scripts.benchmark_suite catalog` emits
-the same 22 shards consumed by the scheduled and manual suite. The Python
+the same 23 shards consumed by the scheduled and manual suite. The Python
 matrix includes overhead, small, standard and nightly scales.
 The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
+
+The separate [JetStream source profiles](../benchmarks/connectors/jetstream_source/README.md)
+report manually triggered checkpoints and the Python project's periodic
+interval independently. Each profile checks the broker's durable ACK floor
+and every output row.
 
 The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md),
 [streaming row-group recovery](../benchmarks/connectors/stream_s3/README.md),

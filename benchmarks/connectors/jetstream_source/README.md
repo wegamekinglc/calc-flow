@@ -1,7 +1,7 @@
 # Managed JetStream source benchmark
 
 This profile measures an optimized native runner consuming a dedicated
-JetStream durable pull consumer. A case contains four messages with 128
+JetStream durable pull consumer. The manual case contains four messages with 128
 JSON rows each. The worker waits for one durable checkpoint per broker
 message. Collection timing includes opening the native source, decoding,
 and publishing the four checkpoints with their broker ACKs.
@@ -29,7 +29,15 @@ timeout 300s python -m benchmarks.connectors.jetstream_source.run \
   --cpu "$JETSTREAM_ENGINE_CPU" --output target/benchmark-results/jetstream-source/profile
 ```
 
-The complete benchmark suite invokes this profile at 06:00 and 18:00
+Add `--periodic` and set `--output target/benchmark-results/jetstream-source/periodic`
+to measure one 128-row message using the 30-second project interval. The worker
+waits for the first completed checkpoint without calling `trigger_checkpoint`.
+The CLI verifies the durable ACK after each run. The periodic profile runs one
+warmup and two samples. Its elapsed time includes the wait for the timer.
+The two profiles have different message counts and produce separate reports.
+Compare runs within the same profile.
+
+The complete benchmark suite invokes both profiles at 06:00 and 18:00
 Asia/Shanghai. It archives fixture values, each worker's output and process
 measurements, the independent CLI observations, and source and executable
 hashes.
