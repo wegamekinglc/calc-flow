@@ -134,6 +134,11 @@ decode throughput side by side in the step log and uploads
 Its cold Kafka build stays off the Rust shard's timed path, and it carries no
 regression verdict.
 
+The [finite ClickHouse profile](../benchmarks/connectors/batch_clickhouse/README.md)
+measures an absolute batch collection with independently verified Arrow
+output. Its raw samples, source and fixture hashes, and process measurements
+are retained in `benchmark-batch-clickhouse-*` artifacts.
+
 The [finite CSV connector profiles](../benchmarks/connectors/batch_csv/README.md)
 run in the same schedule. The native profile compares Arrow projection with
 full materialization on a shared CSV fixture. The installed Python wheel
