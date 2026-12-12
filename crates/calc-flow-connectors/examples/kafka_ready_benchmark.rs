@@ -144,13 +144,14 @@ fn project(
     topic: &str,
     messages: usize,
     partition_count: u64,
+    registry_url: Option<&str>,
 ) -> BenchResult<ProjectSpec> {
     let partitions: Vec<_> = (0..partition_count).collect();
     let schema = json!([
         {"name": "partition_id", "data_type": "int64", "nullable": false},
         {"name": "record_id", "data_type": "int64", "nullable": false}
     ]);
-    Ok(serde_json::from_value(json!({
+    let mut document = json!({
         "format_version": 3,
         "id": "kafka-ready-benchmark",
         "name": "kafka-ready-benchmark",
@@ -183,7 +184,24 @@ fn project(
             "delivery": "at_least_once"
         }],
         "state": {"root": root.join("state"), "retention": 2}
-    }))?)
+    });
+    if let Some(url) = registry_url {
+        let source = document["sources"][0]
+            .as_object_mut()
+            .ok_or("source missing")?;
+        source.remove("format");
+        let options = source
+            .get_mut("options")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("source options missing")?;
+        options.remove("fixed_json_schema");
+        options.insert("format".into(), json!("avro"));
+        options.insert(
+            "schema_registry".into(),
+            json!({"url": url, "record_name": "benchmark.Event"}),
+        );
+    }
+    Ok(serde_json::from_value(document)?)
 }
 
 fn benchmark_registry(root: &Path) -> Result<ConnectorRegistry> {
@@ -204,9 +222,10 @@ fn compile(
     topic: &str,
     messages: usize,
     partition_count: u64,
+    registry_url: Option<&str>,
 ) -> BenchResult<StreamingRunner> {
     let registry = benchmark_registry(root)?;
-    let document = project(root, broker, topic, messages, partition_count)?;
+    let document = project(root, broker, topic, messages, partition_count, registry_url)?;
     let plan = compile_stream_project(
         &document,
         &ProviderRegistry::default(),
@@ -278,21 +297,29 @@ async fn measure(runner: StreamingRunner, expected_rows: u64) -> BenchResult<()>
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> BenchResult<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>(); // nosemgrep
-    let [broker, topic, root, arm] = arguments.as_slice() else {
+    let [broker, topic, root, arm, rest @ ..] = arguments.as_slice() else {
         return Err(
-            "usage: kafka_ready_benchmark BROKER TOPIC ROOT baseline|candidate|ordinary|single"
+            "usage: kafka_ready_benchmark BROKER TOPIC ROOT baseline|candidate|ordinary|single|avro [REGISTRY]"
                 .into(),
         );
     };
-    let (messages, partitions) = match arm.as_str() {
-        "single" => (1, 1),
-        "ordinary" => (1, 2),
-        "baseline" => (2, 2),
-        "candidate" => (32, 2),
-        _ => return Err("expected baseline, candidate, ordinary, or single".into()),
+    let (messages, partitions, registry) = match (arm.as_str(), rest) {
+        ("avro", [url]) => (1, 1, Some(url.as_str())),
+        ("single", []) => (1, 1, None),
+        ("ordinary", []) => (1, 2, None),
+        ("baseline", []) => (2, 2, None),
+        ("candidate", []) => (32, 2, None),
+        _ => return Err("expected baseline, candidate, ordinary, single, or avro REGISTRY".into()),
     };
     measure(
-        compile(Path::new(root), broker, topic, messages, partitions)?,
+        compile(
+            Path::new(root),
+            broker,
+            topic,
+            messages,
+            partitions,
+            registry,
+        )?,
         ROWS_PER_PARTITION * partitions,
     )
     .await

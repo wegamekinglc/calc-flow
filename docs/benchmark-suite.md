@@ -110,6 +110,11 @@ four measured blocks, including observed multi-minute host stalls. All engine
 tiers retain the complete case inventory, two rounds of ten samples and the +5%
 regression gate.
 
+The scheduled Kafka wire-format profile compares the same compiled streaming
+job over equivalent JSON and Confluent-wire Avro records. An independent
+consumer verifies both broker fixtures, including two registered writer IDs.
+See the [Kafka Avro benchmark](../benchmarks/connectors/kafka_avro/README.md).
+
 The repository's Actions caches share a 10 GB budget, and GitHub evicts the
 least recently used entries past it. The `Actions cache cleanup` workflow runs
 30 minutes before each scheduled suite, when a pull request closes, and on
