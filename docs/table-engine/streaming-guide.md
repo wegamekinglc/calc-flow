@@ -1988,6 +1988,46 @@ runner available for startup, which still validates source positioning,
 operator decoding, and sink recovery. Rust callers can use
 [`preflight_verified_checkpoint`](rust-api.md#runner-checkpoint-identity-preflight).
 
+To check operator state before an upgrade, use the deeper check on its own.
+It includes identity and object verification for the same checkpoint.
+
+```python
+validation = await runner.validate_operator_state_async("orders-backup")
+print(validation.checkpoint.epoch, validation.checkpoint.verification.bytes)
+for node_id, status in validation.operators.items():
+    print(node_id, status.value)
+```
+
+The immutable `OperatorStateValidationReport` maps each compiled operator ID
+to an `OperatorStateValidation` value in `operators`.
+
+- `passed` means an isolated decoder accepted the state and progress under
+  the target settings. This covers snapshot SQL (including pending aligned
+  cuts) and native stream ASOF checkpoints.
+- `failed` means the node could not restore its state, for example due to
+  an incompatible layout, inconsistent progress or a smaller state budget.
+  Check every result before proceeding. A returned report can contain failures.
+- `not_covered` applies to all other operators and ASOF checkpoints that
+  need source replay. These nodes still require a recovery rehearsal.
+
+An incompatible runner identity, unsupported manifest or opaque operator
+state version, inconsistent terminal progress, or failed object verification
+raises an exception. Startup and validation both require the sources and
+operator inputs to agree on whether all have ended. Individual inputs can
+finish earlier. Object verification still streams every referenced file.
+If the manifest already proves a node exceeds its byte budget, validation
+skips loading its blocks for decoding. Row counts and decoded memory use
+can require a full restore in isolation.
+
+The check reads a stable offline root without opening connectors, acquiring
+a storage lease or writing checkpoints. It discards decoded state and leaves
+the runner available for startup. Concurrent startup or preflight raises
+`RuntimeError`.
+Python cancellation waits for the check to release its resources and the
+runner. A blocking read can delay cancellation. Source cursors and sink
+transactions remain unchecked. Normal preflight, execution and restore do
+no extra decoding.
+
 Keep a verified copy for rollback and use a separate copy for each attempted start.
 Keep the project's plan and participant identities stable, and give the
 explicit Runner the new checkpoint directory. Isolate every connector that

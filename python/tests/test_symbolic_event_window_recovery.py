@@ -28,6 +28,7 @@ from calc_flow import (
     Idle,
     ManagedCheckpointRuntime,
     NativeWatermarkCapability,
+    OperatorStateValidation,
     PipelineBuilder,
     ReplayPositioning,
     Runtime,
@@ -850,9 +851,11 @@ async def _checkpoint_pending(
     return sinks
 
 
-def test_preflight_verifies_window_state_before_resuming_same_runner(
+async def _offline_window_checkpoint(
     tmp_path: Path,
-) -> None:
+    events: list[tuple[str, object]],
+    opened: list[int],
+) -> tuple[dict[str, _CollectSink], Path]:
     if os.name == "nt":
         # Managed object paths can exceed MAX_PATH under pytest's temporary root.
         absolute = str(tmp_path.resolve())
@@ -861,21 +864,33 @@ def test_preflight_verifies_window_state_before_resuming_same_runner(
         else:
             tmp_path = Path("\\\\?\\" + absolute)
 
+    root = tmp_path / "running"
+    sinks = await _checkpoint_pending(
+        _compile("symbolic"), events, root, opened, pause_at=2
+    )
+    backup = tmp_path / "offline"
+    shutil.copytree(root, backup)
+    return sinks, backup
+
+
+def _window_block(backup: Path) -> tuple[dict[str, object], Path]:
+    _, manifest = _manifest(backup)
+    (handle,) = [
+        block
+        for entry in manifest["operators"].values()
+        for block in entry.get("blocks", ())
+    ]
+    return manifest, backup / "manifests" / handle["relative_path"]
+
+
+def test_window_preflight_is_read_only_and_returns_immutable_reports(
+    tmp_path: Path,
+) -> None:
     async def exercise() -> None:
         events = _split_events("irregular")
         opened: list[int] = []
-        plan = _compile("symbolic")
-        root = tmp_path / "running"
-        sinks = await _checkpoint_pending(plan, events, root, opened, pause_at=2)
-        backup = tmp_path / "offline"
-        shutil.copytree(root, backup)
-        _, manifest = _manifest(backup)
-        (handle,) = [
-            block
-            for entry in manifest["operators"].values()
-            for block in entry.get("blocks", ())
-        ]
-        block_path = backup / "manifests" / handle["relative_path"]
+        sinks, backup = await _offline_window_checkpoint(tmp_path, events, opened)
+        manifest, block_path = _window_block(backup)
         block = block_path.read_bytes()
         before = {
             path: path.read_bytes() for path in backup.rglob("*") if path.is_file()
@@ -888,6 +903,13 @@ def test_preflight_verifies_window_state_before_resuming_same_runner(
         assert report == CheckpointPreflightReport(
             1, 1, 2, False, CheckpointVerificationStats(1, len(block), 0, 0)
         )
+        validation = await target.validate_operator_state_async(backup)
+        assert validation.checkpoint == report
+        assert validation.operators == {
+            node: OperatorStateValidation.NOT_COVERED for node in manifest["operators"]
+        }
+        with pytest.raises(TypeError):
+            validation.operators["window"] = OperatorStateValidation.PASSED
         with pytest.raises(FrozenInstanceError):
             report.epoch = 9
         with pytest.raises(FrozenInstanceError):
@@ -895,10 +917,32 @@ def test_preflight_verifies_window_state_before_resuming_same_runner(
         assert {
             path: path.read_bytes() for path in backup.rglob("*") if path.is_file()
         } == before
+        assert opened == [0]
+        assert all(not sink.tables for sink in sinks.values())
+
+    asyncio.run(exercise())
+
+
+def test_preflight_rechecks_window_checksum_before_resuming_same_runner(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        events = _split_events("irregular")
+        opened: list[int] = []
+        sinks, backup = await _offline_window_checkpoint(tmp_path, events, opened)
+        _, block_path = _window_block(backup)
+        block = block_path.read_bytes()
+        target = _runner(
+            _compile("symbolic"), _ScriptedSource(events, opened=opened), sinks, backup
+        )
+        await target.preflight_checkpoint_async(backup)
+        await target.validate_operator_state_async(backup)
 
         block_path.write_bytes(bytes([block[0] ^ 1]) + block[1:])
         with pytest.raises(CheckpointError, match="checksum differs"):
             await target.preflight_checkpoint_async(backup)
+        with pytest.raises(CheckpointError, match="checksum differs"):
+            await target.validate_operator_state_async(backup)
         block_path.write_bytes(block)
         assert opened == [0]
         assert all(not sink.tables for sink in sinks.values())
@@ -912,7 +956,9 @@ def test_preflight_verifies_window_state_before_resuming_same_runner(
             if job.status()["state"] == "running":
                 await job.cancel_async()
         assert opened == [0, 2]
-        expected, _ = await _complete(_compile("native"), events, tmp_path / "oracle")
+        expected, _ = await _complete(
+            _compile("native"), events, backup.parent / "oracle"
+        )
         _assert_tables_equal(
             pa.concat_tables(next(iter(sinks.values())).tables), expected
         )
@@ -946,13 +992,18 @@ def test_preflight_rejects_invalid_latest_manifest_without_fallback(
         )
         with pytest.raises(error, match=message):
             await target.preflight_checkpoint_async(tmp_path)
+        with pytest.raises(error, match=message):
+            await target.validate_operator_state_async(tmp_path)
         assert opened == [0]
 
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize(
+    "method", ["preflight_checkpoint_async", "validate_operator_state_async"]
+)
 def test_cancelled_preflight_retains_runner_until_operation_settles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
     async def exercise() -> None:
         events = _split_events("irregular")
@@ -969,18 +1020,21 @@ def test_cancelled_preflight_retains_runner_until_operation_settles(
         native = target._inner
         entered = asyncio.Event()
         release = asyncio.Event()
+        reads = []
 
         async def paused_check(root: str):
+            read = asyncio.ensure_future(getattr(native, method)(root))
+            reads.append(read)
             entered.set()
             await release.wait()
-            return await native.preflight_checkpoint_async(root)
+            return await read
 
         monkeypatch.setattr(
             target,
             "_inner",
-            SimpleNamespace(preflight_checkpoint_async=paused_check),
+            SimpleNamespace(**{method: paused_check}),
         )
-        observer = asyncio.create_task(target.preflight_checkpoint_async(tmp_path))
+        observer = asyncio.create_task(getattr(target, method)(tmp_path))
         await asyncio.wait_for(entered.wait(), timeout=30)
         try:
             observer.cancel()
@@ -993,6 +1047,9 @@ def test_cancelled_preflight_retains_runner_until_operation_settles(
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(observer, timeout=30)
+        (read,) = reads
+        assert read.done() and not read.cancelled()
+        assert read.exception() is None
         monkeypatch.setattr(target, "_inner", native)
         assert (await target.preflight_checkpoint_async(tmp_path)).epoch == 1
         job = await target.start_async()

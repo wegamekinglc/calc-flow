@@ -1,5 +1,7 @@
 use std::{
     collections::BTreeMap,
+    fs,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -9,11 +11,13 @@ use std::{
 
 use calc_flow::{
     Batch, Cursor, EdgeBudget, JobState, JsonMap, ManagedCheckpointRuntime,
-    NativeWatermarkCapability, PipelineBuilder, ReplayPositioning, Result, SinkBinding,
-    SourceBinding, SourceCapabilities, SourceDeliveryCapability, SourceEvent, SourceSchema,
-    StreamRequirements, StreamRuntimeConfig, StreamSink, StreamSource, StreamingRunner,
-    UdfRegistrySnapshot,
+    NativeWatermarkCapability, OperatorStateValidation, PipelineBuilder, ReplayPositioning, Result,
+    SinkBinding, SourceBinding, SourceCapabilities, SourceDeliveryCapability, SourceEvent,
+    SourceSchema, StateBudget, StreamRequirements, StreamRuntimeConfig, StreamSink, StreamSource,
+    StreamingRunner, UdfRegistrySnapshot, canonical_json,
 };
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
 
 use super::support::*;
@@ -87,7 +91,7 @@ fn data(values: &[i64], sequence: u64) -> SourceEvent {
 }
 
 async fn runner(
-    root: &std::path::Path,
+    root: &Path,
     p: Source,
     q: Source,
     sink: mpsc::UnboundedSender<Batch>,
@@ -184,11 +188,16 @@ async fn test_managed_eof_updates_repeated_checkpoints_live_and_terminal_restore
         q_tx.send(data(&[1, 1], 3)).unwrap();
         drop(q_tx);
         let (sink, mut output) = mpsc::unbounded_channel();
-        let second = runner(directory.path(), p, q, sink, EdgeBudget::default())
-            .await
-            .start()
+        let resumed = runner(directory.path(), p, q, sink, EdgeBudget::default()).await;
+        let report = resumed
+            .validate_operator_state(directory.path())
             .await
             .unwrap();
+        assert_eq!(
+            report.operators["valuation"],
+            OperatorStateValidation::Passed
+        );
+        let second = resumed.start().await.unwrap();
         assert_batch(
             &output.recv().await.unwrap(),
             &oracle(QUERY, batch(&[&[1, 2]]), batch(&[&[1, 1]])).await,
@@ -251,4 +260,150 @@ async fn test_native_oversized_input_fails_without_partial_snapshot_output() {
         "source capability exceeds the entire-message edge budget"
     );
     assert!(output.try_recv().is_err());
+}
+
+async fn partial_runner(root: &Path) -> StreamingRunner {
+    let (tx, p) = source();
+    tx.send(data(&[1, 2], 1)).unwrap();
+    let (_, q) = source();
+    runner(
+        root,
+        p,
+        q,
+        mpsc::unbounded_channel().0,
+        EdgeBudget::default(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_offline_validation_respects_target_budgets_before_real_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = partial_runner(root).await.start().await.unwrap();
+    assert_eq!(job.wait().await.state, JobState::Completed);
+
+    for budget in [
+        StateBudget::new(1, 1 << 20).unwrap(),
+        StateBudget::new(10, 1).unwrap(),
+    ] {
+        let target = partial_runner(root)
+            .await
+            .with_runtime_config(StreamRuntimeConfig {
+                sql_snapshot_state_budget: Some(budget),
+                ..StreamRuntimeConfig::default()
+            })
+            .unwrap();
+        let report = target.validate_operator_state(root).await.unwrap();
+        assert!(report.checkpoint.identity.runtime_config_changed);
+        assert_eq!(
+            report.operators["valuation"],
+            OperatorStateValidation::Failed
+        );
+        assert!(target.start().await.is_err());
+    }
+
+    let target = partial_runner(root).await;
+    let report = target.validate_operator_state(root).await.unwrap();
+    assert_eq!(
+        report.operators["valuation"],
+        OperatorStateValidation::Passed
+    );
+    assert_eq!(
+        target.start().await.unwrap().wait().await.state,
+        JobState::Completed
+    );
+}
+
+fn digest(value: &Value) -> String {
+    hex::encode(Sha256::digest(canonical_json(value).unwrap()))
+}
+
+fn write_manifest(path: &Path, mut manifest: Value) -> String {
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("manifest_fingerprint");
+    manifest["manifest_fingerprint"] = json!(digest(&manifest));
+    let bytes = canonical_json(&manifest).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn test_offline_validation_rejects_active_ingress_after_all_sources_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = partial_runner(root).await.start().await.unwrap();
+    assert_eq!(job.wait().await.state, JobState::Completed);
+    let path = root.join("manifests/lineage/manifests/epoch-1.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        manifest["sources"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|s| s["ended"] == true)
+    );
+    let state = &mut manifest["operators"]["valuation"]["progress"]["p"]["state"];
+    assert_eq!(state, "ended");
+    *state = json!("active");
+    let bytes = write_manifest(&path, manifest);
+
+    let target = partial_runner(root).await;
+    target.preflight_verified_checkpoint(root).await.unwrap();
+    let offline = target.validate_operator_state(root).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    let error = target
+        .start()
+        .await
+        .expect_err("startup must reject the inconsistent manifest");
+    assert!(matches!(&error, calc_flow::CalcFlowError::Streaming(inner)
+        if inner.category() == calc_flow::StreamingErrorCategory::CheckpointMismatch));
+    assert!(
+        matches!(&offline, Err(calc_flow::CalcFlowError::CheckpointMismatch { message })
+            if message.contains("source and operator end states disagree")),
+        "offline: {offline:?}, startup: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_offline_validation_detects_incompatible_checksummed_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = partial_runner(root).await.start().await.unwrap();
+    assert_eq!(job.wait().await.state, JobState::Completed);
+    let path = root.join("manifests/lineage/manifests/epoch-1.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in ["__calc_flow_operator_state_version", "snapshot_sql_layout"] {
+        let mut edited = manifest.clone();
+        let entry = &mut edited["operators"]["valuation"];
+        let metadata = &mut entry["inline_metadata"];
+        assert!(metadata[key].is_u64());
+        metadata[key] = json!(99);
+        entry["state_fingerprint"] = json!(digest(metadata));
+        let bytes = write_manifest(&path, edited);
+
+        let target = partial_runner(root).await;
+        let verified = target.preflight_verified_checkpoint(root).await.unwrap();
+        let result = target.validate_operator_state(root).await;
+        if key == "snapshot_sql_layout" {
+            let report = result.unwrap();
+            assert_eq!(report.checkpoint, verified);
+            assert_eq!(
+                report.operators["valuation"],
+                OperatorStateValidation::Failed
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(calc_flow::CalcFlowError::CheckpointMismatch { .. })
+            ));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        assert!(
+            target.start().await.is_err(),
+            "real restore accepted {key}=99"
+        );
+    }
 }

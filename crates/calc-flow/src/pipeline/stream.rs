@@ -1694,6 +1694,22 @@ impl StreamExecutionPlan {
             .collect()
     }
 
+    pub(crate) fn checkpoint_nodes(
+        &self,
+    ) -> impl Iterator<Item = (&RuntimeStreamNode, Vec<String>)> {
+        self.nodes.iter().map(|node| {
+            // Startup adds external source edges, excluding static inputs.
+            let statics = self.static_input_ports.get(&node.node_id);
+            let ingresses = node
+                .input_ports
+                .keys()
+                .filter(|port| statics.is_none_or(|ports| !ports.contains_key(*port)))
+                .cloned()
+                .collect();
+            (node, ingresses)
+        })
+    }
+
     pub(crate) fn checkpoint_operator_ids(&self) -> impl Iterator<Item = &str> {
         self.nodes.iter().map(|node| node.operator_id.as_str())
     }

@@ -1066,6 +1066,28 @@ pub struct VerifiedCheckpointPreflightReport {
     pub verification: CheckpointVerificationStats,
 }
 
+/// Offline decoding outcome for one compiled operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperatorStateValidation {
+    /// The isolated operator accepted the snapshot and its progress.
+    Passed,
+    /// The operator could not load or decode this snapshot under the target settings.
+    Failed,
+    /// The operator or its recovery mode requires startup for validation.
+    NotCovered,
+}
+
+/// Offline validation of the state referenced by one verified runner checkpoint.
+///
+/// See [`StreamingRunner::validate_operator_state`] for an example.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorStateValidationReport {
+    /// Identity and integrity results for the same selected manifest.
+    pub checkpoint: VerifiedCheckpointPreflightReport,
+    /// Outcomes by compiled operator ID. Inspect each entry before upgrading.
+    pub operators: BTreeMap<String, OperatorStateValidation>,
+}
+
 /// Unstarted one-shot continuous runtime owner.
 pub struct StreamingRunner {
     plan: StreamExecutionPlan,
@@ -1320,6 +1342,58 @@ impl StreamingRunner {
             Ok(VerifiedCheckpointPreflightReport {
                 identity,
                 verification: verify_objects(namespace, manifest, None)?,
+            })
+        })
+    }
+
+    /// Verifies one offline checkpoint and decodes supported state in isolation.
+    ///
+    /// Use a stable, offline managed runner root. Snapshot SQL (including aligned
+    /// cuts) and native ASOF state use the target budgets and restore decoders.
+    /// ASOF source replay and other operators return
+    /// [`OperatorStateValidation::NotCovered`]. The check opens no connectors,
+    /// takes no lease, writes no state and leaves the runner available for startup.
+    /// Object verification streams the selected files. A known byte-budget
+    /// violation skips loading that operator's blocks for decoding.
+    ///
+    /// Dropping the future does not interrupt a running blocking worker. It
+    /// releases its files and isolated state when the work finishes. Keep the
+    /// offline copy stable until then.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::preflight_verified_checkpoint`] and rejects
+    /// incompatible opaque versions or inconsistent terminal progress.
+    /// Decoder failures are reported as [`OperatorStateValidation::Failed`].
+    ///
+    /// ```no_run
+    /// # use calc_flow::{Result, StreamingRunner};
+    /// # async fn check(runner: &StreamingRunner) -> Result<()> {
+    /// let report = runner.validate_operator_state("orders-backup").await?;
+    /// for (id, status) in report.operators {
+    ///     println!("{id} {status:?}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn validate_operator_state(
+        &self,
+        root: impl AsRef<Path>,
+    ) -> impl Future<Output = Result<OperatorStateValidationReport>> + Send + '_ {
+        let checks = crate::runtime::streaming::runner::operator_validation::prepare(
+            self.plan.checkpoint_nodes(),
+            self.config,
+        );
+        self.preflight_checkpoint_with(root, move |identity, namespace, manifest| {
+            let operators = checks?;
+            operators.validate_manifest(manifest)?;
+            let checkpoint = VerifiedCheckpointPreflightReport {
+                identity,
+                verification: verify_objects(namespace, manifest, None)?,
+            };
+            Ok(OperatorStateValidationReport {
+                checkpoint,
+                operators: operators.decode(namespace, manifest),
             })
         })
     }
