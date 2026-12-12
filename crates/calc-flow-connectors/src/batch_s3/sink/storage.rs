@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use calc_flow::Result;
-use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, path::Path};
+use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, aws::AmazonS3, path::Path};
 use serde::{Deserialize, Serialize};
 
 use super::super::{
@@ -19,7 +19,11 @@ pub(super) struct Object {
 }
 
 impl Object {
-    fn from_headers(version: Option<String>, etag: Option<String>, bytes: usize) -> Result<Self> {
+    pub(super) fn from_headers(
+        version: Option<String>,
+        etag: Option<String>,
+        bytes: usize,
+    ) -> Result<Self> {
         let version_id = version
             .filter(|value| valid_version(value))
             .ok_or_else(|| {
@@ -53,7 +57,8 @@ fn valid_version(value: &str) -> bool {
         && !value.chars().any(char::is_whitespace)
 }
 
-pub(super) struct Storage(pub(super) Arc<dyn ObjectStore>);
+#[derive(Clone)]
+pub(super) struct Storage(pub(super) Arc<AmazonS3>);
 
 impl Storage {
     pub(super) async fn create(&self, key: &Path, bytes: Bytes) -> Result<Object> {
@@ -63,20 +68,29 @@ impl Storage {
         };
         match self.0.put_opts(key, bytes.clone().into(), options).await {
             Ok(result) => Object::from_headers(result.version, result.e_tag, bytes.len()),
-            Err(error) => self.reconcile(key, bytes, &error).await,
+            Err(error) => self.reconcile(key, &bytes, &error).await,
         }
     }
 
-    async fn reconcile(
+    pub(super) async fn reconcile(
         &self,
         key: &Path,
-        bytes: Bytes,
+        bytes: &Bytes,
         error: &object_store::Error,
     ) -> Result<Object> {
         let Some(stored) = self.current(key).await? else {
             return Err(store_error("publish", error));
         };
-        if stored.bytes != bytes.len() || self.read(key, &stored, bytes.len()).await? != bytes {
+        self.verify_current(key, bytes, stored).await
+    }
+
+    pub(super) async fn verify_current(
+        &self,
+        key: &Path,
+        bytes: &Bytes,
+        stored: Object,
+    ) -> Result<Object> {
+        if stored.bytes != bytes.len() || self.read(key, &stored, bytes.len()).await? != *bytes {
             return Err(failure(
                 "publish",
                 "existing S3 object differs from the prepared manifest or part",
@@ -85,7 +99,7 @@ impl Storage {
         Ok(stored)
     }
 
-    async fn current(&self, key: &Path) -> Result<Option<Object>> {
+    pub(super) async fn current(&self, key: &Path) -> Result<Option<Object>> {
         let response = match self
             .0
             .get_opts(key, GetOptions::new().with_head(true))

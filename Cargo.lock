@@ -646,6 +646,7 @@ dependencies = [
  "prost",
  "prost-reflect",
  "prost-types",
+ "quick-xml",
  "rdkafka",
  "reqwest",
  "rust_decimal",
