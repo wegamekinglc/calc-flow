@@ -206,6 +206,22 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertEqual(plan["samples"], 10)
         self.assertIsNone(plan["baseline"])
 
+    def test_bounded_mysql_binlog_also_schedules_the_zstandard_expansion(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        job = workflow.split("  mysql-bounded-binlog:\n", 1)[1].split("  decode:\n", 1)[
+            0
+        ]
+        self.assertIn("profile: [raw, zstd]", job)
+        self.assertIn('--profile "$PROFILE"', job)
+        plan = json.loads(
+            (ROOT / "benchmarks/mysql-binlog-driver/bounded-zstd-plan.json").read_text()
+        )
+        self.assertEqual(plan["samples"], 10)
+        self.assertEqual(plan["max_window_log"], 21)
+        self.assertIsNone(plan["baseline"])
+
     def test_bounded_mysql_binlog_fixture_grants_only_the_probe_table(self):
         fixture = ROOT / "benchmarks/mysql-binlog-driver/bounded-account.mysql.txt"
         self.assertTrue(fixture.is_file())

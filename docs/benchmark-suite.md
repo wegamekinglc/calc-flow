@@ -46,7 +46,10 @@ The scheduled MySQL bounded binlog profile runs a standalone TLS probe for
 raw transaction admission. The isolated fixture verifies both a permitted
 Zstandard frame and an oversized advertised decoded payload against SQL and
 the existing binlog driver before recording absolute latency.
-See [the bounded MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md).
+The companion expansion profile independently verifies the complete decoded
+bytes and records Zstandard decode time separately from the complete replay.
+See [the raw MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md) and
+[the bounded Zstandard profile](../benchmarks/mysql-binlog-driver/bounded-zstd.md).
 
 ## Feature measurement scope
 

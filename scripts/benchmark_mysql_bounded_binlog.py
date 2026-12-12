@@ -16,6 +16,7 @@ from scripts.toolkit import linear_percentile, sha256_file, write_json
 
 PROFILE = ROOT / "benchmarks/mysql-binlog-driver"
 PLAN = PROFILE / "bounded-plan.json"
+ZSTD_PLAN = PROFILE / "bounded-zstd-plan.json"
 BOUNDED_SOURCES = (
     PLAN,
     PROFILE / "setup-tls.sh",
@@ -41,6 +42,8 @@ def verified_samples(raw, plan):
     reference = samples[0]
     if not all(valid_admission(sample, reference, plan) for sample in samples):
         raise ValueError("unverified admitted packet")
+    if "max_window_log" in plan:
+        verify_expansion(bounded, samples, plan["max_window_log"])
     return samples
 
 
@@ -66,6 +69,29 @@ def validate_proofs(raw, plan):
         raise ValueError("idle binlog dump did not stop")
 
 
+def verify_expansion(bounded, samples, max_window_log):
+    oracle = bounded.get("oracle_decoded_sha256")
+    if not oracle or len(oracle) != 64 or bounded["rejected"].get("zstd") is not None:
+        raise ValueError(
+            "missing independent byte oracle or expansion of oversized frame"
+        )
+    if not all(matches_expansion(sample, oracle, max_window_log) for sample in samples):
+        raise ValueError(
+            "decoded bytes or window admission differ from the verified fixture"
+        )
+
+
+def matches_expansion(sample, oracle, max_window_log):
+    decoded = sample.get("zstd")
+    return (
+        decoded is not None
+        and decoded["decoded_sha256"] == oracle
+        and decoded["decoded_bytes"] == sample["decoded_bytes"]
+        and decoded["max_window_log"] == max_window_log
+        and 0 < decoded["decode_elapsed_ns"] <= sample["elapsed_ns"]
+    )
+
+
 def valid_admission(sample, reference, plan):
     return (
         sample["verified_rows"] == plan["rows"]
@@ -86,20 +112,20 @@ def same_frame(left, right):
     )
 
 
-def seal(binary, cpu):
+def seal(binary, cpu, mode, plan_path):
     identity = provenance(binary)
-    identity["argv"].append("--bounded")
+    identity["argv"].append(mode)
     identity["runner_cpu_affinity"] = sorted(os.sched_getaffinity(0))
     identity["worker_cpu"] = cpu
     identity["source_sha256"] = {
         str(path.relative_to(ROOT)): sha256_file(path)
-        for path in (*SOURCES, *BOUNDED_SOURCES)
+        for path in (*SOURCES, *BOUNDED_SOURCES, plan_path)
     }
     identity["ca_sha256"] = sha256_file(Path(os.environ["CALC_FLOW_MYSQL_BINLOG_CA"]))
     return identity
 
 
-def invoke(binary, output, budget, cpu):
+def invoke(binary, output, budget, cpu, mode="--bounded"):
     usage = output / "usage.csv"
     command = [
         "taskset",
@@ -111,7 +137,7 @@ def invoke(binary, output, budget, cpu):
         "-o",
         str(usage),
         str(binary),
-        "--bounded",
+        mode,
     ]
     raw_path = output / "raw.json"
     with (
@@ -191,19 +217,27 @@ def signal_group(group, signum):
     return False
 
 
-def run(binary, output, cpu):
-    plan = json.loads(PLAN.read_text())
+def run(binary, output, cpu, profile):
+    plan_path = ZSTD_PLAN if profile == "zstd" else PLAN
+    mode = "--bounded-zstd" if profile == "zstd" else "--bounded"
+    plan = json.loads(plan_path.read_text())
     output.mkdir(parents=True, exist_ok=False)
-    identity = seal(binary, cpu)
+    identity = seal(binary, cpu, mode, plan_path)
     write_json(output / "provenance.json", identity)
     began = time.monotonic()
     raw, resources = invoke(
-        binary, output, plan["outer_wall_clock_budget_seconds"], cpu
+        binary, output, plan["outer_wall_clock_budget_seconds"], cpu, mode
     )
     elapsed = time.monotonic() - began
     samples = verified_samples(raw, plan)
-    if seal(binary, cpu) != identity:
+    if seal(binary, cpu, mode, plan_path) != identity:
         raise ValueError("bounded probe artifact identity changed")
+    report = summarize(samples, plan, elapsed, resources)
+    write_json(output / "summary.json", report)
+    print(json.dumps(report, sort_keys=True))
+
+
+def summarize(samples, plan, elapsed, resources):
     times = [s["elapsed_ns"] / 1_000_000 for s in samples]
     report = {
         "kind": plan["kind"],
@@ -213,8 +247,15 @@ def run(binary, output, cpu):
         "worker_wall_clock_seconds": elapsed,
         **resources,
     }
-    write_json(output / "summary.json", report)
-    print(json.dumps(report, sort_keys=True))
+    if "max_window_log" in plan:
+        decode_times = [
+            sample["zstd"]["decode_elapsed_ns"] / 1_000_000 for sample in samples
+        ]
+        report.update(
+            decode_median_ms=linear_percentile(decode_times, 0.5),
+            decode_p95_ms=linear_percentile(decode_times, 0.95),
+        )
+    return report
 
 
 def main():
@@ -222,8 +263,9 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cpu", type=int, required=True)
+    parser.add_argument("--profile", choices=("raw", "zstd"), default="raw")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), args.output.resolve(), args.cpu)
+    run(args.binary.resolve(strict=True), args.output.resolve(), args.cpu, args.profile)
 
 
 if __name__ == "__main__":
