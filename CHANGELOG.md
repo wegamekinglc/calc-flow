@@ -51,6 +51,12 @@ measurements. Use the current guides for supported behavior.
   verify the publication by operation ID.
   See [Batch Parquet](docs/table-engine/connectors/file.md#batch-parquet).
 
+- 2026-12-12: Bind native Rust streaming connectors by logical name in
+  Python. Read connector streams through owned Arrow results, or start
+  a managed job that publishes to external sinks. Export stream bindings
+  in project-v3 to resume through the explicit runner.
+  See [native stream connectors](docs/python-api.md#native-stream-connectors).
+
 - 2026-12-12: Add opt-in streaming Parquet row-group replay. File sources
   emit bounded Arrow batches and resume at the next row inside the saved
   group after validating the input snapshot. See
