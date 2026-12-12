@@ -42,10 +42,11 @@ On this page:
 - [Local reproduction](#local-reproduction)
 - [Performance-plan diagnostics](#performance-plan-diagnostics)
 
-The scheduled Kafka wire-format profile compares the same compiled streaming
-job over equivalent JSON and Confluent-wire Avro records. An independent
-consumer verifies both broker fixtures, including two registered writer IDs.
-See the [Kafka Avro benchmark](../benchmarks/connectors/kafka_avro/README.md).
+The scheduled MySQL bounded binlog profile runs a standalone TLS probe for
+raw transaction admission. The isolated fixture verifies both a permitted
+Zstandard frame and an oversized advertised decoded payload against SQL and
+the existing binlog driver before recording absolute latency.
+See [the bounded MySQL profile](../benchmarks/mysql-binlog-driver/bounded.md).
 
 ## Feature measurement scope
 
@@ -92,6 +93,11 @@ measurements and artifact retention. The Rust budget covers cold builds and
 four measured blocks, including observed multi-minute host stalls. All engine
 tiers retain the complete case inventory, two rounds of ten samples and the +5%
 regression gate.
+
+The scheduled Kafka wire-format profile compares the same compiled streaming
+job over equivalent JSON and Confluent-wire Avro records. An independent
+consumer verifies both broker fixtures, including two registered writer IDs.
+See the [Kafka Avro benchmark](../benchmarks/connectors/kafka_avro/README.md).
 
 The repository's Actions caches share a 10 GB budget, and GitHub evicts the
 least recently used entries past it. The `Actions cache cleanup` workflow runs
