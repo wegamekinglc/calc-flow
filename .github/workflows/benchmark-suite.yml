@@ -2086,6 +2086,12 @@ jobs:
             --cpu "$engine" --output target/benchmark-results/jetstream-source/profile \
             2>&1 | tee target/benchmark-results/jetstream-source/run.log
           cat target/benchmark-results/jetstream-source/run.log >> "$GITHUB_STEP_SUMMARY"
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.jetstream_source.run --periodic \
+            --binary target/jetstream-release/release/examples/jetstream_source_benchmark \
+            --nats target/nats-0.5.2-linux-amd64/nats --server "$CALC_FLOW_JETSTREAM_TEST_URL" \
+            --cpu "$engine" --output target/benchmark-results/jetstream-source/periodic \
+            2>&1 | tee target/benchmark-results/jetstream-source/periodic.log
+          cat target/benchmark-results/jetstream-source/periodic.log >> "$GITHUB_STEP_SUMMARY"
       - name: Retain JetStream observations with source provenance
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

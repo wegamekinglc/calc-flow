@@ -456,6 +456,16 @@ class BenchmarkSuiteTests(unittest.TestCase):
                     },
                 )
 
+    def test_documented_shard_counts_match_catalog(self):
+        root = Path(__file__).resolve().parents[1]
+        count = len(shards())
+        for path, marker in (
+            ("benchmarks/README.md", f"{count}-shard"),
+            ("docs/benchmark-suite.md", f"{count} shards"),
+        ):
+            with self.subTest(path=path):
+                self.assertIn(marker, (root / path).read_text(encoding="utf-8"))
+
     def test_shards_include_nightly_scale_and_keep_all_families(self):
         matrix = shards()
         self.assertEqual(

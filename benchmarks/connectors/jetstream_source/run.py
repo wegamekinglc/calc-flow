@@ -84,7 +84,13 @@ def publish_fixture(cli: list[str], stream: str, subject: str, plan: dict) -> li
     return expected
 
 
-def worker_call(arguments: list[str], folder: Path) -> dict:
+def measurement_plan(*, periodic: bool) -> dict:
+    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+    profile = plan.pop("periodic")
+    return {**plan, **profile} if periodic else plan
+
+
+def worker_call(arguments: list[str], folder: Path, timeout: int) -> dict:
     # Kill the isolated group so a taskset/time wrapper cannot outlive the run.
     with (
         (folder / "worker.json").open("w", encoding="utf-8") as output,
@@ -100,7 +106,7 @@ def worker_call(arguments: list[str], folder: Path) -> dict:
         ) as process,
     ):
         try:
-            code = process.wait(timeout=20)
+            code = process.wait(timeout=timeout)
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
@@ -132,6 +138,7 @@ class _StreamFixture:
     stream: str
     expected: list[int]
     messages: int
+    interval_seconds: int | None
 
 
 def sample(
@@ -162,8 +169,14 @@ def sample(
         str(fixture.messages),
         str(output),
     ]
+    timeout = 20
+    if fixture.interval_seconds is not None:
+        command.extend(["--periodic-seconds", str(fixture.interval_seconds)])
+        timeout += fixture.interval_seconds * 2
     started = time.monotonic()
-    values = worker_call(command, folder)
+    values = worker_call(command, folder, timeout)
+    if values["checkpoints"] != fixture.messages:
+        raise ValueError("the worker did not complete each checkpoint")
     wall_seconds = time.monotonic() - started
     actual = [int(row) for row in output.read_text(encoding="utf-8").splitlines()]
     observer = json.loads(
@@ -230,7 +243,9 @@ def measure_stream(
     try:
         expected = publish_fixture(cli, stream, subject, plan)
         write_json(args.output / "fixture.json", expected)
-        fixture = _StreamFixture(stream, expected, plan["messages"])
+        fixture = _StreamFixture(
+            stream, expected, plan["messages"], plan.get("interval_seconds")
+        )
         for index in range(plan["warmups"]):
             name = f"WARMUP_{index}"
             sample(args, cli, fixture, name, args.output / name)
@@ -254,7 +269,7 @@ def run(args: argparse.Namespace) -> None:
     address = urlsplit(args.server)
     if address.scheme != "nats" or address.hostname != "127.0.0.1" or address.username:
         raise ValueError("use an isolated loopback NATS benchmark broker")
-    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+    plan = measurement_plan(periodic=args.periodic)
     started = time.monotonic()
     args.output.mkdir(parents=True, exist_ok=False)
     write_json(args.output / "provenance.json", provenance(args))
@@ -269,6 +284,7 @@ def run(args: argparse.Namespace) -> None:
     times = [observation["collect_seconds"] for observation in result["samples"]]
     result.update(
         {
+            "plan": plan,
             "runner_seconds": elapsed,
             "collect_median_ms": statistics.median(times) * 1000,
             "collect_p95_ms": linear_percentile(times, 0.95) * 1000,
@@ -276,7 +292,8 @@ def run(args: argparse.Namespace) -> None:
     )
     write_json(args.output / "results.json", result)
     print(
-        f"JetStream median {result['collect_median_ms']:.3f} ms, "
+        f"JetStream {plan['checkpoint_policy']} "
+        f"median {result['collect_median_ms']:.3f} ms, "
         f"p95 {result['collect_p95_ms']:.3f} ms"
     )
 
@@ -292,6 +309,7 @@ def main() -> None:
     parser.add_argument("--server", required=True)
     parser.add_argument("--cpu", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--periodic", action="store_true")
     args = parser.parse_args()
     args.binary = args.binary.resolve(strict=True)
     args.nats = args.nats.resolve(strict=True)

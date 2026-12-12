@@ -111,9 +111,9 @@ Example delegation prompt:
 > Implement issue #12 ("Add a tumbling-window count operator"). Read the spec at
 > `.codex/artifacts/specs/tumbling-window.md` and the critique at
 > `.codex/artifacts/critiques/tumbling-window.md`. Address all blocking findings. Write tests
-> first, run the smallest affected local checks, and commit. Full regression belongs to
-> CI; report at most one non-blocking status snapshot and hand off to cf-reviewer.
-> Branch: `feature/tumbling-window`.
+> first, run the smallest affected local checks and report the local diff for
+> cf-reviewer. Leave commit, push, PR creation or editing, and merge disabled
+> for this example. Work on the `feature/tumbling-window` branch.
 
 Invoke agents **sequentially** when later steps depend on earlier artifacts. Invoke
 **in parallel** only when genuinely independent.
@@ -127,9 +127,10 @@ Do not poll running teammates or CI.
 
 Hand each teammate a concrete target. `cf-reviewer` gets a PR number when one exists;
 otherwise the branch name and base (e.g. `feature/x` vs `main`) so it can review the diff
-directly. When the user asks for commit-without-PR, say so explicitly in every affected
-delegation (worktree yes, PR no, merge no, report branch/commit) — teammates default to
-their full PR workflow otherwise.
+directly. Only grant actions the user has authorized. Record commit, push,
+PR creation, PR editing and merge permissions separately in each handoff.
+Leave unapproved actions disabled and return the local changes or review.
+A merge also requires final specialist approval and green required checks.
 
 ### Step 4: Report and advance
 

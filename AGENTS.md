@@ -57,6 +57,14 @@ runner fails before compilation when any service environment variable is
 missing and preserves the 90% workspace line floor without excluding connector
 source.
 
+Linux CI additionally supplies `CALC_FLOW_MYSQL_CDC_TEST_URL`,
+`CALC_FLOW_MYSQL_CDC_TEST_CA_PEM` and `CALC_FLOW_MYSQL_CDC_WRITER_URL` from
+the dedicated TLS fixture. Export all three before the coverage command to
+include the managed MySQL CDC tests. The four-service command alone omits
+that fixture. The JetStream benchmark workflow supplies
+`CALC_FLOW_JETSTREAM_TEST_URL`. Without it, live JetStream tests can return
+before connecting to the broker.
+
 `uv sync --extra dev` installs the NumPy and PyArrow dependencies imported by
 the PyO3 Rust tests. Run the harness through `uv run python` so Cargo and the
 test binary inherit that managed Python environment. The harness runs the core

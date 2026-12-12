@@ -47,6 +47,22 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("needs: [prepare, build, suite]", summary)
         self.assertIn("pattern: benchmark-suite-*-${{ github.run_id }}-", summary)
 
+    def test_jetstream_checkpoint_profiles_are_separate(self):
+        from benchmarks.connectors.jetstream_source.run import measurement_plan
+
+        manual = measurement_plan(periodic=False)
+        periodic = measurement_plan(periodic=True)
+        self.assertEqual(manual["messages"], 4)
+        self.assertEqual(manual["samples"], 10)
+        self.assertEqual(manual["checkpoint_policy"], "manual")
+        self.assertEqual(periodic["checkpoint_policy"], "periodic")
+        self.assertEqual(periodic["messages"], 1)
+        self.assertEqual(periodic["samples"], 2)
+        self.assertEqual(periodic["rows_per_message"], manual["rows_per_message"])
+        self.assertEqual(periodic["interval_seconds"], 30)
+        self.assertNotIn("interval_seconds", manual)
+        self.assertNotIn("periodic", manual)
+
     def test_jetstream_benchmark_uses_verified_loopback_service(self):
         workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
@@ -58,6 +74,10 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("-js -a 127.0.0.1 -p 14222", job)
         self.assertIn("--test jetstream_connector -- --test-threads=1", job)
         self.assertIn("python -m benchmarks.connectors.jetstream_source.run", job)
+        self.assertIn("jetstream_source.run --periodic", job)
+        self.assertIn(
+            "--output target/benchmark-results/jetstream-source/periodic", job
+        )
         self.assertIn("path: target/benchmark-results/jetstream-source", job)
 
     def test_recovery_mode_does_not_start_standard_diagnostics(self):

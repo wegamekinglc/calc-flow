@@ -216,3 +216,80 @@ def test_sql_zero_tolerance_asof_preserves_unmatched_rows_and_latest_ties(backen
     result = result.sort_by("sequence")
     assert result["sequence"].to_pylist() == list(range(5))
     assert result["value"].to_pylist() == [3.0, None, 5.0, None, None]
+
+
+def test_nonzero_asof_tolerance_preserves_predecessor_boundaries():
+    import polars as pl
+    from datafusion import SessionContext
+
+    import calc_flow as cf
+
+    schema = workload(6).table.schema
+    left = pa.table(
+        {
+            "event_time": [0, 1, 2, 3, 4, 5],
+            "sequence": range(6),
+            "symbol": ["a", "a", "a", "a", "a", "b"],
+            "price": [1.0] * 6,
+        },
+        schema=schema,
+    )
+    right = pa.table(
+        {
+            "event_time": [1, 1, 5],
+            "sequence": [7, 9, 11],
+            "symbol": ["a"] * 3,
+            "price": [2.0, 3.0, 5.0],
+        },
+        schema=schema,
+    )
+    expected = {"sequence": list(range(6)), "value": [None, 3.0, 3.0, 3.0, None, None]}
+    polars = (
+        pl.from_arrow(left)
+        .join_asof(
+            pl.from_arrow(right).rename({"price": "value"}),
+            by="symbol",
+            on="event_time",
+            strategy="backward",
+            tolerance="2us",
+            check_sortedness=False,
+        )
+        .select("sequence", "value")
+    )
+    assert polars.to_dict(as_series=False) == expected
+
+    # Python DataFusion 55 uses a bounded range and a deterministic tie break.
+    context = SessionContext()
+    for name, table in (("trades", left), ("quotes", right)):
+        context.register_record_batches(name, [table.to_batches()])
+    ranked = context.sql(
+        """
+        SELECT sequence, value FROM (
+            SELECT l.sequence, r.price AS value,
+                ROW_NUMBER() OVER (PARTITION BY l.sequence
+                    ORDER BY r.event_time DESC, r.sequence DESC) AS rn
+            FROM trades l LEFT JOIN quotes r
+            ON l.symbol = r.symbol AND l.event_time >= r.event_time
+            AND l.event_time <= r.event_time + INTERVAL '2 microseconds'
+        ) WHERE rn = 1 ORDER BY sequence
+        """
+    )
+    assert ranked.to_arrow_table().to_pydict() == expected
+
+    native = cf.sql(
+        """
+        WITH ranked AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY symbol, event_time
+                ORDER BY sequence DESC) AS rn FROM quotes
+        )
+        SELECT l.sequence, CASE
+            WHEN l.event_time <= r.event_time + INTERVAL '2 microseconds'
+            THEN r.price END AS value
+        FROM trades l ASOF JOIN (SELECT * FROM ranked WHERE rn = 1) r
+        MATCH_CONDITION (l.event_time >= r.event_time) ON l.symbol = r.symbol
+        ORDER BY l.sequence
+        """,
+        trades=cf.table_input("trades", schema=left.schema),
+        quotes=cf.table_input("quotes", schema=right.schema),
+    )
+    assert native.collect({"trades": left, "quotes": right}).to_pydict() == expected

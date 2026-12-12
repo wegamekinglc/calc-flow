@@ -7,18 +7,20 @@ JetStream, databases, HTTP, or WebSocket, and to deliver its outputs. Choose a c
 below for its Python example, service setup, project options, and delivery
 limits.
 
-| Connector                          | Native Python feature      | Read example                                                                 | Write example                                                           |
-|------------------------------------|----------------------------|------------------------------------------------------------------------------|-------------------------------------------------------------------------|
-| [File](file.md)                    | `connector-file` (default) | [15_file_source.py](../../../examples/15_file_source.py)                     | [15_file_source.py](../../../examples/15_file_source.py) (Parquet sink) |
-| [Kafka](kafka.md)                  | `connector-kafka`          | [16_kafka_source.py](../../../examples/16_kafka_source.py)                   | [22_kafka_sink.py](../../../examples/22_kafka_sink.py)                  |
-| [Kafka](kafka.md) (protobuf)       | `connector-kafka`          | [27_kafka_protobuf_source.py](../../../examples/27_kafka_protobuf_source.py) | Source-only format                                                      |
-| [Kafka](kafka.md) (custom decoder) | `connector-kafka`          | [28_kafka_custom_decoder.py](../../../examples/28_kafka_custom_decoder.py)   | Source-only format                                                      |
-| [JetStream](jetstream.md)          | `connector-jetstream`      | [Managed project binding](jetstream.md)                                      | Source connector                                                        |
-| [PostgreSQL](postgresql.md)        | `connector-postgresql`     | [17_postgresql_source.py](../../../examples/17_postgresql_source.py)         | [23_postgresql_sink.py](../../../examples/23_postgresql_sink.py)        |
-| [MySQL](mysql.md)                  | `connector-mysql`          | [18_mysql_source.py](../../../examples/18_mysql_source.py)                   | [24_mysql_sink.py](../../../examples/24_mysql_sink.py)                  |
-| [ClickHouse](clickhouse.md)        | `connector-clickhouse`     | [19_clickhouse_source.py](../../../examples/19_clickhouse_source.py)         | [25_clickhouse_sink.py](../../../examples/25_clickhouse_sink.py)        |
-| [HTTP](http.md)                    | `connector-http`           | [20_http_source.py](../../../examples/20_http_source.py)                     | Source-only connector                                                   |
-| [WebSocket](websocket.md)          | `connector-websocket`      | [21_websocket_source.py](../../../examples/21_websocket_source.py)           | Source-only connector                                                   |
+| Connector                          | Native Python feature               | Read example                                                                 | Write example                                                           |
+|------------------------------------|-------------------------------------|------------------------------------------------------------------------------|-------------------------------------------------------------------------|
+| [File](file.md)                    | `connector-file` (default)          | [15_file_source.py](../../../examples/15_file_source.py)                     | [15_file_source.py](../../../examples/15_file_source.py) (Parquet sink) |
+| [S3](s3.md)                        | `connector-s3`                      | [Pinned object](s3.md)                                                       | [Parquet publication](s3.md)                                            |
+| [MySQL CDC](mysql.md)              | `connector-mysql-cdc`               | [Managed source](mysql.md)                                                   | Source only                                                             |
+| [Kafka](kafka.md)                  | `connector-kafka`                   | [16_kafka_source.py](../../../examples/16_kafka_source.py)                   | [22_kafka_sink.py](../../../examples/22_kafka_sink.py)                  |
+| [Kafka](kafka.md) (protobuf)       | `connector-kafka`                   | [27_kafka_protobuf_source.py](../../../examples/27_kafka_protobuf_source.py) | Source-only format                                                      |
+| [Kafka](kafka.md) (custom decoder) | `connector-kafka`                   | [28_kafka_custom_decoder.py](../../../examples/28_kafka_custom_decoder.py)   | Source-only format                                                      |
+| [JetStream](jetstream.md)          | `connector-jetstream`               | [Managed project binding](jetstream.md)                                      | Source connector                                                        |
+| [PostgreSQL](postgresql.md)        | `connector-postgresql`              | [17_postgresql_source.py](../../../examples/17_postgresql_source.py)         | [23_postgresql_sink.py](../../../examples/23_postgresql_sink.py)        |
+| [MySQL](mysql.md)                  | `connector-mysql`                   | [18_mysql_source.py](../../../examples/18_mysql_source.py)                   | [24_mysql_sink.py](../../../examples/24_mysql_sink.py)                  |
+| [ClickHouse](clickhouse.md)        | `connector-clickhouse`              | [19_clickhouse_source.py](../../../examples/19_clickhouse_source.py)         | [25_clickhouse_sink.py](../../../examples/25_clickhouse_sink.py)        |
+| [HTTP](http.md)                    | `connector-http`                    | [20_http_source.py](../../../examples/20_http_source.py)                     | Source-only connector                                                   |
+| [WebSocket](websocket.md)          | `connector-websocket`               | [21_websocket_source.py](../../../examples/21_websocket_source.py)           | Source-only connector                                                   |
 
 The [S3 Parquet source](s3.md) reads one pinned object version in batch or
 stream projects. Streaming checkpoints resume inside a row group. Enable it
@@ -111,11 +113,11 @@ The default wheel includes the file connector. Run
 For every service-backed read or write example, build a wheel with its
 optional native feature. These are Cargo features, not pip extras; installing
 a Python database client does not enable a native connector. From the
-repository root, the following builds all seven transports, including file:
+repository root, the following builds all listed transports including file.
 
 ```bash
 uv sync --extra dev --no-install-project --no-install-workspace
-uv run --no-sync maturin build --features connector-file,connector-kafka,connector-postgresql,connector-mysql,connector-clickhouse,connector-http,connector-websocket --out target/connector-wheels
+uv run --no-sync maturin build --features connector-file,connector-s3,connector-kafka,connector-jetstream,connector-postgresql,connector-mysql,connector-mysql-cdc,connector-clickhouse,connector-http,connector-websocket --out target/connector-wheels
 uv pip install --reinstall target/connector-wheels/*.whl
 uv run --no-sync python -c 'from calc_flow import Runtime; print([c.name for c in Runtime().capabilities().connectors])'
 ```
@@ -186,8 +188,8 @@ The runner stops on the first failure and preserves its exit code. See the
 
 Project v3 selects connectors by the exact data-only identity
 `(provider, name, version)`. Built-in transports use provider
-`calc-flow-connectors`; MySQL uses version `1.0.0`, and the other transports
-use `2.0.0`. A binding contains non-secret options and named
+`calc-flow-connectors`. MySQL, `mysql-cdc`, S3 and JetStream use version
+`1.0.0`. File, Kafka, PostgreSQL, ClickHouse, HTTP and WebSocket use `2.0.0`. A binding contains non-secret options and named
 `SecretReference` values. The trusted factory resolves the references when
 its owning runtime task opens.
 
@@ -208,6 +210,9 @@ in the project guide.
 | Connector and mode         | Replay                     | Sink completion                          | Maximum claim                          |
 |----------------------------|----------------------------|------------------------------------------|----------------------------------------|
 | File snapshot / Parquet    | Exact file and row cursor  | Atomic epoch directory publication       | Exactly once on supported local FS     |
+| S3 Parquet                 | Pinned object version      | Versioned manifest publication           | Exactly once with durable evidence     |
+| JetStream                  | Durable consumer sequence  | Source only                              | Durable cursor with broker ACK         |
+| MySQL CDC                  | Snapshot and binlog cursor | Source only                              | Requires retained binary logs          |
 | Kafka                      | Exact partition offsets    | Transactional target plus compact ledger | Exactly once after ledger preflight    |
 | PostgreSQL snapshot        | Unreplayable transaction   | N/A                                      | Best effort source                     |
 | PostgreSQL incremental/CDC | Exact composite cursor/LSN | Same-transaction epoch ledger            | Exactly once with transactional sink   |

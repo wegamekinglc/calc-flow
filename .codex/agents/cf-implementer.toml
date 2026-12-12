@@ -151,7 +151,7 @@ behavior, plus necessary module compile, format, lint, or type checks. Full regr
 gates belong to regular CI; routine benchmarks run in the separate twice-daily
 scheduled workflow. Follow `AGENTS.md` Verification: local full
 testing is only for an explicit request, CI failure diagnosis, or clear high risk without
-CI coverage; state the reason and limited scope. Preserve the combined Rust 90% line gate
+CI coverage; state the reason and limited scope. Preserve the Rust workspace line coverage ≥90% including connectors
 in `scripts/run_rust_coverage.py` (with the documented connector services) as a full CI
 gate, not a default local prerequisite.
 
@@ -185,7 +185,7 @@ PR title with a category prefix (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`
 
 | Element        | Convention                                                                          |
 |----------------|-------------------------------------------------------------------------------------|
-| Rust           | rustfmt clean; clippy `-D warnings`; harness green; llvm-cov ≥90 lines              |
+| Rust           | CI checks fmt, Clippy, tests and Rust coverage ≥90%                                 |
 | Python         | 3.9+; `from __future__ import annotations`; `list[str]`, `dict[str, Any]`, `A \| B` |
 | Functions      | pure transforms; never mutate inputs or caller-owned objects                        |
 | State          | confined to owned boundaries (stateful operators, runners, stores)                  |

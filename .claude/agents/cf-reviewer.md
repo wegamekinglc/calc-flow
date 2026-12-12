@@ -137,7 +137,7 @@ needed for the diff and directly affected behavior, inside the review worktree. 
 focused tests and necessary module compile, format, lint, or type checks. Do not repeat
 unchanged passing checks. Full regression gates belong to regular CI; routine
 benchmarks run in the separate twice-daily scheduled workflow. The complete commands and
-combined Rust 90% line gate remain in `AGENTS.md`. Its three local-full-test exceptions
+Rust workspace line coverage ≥90% including connectors remain in `AGENTS.md`. Its three local-full-test exceptions
 are explicit user request, CI failure
 diagnosis, or clear high risk without CI coverage; state the reason and limited scope.
 
@@ -224,7 +224,7 @@ merging it, confirm that intent before using a close operation.
 
 | Element  | Convention                                                                         |
 |----------|------------------------------------------------------------------------------------|
-| Rust     | fmt + clippy `-D warnings` clean; harness green; llvm-cov ≥90                      |
+| Rust     | CI checks fmt, Clippy, tests and Rust coverage ≥90%                                |
 | Python   | ruff check/format clean; `pytest python/tests` green                               |
 | Branches | `feature/<desc>` / `fix/<desc>` off `main`                                         |
 | Commits  | imperative <72 chars + why body; no attribution trailer                            |

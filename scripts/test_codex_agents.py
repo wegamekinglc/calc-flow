@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tomllib
 import unittest
 from pathlib import Path
@@ -51,7 +52,69 @@ LEGACY_AGENT_MARKERS = (
 )
 
 
+POLICIES = {
+    "cf-orchestrator": (
+        "Only grant actions the user has authorized",
+        "Leave unapproved actions disabled",
+        "cf-reviewer` for final review",
+    ),
+    "cf-reviewer": (
+        "Do not wait, watch, poll",
+        "explicit user request and green checks",
+        "Rust workspace line coverage ≥90% including connectors",
+    ),
+    "cf-implementer": (
+        "at most one non-blocking status snapshot",
+        "Rust workspace line coverage ≥90% including connectors",
+    ),
+    "cf-performancer": (
+        "at most five representative cases",
+        "ten-minute total measurement budget",
+    ),
+}
+
+
+def check_policy(role: str, instructions: str) -> None:
+    normalized = " ".join(instructions.split())
+    for clause in POLICIES.get(role, ()):
+        if clause not in normalized:
+            raise ValueError(f"{role} is missing {clause!r}")
+    for obsolete in ("their full PR workflow otherwise", "llvm-cov ≥90 lines"):
+        if obsolete in normalized:
+            raise ValueError(f"{role} still specifies {obsolete!r}")
+
+
 class CodexAgentConfigTests(unittest.TestCase):
+    def test_claude_roster_metadata_and_shared_policies(self) -> None:
+        configs = self._agent_configs()
+        mirrors = {
+            path.stem: path
+            for path in (ROOT / ".claude/agents").glob("*.md")
+            if path.name != "README.md"
+        }
+        self.assertEqual(set(configs), set(mirrors))
+        for role, path in mirrors.items():
+            with self.subTest(role=role):
+                _, header, body = path.read_text(encoding="utf-8").split("---", 2)
+                metadata = dict(
+                    line.split(": ", 1) for line in header.strip().splitlines()
+                )
+                self.assertEqual(metadata["name"], configs[role]["name"])
+                self.assertEqual(
+                    json.loads(metadata["description"]), configs[role]["description"]
+                )
+                check_policy(role, body)
+                check_policy(role, str(configs[role]["developer_instructions"]))
+
+    def test_missing_and_conflicting_mirror_policy_are_rejected(self) -> None:
+        body = (ROOT / ".claude/agents/cf-orchestrator.md").read_text(encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            check_policy(
+                "cf-orchestrator", body.replace("Leave unapproved actions disabled", "")
+            )
+        with self.assertRaisesRegex(ValueError, "still specifies"):
+            check_policy("cf-orchestrator", body + " their full PR workflow otherwise")
+
     def _agent_configs(self) -> dict[str, dict[str, object]]:
         agent_dir = ROOT / ".codex/agents"
         return {
