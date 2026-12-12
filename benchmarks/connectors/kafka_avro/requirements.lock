@@ -1,0 +1,4 @@
+confluent-kafka==2.16.2 \
+    --hash=sha256:66faaa9eb2160d6acde7e03900db7845c0e5e9e60e18de73dd728735a0d4fc36
+fastavro==1.12.1 \
+    --hash=sha256:0714b285160fcd515eb0455540f40dd6dac93bdeacdb03f24e8eac3d8aa51f8d

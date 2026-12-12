@@ -227,6 +227,61 @@ Project source bindings and Rust callers using `KafkaSourceFactory` can
 select this option. `KafkaSourceConfig::from_options` and direct `KafkaSource`
 constructors use the legacy decoder for `json`. Kafka sinks reject the option.
 
+## Confluent-wire Avro source
+
+Set `options.format` to `"avro"` with an exact stream source binding schema.
+Copy the same field list to `options.schema`. Omit the separate project
+binding `format` selector. The source accepts one Avro record per Kafka
+message and looks up its writer schema through the registry. Merge these
+fields into the Kafka source options.
+
+```json
+{
+  "format": "avro",
+  "schema": [
+    {"name": "id", "data_type": "int64", "nullable": false},
+    {"name": "region", "data_type": "string", "nullable": true}
+  ],
+  "schema_registry": {
+    "url": "https://registry.example.com",
+    "record_name": "events.Order",
+    "authentication": "bearer",
+    "defaults": {"region": null}
+  }
+}
+```
+
+For bearer authentication, map the source binding's
+`secrets.schema_registry_bearer_token` to a secret reference. Anonymous access
+is the default. The registry uses HTTPS with system trust, with anonymous
+HTTP available on literal loopback. The registry client uses its own
+connection and credentials. Kafka's TLS and SASL options configure the
+broker connection independently.
+
+This beta accepts the five-byte Confluent value envelope with version
+byte zero and a positive big-endian registry schema ID. The registered
+schema must be a flat record with the configured Avro fullname and at
+most 64 fields. Writer fields match by name and Arrow columns appear in
+the binding order. Supported scalar mappings are Avro `boolean` to Arrow
+`bool`, `int` to `int32` or `int64`, `long` to `int64`,
+`float` to `float32`, `double` to `float64`, and `string` to `string`.
+A two-branch union containing `null` requires a nullable Arrow field.
+Both union orders are supported. Primitive names may be strings or objects
+such as `{"type": "long"}`, including inside a union. The decoder consumes
+and discards extra admitted scalar fields, including Avro `bytes`.
+A missing projected field requires an explicit typed reader default in `schema_registry.defaults`.
+Writer defaults only describe writer fields. Each string reader default
+is limited to 1,024 bytes.
+
+The connector validates the complete record before emitting data or advancing
+its cursor. Invalid framing, incompatible fields, unknown schema IDs,
+registry errors, and trailing bytes fail at the topic, partition, and offset.
+Lookup requests have a five-second deadline, a 64 KiB response limit, and a
+source-local cache of up to 32 compiled writer schemas. The wire limit is
+8 MiB or the configured batch byte limit, whichever is lower. The binding
+accepts one Kafka message per batch. Tombstones, containers, schema references,
+logical types, Avro sinks, and ready-message batching are outside this beta.
+
 ## TLS and SASL
 
 Kafka bindings default to `"security_protocol": "plaintext"`. Set it to

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Awaitable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from typing_extensions import Unpack
 
@@ -40,14 +40,23 @@ from calc_flow.symbolic.query_analysis import (
 from calc_flow.symbolic.types import CompileMode
 
 if TYPE_CHECKING:
+    import os
+
     import pyarrow as pa
 
     from calc_flow._native import ExecutionOptions, NativeArray, PreparedArrayGraph
     from calc_flow._native_array import ArrayExecutionOptions
     from calc_flow.compute import TableData
     from calc_flow.config import ProjectDocument
-    from calc_flow.io import ParquetSink, _BatchFileSource, _FiniteSource
+    from calc_flow.io import (
+        NativeStreamSink,
+        NativeStreamSource,
+        ParquetSink,
+        _BatchFileSource,
+        _FiniteSource,
+    )
     from calc_flow.pipeline import BatchExecutionPlan, Runtime, StreamExecutionPlan
+    from calc_flow.runtime import StreamingJob
     from calc_flow.session import StreamSession
     from calc_flow.stream import StreamInput, StreamOutput, StreamResults
     from calc_flow.symbolic.analyzer import AnalysisResult
@@ -694,6 +703,27 @@ class Program:
             )
         )
 
+    def start_stream_async(
+        self,
+        sources: Mapping[str, NativeStreamSource],
+        sinks: Mapping[str, NativeStreamSink],
+        /,
+        *,
+        checkpoint_directory: str | os.PathLike[str],
+        runtime: Runtime | None = None,
+    ) -> Awaitable[StreamingJob]:
+        """Start one managed job with native sources and external sinks.
+
+        Bind both maps by declaration name. The returned job owns the
+        connectors. Await its completion, shutdown, or cancellation.
+        """
+        self._require_engine("streaming")
+        from calc_flow._stream_io import _start_stream_async
+
+        return _start_stream_async(
+            self, _selected_runtime(runtime), sources, sinks, checkpoint_directory
+        )
+
     def session(
         self,
         *,
@@ -1015,14 +1045,16 @@ class Program:
         mode: CompileMode | None = None,
         allowed_lateness_micros: int = 0,
         late_policy: LatePolicy = "error",
-        sources: Mapping[str, _FiniteSource] | None = None,
-        sinks: Mapping[str, ParquetSink] | None = None,
+        sources: Mapping[str, _FiniteSource | NativeStreamSource] | None = None,
+        sinks: Mapping[str, ParquetSink | NativeStreamSink] | None = None,
+        checkpoint_directory: str | os.PathLike[str] | None = None,
     ) -> ProjectDocument:
         """Export a strict native project; logical aliases stay in Python.
 
         Global lateness options configure unmarked rolling/cross-section stages;
         each DISTINCT window preserves its local persistent late policy.
-        Batch connector bindings are supplied by declaration name.
+        Supply connector bindings by declaration name and a checkpoint directory
+        for a managed stream project.
         """
         from calc_flow.config import ProjectDocument
         from calc_flow.symbolic.lower import lower_program_document
@@ -1030,22 +1062,17 @@ class Program:
         selected_mode = self._selected_mode(mode)
         selected_runtime = _selected_runtime(runtime)
         if sources is not None or sinks is not None:
-            if selected_mode != "batch":
-                raise ValueError("to_project connector declarations require batch mode")
-            if allowed_lateness_micros != 0 or late_policy != "error":
-                raise ValueError(
-                    "to_project lateness options require a streaming declaration"
+            return ProjectDocument.model_validate(
+                _connector_project_document(
+                    self,
+                    selected_runtime,
+                    selected_mode,
+                    (sources, sinks),
+                    (checkpoint_directory, allowed_lateness_micros, late_policy),
                 )
-            from calc_flow.io import _bound_document
-
-            project, _ = _bound_document(
-                self,
-                selected_runtime,
-                {} if sources is None else dict(sources),
-                None if sinks is None else dict(sinks),
             )
-            return ProjectDocument.model_validate(project)
-
+        if checkpoint_directory is not None:
+            raise ValueError("checkpoint_directory requires stream connector bindings")
         return ProjectDocument.model_validate(
             lower_program_document(
                 self,
@@ -1055,6 +1082,65 @@ class Program:
                 late_policy=late_policy,
             )
         )
+
+
+def _connector_project_document(
+    program: Program,
+    runtime: Runtime,
+    mode: CompileMode,
+    connectors: tuple[
+        Mapping[str, _FiniteSource | NativeStreamSource] | None,
+        Mapping[str, ParquetSink | NativeStreamSink] | None,
+    ],
+    stream_options: tuple[str | os.PathLike[str] | None, int, LatePolicy],
+) -> dict[str, Any]:
+    sources, sinks = connectors
+    checkpoint_directory, allowed_lateness_micros, late_policy = stream_options
+    if mode == "stream":
+        if sources is None or sinks is None or checkpoint_directory is None:
+            raise ValueError(
+                "stream connector export requires sources, sinks, "
+                "and checkpoint_directory"
+            )
+        from calc_flow._stream_io import _stream_connector_document
+
+        return _stream_connector_document(
+            program,
+            runtime,
+            (
+                cast("Mapping[str, NativeStreamSource]", sources),
+                cast("Mapping[str, NativeStreamSink]", sinks),
+            ),
+            checkpoint_directory,
+            (allowed_lateness_micros, late_policy),
+        )
+    if checkpoint_directory is not None:
+        raise ValueError("checkpoint_directory requires stream connector bindings")
+    if (allowed_lateness_micros, late_policy) != (0, "error"):
+        raise ValueError("to_project lateness options require a streaming declaration")
+    return _batch_connector_project_document(
+        program,
+        runtime,
+        cast("Mapping[str, _FiniteSource] | None", sources),
+        cast("Mapping[str, ParquetSink] | None", sinks),
+    )
+
+
+def _batch_connector_project_document(
+    program: Program,
+    runtime: Runtime,
+    sources: Mapping[str, _FiniteSource] | None,
+    sinks: Mapping[str, ParquetSink] | None,
+) -> dict[str, object]:
+    from calc_flow.io import _bound_document
+
+    project, _ = _bound_document(
+        program,
+        runtime,
+        {} if sources is None else dict(sources),
+        None if sinks is None else dict(sinks),
+    )
+    return project
 
 
 def _selected_runtime(runtime: Runtime | None, /) -> Runtime:

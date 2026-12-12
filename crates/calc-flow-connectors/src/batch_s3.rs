@@ -2,6 +2,9 @@
 
 mod options;
 mod range;
+mod sink;
+mod stream;
+pub(crate) use stream::register as register_stream;
 mod transport;
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -46,15 +49,22 @@ fn identity() -> ConnectorIdentity {
 pub(crate) fn preflight_registration(registry: &ConnectorRegistry) -> Result<()> {
     let identity = identity();
     let snapshot = registry.snapshot();
+    let same_slot = |registered: &ConnectorIdentity| {
+        registered.provider == identity.provider && registered.name == identity.name
+    };
     let occupied = snapshot
         .identities()
         .into_iter()
-        .chain(snapshot.finite_identities())
-        .find(|registered| {
-            registered.provider == identity.provider
-                && registered.name == identity.name
-                && registered.version != identity.version
-        });
+        .filter(same_slot)
+        .chain(
+            snapshot
+                .finite_identities()
+                .into_iter()
+                .filter(|registered| {
+                    same_slot(registered) && registered.version != identity.version
+                }),
+        )
+        .next();
     if let Some(occupied) = occupied {
         return Err(CalcFlowError::Conflict {
             resource: "connector".into(),

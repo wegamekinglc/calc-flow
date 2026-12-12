@@ -312,6 +312,194 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  stream-bindings:
+    name: Native Python stream connector bindings (informational)
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: benchmark-release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/releases/candidate
+      - name: Install locked observer dependencies and exact release wheel
+        run: |
+          uv venv target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+          wheel="$(target/benchmark-venv/bin/python -c '
+          from pathlib import Path
+          from scripts.benchmark_suite.release import load_release
+          print(load_release(Path("target/releases/candidate/release.json"))["wheel_path"])
+          ')"
+          uv pip install --python target/benchmark-venv/bin/python --no-deps "$wheel"
+      - name: Measure logical binding through verified Parquet publication
+        run: |
+          mkdir -p target/connector-benchmark
+          lscpu --json > target/connector-benchmark/host-cpu.json
+          read -r observer engine < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          test -n "$engine"
+          taskset -c "$observer" target/benchmark-venv/bin/python \
+            -m benchmarks.connectors.stream_bindings.run \
+            --cpus "$engine" --output target/connector-benchmark/stream-bindings \
+            --release-manifest target/releases/candidate/release.json
+      - name: Retain paired samples and publication diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-stream-bindings-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/connector-benchmark/**/*.json
+            target/connector-benchmark/**/*.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  kafka-history:
+    name: Finite Kafka history
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      kafka:
+        image: mirror.gcr.io/apache/kafka:3.9.0
+        ports:
+          - 9092:9092
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Prepare the isolated fixture and independent Kafka client
+        shell: bash
+        env:
+          KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}
+        run: |
+          mkdir -p target/benchmark-results/kafka-history
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
+          topic="cf-kafka-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for attempt in {1..15}; do
+            if timeout 10s docker exec "$KAFKA_HISTORY_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:9092 --create \
+              --topic "$topic" --partitions 2 --replication-factor 1 --config cleanup.policy=delete; then
+              printf 'KAFKA_HISTORY_TOPIC=%s\n' "$topic" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Build the optimized Kafka history worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-history-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --no-default-features \
+            --features kafka --example kafka_history_benchmark \
+            2>&1 | tee target/benchmark-results/kafka-history/build.log
+      - name: Verify and measure Kafka history collection
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run \
+            --binary target/kafka-history-build/release/examples/kafka_history_benchmark \
+            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_HISTORY_TOPIC" \
+            --cpu "$engine" --output target/benchmark-results/kafka-history/profile \
+            2>&1 | tee target/benchmark-results/kafka-history/run.log
+          cat target/benchmark-results/kafka-history/run.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain Kafka history fixture, raw observations and provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/benchmark-results/kafka-history
+          if-no-files-found: error
+          retention-days: 90
+  kafka-avro:
+    name: Kafka Confluent Avro and fixed JSON
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Install independent Avro and Kafka clients
+        shell: bash
+        run: |
+          mkdir -p target/kafka-avro-benchmark
+          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
+          timeout 5m sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+          python -m pip install --require-hashes -r benchmarks/connectors/kafka_avro/requirements.lock
+      - name: Build optimized Kafka worker
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/kafka-avro-build
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --release --locked -p calc-flow-connectors --features kafka \
+            --example kafka_ready_benchmark 2>&1 | tee target/kafka-avro-benchmark/build.log
+      - name: Run broker and Schema Registry
+        shell: bash
+        run: |
+          timeout 5m docker run --detach --name calc-flow-kafka-avro \
+            --publish 127.0.0.1:19118:19118 --publish 127.0.0.1:19618:19618 \
+            redpandadata/redpanda@sha256:9b9fc258b4fbebb57d40e3afdcc6c3209dee4ad588bdc03ea81c2941a471c960 \
+            redpanda start --mode dev-container --smp 1 \
+            --kafka-addr 0.0.0.0:19118 --advertise-kafka-addr 127.0.0.1:19118 \
+            --schema-registry-addr 0.0.0.0:19618
+          for retry in {1..30}; do
+            if curl --fail --silent --max-time 3 http://127.0.0.1:19618/subjects; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Measure both wire formats with independent readback
+        shell: bash
+        run: |
+          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+          taskset -c "$observer" python -m benchmarks.connectors.kafka_avro.run \
+            --binary target/kafka-avro-build/release/examples/kafka_ready_benchmark \
+            --broker 127.0.0.1:19118 --registry-port 19618 --registry-version v25.3.8 \
+            --topic "cf-avro-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --cpu "$engine" \
+            --output target/kafka-avro-benchmark/profile 2>&1 | tee target/kafka-avro-benchmark/run.log
+      - name: Retain broker diagnostics
+        if: always()
+        shell: bash
+        run: |
+          if docker inspect calc-flow-kafka-avro >/dev/null 2>&1; then
+            docker logs calc-flow-kafka-avro >target/kafka-avro-benchmark/redpanda.log 2>&1
+            docker rm --force calc-flow-kafka-avro
+          fi
+      - name: Retain raw Kafka wire-format measurements
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-kafka-avro-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/kafka-avro-benchmark/**/*.json
+            target/kafka-avro-benchmark/**/*.log
+            target/kafka-avro-benchmark/**/*.csv
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: Release benchmark wheel (${{ matrix.side }})
     needs: prepare
@@ -610,71 +798,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  kafka-history:
-    name: Finite Kafka history
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    services:
-      kafka:
-        image: mirror.gcr.io/apache/kafka:3.9.0
-        ports:
-          - 9092:9092
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.head }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version-file: .python-version
-      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
-      - name: Prepare the isolated fixture and independent Kafka client
-        shell: bash
-        env:
-          KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}
-        run: |
-          mkdir -p target/benchmark-results/kafka-history
-          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
-          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
-          topic="cf-kafka-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          for attempt in {1..15}; do
-            if timeout 10s docker exec "$KAFKA_HISTORY_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
-              --bootstrap-server localhost:9092 --create \
-              --topic "$topic" --partitions 2 --replication-factor 1 --config cleanup.policy=delete; then
-              printf 'KAFKA_HISTORY_TOPIC=%s\n' "$topic" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            sleep 2
-          done
-          exit 1
-      - name: Build the optimized Kafka history worker
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: target/kafka-history-build
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          cargo build --release --locked -p calc-flow-connectors --no-default-features \
-            --features kafka --example kafka_history_benchmark \
-            2>&1 | tee target/benchmark-results/kafka-history/build.log
-      - name: Verify and measure Kafka history collection
-        shell: bash
-        run: |
-          read -r engine observer < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
-          timeout 300s taskset -c "$observer" python -m benchmarks.connectors.kafka_history.run \
-            --binary target/kafka-history-build/release/examples/kafka_history_benchmark \
-            --kcat "$(command -v kcat)" --broker 127.0.0.1:9092 --topic "$KAFKA_HISTORY_TOPIC" \
-            --cpu "$engine" --output target/benchmark-results/kafka-history/profile \
-            2>&1 | tee target/benchmark-results/kafka-history/run.log
-          cat target/benchmark-results/kafka-history/run.log >> "$GITHUB_STEP_SUMMARY"
-      - name: Retain Kafka history fixture, raw observations and provenance
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: benchmark-kafka-history-${{ github.run_id }}-${{ github.run_attempt }}
-          path: target/benchmark-results/kafka-history
-          if-no-files-found: error
-          retention-days: 90
   mysql-binlog-driver:
     name: MySQL binlog driver diagnostics
     needs: prepare
@@ -928,7 +1051,8 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked -p calc-flow-connectors --features s3 \
-            --example batch_s3_benchmark 2>&1 | tee target/s3-benchmark/build.log
+            --example batch_s3_benchmark --example stream_s3_benchmark \
+            --example s3_manifest_sink_benchmark 2>&1 | tee target/s3-benchmark/build.log
       - name: Check the live versioned service, then measure matched readbacks
         shell: bash
         run: |
@@ -953,12 +1077,23 @@ jobs:
           "$benchmark_python" -m benchmarks.connectors.batch_s3.fixture --output target/s3-tests
           CALC_FLOW_S3_TEST_FIXTURE="$PWD/target/s3-tests/fixture.json" \
             cargo test --release --locked -p calc-flow-connectors --features s3 \
-              --test finite_s3 2>&1 | tee target/s3-benchmark/live-tests.log
+              --test finite_s3 --test stream_s3 --test s3_manifest_sink \
+              2>&1 | tee target/s3-benchmark/live-tests.log
           read -r worker_cpu observer_cpu < <(python -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
           taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.batch_s3.run \
             --binary target/batch-s3-build/release/examples/batch_s3_benchmark \
             --service target/s3-service/rustfs --cpu "$worker_cpu" \
             --output target/s3-benchmark/profile 2>&1 | tee target/s3-benchmark/run.log
+          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.stream_s3.run \
+            --binary target/batch-s3-build/release/examples/stream_s3_benchmark \
+            --service target/s3-service/rustfs --cpu "$worker_cpu" \
+            --output target/s3-benchmark/stream 2>&1 | tee target/s3-benchmark/stream.log
+          "$benchmark_python" -m benchmarks.connectors.stream_s3.verify_ranges \
+            target/s3-benchmark/stream
+          taskset -c "$observer_cpu" "$benchmark_python" -m benchmarks.connectors.s3_manifest_sink.run \
+            --binary target/batch-s3-build/release/examples/s3_manifest_sink_benchmark \
+            --service target/s3-service/rustfs --cpu "$worker_cpu" \
+            --output target/s3-benchmark/manifest-sink 2>&1 | tee target/s3-benchmark/manifest-sink.log
       - name: Summarize matched S3 observations
         run: |
           python - <<'PYTHON'
@@ -966,18 +1101,26 @@ jobs:
           import os
           from pathlib import Path
 
-          result = json.loads(Path("target/s3-benchmark/profile/results.json").read_text())
-          if result["status"] != "complete":
-              raise ValueError("S3 profile is incomplete")
+          profiles = {
+              "profile": "Version-pinned S3 Parquet projection",
+              "stream": "Version-pinned S3 Parquet row-group recovery",
+              "manifest-sink": "S3 Parquet epoch manifest recovery",
+          }
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write("## Version-pinned S3 Parquet projection\n\n")
-              summary.write("| Arm | Verified drain | S3 response bytes | Peak RSS |\n")
-              summary.write("|-----|----------------|-------------------|----------|\n")
-              for arm, medians in result["summary"]["medians"].items():
-                  drain = medians["verified_drain_seconds"] * 1000
-                  s3 = medians["s3_response_bytes"]
-                  rss = medians["worker_peak_rss_bytes"] / 2**20
-                  summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {rss:.2f} MiB |\n")
+              for profile, name in profiles.items():
+                  path = Path("target/s3-benchmark") / profile / "results.json"
+                  result = json.loads(path.read_text())
+                  if result["status"] != "complete":
+                      raise ValueError(f"{name} profile is incomplete")
+                  summary.write(f"## {name}\n")
+                  summary.write("| Arm | Verified drain | S3 response bytes | Peak RSS |\n")
+                  summary.write("|-----|----------------|-------------------|----------|\n")
+                  for arm, medians in result["summary"]["medians"].items():
+                      drain = medians["verified_drain_seconds"] * 1000
+                      s3 = medians.get("s3_response_bytes", medians.get("get_response_bytes", 0))
+                      rss = medians["worker_peak_rss_bytes"] / 2**20
+                      summary.write(f"| {arm} | {drain:.2f} ms | {s3:,.0f} | {rss:.2f} MiB |\n")
+                  summary.write("\n")
           PYTHON
       - name: Retain raw S3 benchmark evidence
         if: always()
@@ -1285,6 +1428,87 @@ jobs:
             target/stream-part-evidence/**/*.json
             target/stream-part-evidence/**/*.csv
             target/stream-part-evidence/**/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+  checkpoint-next-epoch-cancel:
+    name: Transactional checkpoint cancellation cleanup
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_TARGET_DIR: target/checkpoint-cancel-build
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - name: Build the optimized checkpoint benchmark
+        shell: bash
+        run: |
+          mkdir -p target/checkpoint-cancel-profile
+          {
+            git rev-parse HEAD HEAD^{tree}
+            rustc --version --verbose
+            lscpu --json
+          } > target/checkpoint-cancel-profile/provenance.txt
+          cargo test --release --locked -p calc-flow --lib --no-run \
+            2>&1 | tee target/checkpoint-cancel-profile/build.log
+          find "$CARGO_TARGET_DIR/release/deps" -maxdepth 1 -type f \
+            -name 'calc_flow-*' -perm -u+x -print0 \
+            | xargs -0 -r sha256sum > target/checkpoint-cancel-profile/binaries.sha256
+          test -s target/checkpoint-cancel-profile/binaries.sha256
+      - name: Measure cancellation through joined cleanup for the next epoch
+        shell: bash
+        run: |
+          timeout 600s cargo test --release --locked -p calc-flow --lib \
+            runtime::streaming::sink_task::tests::benchmark_next_epoch_cancellation_cleanup \
+            -- --exact --ignored --nocapture 2>&1 | tee target/checkpoint-cancel-profile/run.log
+      - name: Publish the verified cancellation median
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import statistics
+          from pathlib import Path
+
+          profile = Path("target/checkpoint-cancel-profile")
+          marker = "NEXT_EPOCH_CANCEL_BENCHMARK "
+          reports = [
+              json.loads(line.partition(marker)[2])
+              for line in (profile / "run.log").read_text(encoding="utf-8").splitlines()
+              if marker in line
+          ]
+          if len(reports) != 1:
+              raise ValueError("expected one checkpoint cancellation benchmark report")
+          result = reports[0]
+          if (
+              result["warmups"] != 1
+              or result["samples"] != 10
+              or len(result["cancel_to_join_ns"]) != 10
+              or any(value <= 0 for value in result["cancel_to_join_ns"])
+              or result["committed_epoch"] != 1
+              or result["aborted_epoch"] != 2
+              or result["closes"] != 1
+              or not 0 < result["elapsed_seconds"] <= 600
+          ):
+              raise ValueError("incomplete checkpoint cancellation benchmark")
+          (profile / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+          median_ms = statistics.median(result["cancel_to_join_ns"]) / 1_000_000
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## Transactional checkpoint cancellation\n\nCancel-to-join median {median_ms:.3f} ms.\n")
+          PY
+      - name: Retain raw timings and build provenance
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: benchmark-checkpoint-next-epoch-cancel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/checkpoint-cancel-profile
           if-no-files-found: error
           retention-days: 30
 

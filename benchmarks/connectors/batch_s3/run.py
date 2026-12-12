@@ -96,6 +96,7 @@ class Workload:
     deadline: float
     expected: pa.Table
     version: str
+    first_ready_suffix: str | None = None
 
 
 def save(path: Path, value: object) -> None:
@@ -150,6 +151,11 @@ def run_once(workload: Workload, observer: Probe, arm: str, name: str) -> dict:
     case.mkdir()
     destination = case / "result.parquet"
     usage = case / "usage.csv"
+    first = (
+        destination.with_suffix(workload.first_ready_suffix)
+        if workload.first_ready_suffix is not None
+        else destination
+    )
     argv = [
         "/usr/bin/time",
         "-f",
@@ -177,7 +183,7 @@ def run_once(workload: Workload, observer: Probe, arm: str, name: str) -> dict:
             start_new_session=True,
         ) as process,
     ):
-        visible = observe(process, destination, started, deadline)
+        visible = observe(process, first, started, deadline)
     actual = pq.ParquetFile(destination).read()
     if not actual.equals(workload.expected, check_metadata=True):
         raise ValueError(f"{name}: readback differs from the pinned PyArrow oracle")
@@ -186,13 +192,13 @@ def run_once(workload: Workload, observer: Probe, arm: str, name: str) -> dict:
         raise TimeoutError(
             f"{name}: independent readback exceeded its invocation budget"
         )
-    return observation(case, observer.take_reads(), workload.version, visible, drain)
+    return observation(workload, case, observer.take_reads(), visible, drain)
 
 
 def observation(
-    case: Path, reads: list[dict], version: str, visible: float, drain: float
+    workload: Workload, case: Path, reads: list[dict], visible: float, drain: float
 ) -> dict:
-    byte_count = check_reads(reads, version)
+    byte_count = check_reads(reads, workload.version)
     user, system, rss = (case / "usage.csv").read_text().strip().split(",")
     (case / "result.parquet").unlink()
     return {
@@ -201,19 +207,21 @@ def observation(
         "worker_cpu_seconds": float(user) + float(system),
         "worker_peak_rss_bytes": int(rss) * 1024,
         "s3_response_bytes": byte_count,
-        "verified_rows": ROWS,
+        "verified_rows": workload.expected.num_rows,
         "http_requests": reads,
     }
 
 
-def samples(workload: Workload, observer: Probe, report: dict) -> None:
+def samples(
+    workload: Workload, observer: Probe, report: dict, arms: tuple[str, str] = ARMS
+) -> None:
     for number in range(ROUNDS):
         round_ = []
         report["rounds"].append(round_)
         for index in range(PAIRS):
             pair = {}
             round_.append(pair)
-            order = ARMS[::-1] if (number + index) % 2 else ARMS
+            order = arms[::-1] if (number + index) % 2 else arms
             for arm in order:
                 pair[arm] = run_once(
                     workload, observer, arm, f"run-{number}-{index}-{arm}"
@@ -253,7 +261,7 @@ def summary(rounds: list[list[dict]]) -> dict:
     }
 
 
-def source_manifest() -> dict[str, str]:
+def source_manifest(*extra_sources: str) -> dict[str, str]:
     tracked = command_output(
         [
             require_executable("git"),
@@ -268,6 +276,7 @@ def source_manifest() -> dict[str, str]:
             "benchmarks/connectors/batch_s3/fixture.py",
             "benchmarks/connectors/batch_s3/probe.py",
             "benchmarks/connectors/batch_s3/run.py",
+            *extra_sources,
         ],
         timeout=15,
     )
