@@ -165,6 +165,18 @@ impl Numeric for f64 {
     }
 }
 
+fn empty_product<T: Numeric>(plan: Product, check: Check<'_>) -> Result<NativeArray> {
+    let mut values = Vec::with_capacity(plan.len);
+    for start in (0..plan.len).step_by(control::CHECK_INTERVAL) {
+        check()?;
+        values.resize(
+            (start + control::CHECK_INTERVAL).min(plan.len),
+            T::default(),
+        );
+    }
+    T::wrap(values, vec![plan.rows, plan.columns], None)
+}
+
 fn product<T, L: Copy, R: Copy>(
     left: &[L],
     right: &[R],
@@ -177,17 +189,10 @@ where
     // Each output is the accumulator for its own column. No scratch matrix
     // or conversion buffer is needed, including for mixed operand types.
     const COLUMNS: usize = 32;
-    let mut values = Vec::with_capacity(plan.len);
     if plan.inner == 0 {
-        for start in (0..plan.len).step_by(control::CHECK_INTERVAL) {
-            check()?;
-            values.resize(
-                (start + control::CHECK_INTERVAL).min(plan.len),
-                T::default(),
-            );
-        }
-        return T::wrap(values, vec![plan.rows, plan.columns], None);
+        return empty_product::<T>(plan, check);
     }
+    let mut values = Vec::with_capacity(plan.len);
     let mut remaining = 0;
     for row in left.chunks_exact(plan.inner) {
         for start in (0..plan.columns).step_by(COLUMNS) {

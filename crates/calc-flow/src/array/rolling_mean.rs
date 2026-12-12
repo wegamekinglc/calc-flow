@@ -436,6 +436,29 @@ impl std::ops::IndexMut<usize> for Slots {
     }
 }
 
+fn initialize_pages(
+    pages: &mut Vec<Page>,
+    capacity: usize,
+    shared: Option<&[Page]>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for start in (0..capacity).step_by(PAGE) {
+        control::checkpoint(start, check)?;
+        let len = (capacity - start).min(PAGE);
+        let old = shared.and_then(|v| v.get(start / PAGE));
+        if let Some(page) = old.filter(|p| p.len() == len) {
+            pages.push(page.clone());
+        } else {
+            let mut page = Arc::<[Option<f64>]>::from(&[None; PAGE][..len]);
+            if let Some(old) = old {
+                Arc::make_mut(&mut page)[..old.len()].copy_from_slice(old);
+            }
+            pages.push(page);
+        }
+    }
+    Ok(())
+}
+
 struct RowsHistory {
     values: Slots,
     start: usize,
@@ -458,24 +481,11 @@ impl RowsHistory {
             // capacity, so both cases can preserve physical indices.
             let shared = match &source.values {
                 Slots::Pages { pages, .. } if source.start == 0 || old_capacity == *capacity => {
-                    Some(pages)
+                    Some(pages.as_slice())
                 }
                 _ => None,
             };
-            for start in (0..*capacity).step_by(PAGE) {
-                control::checkpoint(start, check)?;
-                let len = (*capacity - start).min(PAGE);
-                let old = shared.and_then(|v| v.get(start / PAGE));
-                if let Some(page) = old.filter(|p| p.len() == len) {
-                    pages.push(page.clone());
-                } else {
-                    let mut page = Arc::<[Option<f64>]>::from(&[None; PAGE][..len]);
-                    if let Some(old) = old {
-                        Arc::make_mut(&mut page)[..old.len()].copy_from_slice(old);
-                    }
-                    pages.push(page);
-                }
-            }
+            initialize_pages(pages, *capacity, shared, check)?;
             if shared.is_some() {
                 self.start = source.start;
                 self.len = source.len;
