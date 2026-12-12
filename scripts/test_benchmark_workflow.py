@@ -540,8 +540,11 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         job = workflow.split("  batch-mysql:\n", 1)[1].split("  summary:\n", 1)[0]
         for evidence in (
             "image: mysql:8.4",
+            "fail-fast: false",
+            "- profile: finite",
+            "- profile: snapshot-cut",
+            "example: mysql_snapshot_cut_benchmark",
             "FLUSH_TABLES, REPLICATION CLIENT",
-            "--example mysql_snapshot_cut_benchmark",
             "-m benchmarks.connectors.mysql_snapshot_cut.run",
             "--output target/mysql-benchmark/snapshot-cut",
             "MySQL initial snapshot cut",
@@ -549,6 +552,9 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             "target/mysql-benchmark/**/*.arrow",
         ):
             self.assertIn(evidence, job)
+        self.assertEqual(job.count("if: matrix.profile == 'finite'"), 2)
+        self.assertEqual(job.count("if: matrix.profile == 'snapshot-cut'"), 3)
+        self.assertIn("-${{ github.run_attempt }}-${{ matrix.profile }}", job)
 
     def test_batch_mysql_collect_runs_in_scheduled_benchmark_collection(self):
         suite = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
@@ -558,7 +564,8 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         self.assertIn("image: mysql:8.4", connector)
         self.assertIn("ref: ${{ needs.prepare.outputs.head }}", connector)
         self.assertIn("--require-hashes benchmarks/requirements.lock", connector)
-        self.assertIn("--features mysql --example batch_mysql_benchmark", connector)
+        self.assertIn("example: batch_mysql_benchmark", connector)
+        self.assertIn('--features mysql --example "$MYSQL_BENCH_EXAMPLE"', connector)
         self.assertIn("-m benchmarks.connectors.batch_mysql.run", connector)
         self.assertIn('taskset -c "$MYSQL_OBSERVER_CPU"', connector)
         self.assertIn('--cpus "$MYSQL_ENGINE_CPU"', connector)

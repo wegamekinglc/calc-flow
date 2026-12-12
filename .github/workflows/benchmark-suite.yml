@@ -576,8 +576,16 @@ jobs:
           retention-days: 30
 
   batch-mysql:
-    name: Batch MySQL connector
+    name: MySQL connector (${{ matrix.profile }})
     needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: finite
+            example: batch_mysql_benchmark
+          - profile: snapshot-cut
+            example: mysql_snapshot_cut_benchmark
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -629,11 +637,12 @@ jobs:
           CARGO_TARGET_DIR: target/mysql-bench-build
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          MYSQL_BENCH_EXAMPLE: ${{ matrix.example }}
         run: |
           cargo build --release --locked -p calc-flow-connectors --no-default-features \
-            --features mysql --example batch_mysql_benchmark \
-            --example mysql_snapshot_cut_benchmark 2>&1 | tee target/mysql-benchmark/build.log
+            --features mysql --example "$MYSQL_BENCH_EXAMPLE" 2>&1 | tee target/mysql-benchmark/build.log
       - name: Measure finite MySQL collection with an independent oracle
+        if: matrix.profile == 'finite'
         shell: bash
         run: |
           taskset -c "$MYSQL_OBSERVER_CPU" target/benchmark-venv/bin/python \
@@ -642,6 +651,7 @@ jobs:
             --output target/mysql-benchmark/profile \
             --cpus "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/run.log
       - name: Publish the verified drain median
+        if: matrix.profile == 'finite'
         run: |
           python - <<'PY'
           import json
@@ -656,6 +666,7 @@ jobs:
               summary.write(f"## Batch MySQL connector\n\nVerified drain median {drain:.2f} ms.\n")
           PY
       - name: Grant snapshot reader and independent binlog observer privileges
+        if: matrix.profile == 'snapshot-cut'
         env:
           MYSQL_SERVICE_CONTAINER: ${{ job.services.mysql.id }}
           MYSQL_PWD: calcflow-test
@@ -667,6 +678,7 @@ jobs:
           GRANT REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'calcflow'@'%';
           SQL
       - name: Measure the MySQL initial snapshot cut and committed change boundary
+        if: matrix.profile == 'snapshot-cut'
         shell: bash
         env:
           CALC_FLOW_MYSQL_SNAPSHOT_URL: mysql://snapshot_reader:calcflow-snapshot@127.0.0.1:3306/calcflow
@@ -677,6 +689,7 @@ jobs:
             --output target/mysql-benchmark/snapshot-cut \
             --cpu "$MYSQL_ENGINE_CPU" 2>&1 | tee target/mysql-benchmark/snapshot-cut.log
       - name: Publish the snapshot cut and verified drain medians
+        if: matrix.profile == 'snapshot-cut'
         run: |
           python - <<'PY'
           import json
@@ -697,7 +710,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: benchmark-batch-mysql-${{ github.run_id }}-${{ github.run_attempt }}
+          name: benchmark-batch-mysql-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}
           path: |
             target/mysql-benchmark/**/*.json
             target/mysql-benchmark/**/*.log
