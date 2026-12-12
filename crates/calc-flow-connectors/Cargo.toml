@@ -263,3 +263,7 @@ required-features = ["clickhouse"]
 [[example]]
 name = "stream_parquet_parts_benchmark"
 required-features = ["file"]
+
+[[example]]
+name = "s3_manifest_sink_benchmark"
+required-features = ["s3"]

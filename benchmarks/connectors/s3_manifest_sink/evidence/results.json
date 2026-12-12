@@ -1,0 +1,5747 @@
+{
+  "status": "complete",
+  "rounds": [
+    [
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.0892893670097692,
+          "verified_drain_seconds": 0.193467226010398,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 17842176,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0e2ff2f5-c3e2-4748-9ad8-f76c4c9dbdda",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "313104dd-b3a1-49ed-9295-5eb7abacd6bd",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "88cd091d-7f4b-4c76-990b-2cd9c6ffcc00",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "693852eb-c01d-4e4d-98d0-063650edbc70",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ba239d3a-9f87-43bb-9bc5-a04026d555e5",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "38026e50-345e-4fac-afcd-840769afa065",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "1610c020-9f92-4408-b37b-0b49e2892c92",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "dfec06d7-2505-41e4-b732-9789043144be",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "0a86d3d5-39b4-4b2f-a5c2-bec1796bedf7",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.02988372099935077,
+          "verified_drain_seconds": 0.15267174900509417,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16396288,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "69c53990-69fe-42ea-8340-f17a26e9f1ee",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2045358c-35a1-4c9a-a513-1afcc7c0820c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "899ce006-56e8-471b-9481-c66939209a08",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "3733c275-fe6b-4114-8383-e7f73575c190",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b789e663-529a-4082-8efc-33555c2598e2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f27a1b9b-d485-44dd-ab9f-2f6c893b63f1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8f1253c3-b82f-4706-b650-37981c8b44b7",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "1ed0a8b8-1de0-42ba-a97e-ce1d773c1a49",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "ee419757-b74e-48b5-b18f-7873a31d9e6e",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.031919967994326726,
+          "verified_drain_seconds": 0.13594946199737024,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16748544,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5b47cf57-49a9-49ee-b3c1-79a6bb711a71",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "87d88a57-767c-456d-ac2b-13a736e59c77",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e3c0a440-a4f1-4f04-86c2-f5897032b0a0",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9849e7a9-2789-4f4d-9ec4-29afef09e01a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e9e19b88-9f0f-43fc-9b48-50ec44eb0673",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e9fe859f-4bb1-4f7a-bbd5-875583cbae99",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "13ea0dd4-6583-4412-bac1-e972b4371a8c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9964c0f1-357b-4c71-a5ab-cbc37a4372e1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "fe5d36c3-7c84-48f5-9cfe-ff26af5ef852",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.08616169600281864,
+          "verified_drain_seconds": 0.1780924850027077,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 18325504,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e1a6d6f4-4e9d-4ed7-8cde-d03da6cab7d2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d14020e0-4b39-41f6-95e3-1a4f18ebc593",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "869e5969-df6b-4fcf-a26d-e51a97c20826",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "6ea96fb6-f7df-45e2-9f3b-f061d32cdd0e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "3f7c59c1-0f7d-4f9c-836b-26997e74b7c7",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "51a9a50f-1fb1-4e37-9049-73ab11aae8c2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5959bef4-4e77-4dae-bcfb-281703c223f8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7e6a8faa-b678-45fa-bb68-2da4544565dc",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "f6011f8a-6131-4d30-8abb-dd84ef12d723",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.08935114101041108,
+          "verified_drain_seconds": 0.19498809600190725,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 17977344,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "dd739bc7-88e9-48a2-876c-7bb1648458f6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f4a816f5-a522-42e7-8d20-c24e3b1ac7b8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "42035ff6-4ef1-4cdd-ac93-c0350ecc9caa",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2ae690a0-675c-429e-b3b0-8e5196ad53fc",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e3c86b5e-a698-4215-a621-e3d96a04d64b",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "33f6f0fe-d2ed-4f46-9bf4-52e00762bf99",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7bf5b199-daf3-4c3d-8fc2-614f9e4235eb",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2de99615-16c9-41a2-843b-1e3cf681d91f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "c7e4e515-4b24-43a6-861d-caa9744f55ac",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.040169396001147106,
+          "verified_drain_seconds": 0.1391850939980941,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16400384,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "6010c352-788e-4cd8-b9b2-40f0a89cb6f8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c7bcd084-5070-4dc9-9602-69909b3d97e7",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "47c3c3ce-e21a-44bc-88dd-be3be3cb4868",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9bb62117-bffc-42d0-8304-ac2b845f4014",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5cd3c5e3-6745-461d-9f69-f7c331cffcc2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "601a276e-64cd-4bdf-ba24-e154b6329207",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "1b11f673-5569-4c2d-8fa6-02fad366a0bc",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a0544caa-e80c-4ab2-a73e-968f93d9c2f8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "24ca773d-2ffa-45c3-929a-552f9c9de9c2",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.036761173003469594,
+          "verified_drain_seconds": 0.10742172600293998,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16404480,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "808248d6-d1a7-47ed-8e8a-ec0021f4571e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "96a24b45-1e62-4c54-9e36-27c5835d3442",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7a56b509-fecb-4f3b-8d02-bc6588d8a539",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b854a753-3aa8-412f-9afa-7f2ea2bca408",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "3a95d71e-099f-4cef-b0d3-2889adf3245f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e2d7c345-cf07-4648-8488-ed2a72b045c1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5e0c6731-8a88-4957-affe-ae6b80805909",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a21f7c47-e0e9-4ef5-9bf4-26136a75fa8e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "6118363a-22d1-4de6-93b1-7d7fd216b1f1",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.06525238500034902,
+          "verified_drain_seconds": 0.1254608179879142,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18530304,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f6aa5676-9b0b-46bf-8a6a-a457032c4156",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "21f9f203-d724-4aaa-b797-949cf8ffc4d5",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "55ef5870-e5e0-4f91-ae55-ac7d38001cfc",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ab6a507c-8391-4935-89ce-ffc87db40755",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ecc4c225-5ad3-4be7-8b18-fae76d29eb4b",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e5d286ba-ce93-4e86-8d99-f2839b57b2a9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7dede844-35b1-4060-a9ac-44c5154b56df",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "1d7f0794-60ad-4c6a-9910-ecdd00cd6158",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "84f003a8-a823-48d5-82b6-119ff0652f28",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.06274287799897138,
+          "verified_drain_seconds": 0.17495426000095904,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 18071552,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "336bb479-74d2-410d-af30-f71f3aa4f642",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "878b4bf4-84d7-4fd4-9962-c13116277add",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "83d63f4b-81fd-458b-a218-039dd78f8f68",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4d8dcc06-cd38-4a77-b79c-6ed97a5071f8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b7f69fa7-2703-496d-89e2-488c9d4c57e4",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "97ab63a0-c0b2-46c2-9f4e-dab4bd80724c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5adfb029-d549-4b50-9e12-e4350a943658",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "84b629d7-3faa-4516-a16e-197f04f48f32",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "304a3d07-2a66-4785-b78f-e82db8a427f4",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.02975440100999549,
+          "verified_drain_seconds": 0.09430287699797191,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16613376,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d93a66d2-7a1e-494b-9f4e-9b888189a7b6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "269d1533-498c-4e05-a5a3-f26e1dec1fbd",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d925bf83-bb18-4cf8-8b32-f501d4901122",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8cc347a8-4860-47be-a1c1-c8dd87267fd7",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b9c576e7-45b6-4e97-acaf-a0d30124103a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "375260be-603c-4380-bb10-3f8c5783fecd",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "737bdf94-0b3a-4df6-aed3-4344646f04f8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4c4d459d-0df9-4ccb-8612-99bba52f4dfb",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "a0128f2b-5a89-485f-a508-8529eae19076",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.030084444006206468,
+          "verified_drain_seconds": 0.0967491500050528,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16269312,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "add003dc-2b0e-4da2-affd-37989ef6d489",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5bb422af-e9de-42c8-b64c-6f32683beca9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "965e1def-d441-4137-a3e3-0b93b4508ba1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c0161636-3bce-4886-8802-f3578d9f4f27",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2f45eecf-d017-420c-b577-beb2ecfc3e50",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "37d096a1-f8ca-4ed2-858e-bec77a474128",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b8795032-1820-4091-bac2-efb771c23f22",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2b1c25b6-5786-4465-9be0-4d4d8abe0681",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "1230a973-c542-4315-a5a8-bdffd07a03c3",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.07006956900295336,
+          "verified_drain_seconds": 0.30862897299812175,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 18034688,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "50a93a76-6a33-4f09-b590-82389a896c2a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e637281b-14e6-4dac-94c7-b4d517e285b9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "99de4c92-26d3-424b-8db0-58920413b527",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "3dcc0a0c-8038-4604-ad0d-a5a2776fc2bd",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "dccf5635-d70d-4ec9-a8c1-7c0401f7819a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "da5e9c78-79f7-4ef6-994a-02abfa7fe277",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ecedcac2-58c0-4c54-8f92-5c937798e787",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e682d3e3-ffce-4eac-9ab9-16120a98a4a2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "a3ec1f99-3d26-49e9-b27c-e0b8e944fc9a",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.09030838099715766,
+          "verified_drain_seconds": 0.2362400650017662,
+          "worker_cpu_seconds": 0.02,
+          "worker_peak_rss_bytes": 18268160,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "89b5c42f-1e74-4e35-9b43-a7b578c72cc8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "119531c5-b5b2-4e0e-97fd-bed249825940",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "446efe67-47d0-4607-bef0-105998e19501",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "92634607-8fc2-4569-9175-2b14cefb6275",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ad61c1ea-0986-449a-8874-48766c92a99b",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e0a1ad0b-d6d8-41bf-bf12-5ee39c0794d5",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d3b8e116-4721-4e95-8689-ebc6a9bef366",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f2a6b3f2-fad4-41a3-a0c5-96c3c1a2111e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "64c7241f-93ca-463f-a2f0-1f094b5c07b7",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.07488839401048608,
+          "verified_drain_seconds": 0.20931141900655348,
+          "worker_cpu_seconds": 0.04,
+          "worker_peak_rss_bytes": 16838656,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "97d37d27-398a-47f3-ab75-823955d1b12a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ea1fdc5d-8a67-4569-94c5-3a0f2853d9e9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c0b26f65-82df-4b5e-a872-81dc59ca37a0",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9be632c2-4ec1-44ab-88e4-4b64476a775a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "01c9c5e1-f54c-405b-965d-9aacefd78f4d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ba1b2d13-bb2d-4bf3-aa16-7b18f40089ac",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "79af1815-8493-4e5c-913f-716beeecaec2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "97856070-c4e7-4f2c-951c-7b34b5eca0e5",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "e17c23f5-f72a-4054-99ea-c3c7043cc27a",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.03220988299290184,
+          "verified_drain_seconds": 0.12512683500244748,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16240640,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "215264b8-ae36-42ac-86b8-a322f627fa9b",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f26c19f1-b5b4-480f-a836-10bc8522486d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "06820efa-71fd-4e8f-ae70-05fcab007fbd",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "be7b4037-9220-48fc-a124-6699af1dc2a8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "742d6833-6c73-4bcf-b0d2-cf7b4b8cb795",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9d208257-61d4-471f-9fcd-f961265d74ca",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "90b4ba7b-1450-4ffe-9dc6-6fe5d70ba2b9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2e75cf35-e89d-4d52-9e65-1fae8dd7cf85",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "6511e48d-3653-4541-919a-d0afdad6df63",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.10623644400038756,
+          "verified_drain_seconds": 0.18797516501217615,
+          "worker_cpu_seconds": 0.05,
+          "worker_peak_rss_bytes": 18063360,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a4038d15-b2ef-4af5-888f-7ac8e060c14f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5179e789-5d32-4463-a48e-d768843c2040",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7ca410f0-457d-4c7a-a4b1-2caa4f2ddaf5",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4e9471d0-28d0-4fb9-b379-1ffbf30b4538",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4d4d4e63-65f9-47bb-827a-8c7da9f85e52",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "49469053-b3f5-42cd-94ca-5eadeb28659e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "dfc1e4f5-1bf2-4c8d-aca9-b0b1db87d06f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a78bb1e7-8a47-4b5c-85c4-3d99dbbe8580",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "2d3f168a-ecfe-4858-bc2f-81f5360e95f2",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.08908232500834856,
+          "verified_drain_seconds": 0.21859855799993966,
+          "worker_cpu_seconds": 0.03,
+          "worker_peak_rss_bytes": 18558976,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f741e013-8575-4eae-b1e0-8c9f28293adf",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "69ef1565-2754-41a8-800c-610db29453a8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f7c56ddc-7ded-431a-8a97-45ac01de2a56",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ce3c049a-59a5-4dbd-b3ed-0bdd7253be5f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5ba7826f-d83b-4d98-ae09-84a5237816ce",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "67f6b310-8cbb-4b8c-9688-39717d58ab83",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "75d9b540-cbed-4c6c-8fd4-6628efba9b5f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0a263f97-dd48-46e6-bc9c-ca49ed99bc53",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "9d439d83-8974-4f93-80b0-eb608eb9bac7",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.03204361601092387,
+          "verified_drain_seconds": 0.19982229299785104,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16498688,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "17a4f70b-f9d4-44de-8844-70053a38fa37",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4c581f0b-e643-4138-8316-c4d6dc0c82c6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f0bbaf0c-aa12-45bd-ae5c-0c23bcaadf6d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0cc9410c-21ab-4223-9378-43f94e6f1d4c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4d841203-cac7-4765-b1e7-6f50a7ec71fe",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0f455a49-2d57-419a-9f9d-617d4a6a2c35",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d939cf7d-cc8e-4aa5-baf4-a59982ba98da",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "430f88b0-f681-48c7-b606-686adefca462",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "b067d9db-b403-4832-9f63-7029b880abbd",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.032034571006079204,
+          "verified_drain_seconds": 0.09854974500194658,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16248832,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "dc2f210f-cb6b-49fd-aa58-6aada7e042b9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "da36960f-692e-4c37-a15f-34b0dae3646d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c5d1def2-9420-4416-9328-05a1a12c9e95",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d16c2bd0-af42-4914-b1bd-907a25d08677",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "60afe347-3b80-40e2-a539-87239d50baff",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "50c45372-0aa8-4571-a9a1-eec8615aced9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ee9e6f25-706a-4a16-a61b-f694476d9e57",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b26bc83d-c38c-4a7e-93ad-6a8b7d65a2a9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "d513b9f7-5374-4dc7-831f-99366d1e8fe7",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.07847064599627629,
+          "verified_drain_seconds": 0.16300161699473392,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18268160,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2c58f98a-992c-49a1-acec-dbf59a3181b3",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "6221b70f-58b7-460b-8286-0676f4e2ed45",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7e9b20f3-a53d-4513-a597-529db0713152",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "14e4b2fd-75eb-4a1e-a0bb-04a66cca4e97",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "941e30cc-e767-4d82-97c5-843ae084065c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "525fe51d-504f-4cba-a163-4f183be34a09",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2ed0264a-8cab-4e53-89f8-70ed4868fd15",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "317d46dc-2799-4c53-ae31-7c716f6d0537",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "f07d18a3-4e89-471a-ab28-ef75e8ea76a3",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      }
+    ],
+    [
+      {
+        "recover": {
+          "first_visible_seconds": 0.030723325005965307,
+          "verified_drain_seconds": 0.09830264099582564,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16433152,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0b1c8567-52e9-4f15-ba9c-2ff2c8b6080f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c5c5fa0e-772e-4941-9c9d-00ddb1b7946c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "769efa4c-d90e-44a9-9fdf-82e4ed0cedc8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "567b0087-4ea1-4a41-bb98-033a5fa4f0fe",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b536e484-91f2-4c49-87ea-98d0aa06c7ec",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "51b30761-601f-4c09-8a10-eaf28a85a7a1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "111857f2-4e41-4e9b-95f5-05c8e61e36b6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "544d2af6-ba6d-4d63-98d2-0e5b3b062ec8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "f2b5f4f9-8781-4d59-ab8e-d75b5e83106c",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.06636429400532506,
+          "verified_drain_seconds": 0.13435111100261565,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18386944,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "3bb37afc-c7f9-4023-8626-e9377d9407cb",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "22e69acd-000e-44ed-87ea-1c5962cc2eb6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5222c11c-6ad8-4e7a-a92a-f32674654d3f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "10464969-763d-41f3-9422-8ed3c8dfcd0f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0acc6034-d4c2-4299-9725-5842d0733180",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a785f268-7ae0-4c79-b309-ebdac8fdec91",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "edee4fa5-9fb0-4bc2-afc2-1f498b559021",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8a450aec-64b3-4cfb-a405-42922c3f3bca",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "2df98a0d-d00a-47d9-95fc-8bf4879185e9",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.06684031599434093,
+          "verified_drain_seconds": 0.13322322499880102,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18325504,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e3f4f477-1d2b-48fc-b460-5d976cd95809",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "70fbf5eb-108e-42dd-ab02-0f3d6fb28c54",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7053ed50-9d7c-4b04-8f66-f6b1326ed38c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d6f50440-82b9-4148-bd74-ff238e165394",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4cefcbb2-12d5-420c-8f03-5e3dc9f18cc2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5aec087a-eabc-4a08-bd8e-c5178c75601d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "1578fc66-3138-439b-8ccf-91c9fd0f937d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "148d5748-2910-464c-94b9-bbb7c322b43b",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "887cf648-bdc3-45c7-86e1-2018b5e3c908",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.029977944999700412,
+          "verified_drain_seconds": 0.09523623499262612,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16629760,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "da4ea3a1-e5f5-4c88-89c0-334147935a5e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4998b462-1fcb-44bd-b960-6f5a0ae42bcf",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7e14207c-f69d-43f1-aa89-1ac7d49b1867",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "004412c6-3e71-49a8-b977-bb58703daaf0",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "93ae2fe5-e668-4e07-a97c-a248113ea013",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "531017aa-bb69-4c69-9764-912235773c82",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5902725c-2996-4a03-919c-1294b2fa3b1f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "6fdb5ef0-3aed-44b2-8eb8-65c997d6445a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "7fe5d7e8-6974-4692-9519-656970c2e3ac",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.029676043006475084,
+          "verified_drain_seconds": 0.0957432150025852,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16728064,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9457cdbb-09a8-4cbe-834a-0b51a4db2dbe",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d258d851-cd5b-4e0a-925f-17212cc012c6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "18a3df1e-f298-4fc0-9528-9d5da2cf5ff0",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b36a09a1-d42f-465c-8def-26c5edd53b1d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a9a1cb96-4a58-4a18-8437-db19a939cbb2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d82b5625-14aa-4d3a-9720-95082c13bca4",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "6d53fa7b-498e-4ab9-9a5d-ce9cf117a849",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2f955b29-4f92-4573-aff7-bf32e22934f6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "88f9684b-bbb7-475c-af94-bcc74a7c4279",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.06746263700188138,
+          "verified_drain_seconds": 0.14122674000100233,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 17502208,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "22d69d67-fc87-4de9-a288-0dab77a9f9df",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7ec1bb1a-3c4c-4b68-8195-690f0fdc4dbf",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4d82d0ce-02bc-4d86-9a1e-7f6e6ae8e926",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e218bb28-d7e1-4441-8f07-5576bb9a69c2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b3b6ebee-c1fa-45bd-a132-3209300eceba",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f057b6cc-ede8-4fb0-85e8-649830881b30",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "6164467e-0153-48fc-9aa9-a8e0a9543d85",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d41e69fa-d5ab-4a92-9422-430f543cfcab",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "f6527924-7d97-4941-b1cc-2212488b9153",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.07660837299772538,
+          "verified_drain_seconds": 0.16614592699625064,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18444288,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9e6376fc-c491-45ac-8dcd-5258e9e70e4c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c52912f3-4cbe-4d8a-aac1-508a91f1a7e6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5d598e24-34cb-4e84-8ab7-c3e4bbd9ba60",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ef434e69-2426-42e7-8792-4b8eb8612ba6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ff45cbd9-d138-4cb8-9fcb-51f3770f8606",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a27814ef-0321-4e62-b2ea-1a0a818d2104",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a5d16806-6bf0-4200-aa2f-3192f897de36",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "fa0f2d0c-b421-437a-87e2-d1f07c2f1fbf",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "9ce04dc4-f7ab-40e4-862c-a87366eb18b6",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.029761601996142417,
+          "verified_drain_seconds": 0.0965848339983495,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 15974400,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ef9c2071-1b51-4a18-a4a9-6618b481dd04",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c7bf0dde-d0ae-4f31-a326-d29d76b1a2ee",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "fada9670-4a66-4025-bad0-5e0cc79efcd8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "df4143dd-9ec2-41ce-a7a6-24a48ef4aa59",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "bfe1ddcb-456b-4295-94eb-5355b047de2c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "38efae97-a32d-495e-af2c-8f5082525b8f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "55a201f2-c2bd-4fac-887f-9851bb39342f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a0556b18-4808-41ac-b978-24f808c15c00",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "3a742506-f02e-481d-ac1f-3aebbeae94ad",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.04445247500552796,
+          "verified_drain_seconds": 0.12770043101045303,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16596992,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "9db09c6f-7796-48f0-bc71-5c39a0d40504",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "78c17b5a-c093-4d67-b553-67741103647f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4e0e0db8-a776-476a-8784-9e2424d5767c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "570e630a-7d9a-412f-b18d-6e06ae713889",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "031808fd-e8a9-401f-87a0-94ef6878cabe",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "34701067-745a-437c-83e4-b2f222e22f35",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "720fc0e2-f323-4bcf-bff2-84c944b54715",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ef63ba06-74dc-4c04-aa60-caa903cadb8f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "f6120ee2-1d0b-4d65-98c6-200b47b3e60f",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.06606570999429096,
+          "verified_drain_seconds": 0.13532615000440273,
+          "worker_cpu_seconds": 0.01,
+          "worker_peak_rss_bytes": 18083840,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a6752aad-5cc3-4649-990a-1d0ffbeb05a3",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4dfaa490-18b5-40cb-a4ff-f7f3a5fdd3fe",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "15f3b1c4-708a-43f9-a886-03f73f9ece6a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5fdbe4c1-d3aa-4bb3-83ea-1021742bde0e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "78c38ce8-3362-434f-a1f7-944f067d2793",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c6dfa5a0-f43b-4dde-bcb1-72a069591edc",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8fbc83ab-738d-41a2-bbfc-61c173ddefef",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "24fa68b6-5329-4a12-a858-a80d1bac0271",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "98ffffd0-afc8-4507-91bd-010ce56383cc",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.08691196900326759,
+          "verified_drain_seconds": 0.15685763901274186,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18231296,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c1eda6f4-8c5c-41c6-8fab-9d7e205851e2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "96ca553f-ab8a-4641-9048-6b764e8cb724",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7f7052cd-8488-4326-aa11-728851ca2b70",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0499bb60-b116-44c9-aaaf-1cd74d92d28f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "29e46794-debb-428c-a044-21a11a5b89f2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "91674a55-0fb0-4d66-b30c-7c4bded8eafb",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8878efe7-6574-4cdf-bb0a-8479324b3214",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f9686cc0-a7d9-4c97-80c0-757e0a1c9c17",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "6810f5be-3ca6-4040-8b61-00aece3bbdfb",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.067228432992124,
+          "verified_drain_seconds": 0.14244503299414646,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16465920,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "059aac65-a0e2-4c63-91e3-0ee931feae78",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8e37a37d-d1fc-4046-825f-04073736a766",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "db4b5e90-ffaf-49e1-a0e2-4bf641844cd3",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "99062544-1542-4dbb-a653-69de81fc0c9a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "770d8907-78c3-42cb-bd96-9e53a9f45fde",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "80b6baf0-55d6-4cb5-a02a-76efc4940f8a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8df46453-eac3-4d0b-83ec-13006e02506e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "7d94cdf1-fe56-4734-88bd-e0acd7bfc08b",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "9d35b265-6b1a-45c4-97fc-c97286d0f663",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.027484941005241126,
+          "verified_drain_seconds": 0.0878238060104195,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16646144,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b8d260a0-af01-4cfe-a4ad-36f8195c4e9c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2ea08736-e7a4-4269-bf8e-1b452fcde9f7",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "afeead42-e2fc-4f16-b338-de6fdc6445af",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "3e870657-9f1e-4223-a9b7-f571164d0b34",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "37ab21c1-deab-4c63-a89e-540defee3705",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5b2f543d-d92e-47ed-bf3a-5149b89950cd",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "1602b66b-0709-4ca5-aebd-c9d4171c77d8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5fd9d519-ff92-49b4-b0bc-b8510019eab9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "8ce69e8b-ab2e-43bf-b3e4-ffd400f8e7e2",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.06137724198924843,
+          "verified_drain_seconds": 0.1242378189926967,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18042880,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c33e5529-57c1-4e98-8841-d5eb80e34f13",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ed861f17-e15c-45f3-a479-45e8cb4541c1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2747c99e-d548-4b5a-9809-6a9145856778",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f9d941da-bc43-4951-be65-09441aa1ceb1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "342693b4-36a5-4143-b074-caeaa4ea5c5b",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "e6eb599e-2284-4bd7-ad10-244d033a4e46",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8c4a9dbe-fb90-408f-bf7a-3fd9a460dd81",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "22509f7d-9602-4d9c-b555-c83afa586a20",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "918b6c4c-f99d-4888-be95-93ca0f2e24f4",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.06234271499852184,
+          "verified_drain_seconds": 0.12631575900013559,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 17829888,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "164c5d45-d8b6-4713-a368-d13506481d8e",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d3623f9f-2776-4821-a71f-5c607437848f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "db737a90-cdc9-4dd6-ace5-4dad9fecab29",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "08c04978-f60c-413a-b0a4-fd926267fa8c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ad64ec64-776e-4635-be7d-edfbfbb0abd2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "62f15d5c-effa-40d2-b330-1f689fb3a9bf",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f943dbd4-a086-4feb-b6f1-ec1f5b8ddbae",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0c01662a-6d20-4d5e-b44e-fb34ba196c84",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "30d5b3c4-9bc1-4456-b297-8ead3048b573",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.03496619900397491,
+          "verified_drain_seconds": 0.09940592700149864,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16519168,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "07aab5cc-98a7-4d88-8e13-6b878613c5ac",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ec595316-c5b8-4682-b318-2535dae2a207",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "dfa4f552-7cd3-4d52-9121-6055fe76c533",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "928a6c45-a196-496c-9db8-b9ada89553e7",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5b95818b-0bee-4945-8585-62d38b750b11",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "4fbf4ef3-762d-4b9f-b23d-28381f9926d4",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c0ff03f7-b477-4a72-b8a3-d2a50d11a4a2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f0d1d89a-f29c-47a9-ba46-cd179233e5a6",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "8e09f9fb-8b3c-4296-b329-db24dfd28dd3",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "recover": {
+          "first_visible_seconds": 0.025896156003000215,
+          "verified_drain_seconds": 0.09663049699156545,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16777216,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "40664943-7622-4d77-9572-b8604ba790d1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2fd4eae0-6777-4758-9d25-62339336bc63",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "fac4f9c7-e1c8-47b9-b4e8-2528461481bc",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0f942944-1501-4e63-a109-139369f4c7a8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a524020d-8981-4a00-95a8-a6bb7a8be53a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "62c89d8e-447d-44bf-ad0d-589e2f891141",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "bc0568d2-b035-4dfe-8c93-8b076e5dcbaf",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "8a56afec-fe0b-46da-a2e9-44ba072ba4d9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "b3dde477-0b48-43ed-bd73-e01bebb5819f",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "rebuild": {
+          "first_visible_seconds": 0.057279782005934976,
+          "verified_drain_seconds": 0.12127662700368091,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18485248,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "af166aff-c597-4d55-bcbe-4be1a6e44b4f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "1e6d2268-aae9-4369-8f44-ed0245bc618c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "69b79b1b-5ca9-471a-b875-66f6d1b880e9",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "5cf67e6a-e33a-4275-b9ee-aea972d4d02c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "ce8531a4-3211-4ba0-a580-6704d8caf375",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "c4ebd9f9-33e9-4bf5-bf62-0bdcd751a449",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "f598a186-d0f2-4f94-85d0-ef76ef304d81",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "25ba758b-c175-41a7-bf44-cbb8c626fcce",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "acf15cf0-6059-4e59-9df7-959626441581",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      },
+      {
+        "rebuild": {
+          "first_visible_seconds": 0.06250313100463245,
+          "verified_drain_seconds": 0.1201598330080742,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 18722816,
+          "put_request_bytes": 160607,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "6ddb406e-dcd9-4902-9fcf-714f1ac4684f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "554e34b8-013f-4112-9960-00776e07d31f",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "2eee4d2a-b54b-481f-a46e-a55d88cb86d0",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "b36830e5-7391-4652-a27f-489711657deb",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "711e9f18-5f05-44a8-b300-8dcdabfb96a2",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "d00ef4e8-90ba-4388-bbe6-bc171af0127c",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "a82b0bee-452a-4c52-a2a6-f24f8b53b1dd",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 412,
+              "conditional": "*",
+              "request_bytes": 19714,
+              "lost_response": false
+            },
+            {
+              "method": "HEAD",
+              "status": 200,
+              "version_id": null,
+              "range": null,
+              "response_bytes": 0
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "0d9f0ce3-f89c-46c1-bcae-11c589119fb4",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "9a471e43-7394-49ed-a933-2757f70897be",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        },
+        "recover": {
+          "first_visible_seconds": 0.030064777994994074,
+          "verified_drain_seconds": 0.09736597799928859,
+          "worker_cpu_seconds": 0.0,
+          "worker_peak_rss_bytes": 16515072,
+          "put_request_bytes": 2895,
+          "get_response_bytes": 157712,
+          "http_requests": [
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "06a0086f-51ed-4a41-bf2f-4841b5acf676",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "218d8311-8c80-4096-8cf0-b077395e941a",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "68f5650f-1825-4d2a-a411-742ec771fcd1",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "afd6f3ef-ad3f-482f-b092-054345a9cbe5",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "381fa23e-c16e-4b7d-b44d-a2195c92b9c8",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "84384f70-2de9-4cdb-929e-8de8f5298c9d",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "371a60db-16dc-4278-a898-8901657b4979",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "GET",
+              "status": 206,
+              "version_id": "21a99311-f104-4122-8585-6102da273565",
+              "range": "bytes=0-19713",
+              "response_bytes": 19714
+            },
+            {
+              "method": "PUT",
+              "status": 200,
+              "conditional": "*",
+              "request_bytes": 2895,
+              "lost_response": false
+            }
+          ],
+          "manifest_version": "8bcf695f-8580-4249-96d6-1c411ab1e8e2",
+          "verified_rows": 8192,
+          "verified_parts": 8
+        }
+      }
+    ]
+  ],
+  "parameters": {
+    "worker_cpu": "10",
+    "observer_cpus": [
+      12
+    ],
+    "rows": 8192,
+    "rounds": 2,
+    "pairs_per_round": 10,
+    "budget_seconds": 600,
+    "invocation_seconds": 20
+  },
+  "environment": {
+    "git_sha": "c305b92cb3bbf93cf98897dde12205bc6753bdc1",
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "service": "rustfs 1.0.0\nbuild time   : 2026-09-16 07:46:30 +00:00\nbuild profile: release\nbuild os     : linux-x86_64\nrust version : rustc 1.98.1 (48a229cea 2026-09-01)\nrust channel : stable-x86_64-unknown-linux-gnu\ngit branch   : \ngit commit   : d47f54bfb2f39f48bd1adda334bd27e151fe85b8\ngit tag      : 1.0.0\ngit status   :",
+    "host": {
+      "system": "Linux",
+      "node": "chengli-i9",
+      "release": "6.18.58.1-microsoft-standard-WSL2",
+      "version": "#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026",
+      "machine": "x86_64",
+      "processor": ""
+    },
+    "python": "3.13.18",
+    "pyarrow": "24.0.0",
+    "sha256": {
+      "worker": "714c8554e76c5f490c595643e3f1d5e34a656831a22470390f779ce320f166a0",
+      "service": "a2dedb783bdf1ff6c97a25a0a07230e6488b3b63cef4eb80a2ab4c94006002bd",
+      "source_manifest": "e24907ee0720d017ae37404db7b3b602b0f2addbdba6eec85efe3e5b98684fe9"
+    }
+  },
+  "lost_reply": {
+    "readback": {
+      "manifest_version": "ec60f07a-0119-433f-927d-3018f5bdc421",
+      "verified_rows": 8192,
+      "verified_parts": 8
+    },
+    "publication_requests": [
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "7ee6f1bb-5f92-4570-ad77-26be4b1c5b4b",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "2875c672-bed3-4a23-a7eb-144ac6abebea",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "75518fc8-06b1-4055-aa3a-315a18d54342",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "0708be57-d6c2-4fcf-91b2-2b8ab44708f0",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "642151f8-44e0-4b6d-be63-860e5e2a789b",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "9e06fca0-6106-4793-bee6-4d1dc85c587c",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "0c5b01f2-aef2-4972-88f4-a588310eea6c",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "81475ce1-75c8-4407-a316-fb2ee949eaa1",
+        "range": "bytes=0-19713",
+        "response_bytes": 19714
+      },
+      {
+        "method": "PUT",
+        "status": 200,
+        "conditional": "*",
+        "request_bytes": 2855,
+        "lost_response": true
+      },
+      {
+        "method": "HEAD",
+        "status": 200,
+        "version_id": null,
+        "range": null,
+        "response_bytes": 0
+      },
+      {
+        "method": "GET",
+        "status": 206,
+        "version_id": "ec60f07a-0119-433f-927d-3018f5bdc421",
+        "range": "bytes=0-2854",
+        "response_bytes": 2855
+      }
+    ]
+  },
+  "warmup": {
+    "rebuild": {
+      "first_visible_seconds": 0.06122734599921387,
+      "verified_drain_seconds": 0.1916458609921392,
+      "worker_cpu_seconds": 0.0,
+      "worker_peak_rss_bytes": 18223104,
+      "put_request_bytes": 160599,
+      "get_response_bytes": 157712,
+      "http_requests": [
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "4abfb1fe-54d4-48b0-b265-87c43ca30fdd",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "150782ee-dfdd-481c-b081-702b8052401a",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "bcf2ca7e-2e82-4823-aa70-c22e140b9561",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "eb54f707-8aba-4bff-8e05-a14db1c5abf0",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "b3853857-83a2-4753-ad86-2b5c78eeaad3",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "c722f69d-47c6-4ef6-b7e7-21d06d1c6fa0",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "a3b11670-6ee1-46bf-bb4a-ed2c0359c868",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 412,
+          "conditional": "*",
+          "request_bytes": 19714,
+          "lost_response": false
+        },
+        {
+          "method": "HEAD",
+          "status": 200,
+          "version_id": null,
+          "range": null,
+          "response_bytes": 0
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "802dd69b-cb69-4dba-b2b7-823cba1738fe",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 200,
+          "conditional": "*",
+          "request_bytes": 2887,
+          "lost_response": false
+        }
+      ],
+      "manifest_version": "2699490c-206e-48ef-914d-ee3425697510",
+      "verified_rows": 8192,
+      "verified_parts": 8
+    },
+    "recover": {
+      "first_visible_seconds": 0.0340252239984693,
+      "verified_drain_seconds": 0.0996087599924067,
+      "worker_cpu_seconds": 0.0,
+      "worker_peak_rss_bytes": 16834560,
+      "put_request_bytes": 2887,
+      "get_response_bytes": 157712,
+      "http_requests": [
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "4e15380b-6674-4370-a238-f40b65fec784",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "cdf1ad2c-d287-4c83-bbdf-769bd8847007",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "e8f1093f-e9d3-4b78-94c2-bb36a6f7d2b1",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "bcc6316d-9040-47c8-8398-ca50802e6721",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "904ebf74-33bb-4317-b3cd-b01e98ae574c",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "5c10eaa5-cfbc-46b9-ad91-82757aee9fbb",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "7aa454c8-aabd-4c3f-9c35-a30a7224b37c",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "GET",
+          "status": 206,
+          "version_id": "aa2a4f85-92af-4fa4-a30f-c15a21f7f38a",
+          "range": "bytes=0-19713",
+          "response_bytes": 19714
+        },
+        {
+          "method": "PUT",
+          "status": 200,
+          "conditional": "*",
+          "request_bytes": 2887,
+          "lost_response": false
+        }
+      ],
+      "manifest_version": "2a8f96c4-1a65-4171-a9d8-c34c0c697a4e",
+      "verified_rows": 8192,
+      "verified_parts": 8
+    }
+  },
+  "summary": {
+    "medians": {
+      "rebuild": {
+        "first_visible_seconds": 0.06876610300241737,
+        "verified_drain_seconds": 0.1599296280037379,
+        "worker_cpu_seconds": 0.005,
+        "worker_peak_rss_bytes": 18249728.0,
+        "put_request_bytes": 160607.0,
+        "get_response_bytes": 157712.0
+      },
+      "recover": {
+        "first_visible_seconds": 0.031321646500146016,
+        "verified_drain_seconds": 0.09897783600172261,
+        "worker_cpu_seconds": 0.0,
+        "worker_peak_rss_bytes": 16506880.0,
+        "put_request_bytes": 2895.0,
+        "get_response_bytes": 157712.0
+      }
+    },
+    "paired_drain_intervals": [
+      {
+        "median": -26.141115851889612,
+        "low": -46.098553417644716,
+        "high": -11.398848029868002,
+        "coverage": 0.978515625
+      },
+      {
+        "median": -24.067580294243484,
+        "low": -32.20602911183414,
+        "high": -9.188335429060379,
+        "coverage": 0.978515625
+      }
+    ]
+  },
+  "elapsed_wall_seconds": 18.53183745399292
+}

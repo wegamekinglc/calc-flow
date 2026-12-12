@@ -55,7 +55,7 @@ def checked_endpoint() -> str:
     return endpoint
 
 
-def request(method: str, path: str, *body: str) -> str:
+def request(method: str, path: str, *body: str, output: Path | None = None) -> str:
     command = [
         require_executable("curl"),
         "--silent",
@@ -71,7 +71,7 @@ def request(method: str, path: str, *body: str) -> str:
         "--dump-header",
         "-",
         "--output",
-        os.devnull,
+        str(output) if output is not None else os.devnull,
         *body,
         f"{checked_endpoint()}/{path}",
     ]

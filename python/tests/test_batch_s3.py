@@ -6,11 +6,13 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from urllib.parse import quote, urlencode
 
 import pyarrow.parquet as pq
 import pytest
 
 import calc_flow as cf
+from benchmarks.connectors.batch_s3.fixture import request
 
 
 def _project(binding: dict[str, str]) -> dict:
@@ -87,7 +89,7 @@ def test_runtime_capabilities_include_finite_s3() -> None:
     assert (s3.provider, s3.version, s3.kind) == (
         "calc-flow-connectors",
         "1.0.0",
-        "source",
+        "both",
     )
     assert s3.formats == ("parquet",)
     assert s3.finite_read and not s3.finite_write
@@ -156,4 +158,65 @@ def test_compiled_stream_s3_writes_the_pinned_rows(tmp_path: Path) -> None:
     asyncio.run(run())
     parts = sorted((tmp_path / "results").rglob("*.parquet"))
     ids = [value for part in parts for value in pq.read_table(part)["id"].to_pylist()]
+    assert ids == list(range(8))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires a versioned S3 fixture and the connector-s3 build",
+)
+def test_compiled_project_publishes_an_s3_parquet_manifest(tmp_path: Path) -> None:
+    fixture = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+    document = _project(fixture)
+    document["runtime"] = {"mode": "stream", "options": {}}
+    document["sources"][0]["options"]["max_batch_bytes"] = 65_536
+    document["sources"][0]["watermark"] = {"policy": "disabled"}
+    prefix = f"project-smoke/{tmp_path.parent.name}/{tmp_path.name}"
+    document["sinks"] = [
+        {
+            "binding": "output",
+            "connector": document["sources"][0]["connector"],
+            "format": {"name": "parquet", "version": "1"},
+            "options": {
+                "bucket": fixture["bucket"],
+                "endpoint": fixture["endpoint"],
+                "prefix": prefix,
+                "lineage": "project-smoke",
+            },
+            "secrets": document["sources"][0]["secrets"],
+            "delivery": "exactly_once",
+        }
+    ]
+    document["state"] = {"root": str(tmp_path / "state"), "retention": 2}
+    plan = cf.Runtime().compile_stream_project(json.dumps(document))
+
+    async def run() -> None:
+        job = await cf.StreamingRunner(plan).start_async()
+        try:
+            result = await asyncio.wait_for(job.wait_async(), 30)
+            assert result.state == "completed", tuple(
+                error.message for error in result.errors
+            )
+        finally:
+            await job.cancel_async()
+
+    asyncio.run(run())
+    manifest_path = tmp_path / "manifest.json"
+    request(
+        "GET",
+        f"{fixture['bucket']}/{quote(prefix)}/epochs/{1:020}/manifest.json",
+        output=manifest_path,
+    )
+    manifest = json.loads(manifest_path.read_bytes())
+    assert manifest["rows"] == 8
+    ids = []
+    for index, part in enumerate(manifest["parts"]):
+        query = urlencode({"versionId": part["object"]["version_id"]})
+        downloaded = tmp_path / f"{index}.parquet"
+        request(
+            "GET",
+            f"{fixture['bucket']}/{quote(part['key'])}?{query}",
+            output=downloaded,
+        )
+        ids.extend(pq.ParquetFile(downloaded).read()["id"].to_pylist())
     assert ids == list(range(8))

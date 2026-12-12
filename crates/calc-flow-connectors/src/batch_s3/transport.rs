@@ -43,6 +43,9 @@ impl HttpConnector for PinnedHttp {
 #[async_trait]
 impl HttpService for PinnedHttp {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        if !request.method().is_safe() {
+            return self.0.call(request).await.map(status_or_body);
+        }
         // The reqwest service returns as soon as headers arrive, so retry
         // only here, before object_store processes the status or body.
         let response = match self.0.call(request.clone()).await {

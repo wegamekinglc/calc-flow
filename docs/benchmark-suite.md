@@ -93,13 +93,15 @@ The separate engine and warm-state matrices still run every decade
 through 10M rows. Dynamic pytest and Criterion inventories preserve
 benchmark cases without a second hand-written case list.
 
-The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md)
-and [streaming row-group recovery](../benchmarks/connectors/stream_s3/README.md)
+The [version-pinned S3 Parquet projection](../benchmarks/connectors/batch_s3/README.md),
+[streaming row-group recovery](../benchmarks/connectors/stream_s3/README.md), and
+[transactional output recovery](../benchmarks/connectors/s3_manifest_sink/README.md)
 cases share a twice-daily job against a pinned loopback S3 service. The service
 tests cover overwrite, deletion, and managed checkpoint recovery. An external
 HTTP observer records version IDs, byte ranges, and response sizes. PyArrow
 checks the projected IDs and the recovered suffix against the original object
-fixture.
+fixture. The output case drops a successful manifest response and independently
+reads the committed part versions.
 
 The 10M-row engine and Rust shards each have a 360-minute job budget. Other
 measurement shards have 180 minutes. These budgets include dependency setup,
