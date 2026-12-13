@@ -126,6 +126,13 @@ impl Prepared {
         let ((incoming_sequence, incoming_price), (retained_sequence, retained_price)) =
             if LEFT { (left, right) } else { (right, left) };
         let incoming = Operands::read(&self.incoming.payload, incoming_sequence, incoming_price)?;
+        if LEFT
+            && projection.right_sequence.is_none()
+            && let Some(run) = self.probe.dimension
+        {
+            let factors = Operands::read(retained.record(run), None, retained_price)?;
+            return self.gather_dimension(incoming, factors.price, range);
+        }
         let buckets =
             BucketLookup::new(&retained.side.buckets, self.incoming.len().min(range.len()));
         let mut last: Option<(RunId, Operands<'_>)> = None;
@@ -151,6 +158,28 @@ impl Prepared {
                 }
                 columns.push::<LEFT>(id, other_id, price, other_price);
             }
+        }
+        Some(columns.into_columns())
+    }
+
+    fn gather_dimension(
+        &self,
+        incoming: Operands<'_>,
+        factors: &[f64],
+        range: &Range<usize>,
+    ) -> Option<Vec<ArrayRef>> {
+        // One hit per input row, so the output range also selects the input.
+        let mut columns = ProjectedColumns::new(range.len(), false);
+        columns
+            .sequence
+            .extend_from_slice(&incoming.sequence?[range.clone()]);
+        let prices = &incoming.price[range.clone()];
+        for (&price, group) in prices.iter().zip(&self.incoming.groups[range.clone()]) {
+            let factor = factors[group.index()];
+            if price.is_nan() && factor.is_nan() {
+                return None;
+            }
+            columns.values.push(price * factor);
         }
         Some(columns.into_columns())
     }
