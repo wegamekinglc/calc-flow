@@ -852,9 +852,11 @@ impl PartitionedWindow {
         pilot_prefix: Option<usize>,
         context: &StreamOperatorContext<'_>,
     ) -> Result<[Route; LANES]> {
+        let repeated_tiles = Route::repeated_tiles(records, pilot_prefix);
         let mut routes: [Route; LANES] = array::from_fn(|_| Route {
             records: Vec::with_capacity(records.len()),
             rows: 0,
+            repeated_tiles,
         });
         for record in records {
             context.check_cancelled()?;
@@ -1120,6 +1122,23 @@ fn balanced_routes(routes: &[Route; LANES], rows: usize) -> bool {
 struct Route {
     records: Vec<RecordRows>,
     rows: usize,
+    repeated_tiles: usize,
+}
+
+impl Route {
+    // Only a complete pilot proof covers every key and every selected ordinal.
+    // A partial tail or an unverified route is one ordinary row scan.
+    fn repeated_tiles(records: &[RecordBatch], pilot_prefix: Option<usize>) -> usize {
+        match records {
+            [record]
+                if pilot_prefix == Some(record.num_rows())
+                    && u32::try_from(record.num_rows()).is_ok() =>
+            {
+                record.num_rows() / UTF8_TILE_ROWS
+            }
+            _ => 1,
+        }
+    }
 }
 
 struct RecordRows {
@@ -1192,7 +1211,7 @@ impl WindowShardWork {
         };
         let result = self.operator.prepare_selected(
             self.batch.table_payload()?.batches(),
-            &self.route.records,
+            &self.route,
             &context,
             lease,
         );
@@ -1222,17 +1241,24 @@ impl WindowAggregateOperator {
     fn prepare_selected(
         &self,
         records: &[RecordBatch],
-        selections: &[RecordRows],
+        route: &Route,
         context: &WindowInputContext<'_>,
         lease: &MorselLease,
     ) -> Result<InputBatchUpdate> {
         let mut scratch = self.new_columnar_scratch();
-        for (record, selection) in records.iter().zip(selections) {
+        for (record, selection) in records.iter().zip(&route.records) {
             lease.check()?;
             if selection.count == 0 {
                 continue;
             }
-            self.prepare_selected_record(record, selection, context, lease, &mut scratch)?;
+            self.prepare_selected_record(
+                record,
+                selection,
+                selection.count / route.repeated_tiles,
+                context,
+                lease,
+                &mut scratch,
+            )?;
         }
         lease.check()?;
         Ok(scratch.into_update())
@@ -1242,6 +1268,7 @@ impl WindowAggregateOperator {
         &'a self,
         record: &'a RecordBatch,
         selection: &RecordRows,
+        first_tile_rows: usize,
         context: &WindowInputContext<'_>,
         lease: &MorselLease,
         scratch: &mut BatchScratch<'a>,
@@ -1251,16 +1278,44 @@ impl WindowAggregateOperator {
         let mut pairs = mem::take(&mut scratch.pairs);
         pairs.clear();
         pairs.reserve(selection.count);
-        let mut previous = None;
-        for (offset, row) in selection.ordinals().enumerate() {
-            if offset.is_multiple_of(4096) {
-                lease.check()?;
-            }
-            self.prepare_selected_row_slots(&columns, row, previous, context, scratch, &mut pairs)?;
-            previous = Some(row);
+        let mut rows = selection.ordinals();
+        self.prepare_selected_slots(
+            &columns,
+            rows.by_ref().take(first_tile_rows),
+            context,
+            lease,
+            scratch,
+            &mut pairs,
+        )?;
+        if first_tile_rows < selection.count
+            && !columns
+                .event_time
+                .repeat_open_slots(first_tile_rows, &mut pairs, lease)?
+        {
+            self.prepare_selected_slots(&columns, rows, context, lease, scratch, &mut pairs)?;
         }
         Self::update_record_slots(scratch, &columns, &pairs, context.operator_id())?;
         scratch.pairs = pairs;
+        Ok(())
+    }
+
+    fn prepare_selected_slots<'a>(
+        &self,
+        columns: &RecordColumns<'a>,
+        rows: impl Iterator<Item = usize>,
+        context: &WindowInputContext<'_>,
+        lease: &MorselLease,
+        scratch: &mut BatchScratch<'a>,
+        pairs: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        let mut previous = None;
+        for (offset, row) in rows.enumerate() {
+            if offset.is_multiple_of(4096) {
+                lease.check()?;
+            }
+            self.prepare_selected_row_slots(columns, row, previous, context, scratch, pairs)?;
+            previous = Some(row);
+        }
         Ok(())
     }
 
@@ -1368,6 +1423,46 @@ impl WindowAggregateOperator {
 }
 
 impl EventTimeColumn<'_> {
+    // A tumbling window has at most one open slot per row. If any row is
+    // late or null, keep accounting for those rows in the ordinary scan.
+    fn repeat_open_slots(
+        &self,
+        first_tile_rows: usize,
+        pairs: &mut Vec<(u32, u32)>,
+        lease: &MorselLease,
+    ) -> Result<bool> {
+        if pairs.len() != first_tile_rows || !self.matching_time_tiles(lease)? {
+            return Ok(false);
+        }
+        // Copy only slot identities. Read each value from its original row,
+        // retaining the exact order of the floating-point updates.
+        for start in (UTF8_TILE_ROWS..self.values.len()).step_by(UTF8_TILE_ROWS) {
+            lease.check()?;
+            let offset = u32::try_from(start)
+                .map_err(|_| internal_error("window input row index does not fit u32"))?;
+            let previous = pairs.len();
+            pairs.extend_from_within(..first_tile_rows);
+            for (_, row) in &mut pairs[previous..] {
+                *row += offset;
+            }
+        }
+        Ok(true)
+    }
+
+    fn matching_time_tiles(&self, lease: &MorselLease) -> Result<bool> {
+        if self.nulls.is_some_and(|nulls| nulls.null_count() != 0) {
+            return Ok(false);
+        }
+        let (first, rest) = self.values.split_at(UTF8_TILE_ROWS);
+        for tile in rest.chunks(UTF8_TILE_ROWS) {
+            lease.check()?;
+            if tile != first {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn repeats_selected_timestamp(&self, previous: Option<usize>, raw_time: i64) -> bool {
         previous.is_some_and(|row| self.values[row] == raw_time && self.is_valid(row))
     }
@@ -1387,11 +1482,7 @@ mod tests {
 
     fn window_and_record(pilot: bool) -> (WindowKeySharding, RecordBatch) {
         let schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "ts",
-                DataType::Timestamp(TimeUnit::Microsecond, None),
-                false,
-            ),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
             Field::new("entity", DataType::Utf8, false),
             Field::new("value", DataType::Float64, false),
         ]));
@@ -1480,6 +1571,113 @@ mod tests {
                 expected.table_payload().unwrap().batches(),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn selected_window_tiles_resolve_only_the_first_matching_slot_pattern() {
+        use super::super::kernel_tests::STRING_GROUP_LOOKUPS;
+
+        let rows = 3 * UTF8_TILE_ROWS;
+        let cost = MorselCost {
+            rows,
+            scratch_bytes: rows * ROW_WORK_BYTES,
+            output_bytes: 0,
+        };
+        let work = ManagedMorsel::new(rows, cost, |rows: usize, lease: &MorselLease| {
+            let (operator, template) = window_and_record(true);
+            // The lane owns four of every eight rows. The irregular key order
+            // misses the previous and next-key shortcuts inside each tile.
+            let mut selection = RecordRows::new(rows);
+            for row in (0..rows).filter(|row| row % 8 < 4) {
+                selection.insert(row);
+            }
+            let keys = StringArray::from_iter_values(
+                (0..rows).map(|row| ["a", "b", "c", "b", "d", "e", "f", "g"][row % 8]),
+            );
+            let record = RecordBatch::try_new(
+                template.schema(),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from_value(1, rows)),
+                    Arc::new(keys),
+                    Arc::new(Float64Array::from_value(1.0, rows)),
+                ],
+            )
+            .unwrap();
+            let context = WindowInputContext {
+                operator_id: "window",
+                watermark: None,
+                run: None,
+            };
+            let mut scratch = operator.serial.new_columnar_scratch();
+            STRING_GROUP_LOOKUPS.set(0);
+            operator.serial.prepare_selected_record(
+                &record,
+                &selection,
+                selection.count / 3,
+                &context,
+                lease,
+                &mut scratch,
+            )?;
+            let expected = selection
+                .ordinals()
+                .map(|row| ([0, 1, 2, 1][row % 8], u32::try_from(row).unwrap()));
+            assert!(scratch.pairs.iter().copied().eq(expected));
+            Ok(STRING_GROUP_LOOKUPS.get())
+        });
+        let lookups = execute_managed(&managed_job(8 << 20), "window", None, work, |error| error)
+            .await
+            .unwrap();
+        assert!(lookups <= UTF8_TILE_ROWS / 2, "{lookups} group probes");
+    }
+
+    #[tokio::test]
+    async fn repeated_window_tiles_preserve_value_order_and_account_for_late_and_null_rows() {
+        let (mut operator, template) = window_and_record(true);
+        let mut serial = operator.serial.replica();
+        let job = managed_job(512 << 20);
+        let context = StreamOperatorContext::new(&job, "window", Some(EventTime::from_micros(10)));
+        let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+        let names: [String; 64] = array::from_fn(|key| format!("K{key:03}"));
+        let rows = PILOT_MIN_ROWS;
+        let keys = Arc::new(StringArray::from_iter_values(
+            (0..rows).map(|row| names[row % names.len()].as_str()),
+        ));
+        let values = Arc::new(Float64Array::from_iter_values(
+            (0..rows).map(|row| [1e16, 1.0, -1e16, 2.0][row / UTF8_TILE_ROWS % 4]),
+        ));
+        let open = vec![Some(11); rows];
+        let mut changed = open.clone();
+        changed[rows - 1] = Some(21);
+        let mut nullable = open.clone();
+        nullable[rows - 1] = None;
+        for times in [open, changed, nullable, vec![Some(1); rows]] {
+            let record = RecordBatch::try_new(
+                template.schema(),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(times)),
+                    keys.clone(),
+                    values.clone(),
+                ],
+            )
+            .unwrap();
+            let input = batch(record);
+            operator
+                .process_data("input", input.clone(), &context, &mut output)
+                .await
+                .unwrap();
+            serial
+                .process_data("input", input, &context, &mut output)
+                .await
+                .unwrap();
+            assert!(matches!(operator.mode, WindowShardMode::Sharded(_)));
+            assert_eq!(operator.serial.state.metrics, serial.state.metrics);
+        }
+        assert_eq!(serial.state.metrics.late_rows, logical_length(rows));
+        assert_eq!(serial.state.metrics.null_event_time_rows, 1);
+        assert_managed_output(
+            &managed_output(&mut operator, &context).await,
+            &managed_output(&mut serial, &context).await,
+        );
     }
 
     #[tokio::test]
