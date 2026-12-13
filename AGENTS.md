@@ -357,10 +357,15 @@ statements, multiple statements, and table backend selectors.
 
 ## Release invariants
 
+- **Freeze every release when the user requests it.** Record that date and
+  the exact `main` SHA immediately. Never include later merges, even during
+  retries. Follow [the snapshot procedure](docs/release-snapshot.md) for both
+  packages. Only release preparation may change the frozen tree.
 - Workspace crate and Python distribution versions move together as calendar
-  versions (`YYYY.M.D` release dates, for example `2026.9.22`). The binding's Rust
-  dependency is exact, and release tags are annotated
-  `calc-flow-python-v<version>` at the current `main` head.
+  versions (`YYYY.M.D` request dates, for example `2026.9.22`). The binding's
+  Rust dependency is exact. Annotated `calc-flow-python-v<version>` and
+  `calc-flow-v<version>` tags target the same reviewed PR head, pinned by
+  `release-candidate-v<version>` and reachable from `main`.
 - `calc-flow-python` is the portable default. `calc-flow-python-v3` is a separate,
   explicitly installed, mutually exclusive distribution with the same version
   and `calc_flow` import package; install exactly one in a clean environment.

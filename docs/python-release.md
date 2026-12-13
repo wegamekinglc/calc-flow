@@ -19,10 +19,11 @@ commands and supported platforms.
 
 ## Version and artifacts
 
-Use the planned release date as the calendar version `YYYY.M.D`, without zero
+Use the user’s request date as the calendar version `YYYY.M.D`, without zero
 padding. Keep the workspace crate, both Python distributions, native dependency
 constraints, and `calc_flow.__version__` aligned. The tag must be annotated,
-named `calc-flow-python-v<version>`, and point to the current `main` head. The
+named `calc-flow-python-v<version>`, and point to the
+[frozen release candidate](release-snapshot.md). The
 version must not already exist on PyPI. Release tags must keep this exact
 unpadded numeric shape: the scheduled benchmark suite anchors its baseline on
 the newest reachable `calc-flow-python-v*` tag, and a tag deviating from that
@@ -93,8 +94,8 @@ with the workflow's compile command and review the separately maintained
 
 The workflow:
 
-1. Checks the package version and, on a tag run, confirms the annotated tag is
-   at the current `main` head and the core PyPI version is unused.
+1. Checks the package version and frozen snapshot. A release push also
+   verifies the annotated tag and confirms the core PyPI version is unused.
 2. Builds ten portable wheels and one portable source distribution. When
    selected, v3 builds six native wheels and generates eighteen wheel files
    with explicit interpreter and platform tags.
@@ -113,7 +114,7 @@ The workflow:
    through the `pypi` environment using Trusted Publishing. A tag with
    `Publish-Python-v3: false` selects the portable distribution alone.
 
-Manual workflow dispatch verifies the selected distributions and runs the
+Manual workflow dispatch on the candidate tag verifies the selected distributions and runs the
 post-build unit tests. Set `build-v3=false` to rehearse the portable release alone.
 Only a tagged push publishes. Benchmark, soak, audit, documentation, and crate
 work are outside this Python publishing workflow.
@@ -128,15 +129,16 @@ OIDC credentials with `id-token: write`. No long-lived PyPI token or
 
 ## Release procedure
 
-1. Update the aligned version surfaces and changelog for the planned date.
-2. Run `Python package release` manually from the reviewed `main` commit.
-   Confirm the ten portable wheels, source distribution, artifact verification
-   and six portable installed-wheel unit test jobs succeed. For a portable-only
-   release, set `build-v3=false`. When the release includes v3, also confirm
-   its eighteen wheels, artifact verification, vector inspection, and
-   clean-install smoke test.
-3. Set `release_version` to the planned release version and derive the tag
-   name while checked out at that same `main` commit.
+1. [Freeze the release at request time](release-snapshot.md). Never include
+   later merges. Keep the reviewed candidate checked out for every package.
+2. Reuse the successful PR checks. The release workflow runs artifact
+   verification and six installed-wheel tests before uploading. For an
+   optional portable rehearsal, run
+   `gh workflow run release.yml --ref "$candidate_tag" -f build-v3=false`.
+   Use `build-v3=true` to include the v3 checks.
+3. Confirm `HEAD` still matches the recorded candidate with
+   `python scripts/verify_release_snapshot.py` after `git fetch --no-tags origin main`.
+   Derive the tag from the frozen request version.
 
    ```bash
    release_tag="calc-flow-python-v${release_version:?set the planned release version}"

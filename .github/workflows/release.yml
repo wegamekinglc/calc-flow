@@ -31,10 +31,14 @@ jobs:
         shell: bash
         run: |
           args=(--version-only)
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
             git fetch --no-tags origin main
-            test "$(git rev-parse FETCH_HEAD)" = "${GITHUB_SHA}"
+            test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+            python scripts/verify_release_snapshot.py
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             test "$(git cat-file -t "${GITHUB_REF}")" = "tag"
+            test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "${GITHUB_SHA}"
             args+=(--tag "${GITHUB_REF_NAME}" --check-pypi)
           fi
           python scripts/verify_python_release.py "${args[@]}"
@@ -327,7 +331,7 @@ jobs:
         shell: bash
         run: |
           args=(--dist-dir dist --core-only)
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             args+=(--tag "${GITHUB_REF_NAME}")
           fi
           python scripts/verify_python_release.py "${args[@]}" > release-manifest.txt
@@ -358,7 +362,7 @@ jobs:
         shell: bash
         run: |
           args=(--dist-dir dist-v3 --core-only --distribution calc-flow-python-v3)
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             args+=(--tag "${GITHUB_REF_NAME}")
           fi
           python scripts/verify_python_release.py "${args[@]}" > v3-release-manifest.txt
