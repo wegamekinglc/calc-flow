@@ -27,6 +27,9 @@ permissions:
 env:
   UV_PROJECT_ENVIRONMENT: target/benchmark-venv
   UV_CACHE_DIR: ${{ github.workspace }}/target/uv-cache
+  # Select the minimal toolchain installed by the action so Cargo doesn't
+  # try to add Clippy, rustfmt and LLVM tools from rust-toolchain.toml.
+  RUSTUP_TOOLCHAIN: "1.95.0"
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "2"
 jobs:

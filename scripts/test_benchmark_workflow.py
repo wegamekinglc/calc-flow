@@ -473,6 +473,17 @@ class BenchmarkWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(text, job)
 
+    def test_complete_suite_selects_the_pinned_rustup_toolchain(self):
+        workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
+            encoding="utf-8"
+        )
+        toolchain = tomllib.loads(
+            (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+        )
+        channel = toolchain["toolchain"]["channel"]
+        environment = workflow.split("\nenv:\n", 1)[1].split("\njobs:\n", 1)[0]
+        self.assertIn(f'  RUSTUP_TOOLCHAIN: "{channel}"', environment.splitlines())
+
     def test_kafka_avro_wire_comparison_is_scheduled(self):
         workflow = (ROOT / ".github/workflows/benchmark-suite.yml").read_text(
             encoding="utf-8"
