@@ -35,6 +35,7 @@ pub(super) struct FeedOptions<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EventKind {
     Query,
+    Rotate,
     Xid,
     TableMap,
     Heartbeat,
@@ -52,6 +53,10 @@ pub(super) struct Event {
     pub(super) bytes: Vec<u8>,
     pub(super) end_position: u64,
     pub(super) wire_bytes: usize,
+}
+
+pub(super) fn next_file(file: &str, body: &[u8]) -> Result<String> {
+    event::next_file(file, body).map_err(|detail| fail("read", detail))
 }
 
 impl fmt::Debug for Event {

@@ -8,6 +8,7 @@ mod expression_chain;
 mod join_terminal;
 mod native_sequences;
 pub(super) mod operator_fusion;
+pub(crate) mod operator_validation;
 pub(crate) mod source_history;
 mod sql_recovery;
 mod supervision;
@@ -3196,27 +3197,7 @@ fn restore_v4_sources(
     Ok(durable)
 }
 
-fn admit_v4_snapshot(
-    node: &RuntimeStreamNode,
-    entry: &crate::state::v4::OperatorV4,
-    snapshot: crate::OperatorStateSnapshot,
-) -> crate::Result<crate::state::PreloadedSnapshot> {
-    if matches!(entry, crate::state::v4::OperatorV4::Table { .. }) {
-        node.checkpoint_capability.validate_snapshot_fields(
-            node.operator_id.as_str(),
-            &snapshot.inline_metadata,
-            snapshot.segments.is_empty(),
-        )?;
-        if matches!(
-            node.operator,
-            crate::pipeline::CompiledStreamOperator::Rolling(_)
-        ) {
-            return Ok(crate::state::PreloadedSnapshot::from_rolling_pages(
-                snapshot,
-            ));
-        }
-        return Ok(crate::state::PreloadedSnapshot::uncredited(snapshot));
-    }
+fn opaque_preload_bytes(entry: &crate::state::v4::OperatorV4) -> crate::Result<Option<u64>> {
     let crate::state::v4::OperatorV4::Opaque {
         inline_metadata,
         blocks,
@@ -3240,6 +3221,31 @@ fn admit_v4_snapshot(
         metadata_bytes + crate::state::PreloadedSnapshot::allocation_bytes(),
         |total, block| total.checked_add(block.byte_len),
     );
+    Ok(bytes)
+}
+
+fn admit_v4_snapshot(
+    node: &RuntimeStreamNode,
+    entry: &crate::state::v4::OperatorV4,
+    snapshot: crate::OperatorStateSnapshot,
+) -> crate::Result<crate::state::PreloadedSnapshot> {
+    if matches!(entry, crate::state::v4::OperatorV4::Table { .. }) {
+        node.checkpoint_capability.validate_snapshot_fields(
+            node.operator_id.as_str(),
+            &snapshot.inline_metadata,
+            snapshot.segments.is_empty(),
+        )?;
+        if matches!(
+            node.operator,
+            crate::pipeline::CompiledStreamOperator::Rolling(_)
+        ) {
+            return Ok(crate::state::PreloadedSnapshot::from_rolling_pages(
+                snapshot,
+            ));
+        }
+        return Ok(crate::state::PreloadedSnapshot::uncredited(snapshot));
+    }
+    let bytes = opaque_preload_bytes(entry)?;
     let reservation = match &node.operator {
         crate::pipeline::CompiledStreamOperator::StreamJoin(operator) => {
             let bytes = bytes.ok_or_else(|| CalcFlowError::CheckpointMismatch {

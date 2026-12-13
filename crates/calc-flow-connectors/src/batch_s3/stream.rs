@@ -62,6 +62,13 @@ impl ConnectorSourceFactory for Factory {
         Options::parse(binding).map(drop)
     }
 
+    fn project_source_boundedness(
+        &self,
+        binding: &ProjectSourceBinding,
+    ) -> Result<SourceBoundedness> {
+        Options::parse(binding).map(|_| SourceBoundedness::Bounded)
+    }
+
     async fn open(
         &self,
         _options: &JsonMap,

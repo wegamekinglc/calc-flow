@@ -5,7 +5,7 @@ use super::fail;
 
 const VERSION: u64 = 1;
 const FIELD_COUNT: usize = 9;
-const FIRST_BINLOG_OFFSET: u64 = 4;
+pub(super) const FIRST_BINLOG_OFFSET: u64 = 4;
 const MAX_BINLOG_OFFSET: u64 = u32::MAX as u64;
 const MAX_BINLOG_FILE_BYTES: usize = 255;
 

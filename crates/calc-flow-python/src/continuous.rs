@@ -818,6 +818,48 @@ struct PreflightRunner {
     runner: Option<calc_flow::StreamingRunner>,
 }
 
+impl PreflightRunner {
+    fn acquire(state: Arc<RunnerStartState>) -> PyResult<Self> {
+        let runner = state.runner.lock().take().ok_or_else(|| {
+            PyRuntimeError::new_err("streaming runner is busy or has already been consumed")
+        })?;
+        Ok(Self {
+            state,
+            runner: Some(runner),
+        })
+    }
+
+    fn runner(&self) -> &calc_flow::StreamingRunner {
+        self.runner
+            .as_ref()
+            .expect("preflight owns the unstarted runner")
+    }
+}
+
+fn preflight_error(error: calc_flow::CalcFlowError) -> PyErr {
+    match error {
+        calc_flow::CalcFlowError::Streaming(_) => streaming_py_err(error),
+        _ => crate::error::to_py_err(error),
+    }
+}
+
+fn preflight_fields(
+    report: calc_flow::VerifiedCheckpointPreflightReport,
+) -> (u8, u64, u64, bool, usize, u64, usize, usize) {
+    let identity = report.identity;
+    let verification = report.verification;
+    (
+        1,
+        identity.epoch.as_u64(),
+        identity.next_epoch.as_u64(),
+        identity.runtime_config_changed,
+        verification.objects,
+        verification.bytes,
+        verification.partition_indexes,
+        verification.pages,
+    )
+}
+
 impl Drop for PreflightRunner {
     fn drop(&mut self) {
         *self.state.runner.lock() = self.runner.take();
@@ -1494,35 +1536,44 @@ impl PyContinuousStreamingRunner {
     ) -> PyResult<Bound<'py, PyAny>> {
         let state = Arc::clone(&self.inner);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let runner = state.runner.lock().take().ok_or_else(|| {
-                PyRuntimeError::new_err("streaming runner is busy or has already been consumed")
-            })?;
-            let owner = PreflightRunner {
-                state,
-                runner: Some(runner),
-            };
-            let report = owner
-                .runner
-                .as_ref()
-                .expect("preflight owns the unstarted runner")
+            let owner = PreflightRunner::acquire(state)?;
+            owner
+                .runner()
                 .preflight_verified_checkpoint(root)
                 .await
-                .map_err(|error| match error {
-                    calc_flow::CalcFlowError::Streaming(_) => streaming_py_err(error),
-                    _ => crate::error::to_py_err(error),
-                })?;
-            let identity = report.identity;
-            let verification = report.verification;
-            Ok((
-                1_u8,
-                identity.epoch.as_u64(),
-                identity.next_epoch.as_u64(),
-                identity.runtime_config_changed,
-                verification.objects,
-                verification.bytes,
-                verification.partition_indexes,
-                verification.pages,
-            ))
+                .map(preflight_fields)
+                .map_err(preflight_error)
+        })
+    }
+
+    fn validate_operator_state_async<'py>(
+        &self,
+        py: Python<'py>,
+        root: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use calc_flow::OperatorStateValidation;
+
+        let state = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let owner = PreflightRunner::acquire(state)?;
+            let report = owner
+                .runner()
+                .validate_operator_state(root)
+                .await
+                .map_err(preflight_error)?;
+            let operators = report
+                .operators
+                .into_iter()
+                .map(|(id, status)| {
+                    let value = match status {
+                        OperatorStateValidation::Passed => "passed",
+                        OperatorStateValidation::Failed => "failed",
+                        OperatorStateValidation::NotCovered => "not_covered",
+                    };
+                    (id, value)
+                })
+                .collect::<BTreeMap<_, _>>();
+            Ok((preflight_fields(report.checkpoint), operators))
         })
     }
 

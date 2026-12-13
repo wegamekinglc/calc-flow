@@ -8,6 +8,7 @@ use crate::{
     StreamOperatorContext, StreamSource,
 };
 use async_trait::async_trait;
+use datafusion::execution::memory_pool::MemoryReservation;
 use futures::FutureExt;
 use std::{collections::BTreeSet, panic::AssertUnwindSafe};
 
@@ -21,6 +22,18 @@ impl StreamCollector for Discard {
 }
 
 impl StreamAsofJoinOperator {
+    pub(crate) fn validate_replay_envelope(&self, snapshot: &OperatorStateSnapshot) -> Result<()> {
+        let (control, _workspace) = self.replay_control(snapshot)?;
+        if !valid_replay_metadata(snapshot)
+            || control.version != 3
+            || control.fingerprint != self.fingerprint
+            || !self.valid_replay_limits(&control)
+        {
+            return Err(mismatch("control version, identity or limits differ"));
+        }
+        Ok(())
+    }
+
     pub(in crate::operator::asof) async fn restore_source_replay(
         mut self: Box<Self>,
         snapshot: OperatorStateSnapshot,
@@ -38,7 +51,10 @@ impl StreamAsofJoinOperator {
         Ok(self)
     }
 
-    fn replay_control_log(&self, snapshot: &OperatorStateSnapshot) -> Result<(Control, Log)> {
+    fn replay_control(
+        &self,
+        snapshot: &OperatorStateSnapshot,
+    ) -> Result<(Control, MemoryReservation)> {
         let control_segment = snapshot
             .segments
             .get(CONTROL_ID)
@@ -48,7 +64,11 @@ impl StreamAsofJoinOperator {
             return Err(mismatch("control exceeds its size limit"));
         }
         let workspace = self.reserve_workspace((bytes.len() * 128 + 4096) as u64)?;
-        let control = decode_control(&bytes)?;
+        Ok((decode_control(&bytes)?, workspace))
+    }
+
+    fn replay_control_log(&self, snapshot: &OperatorStateSnapshot) -> Result<(Control, Log)> {
+        let (control, workspace) = self.replay_control(snapshot)?;
         self.validate_replay_control(snapshot, &control)?;
         let log = self.decode_replay_log(snapshot, &control)?;
         drop(workspace);

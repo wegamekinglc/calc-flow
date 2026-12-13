@@ -158,3 +158,46 @@ async fn test_s3_stream_rejects_a_cursor_from_another_version() {
     );
     latest.close().await.unwrap();
 }
+
+#[test]
+fn test_s3_proves_only_valid_single_version_parquet_bindings_without_io() {
+    let mut registry = ConnectorRegistry::new();
+    register_file_connectors(&mut registry).unwrap();
+    let identity = ConnectorIdentity::new("calc-flow-connectors", "s3", "1.0.0").unwrap();
+    let factory = registry.snapshot().resolve_source(&identity).unwrap();
+    let valid = binding(
+        &json!({
+            "bucket":"pinned-test",
+            "key":"input.parquet",
+            "version_id":"v1",
+            "endpoint":"http://127.0.0.1:1"
+        }),
+        "version_id",
+    );
+    assert_eq!(
+        factory.project_source_boundedness(&valid).unwrap(),
+        SourceBoundedness::Bounded
+    );
+    for (key, value) in [
+        ("version_id", json!("null")),
+        ("version_id", json!("")),
+        ("version_id", json!(null)),
+        ("prefix", json!("folder/")),
+        ("key", json!("")),
+        ("keys", json!(["one", "two"])),
+        ("bounded", json!(true)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid.options.insert(key.into(), value);
+        assert!(
+            factory.project_source_boundedness(&invalid).is_err(),
+            "{key}"
+        );
+    }
+    let mut missing = valid.clone();
+    missing.options.remove("version_id");
+    assert!(factory.project_source_boundedness(&missing).is_err());
+    let mut invalid = valid;
+    invalid.format = None;
+    assert!(factory.project_source_boundedness(&invalid).is_err());
+}

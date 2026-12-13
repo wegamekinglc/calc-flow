@@ -55,15 +55,26 @@ pub(super) fn is_terminal(
     manifest: &V4Manifest,
     plan: &StreamRuntimePlanParts,
 ) -> CalcResult<bool> {
+    validate_terminal_progress(
+        manifest,
+        plan.nodes
+            .iter()
+            .map(|node| (node.operator_id.as_str(), node.ingress_edges.keys())),
+    )
+}
+
+pub(super) fn validate_terminal_progress<'a, I: Iterator<Item = &'a String>>(
+    manifest: &V4Manifest,
+    nodes: impl Iterator<Item = (&'a str, I)>,
+) -> CalcResult<bool> {
     let sources_terminal = manifest.sources.values().all(|source| source.ended);
     let mut operators_terminal = true;
-    for node in &plan.nodes {
-        let operator_id = node.operator_id.as_str();
+    for (operator_id, ingresses) in nodes {
         let entry = manifest
             .operators
             .get(operator_id)
             .expect("selected v4 manifest operator IDs were validated");
-        let expected = node.ingress_edges.keys().cloned().collect::<BTreeSet<_>>();
+        let expected = ingresses.cloned().collect::<BTreeSet<_>>();
         let actual = entry.progress().keys().cloned().collect::<BTreeSet<_>>();
         if actual != expected {
             return Err(CalcFlowError::CheckpointMismatch {

@@ -28,9 +28,9 @@ use crate::{
     FormatIdentity, JsonMap, NodeOperator, ParticipantRole, PipelineBuilder, Port, PortEndpoint,
     ProviderRegistry, Result, RetentionClass, RollingOperator, RollingSpec, SecretHandle,
     SecretReference, SecretResolver, SecretResolverKind, SinkBinding as RuntimeSinkBinding,
-    SinkRecovery, SnapshotSqlOperator, SourceBinding as RuntimeSourceBinding, SourceCapabilities,
-    SourceEvent, SourceSchema, SqlAggregateOutputMode, SqlOperator, StaticInputSpec,
-    StreamAsofJoinSpec, StreamExecutionPlan, StreamJoinOperator, StreamJoinSpec,
+    SinkRecovery, SnapshotSqlOperator, SourceBinding as RuntimeSourceBinding, SourceBoundedness,
+    SourceCapabilities, SourceEvent, SourceSchema, SqlAggregateOutputMode, SqlOperator,
+    StaticInputSpec, StreamAsofJoinSpec, StreamExecutionPlan, StreamJoinOperator, StreamJoinSpec,
     StreamRequirements, StreamSink, StreamSource, TransactionSupport, TransactionalStreamSink,
     UdfKind, UdfReference, UdfRegistrySnapshot, UnionOperator, WatermarkPolicy,
     WindowAggregateOperator, WindowSpec, validate_delivery_guarantee, validate_selected_udfs,
@@ -659,7 +659,7 @@ fn bind_stream_project_connectors(
         message: error.to_string(),
     })?;
     let project_fingerprint = crate::canonical_json(&project_json)?;
-    let (sources, sinks) = build_project_runtime_bindings(project, connectors)?;
+    let (sources, sinks) = build_project_runtime_bindings(project, connectors, &plan)?;
     Ok(plan
         .with_project_fingerprint(&project_fingerprint)
         .with_project_bindings(sources, sinks))
@@ -1033,6 +1033,7 @@ type RuntimeProjectBindings = (
 fn build_project_runtime_bindings(
     project: &ProjectSpec,
     connectors: &ConnectorRegistrySnapshot,
+    plan: &StreamExecutionPlan,
 ) -> Result<RuntimeProjectBindings> {
     let RuntimeSpec::Stream(options) = &project.runtime else {
         return Err(CalcFlowError::InvalidArgument {
@@ -1041,16 +1042,38 @@ fn build_project_runtime_bindings(
         });
     };
     Ok((
-        build_project_runtime_sources(project, connectors, options)?,
+        build_project_runtime_sources(project, connectors, options, plan)?,
         build_project_runtime_sinks(project, connectors)?,
     ))
+}
+
+// Window fingerprints already include the historical Unknown value for
+// deferred sources. Only request a proof for paths requiring a global cut.
+fn global_inputs<'a>(project: &ProjectSpec, plan: &'a StreamExecutionPlan) -> BTreeSet<&'a str> {
+    project
+        .graph
+        .nodes
+        .iter()
+        .filter(|node| match &node.operator {
+            OperatorSpec::BoundedOrder { spec, .. } => {
+                matches!(spec.history(), crate::SortHistory::BoundedSource)
+            }
+            OperatorSpec::Distinct { spec, .. } => {
+                matches!(spec.history(), crate::DistinctHistory::BoundedSource)
+            }
+            _ => false,
+        })
+        .flat_map(|node| plan.reachable_source_binding_ids_for_operator(&node.id))
+        .collect()
 }
 
 fn build_project_runtime_sources(
     project: &ProjectSpec,
     connectors: &ConnectorRegistrySnapshot,
     options: &StreamRunOptions,
+    plan: &StreamExecutionPlan,
 ) -> Result<BTreeMap<String, RuntimeSourceBinding>> {
+    let global = global_inputs(project, plan);
     let mut sources = BTreeMap::new();
     for binding in &project.sources {
         let identity = ConnectorIdentity::new(
@@ -1060,7 +1083,13 @@ fn build_project_runtime_sources(
         )?;
         let factory = connectors.resolve_source(&identity)?;
         let capabilities = source_capabilities(factory.as_ref(), binding, options)?;
+        let require_natural_eof = global.contains(binding.binding.as_str());
         let source = DeferredProjectSource {
+            boundedness: if require_natural_eof {
+                factory.project_source_boundedness(binding)?
+            } else {
+                SourceBoundedness::Unknown
+            },
             managed: factory.requires_managed_checkpoints(&binding.options),
             coordination: Arc::default(),
             factory,
@@ -1073,6 +1102,9 @@ fn build_project_runtime_sources(
             inner: None,
         };
         let mut runtime_binding = RuntimeSourceBinding::new(source);
+        if require_natural_eof {
+            runtime_binding.require_natural_eof();
+        }
         if let Some(policy) = &binding.watermark {
             runtime_binding =
                 runtime_binding.with_watermark_policy(runtime_watermark_policy(policy));
@@ -1319,6 +1351,7 @@ impl crate::SourceCheckpointGate for DeferredCoordination {
 }
 
 struct DeferredProjectSource {
+    boundedness: SourceBoundedness,
     coordination: Arc<DeferredCoordination>,
     managed: bool,
     factory: Arc<dyn ConnectorSourceFactory>,
@@ -1330,6 +1363,10 @@ struct DeferredProjectSource {
 
 #[async_trait]
 impl StreamSource for DeferredProjectSource {
+    fn boundedness(&self) -> SourceBoundedness {
+        self.boundedness
+    }
+
     fn capabilities(&self) -> SourceCapabilities {
         self.capabilities.clone()
     }
@@ -1374,6 +1411,15 @@ impl StreamSource for DeferredProjectSource {
             let _cleanup = source.close().await;
             return Err(error);
         }
+        if self.boundedness != SourceBoundedness::Unknown
+            && source.boundedness() != self.boundedness
+        {
+            let _cleanup = source.close().await;
+            return Err(CalcFlowError::InvalidArgument {
+                field: format!("stream.inputs.{}.boundedness", self.binding.binding),
+                message: "opened project source did not confirm its declared boundedness".into(),
+            });
+        }
         let handles = SourceHandles {
             ack: source.durable_cursor_acknowledger(),
             gate: source.checkpoint_gate(),
@@ -1416,9 +1462,15 @@ impl StreamSource for DeferredProjectSource {
 #[cfg(test)]
 mod deferred_source_tests {
     use super::*;
-    use std::sync::Weak;
+    use std::sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    };
 
-    struct ConnectingFactory(Weak<()>);
+    struct ConnectingFactory {
+        closed: Weak<AtomicBool>,
+        block_open: bool,
+    }
 
     #[async_trait]
     impl ConnectorSourceFactory for ConnectingFactory {
@@ -1428,13 +1480,15 @@ mod deferred_source_tests {
 
         async fn open(&self, _: &JsonMap, _: &dyn SecretResolver) -> Result<Box<dyn StreamSource>> {
             Ok(Box::new(ConnectingSource(Arc::new(ConnectionHandle {
-                _connection: self.0.upgrade().unwrap(),
+                closed: self.closed.upgrade().unwrap(),
+                block_open: self.block_open,
             }))))
         }
     }
 
     struct ConnectionHandle {
-        _connection: Arc<()>,
+        closed: Arc<AtomicBool>,
+        block_open: bool,
     }
 
     #[async_trait]
@@ -1457,7 +1511,11 @@ mod deferred_source_tests {
         }
 
         async fn open(&mut self, _: Option<Cursor>) -> Result<()> {
-            std::future::pending().await
+            if self.0.block_open {
+                std::future::pending().await
+            } else {
+                Ok(())
+            }
         }
 
         async fn next(&mut self) -> Result<Option<SourceEvent>> {
@@ -1465,17 +1523,20 @@ mod deferred_source_tests {
         }
 
         async fn close(&mut self) -> Result<()> {
+            self.0.closed.store(true, Ordering::SeqCst);
             Ok(())
         }
     }
 
-    #[tokio::test]
-    async fn cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle() {
-        let connection = Arc::new(());
-        let mut source = DeferredProjectSource {
+    fn deferred_source(connection: &Arc<AtomicBool>, block_open: bool) -> DeferredProjectSource {
+        DeferredProjectSource {
+            boundedness: SourceBoundedness::Unknown,
             coordination: Arc::default(),
             managed: true,
-            factory: Arc::new(ConnectingFactory(Arc::downgrade(&connection))),
+            factory: Arc::new(ConnectingFactory {
+                closed: Arc::downgrade(connection),
+                block_open,
+            }),
             binding: serde_json::from_value(json!({
                 "binding": "input",
                 "connector": {"provider": "test", "name": "connecting", "version": "1"},
@@ -1491,7 +1552,25 @@ mod deferred_source_tests {
                 native_watermarks: crate::NativeWatermarkCapability::NeverEmits,
             },
             inner: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn test_open_closes_a_source_that_does_not_confirm_its_finite_cut() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut source = deferred_source(&closed, false);
+        source.boundedness = SourceBoundedness::Bounded;
+        let error = source.open(None).await.unwrap_err();
+        assert!(error.to_string().contains("boundedness"), "{error}");
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(source.coordination.0.get().is_none());
+        assert!(source.next().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_project_source_open_does_not_retain_the_connection_in_the_durable_handle() {
+        let connection = Arc::new(AtomicBool::new(false));
+        let mut source = deferred_source(&connection, true);
         let coordinator_handle = source.durable_cursor_acknowledger().unwrap();
         let mut opening = source.open(None);
         assert!(futures::poll!(opening.as_mut()).is_pending());

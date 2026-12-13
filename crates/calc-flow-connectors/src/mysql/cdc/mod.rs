@@ -33,7 +33,8 @@ fn fail(operation: &str, detail: &str) -> CalcFlowError {
 /// Registers the trusted native `MySQL` CDC source.
 ///
 /// The source captures a bounded initial snapshot and emits whole committed
-/// transactions from one compatible table. The `url` and `tls_ca` secret
+/// transactions from one compatible table. Set `follow_rotation` to true
+/// to follow consecutive binlog files between transactions. The `url` and `tls_ca` secret
 /// slots provide the SQL endpoint and verified TLS root bundle.
 ///
 /// # Errors
@@ -68,6 +69,7 @@ fn descriptor() -> ConnectorDescriptor {
             ("primary_key", "string"),
             ("value_column", "string"),
             ("replication_server_id", "u64"),
+            ("follow_rotation", "boolean"),
             ("max_batch_rows", "u64"),
             ("max_batch_bytes", "u64"),
             ("timeout_seconds", "u64"),

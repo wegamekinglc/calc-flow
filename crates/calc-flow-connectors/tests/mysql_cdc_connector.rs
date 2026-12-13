@@ -30,6 +30,15 @@ fn mysql_cdc_registration_advertises_a_replayable_source() {
     let capabilities = source.capabilities(&options).unwrap();
     assert!(capabilities.snapshot && capabilities.cdc);
     assert_eq!(capabilities.replay, ReplayCapability::ReplayableExact);
+    assert_eq!(
+        source.descriptor().config_schema["follow_rotation"],
+        "boolean"
+    );
+    for follow in [true, false] {
+        let mut configured = options.clone();
+        configured.insert("follow_rotation".into(), json!(follow));
+        source.validate(&configured).unwrap();
+    }
 }
 
 #[test]
@@ -43,6 +52,7 @@ fn mysql_cdc_rejects_invalid_options_before_opening() {
         ("table", json!("database.table")),
         ("primary_key", json!("body")),
         ("replication_server_id", json!(0)),
+        ("follow_rotation", json!("true")),
         ("max_batch_rows", json!(0)),
         ("max_batch_bytes", json!(0)),
         ("tls", json!(false)),

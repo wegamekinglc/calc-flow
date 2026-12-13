@@ -343,6 +343,7 @@ impl AcceptedSequenceRecorder {
 
 /// One validated source binding. Binding identity is assigned by the job.
 pub(crate) struct SourceBinding {
+    pub(crate) require_natural_eof: bool,
     history_spec: Option<crate::SourceHistorySpec>,
     history_replay_factory: Option<Arc<dyn crate::SourceHistoryReplayFactory>>,
     history: Option<crate::SourceHistoryContext>,
@@ -374,6 +375,7 @@ impl SourceBinding {
     ) -> Self {
         Self {
             source,
+            require_natural_eof: false,
             history_spec: None,
             history_replay_factory: None,
             history: None,
@@ -1185,6 +1187,7 @@ struct LiveSourceProgress {
 }
 
 struct SourcePumpInputs {
+    require_natural_eof: bool,
     history: Option<crate::SourceHistoryContext>,
     source: Box<dyn StreamSource>,
     resume_cursor: Option<Cursor>,
@@ -1480,6 +1483,7 @@ fn spawn_validated_source_tasks(
 ) -> SourceProgress {
     let SourceBinding {
         source,
+        require_natural_eof,
         history,
         durable_cursor_acknowledger,
         checkpoint_gate,
@@ -1522,34 +1526,25 @@ fn spawn_validated_source_tasks(
     };
     let (slot_tx, slot_rx) = mpsc::channel(1);
     let cancellation = source_context.job().cancellation().clone();
-    let pump_cancellation = cancellation.clone();
-    let pump_resume_cursor = resume_cursor.clone();
-    let pump_acceptance = Arc::clone(&acceptance);
-    let pump_launch_cancel = launch_cancel.clone();
-    let pump_binding_id = binding_id.clone();
-    let pump_metrics = metrics.clone();
+    let pump = SourcePumpInputs {
+        require_natural_eof,
+        source,
+        history,
+        resume_cursor: resume_cursor.clone(),
+        open_began,
+        slot: slot_tx,
+        cancellation: cancellation.clone(),
+        launch_cancel: launch_cancel.clone(),
+        acceptance: Arc::clone(&acceptance),
+        data_gate,
+        binding_id: binding_id.clone(),
+        metrics: metrics.clone(),
+    };
     supervisor.spawn_with_failure_signal(
         format!("source:{binding_id}:pump"),
         move |failure_signal| async move {
             let task_id = failure_signal.task_id();
-            run_source_pump(
-                SourcePumpInputs {
-                    source,
-                    history,
-                    resume_cursor: pump_resume_cursor,
-                    open_began,
-                    slot: slot_tx,
-                    cancellation: pump_cancellation,
-                    launch_cancel: pump_launch_cancel,
-                    acceptance: pump_acceptance,
-                    data_gate,
-                    binding_id: pump_binding_id,
-                    metrics: pump_metrics,
-                },
-                task_id,
-                move || failure_signal.cancel_siblings(),
-            )
-            .await
+            run_source_pump(pump, task_id, move || failure_signal.cancel_siblings()).await
         },
     );
     let task_progress = progress.clone();
@@ -1591,6 +1586,7 @@ async fn run_source_pump(
 ) -> Result<()> {
     let SourcePumpInputs {
         mut source,
+        require_natural_eof,
         history,
         resume_cursor,
         open_began,
@@ -1616,6 +1612,17 @@ async fn run_source_pump(
     )
     .await;
 
+    // A normal drain synthesizes end-of-input for the accepted prefix.
+    // A global result must instead cover the entire proved object.
+    let operation = match operation {
+        Ok(PumpCompletion::Draining) if require_natural_eof => {
+            Err(CalcFlowError::InvalidArgument {
+                field: format!("stream.inputs.{binding_id}"),
+                message: "shutdown interrupted a global operation before source EOF".into(),
+            })
+        }
+        result => result,
+    };
     if operation.is_err() {
         acceptance.mark_pump_operation_failed();
         on_error();
@@ -3538,6 +3545,7 @@ mod tests {
         let (slot_tx, _slot_rx) = mpsc::channel(1);
         let mut pump = Box::pin(run_source_pump(
             SourcePumpInputs {
+                require_natural_eof: false,
                 history: None,
                 source: Box::new(source),
                 resume_cursor: None,
@@ -3636,6 +3644,15 @@ mod tests {
 
     #[tokio::test]
     async fn graceful_drain_drops_an_uncommitted_pending_poll_and_emits_eof() {
+        assert_pending_drain(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_global_input_rejects_drain_before_natural_eof() {
+        assert_pending_drain(true).await;
+    }
+
+    async fn assert_pending_drain(require_natural_eof: bool) {
         let cancellation = CancellationToken::new();
         let mut supervisor = TaskSupervisor::new(cancellation.clone());
         let (started_tx, started_rx) = oneshot::channel();
@@ -3646,7 +3663,8 @@ mod tests {
             poll_dropped: Arc::clone(&poll_dropped),
             closed: Arc::clone(&closed),
         };
-        let binding = SourceBinding::new(Box::new(source), None, 0).unwrap();
+        let mut binding = SourceBinding::new(Box::new(source), None, 0).unwrap();
+        binding.require_natural_eof = require_natural_eof;
         let (sender, mut receiver) = edge_channel("source->drain", EdgeBudget::default()).unwrap();
         let progress = spawn_source_tasks(
             &mut supervisor,
@@ -3660,15 +3678,18 @@ mod tests {
         started_rx.await.unwrap();
         progress.request_drain();
 
-        assert_eq!(
-            receiver.recv().await.unwrap().unwrap().kind(),
-            StreamMessageKind::EndOfInput
-        );
-        assert!(receiver.recv().await.unwrap().is_none());
-        assert!(supervisor.join_all().await.errors.is_empty());
+        let report = supervisor.join_all().await;
+        let kinds = collect_kinds(&mut receiver).await;
+        if require_natural_eof {
+            assert!(!report.errors.is_empty());
+            assert!(kinds.is_empty());
+        } else {
+            assert!(report.errors.is_empty());
+            assert_eq!(kinds, [StreamMessageKind::EndOfInput]);
+            assert_eq!(progress.accept_state(), SourceAcceptState::Closed);
+        }
         assert!(poll_dropped.load(Ordering::SeqCst));
         assert!(closed.load(Ordering::SeqCst));
-        assert_eq!(progress.accept_state(), SourceAcceptState::Closed);
     }
 
     struct ErrorThenBlockingCloseSource {

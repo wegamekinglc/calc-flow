@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -13,7 +14,8 @@ import pyarrow.parquet as pq
 import pytest
 
 import calc_flow as cf
-from benchmarks.connectors.batch_s3.fixture import request
+from benchmarks.connectors.batch_s3.fixture import SCHEMA, put, request
+from benchmarks.connectors.batch_s3.probe import Handler, proxy
 
 
 def _project(binding: dict[str, str]) -> dict:
@@ -127,12 +129,7 @@ def test_runtime_capabilities_include_http_metadata_when_enabled() -> None:
         assert stream.capabilities.delivery == "best_effort"
 
 
-@pytest.mark.skipif(
-    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
-    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
-)
-def test_compiled_stream_s3_writes_the_pinned_rows(tmp_path: Path) -> None:
-    binding = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+def _stream_project(binding: dict[str, str], tmp_path: Path) -> dict:
     document = _project(binding)
     document["runtime"] = {"mode": "stream", "options": {}}
     document["sources"][0]["options"]["max_batch_bytes"] = 65_536
@@ -151,6 +148,16 @@ def test_compiled_stream_s3_writes_the_pinned_rows(tmp_path: Path) -> None:
         }
     ]
     document["state"] = {"root": str(tmp_path / "state"), "retention": 2}
+    return document
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
+)
+def test_compiled_stream_s3_writes_the_pinned_rows(tmp_path: Path) -> None:
+    binding = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+    document = _stream_project(binding, tmp_path)
     plan = cf.Runtime().compile_stream_project(json.dumps(document))
 
     async def run() -> None:
@@ -388,3 +395,206 @@ def test_stream_options_are_directional(name, read_only, write_only):
     if name == "kafka":
         assert {"protobuf", "custom"} <= set(item.stream_read_formats)
         assert set(item.stream_write_formats) == {"json", "csv"}
+
+
+def _global_program(operation: str, mode: str) -> cf.Program:
+    source = cf.table_input("input", schema=SCHEMA)
+    budget = cf.StateBudget(16, 8 << 20)
+    if operation == "sort":
+        result = source.sort(
+            [cf.SortKey("payload")],
+            spec=cf.SortSpec.bounded_source(budget, sequence_by=["id"]),
+        )
+    else:
+        result = source.distinct(
+            ["payload"], spec=cf.DistinctSpec.bounded_source(budget)
+        )
+    return cf.Program("batch_s3", mode=mode, outputs={"output": result})
+
+
+def _global_project(binding: dict[str, str], root: Path, operation: str) -> dict:
+    program = _global_program(operation, "stream")
+    document = _stream_project(binding, root)
+    document["graph"] = program.to_project().model_dump()["graph"]
+    return document
+
+
+def _global_input(tmp_path: Path, *, empty: bool) -> tuple[dict[str, str], Path]:
+    fixture = json.loads(Path(os.environ["CALC_FLOW_S3_TEST_FIXTURE"]).read_bytes())
+    table = pa.table(
+        {"id": [4, 2, 1, 3, 5, 0], "payload": ["b", "a", "c", "b", "a", "d"]},
+        schema=SCHEMA,
+    )
+    path = tmp_path / "source.parquet"
+    pq.write_table(
+        table.slice(0, 0) if empty else table,
+        path,
+        row_group_size=3,
+        use_dictionary=False,
+    )
+    key = f"global/{tmp_path.name}.parquet"
+    target = f"{fixture['bucket']}/{key}"
+    version = put(target, path)
+    # The latest version has a different row count.
+    replacement = tmp_path / "replacement.parquet"
+    pq.write_table(table.slice(0, 1), replacement)
+    put(target, replacement)
+    return {**fixture, "key": key, "version_id": version}, path
+
+
+def _assert_final(root: Path, operation: str, path: Path) -> None:
+    expected = _global_program(operation, "batch").collect(
+        {"input": pq.ParquetFile(path).read()}
+    )["output"]
+    parts = sorted((root / "results").glob("epoch=*/*.parquet"))
+    tables = [pq.ParquetFile(path).read() for path in parts]
+    actual = pa.concat_tables(tables)
+    assert actual.schema == expected.schema
+    if operation == "distinct":
+        # DISTINCT has no ordering guarantee.
+        assert actual.sort_by("payload").equals(expected.sort_by("payload"))
+    else:
+        assert actual.equals(expected)
+
+
+async def _finish(runner: cf.StreamingRunner) -> None:
+    job = await runner.start_async()
+    try:
+        result = await asyncio.wait_for(job.wait_async(), 15)
+        assert result.state == "completed", result.errors
+        assert sum(s["delivered_batches"] for s in job.status()["sinks"].values()) == 1
+    finally:
+        await job.cancel_async()
+
+
+def _runner(document: dict) -> cf.StreamingRunner:
+    return cf.StreamingRunner(cf.Runtime().compile_stream_project(json.dumps(document)))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
+)
+@pytest.mark.parametrize("operation", ["sort", "distinct"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_pinned_s3_global_matches_batch(
+    tmp_path: Path, operation: str, empty: bool
+) -> None:
+    binding, path = _global_input(tmp_path, empty=empty)
+    document = _global_project(binding, tmp_path, operation)
+    asyncio.run(_finish(_runner(document)))
+    _assert_final(tmp_path, operation, path)
+
+
+def _pause_second_group(path: Path, monkeypatch):
+    column = pq.ParquetFile(path).metadata.row_group(1).column(0)
+    start = f"bytes={column.data_page_offset}-"
+    blocked, release = threading.Event(), threading.Event()
+    forward = Handler.do_GET
+
+    def hold(handler: Handler) -> None:
+        if handler.headers.get("Range", "").startswith(start) and not release.is_set():
+            blocked.set()
+            if not release.wait(15):
+                handler.send_error(504)
+                return
+        forward(handler)
+
+    monkeypatch.setattr(Handler, "do_GET", hold)
+    return blocked, release
+
+
+async def _interrupt(runner, binding, stop, blocked, release):
+    job = await runner.start_async()
+    try:
+        assert await asyncio.to_thread(blocked.wait, 10)
+        assert await asyncio.wait_for(job.trigger_checkpoint_async(), 5) == 1
+        if stop == "remove":
+            query = urlencode({"versionId": binding["version_id"]})
+            await asyncio.to_thread(
+                request, "DELETE", f"{binding['bucket']}/{binding['key']}?{query}"
+            )
+            release.set()
+            outcome = await asyncio.wait_for(job.wait_async(), 10)
+            assert outcome.state == "failed", outcome
+        elif stop == "shutdown":
+            outcome = await asyncio.wait_for(job.shutdown_async(), 10)
+            assert outcome.state == "failed", outcome
+        else:
+            outcome = await asyncio.wait_for(job.cancel_async(), 10)
+            assert outcome.state == "cancelled", outcome
+        assert outcome.completed_epoch == 1
+        assert all(s["delivered_batches"] == 0 for s in job.status()["sinks"].values())
+    finally:
+        release.set()
+        await job.cancel_async()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALC_FLOW_S3_TEST_FIXTURE"),
+    reason="requires an isolated versioned S3 fixture and the connector-s3 build",
+)
+@pytest.mark.parametrize("operation", ["sort", "distinct"])
+@pytest.mark.parametrize("stop", ["cancel", "remove", "shutdown"])
+def test_pinned_s3_global_requires_the_complete_object(
+    tmp_path, operation, stop, monkeypatch
+):
+    binding, path = _global_input(tmp_path, empty=False)
+    blocked, release = _pause_second_group(path, monkeypatch)
+    with proxy(binding["endpoint"]) as observer:
+        document = _global_project(
+            {**binding, "endpoint": observer.endpoint}, tmp_path, operation
+        )
+        asyncio.run(_interrupt(_runner(document), binding, stop, blocked, release))
+        (manifest,) = (tmp_path / "state").rglob("epoch-1.json")
+        cursor = json.loads(manifest.read_bytes())["sources"]["input"]["cursor"][
+            "payload"
+        ]
+        assert (cursor["version_id"], cursor["row_group"], cursor["row_in_group"]) == (
+            binding["version_id"],
+            1,
+            0,
+        )
+        assert not list((tmp_path / "results").glob("epoch=*/*.parquet"))
+        if stop == "remove":
+            with pytest.raises(cf.StreamingRuntimeError, match="open failed"):
+                asyncio.run(_finish(_runner(document)))
+            assert not list((tmp_path / "results").glob("epoch=*/*.parquet"))
+            return
+        asyncio.run(_finish(_runner(document)))
+        _assert_final(tmp_path, operation, path)
+
+
+@pytest.mark.parametrize("connector", ["file", "http"])
+def test_finite_batch_support_and_polling_do_not_prove_stream_boundedness(
+    tmp_path, connector
+):
+    available = {item.name: item for item in cf.Runtime().capabilities().connectors}
+    if connector not in available:
+        pytest.skip(f"{connector} disabled")
+    definition = {"endpoint": "", "bucket": "", "key": "", "version_id": ""}
+    document = _global_project(definition, tmp_path, "distinct")
+    source = document["sources"][0]
+    source["connector"] = {
+        "provider": "calc-flow-connectors",
+        "name": connector,
+        "version": available[connector].version,
+    }
+    if connector == "file":
+        assert available[connector].finite_read
+        source["options"] = {
+            "path": str(tmp_path / "absent.parquet"),
+            "format": "parquet",
+        }
+        source["secrets"] = {}
+    else:
+        assert available[connector].capabilities.polling
+        source["options"] = {"poll_interval_ms": 500}
+        source["format"] = {"name": "json", "version": "1"}
+        source["secrets"] = {
+            "url": {"resolver": "environment", "key": "UNRESOLVED_HTTP_URL"}
+        }
+        document["sinks"][0]["delivery"] = "best_effort"
+    with pytest.raises(cf.StreamingRuntimeError, match="source_boundedness_unproved"):
+        asyncio.run(_finish(_runner(document)))
+    assert not (tmp_path / "results").exists()

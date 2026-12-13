@@ -63,6 +63,22 @@ pub trait ConnectorSourceFactory: Send + Sync {
         self.validate(&binding.options)
     }
 
+    /// Proves a fixed finite cut for this stream binding without I/O.
+    ///
+    /// For example, a factory can validate an immutable object version and
+    /// return [`crate::SourceBoundedness::Bounded`]. Finite batch support,
+    /// replay and a possible future EOF do not prove a fixed stream cut.
+    /// The opened source must confirm any concrete declaration.
+    ///
+    /// # Errors
+    /// Returns a configuration error if the binding cannot be validated.
+    fn project_source_boundedness(
+        &self,
+        _binding: &crate::ProjectSourceBinding,
+    ) -> Result<crate::SourceBoundedness> {
+        Ok(crate::SourceBoundedness::Unknown)
+    }
+
     /// Validates a reachable project's requested delivery for the source options.
     ///
     /// # Errors
