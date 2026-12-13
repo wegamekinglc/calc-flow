@@ -1,0 +1,2107 @@
+{
+  "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+  "rustc": "1.95.0",
+  "profile": "release, LTO off, 16 codegen units, benchmark-internals",
+  "paired_sha256": "ca455be363a678f1469fc79c3abff21c468471cc78232614ca0caf3ce0274ac7",
+  "measurements": {
+    "window": {
+      "input_file": "window-results.json",
+      "input_sha256": "68035a97a46d1423cc5863b39a0faf8f46fb678e5b12eda5c53de485fde369b3",
+      "host": {
+        "start": 1797146044.0321918,
+        "load": [
+          5.919921875,
+          9.01904296875,
+          9.5126953125
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          6.0068359375,
+          8.9853515625,
+          9.4990234375
+        ],
+        "elapsed": 5.782555436016992,
+        "cumulative": 5.783775172982132
+      },
+      "worker": "window/worker.rs",
+      "worker_sha256": "3821408da3cd4aaf445661b4c1835e5c745fc1e5efaed645b4abdac02730eca8",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "window": "9718fcce382d6a2d660d0263cb4588e1719b4ec6"
+      },
+      "threads": 1,
+      "sha256": {
+        "base": "3d4b88d7f30f48a1157a847eec60a666695ed57192ebdf6aef22903b6d3312aa",
+        "window": "e252ae816d0750c01012f29596736b4a137dcfd1c1c3cdfaa4188613fe79cfcd"
+      },
+      "rounds": 2,
+      "pairs_per_round": 20
+    },
+    "latency": {
+      "input_file": "latency-results.json",
+      "input_sha256": "9af1bea83cd7ddc8089c4fd8a842f5b59f3f65c8a19eff75216a4a42b5b1c07d",
+      "host": {
+        "start": 1797144650.7468514,
+        "load": [
+          5.67724609375,
+          7.91943359375,
+          9.2626953125
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          5.572265625,
+          7.82275390625,
+          9.216796875
+        ],
+        "elapsed": 9.890400002972456,
+        "cumulative": 9.890444553020643
+      },
+      "worker": "latency/worker.py",
+      "worker_sha256": "bfb15d3b92b3c16abfbc3df13d25252df63a47c6ea76cf6e275988fa32150f77",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "latency": "921360f67d935f7277eb614bb023d1126a228fd7"
+      },
+      "threads": 4,
+      "sha256": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "latency": "8b787a6dc75276473b117cbbe364ad2003226e9a2d97f73160c052a2cc472593"
+      },
+      "rounds": 2,
+      "pairs_per_round": 30
+    },
+    "join": {
+      "input_file": "join-results.json",
+      "input_sha256": "ee4975522c6e76915485eb7916a50ee58f302f2d9e8eb60e7d5bf00b14dce100",
+      "host": {
+        "start": 1797148533.3745854,
+        "load": [
+          3.416015625,
+          4.24267578125,
+          6.0078125
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.15478515625,
+          4.12890625,
+          5.93212890625
+        ],
+        "elapsed": 21.14916153100785,
+        "cumulative": 21.150371855008416
+      },
+      "worker": "engine.py",
+      "worker_sha256": "f1ba4eec0e7a057de48d83413015690fd314cddd6f1a13e43038a1da65e0f1d5",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "join": "ed2bb5e5659aa70d38fcb1c2b1794d1bf161a274"
+      },
+      "threads": 4,
+      "sha256": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "join": "b74916293d1f2d3696c41ba849d534bda3dfcade64eb783844288b2ac19411b1"
+      },
+      "rounds": 2,
+      "pairs_per_round": 20
+    },
+    "projection": {
+      "input_file": "projection-results.json",
+      "input_sha256": "97c3f38fd06bda75416092d676d5f300bb2b80fa90cb6091376d3e76b9dde196",
+      "host": {
+        "start": 1797147547.2063189,
+        "load": [
+          6.78515625,
+          7.453125,
+          8.75732421875
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          5.46826171875,
+          6.7646484375,
+          8.37841796875
+        ],
+        "elapsed": 94.95321943800081,
+        "cumulative": 94.95353512300062
+      },
+      "worker": "engine.py",
+      "worker_sha256": "f1ba4eec0e7a057de48d83413015690fd314cddd6f1a13e43038a1da65e0f1d5",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "projection": "6baa16ed69b13838d8930c696c1ea389348a38f9"
+      },
+      "threads": 1,
+      "sha256": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "projection": "b006b44a02b0fd175dc36be84dd5c46324eda75269eb2a2791844fe99b5805b8"
+      },
+      "rounds": 2,
+      "pairs_per_round": 10
+    },
+    "filter": {
+      "input_file": "filter-results.json",
+      "input_sha256": "ec2059d68a6d2758d15ab69a22c5d06daab62ebe8cce7e8f40b7b3bc9fb3e7f1",
+      "host": {
+        "start": 1797147547.2063189,
+        "load": [
+          6.78515625,
+          7.453125,
+          8.75732421875
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          4.75244140625,
+          6.46728515625,
+          8.22705078125
+        ],
+        "elapsed": 26.36525079002604,
+        "cumulative": 121.32004481201875
+      },
+      "worker": "engine.py",
+      "worker_sha256": "f1ba4eec0e7a057de48d83413015690fd314cddd6f1a13e43038a1da65e0f1d5",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "projection": "6baa16ed69b13838d8930c696c1ea389348a38f9"
+      },
+      "threads": 1,
+      "sha256": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "projection": "b006b44a02b0fd175dc36be84dd5c46324eda75269eb2a2791844fe99b5805b8"
+      },
+      "rounds": 2,
+      "pairs_per_round": 10
+    },
+    "groups": {
+      "input_file": "groups-results.json",
+      "input_sha256": "bf307ffe3e4fc1623ec8b6c17231ab6078bb890a30c3e54248f2312c5f2892d7",
+      "host": {
+        "start": 1797148533.3745854,
+        "load": [
+          3.416015625,
+          4.24267578125,
+          6.0078125
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.056640625,
+          4.07470703125,
+          5.89453125
+        ],
+        "elapsed": 10.110215648979647,
+        "cumulative": 31.261397057009162
+      },
+      "worker": "engine.py",
+      "worker_sha256": "f1ba4eec0e7a057de48d83413015690fd314cddd6f1a13e43038a1da65e0f1d5",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "groups": "5e0880e82bd737e96bd3d33d3636368f1d727a32"
+      },
+      "threads": 4,
+      "sha256": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "groups": "990f5c8a65370da5f1f3b91f6a59bec1cce2213ab5b58d859d037c1bee2a744f"
+      },
+      "rounds": 2,
+      "pairs_per_round": 20
+    },
+    "shards": {
+      "input_file": "shards-results.json",
+      "input_sha256": "179ddc7971bff91985002a941b2684a1fad5403331f7c8546705fb942621f1ed",
+      "host": {
+        "start": 1797148533.3745854,
+        "load": [
+          3.416015625,
+          4.24267578125,
+          6.0078125
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.04736328125,
+          4.0390625,
+          5.86328125
+        ],
+        "elapsed": 9.506506935984362,
+        "cumulative": 40.76816588599468
+      },
+      "worker": "shards/worker.py",
+      "worker_sha256": "a1fb6795237ff8730a3e2a7914776ef884e539263a57c016f73a7b02bf25e6a1",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "shards": "21ffdd687e6966f4ed51d38008dc4a6301dd80a8"
+      },
+      "threads": 4,
+      "sha256": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "shards": "12e98c5a8f5bc66136c3992ab8eaeca7ea4f04976084afd4f7c172e8187ae9e0"
+      },
+      "rounds": 2,
+      "pairs_per_round": 20
+    },
+    "checkpoint": {
+      "input_file": "checkpoint-results.json",
+      "input_sha256": "fd2a2f4064382f3cca15edf53af282a963edb67cba5011348de26c8019c51ec3",
+      "host": {
+        "start": 1797148533.3745854,
+        "load": [
+          3.416015625,
+          4.24267578125,
+          6.0078125
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.87158203125,
+          3.92138671875,
+          5.775390625
+        ],
+        "elapsed": 24.893368335993728,
+        "cumulative": 65.6619014320022
+      },
+      "worker": "checkpoint/worker.rs",
+      "worker_sha256": "0a0784018c53cbe2c88ca5e5de50589d8fdf3e5336204cc52dfdd818a21bfd1f",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "checkpoint": "f8f11570b03e23c094798400dda0f09682c2c58e"
+      },
+      "threads": 4,
+      "sha256": {
+        "base": "a3031110c1e452a120831c96cfae3b483135dfc4211f3669b652a0fc21714b57",
+        "checkpoint": "d2b18565b14f8e9607c296e98ffbacf63f2f21934102ec5dc36dd85ad15e181b"
+      },
+      "rounds": 2,
+      "pairs_per_round": 20
+    },
+    "rolling": {
+      "input_file": "rolling-results.json",
+      "input_sha256": "3589d555f1ba16ffea997d5a9894df5b779a479f04a1ce86d0c18b26dc0c3eca",
+      "host": {
+        "start": 1797148533.3745854,
+        "load": [
+          3.416015625,
+          4.24267578125,
+          6.0078125
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.87158203125,
+          3.92138671875,
+          5.775390625
+        ],
+        "elapsed": 0.3662013770081103,
+        "cumulative": 66.02833787800046
+      },
+      "worker": "rolling/worker.rs",
+      "worker_sha256": "0f22bcf27a7293c8f787aac819ee01c8da8d9a23d7dbba7d7c569eea7af6c42b",
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "rolling": "741a6a4f6bbc8bb9cb5999fc6d134d9909c67c7a"
+      },
+      "threads": 1,
+      "sha256": {
+        "base": "e2d6c9970c0400e80edbd6cb494e71cb48d876c947888f76747b812d77e845a3",
+        "rolling": "ba74897e982b8e1ed2711cce193f7d1e92416c7ec30043e10848f5aa5ea1c300"
+      },
+      "rounds": 2,
+      "pairs_per_round": 20
+    }
+  },
+  "integrated": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+  "build": {
+    "release": "Rust 1.95.0, LTO off, 16 codegen units, benchmark-internals",
+    "python": "CPython 3.13.18",
+    "arrow": "PyArrow 24.0.0",
+    "numpy": "NumPy 2.5.5"
+  },
+  "test_count": 134,
+  "tests_sha256": "897ea3dee18fefcdee5df93ce984f714c382acd1e75759b180ae3195aed6c76d",
+  "integrated_workflow": {
+    "id": 49083754100,
+    "attempt": 1,
+    "candidate": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+    "baseline": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+    "url": "https://github.com/wegamekinglc/calc-flow/actions/runs/49083754100",
+    "artifact_id": 16683941256,
+    "archive_sha256": "ef7c6aceefe59bf3d4c885807cde9a675ccd5f02824b7b79cef55fff21bb23b8",
+    "summary_sha256": "f5356836f3f87d59d696d31c38d0dfbf4a5f944a2a40175ab74b74c9c9b650ed"
+  },
+  "callback_fix": {
+    "head": "7027ea075e6e8db2121768ed051ae638ea43c521",
+    "combined": "7716c8397350a05342cd797fa1228e5cbd8d6d54",
+    "tests_python": 75,
+    "tests_pyo3": 21,
+    "tested_tree": "ab883b537ce45abf0664029f0abba32a6587fa40",
+    "main_merge": "bbd212f40f566375e1b9d04f855cae7b8bd101a7"
+  },
+  "feature_heads_in_suite": {
+    "latency": {
+      "number": 883,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/883",
+      "sha": "921360f67d935f7277eb614bb023d1126a228fd7",
+      "branch": "codex/stream-v2-latency"
+    },
+    "window": {
+      "number": 884,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/884",
+      "sha": "c79bff2327726542985370f63cead85cd5dd1c69",
+      "branch": "codex/stream-v2-window"
+    },
+    "join": {
+      "number": 885,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/885",
+      "sha": "ed2bb5e5659aa70d38fcb1c2b1794d1bf161a274",
+      "branch": "codex/stream-v2-join"
+    },
+    "projection": {
+      "number": 886,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/886",
+      "sha": "6baa16ed69b13838d8930c696c1ea389348a38f9",
+      "branch": "codex/stream-v2-projection"
+    },
+    "groups": {
+      "number": 887,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/887",
+      "sha": "55543f785f68afbad27cab15267197b1ee15748a",
+      "branch": "codex/stream-v2-groups"
+    },
+    "shards": {
+      "number": 888,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/888",
+      "sha": "21ffdd687e6966f4ed51d38008dc4a6301dd80a8",
+      "branch": "codex/stream-v2-shards"
+    },
+    "checkpoint": {
+      "number": 889,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/889",
+      "sha": "f8f11570b03e23c094798400dda0f09682c2c58e",
+      "branch": "codex/stream-v2-checkpoint"
+    },
+    "rolling": {
+      "number": 890,
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/890",
+      "sha": "741a6a4f6bbc8bb9cb5999fc6d134d9909c67c7a",
+      "branch": "codex/stream-v2-rolling"
+    }
+  },
+  "merged": {
+    "883": {
+      "merge": "1cc352fcb6d4916f99de3ac6967d3472b3203bf7",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/883"
+    },
+    "884": {
+      "merge": "45122858b269208425a5d8080f71cb8d809922a6",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/884"
+    },
+    "885": {
+      "merge": "2cc88a1831586330c192161d52220af1256f618a",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/885"
+    },
+    "886": {
+      "merge": "bbd212f40f566375e1b9d04f855cae7b8bd101a7",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/886"
+    },
+    "887": {
+      "merge": "e7eaaac247c11ce765e43a2098e93c9cb4133a06",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/887"
+    },
+    "888": {
+      "merge": "2737e9ba77839d8efe91c59b714303c3080f7b07",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/888"
+    },
+    "889": {
+      "merge": "dbb1f2a52383363cb7006a6bfb19c443f586b59f",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/889"
+    },
+    "890": {
+      "merge": "1000f7f5d5f1f7b809eb17f9abedead9d192c010",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/890"
+    },
+    "891": {
+      "merge": "80fbeef8be4cc4a5e777e7d6ed9775ae01159be9",
+      "url": "https://github.com/wegamekinglc/calc-flow/pull/891"
+    }
+  },
+  "window_followup": {
+    "diagnosis/integer_4_tumbling_sum-results.json": {
+      "file_sha256": "9bff97f2b7d6e8e6d833aa7e5d5c30e1e8bd3b1c28165e1573c63bb37a462ef3",
+      "host": {
+        "start": 1797178440.487842,
+        "load": [
+          8.58837890625,
+          3.58349609375,
+          1.51123046875
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          8.58837890625,
+          3.58349609375,
+          1.51123046875
+        ],
+        "elapsed": 0.22335330201894976,
+        "cumulative": 0.22342473600292578
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "diagnosis/string_4_tumbling_sum-results.json": {
+      "file_sha256": "0fb6c867ebf79f0997d66060a19a126fbeac28c07502fd7a5ea0a8fa098bb90d",
+      "host": {
+        "start": 1797178440.487842,
+        "load": [
+          8.58837890625,
+          3.58349609375,
+          1.51123046875
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          8.58837890625,
+          3.58349609375,
+          1.51123046875
+        ],
+        "elapsed": 0.2237384670006577,
+        "cumulative": 0.4476049680088181
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "diagnosis/composite_4_hopping_sum-results.json": {
+      "file_sha256": "7b7e0e3f5d3144a0021462dc64e2a083c77d9b70e3e0f8bd878d13d70e16b5ed",
+      "host": {
+        "start": 1797178440.487842,
+        "load": [
+          8.58837890625,
+          3.58349609375,
+          1.51123046875
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          8.58837890625,
+          3.58349609375,
+          1.51123046875
+        ],
+        "elapsed": 0.28162104499642737,
+        "cumulative": 0.7296848859987222
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "diagnosis/integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "1008c5131bc36f2d74f556a6e0c0f641af81ad1fa3719eb10fc6a63ef198cbaf",
+      "host": {
+        "start": 1797178440.487842,
+        "load": [
+          8.58837890625,
+          3.58349609375,
+          1.51123046875
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          7.98046875,
+          3.54052734375,
+          1.50830078125
+        ],
+        "elapsed": 0.998140259005595,
+        "cumulative": 1.7284870879957452
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "fallback/results/head-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "89eada12b4c7f0337662ecaa62193625f445db14d17c1c8c19e9ba2cd737fd16",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.31955851198290475,
+        "cumulative": 0.3202015229908284
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "fallback/results/head-string_4_tumbling_sum-results.json": {
+      "file_sha256": "094fdba2ba3a265570faaef09c9e071ce1d194017699022f6fc48346bc8d1442",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.20021063002059236,
+        "cumulative": 0.8634515659941826
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "fallback/results/head-composite_4_hopping_sum-results.json": {
+      "file_sha256": "022fb244f3c227d288c0cabbb40314cd8c160b11ba237f532c116089db4c6dde",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.27338238901575096,
+        "cumulative": 1.328847616998246
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "fallback/results/head-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "6c54d0f8d26d5d8a66e1cc539585651bfa7d261f5b88d272ba44eaaa29114e95",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.9416643370059319,
+        "cumulative": 2.5643252709996887
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "fallback/results/base-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "4c7400500b20c835ee2cfdeaea616c40c7ea854159cedaa8c858e90fcd9fa93a",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.3422420440183487,
+        "cumulative": 0.6628265850013122
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "fallback/results/base-string_4_tumbling_sum-results.json": {
+      "file_sha256": "e7743d495918bcba1d252980346db46839a2f76b0da0f56cd71da4b54418251d",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.19118894098210149,
+        "cumulative": 1.055051770992577
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "fallback/results/base-composite_4_hopping_sum-results.json": {
+      "file_sha256": "cc79fcae8b929fc61740e04e639cafabf670e4ca2bf56d8fe735027b8ec9b8a8",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.292969390982762,
+        "cumulative": 1.6222263220115565
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "fallback/results/base-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "6fc959650d69407bc71bf45c4702f7fe334a91cce0e3a24c7486780c60a8370f",
+      "host": {
+        "start": 1797179202.5845504,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "elapsed": 0.9231799090048298,
+        "cumulative": 3.4879674600088038
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5c02ebcfd88f7699c5cd5efee20569e9fa7f9a7a83485cfeeb07ae101c3dc351"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "fallback/results/groups-results.json": {
+      "file_sha256": "095490f8b4e7d75561502f19e41d45ec8b9dd41d3a8de3a98ebdbae457dbde89",
+      "host": {
+        "start": 1797179206.1205704,
+        "load": [
+          2.265625,
+          4.1884765625,
+          2.8212890625
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.07080078125,
+          4.0830078125,
+          2.80126953125
+        ],
+        "elapsed": 9.46733816197957,
+        "cumulative": 9.467427083000075
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "fallback": "a622c8d6e362d5ca13273995d39d749f7ebecd0e"
+      },
+      "binaries": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "fallback": "d4d5fc147e57ae92c5f1c85e9cdc73d8174e0e4feed0a4b524da1df1cbf9aa9b"
+      },
+      "warmup": [
+        {
+          "passed": true,
+          "rows": 64,
+          "finite_rows": 64,
+          "max_abs_error": 0.0
+        },
+        {
+          "passed": true,
+          "rows": 64,
+          "finite_rows": 64,
+          "max_abs_error": 0.0
+        }
+      ]
+    },
+    "revised/results/head-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "1514b7f7caf31963251280cf101005787f2c001a2ae706a1b0364ebad52fffb8",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.37452597700757906,
+        "cumulative": 0.37461762299062684
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "revised/results/head-string_4_tumbling_sum-results.json": {
+      "file_sha256": "9d042c112d45e43b67d65ab693be0c0588beffe07a138f03aa44f09e7badb2e7",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.2316408019978553,
+        "cumulative": 0.8808651150029618
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "revised/results/head-composite_4_hopping_sum-results.json": {
+      "file_sha256": "5c62c9e7e3817bb0a02c98a18ea4a861cc22b477d7cc6937ee2c943060065024",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.2159233060083352,
+        "cumulative": 1.2880189470015466
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "revised/results/head-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "b4fb63f6176b8a6dbd97dc30b4bc9f70f6723b011143bf289e33e94d503fd8c6",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.9041835739917587,
+        "cumulative": 2.3997077390085906
+      },
+      "commits": {
+        "base": "08e9e7877cdb2fdf3ccd4e311573257a052ae5ba",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "39cd1940ad8d0d8e7ca6cc2fbc1393e3b494b7fa19d923af5362cda82b760057",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "revised/results/base-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "07c3bb31b4db8f081b27b7b3f08a5ae474ed9123b6d18109b0d46acd5ad1298e",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.2736508100060746,
+        "cumulative": 0.6487819989852142
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "revised/results/base-string_4_tumbling_sum-results.json": {
+      "file_sha256": "2df8aa90a36df134a1aa1e41628e57953697144c476f7055043eb8a2d557165b",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.19004480500007048,
+        "cumulative": 1.0717212349991314
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "revised/results/base-composite_4_hopping_sum-results.json": {
+      "file_sha256": "fb6b8ae872b0265494aed39a9cdf6196880eda60c16bd86e5c171205d3b2f8ff",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.20670848901499994,
+        "cumulative": 1.4951293189951684
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "revised/results/base-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "87d79cbcbd752bc568af0c2d96116110b11ee65040cdf0dc9337d9a9ca5b67ff",
+      "host": {
+        "start": 1797179988.1372263,
+        "load": [
+          2.5947265625,
+          4.36328125,
+          3.4150390625
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "elapsed": 0.8779204639722593,
+        "cumulative": 3.27805179200368
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "5d4c468a3b217224d846ae8f01701a199c248ab94f2edb9d7e28ea1becc805c4"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "revised/results/groups-results.json": {
+      "file_sha256": "c313152f1bb343a28f220ce9aa490f16875e18383c034e9a24fbeee116fa0b9c",
+      "host": {
+        "start": 1797179991.4628983,
+        "load": [
+          2.466796875,
+          4.30712890625,
+          3.40185546875
+        ],
+        "cpus": [
+          2,
+          4,
+          6,
+          8
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          2.24072265625,
+          4.19775390625,
+          3.37548828125
+        ],
+        "elapsed": 10.468708011991112,
+        "cumulative": 10.468762373988284
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "revised": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8"
+      },
+      "binaries": {
+        "base": "2a1c5ecf97e23fa0e9f7811f72dd52e5e3fca337ddc8218e0a584bf064d416fd",
+        "revised": "976dde86c90125941ce3010ccacadc1ea1055c2240c700a5b194b1c99d02d4b9"
+      },
+      "warmup": [
+        {
+          "passed": true,
+          "rows": 64,
+          "finite_rows": 64,
+          "max_abs_error": 0.0
+        },
+        {
+          "passed": true,
+          "rows": 64,
+          "finite_rows": 64,
+          "max_abs_error": 0.0
+        }
+      ]
+    },
+    "close/results/preclose-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "9f3f5d8940fe64284a8f9e5b0438df64b34cd3e8504e2cdb32f82f7317649cc0",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "elapsed": 0.18527832001564093,
+        "cumulative": 0.1860428670188412
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "close/results/preclose-string_4_tumbling_sum-results.json": {
+      "file_sha256": "ea26984d5a6fb3f435cba5f57127e4a00a708556e7a84cb8cc6a9c3170524479",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "elapsed": 0.1714025590044912,
+        "cumulative": 0.6723223809967749
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "close/results/preclose-composite_4_hopping_sum-results.json": {
+      "file_sha256": "44cbc33b2f84b2b88dd61e532c6eb5c165ade0ba57a4c3562d944c59abefa4c1",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "elapsed": 0.19304836701485328,
+        "cumulative": 1.0441475569969043
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "close/results/preclose-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "2646e710985a185f7b0e6ce3aeff2dbcd4314914c5d1dac788eaa40a2aa69315",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "elapsed": 0.7995864090044051,
+        "cumulative": 2.0595143520040438
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "close/results/base-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "d8e60a2e6cac91dcb200416d5b4e4231101bd2b8c1811459d1620dc347fd88ea",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "elapsed": 0.31347132197697647,
+        "cumulative": 0.5005791489966214
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "close/results/base-string_4_tumbling_sum-results.json": {
+      "file_sha256": "e193152cccd057152c13f18a64b2c45264d47606b0a22876e561375c24bad30c",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "elapsed": 0.17806607301463373,
+        "cumulative": 0.8507468090101611
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "close/results/base-composite_4_hopping_sum-results.json": {
+      "file_sha256": "0407e40216a74cfb653e7f3233bead4fb7a57a50a33dc5ed475cac59ae840bb2",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "elapsed": 0.2150726260151714,
+        "cumulative": 1.259587400010787
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "close/results/base-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "7794bd2f9d9aefc27e79fc3e59bba241677c99c98fe523da29d0d1a361a808b8",
+      "host": {
+        "start": 1797180886.7642066,
+        "load": [
+          1.7724609375,
+          2.626953125,
+          3.0068359375
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          1.71044921875,
+          2.599609375,
+          2.99560546875
+        ],
+        "elapsed": 0.7978112100099679,
+        "cumulative": 2.8577037310169544
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "56d93151d256349c248a3d4e95dd823883ef3854"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "c51f9d8f870a7a00d49691dc6cc3bc9f7f7be36786e46499bfa3c7b99f15f1ae"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "settled/results/preclose-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "5eaa1e21d964e282647c993e1131a0b0a675eaaddb7e8882cdb9d3129fb5c4be",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.14670481401844881,
+        "cumulative": 0.14680207602214068
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "settled/results/preclose-string_4_tumbling_sum-results.json": {
+      "file_sha256": "92b6b71b016031e8583da9e640e4dbfab6962ec4eef5d7ac3a61b3180c281282",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.18042714698822238,
+        "cumulative": 0.4908176410244778
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "settled/results/preclose-composite_4_hopping_sum-results.json": {
+      "file_sha256": "bce7672e62ab6341f878ac91c589b500a1c9023c0e6e93601a4fe0db6de2b8af",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.186024994996842,
+        "cumulative": 0.8622748519992456
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "settled/results/preclose-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "654167d4f2ae328c34a65b3c93e788d0145a6400d636734242eb2de225d3ed31",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.8083128569996916,
+        "cumulative": 1.873171129002003
+      },
+      "commits": {
+        "base": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "124630cf289974387e1988153904b1662b2e9a56e1bb2f2878aaa6b271d6d05e",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    },
+    "settled/results/base-integer_4_tumbling_sum-results.json": {
+      "file_sha256": "75be8fa418ec2bb963585ce29ab3b562754263fb6eca7f10e99b8f2f6c2ac788",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.16285102799884044,
+        "cumulative": 0.3100282670056913
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "a083c4a93267f6669e8c2f7e901dd71de68f37655f158dc2b84801a3fecbcd11",
+          "checkpoint_bytes": 3290
+        }
+      ]
+    },
+    "settled/results/base-string_4_tumbling_sum-results.json": {
+      "file_sha256": "30babb059e7004a6c97a4349673fa4711408764c0d59621aed5878bac51c5b16",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.18470600902219303,
+        "cumulative": 0.67588043800788
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        },
+        {
+          "sha256": "80e76916cf028284f86e451edb54a3c450b08fa3a1d1e3cad07b777eda16f56e",
+          "checkpoint_sha256": "5889a5a129f98c6044ead5536ca2cb731ed9f5861d07180761b2eba70d46e0d5",
+          "checkpoint_bytes": 3346
+        }
+      ]
+    },
+    "settled/results/base-composite_4_hopping_sum-results.json": {
+      "file_sha256": "da3fe9fd79fb4eae011400ca64a06789ac41a70d451705a1a7f62d9462a12ec8",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.2018425439891871,
+        "cumulative": 1.064493764017243
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        },
+        {
+          "sha256": "d5a596106d05082f0922a8dc6167c98d469024bdcde2743fbe42d0d7f38aabf5",
+          "checkpoint_sha256": "7bde575c6fe5665007175a218367d75c9ece88c0fe08eb9cbef5448b8ddab94e",
+          "checkpoint_bytes": 3602
+        }
+      ]
+    },
+    "settled/results/base-integer_8192_tumbling_sum-results.json": {
+      "file_sha256": "1052a428298d9b91494cd78d193dcaec6b07e4ee38c6cf51c560fbab7d701a97",
+      "host": {
+        "start": 1797181089.1543071,
+        "load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "cpus": [
+          4
+        ],
+        "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+        "end_load": [
+          3.9970703125,
+          2.88232421875,
+          2.9892578125
+        ],
+        "elapsed": 0.8170772720186505,
+        "cumulative": 2.690592668019235
+      },
+      "commits": {
+        "base": "f5fddfd69b33afd0c9956d0fb43d50794aeabe56",
+        "head": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+      },
+      "binaries": {
+        "base": "588323db23decf637254d2b175020b7a30773d76f9fdf77ac002732c149bc566",
+        "head": "72dd41f4c4632b543346cf1fe8777128be6cba488340609010e0cde7e16f845e"
+      },
+      "warmup": [
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        },
+        {
+          "sha256": "a1b03bfa34281ba0ce23aee79b1d443d398952407a23d72b4938e4a6e4deac4d",
+          "checkpoint_sha256": "c04182abde204d04b018018122f141b755ff08b3b3892f8dc6f882933e2ce068",
+          "checkpoint_bytes": 414426
+        }
+      ]
+    }
+  },
+  "window_repair": {
+    "pr": "https://github.com/wegamekinglc/calc-flow/pull/895",
+    "rejected_sha": "a622c8d6e362d5ca13273995d39d749f7ebecd0e",
+    "tested_sha": "7a0b2ce6de885ddf9b0ea4e8bd3e1e1c3fab82f8",
+    "parent": "8a0c4891c07ef8739813483eba0457cd542e09be"
+  },
+  "close_repair": {
+    "pr": "https://github.com/wegamekinglc/calc-flow/pull/896",
+    "base": "4bc89d0650fe82a52e14715940415962b1d0ee97",
+    "rejected_head": "3a507d492a79898bf4a21d08d646d3c6929a4ea1",
+    "head": "b4db5efbd38f3ec33595e201215dd9986450ef7a",
+    "before_tree": "53bd7a468e9068da9c41ecb11b39e01e4e94074c",
+    "rejected_tree": "56d93151d256349c248a3d4e95dd823883ef3854",
+    "after_tree": "0283097859c2aaa1ee0ac188e510f4f8c63a6bd0"
+  },
+  "engine_archives": {
+    "engines-1000000": {
+      "artifact_id": 16675287604,
+      "digest": "sha256:c86be3be89b9139153092b3d8f220c9ea8e844bf3b1d629357e6a254af11554a"
+    },
+    "engines-10000000": {
+      "artifact_id": 16683403896,
+      "digest": "sha256:3307aa543e1acbdef387cf0024166e30c6abb371e9d2db1f019a1c80b069505f"
+    }
+  }
+}

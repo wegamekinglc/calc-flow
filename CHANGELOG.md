@@ -9,6 +9,18 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-14 — Keep ordinary window groups in one row loop and verify
+  repeated integer keys before reusing their group IDs. Clear checkpoint
+  marks together when every window opened and closed in one epoch.
+
+- 2026-12-13 — Materialize eligible window sums one chunk at a time and
+  reuse verified group slots in serial and sharded windows. Reuse dense
+  Join dimensions and checkpoint records, fuse eligible Float64 projections,
+  simplify unsigned predicates and reuse periodic rolling entity IDs.
+  Stream Arrow exports use one C stream on capsule-capable PyArrow versions.
+  Suspended Python callbacks now retain their tasks through cancellation.
+  See the [streaming benchmark report](.codex/artifacts/analysis/streaming-engine-wave2-20261213/README.md).
+
 - 2026-12-13 — Prepare the aligned `calc-flow` and portable
   `calc-flow-python` 2026.12.13 releases. Both packages add aligned
   snapshot SQL and offline checkpoint validation for operators. The Python
