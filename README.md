@@ -16,8 +16,9 @@ repository.
 
 ## Install
 
-Install the portable Python package on CPython 3.9 or newer. The examples
-target [calc-flow-python 2026.12.5](https://pypi.org/project/calc-flow-python/2026.12.5/).
+The Python quickstart below works with the portable
+[calc-flow-python 2026.12.5](https://pypi.org/project/calc-flow-python/2026.12.5/)
+package on CPython 3.9 or newer.
 
 ```bash
 uv add calc-flow-python
@@ -95,11 +96,14 @@ walks through Arrow input, a SQL stage, and named batch outputs in Jupyter.
 The runnable examples cover [SQL composition](examples/32_sql_expression_pipeline.py),
 [stateful streaming](examples/33_streaming_pipeline.py), and
 [named streaming outputs](examples/34_streaming_outputs.py).
-Use [batch Parquet](examples/batch_parquet.py) to collect rows and verify a
-published file. The [connector guides](docs/table-engine/connectors/README.md)
-list batch and stream support, service setup, and runnable examples.
-The default wheel includes the file connector. Other transports require
-native build features.
+
+For the [batch Parquet example](examples/batch_parquet.py),
+[build and install from the current checkout](docs/getting-started.md#build-and-install-from-source).
+The published `2026.12.5` wheel lacks the `cf.io` helpers used to collect
+rows and publish a file. The source build enables the file connector by
+default. See the [connector guides](docs/table-engine/connectors/README.md)
+for other native build features, service setup, and runnable examples.
+
 [Expression workflows](docs/symbolic-workflows.md) cover financial features,
 recovery, static matrices, and joins. Use explicit `Runtime`, plans, `Batch`,
 UDFs, and `PipelineBuilder` for runtime integrations and diagnostics.
@@ -109,7 +113,8 @@ The [Rust runtime reference](docs/rust-api.md) and
 extension work. The `calc-flow` crate's exports remain available to those users.
 
 For native applications, see the [Rust installation and quickstart](crates/calc-flow/README.md).
-Use the current source checkout or [calc-flow 2026.12.5 on crates.io](https://crates.io/crates/calc-flow/2026.12.5).
+The quickstart works with [calc-flow 2026.12.5 on crates.io](https://crates.io/crates/calc-flow/2026.12.5).
+Use the current source checkout for `BatchConnectorPlan`.
 The [Rust release guide](docs/rust-release.md) covers packaging, external
 consumers, and the registry dependency audit.
 

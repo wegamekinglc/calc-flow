@@ -34,11 +34,18 @@ support collection only.
 for these bindings. Use `Runtime.compile_batch_connector_project` to require
 connector bindings explicitly. In Rust, use `compile_batch_connector_project`
 with a connector registry snapshot. Compilation checks the bindings without
-opening the endpoints. In Python, `await plan.collect_async()` returns a
-dictionary mapping the physical output name to an Arrow table. To publish, use
-`await plan.write_async(operation_id)` and check the receipt with
-`await plan.verify_async(operation_id)`. See the
-[batch Parquet example](../../examples/batch_parquet.py) and
+opening the endpoints. The sink binding determines which Python methods
+you can use on the compiled plan.
+
+- **Without a sink**, `plan.collect()` or `await plan.collect_async()` returns
+  a dictionary mapping the physical output name to an Arrow table. Writing
+  and verification require a sink.
+- **With a compatible sink**, publish with `await plan.write_async(operation_id)`
+  and check the receipt with `await plan.verify_async(operation_id)`. This
+  plan rejects both collection methods.
+
+Use a [source build](../getting-started.md#build-and-install-from-source)
+for the [batch Parquet example](../../examples/batch_parquet.py). See the
 [publication rules](connectors/file.md#batch-parquet).
 
 ## Stream projects and connector bindings

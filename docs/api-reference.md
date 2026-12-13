@@ -5,12 +5,19 @@
 Python is the application API. Rust implements the internal runtime and exposes
 extension interfaces.
 
-The `2026.12.5` releases match the APIs documented here. See
+This reference describes the current checkout. Published package versions can lag
+the checkout. Even though the releases and this checkout both report
+`2026.12.5`, the following APIs require a source build.
+
+- In Python, [build from source](getting-started.md#build-and-install-from-source)
+  for `cf.io`, `BatchConnectorPlan`, and `Program.start_stream_async`.
+- In Rust, use the [current workspace](../crates/calc-flow/README.md#use-the-current-source-checkout)
+  for `BatchConnectorPlan`, `compile_batch_connector_project`, and
+  `validate_batch_connector_project`.
+
+For the published packages below, see
 [Python installation](getting-started.md#install-published-packages) and
 [Rust installation](../crates/calc-flow/README.md#install).
-Published package versions can lag a newer checkout. Use the
-[source installation](getting-started.md#build-and-install-from-source) for
-unreleased APIs.
 
 | Surface    | Package or path                | Purpose                                    |
 |------------|--------------------------------|--------------------------------------------|
@@ -403,8 +410,9 @@ Project v3 carries an explicit batch or stream runtime. In Python,
 `Runtime.compile_batch_project(project_json)` returns a `BatchExecutionPlan`
 for a graph alone or a `BatchConnectorPlan` for a
 [finite connector project](table-engine/projects.md#batch-projects-and-connector-bindings).
-The latter supports `collect`, `collect_async`, and, with a compatible sink,
-`write_async` and `verify_async`.
+Collection with `collect()` or `collect_async()` requires a connector plan
+without a sink. Both `write_async(operation_id)` and `verify_async(operation_id)`
+require a plan with a compatible sink.
 
 Stream documents bind
 graph endpoints to exact connector and format identities, refer to named
