@@ -525,7 +525,7 @@ pipeline over session edges after each input event. Logical task reservations
 identify morsel workers and failure origins, and sink emission provides
 backpressure through a bounded edge. Pipeline completion releases the reservations.
 
-A managed checkpoint job can use one operator driver for three to eight prepared
+A managed checkpoint job can use one operator driver for two to eight prepared
 computed Expression nodes with exact connecting schemas. This path requires one
 Tokio worker, one source advertising at most 64 rows per batch, a Generated
 watermark policy with a zero emission interval, and one ordinary sink. The driver

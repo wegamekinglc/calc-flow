@@ -181,7 +181,7 @@ dashes span the full column width, including cell spaces.
   per-output delivery proof, and deterministic metrics. Admitted single-source
   Rolling, Expression, and native array-sequence chains run inline in the source
   task without checkpoint or restore, retaining logical task identities and
-  bounded sink backpressure. Eligible managed jobs can drive three to eight
+  bounded sink backpressure. Eligible managed jobs can drive two to eight
   prepared computed Expression nodes in one operator task with the original
   logical checkpoint participants. This path requires one Tokio worker, a source
   declaring at most 64 rows per batch, Generated watermarks with zero emission
