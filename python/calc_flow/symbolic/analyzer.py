@@ -2268,7 +2268,7 @@ class _Analyzer:
         return ColumnFacts(
             data_type,
             left.nullable or right.nullable,
-            left.lineage,
+            self._running_anchor(pair),
             left.state | right.state,
         )
 
@@ -2280,7 +2280,7 @@ class _Analyzer:
         return ColumnFacts(
             "bool",
             left.nullable or right.nullable,
-            left.lineage,
+            self._running_anchor(pair),
             left.state | right.state,
         )
 
@@ -2299,7 +2299,7 @@ class _Analyzer:
         return ColumnFacts(
             "bool",
             left.nullable or right.nullable,
-            left.lineage,
+            self._running_anchor(pair),
             left.state | right.state,
         )
 
