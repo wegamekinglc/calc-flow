@@ -825,6 +825,12 @@ input. Exiting the async context settles the owned runner, including after an
 early break. The results use the ordinary in-process Arrow sink and are
 intended for live consumption.
 
+While a Python source or sink callback is suspended, the runtime keeps its
+task alive. A callback that stores a strong reference to its own
+`StreamingJob` can keep the job running after the caller drops its reference.
+Use `weakref.ref(job)` for observation or explicitly await `job.cancel_async()`
+before releasing an owned job.
+
 For external publication, bind a native sink to every logical output.
 `Program.start_stream_async` takes a program with connector table inputs
 and returns an owned managed `StreamingJob`. Inspect the job's delivery
