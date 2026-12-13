@@ -116,6 +116,71 @@ def test_repeated_table_export_owns_chunks_nulls_and_exact_metadata() -> None:
         assert _data_buffer_addresses(result) == addresses
 
 
+@pytest.mark.skipif(
+    not hasattr(pa.Table, "__arrow_c_stream__"), reason="requires Arrow capsules"
+)
+def test_table_export_passes_one_stream_directly_to_arrow(monkeypatch) -> None:
+    schema = pa.schema(
+        [pa.field("value", pa.int64(), metadata={b"unit": b"tick"})],
+        metadata={b"owner": b"caller"},
+    )
+    table = pa.Table.from_arrays([pa.array([0, 3, None, 5, 6])], schema=schema).slice(
+        1, 3
+    )
+    batch = Batch.from_pyarrow(table)
+    original = pa.table
+
+    def read_stream(stream):
+        # A Python reader here would export a second C stream inside pa.table.
+        assert not isinstance(stream, pa.RecordBatchReader)
+        result = original(stream)
+        with pytest.raises(ValueError, match="already consumed"):
+            stream.__arrow_c_stream__()
+        return result
+
+    def first_value_address(value: pa.Table) -> int:
+        # Import can rebase a slice and realign the null bitmap.
+        chunk = value.column(0).chunk(0)
+        return chunk.buffers()[1].address + chunk.offset * 8
+
+    monkeypatch.setattr(pa, "table", read_stream)
+    for _ in range(2):
+        result = batch.to_pyarrow()
+        assert result.equals(table, check_metadata=True)
+        assert first_value_address(result) == first_value_address(table)
+
+
+@pytest.mark.skipif(
+    not hasattr(pa.Table, "__arrow_c_stream__"), reason="requires Arrow capsules"
+)
+@pytest.mark.parametrize("take_capsule", [False, True])
+def test_rejected_table_export_releases_stream_buffers(
+    monkeypatch, take_capsule: bool
+) -> None:
+    class Owner(bytearray):
+        pass
+
+    def reject(stream):
+        if take_capsule:
+            stream.__arrow_c_stream__()
+        raise RuntimeError("reject output")
+
+    owner = Owner(range(8))
+    reference = weakref.ref(owner)
+    column = pa.Array.from_buffers(pa.uint8(), 8, [None, pa.py_buffer(owner)])
+    batch = Batch.from_pyarrow(pa.table({"value": column}))
+    del column, owner
+    assert reference() is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(pa, "table", reject)
+        with pytest.raises(RuntimeError, match="reject output"):
+            batch.to_pyarrow()
+    assert batch.to_pyarrow()["value"].to_pylist() == list(range(8))
+    del batch
+    gc.collect()
+    assert reference() is None
+
+
 def test_table_export_uses_current_arrow_constructor(monkeypatch) -> None:
     batch = Batch.from_pyarrow(pa.table({"value": [1]}))
     assert batch.to_pyarrow().num_rows == 1
