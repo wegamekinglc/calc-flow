@@ -22,14 +22,31 @@ use crate::{
 
 use super::memory_scan;
 
+mod scale;
+use scale::ScaledProjection;
+
 pub(crate) struct CompiledExpression {
     steps: Vec<Step>,
     schema: SchemaRef,
 }
 
+enum Projection {
+    General(Projector),
+    Scaled(ScaledProjection),
+}
+
+impl Projection {
+    fn project_batch(&self, record: &RecordBatch) -> datafusion::common::Result<RecordBatch> {
+        match self {
+            Self::General(projector) => projector.project_batch(record),
+            Self::Scaled(scaled) => scaled.project(record),
+        }
+    }
+}
+
 enum Step {
     Columns(Vec<usize>),
-    Project(Projector),
+    Project(Projection),
     Filter(Filter),
 }
 
@@ -204,7 +221,14 @@ fn compile_step(plan: &dyn ExecutionPlan, input: &dyn ExecutionPlan) -> Option<S
             .projection_expr()
             .make_projector(&input.schema())
             .ok()?;
-        return (projector.output_schema() == &plan.schema()).then_some(Step::Project(projector));
+        if projector.output_schema() != &plan.schema() {
+            return None;
+        }
+        let projection = match ScaledProjection::try_new(&projector, &input.schema()) {
+            Some(scaled) => Projection::Scaled(scaled),
+            None => Projection::General(projector),
+        };
+        return Some(Step::Project(projection));
     }
     let filter = plan.downcast_ref::<FilterExec>()?;
     Some(Step::Filter(Filter {
@@ -397,4 +421,34 @@ pub(crate) async fn check_arrow_error_envelope(context: &StreamOperatorContext<'
         actual.to_string(),
         datafusion_error(Some("compiled"), expected).to_string()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DataFusionConfig, DataFusionRuntime, expression::parse_select_query};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+    #[tokio::test]
+    async fn stream_fast_path_computes_float_scale_and_offset_in_one_pass() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("price", DataType::Float64, true),
+            Field::new("sequence", DataType::UInt64, false),
+        ]));
+        let query =
+            parse_select_query("SELECT sequence, price * 2.0 + 1.0 AS value FROM input").unwrap();
+        let program = runtime
+            .compile_stream_expression(&query, schema, "quotes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            program
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Project(Projection::Scaled(_)))),
+            "two Float64 kernels materialize an intermediate price array"
+        );
+    }
 }
