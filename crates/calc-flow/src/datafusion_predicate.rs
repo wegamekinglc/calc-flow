@@ -93,7 +93,23 @@ fn unsigned_modulo(expression: &Expr, schema: &DFSchema) -> Option<Expr> {
     if divisor == 0 {
         return None;
     }
-    let Expr::Cast(cast) = modulo.left.as_ref() else {
+    let column = unsigned_column(&modulo.left, schema)?;
+    // On the complete unsigned domain, x % 2^k equals the low k bits.
+    // Both operations propagate nulls, including a zero mask for divisor 1.
+    let (operator, operand) = if divisor.is_power_of_two() {
+        (Operator::BitwiseAnd, divisor - 1)
+    } else {
+        (Operator::Modulo, divisor)
+    };
+    Some(Expr::BinaryExpr(BinaryExpr::new(
+        column,
+        operator,
+        Box::new(unsigned_literal(operand)),
+    )))
+}
+
+fn unsigned_column(expression: &Expr, schema: &DFSchema) -> Option<Box<Expr>> {
+    let Expr::Cast(cast) = expression else {
         return None;
     };
     if cast.field.data_type() != &DataType::Decimal128(20, 0)
@@ -102,11 +118,7 @@ fn unsigned_modulo(expression: &Expr, schema: &DFSchema) -> Option<Expr> {
     {
         return None;
     }
-    Some(Expr::BinaryExpr(BinaryExpr::new(
-        cast.expr.clone(),
-        Operator::Modulo,
-        Box::new(unsigned_literal(divisor)),
-    )))
+    Some(cast.expr.clone())
 }
 
 fn decimal_integer(expression: &Expr) -> Option<u64> {
@@ -163,6 +175,24 @@ mod tests {
         let record =
             RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(values))]).unwrap();
         Batch::table(vec![record], BatchMetadata::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stream_fast_path_uses_a_mask_for_unsigned_power_of_two_remainders() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        runtime
+            .sql(
+                "SELECT sequence FROM input WHERE sequence % 8 = 3",
+                &BTreeMap::from([("input".into(), unsigned_input())]),
+                None,
+            )
+            .await
+            .unwrap();
+        let plan = &runtime.metrics()[0].physical_plan;
+        assert!(
+            plan.contains("& 7") && !plan.contains('%'),
+            "still evaluates unsigned division: {plan}"
+        );
     }
 
     #[tokio::test]
