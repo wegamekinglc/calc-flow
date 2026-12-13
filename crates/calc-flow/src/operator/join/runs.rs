@@ -447,6 +447,18 @@ impl Run {
         (EventTime::from_micros(self.times[row]), self.row_ids[row])
     }
 
+    fn covers_left_times(&self, times: &[EventTime], bounds: JoinTimeBounds) -> bool {
+        // The right run's order is chronological, independent of group order.
+        let (Some(&first), Some(&last)) = (self.order.first(), self.order.last()) else {
+            return false;
+        };
+        let earliest = EventTime::from_micros(self.times[first]);
+        let latest = EventTime::from_micros(self.times[last]);
+        let start = super::native_lookup::time_range(bounds, false, latest).0;
+        let end = super::native_lookup::time_range(bounds, false, earliest).1;
+        times.iter().all(|time| (start..=end).contains(time))
+    }
+
     fn entries(&self) -> impl Iterator<Item = LocatorEntry> + '_ {
         self.order.iter().map(|&row| LocatorEntry {
             time: EventTime::from_micros(self.times[row]),
@@ -927,16 +939,7 @@ impl Probe {
         {
             return None;
         }
-        // The right run's order is chronological, independent of group order.
-        let earliest = EventTime::from_micros(run.times[*run.order.first()?]);
-        let latest = EventTime::from_micros(run.times[*run.order.last()?]);
-        let start = super::native_lookup::time_range(bounds, false, latest).0;
-        let end = super::native_lookup::time_range(bounds, false, earliest).1;
-        if incoming
-            .times
-            .iter()
-            .any(|&time| time < start || time > end)
-        {
+        if !run.covers_left_times(&incoming.times, bounds) {
             return None;
         }
         let count = incoming.len();
