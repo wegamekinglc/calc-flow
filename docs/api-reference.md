@@ -6,18 +6,11 @@ Python is the application API. Rust implements the internal runtime and exposes
 extension interfaces.
 
 This reference describes the current checkout. Published package versions can lag
-the checkout. Even though the releases and this checkout both report
-`2026.12.5`, the following APIs require a source build.
-
-- In Python, [build from source](getting-started.md#build-and-install-from-source)
-  for `cf.io`, `BatchConnectorPlan`, `Program.start_stream_async`,
-  `ArrayExpr.session`, and `cf.aligned_snapshot_sql`.
-- In Rust, use the [current workspace](../crates/calc-flow/README.md#use-the-current-source-checkout)
-  for `BatchConnectorPlan`, `compile_batch_connector_project`,
-  `validate_batch_connector_project`, and `SnapshotSqlOperator::new_aligned`.
-- Both languages require the current source for
-  [Window key sharding](table-engine/streaming-guide.md#opt-in-to-window-key-sharding)
-  and [offline operator validation](table-engine/streaming-guide.md#rehearse-a-checkpoint-upgrade).
+the checkout. The portable Python wheel includes the file connector.
+For service connectors, [build from source](getting-started.md#build-and-install-from-source)
+with the [corresponding features](table-engine/connectors/README.md).
+Rust transport implementations live in the separate
+[`calc-flow-connectors` workspace crate](../crates/calc-flow-connectors/README.md).
 
 For the published packages below, see
 [Python installation](getting-started.md#install-published-packages) and
@@ -25,8 +18,8 @@ For the published packages below, see
 
 | Surface    | Package or path                | Purpose                                    |
 |------------|--------------------------------|--------------------------------------------|
-| Python API | `calc-flow-python==2026.12.5`  | Expressions, Arrow execution, integrations |
-| Rust core  | `calc-flow = "2026.12.5"`      | Internal runtime and extension contracts   |
+| Python API | `calc-flow-python==2026.12.13` | Expressions, Arrow execution, integrations |
+| Rust core  | `calc-flow = "2026.12.13"`     | Internal runtime and extension contracts   |
 
 For examples and lifecycle detail, see the [executable example guide](examples.md),
 [Rust runtime reference](rust-api.md), [Python API](python-api.md), and
@@ -609,7 +602,7 @@ finished, closed, or busy session.
 
 ## Version and compatibility
 
-The Rust crate and Python binding are versioned `2026.12.5` in this checkout.
+The Rust crate and Python binding are versioned `2026.12.13` in this checkout.
 Project format version `3` governs serialized projects. Managed runner and
 durable session checkpoints use manifest version `4` with `job_kind="runner"`
 or `job_kind="session"`.

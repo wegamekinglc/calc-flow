@@ -10,15 +10,12 @@ This reference covers options and lifecycle contracts shared by the
 The `calc-flow-python` and explicitly installed `calc-flow-python-v3`
 distributions expose the same Python expressions and Arrow execution over the
 internal Rust runtime through PyO3. CPython 3.9 or newer is required. This page
-describes version `2026.12.5` in the current checkout. To follow this guide,
+describes version `2026.12.13` in the current checkout. To follow this guide,
 use a source build when the published package has a different version.
 
-The [portable release](https://pypi.org/project/calc-flow-python/2026.12.5/)
-reports the same version as this checkout. For `cf.io`, `BatchConnectorPlan`,
-`Program.start_stream_async`, `ArrayExpr.session`, `cf.aligned_snapshot_sql`,
-[Window key sharding](table-engine/streaming-guide.md#opt-in-to-window-key-sharding), and
-[offline runner checks](table-engine/streaming-guide.md#rehearse-a-checkpoint-upgrade),
-[build and install from the current checkout](getting-started.md#build-and-install-from-source).
+The [portable release](https://pypi.org/project/calc-flow-python/2026.12.13/)
+includes the file connector for `cf.io` and `BatchConnectorPlan`. For
+service connectors, [build a wheel with the required features](table-engine/connectors/README.md#prepare-the-python-environment).
 
 On this page:
 

@@ -17,7 +17,7 @@ repository.
 ## Install
 
 The Python quickstart below works with the portable
-[calc-flow-python 2026.12.5](https://pypi.org/project/calc-flow-python/2026.12.5/)
+[calc-flow-python 2026.12.13](https://pypi.org/project/calc-flow-python/2026.12.13/)
 package on CPython 3.9 or newer.
 
 ```bash
@@ -97,11 +97,10 @@ The runnable examples cover [SQL composition](examples/32_sql_expression_pipelin
 [stateful streaming](examples/33_streaming_pipeline.py), and
 [named streaming outputs](examples/34_streaming_outputs.py).
 
-For the [batch Parquet example](examples/batch_parquet.py),
-[build and install from the current checkout](docs/getting-started.md#build-and-install-from-source).
-The published `2026.12.5` wheel lacks the `cf.io` helpers used to collect
-rows and publish a file. The source build enables the file connector by
-default. See the [connector guides](docs/table-engine/connectors/README.md)
+The portable wheel includes the file connector. The
+[batch Parquet example](examples/batch_parquet.py) uses `cf.io` to collect
+rows, publish a file, and verify the write. See the
+[connector guides](docs/table-engine/connectors/README.md)
 for other native build features, service setup, and runnable examples.
 
 [Expression workflows](docs/symbolic-workflows.md) cover financial features,
@@ -113,8 +112,7 @@ The [Rust runtime reference](docs/rust-api.md) and
 extension work. The `calc-flow` crate's exports remain available to those users.
 
 For native applications, see the [Rust installation and quickstart](crates/calc-flow/README.md).
-The quickstart works with [calc-flow 2026.12.5 on crates.io](https://crates.io/crates/calc-flow/2026.12.5).
-Use the current source checkout for `BatchConnectorPlan`.
+The quickstart works with [calc-flow 2026.12.13 on crates.io](https://crates.io/crates/calc-flow/2026.12.13).
 The [Rust release guide](docs/rust-release.md) covers packaging, external
 consumers, and the registry dependency audit.
 

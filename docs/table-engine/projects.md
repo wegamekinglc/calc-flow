@@ -44,9 +44,9 @@ you can use on the compiled plan.
   and check the receipt with `await plan.verify_async(operation_id)`. This
   plan rejects both collection methods.
 
-Use a [source build](../getting-started.md#build-and-install-from-source)
-for the [batch Parquet example](../../examples/batch_parquet.py). See the
-[publication rules](connectors/file.md#batch-parquet).
+The [batch Parquet example](../../examples/batch_parquet.py) uses the file
+connector included in the [portable wheel](../getting-started.md#install-published-packages).
+See the [publication rules](connectors/file.md#batch-parquet).
 
 ## Stream projects and connector bindings
 

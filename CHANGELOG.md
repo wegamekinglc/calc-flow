@@ -9,6 +9,13 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-13 — Prepare the aligned `calc-flow` and portable
+  `calc-flow-python` 2026.12.13 releases. Both packages add aligned
+  snapshot SQL and offline checkpoint validation for operators. The Python
+  wheel adds native array sessions and `cf.io` bindings for local files in
+  batch and streaming projects. Python now preserves column lineage when a
+  binary expression starts with a literal.
+
 - 2026-12-12 — Gather eligible stream Join outputs one chunk at a time,
   allow Boolean payloads on typed indicator paths and run two eligible
   computed Expression stages in one managed task. Reuse periodic window
