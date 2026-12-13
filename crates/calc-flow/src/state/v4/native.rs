@@ -5,12 +5,17 @@ use super::{
 use crate::state::manifest::OperatorIngressManifestEntry;
 use crate::state::table::v4::{LogicalRange, MAX_INDEX_BYTES, PageEntry, PartitionIndex, V4PageId};
 use crate::{EventTime, JsonMap, OperatorStateSnapshot, StateSegment};
-use datafusion::arrow::{array::Array, datatypes::Metadata, record_batch::RecordBatch};
+use datafusion::arrow::{
+    array::{Array, ArrayRef},
+    datatypes::{Field, Metadata},
+    record_batch::RecordBatch,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    mem::{size_of, size_of_val},
+    mem::size_of,
+    sync::Arc,
 };
 
 pub(super) const METADATA_COLUMN: &str = "__cf_operator_metadata";
@@ -146,7 +151,7 @@ impl NativeCapture {
                         .pages
                         .changes()
                         .iter()
-                        .any(|change| !columns.insert(change.column().to_owned()))
+                        .any(|change| !columns.insert(change.column()))
             })
         {
             return Err(mismatch(
@@ -236,21 +241,13 @@ impl NativePage {
         generation: u64,
         range: std::ops::Range<u64>,
     ) -> Self {
-        let schema = record.schema();
         Self {
             column: column.into(),
             kind: "arrow",
             generation,
             range,
-            payload: ObjectPayload::Arrow(super::ArrowPayload {
-                fields: schema
-                    .fields()
-                    .iter()
-                    .map(|field| field.as_ref().clone())
-                    .collect(),
-                columns: record.columns().to_vec(),
-                metadata: schema.metadata().clone(),
-            }),
+            // The page cache and checkpoint lineage share the immutable batch.
+            payload: ObjectPayload::ArrowRecord(Arc::new(record.clone())),
         }
     }
 
@@ -277,7 +274,21 @@ impl NativePage {
             ObjectPayload::Json(payload) => {
                 add_charge(bytes, crate::canonical_json(payload)?.len())
             }
-            ObjectPayload::Arrow(payload) => arrow_reservation_bytes(payload, bytes),
+            ObjectPayload::Arrow(payload) => arrow_reservation_bytes(
+                payload.fields.iter(),
+                &payload.columns,
+                &payload.metadata,
+                bytes,
+            ),
+            ObjectPayload::ArrowRecord(record) => {
+                let schema = record.schema_ref();
+                arrow_reservation_bytes(
+                    schema.fields().iter().map(AsRef::as_ref),
+                    record.columns(),
+                    schema.metadata(),
+                    bytes,
+                )
+            }
         }
     }
 }
@@ -792,16 +803,22 @@ fn add_charge(total: u64, value: usize) -> Result<u64> {
         .ok_or_else(|| mismatch("native capture reservation overflow".into()))
 }
 
-fn arrow_reservation_bytes(payload: &super::ArrowPayload, mut bytes: u64) -> Result<u64> {
-    bytes = add_charge(bytes, size_of_val(payload.fields.as_slice()))?;
-    for field in &payload.fields {
+fn arrow_reservation_bytes<'a>(
+    fields: impl Iterator<Item = &'a Field>,
+    columns: &[ArrayRef],
+    metadata: &Metadata,
+    mut bytes: u64,
+) -> Result<u64> {
+    // Charge the full field size per page even when the schema is shared.
+    for field in fields {
+        bytes = add_charge(bytes, size_of::<Field>())?;
         bytes = add_charge(bytes, field.name().len())?;
         bytes = map_reservation_bytes(field.metadata(), bytes)?;
     }
-    for column in &payload.columns {
+    for column in columns {
         bytes = add_charge(bytes, column.get_array_memory_size())?;
     }
-    map_reservation_bytes(&payload.metadata, bytes)
+    map_reservation_bytes(metadata, bytes)
 }
 
 fn map_reservation_bytes(values: &Metadata, mut bytes: u64) -> Result<u64> {
@@ -853,6 +870,42 @@ mod tests {
         manifest.operators = BTreeMap::from([("join".to_owned(), operator)]);
         manifest.manifest_fingerprint = manifest_fingerprint(&manifest).unwrap();
         manifest
+    }
+
+    #[test]
+    fn native_arrow_page_keeps_encoded_bytes_and_reservation() {
+        use crate::state::v4::{ArrowPayload, ObjectPayload, object::payload_bytes};
+        use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
+
+        let field = Field::new("ordinal", DataType::Int64, true)
+            .with_metadata(Metadata::new().with("role", "row"));
+        let schema = Schema::new(vec![field]).with_metadata(Metadata::new().with("owner", "join"));
+        let record = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int64Array::from(vec![Some(5), None, Some(7)]))],
+        )
+        .unwrap()
+        .slice(1, 2);
+        let page = NativePage::arrow("index", &record, 1, 0..2);
+        let mut copied = page.clone();
+        let schema = record.schema_ref();
+        copied.payload = ObjectPayload::Arrow(ArrowPayload {
+            fields: schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect(),
+            columns: record.columns().to_vec(),
+            metadata: schema.metadata().clone(),
+        });
+        assert_eq!(
+            page.reservation_bytes().unwrap(),
+            copied.reservation_bytes().unwrap()
+        );
+        assert_eq!(
+            payload_bytes(&page.payload).unwrap(),
+            payload_bytes(&copied.payload).unwrap()
+        );
     }
 
     #[test]
