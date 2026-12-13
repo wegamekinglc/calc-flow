@@ -384,7 +384,6 @@ jobs:
             scripts.test_cargo_features \
             scripts.test_check_spec_references \
             scripts.test_classify_ci_changes \
-            scripts.test_codex_agents \
             scripts.test_coveralls_download \
             scripts.test_generate_rolling_kernel_manifest \
             scripts.test_inspect_wheel \

@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-12 — Gather eligible stream Join outputs one chunk at a time,
+  allow Boolean payloads on typed indicator paths and run two eligible
+  computed Expression stages in one managed task. Reuse periodic window
+  groups, batch ASOF retirement by run and reuse ordered SQL checkpoint
+  slots. See [operator tasks](docs/table-engine/runtime-envelope.md#operator-tasks-and-barrier-alignment).
+
 - 2026-12-12: Preserve atomic PostgreSQL CDC cuts in project runners, verify
   transactional Parquet part digests, and recover exact S3 object keys.
   MySQL CDC now supports auto-increment keys, bounds replication reads,
