@@ -43,6 +43,7 @@ const ROW_COLUMN_BYTES: usize =
 thread_local! {
     pub(super) static IDENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GLOBAL_LOCATOR_COPY_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BUCKET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MERGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -446,6 +447,18 @@ impl Run {
         (EventTime::from_micros(self.times[row]), self.row_ids[row])
     }
 
+    fn covers_left_times(&self, times: &[EventTime], bounds: JoinTimeBounds) -> bool {
+        // The right run's order is chronological, independent of group order.
+        let (Some(&first), Some(&last)) = (self.order.first(), self.order.last()) else {
+            return false;
+        };
+        let earliest = EventTime::from_micros(self.times[first]);
+        let latest = EventTime::from_micros(self.times[last]);
+        let start = super::native_lookup::time_range(bounds, false, latest).0;
+        let end = super::native_lookup::time_range(bounds, false, earliest).1;
+        times.iter().all(|time| (start..=end).contains(time))
+    }
+
     fn entries(&self) -> impl Iterator<Item = LocatorEntry> + '_ {
         self.order.iter().map(|&row| LocatorEntry {
             time: EventTime::from_micros(self.times[row]),
@@ -682,6 +695,8 @@ impl<'a> BucketLookup<'a> {
     }
 
     fn get(&self, group: GroupId) -> Option<&'a Bucket> {
+        #[cfg(test)]
+        BUCKET_READS.set(BUCKET_READS.get() + 1);
         if self.dense.is_empty() {
             self.buckets.get(&group)
         } else {
@@ -899,9 +914,46 @@ impl ProbeCursors {
 struct Probe {
     spans: Vec<ProbeSpan>,
     count: usize,
+    dimension: Option<RunId>,
 }
 
 impl Probe {
+    /// A single live right run in group-ID order can serve as a direct lookup
+    /// table when every left row lies in the intersection of its time windows.
+    fn dense_dimension(right: &Side, incoming: &Incoming, bounds: JoinTimeBounds) -> Option<Self> {
+        if right.runs.len() != 1 || right.rows > incoming.len() {
+            return None;
+        }
+        let (&id, live) = right.runs.first_key_value()?;
+        let run = &live.run;
+        if live.head != 0
+            || run
+                .groups
+                .iter()
+                .enumerate()
+                .any(|(row, group)| group.index() != row)
+            || incoming
+                .groups
+                .iter()
+                .any(|group| group.index() >= run.len())
+        {
+            return None;
+        }
+        if !run.covers_left_times(&incoming.times, bounds) {
+            return None;
+        }
+        let count = incoming.len();
+        Some(Self {
+            spans: vec![ProbeSpan {
+                first: 0,
+                positions: 0..u16::try_from(count).expect("input fits a Join morsel"),
+                window: 0..1,
+            }],
+            count,
+            dimension: Some(id),
+        })
+    }
+
     fn push(&mut self, position: usize, window: std::ops::Range<usize>) -> Result<()> {
         let first = self.count;
         self.count = self
@@ -1697,6 +1749,12 @@ impl RunState {
         if opposite.buckets.is_empty() {
             return self.check_match_limit(matches.count).map(|()| probe);
         }
+        if !EXISTENCE
+            && incoming_side == JoinSide::Left
+            && let Some(dense) = Probe::dense_dimension(opposite, incoming, self.bounds)
+        {
+            return self.finish_probe(matches, dense);
+        }
         let buckets = BucketLookup::new(&opposite.buckets, incoming.len());
         let mut cursors = ProbeCursors::default();
         let room = usize::try_from(self.limits.max_matches_per_input_batch())
@@ -1730,6 +1788,10 @@ impl RunState {
                 break;
             }
         }
+        self.finish_probe(matches, probe)
+    }
+
+    fn finish_probe(&mut self, matches: &mut InputMatches, probe: Probe) -> Result<Probe> {
         matches.count = matches
             .count
             .checked_add(probe.count)

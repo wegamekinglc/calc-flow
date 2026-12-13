@@ -18,7 +18,7 @@ fn input(record: RecordBatch) -> Batch {
 
 #[tokio::test]
 async fn test_static_product_owns_delivered_sequences_without_operand_gathers() {
-    use crate::operator::join::output_gather::COORDINATE_READS;
+    use crate::operator::join::{output_gather::COORDINATE_READS, runs::BUCKET_READS};
 
     let (left, right) = large_static_inputs(70, 4);
     let left = left.slice(2, 64);
@@ -36,6 +36,7 @@ async fn test_static_product_owns_delivered_sequences_without_operand_gathers() 
         .await
         .unwrap();
     COORDINATE_READS.set(0);
+    BUCKET_READS.set(0);
     reset_join_work();
     operator
         .process_data("left", input(left), &context, &mut collector)
@@ -62,6 +63,59 @@ async fn test_static_product_owns_delivered_sequences_without_operand_gathers() 
         );
     }
     assert_eq!((reads, takes), (0, 0));
+    assert_eq!(
+        BUCKET_READS.get(),
+        0,
+        "dense dimension needs no per-row lookups"
+    );
+}
+
+#[tokio::test]
+async fn test_static_products_require_covered_times_and_matching_keys() {
+    use crate::operator::join::runs::BUCKET_READS;
+
+    let (left, right) = large_static_inputs(2, 2);
+    let mut columns = right.columns().to_vec();
+    columns[1] = Arc::new(Float64Array::from(vec![3.0, 5.0]));
+    columns[3] = Arc::new(TimestampMicrosecondArray::from(vec![1, 0]).with_timezone("UTC"));
+    let right = RecordBatch::try_new(right.schema(), columns).unwrap();
+    let job = job();
+    let context = hot_context(&job);
+    // Right rows, in group ID order, cover [1, 300000001] and [0, 300000000].
+    for (keys, times, expected, dense) in [
+        (
+            ["S001", "S000"],
+            [300_000_000, 1],
+            vec![(0, 10.0), (1, 6.0)],
+            true,
+        ),
+        (["S000", "S001"], [0, 300_000_001], vec![], false),
+        (
+            ["S001", "S000"],
+            [0, 300_000_001],
+            vec![(0, 10.0), (1, 6.0)],
+            false,
+        ),
+        (["S002", "S000"], [1, 2], vec![(1, 6.0)], false),
+    ] {
+        let mut operator = static_operator(true);
+        let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+        operator
+            .process_data("right", input(right.clone()), &context, &mut output)
+            .await
+            .unwrap();
+        let mut columns = left.columns().to_vec();
+        columns[0] = Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC"));
+        columns[2] = Arc::new(StringArray::from(keys.to_vec()));
+        let batch = input(RecordBatch::try_new(left.schema(), columns).unwrap());
+        BUCKET_READS.set(0);
+        operator
+            .process_data("left", batch, &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(static_pairs(&output.drain("output"), true), expected);
+        assert_eq!(BUCKET_READS.get() == 0, dense, "{keys:?} {times:?}");
+    }
 }
 
 #[test]
