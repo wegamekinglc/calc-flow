@@ -184,6 +184,12 @@ needs an explicit runner, replayable sources and a stable state root; ordinary
 iterables have no replay. See [snapshot SQL](table-engine/streaming-guide.md#complete-replacement-snapshot-sql)
 and the [native account valuation example](table-engine/streaming-guide.md#account-market-values).
 
+When aliases must agree on an application version, use
+[`cf.aligned_snapshot_sql`](table-engine/streaming-guide.md#version-aligned-snapshot-sql).
+Each direct, lossless source must support exact replay and label each complete
+relation with a strictly increasing `cut_id`. The query runs once every alias
+has supplied that version.
+
 Recursive CTEs and the `generate_series` and `range` table generators are
 rejected. Each DataFusion runtime accounts for its own memory reservations without
 an implicit byte limit. SQL result collection stops above 100 million rows or

@@ -81,19 +81,17 @@ authority. Respect client lifecycle limits; do not abandon run-owned background 
 | `CHANGELOG.md`                | cf-doc-writer   | existing dated log of fundamental changes                      |
 | `.claude/rules/`              | (existing)      | normative coding/test conventions                              |
 
-Filenames share a single kebab-case slug derived from the request, so work traces through
-`.codex/artifacts/specs/tumbling-window.md` →
-`.codex/artifacts/api-notes/tumbling-window.md` →
-`.codex/artifacts/critiques/tumbling-window.md` end-to-end.
+Use one kebab-case slug for a work item's specification, API note, and
+critique. Each author writes only the assigned artifact.
 
 ## How to Invoke the Team
 
 - **End-to-end on a GitHub issue.** "Use `cf-orchestrator` to handle issue #12." The
   orchestrator analyzes the issue, plans the route, and delegates to teammates.
-- **A single specialist.** Address the role directly: "Use `cf-spec-writer` to spec the
-  tumbling-window operator described in issue #12."
+- **A single specialist.** "Use `cf-spec-writer` to specify the requested
+  head operator."
 - **Adversarial review of an existing plan.** "Use `cf-critic` on the spec at
-  `.codex/artifacts/specs/tumbling-window.md`."
+  `.codex/artifacts/specs/head-operator.md`."
 - **Out-of-band sweep.** "Use `cf-performancer` to check the branch for benchmark
   regressions" or "Use `cf-simplifier` on the diff before I merge."
 
@@ -113,16 +111,10 @@ Filenames share a single kebab-case slug derived from the request, so work trace
 
 ## Team Working Agreements
 
-Worktree isolation applies to agents that change files in the repository
-(`cf-implementer`, `cf-tester`, `cf-doc-writer`, `cf-performancer` when it adds a benchmark,
-and `cf-simplifier` when the user has opted into apply mode). A read-only review
-does not itself require a new worktree.
-
-- **Worktree isolation.** Enter an isolated git worktree (`EnterWorktree`) before creating
-  or editing any file. All edits, builds, iteration, and any explicitly requested
-  commit/PR happen inside it, keeping the main working tree clean. The planning agents
-  (spec writer, API designer, critic) write only into the shared `.codex/artifacts/`
-  directories (created on demand) and do not need a worktree.
+- **Worktree isolation.** Specialists who change repository files use an
+  isolated git worktree. Use `EnterWorktree` when available or follow the
+  repository's isolated-worktree practice. A read-only review needs no new
+  worktree.
 - **Test-driven development (TDD).** The implementer works strictly red → green → refactor:
   write a failing test for the next behavior, confirm it fails for the right reason, write
   the minimum code to pass, then refactor while green. Production code is never written

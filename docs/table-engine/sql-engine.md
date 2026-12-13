@@ -92,6 +92,7 @@ renames the event-time column. See
 | Append stream `sql` with an ordinary aggregate or `GROUP BY` | Accepted input history through the current batch                    | Full cumulative snapshot after each input batch       |
 | `changelog_sql`                                              | Accepted history with an admitted compact aggregate                 | Retract/upsert rows for changes to the visible result |
 | `snapshot_sql`                                               | Latest whole-table image of each alias after all aliases initialize | Full result after each replacement                    |
+| `aligned_snapshot_sql`                                       | Whole-table image of each alias at the same `cut_id`                | One full result per complete cut                      |
 | Restricted aggregate in a `latest_relation` program          | Latest complete relation presented by its single input              | Full aggregate of that replacement                    |
 
 Ordinary append SQL supports one alias and the exact-schema multi-alias
@@ -136,6 +137,13 @@ downstream aggregate must replace previous snapshots instead of appending
 them. That path requires its own state budget.
 [Snapshot SQL](snapshot-sql-native.md) ·
 [Restricted replacement aggregates](streaming-guide.md#restricted-replacement-aggregates)
+
+**Version-aligned replacement.** Use `cf.aligned_snapshot_sql` when combining
+different application versions would give an invalid result. If prices arrive
+for versions 41 and 42 before positions arrive for 41, the query pairs the
+two relations for 41 and keeps prices for 42 pending. Each source must
+support lossless, exact replay of complete relations and their `cut_id`
+values. See [version-aligned snapshot SQL](streaming-guide.md#version-aligned-snapshot-sql).
 
 Use the query analysis report to check the intended comparison boundary.
 For example, compare one stream batch with the same finite input for
@@ -246,9 +254,10 @@ close. A plain append SQL query with `DISTINCT`, `ORDER BY … LIMIT`, or
   nonempty inputs can trigger different points in the planner's admission
   checks. In particular, ordered compact `LAST_VALUE` can defer its physical
   proof until nonempty input. [Compact SQL admission](streaming-guide.md#compact-ordered-last_value)
-- `sql_snapshot_state_budget` covers whole latest relations held by snapshot
-  SQL. `sql_replacement_state_budget` covers the restricted replacement
-  aggregate's input, candidate and output state. Edge budgets separately
+- `sql_snapshot_state_budget` covers the latest relations for `snapshot_sql`
+  or pending cuts for `aligned_snapshot_sql`, including candidate state and
+  held checkpoint segments. `sql_replacement_state_budget` covers the restricted
+  replacement aggregate's input, candidate and output state. Edge budgets separately
   limit whole messages carried between operators.
 - General DataFusion SQL result collection caps output at 100 million rows
   or 1 GiB of visible Arrow slices. An output record batch can already have

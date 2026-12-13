@@ -270,6 +270,14 @@ initialization, EOF, checkpoint, and recovery rules, and the
 [Python streaming guide](streaming-guide.md#complete-replacement-snapshot-sql)
 for application composition.
 
+Use `SnapshotSqlOperator::new_aligned(name, query, aliases, udfs)` with
+`with_ports` to query complete input relations at a shared application
+version. Each direct source must be lossless and support exact replay.
+The operator waits for all aliases to supply the same unsigned 64-bit
+`cut_id` in `BatchMetadata` and includes that ID in the result.
+See [version-aligned snapshot SQL](streaming-guide.md#version-aligned-snapshot-sql)
+for ordering, pending state, and recovery.
+
 ## Rolling windows
 
 `RollingOperator` evaluates native lag, delta, EWMA, RSI, ATR and aggregate outputs over

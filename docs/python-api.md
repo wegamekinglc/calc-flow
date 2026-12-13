@@ -14,8 +14,10 @@ describes version `2026.12.5` in the current checkout. To follow this guide,
 use a source build when the published package has a different version.
 
 The [portable release](https://pypi.org/project/calc-flow-python/2026.12.5/)
-reports the same version as this checkout but lacks `cf.io`,
-`BatchConnectorPlan`, and `Program.start_stream_async`. For these APIs,
+reports the same version as this checkout. For `cf.io`, `BatchConnectorPlan`,
+`Program.start_stream_async`, `ArrayExpr.session`, `cf.aligned_snapshot_sql`,
+[Window key sharding](table-engine/streaming-guide.md#opt-in-to-window-key-sharding), and
+[offline runner checks](table-engine/streaming-guide.md#rehearse-a-checkpoint-upgrade),
 [build and install from the current checkout](getting-started.md#build-and-install-from-source).
 
 On this page:
@@ -55,7 +57,8 @@ uv add "calc-flow-python[numpy]"  # optional
 uv add "calc-flow-python[jax]"    # optional
 ```
 
-The default Python dependencies are `pyarrow` and `typing-extensions`. The
+Both distributions install `pyarrow` and `typing-extensions`. On CPython
+3.9–3.11 they also install `pyarrow-hotfix`. The
 `array` extra installs both NumPy and JAX; `benchmark` and `dev` are not runtime
 requirements. Project-document validation uses the native Rust runtime and does
 not require Pydantic. Maturin is required for source builds, not for installing
@@ -251,20 +254,24 @@ These rules establish neither table lineage nor a general array stream API.
 stores both tuples sorted by identity.
 
 The `operators` tuple contains the following built-in capability records.
+The two [snapshot SQL modes](table-engine/sql-engine.md#choose-the-input-history-and-output-updates)
+share the same state version and layout number. Their checkpoint lineages
+are distinct.
 
-| Operator             | Modes         | Finality                | Checkpoint support    | State version | State layouts       |
-|----------------------|---------------|-------------------------|-----------------------|---------------|---------------------|
-| `bounded_order@1`    | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1, 2                |
-| `bounded_over@1`     | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1, 2                |
-| `cross_section@1`    | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1                   |
-| `distinct@1`         | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 2, 3                |
-| `expression@1`       | batch, stream | per_row_final           | stateless             | —             | —                   |
-| `rolling@1`          | batch, stream | per_row_final           | checkpointed_stateful | 1             | 1, 2, 3, 4, 5, 6, 7 |
-| `snapshot_sql@1`     | stream        | unproven                | checkpointed_stateful | 1             | 1                   |
-| `sql@1`              | batch, stream | unproven                | checkpointed_stateful | 2             | 3, 4, 5, 6          |
-| `stream_asof_join@1` | batch, stream | group_final_append_only | checkpointed_stateful | 3             | 12                  |
-| `stream_join@1`      | batch, stream | unproven                | checkpointed_stateful | 1             | 12                  |
-| `window@1`           | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1, 2                |
+| Operator                 | Modes         | Finality                | Checkpoint support    | State version | State layouts       |
+|--------------------------|---------------|-------------------------|-----------------------|---------------|---------------------|
+| `aligned_snapshot_sql@1` | stream        | unproven                | checkpointed_stateful | 1             | 1                   |
+| `bounded_order@1`        | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1, 2                |
+| `bounded_over@1`         | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1, 2                |
+| `cross_section@1`        | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1                   |
+| `distinct@1`             | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 2, 3                |
+| `expression@1`           | batch, stream | per_row_final           | stateless             | —             | —                   |
+| `rolling@1`              | batch, stream | per_row_final           | checkpointed_stateful | 1             | 1, 2, 3, 4, 5, 6, 7 |
+| `snapshot_sql@1`         | stream        | unproven                | checkpointed_stateful | 1             | 1                   |
+| `sql@1`                  | batch, stream | unproven                | checkpointed_stateful | 2             | 3, 4, 5, 6          |
+| `stream_asof_join@1`     | batch, stream | group_final_append_only | checkpointed_stateful | 3             | 12                  |
+| `stream_join@1`          | batch, stream | unproven                | checkpointed_stateful | 1             | 12                  |
+| `window@1`               | batch, stream | group_final_append_only | checkpointed_stateful | 1             | 1, 2                |
 
 The rolling inventory includes retained-history, accumulator, indicator and
 shared typed-state layouts through layout `7`. The SQL inventory includes
@@ -885,13 +892,17 @@ settings are still explicit. Python logical aliases and live data are not saved.
 [Example 14](../examples/14_project_persistence.py) shows export and reloading
 through the physical `input`/`output` bindings.
 
-`ProjectDocument` validates a strict `format_version: 3` mapping with the Rust
-schema. `project_json_schema()` returns the generated schema;
-`validate_project_json(document)` returns canonical JSON. Invalid documents
-raise `ProjectValidationError`, a `ValueError` whose `errors()` entries carry
-the engine's stable issue codes as `type` and the failing project path as `loc`;
-malformed stream Join input reports codes such as `invalid_time_bound` and
-`unsupported_join_type` instead of a flattened message. `ProjectDocument` is not
+`project_json_schema()` returns the generated schema as JSON text.
+`validate_project_json(project_json)` takes a JSON string and returns canonical
+JSON text. A project with an unsupported format version raises `ConfigError`.
+
+Use `ProjectDocument.model_validate(data)` for a plain `dict` with
+`format_version: 3`, or `ProjectDocument.model_validate_json(text)` for
+serialized input. These methods raise `ProjectValidationError` for invalid
+documents. Its `errors()` entries carry the engine's stable issue codes as
+`type` and the failing project path as `loc`. Malformed stream Join input
+reports codes such as `invalid_time_bound` and `unsupported_join_type`.
+`ProjectDocument` is not
 a Pydantic model: catch `ProjectValidationError` rather than Pydantic's
 `ValidationError`; Pydantic-specific `include`/`exclude` dump filters are not
 supported.

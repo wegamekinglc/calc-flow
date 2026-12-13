@@ -151,6 +151,7 @@ and update semantics vary by operator.
 | Bounded final relations    | Keep the admitted finite history or bounded selection until the declared cutoff, typically all-source EOF.    |
 | Streaming SQL aggregates   | Emit cumulative snapshots by default. Admitted compact aggregates can emit changelog updates when configured. |
 | `snapshot_sql`             | Store the latest complete relation per alias and recompute on replacement after all aliases initialize.       |
+| `aligned_snapshot_sql`     | Buffer complete relations by `cut_id` and emit a result when every alias supplies the same version.           |
 
 [Fixed event-time windows](relational-frontends.md#fixed-utc-event-windows)
 use UTC time geometry. If trades at seconds 5, 35, 59, and 60 arrive for
@@ -191,7 +192,8 @@ and checkpoint persistence each have separate limits. For example,
 `sql_state_budget` tracks cumulative admitted input for aggregate SQL,
 while `sql_compact_state_budget` bounds compact owned state and requires
 that each aggregate SQL node admit the compact path. `sql_snapshot_state_budget`
-bounds retained replacement relations and candidate state. These numbers
+bounds retained replacement relations, [pending cuts](streaming-guide.md#version-aligned-snapshot-sql),
+and candidate state. These numbers
 describe their respective resources. Process memory also includes execution
 workspace, connector buffers, and outputs the application keeps.
 

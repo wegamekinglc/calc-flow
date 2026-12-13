@@ -340,6 +340,14 @@ MVP ExactlyOnce requests involving this node are rejected before sources open.
 See [snapshot semantics, budgets and recovery](streaming-guide.md#complete-replacement-snapshot-sql)
 and [example 31](../../examples/31_streaming_account_market_values.py).
 
+Use `cf.aligned_snapshot_sql(query: str, /, **tables: TableExpr) -> TableExpr`
+when every alias must supply the same application version. Declare each alias
+with `cf.table_input` and bind a lossless, exactly replayable source directly
+to it. Each `Batch` carries a complete relation and a strictly increasing
+`cut_id` in its metadata. The sink receives one result per complete cut with
+the same ID. See [version-aligned snapshot SQL](streaming-guide.md#version-aligned-snapshot-sql)
+for pending cuts, state limits, and recovery.
+
 ## Streaming results
 
 `TableExpr.stream(inputs, /, *, runtime=None, options=None, config=None,
@@ -892,10 +900,13 @@ outcome = job.wait()
 Inside an active event loop, await `runner.start_async()` and
 `job.wait_async()`. Read `job.status()` directly in either case.
 
-The constructor accepts one further keyword-only argument,
-`static_inputs: Mapping[str, Batch] | None = None`, supplying the immutable
-per-job side values a plan declares. `None` normalizes to an empty mapping;
-non-`str` keys or non-`Batch` values raise `TypeError` before native
+For eligible tumbling windows, pass `window_key_sharding=True` to the
+runner to opt into [four-way key sharding](streaming-guide.md#opt-in-to-window-key-sharding).
+The default is `False`.
+
+The keyword-only argument `static_inputs: Mapping[str, Batch] | None = None`
+supplies the immutable per-job side values a plan declares. `None` normalizes
+to an empty mapping. Non-`str` keys or non-`Batch` values raise `TypeError` before native
 construction, and the mapping is defensively copied. Project-backed plans
 own their source/sink bindings, runtime configuration, and checkpoint storage.
 Pass the plan and any `static_inputs` it requires. Runtime and storage
@@ -907,6 +918,15 @@ source or connector lifecycle runs; restarts that supply different values are
 rejected against the recorded digest before sources open. The full per-job
 semantics, digest contract, and recovery behavior are in
 [static inputs](streaming-guide.md#static-inputs).
+
+Before startup, a managed runner can check a stable offline checkpoint
+without opening connectors or writing state. Await
+`runner.preflight_checkpoint_async(root)` to verify identity and object
+integrity. To also decode supported operator state, use
+`report = await runner.validate_operator_state_async(root)` and inspect each
+entry in `report.operators`. A report can contain `failed` or `not_covered`
+entries. Both checks leave the runner available for startup.
+See [rehearsing a checkpoint upgrade](streaming-guide.md#rehearse-a-checkpoint-upgrade).
 
 A bounded event-time Join is declared on the builder with
 `stream_join(name, *, left_schema, right_schema, left_keys, right_keys,

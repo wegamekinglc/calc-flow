@@ -123,6 +123,11 @@ measurements. Use the current guides for supported behavior.
   ArrowStream and JSONEachRow pages. See the
   [ClickHouse connector guide](docs/table-engine/connectors/clickhouse.md#arrowstream-snapshot-pages).
 
+- 2026-12-11 — Add [version-aligned snapshot SQL](docs/table-engine/streaming-guide.md#version-aligned-snapshot-sql)
+  with `cf.aligned_snapshot_sql` and `SnapshotSqlOperator::new_aligned`.
+  Queries wait for a shared `cut_id` across inputs and recover pending
+  relations from managed checkpoints.
+
 - 2026-12-08: Reclaim expired global streaming Join locators from the end
   of their index, avoiding explicit shifts of retained entries at the
   compaction threshold. Managed checkpoints keep their established

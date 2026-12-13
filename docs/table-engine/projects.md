@@ -101,10 +101,15 @@ Within a SQL node's `operator` object, optional `aggregate_output` accepts
 `"snapshot"` or `"changelog"`. Omission defaults to `"snapshot"`; an explicit
 snapshot has the same meaning and fingerprint and is omitted from canonical
 serialization. `"changelog"` is valid only for a compact single-alias stream
-aggregate and changes the node output schema and semantic identity. It is not
-a field on `snapshot_sql` nodes. See
+aggregate and changes the node output schema and semantic identity. See
 [changelog aggregate output](streaming-guide.md#changelog-aggregate-output)
 for visible-group, operation, and recovery contracts.
+
+Stream projects use separate operator kinds for complete relations.
+`snapshot_sql` uses the latest relation from each alias.
+`aligned_snapshot_sql` waits for a [shared application version](streaming-guide.md#version-aligned-snapshot-sql).
+Both require `query` and `aliases`, allow `udfs`, and reject `aggregate_output`.
+Switching between these kinds requires a new checkpoint lineage.
 
 ## Late side-output projects
 
