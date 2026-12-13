@@ -2,16 +2,16 @@
 
 [Table engine](../README.md) / [Streaming engine](../streaming-engine.md)
 
-Use native connectors to feed a continuous calculation from files, Kafka,
-JetStream, databases, HTTP, or WebSocket, and to deliver its outputs. Choose a connector
-below for its Python example, service setup, project options, and delivery
-limits.
+Use [batch bindings](../projects.md#batch-projects-and-connector-bindings)
+to collect a finite result or publish a local Parquet file. Use stream
+bindings for continuous input, checkpoint recovery, and external delivery.
+Each guide describes the available directions, setup, and limits.
 
-| Connector                          | Native Python feature               | Read example                                                                 | Write example                                                           |
+| Connector                          | Native Python feature               | Read guide or example                                                        | Write guide or example                                                  |
 |------------------------------------|-------------------------------------|------------------------------------------------------------------------------|-------------------------------------------------------------------------|
 | [File](file.md)                    | `connector-file` (default)          | [15_file_source.py](../../../examples/15_file_source.py)                     | [15_file_source.py](../../../examples/15_file_source.py) (Parquet sink) |
-| [S3](s3.md)                        | `connector-s3`                      | [Pinned object](s3.md)                                                       | [Parquet publication](s3.md)                                            |
-| [MySQL CDC](mysql.md)              | `connector-mysql-cdc`               | [Managed source](mysql.md)                                                   | Source only                                                             |
+| [S3](s3.md)                        | `connector-s3`                      | [Pinned object](s3.md#bind-a-version)                                        | [Stream publication](s3.md#transactional-parquet-output)                |
+| [MySQL CDC](mysql.md)              | `connector-mysql-cdc`               | [Managed source](mysql.md#managed-binlog-cdc)                                | Source only                                                             |
 | [Kafka](kafka.md)                  | `connector-kafka`                   | [16_kafka_source.py](../../../examples/16_kafka_source.py)                   | [22_kafka_sink.py](../../../examples/22_kafka_sink.py)                  |
 | [Kafka](kafka.md) (protobuf)       | `connector-kafka`                   | [27_kafka_protobuf_source.py](../../../examples/27_kafka_protobuf_source.py) | Source-only format                                                      |
 | [Kafka](kafka.md) (custom decoder) | `connector-kafka`                   | [28_kafka_custom_decoder.py](../../../examples/28_kafka_custom_decoder.py)   | Source-only format                                                      |
@@ -22,11 +22,14 @@ limits.
 | [HTTP](http.md)                    | `connector-http`                    | [20_http_source.py](../../../examples/20_http_source.py)                     | Source-only connector                                                   |
 | [WebSocket](websocket.md)          | `connector-websocket`               | [21_websocket_source.py](../../../examples/21_websocket_source.py)           | Source-only connector                                                   |
 
-The [S3 Parquet source](s3.md) reads one pinned object version in batch or
-stream projects. Streaming checkpoints resume inside a row group. Enable it
-with the optional `connector-s3` Python build feature.
+For finite reads, choose [local files](file.md), [S3 Parquet](s3.md),
+[Kafka history](kafka.md#finite-kafka-history), or a database snapshot from
+[PostgreSQL](postgresql.md#finite-batch-snapshots),
+[MySQL](mysql.md#batch-snapshot), or [ClickHouse](clickhouse.md#finite-batch-collection).
+Among the built-in sources, only local files support
+[batch Parquet publication](file.md#batch-parquet).
 
-The standalone Python examples build an order-total pipeline with Python
+The numbered Python connector examples build an order-total pipeline with Python
 expressions, export it to a stream project, and connect native transports to
 that graph. All examples filter out nonpositive quantities and project `id`
 and `total`.
@@ -75,7 +78,7 @@ exported graph and complete the project-v3 connector, state, and delivery
 settings before launch.
 See [project export](../../projects-guide.md#export-expressions-and-retain-the-right-names).
 
-Every connector example defines the following function, copied from
+The numbered Python connector examples share this calculation from
 [15_file_source.py](../../../examples/15_file_source.py):
 
 ```python
@@ -99,10 +102,11 @@ columns. HTTP and WebSocket infer JSON fields in name order, so their
 `table_input` schemas use `id`, `price`, `quantity`; these transports do not
 accept a codec-schema override.
 
-Connector configuration and secret references stay data-only. Export does
-not supply live static values, credentials, or a checkpoint root. Complete
-those transport and lifecycle settings in `build_project`; Python expressions
-lower to the same internal Rust runtime used by the connectors.
+Connector configuration and secret references stay data-only. The numbered
+examples add transport settings and a checkpoint root in `build_project`
+after exporting the graph. You can also pass native `sources`, `sinks`, and
+`checkpoint_directory` together to `Program.to_project`. Live static values
+and credentials stay outside the document.
 
 ## Prepare the Python environment
 
@@ -188,14 +192,16 @@ The runner stops on the first failure and preserves its exit code. See the
 
 Project v3 selects connectors by the exact data-only identity
 `(provider, name, version)`. Built-in transports use provider
-`calc-flow-connectors`. MySQL, `mysql-cdc`, S3 and JetStream use version
-`1.0.0`. File, Kafka, PostgreSQL, ClickHouse, HTTP and WebSocket use `2.0.0`. A binding contains non-secret options and named
+`calc-flow-connectors`. MySQL, `mysql-cdc`, S3, JetStream, `websocket-fixed`
+and `ndjson-stdout` use version `1.0.0`. File, Kafka, PostgreSQL, ClickHouse,
+HTTP and `websocket` use `2.0.0`. A binding contains non-secret options and named
 `SecretReference` values. The trusted factory resolves the references when
 its owning runtime task opens.
 
 Use `Runtime().capabilities().connectors` to inspect the connectors compiled
-into the running Python installation. Kafka, PostgreSQL, MySQL, ClickHouse,
-HTTP, and WebSocket are optional native features. The
+into the running Python installation. Check `finite_read` and `finite_write`
+for batch support. The [capability record](../../python-api.md#runtime-capabilities)
+lists formats and options by lifecycle and direction. The
 [project schema](../../../schemas/project-v3.schema.json) is the complete
 data-only contract; the per-connector JSON blocks describe fragments of it.
 The Python examples build and validate complete documents, including

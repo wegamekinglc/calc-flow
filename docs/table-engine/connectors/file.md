@@ -42,9 +42,11 @@ cancelled call returns. A process exit before publication can leave a
 `.calc-flow-parquet-*` staging file next to the target. Remove that file
 after confirming the owning process has stopped.
 
-Run [batch_parquet.py](../../../examples/batch_parquet.py) with the default
-wheel. The example checks collected rows, the exported project's
-publication receipt, and the published file independently.
+Before running [batch_parquet.py](../../../examples/batch_parquet.py),
+[build and install the wheel from the current checkout](../../getting-started.md#build-and-install-from-source)
+with the default file connector. The published `2026.12.5` wheel lacks
+`cf.io`. The example collects rows without a sink, then binds a sink in
+the exported project to publish the file and verify its receipt.
 
 ```bash
 uv run --no-sync python examples/batch_parquet.py

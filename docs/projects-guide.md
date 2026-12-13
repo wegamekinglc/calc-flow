@@ -55,12 +55,17 @@ After export and reload, this graph's native batch plan instead executes with
 names. Use the document's bindings when reloading; Python logical aliases are
 not serialized or reconstructed from project-v3.
 
-`to_project(runtime=None, /, *, mode=None, allowed_lateness_micros=0,
-late_policy="error")` uses the same lowering and strict validation as compilation.
-Export defaults to the Program's mode. An explicit mode must match the
-Program's lifecycle. Pass a registered runtime for provider-dependent graphs.
-The document stores the native graph and data-only input placeholders. Pass it
-directly to the store and serialization helpers below.
+[`Program.to_project`](table-engine/python-api.md#reusable-programs-and-collection)
+defaults to the Program's mode. An explicit `mode` must match its lifecycle.
+Pass a registered runtime for provider-dependent graphs. Without connector
+bindings the document stores the native graph and input placeholders.
+
+To save a [batch connector project](table-engine/projects.md#batch-projects-and-connector-bindings),
+pass `sources` and optionally `sinks` by logical name. Batch `options` can
+preserve DataFusion plan settings. For a [managed stream project](table-engine/projects.md#stream-projects-and-connector-bindings),
+pass `sources`, `sinks`, and `checkpoint_directory` together. Export maps
+each binding to its physical name. Both forms return a `ProjectDocument`
+that the same store and serialization helpers accept.
 
 ## Document and store APIs
 
@@ -81,13 +86,14 @@ when executing a reloaded batch graph.
 
 ## Static input declarations
 
-A stream project declares immutable static side inputs as a data-only root
-array. Each entry names an unconnected external input port of a graph node —
-the same port a source binding would feed, minus the connector:
+A stream project declares immutable side inputs in the root `static_inputs`
+array. Each entry names an external input port with no incoming edge or
+source binding. This project fragment declares a static table on `weights`.
 
 ```json
 {
   "graph": {
+    "name": "static-inputs",
     "nodes": [
       {
         "id": "merge",

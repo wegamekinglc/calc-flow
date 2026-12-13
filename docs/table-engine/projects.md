@@ -6,7 +6,7 @@ Use the [shared project guide](../projects-guide.md) for project-v3
 serialization and storage. This guide describes the table graph, SQL
 configuration, and source and sink bindings stored in a project.
 
-- [Batch Parquet bindings](#batch-projects-and-connector-bindings)
+- [Batch sources and Parquet publication](#batch-projects-and-connector-bindings)
 - [Connectors, watermarks and delivery](#stream-projects-and-connector-bindings)
 - [SQL aggregate output](#sql-aggregate-output)
 - [Late output](#late-side-output-projects), [union and event windows](#union-and-event-time-windows),
@@ -14,20 +14,39 @@ configuration, and source and sink bindings stored in a project.
 
 ## Batch projects and connector bindings
 
-A batch Parquet project uses `runtime.mode = "batch"` with an exact table
-schema in `sources[].schema`. The source and optional sink select the
-`calc-flow-connectors/file/2.0.0` connector and the `parquet/1` format. A
-source replaces the inline `data_sources` entry for its physical input.
-Omit `watermark` and use `delivery = "best_effort"` for a finite sink.
+Set `runtime.mode = "batch"` and declare one [finite source](connectors/README.md)
+with an exact Arrow schema in `sources[0].schema`. Omit `watermark`,
+`data_sources`, and `static_inputs`. The plan takes one table input through
+an unbranched chain of row-local projections and filters to one output.
+Use non-volatile expressions or single-alias SQL without registered UDFs.
 
-Export the bindings from Python with
-`program.to_project(sources=sources, sinks=sinks)`. The export maps logical
-names to physical bindings. Compile the canonical project with
-`Runtime.compile_batch_project` in Python or
-`compile_batch_connector_project` with a connector registry snapshot in
-Rust. Compilation checks project bindings without opening the connector.
-The [file guide](connectors/file.md#batch-parquet) describes collection and
-publication with an operation ID.
+In Python, bind [local files or Kafka history](../python-api.md#projects-and-persistence)
+by logical name with `program.to_project(sources=sources)`. Export maps
+names to physical bindings. For local file inputs, add `sinks=sinks` to
+publish Parquet. The sink uses `calc-flow-connectors/file/2.0.0`,
+`parquet/1`, and `delivery = "best_effort"`. When exporting a project to
+verify a previous write, pass the same batch `options` to `to_project` as
+to `write_async` so the DataFusion plan settings match.
+The file sink requires a local snapshot, so Kafka, S3, and database sources
+support collection only.
+
+`Runtime.compile_batch_project(project_json)` returns a `BatchConnectorPlan`
+for these bindings. Use `Runtime.compile_batch_connector_project` to require
+connector bindings explicitly. In Rust, use `compile_batch_connector_project`
+with a connector registry snapshot. Compilation checks the bindings without
+opening the endpoints. The sink binding determines which Python methods
+you can use on the compiled plan.
+
+- **Without a sink**, `plan.collect()` or `await plan.collect_async()` returns
+  a dictionary mapping the physical output name to an Arrow table. Writing
+  and verification require a sink.
+- **With a compatible sink**, publish with `await plan.write_async(operation_id)`
+  and check the receipt with `await plan.verify_async(operation_id)`. This
+  plan rejects both collection methods.
+
+Use a [source build](../getting-started.md#build-and-install-from-source)
+for the [batch Parquet example](../../examples/batch_parquet.py). See the
+[publication rules](connectors/file.md#batch-parquet).
 
 ## Stream projects and connector bindings
 
@@ -59,12 +78,14 @@ runner, as in [example 10](../../examples/10_symbolic_streaming_recovery.py).
 `PipelineBuilder.compile_stream()` remains the explicit graph alternative in
 [example 04](../../examples/04_continuous_runtime.py).
 
-`program.to_project()` exports expression graphs from a Program created with
-`mode="stream"`. The generated input placeholders require connector bindings
-for a production job.
-Complete the explicit connector, watermark, delivery, and managed state settings
-before a connector-backed job launch. Python logical aliases do not rename these
-physical bindings, and export never chooses a checkpoint root for the caller.
+For a stream Program, `program.to_project()` exports the graph with input
+placeholders. To save a managed job configuration, pass
+`program.to_project(sources=sources, sinks=sinks, checkpoint_directory=root)`.
+Key the two mappings by logical name, set watermarks on the native sources,
+and select delivery on the sinks. The document stores physical bindings and
+the supplied state root. Omit `options` or set it to `None` for stream export.
+With only connector table inputs, you can also launch directly using
+[`Program.start_stream_async`](../python-api.md#native-stream-connectors).
 The [connector guide](connectors/README.md) provides transport-specific fragments.
 Secret references select a trusted resolver; credential values do not belong
 in project options.
@@ -113,7 +134,8 @@ normal branch's exactly-once guarantee.
 Connector-backed compilation owns these Source/Sink bindings and state
 settings, so launch with `StreamingRunner(plan)`. Supplying the same bindings
 again as runner arguments is rejected. Graph-only `Program.compile_stream`
-instead requires application-owned bindings and managed checkpoints.
+requires application-owned bindings. Supply managed storage when checkpointing
+is enabled.
 
 Native validation applies to raw imported projects as well as Python exports.
 Late-derived edges may reach only built-in single-input expression/SQL nodes

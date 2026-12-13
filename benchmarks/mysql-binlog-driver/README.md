@@ -30,7 +30,7 @@ would receive the event too late to enforce a decoded-byte budget. A wire-size
 limit and a check of global transaction compression cannot impose that budget.
 MySQL permits a privileged writer to enable compression for its session and
 serves already-compressed historical payloads in compressed form.
-[Async driver stream source](https://docs.rs/mysql_async/0.37.1/src/mysql_async/conn/binlog_stream/mod.rs.html)
+[Async driver stream source](https://docs.rs/crate/mysql_async/0.37.1/source/src/conn/binlog_stream/mod.rs)
 [Decoder source](https://docs.rs/mysql_common/0.37.3/src/mysql_common/binlog/events/transaction_payload_event.rs.html)
 [MySQL transaction compression](https://dev.mysql.com/doc/refman/8.4/en/binary-log-transaction-compression.html)
 

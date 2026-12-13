@@ -1007,7 +1007,7 @@ cargo run -p calc-flow --example windowed_streaming
 ```
 
 The [complete Rust inventory](../../crates/calc-flow/examples/README.md) includes
-counterparts for every runnable Python example, with connector features and
+counterparts for all 37 numbered Python examples, with connector features and
 small stock/account commands.
 
 The [continuous streaming guide](streaming-guide.md) explains cursor,

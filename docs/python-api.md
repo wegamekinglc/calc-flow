@@ -10,10 +10,13 @@ This reference covers options and lifecycle contracts shared by the
 The `calc-flow-python` and explicitly installed `calc-flow-python-v3`
 distributions expose the same Python expressions and Arrow execution over the
 internal Rust runtime through PyO3. CPython 3.9 or newer is required. This page
-describes version `2026.12.5` in the current checkout, also available as the
-[portable release](https://pypi.org/project/calc-flow-python/2026.12.5/).
-For a newer checkout,
+describes version `2026.12.5` in the current checkout. To follow this guide,
 use a source build when the published package has a different version.
+
+The [portable release](https://pypi.org/project/calc-flow-python/2026.12.5/)
+reports the same version as this checkout but lacks `cf.io`,
+`BatchConnectorPlan`, and `Program.start_stream_async`. For these APIs,
+[build and install from the current checkout](getting-started.md#build-and-install-from-source).
 
 On this page:
 
