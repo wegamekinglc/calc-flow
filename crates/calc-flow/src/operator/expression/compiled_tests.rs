@@ -536,3 +536,52 @@ async fn stop_call(
         assert!(matches!(result, Err(CalcFlowError::Cancelled { .. })));
     }
 }
+
+#[tokio::test]
+async fn scaled_stream_projection_matches_sql_on_slices_and_mixed_types() {
+    use datafusion::arrow::{
+        array::{Float64Array, UInt64Array},
+        datatypes::{DataType, Field, Schema},
+        record_batch::RecordBatch,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("price", DataType::Float64, true),
+        Field::new("sequence", DataType::UInt64, false),
+    ]));
+    let values = Float64Array::from(vec![
+        Some(10.0),
+        Some(f64::MAX),
+        Some(f64::INFINITY),
+        None,
+        Some(-0.0),
+        Some(f64::MIN_POSITIVE),
+        Some(1.0 - f64::EPSILON),
+    ]);
+    let record = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(values),
+            Arc::new(UInt64Array::from_iter_values(0..7)),
+        ],
+    )
+    .unwrap();
+    let input = Batch::table(
+        vec![record.slice(1, 3), record.slice(4, 3)],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let job = job(CancellationToken::new());
+    for select in [
+        &["sequence", "price * 1.0000000000000002 + -1.0 AS value"][..],
+        &["price * 2.0 + 1.0 AS a", "price * 3.0 + 0.5 AS b", "price"],
+        &["price * 2.0 + 1.0 AS value", "sequence + 1 AS next_id"],
+        &["price * 2.0 + price AS varying"],
+    ] {
+        let mut stream = operator(select, None);
+        let mut reference = stream.clone();
+        for _ in 0..2 {
+            compare(&mut stream, &mut reference, input.clone(), &job).await;
+        }
+    }
+}
