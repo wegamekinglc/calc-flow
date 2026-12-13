@@ -1966,7 +1966,14 @@ impl StateTable {
         let transaction_id = transaction.id;
         let previous_head = page.ring.head;
         let previous_len = page.ring.len;
-        let index = page.ring.position(previous_len);
+        // Once the ring fills, the next write always overwrites the head.
+        let capacity = page.ring.capacity();
+        let full = previous_len == capacity;
+        let index = if full {
+            previous_head
+        } else {
+            page.ring.position(previous_len)
+        };
         let previous = page.ring.slots[index];
         let stamp_index =
             u32::try_from(index).map_err(|_| internal("rolling ring slot index exceeds u32"))?;
@@ -1989,9 +1996,10 @@ impl StateTable {
             });
             page.slot_stamps[index] = transaction_id;
         }
-        let evicted = (previous_len == page.ring.capacity()).then_some(previous);
+        let evicted = full.then_some(previous);
         if evicted.is_some() {
-            page.ring.head = (previous_head + 1) % page.ring.capacity();
+            let next = previous_head + 1;
+            page.ring.head = if next == capacity { 0 } else { next };
         } else {
             page.ring.len += 1;
         }
@@ -2059,7 +2067,7 @@ impl StateTable {
         locals: &[usize],
         values: &Float64Array,
         nan_as_value: bool,
-        mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+        emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
     ) -> Result<bool> {
         if order.is_empty() || values.len() < locals.len() {
             return Ok(false);
@@ -2069,6 +2077,26 @@ impl StateTable {
         };
         if !first.iter().copied().eq(0..order.len())
             || !rest.chunks(order.len()).all(|tick| first.starts_with(tick))
+        {
+            return Ok(false);
+        }
+        self.write_numeric_repeated_tick(column, order, locals.len(), values, nan_as_value, emit)
+    }
+
+    /// The caller has proved that every row follows `order`, including a
+    /// possible final prefix. Validate the resolved residents before mutating.
+    pub(crate) fn write_numeric_repeated_tick(
+        &mut self,
+        column: usize,
+        order: &[EntityId],
+        row_count: usize,
+        values: &Float64Array,
+        nan_as_value: bool,
+        mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+    ) -> Result<bool> {
+        if order.is_empty()
+            || row_count < order.len()
+            || row_count > values.len()
             || !Self::full_tick_order_is_valid(order)
             || !self.full_tick_entities_are_valid(order)
         {
@@ -2077,14 +2105,7 @@ impl StateTable {
         // First touch marks each page dirty and copies any frozen page before
         // later ticks borrow its writable replacement directly.
         self.write_numeric_first_tick(column, order, values, nan_as_value, &mut emit)?;
-        self.write_numeric_recurrent_ticks(
-            column,
-            order,
-            locals.len(),
-            values,
-            nan_as_value,
-            emit,
-        )?;
+        self.write_numeric_recurrent_ticks(column, order, row_count, values, nan_as_value, emit)?;
         Ok(true)
     }
 

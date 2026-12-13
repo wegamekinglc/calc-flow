@@ -596,8 +596,13 @@ pub(super) enum RecurrenceSeed {
 }
 
 impl StreamKernelUpdate {
-    pub(super) fn entity_ids(&self) -> &[usize] {
-        &self.execution.entity_ids
+    pub(super) fn entity_ids(&self) -> Cow<'_, [usize]> {
+        let ids = &self.execution.entity_ids;
+        if self.slab.is_some() {
+            slab::row_ids(ids, self.execution.metrics.input_rows)
+        } else {
+            Cow::Borrowed(ids)
+        }
     }
 
     pub(super) const fn entity_rows(&self) -> &EntityRows {
@@ -1409,7 +1414,7 @@ impl RollingKernelPlan {
         // Resident entities bound the usual touched set of a stream batch.
         let expected = state.states.len().max(16);
         let routing = match direct_entity_column(self, input) {
-            Some(entities) => direct_entity_routing(entities, expected, node_id)?,
+            Some(entities) => direct_entity_routing(entities, expected, node_id, false)?,
             None => self.encoded_entity_routing(input, expected, node_id)?,
         };
         let (state, entity_ids, entity_rows) =
@@ -3153,7 +3158,10 @@ fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bo
     Some(bytes[lag..] == bytes[..prefix])
 }
 
-fn repeated_utf8_entity_ids(entities: &StringArray) -> Option<(Vec<&str>, EntityRows, Vec<usize>)> {
+fn repeated_utf8_entity_ids(
+    entities: &StringArray,
+    keep_cycle: bool,
+) -> Option<(Vec<&str>, EntityRows, Vec<usize>)> {
     let period = repeated_utf8_period(entities)?;
     let (keys, mut rows, cycle) =
         dense_entity_ids((0..period).map(|row| entities.value(row)), period);
@@ -3164,6 +3172,11 @@ fn repeated_utf8_entity_ids(entities: &StringArray) -> Option<(Vec<&str>, Entity
     let tail = entities.len() % period;
     for (index, row) in rows.iter_mut().enumerate() {
         row.count = full_cycles + usize::from(index < tail);
+    }
+    // Distinct keys in the first period imply local IDs 0..period. The
+    // UTF-8 lag proof covers the partial last tick as well as every full one.
+    if keep_cycle {
+        return Some((keys, rows, cycle));
     }
     let mut ids = Vec::new();
     ids.try_reserve_exact(entities.len()).ok()?;
@@ -3180,9 +3193,10 @@ fn direct_entity_routing(
     entities: &StringArray,
     expected_entities: usize,
     node_id: &str,
+    keep_cycle: bool,
 ) -> Result<EntityRouting> {
-    let (distinct, entity_rows, entity_ids) =
-        repeated_utf8_entity_ids(entities).unwrap_or_else(|| {
+    let (distinct, entity_rows, entity_ids) = repeated_utf8_entity_ids(entities, keep_cycle)
+        .unwrap_or_else(|| {
             let values = (0..entities.len()).map(|row| entities.value(row));
             dense_entity_ids(values, expected_entities)
         });
@@ -6028,7 +6042,7 @@ mod tests {
             .prepare_stream(&resident, &second, "r", None)
             .unwrap()
             .unwrap();
-        assert_eq!(update.entity_ids(), [0, 1, 0]);
+        assert_eq!(update.entity_ids().as_ref(), [0, 1, 0]);
         assert_eq!(update.execution.state.states.len(), 2);
         assert_eq!(update.take_columns(), expected.columns);
         assert_eq!(resident.states[0].transition_count, 1);
@@ -6847,7 +6861,7 @@ mod tests {
 
     fn assert_repeated_utf8_routing_parity(entities: &StringArray) -> usize {
         DENSE_ENTITY_ROUTE_VISITS.with(|counter| counter.set(0));
-        let actual = direct_entity_routing(entities, 16, "r").unwrap();
+        let actual = direct_entity_routing(entities, 16, "r", false).unwrap();
         let visits = DENSE_ENTITY_ROUTE_VISITS.with(|counter| counter.replace(0));
         let encoded = encode_arrays(&[Arc::new(entities.clone())], "r").unwrap();
         let (keys, rows, entity_ids) = dense_entity_ids(encoded_keys(&encoded, entities.len()), 16);

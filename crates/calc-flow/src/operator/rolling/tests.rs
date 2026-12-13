@@ -4355,6 +4355,89 @@ async fn assert_columnar_history_continuation(
 }
 
 #[test]
+fn ordered_sma20_keeps_repeated_entity_routing_bounded_by_the_period() {
+    use futures::executor::block_on;
+
+    fn bytes(rows: u32) -> u64 {
+        let mut mean = aggregate_output("mean", "price", "sma20", 20);
+        mean["min_periods"] = json!(20);
+        let spec = kernel_spec(json!([mean]));
+        let mut operator =
+            RollingOperator::new("rolling", Arc::new(kernel_schema()), spec).unwrap();
+        let symbols: Vec<_> = (0..64).map(|i| format!("S{i:02}")).collect();
+        let input = float64_fast_record(
+            &(0..rows)
+                .zip(symbols.iter().cycle())
+                .map(|(row, symbol)| {
+                    (
+                        i64::from(row / 64),
+                        symbol.as_str(),
+                        u64::from(row),
+                        Some(f64::from(row)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let job = crate::StreamJobContext::new(
+            1,
+            TEST_FINGERPRINT,
+            JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        );
+        let context = StreamOperatorContext::new(&job, "rolling", None);
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        block_on(operator.process_data(
+            "input",
+            Batch::table(vec![input], BatchMetadata::default()).unwrap(),
+            &context,
+            &mut output,
+        ))
+        .unwrap();
+        assert!(!operator.state.ordered.is_empty());
+        kernel::take_direct_entity_key_encodings();
+        let allocation = allocation_counter::measure(|| {
+            block_on(operator.on_watermark(
+                EventTime::from_micros(i64::from(rows / 64)),
+                &context,
+                &mut output,
+            ))
+            .unwrap();
+        });
+        let state = operator.state.typed_kernel_state.as_deref().unwrap();
+        assert_eq!(
+            RollingKernelPlan::slab_transition_counts_for_test(state).unwrap(),
+            vec![u64::from(rows / 64); 64]
+        );
+        assert_eq!(kernel::take_direct_entity_key_encodings(), 64);
+        let messages = output.drain("output");
+        assert_eq!(messages.len(), 1);
+        let batch = messages[0].as_data().unwrap();
+        let record = &batch.table_payload().unwrap().batches()[0];
+        let means = record
+            .column_by_name("sma20")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(means.len(), usize::try_from(rows).unwrap());
+        for (row, mean) in (0..rows).zip(means.iter()) {
+            let expected = (row >= 19 * 64).then(|| f64::from(row - 19 * 32));
+            assert_eq!(mean.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+        allocation.bytes_total
+    }
+
+    let short = bytes(8_192);
+    let long = bytes(65_536);
+    // Only the result values and validity should grow with repeated ticks.
+    assert!(
+        long <= short + (65_536 - 8_192) * 10,
+        "SMA20 allocated {short} and {long} bytes"
+    );
+}
+
+#[test]
 fn whole_record_budget_proof_avoids_per_row_scratch() {
     let rows = (1..=8192_u64)
         .map(|index| (i64::try_from(index).unwrap(), "中文", index, None))

@@ -2,7 +2,7 @@
 
 mod indicator;
 
-use std::{sync::Arc, time::Instant};
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 use datafusion::arrow::array::{ArrayRef, Float64Array, Float64Builder, UInt64Builder};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -20,6 +20,16 @@ use crate::{
     accumulate::NumericAccumulator,
     state::{EntityId, EntityKey, StateTable, ValueKind},
 };
+
+/// Numeric slabs retain just the first cycle for verified periodic input.
+/// Only scalar fallback or explicit history maintenance need one ID per row.
+pub(super) fn row_ids(locals: &[usize], rows: usize) -> Cow<'_, [usize]> {
+    if locals.len() == rows {
+        Cow::Borrowed(locals)
+    } else {
+        Cow::Owned(locals.iter().copied().cycle().take(rows).collect())
+    }
+}
 
 pub(super) struct SlabUpdate {
     previous_charge: StateCharge,
@@ -631,12 +641,17 @@ impl RollingKernelPlan {
         let routing = if input.num_rows() > 1
             && let Some(keys) = direct_entity_column(self, input)
         {
-            direct_entity_routing(keys, residents, node_id)?
+            direct_entity_routing(
+                keys,
+                residents,
+                node_id,
+                indicator::numeric_only(&self.groups),
+            )?
         } else {
             self.encoded_entity_routing(input, residents, node_id)?
         };
         if let Some(recorder) = observer {
-            recorder.add(RollingWork::ResolvedRows, routing.entity_ids.len());
+            recorder.add(RollingWork::ResolvedRows, input.num_rows());
             recorder.add(RollingWork::TouchedEntities, routing.keys.len());
         }
         Ok((routing, nanos(started.elapsed())))
@@ -679,14 +694,43 @@ impl RollingKernelPlan {
         Ok(())
     }
 
-    fn write_numeric_slab_ticks(
+    fn emit_numeric_ticks(
         &self,
         table: &mut StateTable,
         resolved: &[EntityId],
         locals: &[usize],
         values: &Float64Array,
+        emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+    ) -> Result<bool> {
+        if locals.len() < values.len() {
+            // Only a verified, distinct UTF-8 cycle omits repeated local IDs.
+            table.write_numeric_repeated_tick(
+                0,
+                resolved,
+                values.len(),
+                values,
+                self.nan_as_value,
+                emit,
+            )
+        } else {
+            table.write_numeric_full_tick(0, resolved, locals, values, self.nan_as_value, emit)
+        }
+    }
+
+    fn write_numeric_slab_ticks(
+        &self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        locals: &[usize],
+        inputs: &[TypedGroupInput],
         builders: &mut [SlabBuilder],
     ) -> Result<bool> {
+        if !indicator::numeric_only(&self.groups) {
+            return Ok(false);
+        }
+        let Some(TypedGroupInput::Single(values)) = inputs.first() else {
+            return Err(internal_error("rolling numeric slab input mismatch"));
+        };
         match (builders, self.outputs.as_slice()) {
             (
                 [SlabBuilder::Float(builder)],
@@ -700,31 +744,21 @@ impl RollingKernelPlan {
                 ],
             ) => {
                 let minimum = (*min_periods).max(1);
-                table.write_numeric_full_tick(
-                    0,
-                    resolved,
-                    locals,
-                    values,
-                    self.nan_as_value,
-                    |_, accumulators| {
-                        let accumulator = accumulators
-                            .first()
-                            .ok_or_else(|| internal_error("rolling slab output group is absent"))?;
-                        builder.append_option(
-                            (accumulator.valid_count >= minimum).then(|| accumulator.mean()),
-                        );
-                        Ok(())
-                    },
-                )
+                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+                    let accumulator = accumulators
+                        .first()
+                        .ok_or_else(|| internal_error("rolling slab output group is absent"))?;
+                    builder.append_option(
+                        (accumulator.valid_count >= minimum).then(|| accumulator.mean()),
+                    );
+                    Ok(())
+                })
             }
-            (builders, outputs) => table.write_numeric_full_tick(
-                0,
-                resolved,
-                locals,
-                values,
-                self.nan_as_value,
-                |_, accumulators| Self::append_slab_outputs(builders, outputs, accumulators),
-            ),
+            (builders, outputs) => {
+                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+                    Self::append_slab_outputs(builders, outputs, accumulators)
+                })
+            }
         }
     }
 
@@ -750,6 +784,35 @@ impl RollingKernelPlan {
         Ok(())
     }
 
+    fn write_slab_ticks(
+        &self,
+        table: &mut StateTable,
+        resolved: &Vec<EntityId>,
+        locals: &[usize],
+        inputs: &[TypedGroupInput],
+        node_id: &str,
+        builders: &mut [SlabBuilder],
+    ) -> Result<bool> {
+        let Some(seed) = batch_ewma_seed(&self.groups, resolved, locals.len()) else {
+            return self.write_numeric_slab_ticks(table, resolved, locals, inputs, builders);
+        };
+        let [TypedGroupInput::Single(values)] = inputs else {
+            return Err(internal_error("rolling EWMA slab input mismatch"));
+        };
+        indicator::fill_ewma(table, resolved, locals, values, seed, node_id, |state| {
+            for (builder, output) in builders.iter_mut().zip(&self.outputs) {
+                let SlabBuilder::Float(builder) = builder else {
+                    return Err(internal_error("rolling EWMA slab output type mismatch"));
+                };
+                builder.append_option(
+                    (state.valid_count >= output.min_periods).then_some(state.value),
+                );
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     fn fill_slab_rows(
         &self,
         table: &mut StateTable,
@@ -773,63 +836,26 @@ impl RollingKernelPlan {
             .map(|output| SlabBuilder::new(output, input_rows))
             .collect::<Result<Vec<_>>>()?;
         let _stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
-        if let Some(seed) = batch_ewma_seed(&self.groups, &resolved, input_rows) {
-            let [TypedGroupInput::Single(values)] = inputs else {
-                return Err(internal_error("rolling EWMA slab input mismatch"));
-            };
-            indicator::fill_ewma(
-                table,
-                &resolved,
-                &routing.entity_ids,
-                values,
-                seed,
-                node_id,
-                |state| {
-                    for (builder, output) in builders.iter_mut().zip(&self.outputs) {
-                        let SlabBuilder::Float(builder) = builder else {
-                            return Err(internal_error("rolling EWMA slab output type mismatch"));
-                        };
-                        builder.append_option(
-                            (state.valid_count >= output.min_periods).then_some(state.value),
-                        );
-                    }
-                    Ok(())
-                },
-            )?;
-        } else {
-            let full_tick = if indicator::numeric_only(&self.groups) {
-                let Some(TypedGroupInput::Single(values)) = inputs.first() else {
-                    return Err(internal_error("rolling numeric slab input mismatch"));
-                };
-                self.write_numeric_slab_ticks(
+        let locals = &routing.entity_ids;
+        if !self.write_slab_ticks(table, &resolved, locals, inputs, node_id, &mut builders)? {
+            for (row, &local) in row_ids(locals, input_rows).iter().enumerate() {
+                let ordered_position = positions.get_mut(local).map_or(0, |position| {
+                    let previous = *position;
+                    *position += 1;
+                    previous
+                });
+                self.append_slab_row(
                     table,
-                    &resolved,
-                    &routing.entity_ids,
-                    values,
+                    indicator::EntityRow {
+                        entity: resolved[local],
+                        first: routing.rows[local].first == row,
+                        ordered_position,
+                        node_id,
+                    },
+                    inputs,
+                    row,
                     &mut builders,
-                )?
-            } else {
-                false
-            };
-            if !full_tick {
-                for (row, &local) in routing.entity_ids.iter().enumerate() {
-                    let ordered_position = if track_positions { positions[local] } else { 0 };
-                    if track_positions {
-                        positions[local] += 1;
-                    }
-                    self.append_slab_row(
-                        table,
-                        indicator::EntityRow {
-                            entity: resolved[local],
-                            first: routing.rows[local].first == row,
-                            ordered_position,
-                            node_id,
-                        },
-                        inputs,
-                        row,
-                        &mut builders,
-                    )?;
-                }
+                )?;
             }
         }
         if let Some(recorder) = observer {
@@ -1226,6 +1252,71 @@ mod tests {
     }
 
     #[test]
+    fn repeated_numeric_tick_matches_dense_slices_after_restore_and_retry() {
+        let plan = plan();
+        let mut original = RollingKernelState::default();
+        let seed = input(&[0], &[Some(3.0)]);
+        plan.prepare_slab_ordered_stream(&mut original, &seed, "r", None)
+            .unwrap()
+            .commit(&mut original);
+        let encoded = RollingKernelPlan::encode_slab_state(&original).unwrap();
+        let mut restored = plan
+            .decode_slab_state(&encoded, RollingKernelPlan::slab_last_identity(&original))
+            .unwrap();
+
+        // Start with a new resident so dense IDs differ from the on-disk order.
+        let times = (1..=1_027).map(i64::from).collect::<Vec<_>>();
+        let values = (1..=1_027)
+            .map(|i| match i % 13 {
+                0 => None,
+                1 => Some(f64::NAN),
+                _ => Some(f64::from(i) / 3.0),
+            })
+            .collect::<Vec<_>>();
+        let batch = input(&times, &values);
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(StringArray::from_iter_values(
+            ["é", "a", "c", ""].into_iter().cycle().take(times.len()),
+        ));
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        let mut update = plan
+            .prepare_slab_ordered_stream(&mut restored, &batch, "r", None)
+            .unwrap();
+        let ids = update.entity_ids();
+        assert_eq!(ids.len(), batch.num_rows());
+        assert!(
+            ids.iter()
+                .copied()
+                .eq((0..4).cycle().take(batch.num_rows()))
+        );
+        update.rollback(&mut restored);
+        assert_eq!(
+            restored.canonical_state_for_test(),
+            original.canonical_state_for_test()
+        );
+
+        let mut update = plan
+            .prepare_slab_ordered_stream(&mut restored, &batch, "r", None)
+            .unwrap();
+        let whole = update.take_columns();
+        update.commit(&mut restored);
+        for (start, count) in [(0, 512), (512, 515)] {
+            let slice = batch.slice(start, count);
+            let mut dense = plan
+                .prepare_slab_ordered_stream(&mut original, &slice, "r", None)
+                .unwrap();
+            for (column, expected) in whole.iter().zip(dense.take_columns()) {
+                assert_eq!(column.slice(start, count).to_data(), expected.to_data());
+            }
+            dense.commit(&mut original);
+        }
+        assert_eq!(
+            restored.canonical_state_for_test(),
+            original.canonical_state_for_test()
+        );
+    }
+
+    #[test]
     fn kernel_slab_commit_and_rollback_preserve_aggregates_and_history() {
         let plan = plan();
         let mut state = RollingKernelState::default();
@@ -1293,7 +1384,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].count, rows[0].first), (RESIDENTS, 0));
         let capacity = rows.capacity();
-        assert_eq!(update.entity_ids(), [0; RESIDENTS]);
+        assert_eq!(update.entity_ids().as_ref(), [0; RESIDENTS]);
         let output = update.take_columns();
         let sums = output[1].as_any().downcast_ref::<Float64Array>().unwrap();
         assert_eq!(sums.value(0).to_bits(), 4.0_f64.to_bits());
@@ -1466,7 +1557,10 @@ mod tests {
             let actual = actual.unwrap();
             assert_eq!(actual.keys, expected.keys);
             assert_eq!(actual.rows, expected.rows);
-            assert_eq!(actual.entity_ids, expected.entity_ids);
+            assert_eq!(
+                super::row_ids(&actual.entity_ids, batch.num_rows()).as_ref(),
+                expected.entity_ids
+            );
             usage
         };
         let uniform = measure(&fixture);
@@ -1476,7 +1570,7 @@ mod tests {
         ));
         let mixed = measure(&RecordBatch::try_new(fixture.schema(), columns).unwrap());
         eprintln!("uniform {uniform:?}; mixed {mixed:?}");
-        assert!(uniform.bytes_total <= u64::try_from(ROWS * size_of::<usize>() + 4096).unwrap());
+        assert!(uniform.bytes_total <= 4096);
     }
 
     #[test]

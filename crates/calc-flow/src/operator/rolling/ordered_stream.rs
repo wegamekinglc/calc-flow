@@ -1712,7 +1712,7 @@ fn retained_histories(
         times: times.values(),
     };
     entity_tails(
-        update.entity_ids(),
+        update.entity_ids().as_ref(),
         update.entity_rows(),
         retention,
         input.times,
