@@ -1334,7 +1334,15 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
             await observer
         assert job.status()["state"] == "running"
         pre_commit_release.set()
-        await asyncio.wait_for(commit_completed.wait(), timeout=1)
+        # Sink commit follows durable manifest publication. Allow time for
+        # file and directory sync while still bounding a stalled checkpoint.
+        try:
+            await asyncio.wait_for(commit_completed.wait(), timeout=10)
+        except asyncio.TimeoutError as exc:
+            raise AssertionError(
+                "First checkpoint did not commit after observer cancellation. "
+                f"Status {job.status()!r}, commits {commits!r}"
+            ) from exc
         assert await job.trigger_checkpoint_async() == 2
         assert job.status()["checkpoint"]["last_completed_epoch"] == 2
         assert commits == [1, 2]
