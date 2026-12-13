@@ -747,10 +747,8 @@ struct BatchScratch<'a> {
     // of the last row, so adjacent rows skip the division and the hash.
     assignment_cache: Option<(i128, i128)>,
     assignment_plan: AssignmentPlan,
-    last_integer_group: Option<(keys::IntegerKey, usize)>,
-    last_string_group: Option<(Option<&'a str>, usize)>,
-    // A single string column assigns group IDs in first-seen order.
-    string_order: Vec<Option<&'a str>>,
+    integer_order: keys::GroupOrder<keys::IntegerKey>,
+    string_order: keys::GroupOrder<Option<&'a str>>,
     usage: WindowStateUsage,
     metrics: PreparedInputMetrics,
 }
@@ -779,17 +777,16 @@ impl<'a> BatchScratch<'a> {
             encoded_group: Vec::new(),
             assignment_cache: None,
             assignment_plan: AssignmentPlan::default(),
-            last_integer_group: None,
-            last_string_group: None,
-            string_order: Vec::new(),
+            integer_order: keys::GroupOrder::default(),
+            string_order: keys::GroupOrder::default(),
             usage,
             metrics: PreparedInputMetrics::default(),
         }
     }
 
     /// Borrow single string keys directly from Arrow. Canonical keys are
-    /// created only for a distinct batch group. A row equal to the previous
-    /// row's group reuses its index without hashing.
+    /// created only for a distinct batch group. Repeated integer and
+    /// string keys can reuse a verified group index without hashing.
     fn intern_group(
         &mut self,
         columns: &RecordColumns<'a>,
@@ -799,13 +796,13 @@ impl<'a> BatchScratch<'a> {
     ) -> Result<usize> {
         let integer_key = keys::IntegerKey::read(columns, row);
         if let Some(key) = integer_key {
-            if let Some((last_key, group)) = self.last_integer_group
-                && last_key == key
-            {
+            if let Some(group) = self.integer_order.predict(key, self.group_keys.len()) {
                 return Ok(group);
             }
+            #[cfg(test)]
+            kernel_tests::INTEGER_GROUP_LOOKUPS.with(|calls| calls.set(calls.get() + 1));
             if let Some(&group) = self.integer_group_ids.get(&key) {
-                self.last_integer_group = Some((key, group));
+                self.integer_order.remember(key, group);
                 return Ok(group);
             }
         }
@@ -814,28 +811,13 @@ impl<'a> BatchScratch<'a> {
             _ => BorrowedString::Other,
         };
         if let BorrowedString::Value(key) = string_key {
-            if let Some((last_key, group)) = self.last_string_group
-                && last_key == key
-            {
+            if let Some(group) = self.string_order.predict(key, self.group_keys.len()) {
                 return Ok(group);
-            }
-            // Repeated key sequences often span many timestamps. Verify the
-            // predicted key on every hit so late rows and permutations are safe.
-            if let Some((_, last)) = self.last_string_group {
-                let next = if last + 1 == self.group_keys.len() {
-                    0
-                } else {
-                    last + 1
-                };
-                if self.string_order.get(next) == Some(&key) {
-                    self.last_string_group = Some((key, next));
-                    return Ok(next);
-                }
             }
             #[cfg(test)]
             kernel_tests::STRING_GROUP_LOOKUPS.with(|calls| calls.set(calls.get() + 1));
             if let Some(&group) = self.string_group_ids.get(&key) {
-                self.last_string_group = Some((key, group));
+                self.string_order.remember(key, group);
                 return Ok(group);
             }
         }
@@ -851,13 +833,10 @@ impl<'a> BatchScratch<'a> {
         self.group_keys.push(Arc::clone(&key));
         if let Some(value) = integer_key {
             self.integer_group_ids.insert(value, group);
-            self.last_integer_group = Some((value, group));
+            self.integer_order.remember(value, group);
         } else if let BorrowedString::Value(value) = string_key {
             self.string_group_ids.insert(value, group);
-            if group == self.string_order.len() && group < crate::operator::keyed::MORSEL_ROWS {
-                self.string_order.push(value);
-            }
-            self.last_string_group = Some((value, group));
+            self.string_order.remember(value, group);
         } else {
             self.group_ids.insert(key, group);
         }
@@ -913,17 +892,20 @@ impl<'a> BatchScratch<'a> {
         if ways == 0 {
             return None;
         }
+        let matching_slot = |entry: &CachedWindowSlot| {
+            #[cfg(test)]
+            group_tests::CACHE_KEY_COMPARISONS.with(|calls| calls.set(calls.get() + 1));
+            (entry.start == start).then_some(entry.index)
+        };
+        if ways == 1 {
+            return matching_slot(self.slot_cache.get(group)?.as_ref()?);
+        }
         let base = group * ways;
         self.slot_cache
             .get(base..base + ways)?
             .iter()
             .flatten()
-            .find(|entry| {
-                #[cfg(test)]
-                group_tests::CACHE_KEY_COMPARISONS.with(|calls| calls.set(calls.get() + 1));
-                entry.start == start
-            })
-            .map(|entry| entry.index)
+            .find_map(matching_slot)
     }
 
     /// Caches one slot in its group's ways, replacing an empty way first and
@@ -1370,45 +1352,42 @@ impl WindowAggregateOperator {
         scratch: &mut BatchScratch<'a>,
         pairs: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
+        use partitioned::UTF8_TILE_ROWS as TILE;
+
         let rows = columns.event_time.values.len();
-        let first = rows.min(partitioned::UTF8_TILE_ROWS);
-        for row in 0..first {
-            self.prepare_row_slots(columns, row, context, scratch, pairs)?;
-        }
-        let next = if first < rows && self.compiled.geometry.overlap == 1 {
-            repeat_group_slots(columns, &scratch.assignment_plan, pairs, context)?
-        } else {
-            first
+        let Some(layout) = group_tile_layout(columns, self.compiled.geometry.overlap) else {
+            return self.prepare_slot_range(columns, 0..rows, context, scratch, pairs);
         };
-        for row in next..rows {
-            self.prepare_row_slots(columns, row, context, scratch, pairs)?;
-        }
-        Ok(())
+        self.prepare_slot_range(columns, 0..TILE, context, scratch, pairs)?;
+        let next = repeat_group_slots(columns, &layout, &scratch.assignment_plan, pairs, context)?;
+        self.prepare_slot_range(columns, next..rows, context, scratch, pairs)
     }
 
-    /// Pass one of the columnar path: resolve the row's open assignments into
-    /// scratch slots and record each (slot, row) pair.
-    fn prepare_row_slots<'a>(
+    /// Keep one resolution loop for ordinary records, the first tile and
+    /// the tail. Splitting the loop can force a function call per input row.
+    fn prepare_slot_range<'a>(
         &self,
         columns: &RecordColumns<'a>,
-        row: usize,
+        rows: std::ops::Range<usize>,
         context: &WindowInputContext<'_>,
         scratch: &mut BatchScratch<'a>,
         pairs: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
-        let Some(group) = self.resolve_next_row(columns, row, context, scratch)? else {
-            return Ok(());
-        };
-        let pair_row = u32::try_from(row)
-            .map_err(|_| internal_error("window input row index does not fit u32"))?;
-        for ordinal in 0..scratch.assignment_plan.open.len() {
-            let (start, end) = scratch.assignment_plan.open[ordinal];
-            let slot = WindowSlot { start, end, group };
-            let index =
-                self.slot_index_columnar(scratch, slot, columns, row, context.operator_id())?;
-            let index = u32::try_from(index)
-                .map_err(|_| internal_error("window slot index does not fit u32"))?;
-            pairs.push((index, pair_row));
+        for row in rows {
+            let Some(group) = self.resolve_next_row(columns, row, context, scratch)? else {
+                continue;
+            };
+            let pair_row = u32::try_from(row)
+                .map_err(|_| internal_error("window input row index does not fit u32"))?;
+            for ordinal in 0..scratch.assignment_plan.open.len() {
+                let (start, end) = scratch.assignment_plan.open[ordinal];
+                let slot = WindowSlot { start, end, group };
+                let index =
+                    self.slot_index_columnar(scratch, slot, columns, row, context.operator_id())?;
+                let index = u32::try_from(index)
+                    .map_err(|_| internal_error("window slot index does not fit u32"))?;
+                pairs.push((index, pair_row));
+            }
         }
         Ok(())
     }
@@ -2580,34 +2559,28 @@ fn record_null_event_time(metrics: &mut PreparedInputMetrics, operator_id: &str)
     Ok(())
 }
 
-fn reusable_group_tile<'a>(
+fn group_tile_layout<'a>(
     columns: &RecordColumns<'a>,
-    plan: &AssignmentPlan,
-    pair_count: usize,
-) -> Option<(partitioned::Utf8Tiles<'a>, std::ops::Range<i64>)> {
-    let &[(start, end)] = plan.open.as_slice() else {
-        return None;
-    };
+    overlap: u64,
+) -> Option<partitioned::Utf8Tiles<'a>> {
     let [(key, _)] = columns.groups.as_slice() else {
         return None;
     };
     let TypedValues::Utf8(keys) = key.values else {
         return None;
     };
-    if pair_count != partitioned::UTF8_TILE_ROWS
+    if overlap != 1
         || columns.event_time.unit != TimeUnit::Microsecond
         || columns.event_time.nulls.is_some()
         || u32::try_from(keys.len()).is_err()
     {
         return None;
     }
-    let window = start.as_micros()..end.as_micros();
     partitioned::Utf8Tiles::new(
         keys,
         #[cfg(test)]
         None,
     )
-    .map(|layout| (layout, window))
 }
 
 /// Reuse the first tile's resolved slots only for an identical key layout
@@ -2616,15 +2589,22 @@ fn reusable_group_tile<'a>(
 /// first differing tile, including any partial tail.
 fn repeat_group_slots(
     columns: &RecordColumns<'_>,
+    layout: &partitioned::Utf8Tiles<'_>,
     plan: &AssignmentPlan,
     pairs: &mut Vec<(u32, u32)>,
     context: &WindowInputContext<'_>,
 ) -> Result<usize> {
     use partitioned::UTF8_TILE_ROWS as TILE;
 
-    let Some((layout, window)) = reusable_group_tile(columns, plan, pairs.len()) else {
+    #[cfg(test)]
+    kernel_tests::GROUP_TILE_ATTEMPTS.with(|calls| calls.set(calls.get() + 1));
+    let &[(start, end)] = plan.open.as_slice() else {
         return Ok(TILE);
     };
+    if pairs.len() != TILE {
+        return Ok(TILE);
+    }
+    let window = start.as_micros()..end.as_micros();
     let mut next = TILE;
     for (index, chunk) in columns.event_time.values.chunks_exact(TILE).enumerate() {
         context.check_cancelled()?;

@@ -1,6 +1,8 @@
 use super::*;
 
 thread_local! {
+    pub(super) static INTEGER_GROUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static GROUP_TILE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TIMESTAMP_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static STRING_GROUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static WINDOW_START_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -880,6 +882,56 @@ fn test_stream_perf_periodic_string_groups_verify_keys_after_reordering() {
 }
 
 #[test]
+fn integer_group_prediction_checks_nulls_and_both_key_columns() {
+    let values = [None, Some(0), Some(i64::MIN), Some(0)];
+    let partitions = [1, 1, 1, 2];
+    let expected = [0, 1, 2, 3, 0, 1, 2, 3, 1, 0, 3, 2];
+    let keys = Int64Array::from_iter(expected.map(|group| values[group]));
+    let other = Int64Array::from_iter_values(expected.map(|group| partitions[group]));
+    let record = RecordBatch::try_from_iter([
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![0; expected.len()])) as ArrayRef,
+        ),
+        ("value", Arc::new(keys) as ArrayRef),
+        ("other", Arc::new(other) as ArrayRef),
+    ])
+    .unwrap();
+    let spec = spec(&[AggregateFunction::Count])
+        .group_by(["value", "other"])
+        .unwrap();
+    let operator = WindowAggregateOperator::new("window", record.schema(), spec.clone()).unwrap();
+    let columns = RecordColumns::new(&record, &spec, &operator.compiled, "window").unwrap();
+    let mut scratch = operator.new_scratch();
+    INTEGER_GROUP_LOOKUPS.set(0);
+    for (row, group) in expected.into_iter().enumerate() {
+        assert_eq!(
+            scratch
+                .intern_group(&columns, row, "window", &spec.group_by)
+                .unwrap(),
+            group
+        );
+    }
+    assert_eq!(INTEGER_GROUP_LOOKUPS.get(), 8);
+}
+
+#[test]
+fn ordinary_group_slots_skip_tile_processing() {
+    let rows = 4 * partitioned::UTF8_TILE_ROWS;
+    let keys = [None, Some("a"), Some("bb"), Some("c")];
+    let strings = string_record(false, &keys.repeat(rows / keys.len()));
+    let integers = record(Arc::new(Int64Array::from(vec![1; rows])));
+    for input in [integers, strings] {
+        let spec = spec(&[AggregateFunction::Count])
+            .group_by(["value"])
+            .unwrap();
+        GROUP_TILE_ATTEMPTS.set(0);
+        assert_columnar_matches_reference(&input, spec, rows / 2, 10);
+        assert_eq!(GROUP_TILE_ATTEMPTS.get(), 0);
+    }
+}
+
+#[test]
 fn single_window_reuses_verified_utf8_group_slots() {
     let rows = 2_057;
     let record = timestamp_reuse_record(
@@ -911,7 +963,9 @@ fn single_window_reuses_verified_utf8_group_slots() {
     let context = StreamOperatorContext::new(&job, "window", None);
     let expected = reference.prepare_input_batch(&batch, &context).unwrap();
     TIMESTAMP_CONVERSIONS.set(0);
+    GROUP_TILE_ATTEMPTS.set(0);
     let actual = fast.prepare_input_batch(&batch, &context).unwrap();
+    assert_eq!(GROUP_TILE_ATTEMPTS.get(), 1);
     assert_same_update(&actual, &expected);
     assert!(
         TIMESTAMP_CONVERSIONS.get() < rows / 2,
