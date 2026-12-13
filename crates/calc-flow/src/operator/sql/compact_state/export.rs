@@ -21,7 +21,7 @@ const STRING_STEP_BYTES: usize = 64 * 1024;
 
 pub(super) struct ExportCursor<'a> {
     native: &'a IncrementalSql,
-    slots: Option<Vec<usize>>,
+    slots: Option<Cow<'a, [usize]>>,
     name: &'a str,
     records: Vec<RecordBatch>,
     arrays: Vec<ArrayRef>,
@@ -58,11 +58,7 @@ impl<'a> ExportCursor<'a> {
         let (record_count, charge) = export_structure_charge(native, rows, width, dirty, name)?;
         let reservation = native.scratch.new_empty();
         ensure_reservation(&reservation, charge, name)?;
-        let selected_slots = dirty.then(|| {
-            let mut slots = native.dirty.slots().to_vec();
-            slots.sort_unstable();
-            slots
-        });
+        let selected_slots = dirty.then(|| native.dirty.ordered_slots());
         let slots = record_count
             .checked_mul(width)
             .ok_or_else(|| df_error(name, "native export slot count overflowed"))?;
