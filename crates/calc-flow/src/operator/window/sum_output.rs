@@ -38,13 +38,12 @@ impl Chunk {
         self.rows * FIXED + self.string_bytes + OFFSET
     }
 
-    pub(super) fn build(
-        self,
+    fn columns(
+        &self,
         entries: &mut btree_map::Iter<'_, WindowKey, AccumulatorRow>,
         schema: &SchemaRef,
         operator_id: &str,
-        sequence: u64,
-    ) -> Result<Batch> {
+    ) -> Result<Vec<ArrayRef>> {
         let mut starts = Vec::with_capacity(self.rows);
         let mut ends = Vec::with_capacity(self.rows);
         let mut groups = StringBuilder::with_capacity(self.rows, self.string_bytes);
@@ -57,12 +56,22 @@ impl Chunk {
             );
             sums.push(finalize_accumulator(&entry.aggregates[0])?);
         }
-        let arrays: Vec<ArrayRef> = vec![
+        Ok(vec![
             Arc::new(TimestampMicrosecondArray::from(starts).with_timezone("UTC")),
             Arc::new(TimestampMicrosecondArray::from(ends).with_timezone("UTC")),
             Arc::new(groups.finish()),
             scalar_array(schema.field(3).data_type(), &sums, operator_id)?,
-        ];
+        ])
+    }
+
+    pub(super) fn build(
+        self,
+        entries: &mut btree_map::Iter<'_, WindowKey, AccumulatorRow>,
+        schema: &SchemaRef,
+        operator_id: &str,
+        sequence: u64,
+    ) -> Result<Batch> {
+        let arrays = self.columns(entries, schema, operator_id)?;
         let record = RecordBatch::try_new(Arc::clone(schema), arrays).map_err(|error| {
             operator_error(
                 operator_id,
@@ -78,6 +87,25 @@ impl Chunk {
     }
 }
 
+fn supports(operator: &WindowAggregateOperator) -> bool {
+    matches!(operator.compiled.group_columns.as_slice(), [group] if group.data_type == DataType::Utf8)
+        && matches!(operator.spec.aggregates.as_slice(), [aggregate] if aggregate.function == AggregateFunction::Sum)
+}
+
+/// Check both SUM conversion and admission of the row in an empty chunk.
+fn group_bytes(entry: &AccumulatorRow, max_bytes: usize) -> Option<usize> {
+    let Some(ScalarValue::String(group)) = &entry.group_values[0] else {
+        return None;
+    };
+    match entry.aggregates[0] {
+        AccumulatorValue::SignedSum(Some(value)) if i64::try_from(value).is_ok() => {}
+        AccumulatorValue::UnsignedSum(Some(value)) if u64::try_from(value).is_ok() => {}
+        AccumulatorValue::FloatSum(Some(_)) => {}
+        _ => return None,
+    }
+    (FIXED + group.len() + OFFSET <= max_bytes).then_some(group.len())
+}
+
 /// The general chunker owns null bitmaps, unsupported shapes and diagnostics
 /// for a row that cannot fit. In all those cases leave the full prefix intact.
 pub(super) fn plan<'a>(
@@ -85,40 +113,24 @@ pub(super) fn plan<'a>(
     entries: impl Iterator<Item = &'a AccumulatorRow>,
     budget: EdgeBudget,
 ) -> Option<Vec<Chunk>> {
-    if budget.max_rows == 0
-        || operator.compiled.group_columns.len() != 1
-        || operator.compiled.group_columns[0].data_type != DataType::Utf8
-        || operator.spec.aggregates.len() != 1
-        || operator.spec.aggregates[0].function != AggregateFunction::Sum
-    {
+    if budget.max_rows == 0 || !supports(operator) {
         return None;
     }
     let mut chunks = Vec::new();
     let mut current = Chunk::default();
     for entry in entries {
-        let Some(ScalarValue::String(group)) = &entry.group_values[0] else {
-            return None;
-        };
-        match entry.aggregates[0] {
-            AccumulatorValue::SignedSum(Some(value)) if i64::try_from(value).is_ok() => {}
-            AccumulatorValue::UnsignedSum(Some(value)) if u64::try_from(value).is_ok() => {}
-            AccumulatorValue::FloatSum(Some(_)) => {}
-            _ => return None,
-        }
-        let row_bytes = FIXED + group.len();
-        if row_bytes + OFFSET > budget.max_bytes {
-            return None;
-        }
+        let string_bytes = group_bytes(entry, budget.max_bytes)?;
+        let row_bytes = FIXED + string_bytes;
         // The group key size bound guarantees each key fits a UTF-8 offset.
         // Also split when a very large row budget would overflow a group buffer.
         if current.rows == budget.max_rows
             || current.bytes() > budget.max_bytes - row_bytes
-            || i32::try_from(current.string_bytes + group.len()).is_err()
+            || i32::try_from(current.string_bytes + string_bytes).is_err()
         {
             chunks.push(std::mem::take(&mut current));
         }
         current.rows += 1;
-        current.string_bytes += group.len();
+        current.string_bytes += string_bytes;
     }
     chunks.push(current);
     Some(chunks)
