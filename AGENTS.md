@@ -357,10 +357,10 @@ statements, multiple statements, and table backend selectors.
 
 ## Release invariants
 
-- **Freeze every release when the user requests it.** Record that date and
-  the exact `main` SHA immediately. Never include later merges, even during
-  retries. Follow [the snapshot procedure](docs/release-snapshot.md) for both
-  packages. Only release preparation may change the frozen tree.
+- **Freeze every release when the user requests it.** Immediately record
+  the request date and full `main` commit hash. Later merges require a new
+  release request. Use [the same frozen snapshot](docs/release-snapshot.md)
+  for both packages and all retries. Limit edits to release preparation.
 - Workspace crate and Python distribution versions move together as calendar
   versions (`YYYY.M.D` request dates, for example `2026.9.22`). The binding's
   Rust dependency is exact. Annotated `calc-flow-python-v<version>` and

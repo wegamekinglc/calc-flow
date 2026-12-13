@@ -59,13 +59,17 @@ def verify_snapshot(root: Path, version: str, main: str) -> None:
     if git_output(root, "rev-list", "--merges", f"{base}..{candidate}"):
         raise ValueError("release preparation must not merge later changes")
 
+    _verify_changes(root, base, candidate, version)
+
+
+def _verify_changes(root: Path, base: str, candidate: str, version: str) -> None:
     original = git_output(root, "show", f"{base}:pyproject.toml")
     previous = tomllib.loads(original)["project"]["version"]
     paths = git_output(
         root, "diff", "--no-renames", "--name-only", "-z", base, candidate
     )
-    for path in paths.split("\0"):
-        if not path or path in RELEASE_FILES:
+    for path in filter(None, paths.split("\0")):
+        if path in RELEASE_FILES:
             continue
         if path.startswith("docs/") and path.endswith(".md"):
             continue
