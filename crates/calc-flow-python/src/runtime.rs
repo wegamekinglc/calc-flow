@@ -128,6 +128,7 @@ impl Drop for PythonAwaitLease {
 }
 
 struct PythonAwaitState {
+    native_owner: AtomicBool,
     cancel_requested: AtomicBool,
     event_loop: Arc<PythonRoot>,
     task: Mutex<Option<Arc<PythonRoot>>>,
@@ -136,6 +137,7 @@ struct PythonAwaitState {
 impl PythonAwaitState {
     fn new(event_loop: Py<PyAny>) -> Self {
         Self {
+            native_owner: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             event_loop: Arc::new(PythonRoot::new(event_loop)),
             task: Mutex::new(None),
@@ -180,6 +182,12 @@ impl PythonAwaitState {
     }
 
     fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        // The Rust cancellation guard owns these shared references until
+        // completion or cancellation handoff. Counting them as internal GC
+        // edges would let Python reclaim a task still awaited by the runtime.
+        if self.native_owner.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let task = self.task.lock().clone();
         visit.call(self.event_loop.object())?;
         if let Some(task) = task {
@@ -421,15 +429,22 @@ struct PythonAwaitCancelGuard {
 }
 
 impl PythonAwaitCancelGuard {
+    fn new(state: Arc<PythonAwaitState>) -> Self {
+        state.native_owner.store(true, Ordering::Release);
+        Self { state: Some(state) }
+    }
+
     fn disarm(&mut self) {
-        let state = self.state.take();
-        drop(state);
+        if let Some(state) = self.state.take() {
+            state.native_owner.store(false, Ordering::Release);
+        }
     }
 
     fn cancel(&mut self) {
-        if let Some(state) = self.state.take() {
+        if let Some(state) = &self.state {
             state.request_cancel();
         }
+        self.disarm();
     }
 }
 
@@ -498,6 +513,7 @@ fn schedule_python_await(
     if let Some(trace) = trace {
         trace.queued();
     }
+    let cancellation = PythonAwaitCancelGuard::new(state);
     PythonAwaitDispatcher::submit(
         context
             .dispatcher
@@ -506,7 +522,7 @@ fn schedule_python_await(
             .cast::<PythonAwaitDispatcher>()?,
         scheduler,
     )?;
-    Ok((receiver, PythonAwaitCancelGuard { state: Some(state) }))
+    Ok((receiver, cancellation))
 }
 
 async fn await_python_result(
@@ -1160,6 +1176,42 @@ asyncio.run(exercise())
     }
 
     #[test]
+    fn native_guard_keeps_task_rooted_after_receiver_drop() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            let task = PyDict::new(py).into_any().unbind();
+            let state = Arc::new(PythonAwaitState::new(py.None()));
+            state.register_task(task.clone_ref(py));
+            let mut guard = PythonAwaitCancelGuard::new(Arc::clone(&state));
+            let completer = Py::new(
+                py,
+                PythonAwaitCompleter {
+                    state: Some(state),
+                    // Drop the receiver before the Rust cancellation guard.
+                    completion: completion(),
+                },
+            )
+            .unwrap();
+            locals.set_item("completer", completer).unwrap();
+            locals.set_item("task", task).unwrap();
+            py.run(
+                c"import gc\nassert all(o is not task for o in gc.get_referents(completer))",
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            guard.cancel();
+            py.run(
+                c"assert any(o is task for o in gc.get_referents(completer))",
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn gc_referents_keep_pending_await_resources_reachable() {
         Python::initialize();
         Python::attach(|py| {
@@ -1210,9 +1262,7 @@ asyncio.run(exercise())
         let state = Python::attach(|py| Arc::new(PythonAwaitState::new(py.None())));
         let (sender, receiver) = tokio::sync::oneshot::channel();
         drop(sender);
-        let mut cancellation = PythonAwaitCancelGuard {
-            state: Some(Arc::clone(&state)),
-        };
+        let mut cancellation = PythonAwaitCancelGuard::new(Arc::clone(&state));
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let error = runtime
             .block_on(await_python_result(receiver, &mut cancellation))
