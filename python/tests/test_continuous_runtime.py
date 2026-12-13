@@ -919,12 +919,18 @@ def test_blocking_started_job_gc_reaps_owned_event_loop(tmp_path: Path) -> None:
     assert not thread.is_alive()
 
 
-def test_abandoned_job_reaps_python_connector(tmp_path: Path) -> None:
+@pytest.mark.parametrize("owns_job", [False, True], ids=["abandon", "cancel"])
+def test_pending_source_releases_connector_on_drop_or_cancel(
+    tmp_path: Path, owns_job: bool
+) -> None:
     async def exercise() -> None:
+        entered = asyncio.Event()
         source_closed = asyncio.Event()
         sink_closed = asyncio.Event()
 
         class Source:
+            owner: object | None = None
+
             def capabilities(self) -> object:
                 from calc_flow import (
                     NativeWatermarkCapability,
@@ -945,6 +951,7 @@ def test_abandoned_job_reaps_python_connector(tmp_path: Path) -> None:
                 return None
 
             async def next(self) -> None:
+                entered.set()
                 await asyncio.Event().wait()
 
             async def close(self) -> None:
@@ -970,7 +977,12 @@ def test_abandoned_job_reaps_python_connector(tmp_path: Path) -> None:
             ManagedCheckpointRuntime(tmp_path),
         ).start_async()
         reference = weakref.ref(job)
-        del job
+        source.owner = job if owns_job else reference
+        await entered.wait()
+        gc.collect()
+        if owns_job:
+            assert (await job.cancel_async()).state == "cancelled"
+        del source, job
         gc.collect()
         await asyncio.wait_for(
             asyncio.gather(source_closed.wait(), sink_closed.wait()), timeout=1
@@ -1257,6 +1269,8 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
 ) -> None:
     async def exercise() -> None:
         polled = asyncio.Event()
+        source_poll = None
+        poll_cancelled = asyncio.Event()
         pre_commit_entered = asyncio.Event()
         pre_commit_release = asyncio.Event()
         commit_completed = asyncio.Event()
@@ -1276,8 +1290,16 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
                 return None
 
             async def next(self) -> None:
+                nonlocal source_poll
+                task = asyncio.current_task()
+                assert task is not None
+                source_poll = weakref.ref(task)
                 polled.set()
-                await asyncio.Event().wait()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    poll_cancelled.set()
+                    raise
 
             async def close(self) -> None:
                 return None
@@ -1333,6 +1355,11 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
         with pytest.raises(asyncio.CancelledError):
             await observer
         assert job.status()["state"] == "running"
+        # No Python owner retains the event awaited by Source.next().
+        # The live native poll must still own the suspended task.
+        gc.collect()
+        assert source_poll is not None and source_poll() is not None
+        assert not poll_cancelled.is_set()
         pre_commit_release.set()
         await asyncio.wait_for(commit_completed.wait(), timeout=1)
         assert await job.trigger_checkpoint_async() == 2
@@ -1340,5 +1367,8 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
         assert commits == [1, 2]
         assert (await job.cancel_async()).state == "cancelled"
         assert job.status()["task_count"] == 0
+        gc.collect()
+        assert poll_cancelled.is_set()
+        assert source_poll() is None
 
     asyncio.run(exercise())
