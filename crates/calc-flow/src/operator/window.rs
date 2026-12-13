@@ -1346,9 +1346,7 @@ impl WindowAggregateOperator {
             let mut pairs = std::mem::take(&mut scratch.pairs);
             pairs.clear();
             pairs.reserve(record.num_rows());
-            for row in 0..record.num_rows() {
-                self.prepare_row_slots(&columns, row, context, &mut scratch, &mut pairs)?;
-            }
+            self.prepare_record_slots(&columns, context, &mut scratch, &mut pairs)?;
             for (ordinal, (column, _)) in columns.aggregates.iter().enumerate() {
                 kernels::update_column(&mut scratch.columns[ordinal], column, &pairs).map_err(
                     |message| {
@@ -1362,6 +1360,29 @@ impl WindowAggregateOperator {
             scratch.pairs = pairs;
         }
         Ok(scratch.into_update())
+    }
+
+    fn prepare_record_slots<'a>(
+        &self,
+        columns: &RecordColumns<'a>,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'a>,
+        pairs: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        let rows = columns.event_time.values.len();
+        let first = rows.min(partitioned::UTF8_TILE_ROWS);
+        for row in 0..first {
+            self.prepare_row_slots(columns, row, context, scratch, pairs)?;
+        }
+        let next = if first < rows && self.compiled.geometry.overlap == 1 {
+            repeat_group_slots(columns, &scratch.assignment_plan, pairs, context)?
+        } else {
+            first
+        };
+        for row in next..rows {
+            self.prepare_row_slots(columns, row, context, scratch, pairs)?;
+        }
+        Ok(())
     }
 
     /// Pass one of the columnar path: resolve the row's open assignments into
@@ -2557,6 +2578,72 @@ fn record_null_event_time(metrics: &mut PreparedInputMetrics, operator_id: &str)
         .checked_add(1)
         .ok_or_else(|| operator_error(operator_id, "null event-time row counter overflowed"))?;
     Ok(())
+}
+
+fn reusable_group_tile<'a>(
+    columns: &RecordColumns<'a>,
+    plan: &AssignmentPlan,
+    pair_count: usize,
+) -> Option<(partitioned::Utf8Tiles<'a>, std::ops::Range<i64>)> {
+    let &[(start, end)] = plan.open.as_slice() else {
+        return None;
+    };
+    let [(key, _)] = columns.groups.as_slice() else {
+        return None;
+    };
+    let TypedValues::Utf8(keys) = key.values else {
+        return None;
+    };
+    if pair_count != partitioned::UTF8_TILE_ROWS
+        || columns.event_time.unit != TimeUnit::Microsecond
+        || columns.event_time.nulls.is_some()
+        || u32::try_from(keys.len()).is_err()
+    {
+        return None;
+    }
+    let window = start.as_micros()..end.as_micros();
+    partitioned::Utf8Tiles::new(
+        keys,
+        #[cfg(test)]
+        None,
+    )
+    .map(|layout| (layout, window))
+}
+
+/// Reuse the first tile's resolved slots only for an identical key layout
+/// entirely inside one open tumbling window. The aggregate kernels still
+/// consume each original row in order. Resume ordinary resolution at the
+/// first differing tile, including any partial tail.
+fn repeat_group_slots(
+    columns: &RecordColumns<'_>,
+    plan: &AssignmentPlan,
+    pairs: &mut Vec<(u32, u32)>,
+    context: &WindowInputContext<'_>,
+) -> Result<usize> {
+    use partitioned::UTF8_TILE_ROWS as TILE;
+
+    let Some((layout, window)) = reusable_group_tile(columns, plan, pairs.len()) else {
+        return Ok(TILE);
+    };
+    let mut next = TILE;
+    for (index, chunk) in columns.event_time.values.chunks_exact(TILE).enumerate() {
+        context.check_cancelled()?;
+        if !chunk.iter().all(|time| window.contains(time)) {
+            break;
+        }
+        if index == 0 {
+            continue;
+        }
+        if !layout.matches(next) {
+            break;
+        }
+        for offset in 0..TILE {
+            let row = u32::try_from(next + offset).expect("record length fits u32");
+            pairs.push((pairs[offset].0, row));
+        }
+        next += TILE;
+    }
+    Ok(next)
 }
 
 /// Resolves the open assignments and late metrics of `latest_start` unless

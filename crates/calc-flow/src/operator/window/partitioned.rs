@@ -30,7 +30,7 @@ const LANES: usize = 4;
 const PILOT_MIN_ROWS: usize = 262_144;
 const ROW_WORK_BYTES: usize = 512;
 const UTF8_TILE_WORDS: usize = 8;
-const UTF8_TILE_ROWS: usize = UTF8_TILE_WORDS * u64::BITS as usize;
+pub(super) const UTF8_TILE_ROWS: usize = UTF8_TILE_WORDS * u64::BITS as usize;
 
 #[derive(Default)]
 struct WindowPartitionRequest {
@@ -1018,7 +1018,7 @@ fn repeated_utf8_prefix(
     })
 }
 
-struct Utf8Tiles<'a> {
+pub(super) struct Utf8Tiles<'a> {
     data: &'a [u8],
     offsets: &'a [i32],
     first_offsets: &'a [i32],
@@ -1028,7 +1028,7 @@ struct Utf8Tiles<'a> {
 }
 
 impl<'a> Utf8Tiles<'a> {
-    fn new(
+    pub(super) fn new(
         keys: &'a StringArray,
         #[cfg(test)] probe: Option<&'a WindowRouteProbe>,
     ) -> Option<Self> {
@@ -1079,7 +1079,7 @@ impl<'a> Utf8Tiles<'a> {
     }
 
     #[inline]
-    fn matches(&self, row: usize) -> bool {
+    pub(super) fn matches(&self, row: usize) -> bool {
         let tile_offsets = &self.offsets[row..=row + UTF8_TILE_ROWS];
         let first_origin = self.first_offsets[0];
         let tile_origin = tile_offsets[0];
