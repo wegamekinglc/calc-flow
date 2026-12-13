@@ -1848,8 +1848,23 @@ impl WindowAggregateOperator {
     /// created in the same epoch cancels its upsert; any other closed window
     /// owes the next checkpoint a tombstone.
     fn mark_closed(&mut self, removed: BTreeMap<WindowKey, AccumulatorRow>) {
+        let marks = &mut self.state.checkpoint_marks;
+        // Every live window has a positive charge, including sharded state.
+        // Once none remain, every creation mark refers to a removed key.
+        // Equal counts then prove that no persisted key needs a tombstone.
+        // Avoid scanning a sparse table retained from a larger epoch.
+        if self.state.accumulator_bytes == 0
+            && marks.len() == removed.len()
+            && marks.capacity() / 2 <= marks.len()
+            && marks.values().all(|mark| mark.created)
+        {
+            marks.clear();
+            return;
+        }
         for (key, entry) in removed {
-            match self.state.checkpoint_marks.entry(key) {
+            #[cfg(test)]
+            tests::CLOSE_MARK_PROBES.with(|calls| calls.set(calls.get() + 1));
+            match marks.entry(key) {
                 Entry::Occupied(slot) if slot.get().created => {
                     slot.remove();
                 }
@@ -5066,6 +5081,98 @@ mod tests {
         assert!(error.to_string().contains("window state budget exceeded"));
         assert!(operator.state.accumulators.is_empty());
         assert_eq!(operator.state.accumulator_bytes, 0);
+    }
+
+    thread_local! {
+        pub(super) static CLOSE_MARK_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[tokio::test]
+    async fn complete_same_epoch_close_skips_per_key_mark_probes() {
+        let job = budget_test_job();
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut operator = checkpoint_segment_operator();
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        let batch = budget_test_batch(&[0, 60_000_000, 120_000_000]);
+        operator
+            .process_data("input", batch, &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(operator.state.checkpoint_marks.len(), 3);
+        operator
+            .on_end(&context, &mut RejectOutput)
+            .await
+            .unwrap_err();
+        assert_eq!(operator.state.checkpoint_marks.len(), 3);
+        CLOSE_MARK_PROBES.set(0);
+        operator.on_end(&context, &mut output).await.unwrap();
+        assert_eq!(output.drain("output")[0].as_data().unwrap().num_rows(), 3);
+        assert!(operator.state.checkpoint_marks.is_empty());
+        assert_eq!(CLOSE_MARK_PROBES.get(), 0);
+        assert!(
+            operator
+                .checkpoint(crate::Epoch::INITIAL)
+                .unwrap()
+                .segments
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_close_preserves_new_marks_when_counts_match() {
+        let job = budget_test_job();
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut operator = checkpoint_segment_operator();
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        operator
+            .process_data("input", budget_test_batch(&[0]), &context, &mut output)
+            .await
+            .unwrap();
+        operator.checkpoint(crate::Epoch::INITIAL).unwrap();
+        operator
+            .process_data(
+                "input",
+                budget_test_batch(&[60_000_000]),
+                &context,
+                &mut output,
+            )
+            .await
+            .unwrap();
+        assert_eq!(operator.state.checkpoint_marks.len(), 1);
+        operator
+            .on_watermark(EventTime::from_micros(60_000_000), &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(operator.state.checkpoint_marks.len(), 2);
+        let snapshot = operator.checkpoint(crate::Epoch::new(2).unwrap()).unwrap();
+        let mut restored = checkpoint_segment_operator();
+        restored.restore(&snapshot).unwrap();
+        assert_eq!(restored.state.accumulators.len(), 1);
+        let (key, _) = restored.state.accumulators.first_key_value().unwrap();
+        assert_eq!(key.start, EventTime::from_micros(60_000_000));
+    }
+
+    #[tokio::test]
+    async fn complete_close_keeps_tombstone_for_a_persisted_update() {
+        let job = budget_test_job();
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut operator = checkpoint_segment_operator();
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        operator
+            .process_data("input", budget_test_batch(&[0]), &context, &mut output)
+            .await
+            .unwrap();
+        operator.checkpoint(crate::Epoch::INITIAL).unwrap();
+        operator
+            .process_data("input", budget_test_batch(&[1]), &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(operator.state.checkpoint_marks.len(), 1);
+        operator.on_end(&context, &mut output).await.unwrap();
+        let snapshot = operator.checkpoint(crate::Epoch::new(2).unwrap()).unwrap();
+        let mut restored = checkpoint_segment_operator();
+        restored.restore(&snapshot).unwrap();
+        assert!(restored.state.accumulators.is_empty());
     }
 
     #[tokio::test]
