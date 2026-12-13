@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use arrow_array::{ffi::FFI_ArrowArray, ffi_stream::RecordBatchStreamReader};
+use arrow_array::{
+    ffi::FFI_ArrowArray,
+    ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader},
+};
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow, Table, ToPyArrow};
 use datafusion::arrow::{
     array::{Array, ArrayData, ArrayRef, StructArray, make_array},
@@ -14,7 +17,7 @@ use pyo3::{
     intern,
     prelude::*,
     sync::PyOnceLock,
-    types::{PyList, PyModule, PyString},
+    types::{PyCapsule, PyList, PyModule, PyString},
 };
 
 // Retain the resolved callable so arrow-pyarrow only sees one lookup on the producer.
@@ -322,17 +325,38 @@ fn append_record(
     records.append(importer.call1((array_ptr, schema))?)
 }
 
+// Hand the owned reader to pyarrow.table in a single C stream. An intermediate
+// PyArrow RecordBatchReader would export it back to C for a second import.
+#[pyclass]
+struct ArrowTableStream(Option<Py<PyCapsule>>);
+
+#[pymethods]
+impl ArrowTableStream {
+    #[pyo3(signature = (_requested_schema=None, /))]
+    fn __arrow_c_stream__(
+        &mut self,
+        _requested_schema: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyCapsule>> {
+        self.0
+            .take()
+            .ok_or_else(|| PyValueError::new_err("Arrow stream already consumed"))
+    }
+}
+
 pub(crate) fn export_table(
     py: Python<'_>,
     reader: Box<dyn RecordBatchReader + Send>,
 ) -> PyResult<Bound<'_, PyAny>> {
-    let reader = reader.into_pyarrow(py)?;
     if supports_capsules(py)? {
+        let stream = FFI_ArrowArrayStream::new(reader);
+        let capsule = PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?;
         py.import(intern!(py, "pyarrow"))?
             .getattr(intern!(py, "table"))?
-            .call1((reader,))
+            .call1((ArrowTableStream(Some(capsule.unbind())),))
     } else {
-        reader.call_method0(intern!(py, "read_all"))
+        reader
+            .into_pyarrow(py)?
+            .call_method0(intern!(py, "read_all"))
     }
 }
 
