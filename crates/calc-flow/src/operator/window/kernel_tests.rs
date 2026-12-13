@@ -878,3 +878,84 @@ fn test_stream_perf_periodic_string_groups_verify_keys_after_reordering() {
     assert_eq!(groups, [0, 1, 2, 0, 1, 2, 0, 2, 1, 3, 0, 1]);
     assert_eq!(STRING_GROUP_LOOKUPS.get(), 6);
 }
+
+#[test]
+fn single_window_reuses_verified_utf8_group_slots() {
+    let rows = 2_057;
+    let record = timestamp_reuse_record(
+        Arc::new(TimestampMicrosecondArray::from(
+            (0..rows)
+                .map(|row| i64::try_from(row).unwrap())
+                .collect::<Vec<_>>(),
+        )),
+        ["a", "bc", "a", "d"]
+            .into_iter()
+            .cycle()
+            .take(rows)
+            .collect(),
+        [Some(1e16), Some(1.0), None, Some(-1e16)]
+            .into_iter()
+            .cycle()
+            .take(rows)
+            .collect(),
+    );
+    let spec = WindowSpec::tumbling("time", Duration::from_micros(4_096))
+        .unwrap()
+        .group_by(["group"])
+        .unwrap()
+        .aggregate(AggregateFunction::Sum, "value", "s")
+        .unwrap();
+    let (fast, reference) = operator_pair(record.schema(), spec.clone());
+    let batch = Batch::table(vec![record.clone()], crate::BatchMetadata::default()).unwrap();
+    let job = equivalence_job();
+    let context = StreamOperatorContext::new(&job, "window", None);
+    let expected = reference.prepare_input_batch(&batch, &context).unwrap();
+    TIMESTAMP_CONVERSIONS.set(0);
+    let actual = fast.prepare_input_batch(&batch, &context).unwrap();
+    assert_same_update(&actual, &expected);
+    assert!(
+        TIMESTAMP_CONVERSIONS.get() < rows / 2,
+        "replanned {} row timestamps",
+        TIMESTAMP_CONVERSIONS.get()
+    );
+    assert_columnar_matches_reference(&record, spec, 1_028, 4_096);
+}
+
+#[test]
+fn group_slots_fall_back_at_changed_keys_times_and_late_rows() {
+    let rows = 4_098;
+    let mut groups = ["a", "bc"]
+        .into_iter()
+        .cycle()
+        .take(rows)
+        .collect::<Vec<_>>();
+    let mut times = vec![Some(2); rows];
+    // The record starts at row one. Move a boundary inside its third tile.
+    groups[1_026] = "ab";
+    groups[1_027] = "c";
+    let tile = partitioned::UTF8_TILE_ROWS;
+    let first = &groups[1..=tile];
+    let changed = &groups[2 * tile + 1..=3 * tile];
+    assert_eq!(first.concat(), changed.concat());
+    assert_ne!(first, changed);
+    times[3_200] = Some(11);
+    times[3_210] = Some(-1);
+    let spec = spec(&[AggregateFunction::Sum, AggregateFunction::Count])
+        .group_by(["group"])
+        .unwrap();
+    for nullable in [false, true] {
+        if nullable {
+            times[2_800] = None;
+        }
+        let record = timestamp_reuse_record(
+            Arc::new(TimestampMicrosecondArray::from(times.clone())),
+            groups.clone(),
+            [Some(1.0), None, Some(-4.0)]
+                .into_iter()
+                .cycle()
+                .take(rows)
+                .collect(),
+        );
+        assert_columnar_matches_reference(&record.slice(1, rows - 1), spec.clone(), 2_048, 0);
+    }
+}
