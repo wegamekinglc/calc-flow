@@ -583,3 +583,208 @@ fn test_indicator_lag_warmup_uses_representable_controlled_nested_null() {
     assert!(result.is_null(0));
     assert_eq!(result.data_type(), &DataType::List(Arc::clone(&child)));
 }
+
+#[tokio::test]
+async fn test_stream_perf_rsi_nullable_boolean_payload_survives_resume() {
+    use datafusion::arrow::array::BooleanArray;
+    let mut source = boolean_rsi();
+    let schema = source.input_ports[0].schema().unwrap().clone();
+    assert!(source.indicator_resources.is_none());
+    assert_eq!(source.state_layout_version(), 5);
+    let job = crate::StreamJobContext::new(
+        1,
+        TEST_FINGERPRINT,
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = StreamOperatorContext::new(&job, "rolling", None);
+    let mut sink = crate::EdgeCollector::new(source.output_ports().to_vec());
+    let base = float64_fast_record(&[
+        (1, "a", 1, Some(1.0)),
+        (2, "a", 2, Some(2.0)),
+        (3, "a", 3, Some(3.0)),
+        (4, "a", 4, Some(4.0)),
+        (5, "a", 5, Some(5.0)),
+    ]);
+    let flags = BooleanArray::from(vec![Some(true), None, Some(false), None, Some(true)]);
+    let mut columns = base.columns().to_vec();
+    columns.push(Arc::new(flags.clone()));
+    let record = RecordBatch::try_new(schema, columns).unwrap();
+    source
+        .process_data(
+            "input",
+            Batch::table(vec![record], BatchMetadata::default()).unwrap(),
+            &context,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    source
+        .on_watermark(EventTime::from_micros(3), &context, &mut sink)
+        .await
+        .unwrap();
+    source.prepare_checkpoint_async(&context).await.unwrap();
+    let snapshot = source.checkpoint(Epoch::new(1).unwrap()).unwrap();
+    assert_eq!(snapshot.inline_metadata["state_layout_version"], json!(7));
+    let mut restored = boolean_rsi();
+    let other = StreamOperatorContext::new(&job, "other", None);
+    assert!(restored.restore_async(&snapshot, &other).await.is_err());
+    assert_eq!(restored.state.next_output_sequence, 0);
+    restored.restore_async(&snapshot, &context).await.unwrap();
+    restored.on_end(&context, &mut sink).await.unwrap();
+    let output = sink.drain("output");
+    let records = output
+        .iter()
+        .flat_map(|batch| batch.as_data().unwrap().table_payload().unwrap().batches())
+        .cloned()
+        .collect::<Vec<_>>();
+    let result = concat_batches(&records[0].schema(), &records).unwrap();
+    assert_eq!(result.column(6).as_ref(), &flags as &dyn Array);
+    let rsi = result
+        .column(7)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert!(rsi.is_valid(4));
+    assert_eq!(rsi.value(4).to_bits(), 100.0_f64.to_bits());
+}
+
+fn boolean_rsi() -> RollingOperator {
+    let mut spec = kernel_spec(json!([
+        {"kind":"rsi", "primitive_version":1, "input":"price", "output":"rsi", "period":2}
+    ]));
+    spec.state_layout_version = 5;
+    let mut fields = kernel_schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("flag", DataType::Boolean, true)));
+    RollingOperator::new("rolling", Arc::new(Schema::new(fields)), spec).unwrap()
+}
+
+async fn legacy_boolean_cut(context: &StreamOperatorContext<'_>) -> crate::OperatorStateSnapshot {
+    // Reproduce the worker and row codec used before Boolean slab admission.
+    let mut source = boolean_rsi();
+    let (resources, state) = super::super::indicators::Resources::for_indicator("rolling").unwrap();
+    source.checkpoint_workers = Some(resources.workers());
+    source.indicator_resources = Some(resources);
+    source.state = super::super::indicators::StateOwner::Shared(state);
+    let mut sink = crate::EdgeCollector::new(source.output_ports().to_vec());
+    let base = float64_fast_record(&[
+        (1, "a", 1, Some(1.0)),
+        (2, "a", 2, Some(2.0)),
+        (3, "a", 3, Some(3.0)),
+        (4, "a", 4, Some(2.0)),
+        (5, "b", 5, Some(5.0)),
+    ]);
+    let mut columns = base.columns().to_vec();
+    columns.push(Arc::new(datafusion::arrow::array::BooleanArray::from(
+        vec![true; 5],
+    )));
+    let schema = source.input_ports[0].schema().unwrap().clone();
+    let record = RecordBatch::try_new(schema, columns).unwrap();
+    source
+        .process_data(
+            "input",
+            Batch::table(vec![record], BatchMetadata::default()).unwrap(),
+            context,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+    source
+        .on_watermark(EventTime::from_micros(3), context, &mut sink)
+        .await
+        .unwrap();
+    source.prepare_checkpoint_async(context).await.unwrap();
+    let snapshot = source.checkpoint(Epoch::INITIAL).unwrap();
+    assert_eq!(snapshot.inline_metadata["state_layout_version"], json!(5));
+    assert!(!snapshot.segments.is_empty());
+    snapshot
+}
+
+#[tokio::test]
+async fn test_boolean_indicator_preserves_legacy_recurrence_and_new_entities() {
+    let job = crate::StreamJobContext::new(
+        1,
+        TEST_FINGERPRINT,
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = StreamOperatorContext::new(&job, "rolling", None);
+    let snapshot = legacy_boolean_cut(&context).await;
+    let mut resumed = boolean_rsi();
+    resumed.restore_async(&snapshot, &context).await.unwrap();
+    let mut sink = crate::EdgeCollector::new(resumed.output_ports().to_vec());
+    resumed
+        .on_watermark(EventTime::from_micros(5), &context, &mut sink)
+        .await
+        .unwrap();
+    let data = sink.drain("output");
+    let record = &data[0]
+        .as_data()
+        .unwrap()
+        .table_payload()
+        .unwrap()
+        .batches()[0];
+    let rsi = record
+        .column(7)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert!(rsi.is_valid(0));
+    assert!((rsi.value(0) - 50.0).abs() < f64::EPSILON);
+    resumed.prepare_checkpoint_async(&context).await.unwrap();
+    let second = resumed.checkpoint(Epoch::new(2).unwrap()).unwrap();
+    assert_eq!(second.inline_metadata["state_layout_version"], json!(5));
+    let mut restored = boolean_rsi();
+    StreamOperator::restore(&mut restored, &second).unwrap();
+    assert!(restored.indicator_resources.is_some());
+}
+
+#[tokio::test]
+async fn test_boolean_indicator_rejects_mismatched_or_incomplete_legacy_restore() {
+    let job = crate::StreamJobContext::new(
+        1,
+        TEST_FINGERPRINT,
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = StreamOperatorContext::new(&job, "rolling", None);
+    let other = StreamOperatorContext::new(&job, "other", None);
+    let mut snapshot = legacy_boolean_cut(&context).await;
+    let mut target = boolean_rsi();
+    assert!(target.restore_async(&snapshot, &other).await.is_err());
+    assert!(target.indicator_resources.is_none());
+    assert_eq!(target.state.next_output_sequence, 0);
+    snapshot
+        .inline_metadata
+        .insert("segment_inventory".into(), json!([]));
+    snapshot.segments.clear();
+    assert!(StreamOperator::restore(&mut target, &snapshot).is_err());
+    assert!(target.indicator_resources.is_none());
+    assert_eq!(target.state.next_output_sequence, 0);
+}
+
+#[tokio::test]
+async fn test_boolean_indicator_checkpoint_before_input_keeps_identity_and_fast_path() {
+    let job = crate::StreamJobContext::new(
+        1,
+        TEST_FINGERPRINT,
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = StreamOperatorContext::new(&job, "rolling", None);
+    let mut source = boolean_rsi();
+    source.prepare_checkpoint_async(&context).await.unwrap();
+    let snapshot = source.checkpoint(Epoch::INITIAL).unwrap();
+    let mut restored = boolean_rsi();
+    restored.restore_async(&snapshot, &context).await.unwrap();
+    assert_eq!(restored.state.operator_id.as_deref(), Some("rolling"));
+    assert_eq!(
+        restored.state.pipeline_fingerprint.as_deref(),
+        Some(TEST_FINGERPRINT)
+    );
+    assert!(restored.indicator_resources.is_none());
+}

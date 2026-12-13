@@ -1379,11 +1379,29 @@ impl RollingOperator {
     pub fn new(name: &str, input_schema: SchemaRef, spec: RollingSpec) -> Result<Self> {
         let configuration = validated_operator_configuration(name, &spec)?;
         let compiled = Arc::new(compile_spec_full(&spec, &input_schema, &configuration)?);
+        Self::from_compiled(name, input_schema, spec, compiled, false)
+    }
+
+    fn from_compiled(
+        name: &str,
+        input_schema: SchemaRef,
+        spec: RollingSpec,
+        compiled: Arc<CompiledRollingSpec>,
+        restore_worker: bool,
+    ) -> Result<Self> {
         let output_schema = Arc::new(output_schema(&input_schema, &compiled.outputs));
         let output_ports =
             super::late_output::output_ports(spec.late_policy, &input_schema, output_schema)?;
         let (state, indicator_resources) =
-            indicators::initial_state(&compiled, name, &input_schema)?;
+            indicators::initial_state(&compiled, name, &input_schema, restore_worker)?;
+        // Keep the managed manifest version used before Boolean payloads
+        // became eligible for slab execution. The inner snapshot identifies
+        // the row or table codec independently, including on legacy restore.
+        let legacy_boolean_indicator = !compiled.indicator_groups.is_empty()
+            && input_schema
+                .fields()
+                .iter()
+                .any(|field| field.data_type() == &DataType::Boolean);
         Ok(Self {
             name: name.into(),
             spec,
@@ -1400,6 +1418,7 @@ impl RollingOperator {
             ),
             checkpoint_pending: indicators::pending_for_layout(compiled.state_layout_version, name),
             state_layout_version: if indicator_resources.is_none()
+                && !legacy_boolean_indicator
                 && compiled.kernel_plan.supports_slab()
             {
                 ROLLING_STATE_TABLE_LAYOUT_VERSION
@@ -1419,11 +1438,12 @@ impl RollingOperator {
 
     /// Sets retained-row and logical-byte limits for this operator.
     ///
-    /// For operators containing RSI, ATR or MACD, the byte limit covers the
-    /// participating peak: committed state, isolated candidates, prepared
-    /// output, scratch and live checkpoint segments. Mixed old/new outputs
-    /// share this whole-operator limit in finite and streaming evaluation.
-    /// Reset retains credits held by unfinished workers and captures.
+    /// Typed state tables charge retained state and exclude checkpoint copies.
+    /// Indicator workers, including workers resumed from row checkpoints,
+    /// charge the participating peak across committed state, isolated candidates,
+    /// prepared output, scratch and live checkpoint segments. Mixed outputs
+    /// share this limit. Reset retains credits held by unfinished workers and
+    /// captures.
     ///
     /// Old-only operators retain their retained-state byte accounting and
     /// exclude checkpoint copies, even with explicit indicator layout 5 or 6.
@@ -1464,9 +1484,17 @@ impl RollingOperator {
         &self.spec
     }
 
-    /// Returns the durable state layout written by this operator build.
+    /// Returns the operator version checked by the managed checkpoint envelope.
+    ///
+    /// For indicators with Boolean payloads, this version stays compatible with
+    /// the original worker. The inner snapshot identifies its physical layout.
     pub const fn state_layout_version(&self) -> u32 {
         self.state_layout_version
+    }
+
+    fn uses_indicator_envelope(&self) -> bool {
+        indicators::is_layout(self.state_layout_version)
+            && !self.compiled.indicator_groups.is_empty()
     }
 
     pub(crate) fn native_checkpoint_workers(&self) -> Arc<crate::array::RollingWorkers> {
@@ -1954,7 +1982,13 @@ impl StreamOperator for RollingOperator {
         if self.indicator_resources.is_some() {
             return self.prepare_indicator_capture(context).await;
         }
-        context.check_cancelled()
+        context.check_cancelled()?;
+        if self.uses_indicator_envelope() {
+            // A barrier may precede both the first batch and first watermark.
+            self.observe_context(context)?;
+            self.install_context_identity(context)?;
+        }
+        Ok(())
     }
 
     /// Captures the finality frontier, per-entity retained history, buffered
@@ -1970,10 +2004,17 @@ impl StreamOperator for RollingOperator {
     /// Replaces the complete live state from one validated snapshot; a failed
     /// restore leaves the current state untouched (SCE-00 D11).
     fn restore(&mut self, snapshot: &crate::OperatorStateSnapshot) -> Result<()> {
-        if self.indicator_resources.is_some() {
-            return self.restore_indicators(snapshot);
+        let mut replacement = self.indicator_restore_target(snapshot)?;
+        let target = replacement.as_mut().unwrap_or(self);
+        if target.indicator_resources.is_some() {
+            target.restore_indicators(snapshot)?;
+        } else {
+            target.restore_legacy(snapshot, None)?;
         }
-        self.restore_legacy(snapshot)
+        if let Some(restored) = replacement {
+            *self = restored;
+        }
+        Ok(())
     }
 
     async fn restore_async(
@@ -1981,11 +2022,18 @@ impl StreamOperator for RollingOperator {
         snapshot: &crate::OperatorStateSnapshot,
         context: &StreamOperatorContext<'_>,
     ) -> Result<()> {
-        if self.indicator_resources.is_some() {
-            return self.restore_indicators_async(snapshot, context).await;
-        }
         context.check_cancelled()?;
-        StreamOperator::restore(self, snapshot)
+        let mut replacement = self.indicator_restore_target(snapshot)?;
+        let target = replacement.as_mut().unwrap_or(self);
+        if target.indicator_resources.is_some() {
+            target.restore_indicators_async(snapshot, context).await?;
+        } else {
+            target.restore_legacy(snapshot, Some(context))?;
+        }
+        if let Some(restored) = replacement {
+            *self = restored;
+        }
+        Ok(())
     }
 
     fn reset(&mut self) -> Result<()> {
