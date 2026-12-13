@@ -6,9 +6,13 @@ The package keeps the workspace's calendar version, currently `2026.12.13`, and
 MSRV `1.95.0`. Do not independently bump the Rust version: workspace crates,
 Python metadata, and exact binding dependencies must stay aligned.
 
+[Freeze the release at request time](release-snapshot.md). The Rust and
+Python packages use the same candidate, excluding all later merges.
+
 ## Rehearse
 
-From a clean checkout at the intended release commit:
+Reuse the PR packaging and audit results. For an optional local rehearsal
+from a clean checkout of the frozen candidate, run these commands.
 
 ```bash
 python scripts/verify_rust_release.py --version-only
@@ -48,7 +52,7 @@ release tag. A dry-run does not verify registry ownership or credentials.
 ## Publish after review
 
 The release coordinator verifies required CI checks and the registry audit are
-green, and the reviewed commit is the current `main` head. Configure
+green and checks out the reviewed candidate recorded for this request. Configure
 the GitHub `crates-io` environment with required reviewers and a crates.io API
 token in its `CARGO_REGISTRY_TOKEN` secret. The token must have publish permission
 for `calc-flow`; first publication also requires permission to create the name.
@@ -57,14 +61,16 @@ Never put tokens in source, logs, command arguments, or issue comments.
 An authorized coordinator creates and pushes an annotated core release tag:
 
 ```bash
+git fetch --no-tags origin main
+python scripts/verify_release_snapshot.py || exit 1
 version=$(python scripts/verify_rust_release.py --version-only)
 git tag -a "calc-flow-v${version}" -m "Release calc-flow ${version}"
 git push origin "calc-flow-v${version}"
 ```
 
-The workflow validates the namespace, shared version, annotated tag, and current
-`main` commit; packages the crate; runs the external consumer; and audits the
-registry lockfile. Only a tag push can reach the environment-gated upload job.
+The workflow validates the namespace, shared version, annotated tag, and
+frozen candidate. It packages the crate, runs the external consumer, and
+audits the registry lockfile. Only a tag push can reach the environment-gated upload job.
 Manual dispatch and PR runs never publish. After upload, confirm the crates.io
 version and docs.rs build, then run the quickstart in a fresh Cargo application
 with a registry `calc-flow` dependency. Crates.io versions are immutable: use a

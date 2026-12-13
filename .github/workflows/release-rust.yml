@@ -8,6 +8,7 @@ on:
       - "crates/calc-flow/**"
       - "scripts/*rust_release*"
       - "scripts/verify_python_release.py"
+      - "scripts/verify_release_snapshot.py"
       - ".github/workflows/release-rust.yml"
   workflow_dispatch:
   push:
@@ -35,10 +36,14 @@ jobs:
         shell: bash
         run: |
           args=(--version-only)
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
             git fetch --no-tags origin main
-            test "$(git rev-parse FETCH_HEAD)" = "${GITHUB_SHA}"
+            test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+            python scripts/verify_release_snapshot.py
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             test "$(git cat-file -t "${GITHUB_REF}")" = "tag"
+            test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "${GITHUB_SHA}"
             args+=(--tag "${GITHUB_REF_NAME}")
           fi
           python scripts/verify_rust_release.py "${args[@]}"
