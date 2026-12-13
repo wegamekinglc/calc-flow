@@ -1,9 +1,10 @@
 # calc-flow-connectors
 
-Connector implementations for the Calc Flow continuous runtime. The
-crate owns the transport and codec glue; every connector registers through
-the trusted `calc_flow::ConnectorRegistry` and implements the A6-public
-`StreamSource` / `StreamSink` / `TransactionalStreamSink` lifecycles.
+This crate provides transport implementations and format codecs for Calc
+Flow batch and stream projects. The trusted `calc_flow::ConnectorRegistry`
+resolves source and sink factories for each lifecycle. A finite source
+feeds a `BatchConnectorPlan`. Streaming jobs use `StreamSource`, `StreamSink`,
+or `TransactionalStreamSink`.
 
 ## Feature gates
 
@@ -13,17 +14,21 @@ feature set is `file`.
 
 | Feature      | Surface                                                                   |
 |--------------|---------------------------------------------------------------------------|
-| `file`       | Parquet codec, file/directory snapshot source, transactional Parquet sink |
-| `kafka`      | Kafka source and transactional sink                                       |
-| `postgresql` | Snapshot/polling and commit-ordered CDC sources, transactional sink       |
-| `mysql`      | InnoDB snapshot/polling source, append/upsert and epoch-ledger sinks      |
-| `clickhouse` | Bounded/polling source and deduplicating sink                             |
+| `file`       | CSV, NDJSON and Parquet reads, batch Arrow IPC reads and Parquet writes   |
+| `s3`         | Pinned Parquet reads and transactional stream writes (enables `file`)     |
+| `kafka`      | Finite history, streaming source and transactional sink                   |
+| `jetstream`  | Durable pull consumer with acknowledgment after checkpoint publication    |
+| `postgresql` | Batch and stream snapshots, polling, CDC and transactional writes         |
+| `mysql`      | Batch and stream snapshots, polling, append/upsert and epoch-ledger sinks |
+| `mysql-cdc`  | Managed snapshot and binlog change capture (enables `mysql`)              |
+| `clickhouse` | Batch and stream snapshots, polling and deduplicating writes              |
 | `http`       | Polling source with conditional-request validators                        |
-| `websocket`  | JSON-lines streaming source                                               |
+| `websocket`  | Inferred or fixed-schema input and a Linux NDJSON stdout sink             |
 
-The available identities and per-transport options are documented in
-[the connector guides](../../docs/table-engine/connectors/README.md); the running process is
-authoritative through its capability response.
+With `s3` enabled, `register_file_connectors` registers S3 alongside local
+files. See the [connector guides](../../docs/table-engine/connectors/README.md)
+for identities, supported directions, and options. Check the running
+process's capabilities for the registrations available in a given build.
 
 ## TLS dependencies
 

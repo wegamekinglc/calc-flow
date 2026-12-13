@@ -44,9 +44,8 @@ pages explain how the implementation provides those behaviors.
    composition, and batch/stream execution; examples 09–13.
 5. [Projects and persistence](projects-guide.md): validate, serialize, save,
    load, and execute a project; example 14.
-6. [Connectors](table-engine/connectors/README.md): overview and one guide per connector,
-   with Python examples for every supported read/write direction, service setup,
-   configuration, and delivery limits.
+6. [Connectors](table-engine/connectors/README.md) lists batch and stream
+   bindings, Python examples, service setup, and delivery limits.
 
 ## 3. API references
 

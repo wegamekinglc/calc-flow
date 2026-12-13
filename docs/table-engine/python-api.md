@@ -76,7 +76,7 @@ they do not retain live data. `cf.lit(value)` constructs a scalar expression fro
 be inferred.
 
 | Operation                                      | Meaning                                                             |
-| ---------------------------------------------- | ------------------------------------------------------------------- |
+|------------------------------------------------|---------------------------------------------------------------------|
 | `t["price"]`                                   | Select one named column expression                                  |
 | `+`, `-`, `*`, `/`, unary `-`                  | Compose arithmetic, including reflected scalar arithmetic           |
 | `==`, `!=`, `<`, `<=`, `>`, `>=`               | Build comparison expressions                                        |
@@ -143,6 +143,7 @@ Program's mode.
 | `table_expr.collect_async(...)` / `program.collect_async(...)`                                                                                                         | Awaitable forms of the same contracts                                          |
 | `table_expr.stream(inputs, /, *, runtime=None, options=None, config=None, watermarks=None)`                                                                            | Owned async iterator of Arrow tables                                           |
 | `program.stream(inputs, /, *, runtime=None, options=None, portability=None, config=None, watermarks=None)`                                                             | Owned async iterator of named `StreamOutput` events. Supply an input mapping.  |
+| `program.start_stream_async(sources, sinks, /, *, checkpoint_directory, runtime=None)`                                                                                 | Awaitable managed `StreamingJob` for native table connectors                   |
 | `program.analyze(runtime=None, /, *, mode=None, options=None)`                                                                                                         | Immutable analysis result. Defaults to the Program's mode.                     |
 | `program.explain(runtime=None, /, *, mode=None, options=None)`                                                                                                         | Deterministic explanation text                                                 |
 | `program.compile_batch(runtime=None, /, *, options=None, portability=None)`                                                                                            | Explicit batch execution plan                                                  |
@@ -165,9 +166,11 @@ premises. The `portability` argument takes a `PortabilityRequest` and requires
 the comparison to be supported before compilation or execution. See
 [query history and portability](query-history-portability.md).
 
-`execute` uses finite table inputs in batch mode and streaming inputs in
-stream mode. `options` applies to batch mode. `config` and `watermarks`
-apply to stream mode. Consume streaming results with `async with` and `async for`.
+`execute` accepts [`RunOptions`](../python-api.md#run-options) for either
+lifecycle. Batch mode delegates to `collect` and also accepts
+`ExecutionOptions`. Stream mode delegates to `stream` and accepts the
+named controls `config` and `watermarks`. Supply each setting once.
+Consume streaming results with `async with` and `async for`.
 See [example 29](../../examples/29_sql_stream_switch.py) for both modes using the
 same SQL declaration.
 
@@ -203,11 +206,11 @@ metrics and cancellation. Ineligible queries retain normal planning. The first
 execution prepares the template; convenience collection calls keep creating
 fresh plans as described above.
 
-Project export saves the native graph and data-only input placeholders. It does
-not save data, builder functions, Python expression objects, logical aliases, or
-a running job. Reloaded projects and explicit runners use the physical binding
-names in their plans/documents. Collection and convenience stream methods
-translate those names for Python callers. See [project export and reload](../projects-guide.md).
+Project export saves the native graph with input placeholders or
+[connector bindings](projects.md). Live data, builder functions, Python
+expression objects, logical aliases, and running state stay out of the
+document. Reloaded projects and explicit runners use physical binding names.
+See [project export and reload](../projects-guide.md).
 
 ## SQL and pipeline composition
 
@@ -349,7 +352,12 @@ config=None, watermarks=None)` returns `StreamResults[StreamOutput]`. Use
 [named-output example](../../examples/34_streaming_outputs.py), or follow the
 [streaming guide](streaming-guide.md#first-python-continuous-job).
 
-A dynamic input accepts a materialized Arrow `Table`, `RecordBatch`, table
+For [native stream connectors](../python-api.md#native-stream-connectors),
+bind every dynamic input with `cf.io.stream_source` and set its watermark
+policy on that declaration. Mixing native and application-owned dynamic
+sources or passing a separate watermark policy raises `ValueError`.
+
+For application-owned sources, pass an Arrow `Table`, `RecordBatch`, table
 `Batch`, a non-empty sequence of those values, an `AsyncIterable` of those
 values, or a `SourceBinding`. Sequences are schema-checked and concatenated into
 one materialized input, so they keep the native source and record boundaries
@@ -366,9 +374,10 @@ With `SourceProvidedWatermarks`, the
 iterable may also yield `Watermark` values. A single-table root without static
 parameters accepts that source directly. Otherwise pass a mapping by logical
 declaration name; Program always requires one. Static parameter entries hold
-the declared table data or array `Batch`, and are latched once. Arrays require
-an explicitly registered provider on the selected runtime. All outputs must
-be table expressions.
+the declared table data, a `NativeArray`, or an array `Batch`. The runner
+latches them once. Register the array backend on the selected runtime,
+using `calc_flow.array.register_native(runtime)` for native arrays.
+All outputs must be table expressions.
 
 Construction copies input and watermark mappings and captures source/Batch
 references without consuming an iterable or starting work. Arrow buffers stay
@@ -445,10 +454,12 @@ after native cleanup; checkpointed admission rules then apply. Any other value
 raises `TypeError` with the message `checkpointing must be a bool or None` at
 context entry, before compilation.
 
-Ordinary iterables have best-effort delivery, and neither the iterator nor
-temporary checkpoints provide durable restart or exactly-once processing. For
-those contracts, use explicit source/sink bindings, `Program.compile_stream`,
-`StreamingRunner`, and `ManagedCheckpointRuntime`.
+Ordinary iterables have best-effort delivery. Temporary checkpoints do not
+provide durable restart or exactly-once processing. For a managed job with
+native table connectors, await `program.start_stream_async(sources, sinks,
+checkpoint_directory=root)`. For application-owned bindings, use
+`Program.compile_stream`, `StreamingRunner`, and `ManagedCheckpointRuntime`.
+Delivery depends on the capabilities of each route.
 See [explicit connectors and recovery](streaming-guide.md#explicit-connectors-and-recovery).
 
 ## Stream sessions
@@ -674,6 +685,7 @@ operational needs:
 |------------------------------------------|----------------------------------------------------------------|
 | Plan state and execution diagnostics     | `Program.compile_batch`, `BatchExecutionPlan`, and `RunResult` |
 | Typed runtime UDF or provider selection  | `Runtime` registrations and explicitly selected builder nodes  |
+| Managed job with native table connectors | `Program.start_stream_async`                                   |
 | Runner recovery or transactional sinks   | `Program.compile_stream`, explicit bindings, and managed state |
 | Native graph construction and inspection | `PipelineBuilder`, ports, and validated `ProjectDocument`      |
 

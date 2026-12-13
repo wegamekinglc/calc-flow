@@ -183,13 +183,13 @@ progress on both inputs. See the
 
 ### Batch
 
-| Member                                        | Contract                                                  |
-|-----------------------------------------------|-----------------------------------------------------------|
-| `Batch.from_pyarrow(table, metadata=None)`    | Own an Arrow C Stream as an immutable table batch         |
-| `Batch.from_array(array, backend=..., ...)`   | Own a read-only explicitly named array-provider payload   |
-| `to_pyarrow()`                                | Return the table payload or reject a non-table batch      |
-| `array` / `backend`                           | Return array-provider data or reject a table batch        |
-| `kind` / `num_rows` / `metadata`              | Return defensive batch observations                       |
+| Member                                                              | Contract                                                  |
+|---------------------------------------------------------------------|-----------------------------------------------------------|
+| `Batch.from_pyarrow(table, metadata=None, *, active_entities=None)` | Own an Arrow C Stream as an immutable table batch         |
+| `Batch.from_array(array, *, backend, ...)`                          | Wrap a native array or an external provider payload       |
+| `to_pyarrow()`                                                      | Return the table payload or reject a non-table batch      |
+| `array` / `backend`                                                 | Return the array or backend, or reject a table batch      |
+| `kind` / `num_rows` / `metadata`                                    | Return defensive batch observations                       |
 
 ### Graph and execution
 
@@ -399,7 +399,14 @@ ports, routing, and recovery. Python selects this policy locally through
 [`with_late_output`](table-engine/python-api.md#lateoutputs-and-local-late-policy);
 the global compilation argument continues to accept only error/drop.
 
-Project v3 carries an explicit batch or stream runtime. Stream documents bind
+Project v3 carries an explicit batch or stream runtime. In Python,
+`Runtime.compile_batch_project(project_json)` returns a `BatchExecutionPlan`
+for a graph alone or a `BatchConnectorPlan` for a
+[finite connector project](table-engine/projects.md#batch-projects-and-connector-bindings).
+The latter supports `collect`, `collect_async`, and, with a compatible sink,
+`write_async` and `verify_async`.
+
+Stream documents bind
 graph endpoints to exact connector and format identities, refer to named
 secrets, configure watermarks and managed state, and request delivery per
 output as best-effort, at-least-once, or exactly-once. Trusted connector
@@ -415,7 +422,9 @@ documents through a public store.
 ### Continuous runner
 
 Use this explicit interface for durable recovery, sink delivery protocols, and
-application-owned lifecycle controls. Ordinary iteration uses the
+application-owned lifecycle controls. For [native table connectors](python-api.md#native-stream-connectors),
+`await program.start_stream_async(sources, sinks, checkpoint_directory=root)`
+starts a managed job by logical name. Ordinary iteration uses the
 [streaming result owner](#sql-pipelines-and-streaming-results).
 
 `StreamingRunner(plan, sources=None, sinks=None, checkpoints=None, *,
@@ -468,8 +477,8 @@ Constructors copy caller-owned sequences and mappings.
 | `Program.for_mode(mode, /)`                                                             | Independent declaration wrapper for `"batch"` or `"stream"`, preserving update semantics                           |
 | `Program.execute(inputs, /, *, ...)`                                                    | Finite named Arrow tables or owned streaming events, according to the selected mode                                |
 | `with_late_output(value, /, *, allowed_lateness_micros=0)`                              | Frozen `LateOutputs(output, late)`; both TableExpr references share one stream state owner and must be consumed    |
-| `Program.analyze(runtime=None, /, *, mode=None)` / `.explain(...)`                      | Static analysis plus deterministic optimization and cost facts; mode defaults to the Program's mode                |
-| `Program.compile_batch(runtime=None, /)` / `.compile_stream(runtime=None, /, *, ...)`   | Optimize and cache supported row-local, stateful, matrix, and relational-DAG strict project-v3 plans               |
+| `Program.analyze(runtime=None, /, *, mode=None, options=None)` / `.explain(...)`        | Static analysis plus deterministic optimization and cost facts; mode defaults to the Program's mode                |
+| `Program.compile_batch(runtime=None, /, *, ...)` / `.compile_stream(...)`               | Optimize and cache supported row-local, stateful, matrix, and relational-DAG strict project-v3 plans               |
 | `AnalysisIssue` / `AnalysisResult`                                                      | Immutable findings with stable output/input-rooted paths                                                           |
 
 Structural identity uses `identical()`; public comparison operators build
@@ -490,7 +499,7 @@ The `calc_flow` crate re-exports its supported public types from
 | Operator traits       | `Port`, `OperatorMetadata`, `NodeOperator`, `BatchOperator`, `StreamOperator`, `StreamOperatorLifecycle`, `OperatorStateSnapshot`                                                                   |
 | Built-in operators    | `ExpressionOperator`, `SqlOperator`, `SnapshotSqlOperator`, `RollingOperator`, `CrossSectionOperator`, `UnionOperator`, `WindowAggregateOperator`, `StreamJoinOperator`, `StreamAsofJoinOperator`   |
 | Window model          | `WindowSpec`, `WindowGeometry`, `AggregateSpec`, `AggregateFunction`, `MAX_WINDOW_OVERLAP`                                                                                                          |
-| Rolling model         | `RollingSpec`, `RollingOutputSpec`, `LatePolicySpec`, `LateErrorScope`, `RollingValuePolicy`                                                                                                      |
+| Rolling model         | `RollingSpec`, `RollingOutputSpec`, `LatePolicySpec`, `LateErrorScope`, `RollingValuePolicy`                                                                                                        |
 | Cross-section model   | `CrossSectionSpec`, `CrossSectionGroupingSpec`, `CrossSectionOutputSpec`, `CrossSectionValuePolicy`, `RankTieMethod`, `SortDirection`, `NullPlacement`                                              |
 | Stream join model     | `StreamJoinSpec`, `StreamJoinType`, `JoinTimeBounds`, `JoinStateLimits`, `StreamJoinStatus`                                                                                                         |
 | ASOF join model       | `StreamAsofJoinSpec`, `AsofJoinSide`, `AsofStateLimits`, `AsofLatePolicy`, `StreamAsofJoinStatus`, `StreamAsofJoinSideStatus`                                                                       |
@@ -504,7 +513,7 @@ The `calc_flow` crate re-exports its supported public types from
 | Continuous runtime    | `StreamingRunner`, `StreamingJob`, `ManagedCheckpointRuntime`, `Cursor`, `SourceEvent`, `JobStatus`, `JobOutcome`                                                                                   |
 | Stream session        | `StreamSession`, `SessionWatermark`, `SessionOutput`                                                                                                                                                |
 | Static inputs         | `StaticInputSpec`, `StaticInputDigest`, `StaticMutability`, `STATIC_INPUT_DIGEST_VERSION`, `StaticArraySnapshot`, `StaticArrayValues`                                                               |
-| Projects              | `ProjectSpec`, `compile_project`, `validate_project`                                                                                                                                                |
+| Projects              | `ProjectSpec`, `compile_project`, `validate_project`, `BatchConnectorPlan`, `compile_batch_connector_project`, `validate_batch_connector_project`                                                   |
 | Persistence           | `FileProjectStore`, `LocalStateBackend`, `CheckpointManifest`                                                                                                                                       |
 | Errors                | `CalcFlowError`, `Result<T>`                                                                                                                                                                        |
 

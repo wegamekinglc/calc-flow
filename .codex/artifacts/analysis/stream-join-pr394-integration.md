@@ -271,8 +271,8 @@ design and compatibility evidence; this integration does not make that claim.
 
 The following are source-grounded hypotheses, not measured improvements:
 
-1. **Rolling checkpoint:** [rolling.rs:1530](../../../crates/calc-flow/src/operator/rolling.rs#L1530) expands columnar state to scalar
-   rows, then [rolling/state_v3.rs:341](../../../crates/calc-flow/src/operator/rolling/state_v3.rs#L341) reconstructs Arrow arrays. Gather directly
+1. **Rolling checkpoint:** [rolling.rs:1530](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/operator/rolling.rs#L1530) expands columnar state to scalar
+   rows, then [rolling/state_v3.rs:341](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/operator/rolling/state_v3.rs#L341) reconstructs Arrow arrays. Gather directly
    from parent batches and physical positions. This also requires retaining
    parent/offset representation and ownership for history and open buffers;
    changing the codec alone cannot remove the earlier scalar expansion.
@@ -280,26 +280,26 @@ The following are source-grounded hypotheses, not measured improvements:
    projections, EWMA seeds and transition counters. Fund state, gather and IPC
    overlap. Start with 640 rows/16 entities, retained history plus open buffer,
    and verify restore/resume.
-2. **Cross-section generic payloads:** [cross_section.rs:2082](../../../crates/calc-flow/src/operator/cross_section.rs#L2082) scalarizes every
-   cell and build_grouped_record at :2125 reconstructs all input columns.
+2. **Cross-section generic payloads:** [cross_section.rs:2082](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/operator/cross_section.rs#L2082) scalarizes every
+   cell and build_grouped_record at :2127 reconstructs all input columns.
    Keep typed identity plus parent/offset payloads and read only calculation
    operands. Preserve group/tie/null/NaN ordering, duplicates, failure rollback
    and real parent backing charges. Start with mean/residual/top/bottom and a
    Utf8 payload column.
-3. **Rolling generic fallback:** [rolling/state_codec.rs:1007](../../../crates/calc-flow/src/operator/rolling/state_codec.rs#L1007) reads all payload
+3. **Rolling generic fallback:** [rolling/state_codec.rs:1007](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/operator/rolling/state_codec.rs#L1007) reads all payload
    cells and :1084 rebuilds input arrays. Target out-of-order input or other input/state combinations ineligible for
    try_buffer_ordered; the eligible ordered path already avoids this. Retain projected history and gather
    buffered parents, preserving lateness/duplicate precedence, numerical
    profiles and failed-emit retry state. Start with 640 shuffled rows and wide
    strings, including watermark and checkpoint continuation.
-4. **ASOF mixed late input:** [asof/admission.rs:232](../../../crates/calc-flow/src/operator/asof/admission.rs#L232) slices and rebuilds identity
+4. **ASOF mixed late input:** [asof/admission.rs:238](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/operator/asof/admission.rs#L238-L251) slices and rebuilds identity
    encodings for each accepted run, which can become one row when late and
    accepted arrivals alternate. A selection mask and packed key/sequence
    gather can amortize this while retaining physical-to-packed mapping.
    Preserve time-equals-watermark acceptance, null-identity errors before
    late drops, and overlapping allocation funding. Start with the 129-row
    differential boundary and one 1024-row, 50%-late admission case.
-5. **Late-output preflight:** [late_output/plan.rs:158](../../../crates/calc-flow/src/operator/late_output/plan.rs#L158) wraps each row for charging;
+5. **Late-output preflight:** [late_output/plan.rs:158](https://github.com/wegamekinglc/calc-flow/blob/bfbe6fbf68e8715e5b0e5c800396fc80e24dfd6e/crates/calc-flow/src/operator/late_output/plan.rs#L158) wraps each row for charging;
    :167 constructs diagnostic data discarded before emit constructs it again.
    First consider budgeted charging views and constant diagnostic costs.
    Preserve the exact charge formula, including the existing 177/93-byte

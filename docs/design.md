@@ -54,7 +54,7 @@ Rust runtime extensions ──────────────────�
 | `calc-flow`            | `Batch`, graph compile, DataFusion, plans, runners, state, manifests        | Transport-specific clients or browser UI          |
 | `calc-flow-python`     | PyO3 classes and async bridges                                              | Alternative execution semantics                   |
 | `python/calc_flow`     | Expression API, convenience execution, lowering, integrations               | Serialized executable code                        |
-| `calc-flow-connectors` | File, Kafka, PostgreSQL, MySQL, ClickHouse, HTTP, WebSocket implementations | Graph compilation or job supervision              |
+| `calc-flow-connectors` | Batch and stream transports, format codecs and publication protocols        | Graph compilation or job supervision              |
 
 ## Stable contracts
 
@@ -62,8 +62,9 @@ Four contracts connect the system:
 
 1. `Batch` is the immutable data envelope passed through graphs and runners.
 2. `ProjectSpec` format v3 is the strict data-only persisted configuration.
-3. `BatchExecutionPlan` and `StreamExecutionPlan` are distinct compiled
-   artifacts with deterministic fingerprints.
+3. `BatchExecutionPlan`, `BatchConnectorPlan`, and `StreamExecutionPlan`
+   have deterministic fingerprints. A [finite connector plan](table-engine/projects.md#batch-projects-and-connector-bindings)
+   includes the source and any sink in its fingerprint.
 4. Managed checkpoints use manifest v4. The `job_kind` identifies a runner or
    durable session. Direct state transactions use the public
    `CheckpointManifest` v3 contract.
@@ -76,8 +77,8 @@ selects trusted registrations by exact provider, name, and version.
 
 A table `Batch` contains Arrow record batches. DataFusion executes SQL and
 general expressions. Supported table operations operate directly on Arrow.
-An external `Batch` contains a payload owned by an
-explicitly registered provider, such as a read-only NumPy or JAX array.
+An array `Batch` carries a native array or a payload from an explicitly
+registered provider. A read-only NumPy array is one such payload.
 Table-to-array conversion is explicit: `table_matmul` provides a batch bridge,
 and supported symbolic matrix segments provide a table-attachment bridge in
 batch and stream plans. See [symbolic compiler design](symbolic-design.md).

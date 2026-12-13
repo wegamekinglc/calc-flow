@@ -44,10 +44,10 @@ uv add "calc-flow-python[jax]"
 ```
 
 For the v3 distribution, use the corresponding extras on
-`calc-flow-python-v3`. Either distribution's default Python dependencies are
-`pyarrow` and `typing-extensions`. NumPy and JAX remain optional; the selected
-distribution's `array` extra installs both. Project-document validation uses the
-native Rust runtime and does not require Pydantic.
+`calc-flow-python-v3`. Both distributions install `pyarrow` and
+`typing-extensions`. CPython 3.9–3.11 also requires `pyarrow-hotfix`.
+NumPy and JAX are optional. The `array` extra installs both. The native Rust
+runtime validates project documents without requiring Pydantic.
 
 ## Python quickstart
 
@@ -94,10 +94,12 @@ The [DataFusion quickstart notebook](examples/notebooks/datafusion_quickstart.ip
 walks through Arrow input, a SQL stage, and named batch outputs in Jupyter.
 The runnable examples cover [SQL composition](examples/32_sql_expression_pipeline.py),
 [stateful streaming](examples/33_streaming_pipeline.py), and
-[named streaming outputs](examples/34_streaming_outputs.py). The
-[connector examples](docs/table-engine/connectors/README.md) cover all seven transports
-and every supported read/write direction, with service setup and output checks.
-The default wheel includes file; other transports require native build features.
+[named streaming outputs](examples/34_streaming_outputs.py).
+Use [batch Parquet](examples/batch_parquet.py) to collect rows and verify a
+published file. The [connector guides](docs/table-engine/connectors/README.md)
+list batch and stream support, service setup, and runnable examples.
+The default wheel includes the file connector. Other transports require
+native build features.
 [Expression workflows](docs/symbolic-workflows.md) cover financial features,
 recovery, static matrices, and joins. Use explicit `Runtime`, plans, `Batch`,
 UDFs, and `PipelineBuilder` for runtime integrations and diagnostics.
@@ -127,7 +129,7 @@ The PyO3 binding also links `calc-flow-connectors` for the enabled transports.
 | Path                             | Purpose                                                                                                                                    |
 |----------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------|
 | `crates/calc-flow/`              | Native core: batches, ports/operators, graph compiler, DataFusion runtime, UDF/provider registries, runners, checkpoints, project stores   |
-| `crates/calc-flow-connectors/`   | Trusted file, Kafka, PostgreSQL, MySQL, ClickHouse, HTTP, and WebSocket connectors behind feature gates                                    |
+| `crates/calc-flow-connectors/`   | Feature-gated batch and stream connectors for files, S3, Kafka, JetStream, databases, HTTP, and WebSocket                                  |
 | `crates/calc-flow-python/`       | PyO3 binding exposing the core as `calc_flow._native`                                                                                      |
 | `python/calc_flow/`              | Python expressions and SQL, `pipe`, Arrow collection, owned stream results, lowering, and runtime integrations                             |
 | `schemas/`                       | `project-v3.schema.json`, the canonical generated project contract                                                                         |
@@ -138,13 +140,14 @@ The PyO3 binding also links `calc-flow-connectors` for the enabled transports.
 
 - Table data is Arrow-backed. The Rust runtime executes row expressions and SQL
   with DataFusion and owns native rolling, window, and cross-section operators.
-- NumPy and JAX are optional Python array providers. They are registered
-  explicitly and evaluate a bounded, allowlisted expression language.
+- The [array engine](docs/array-engine/README.md) supports native kernels and
+  explicitly registered NumPy and JAX providers. The providers evaluate a
+  bounded, allowlisted expression language.
 - Raw tables or arrays never cross a graph or runner boundary; they are wrapped
   in immutable `Batch` envelopes.
 - Project documents are strict, data-only JSON/YAML with
-  `format_version: 3`. They select batch or stream runtime mode explicitly;
-  stream documents reference registered connectors and named secrets without
+  `format_version: 3`. They select batch or stream runtime mode explicitly.
+  Both modes can reference registered connectors and named secrets without
   embedding credentials, callables, import paths, or table backend selectors.
 - Ordinary DataFusion queries share a lazily initialized session per batch run.
   Queries that preserve input order use dedicated serial sessions. Exact column
@@ -177,7 +180,7 @@ The PyO3 binding also links `calc-flow-connectors` for the enabled transports.
 The capabilities and execution model are introduced in
 [docs/introduction.md](docs/introduction.md). The complete component and
 lifecycle design is in [docs/design.md](docs/design.md), and the practical
-continuous tutorial is [docs/streaming-guide.md](docs/table-engine/streaming-guide.md).
+continuous tutorial is [docs/table-engine/streaming-guide.md](docs/table-engine/streaming-guide.md).
 
 ## Trusted extensions
 

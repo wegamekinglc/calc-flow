@@ -27,9 +27,10 @@ owns table execution, state, and recovery.
 - Route rolling/cross-section late input rows to a separate diagnostic table
   with [`LateOutputs`](table-engine/streaming-guide.md#route-late-rows), consuming both
   branches through one Program.
-- Persist strict JSON/YAML projects and use registered file, Kafka, PostgreSQL,
-  MySQL, ClickHouse, HTTP, or WebSocket connectors:
-  [projects](projects-guide.md) and [connectors](table-engine/connectors/README.md).
+- Save [projects](projects-guide.md) as strict JSON or YAML. Use
+  [native connectors](table-engine/connectors/README.md) to read files,
+  versioned S3 objects, Kafka history, or database snapshots in batch mode.
+  Stream inputs also include JetStream, MySQL binlog changes, HTTP, and WebSocket.
 
 ## The basic vocabulary
 
@@ -139,9 +140,11 @@ Convenience streams run without checkpoints by default.
 `RunOptions(stream=cf.StreamRuntimeConfig(checkpointing=True))` adds temporary
 managed checkpoints. Async iterable inputs provide
 best-effort delivery without replay. For durable recovery,
-transactional delivery, or explicit sink ownership, use `program.compile_stream()`
-and `StreamingRunner` with capable source/sink bindings and a stable checkpoint
-root. A `SourceBinding` can also supply watermark progress to a convenience
+transactional delivery, or explicit sink ownership, use a stable checkpoint
+root and compatible sources and sinks. With native table connectors, await
+[`program.start_stream_async`](python-api.md#native-stream-connectors).
+For application-owned bindings, use `program.compile_stream()` and
+`StreamingRunner`. A `SourceBinding` can also supply watermark progress to a convenience
 stream; it does not make that temporary stream restartable.
 
 For integrations needing diagnostics or owned plan state, compile and execute a

@@ -167,8 +167,8 @@ dashes span the full column width, including cell spaces.
 ### Rust core
 
 - `Batch` is the public graph/runner data envelope. Table batches contain
-  Arrow record batches; external batches contain an explicitly registered
-  provider payload.
+  Arrow record batches. Array batches carry native arrays or payloads for
+  explicitly registered providers.
 - The streaming surface moves stream traffic on one typed `StreamMessage` per
   edge under `crates/calc-flow/src/runtime/streaming/`, with typed `EventTime`
   and `Epoch` values under `crates/calc-flow/src/time/`. Only the data variant
@@ -263,7 +263,7 @@ statements, multiple statements, and table backend selectors.
   Other SQL runs per batch. SQL state has no fixed default cap;
   `sql_state_budget` limits cumulative input and `sql_compact_state_budget`
   independently requires and limits compact state per aggregate node. See
-  `docs/streaming-guide.md` for admission, ordering and recovery boundaries.
+  `docs/table-engine/streaming-guide.md` for admission, ordering and recovery boundaries.
   `snapshot_sql` is a separate stream-only complete-replacement query over
   latest initialized relations with exact schemas. In the current minimum
   viable product (MVP), its independent state budget accounts for candidates
@@ -302,7 +302,7 @@ statements, multiple statements, and table backend selectors.
   checkpoint reject a running event loop; ordinary session calls retain their
   caller-thread contract. The PyO3 `_StreamSession` binding releases the global
   interpreter lock (GIL) per call and raises `RuntimeError` for busy, closed,
-  finished, or failed sessions. See `docs/python-api.md`.
+  finished, or failed sessions. See `docs/table-engine/python-api.md`.
 - `python/calc_flow/array_session.py` implements `ArrayStreamSession` behind
   `ArrayExpr.session`. One ordered, dynamic native floating vector feeds a
   rolling mean, exponentially weighted moving average (EWMA), or rolling
@@ -317,15 +317,18 @@ statements, multiple statements, and table backend selectors.
   lifecycle. `Program.execute` dispatches to finite collection or owned streaming
   results. The same declaration graph has the same fingerprint across modes.
   `collect`/`collect_async` and `stream` reject the opposite mode.
-- `Program.to_project` exports data-only native graphs without Python logical
-  aliases or payloads. Reloaded projects and explicit runners use physical
-  binding names; durable recovery uses explicit bindings and managed state.
+- `Program.to_project` exports data-only native graphs and optional connector
+  bindings. It maps logical names to physical bindings and omits live payloads.
+  `Runtime.compile_batch_project` returns a `BatchConnectorPlan` for finite
+  connector bindings and a `BatchExecutionPlan` for a graph alone.
+  `Program.start_stream_async` starts a managed job with native sources,
+  sinks and a checkpoint directory. See `docs/table-engine/projects.md`.
 - `with_late_output` returns immutable `LateOutputs(output, late)` references
   sharing one native rolling/cross-section state owner. Compilation rejects a
   Program unless both branches have explicit consumers; one owned iterator
   drains the named events. The marker supplies local
   lateness/policy and accepts one current stateful stage with existing-column
-  operands and no upstream stateful stage. See `docs/streaming-guide.md`.
+  operands and no upstream stateful stage. See `docs/table-engine/streaming-guide.md`.
 - Advanced functional `PipelineBuilder` and formula/SQL strings emit the same
   strict project-v3 graph and compile through Rust `Runtime`. Explicit runtime,
   cached-plan state, provider registration, and stream/checkpoint contracts remain

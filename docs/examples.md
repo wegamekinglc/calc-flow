@@ -124,14 +124,14 @@ Lines, and Parquet, compose order totals with `pipe` and Python operators,
 filter rows, then write and verify Parquet results. No external service is
 needed; the default wheel includes the file connector.
 
-Choose a transport from the
-[complete read/write inventory](table-engine/connectors/README.md). Kafka, PostgreSQL,
-MySQL, ClickHouse, HTTP, and WebSocket each have a source example, and Kafka
-adds protobuf and custom-decoder source examples; every transport supporting
-writes also has a sink example. HTTP, WebSocket, and the protobuf and custom
-Kafka payload formats are source-only. The connector guides include optional
-native build features, service/data preparation, environment variables, and
-commands for each script.
+The [numbered connector examples](../examples/README.md#connector-readwrite-examples)
+read from Kafka, PostgreSQL, MySQL, ClickHouse, HTTP, and WebSocket.
+Kafka also has protobuf and custom-decoder source examples. For managed
+project bindings, see [S3 Parquet](table-engine/connectors/s3.md),
+[JetStream](table-engine/connectors/jetstream.md), and
+[MySQL binlog CDC](table-engine/connectors/mysql.md#managed-binlog-cdc).
+The [connector overview](table-engine/connectors/README.md) lists native
+build features and links to setup instructions.
 
 The [fixed-schema WebSocket to NDJSON example](table-engine/connectors/native-websocket-ndjson.md)
 uses a data-only project with an exact source schema and an output pipe on
