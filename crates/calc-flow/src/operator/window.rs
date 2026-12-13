@@ -748,6 +748,8 @@ struct BatchScratch<'a> {
     assignment_plan: AssignmentPlan,
     last_integer_group: Option<(keys::IntegerKey, usize)>,
     last_string_group: Option<(Option<&'a str>, usize)>,
+    // A single string column assigns group IDs in first-seen order.
+    string_order: Vec<Option<&'a str>>,
     usage: WindowStateUsage,
     metrics: PreparedInputMetrics,
 }
@@ -778,6 +780,7 @@ impl<'a> BatchScratch<'a> {
             assignment_plan: AssignmentPlan::default(),
             last_integer_group: None,
             last_string_group: None,
+            string_order: Vec::new(),
             usage,
             metrics: PreparedInputMetrics::default(),
         }
@@ -815,6 +818,21 @@ impl<'a> BatchScratch<'a> {
             {
                 return Ok(group);
             }
+            // Repeated key sequences often span many timestamps. Verify the
+            // predicted key on every hit so late rows and permutations are safe.
+            if let Some((_, last)) = self.last_string_group {
+                let next = if last + 1 == self.group_keys.len() {
+                    0
+                } else {
+                    last + 1
+                };
+                if self.string_order.get(next) == Some(&key) {
+                    self.last_string_group = Some((key, next));
+                    return Ok(next);
+                }
+            }
+            #[cfg(test)]
+            kernel_tests::STRING_GROUP_LOOKUPS.with(|calls| calls.set(calls.get() + 1));
             if let Some(&group) = self.string_group_ids.get(&key) {
                 self.last_string_group = Some((key, group));
                 return Ok(group);
@@ -835,6 +853,9 @@ impl<'a> BatchScratch<'a> {
             self.last_integer_group = Some((value, group));
         } else if let BorrowedString::Value(value) = string_key {
             self.string_group_ids.insert(value, group);
+            if group == self.string_order.len() && group < crate::operator::keyed::MORSEL_ROWS {
+                self.string_order.push(value);
+            }
             self.last_string_group = Some((value, group));
         } else {
             self.group_ids.insert(key, group);

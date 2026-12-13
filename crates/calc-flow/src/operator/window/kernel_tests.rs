@@ -2,6 +2,7 @@ use super::*;
 
 thread_local! {
     pub(super) static TIMESTAMP_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static STRING_GROUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static WINDOW_START_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -853,4 +854,27 @@ fn columnar_failures_report_the_row_reference_error() {
             .expect("the columnar path rejects the batch");
         assert_eq!(actual.to_string(), expected.to_string());
     }
+}
+
+#[test]
+fn test_stream_perf_periodic_string_groups_verify_keys_after_reordering() {
+    let record = timestamp_reuse_record(
+        Arc::new(TimestampMicrosecondArray::from(vec![0; 12])),
+        vec!["x", "y", "z", "x", "y", "z", "x", "z", "y", "w", "x", "y"],
+        vec![Some(1.0); 12],
+    );
+    let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let operator = WindowAggregateOperator::new("window", record.schema(), spec.clone()).unwrap();
+    let columns = RecordColumns::new(&record, &spec, &operator.compiled, "window").unwrap();
+    let mut scratch = operator.new_scratch();
+    STRING_GROUP_LOOKUPS.set(0);
+    let groups = (0..12)
+        .map(|row| {
+            scratch
+                .intern_group(&columns, row, "window", &spec.group_by)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(groups, [0, 1, 2, 0, 1, 2, 0, 2, 1, 3, 0, 1]);
+    assert_eq!(STRING_GROUP_LOOKUPS.get(), 6);
 }
