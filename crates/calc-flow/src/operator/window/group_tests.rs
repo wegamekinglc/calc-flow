@@ -343,3 +343,225 @@ async fn existing_string_groups_share_values_across_batches_and_close() {
         assert_eq!(output.drain("output")[0].as_data().unwrap().num_rows(), 2);
     }
 }
+
+#[tokio::test]
+async fn closed_sum_chunks_keep_only_their_own_timestamp_buffers() {
+    let names = (0..130).map(|i| format!("s{i:03}")).collect::<Vec<_>>();
+    let groups = names.iter().rev().map(|key| Some(key.as_str())).collect();
+    let record = string_record(false, vec![0; names.len()], groups);
+    let mut operator =
+        WindowAggregateOperator::new("window", record.schema(), spec(false)).unwrap();
+    let job = crate::StreamJobContext::new(
+        1,
+        "bounded-window-output",
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = StreamOperatorContext::new(&job, "window", None)
+        .with_output_budget(crate::EdgeBudget::new(64, 2052).unwrap());
+    let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+    let batch = Batch::table(vec![record], crate::BatchMetadata::default()).unwrap();
+    operator
+        .process_data("input", batch, &context, &mut output)
+        .await
+        .unwrap();
+    operator.on_end(&context, &mut output).await.unwrap();
+    let messages = output.drain("output");
+    assert_eq!(messages.len(), 3);
+    for (i, message) in messages.iter().enumerate() {
+        let batch = message.as_data().unwrap();
+        assert_eq!(batch.num_rows(), [64, 64, 2][i]);
+        assert_eq!(batch.metadata().sequence(), u64::try_from(i).unwrap());
+        assert_eq!(batch.estimated_bytes().unwrap(), batch.num_rows() * 32 + 4);
+        let record = &batch.table_payload().unwrap().batches()[0];
+        let groups = record
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(
+            groups.iter().eq(names
+                .iter()
+                .skip(i * 64)
+                .take(64)
+                .map(|key| Some(key.as_str())))
+        );
+        let retained = record.column(0).to_data().buffers()[0].capacity();
+        assert!(
+            retained <= 64 * size_of::<i64>(),
+            "retained {retained} timestamp bytes"
+        );
+    }
+}
+
+#[derive(Default)]
+struct RejectSecond(Option<Batch>);
+
+#[async_trait]
+impl StreamCollector for RejectSecond {
+    async fn emit(&mut self, _port: &str, batch: Batch) -> Result<()> {
+        if self.0.is_some() {
+            return Err(operator_error("window", "second chunk rejected"));
+        }
+        self.0 = Some(batch);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn grouped_sum_preflights_every_chunk_before_delivery_and_retries_in_order() {
+    let record = string_record(
+        false,
+        vec![0, 0, 0, 10],
+        vec![Some("z\0last"), Some("b"), Some("a"), Some("a")],
+    );
+    let mut operator =
+        WindowAggregateOperator::new("window", record.schema(), spec(false)).unwrap();
+    let job = crate::StreamJobContext::new(
+        1,
+        "retry-window-output",
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = |bytes| {
+        StreamOperatorContext::new(&job, "window", None)
+            .with_output_budget(crate::EdgeBudget::new(4, bytes).unwrap())
+    };
+    let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+    let batch = Batch::table(vec![record], crate::BatchMetadata::default()).unwrap();
+    let watermark = EventTime::from_micros(10);
+    operator
+        .process_data("input", batch, &context(62), &mut output)
+        .await
+        .unwrap();
+    let original = operator.state.accumulator_bytes;
+    let error = operator
+        .on_watermark(watermark, &context(33), &mut output)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("one window output row requires 38 bytes")
+    );
+    operator.state.next_output_sequence = u64::MAX - 1;
+    let error = operator
+        .on_watermark(watermark, &context(62), &mut output)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("sequence overflowed before emission")
+    );
+    assert!(output.drain("output").is_empty());
+    operator.state.next_output_sequence = 0;
+    let mut reject = RejectSecond::default();
+    let error = operator
+        .on_watermark(watermark, &context(62), &mut reject)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("second chunk rejected"));
+    let first = reject.0.unwrap();
+    assert_eq!(first.metadata().sequence(), 0);
+    assert_eq!(first.num_rows(), 2);
+    assert_eq!(first.estimated_bytes().unwrap(), 62);
+    assert_eq!(operator.state.accumulator_bytes, original);
+    assert_eq!(operator.state.accumulators.len(), 4);
+    assert_eq!(operator.state.checkpoint_marks.len(), 4);
+    assert!(operator.state.last_input_watermark.is_none());
+
+    operator
+        .on_watermark(watermark, &context(62), &mut output)
+        .await
+        .unwrap();
+    let chunks = output.drain("output");
+    assert_eq!(chunks.len(), 2);
+    let retry = chunks[0].as_data().unwrap();
+    assert_eq!(retry.metadata().sequence(), 1);
+    assert_eq!(
+        retry.table_payload().unwrap().batches(),
+        first.table_payload().unwrap().batches()
+    );
+    let last = chunks[1].as_data().unwrap();
+    assert_eq!(last.metadata().sequence(), 2);
+    assert_eq!(last.estimated_bytes().unwrap(), 38);
+    assert_eq!(operator.state.accumulators.len(), 1);
+    assert_eq!(
+        operator.state.accumulator_bytes,
+        window_state_usage(&operator.state.accumulators).bytes
+    );
+    assert_eq!(operator.state.checkpoint_marks.len(), 1);
+}
+
+#[tokio::test]
+async fn grouped_sum_chunks_match_the_reference_for_floats_unsigned_and_nulls() {
+    let values: [ArrayRef; 3] = [
+        Arc::new(Float64Array::from(vec![
+            1e20,
+            1.0,
+            -1e20,
+            2.25,
+            f64::INFINITY,
+        ])),
+        Arc::new(UInt64Array::from(vec![1, 2, 3, 4, u64::MAX])),
+        Arc::new(Int64Array::from(vec![
+            Some(1),
+            Some(2),
+            Some(-2),
+            None,
+            Some(4),
+        ])),
+    ];
+    for values in values {
+        let input = RecordBatch::try_from_iter([
+            (
+                "time",
+                Arc::new(TimestampMicrosecondArray::from(vec![0; 5])) as ArrayRef,
+            ),
+            (
+                "group",
+                Arc::new(StringArray::from(vec!["a", "a", "a", "b", "c"])),
+            ),
+            ("value", values),
+        ])
+        .unwrap();
+        let mut operator =
+            WindowAggregateOperator::new("window", input.schema(), spec(false)).unwrap();
+        let job = crate::StreamJobContext::new(
+            1,
+            "sum-reference",
+            JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        );
+        let context = StreamOperatorContext::new(&job, "window", None)
+            .with_output_budget(crate::EdgeBudget::new(2, 1024).unwrap());
+        let batch = Batch::table(vec![input], crate::BatchMetadata::default()).unwrap();
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        operator
+            .process_data("input", batch, &context, &mut output)
+            .await
+            .unwrap();
+        let reference = build_output_record(
+            &operator.state.accumulators,
+            &operator.spec,
+            &operator.compiled,
+            operator.output_ports[0].schema().unwrap(),
+            "window",
+        )
+        .unwrap();
+        operator.on_end(&context, &mut output).await.unwrap();
+        let messages = output.drain("output");
+        assert_eq!(messages.len(), 2);
+        for (i, message) in messages.iter().enumerate() {
+            let batch = message.as_data().unwrap();
+            assert_eq!(
+                batch.table_payload().unwrap().batches()[0],
+                reference.slice(2 * i, [2, 1][i])
+            );
+        }
+    }
+}

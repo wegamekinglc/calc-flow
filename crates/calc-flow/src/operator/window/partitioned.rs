@@ -686,7 +686,7 @@ impl PartitionedWindow {
         committed
     }
 
-    fn release_closed(&mut self, closed: &[(WindowKey, AccumulatorRow)]) {
+    fn release_closed(&mut self, closed: &BTreeMap<WindowKey, AccumulatorRow>) {
         for (key, entry) in closed {
             let lane = self.route_row(entry);
             self.replica_mut(lane).state.accumulator_bytes -= entry_charge(key, entry);
