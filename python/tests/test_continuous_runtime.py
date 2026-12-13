@@ -1268,8 +1268,7 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
     tmp_path: Path,
 ) -> None:
     async def exercise() -> None:
-        polled = asyncio.Event()
-        source_poll = None
+        polled = asyncio.get_running_loop().create_future()
         poll_cancelled = asyncio.Event()
         pre_commit_entered = asyncio.Event()
         pre_commit_release = asyncio.Event()
@@ -1290,11 +1289,9 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
                 return None
 
             async def next(self) -> None:
-                nonlocal source_poll
                 task = asyncio.current_task()
                 assert task is not None
-                source_poll = weakref.ref(task)
-                polled.set()
+                polled.set_result(weakref.ref(task))
                 try:
                     await asyncio.Event().wait()
                 except asyncio.CancelledError:
@@ -1348,7 +1345,7 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
             {"output": [SinkBinding.transactional("archive", Sink())]},
             ManagedCheckpointRuntime(tmp_path),
         ).start_async()
-        await polled.wait()
+        source_poll = await polled
         observer = asyncio.create_task(job.trigger_checkpoint_async())
         await pre_commit_entered.wait()
         observer.cancel()
@@ -1358,7 +1355,7 @@ def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(
         # No Python owner retains the event awaited by Source.next().
         # The live native poll must still own the suspended task.
         gc.collect()
-        assert source_poll is not None and source_poll() is not None
+        assert source_poll() is not None
         assert not poll_cancelled.is_set()
         pre_commit_release.set()
         await asyncio.wait_for(commit_completed.wait(), timeout=1)
