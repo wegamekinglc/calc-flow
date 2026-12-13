@@ -1,6 +1,7 @@
 use super::*;
 
 thread_local! {
+    pub(super) static GROUP_TILE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TIMESTAMP_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static STRING_GROUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static WINDOW_START_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -880,6 +881,22 @@ fn test_stream_perf_periodic_string_groups_verify_keys_after_reordering() {
 }
 
 #[test]
+fn ordinary_group_slots_skip_tile_processing() {
+    let rows = 4 * partitioned::UTF8_TILE_ROWS;
+    let keys = [None, Some("a"), Some("bb"), Some("c")];
+    let strings = string_record(false, &keys.repeat(rows / keys.len()));
+    let integers = record(Arc::new(Int64Array::from(vec![1; rows])));
+    for input in [integers, strings] {
+        let spec = spec(&[AggregateFunction::Count])
+            .group_by(["value"])
+            .unwrap();
+        GROUP_TILE_ATTEMPTS.set(0);
+        assert_columnar_matches_reference(&input, spec, rows / 2, 10);
+        assert_eq!(GROUP_TILE_ATTEMPTS.get(), 0);
+    }
+}
+
+#[test]
 fn single_window_reuses_verified_utf8_group_slots() {
     let rows = 2_057;
     let record = timestamp_reuse_record(
@@ -911,7 +928,9 @@ fn single_window_reuses_verified_utf8_group_slots() {
     let context = StreamOperatorContext::new(&job, "window", None);
     let expected = reference.prepare_input_batch(&batch, &context).unwrap();
     TIMESTAMP_CONVERSIONS.set(0);
+    GROUP_TILE_ATTEMPTS.set(0);
     let actual = fast.prepare_input_batch(&batch, &context).unwrap();
+    assert_eq!(GROUP_TILE_ATTEMPTS.get(), 1);
     assert_same_update(&actual, &expected);
     assert!(
         TIMESTAMP_CONVERSIONS.get() < rows / 2,

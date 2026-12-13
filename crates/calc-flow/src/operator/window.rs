@@ -1370,45 +1370,42 @@ impl WindowAggregateOperator {
         scratch: &mut BatchScratch<'a>,
         pairs: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
+        use partitioned::UTF8_TILE_ROWS as TILE;
+
         let rows = columns.event_time.values.len();
-        let first = rows.min(partitioned::UTF8_TILE_ROWS);
-        for row in 0..first {
-            self.prepare_row_slots(columns, row, context, scratch, pairs)?;
-        }
-        let next = if first < rows && self.compiled.geometry.overlap == 1 {
-            repeat_group_slots(columns, &scratch.assignment_plan, pairs, context)?
-        } else {
-            first
+        let Some(layout) = group_tile_layout(columns, self.compiled.geometry.overlap) else {
+            return self.prepare_slot_range(columns, 0..rows, context, scratch, pairs);
         };
-        for row in next..rows {
-            self.prepare_row_slots(columns, row, context, scratch, pairs)?;
-        }
-        Ok(())
+        self.prepare_slot_range(columns, 0..TILE, context, scratch, pairs)?;
+        let next = repeat_group_slots(columns, &layout, &scratch.assignment_plan, pairs, context)?;
+        self.prepare_slot_range(columns, next..rows, context, scratch, pairs)
     }
 
-    /// Pass one of the columnar path: resolve the row's open assignments into
-    /// scratch slots and record each (slot, row) pair.
-    fn prepare_row_slots<'a>(
+    /// Keep one resolution loop for ordinary records, the first tile and
+    /// the tail. Splitting the loop can force a function call per input row.
+    fn prepare_slot_range<'a>(
         &self,
         columns: &RecordColumns<'a>,
-        row: usize,
+        rows: std::ops::Range<usize>,
         context: &WindowInputContext<'_>,
         scratch: &mut BatchScratch<'a>,
         pairs: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
-        let Some(group) = self.resolve_next_row(columns, row, context, scratch)? else {
-            return Ok(());
-        };
-        let pair_row = u32::try_from(row)
-            .map_err(|_| internal_error("window input row index does not fit u32"))?;
-        for ordinal in 0..scratch.assignment_plan.open.len() {
-            let (start, end) = scratch.assignment_plan.open[ordinal];
-            let slot = WindowSlot { start, end, group };
-            let index =
-                self.slot_index_columnar(scratch, slot, columns, row, context.operator_id())?;
-            let index = u32::try_from(index)
-                .map_err(|_| internal_error("window slot index does not fit u32"))?;
-            pairs.push((index, pair_row));
+        for row in rows {
+            let Some(group) = self.resolve_next_row(columns, row, context, scratch)? else {
+                continue;
+            };
+            let pair_row = u32::try_from(row)
+                .map_err(|_| internal_error("window input row index does not fit u32"))?;
+            for ordinal in 0..scratch.assignment_plan.open.len() {
+                let (start, end) = scratch.assignment_plan.open[ordinal];
+                let slot = WindowSlot { start, end, group };
+                let index =
+                    self.slot_index_columnar(scratch, slot, columns, row, context.operator_id())?;
+                let index = u32::try_from(index)
+                    .map_err(|_| internal_error("window slot index does not fit u32"))?;
+                pairs.push((index, pair_row));
+            }
         }
         Ok(())
     }
@@ -2580,34 +2577,28 @@ fn record_null_event_time(metrics: &mut PreparedInputMetrics, operator_id: &str)
     Ok(())
 }
 
-fn reusable_group_tile<'a>(
+fn group_tile_layout<'a>(
     columns: &RecordColumns<'a>,
-    plan: &AssignmentPlan,
-    pair_count: usize,
-) -> Option<(partitioned::Utf8Tiles<'a>, std::ops::Range<i64>)> {
-    let &[(start, end)] = plan.open.as_slice() else {
-        return None;
-    };
+    overlap: u64,
+) -> Option<partitioned::Utf8Tiles<'a>> {
     let [(key, _)] = columns.groups.as_slice() else {
         return None;
     };
     let TypedValues::Utf8(keys) = key.values else {
         return None;
     };
-    if pair_count != partitioned::UTF8_TILE_ROWS
+    if overlap != 1
         || columns.event_time.unit != TimeUnit::Microsecond
         || columns.event_time.nulls.is_some()
         || u32::try_from(keys.len()).is_err()
     {
         return None;
     }
-    let window = start.as_micros()..end.as_micros();
     partitioned::Utf8Tiles::new(
         keys,
         #[cfg(test)]
         None,
     )
-    .map(|layout| (layout, window))
 }
 
 /// Reuse the first tile's resolved slots only for an identical key layout
@@ -2616,15 +2607,22 @@ fn reusable_group_tile<'a>(
 /// first differing tile, including any partial tail.
 fn repeat_group_slots(
     columns: &RecordColumns<'_>,
+    layout: &partitioned::Utf8Tiles<'_>,
     plan: &AssignmentPlan,
     pairs: &mut Vec<(u32, u32)>,
     context: &WindowInputContext<'_>,
 ) -> Result<usize> {
     use partitioned::UTF8_TILE_ROWS as TILE;
 
-    let Some((layout, window)) = reusable_group_tile(columns, plan, pairs.len()) else {
+    #[cfg(test)]
+    kernel_tests::GROUP_TILE_ATTEMPTS.with(|calls| calls.set(calls.get() + 1));
+    let &[(start, end)] = plan.open.as_slice() else {
         return Ok(TILE);
     };
+    if pairs.len() != TILE {
+        return Ok(TILE);
+    }
+    let window = start.as_micros()..end.as_micros();
     let mut next = TILE;
     for (index, chunk) in columns.event_time.values.chunks_exact(TILE).enumerate() {
         context.check_cancelled()?;
