@@ -60,6 +60,7 @@ mod kernels;
 mod keys;
 #[path = "window/recovery.rs"]
 mod recovery;
+mod sum_output;
 
 #[cfg(test)]
 use recovery::decode_state_segment;
@@ -1867,7 +1868,7 @@ impl WindowAggregateOperator {
     /// Folds emitted windows into the pending checkpoint operations: a window
     /// created in the same epoch cancels its upsert; any other closed window
     /// owes the next checkpoint a tombstone.
-    fn mark_closed(&mut self, removed: Vec<(WindowKey, AccumulatorRow)>) {
+    fn mark_closed(&mut self, removed: BTreeMap<WindowKey, AccumulatorRow>) {
         for (key, entry) in removed {
             match self.state.checkpoint_marks.entry(key) {
                 Entry::Occupied(slot) if slot.get().created => {
@@ -1922,60 +1923,59 @@ impl WindowAggregateOperator {
         })
     }
 
-    /// Emits the closed prefix in one pass and releases it on success. A
-    /// rejected emission merges the prefix back into live state; output
-    /// sequences of chunks already accepted before the rejection stay
-    /// consumed.
+    /// A rejected emission merges the prefix back into live state. Sequences
+    /// of chunks already accepted before the rejection stay consumed.
     async fn emit_closed(
         &mut self,
         closed: BTreeMap<WindowKey, AccumulatorRow>,
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
-    ) -> Result<Vec<(WindowKey, AccumulatorRow)>> {
+    ) -> Result<BTreeMap<WindowKey, AccumulatorRow>> {
         if closed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(closed);
         }
-        let built = build_output_record(
-            &closed,
-            &self.spec,
-            &self.compiled,
-            self.output_ports[0]
-                .schema()
-                .expect("window output always has an exact schema"),
-            context.operator_id(),
-        )
-        .and_then(|record| {
-            chunk_output_record(
-                &record,
-                context.operator_id(),
-                self.state.next_output_sequence,
-                context.output_budget(),
-            )
-        });
-        let batches = match built {
-            Ok(batches) => batches,
-            Err(error) => {
-                self.restore_closed_prefix(closed);
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.emit_chunks(batches, output).await {
+        if let Err(error) = self.deliver_closed(&closed, context, output).await {
             self.restore_closed_prefix(closed);
             return Err(error);
         }
-        // Accepted windows leave live state and its budget here; the caller
-        // folds the removed entries into the checkpoint delta bookkeeping.
-        let mut released = 0_u64;
-        let mut removed = Vec::with_capacity(closed.len());
-        for (key, entry) in closed {
-            released = released.saturating_add(window_entry_bytes(
-                logical_length(key.stable_group_key.len()),
-                &entry,
-            ));
-            removed.push((key, entry));
+        // Keep the owned tree for the checkpoint and shard bookkeeping.
+        // Moving every row into another full-size allocation is unnecessary.
+        self.state.accumulator_bytes = self
+            .state
+            .accumulator_bytes
+            .saturating_sub(window_state_usage(&closed).bytes);
+        Ok(closed)
+    }
+
+    async fn deliver_closed(
+        &mut self,
+        closed: &BTreeMap<WindowKey, AccumulatorRow>,
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
+        let schema = self.output_ports[0]
+            .schema()
+            .expect("window output always has an exact schema");
+        let id = context.operator_id();
+        let budget = context.output_budget();
+        if let Some(chunks) = sum_output::plan(self, closed.values(), budget) {
+            super::output_chunk::validate_output_sequence_range(
+                id,
+                self.state.next_output_sequence,
+                chunks.len(),
+            )?;
+            let mut entries = closed.iter();
+            for chunk in chunks {
+                let batch =
+                    chunk.build(&mut entries, schema, id, self.state.next_output_sequence)?;
+                output.emit("output", batch).await?;
+                self.state.next_output_sequence += 1;
+            }
+            return Ok(());
         }
-        self.state.accumulator_bytes = self.state.accumulator_bytes.saturating_sub(released);
-        Ok(removed)
+        let record = build_output_record(closed, &self.spec, &self.compiled, schema, id)?;
+        let batches = chunk_output_record(&record, id, self.state.next_output_sequence, budget)?;
+        self.emit_chunks(batches, output).await
     }
 
     /// Merges an un-emitted closed prefix back into live state, restoring the
@@ -5127,9 +5127,8 @@ mod tests {
         assert!(snapshot.segments.is_empty());
     }
 
-    /// A rejected close must leave the complete window state — accumulators,
-    /// budget charge, watermark, output sequence, and pending checkpoint
-    /// operations — bit-identical to an operator that never attempted it.
+    /// Rejection of the first chunk leaves the entire window state, including
+    /// its output sequence and pending checkpoint operations, unchanged.
     #[tokio::test]
     async fn rejected_prefix_close_preserves_state_identically() {
         let job = budget_test_job();
