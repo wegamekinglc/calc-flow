@@ -1,12 +1,49 @@
 use super::{RecordColumns, ScalarColumn, TypedValues};
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+/// A bounded prefix of group keys in first-seen order. Verify every
+/// prediction against the full key so missing, late or reordered rows
+/// cannot silently select a different group.
+#[derive(Default)]
+pub(super) struct GroupOrder<K> {
+    first: Vec<K>,
+    last: Option<(K, usize)>,
+}
+
+impl<K: Copy + Eq> GroupOrder<K> {
+    #[inline]
+    pub(super) fn predict(&mut self, key: K, groups: usize) -> Option<usize> {
+        let (previous, group) = self.last?;
+        if previous == key {
+            return Some(group);
+        }
+        let next = if group + 1 == groups { 0 } else { group + 1 };
+        if self.first.get(next) != Some(&key) {
+            return None;
+        }
+        self.last = Some((key, next));
+        Some(next)
+    }
+
+    pub(super) fn remember(&mut self, key: K, group: usize) {
+        if group == self.first.len() && group < crate::operator::keyed::MORSEL_ROWS {
+            self.first.push(key);
+        }
+        self.last = Some((key, group));
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 pub(super) struct IntegerKey {
     values: [u64; 2],
     valid: u8,
 }
 
 impl IntegerKey {
+    #[expect(
+        clippy::inline_always,
+        reason = "an outlined key read copies the nullable composite key on every input row"
+    )]
+    #[inline(always)]
     pub(super) fn read(columns: &RecordColumns<'_>, row: usize) -> Option<Self> {
         if !matches!(columns.groups.len(), 1 | 2) {
             return None;

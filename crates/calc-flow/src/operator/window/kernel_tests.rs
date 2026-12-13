@@ -1,6 +1,7 @@
 use super::*;
 
 thread_local! {
+    pub(super) static INTEGER_GROUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GROUP_TILE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TIMESTAMP_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static STRING_GROUP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -878,6 +879,40 @@ fn test_stream_perf_periodic_string_groups_verify_keys_after_reordering() {
         .collect::<Vec<_>>();
     assert_eq!(groups, [0, 1, 2, 0, 1, 2, 0, 2, 1, 3, 0, 1]);
     assert_eq!(STRING_GROUP_LOOKUPS.get(), 6);
+}
+
+#[test]
+fn integer_group_prediction_checks_nulls_and_both_key_columns() {
+    let values = [None, Some(0), Some(i64::MIN), Some(0)];
+    let partitions = [1, 1, 1, 2];
+    let expected = [0, 1, 2, 3, 0, 1, 2, 3, 1, 0, 3, 2];
+    let keys = Int64Array::from_iter(expected.map(|group| values[group]));
+    let other = Int64Array::from_iter_values(expected.map(|group| partitions[group]));
+    let record = RecordBatch::try_from_iter([
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from(vec![0; expected.len()])) as ArrayRef,
+        ),
+        ("value", Arc::new(keys) as ArrayRef),
+        ("other", Arc::new(other) as ArrayRef),
+    ])
+    .unwrap();
+    let spec = spec(&[AggregateFunction::Count])
+        .group_by(["value", "other"])
+        .unwrap();
+    let operator = WindowAggregateOperator::new("window", record.schema(), spec.clone()).unwrap();
+    let columns = RecordColumns::new(&record, &spec, &operator.compiled, "window").unwrap();
+    let mut scratch = operator.new_scratch();
+    INTEGER_GROUP_LOOKUPS.set(0);
+    for (row, group) in expected.into_iter().enumerate() {
+        assert_eq!(
+            scratch
+                .intern_group(&columns, row, "window", &spec.group_by)
+                .unwrap(),
+            group
+        );
+    }
+    assert_eq!(INTEGER_GROUP_LOOKUPS.get(), 8);
 }
 
 #[test]

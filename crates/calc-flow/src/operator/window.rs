@@ -747,10 +747,8 @@ struct BatchScratch<'a> {
     // of the last row, so adjacent rows skip the division and the hash.
     assignment_cache: Option<(i128, i128)>,
     assignment_plan: AssignmentPlan,
-    last_integer_group: Option<(keys::IntegerKey, usize)>,
-    last_string_group: Option<(Option<&'a str>, usize)>,
-    // A single string column assigns group IDs in first-seen order.
-    string_order: Vec<Option<&'a str>>,
+    integer_order: keys::GroupOrder<keys::IntegerKey>,
+    string_order: keys::GroupOrder<Option<&'a str>>,
     usage: WindowStateUsage,
     metrics: PreparedInputMetrics,
 }
@@ -779,17 +777,16 @@ impl<'a> BatchScratch<'a> {
             encoded_group: Vec::new(),
             assignment_cache: None,
             assignment_plan: AssignmentPlan::default(),
-            last_integer_group: None,
-            last_string_group: None,
-            string_order: Vec::new(),
+            integer_order: keys::GroupOrder::default(),
+            string_order: keys::GroupOrder::default(),
             usage,
             metrics: PreparedInputMetrics::default(),
         }
     }
 
     /// Borrow single string keys directly from Arrow. Canonical keys are
-    /// created only for a distinct batch group. A row equal to the previous
-    /// row's group reuses its index without hashing.
+    /// created only for a distinct batch group. Repeated integer and
+    /// string keys can reuse a verified group index without hashing.
     fn intern_group(
         &mut self,
         columns: &RecordColumns<'a>,
@@ -799,13 +796,13 @@ impl<'a> BatchScratch<'a> {
     ) -> Result<usize> {
         let integer_key = keys::IntegerKey::read(columns, row);
         if let Some(key) = integer_key {
-            if let Some((last_key, group)) = self.last_integer_group
-                && last_key == key
-            {
+            if let Some(group) = self.integer_order.predict(key, self.group_keys.len()) {
                 return Ok(group);
             }
+            #[cfg(test)]
+            kernel_tests::INTEGER_GROUP_LOOKUPS.with(|calls| calls.set(calls.get() + 1));
             if let Some(&group) = self.integer_group_ids.get(&key) {
-                self.last_integer_group = Some((key, group));
+                self.integer_order.remember(key, group);
                 return Ok(group);
             }
         }
@@ -814,28 +811,13 @@ impl<'a> BatchScratch<'a> {
             _ => BorrowedString::Other,
         };
         if let BorrowedString::Value(key) = string_key {
-            if let Some((last_key, group)) = self.last_string_group
-                && last_key == key
-            {
+            if let Some(group) = self.string_order.predict(key, self.group_keys.len()) {
                 return Ok(group);
-            }
-            // Repeated key sequences often span many timestamps. Verify the
-            // predicted key on every hit so late rows and permutations are safe.
-            if let Some((_, last)) = self.last_string_group {
-                let next = if last + 1 == self.group_keys.len() {
-                    0
-                } else {
-                    last + 1
-                };
-                if self.string_order.get(next) == Some(&key) {
-                    self.last_string_group = Some((key, next));
-                    return Ok(next);
-                }
             }
             #[cfg(test)]
             kernel_tests::STRING_GROUP_LOOKUPS.with(|calls| calls.set(calls.get() + 1));
             if let Some(&group) = self.string_group_ids.get(&key) {
-                self.last_string_group = Some((key, group));
+                self.string_order.remember(key, group);
                 return Ok(group);
             }
         }
@@ -851,13 +833,10 @@ impl<'a> BatchScratch<'a> {
         self.group_keys.push(Arc::clone(&key));
         if let Some(value) = integer_key {
             self.integer_group_ids.insert(value, group);
-            self.last_integer_group = Some((value, group));
+            self.integer_order.remember(value, group);
         } else if let BorrowedString::Value(value) = string_key {
             self.string_group_ids.insert(value, group);
-            if group == self.string_order.len() && group < crate::operator::keyed::MORSEL_ROWS {
-                self.string_order.push(value);
-            }
-            self.last_string_group = Some((value, group));
+            self.string_order.remember(value, group);
         } else {
             self.group_ids.insert(key, group);
         }
@@ -913,17 +892,20 @@ impl<'a> BatchScratch<'a> {
         if ways == 0 {
             return None;
         }
+        let matching_slot = |entry: &CachedWindowSlot| {
+            #[cfg(test)]
+            group_tests::CACHE_KEY_COMPARISONS.with(|calls| calls.set(calls.get() + 1));
+            (entry.start == start).then_some(entry.index)
+        };
+        if ways == 1 {
+            return matching_slot(self.slot_cache.get(group)?.as_ref()?);
+        }
         let base = group * ways;
         self.slot_cache
             .get(base..base + ways)?
             .iter()
             .flatten()
-            .find(|entry| {
-                #[cfg(test)]
-                group_tests::CACHE_KEY_COMPARISONS.with(|calls| calls.set(calls.get() + 1));
-                entry.start == start
-            })
-            .map(|entry| entry.index)
+            .find_map(matching_slot)
     }
 
     /// Caches one slot in its group's ways, replacing an empty way first and
