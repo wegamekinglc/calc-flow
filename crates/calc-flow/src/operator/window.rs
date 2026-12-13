@@ -5040,9 +5040,8 @@ mod tests {
         assert!(snapshot.segments.is_empty());
     }
 
-    /// A rejected close must leave the complete window state — accumulators,
-    /// budget charge, watermark, output sequence, and pending checkpoint
-    /// operations — bit-identical to an operator that never attempted it.
+    /// Rejection of the first chunk leaves the entire window state, including
+    /// its output sequence and pending checkpoint operations, unchanged.
     #[tokio::test]
     async fn rejected_prefix_close_preserves_state_identically() {
         let job = budget_test_job();
