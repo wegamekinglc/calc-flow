@@ -1330,10 +1330,15 @@ and preserve checked operator-owned sequences across snapshot/restore.
 `StateBudget.rows` counts logical open `(window bounds, group)` pairs, and
 `StateBudget.bytes` covers retained accumulator and key storage. Input and close
 prepare isolated candidates and check logical and physical usage before
-committing; a budget failure installs no partial state. A rejected close leaves
-accumulators, progress, metrics, terminal state, and the output sequence at
-their exact pre-call values. Output already accepted downstream before a failed
-send cannot be retracted.
+committing. A budget failure installs no partial state. If a close fails, the
+operator restores the complete prefix of closing windows. Its budget charge,
+progress, metrics, terminal state and pending checkpoint operations remain
+unchanged.
+
+Each accepted chunk consumes one output sequence number. A preflight failure
+or rejection of the first chunk consumes none. If a later chunk is rejected,
+downstream retains the chunks it already accepted. Retrying the close can
+emit those rows again, starting at the next unused sequence number.
 
 Floating `sum` and `avg` use compensated accumulation. Their checkpoint
 segments use physical layout 2 with separate sum and correction columns;
