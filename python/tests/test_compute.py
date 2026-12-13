@@ -52,6 +52,38 @@ def test_collection_binds_logical_names_across_distinct_inputs_and_shared_output
     assert left.select("x").collect(left_data).equals(left_data)
 
 
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        pytest.param(lambda x: 10 - x, [9, 3], id="arithmetic"),
+        pytest.param(lambda x: cf.lit(5) < x, [False, True], id="comparison"),
+        pytest.param(lambda x: cf.lit(True) & (x > 5), [False, True], id="boolean"),
+    ],
+)
+def test_literal_left_expression_preserves_column_lineage(expression, expected):
+    data = {"a": pa.table({"x": [1, 7]}), "b": pa.table({"x": [7, 1]})}
+    a = cf.table_input("a", schema=data["a"].schema)
+    b = cf.table_input("b", schema=data["b"].schema)
+    local = a.select(y=expression(a["x"]))
+    assert local.collect(data["a"]).to_pydict() == {"y": expected}
+
+    # Consume both inputs so an unused-input error cannot mask a wrong binding.
+    program = cf.Program(
+        "p",
+        mode="batch",
+        outputs={"out": a.select(y=expression(b["x"])), "ref": b.select("x")},
+    )
+    for mode in ("batch", "stream"):
+        issues = program.analyze(mode=mode).issues
+        assert [(issue.path, issue.code) for issue in issues] == [
+            ("outputs.out.project.value.y.lineage", "schema_mismatch")
+        ]
+    with pytest.raises(cf.CompileError, match="schema_mismatch"):
+        program.collect(data)
+    with pytest.raises(cf.CompileError, match="schema_mismatch"):
+        program.for_mode("stream").compile_stream()
+
+
 def test_async_collection_snapshots_mapping_and_forwards_options(monkeypatch):
     import asyncio
     from datetime import datetime, timedelta, timezone
