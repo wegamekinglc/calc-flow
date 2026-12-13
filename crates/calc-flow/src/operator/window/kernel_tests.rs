@@ -930,9 +930,14 @@ fn group_slots_fall_back_at_changed_keys_times_and_late_rows() {
         .take(rows)
         .collect::<Vec<_>>();
     let mut times = vec![Some(2); rows];
-    // Preserve concatenated bytes while moving an offset within a tile.
-    groups[1_024] = "ab";
-    groups[1_025] = "c";
+    // The record starts at row one. Move a boundary inside its third tile.
+    groups[1_026] = "ab";
+    groups[1_027] = "c";
+    let tile = partitioned::UTF8_TILE_ROWS;
+    let first = &groups[1..=tile];
+    let changed = &groups[2 * tile + 1..=3 * tile];
+    assert_eq!(first.concat(), changed.concat());
+    assert_ne!(first, changed);
     times[3_200] = Some(11);
     times[3_210] = Some(-1);
     let spec = spec(&[AggregateFunction::Sum, AggregateFunction::Count])
