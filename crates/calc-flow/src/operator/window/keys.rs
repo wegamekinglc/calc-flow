@@ -35,6 +35,11 @@ enum IntegerValue {
     Value(u64),
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "keep the per-column read in the key loop across codegen units"
+)]
+#[inline(always)]
 fn integer_value(column: &ScalarColumn<'_>, row: usize) -> IntegerValue {
     let value = match column.values {
         TypedValues::Int8(array) => u64::from_ne_bytes(i64::from(array.value(row)).to_ne_bytes()),
