@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Cursor,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 const MIN_PACKED_BUCKETS: usize = 8;
@@ -561,16 +561,18 @@ fn append_expiration(side: &Side, columns: &mut LocatorColumns) {
 }
 
 fn locator_record(columns: LocatorColumns) -> Result<RecordBatch> {
-    let fields = vec![
-        Field::new("kind", DataType::UInt8, false),
-        Field::new("group", DataType::UInt32, false),
-        Field::new("time", DataType::Int64, false),
-        Field::new("row_id", DataType::UInt64, false),
-        Field::new("run", DataType::UInt64, false),
-        Field::new("row", DataType::UInt32, false),
-        Field::new("head", DataType::UInt64, false),
-        Field::new("capacity", DataType::UInt64, false),
-    ];
+    static INDEX_SCHEMA: LazyLock<Arc<Schema>> = LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("kind", DataType::UInt8, false),
+            Field::new("group", DataType::UInt32, false),
+            Field::new("time", DataType::Int64, false),
+            Field::new("row_id", DataType::UInt64, false),
+            Field::new("run", DataType::UInt64, false),
+            Field::new("row", DataType::UInt32, false),
+            Field::new("head", DataType::UInt64, false),
+            Field::new("capacity", DataType::UInt64, false),
+        ]))
+    });
     let columns: Vec<ArrayRef> = vec![
         Arc::new(UInt8Array::from(columns.kind)),
         Arc::new(UInt32Array::from(columns.groups)),
@@ -581,7 +583,7 @@ fn locator_record(columns: LocatorColumns) -> Result<RecordBatch> {
         Arc::new(UInt64Array::from(columns.heads)),
         Arc::new(UInt64Array::from(columns.capacities)),
     ];
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+    RecordBatch::try_new(Arc::clone(&INDEX_SCHEMA), columns)
         .map_err(|error| page_error(error.to_string()))
 }
 
@@ -1067,6 +1069,46 @@ fn page_error(message: impl Into<String>) -> CalcFlowError {
     CalcFlowError::CheckpointMismatch {
         message: format!("Join native pages: {}", message.into()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn locator_records_share_the_index_schema() {
+    let bucket = locator_record(LocatorColumns::default()).unwrap();
+    let expiration = expiration_record(&Side::empty()).unwrap();
+    assert!(Arc::ptr_eq(bucket.schema_ref(), expiration.schema_ref()));
+}
+
+#[cfg(test)]
+#[test]
+fn locator_page_clones_do_not_copy_field_names() {
+    use crate::operator::join::{
+        JoinSide, JoinStateLimits, JoinTimeBounds,
+        run_tests::{fanout_input, output_schema},
+    };
+
+    let mut state = RunState::new(
+        "index",
+        JoinStateLimits::new(10, 1_000_000, 10).unwrap(),
+        JoinTimeBounds::from_micros(0, 0).unwrap(),
+    )
+    .unwrap();
+    state
+        .apply(
+            JoinSide::Left,
+            fanout_input(1, 0, true),
+            &output_schema(),
+            Some(&[1, 3]),
+            2,
+            crate::EdgeBudget::default(),
+        )
+        .unwrap();
+    let mut cache = NativePageCache::new(true);
+    let _capture = capture(&mut state, crate::Epoch::INITIAL, &mut cache).unwrap();
+    let page = &cache.groups[0][&GroupId::new(0).unwrap()];
+    let cost = allocation_counter::measure(|| drop(std::hint::black_box(page.clone())));
+    // Only the page name needs its own allocation.
+    assert!(cost.count_total <= 1, "{cost:?}");
 }
 
 #[cfg(test)]

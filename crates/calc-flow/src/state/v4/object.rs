@@ -111,6 +111,7 @@ pub(crate) enum ObjectPayload {
     Bytes(Vec<u8>),
     Json(serde_json::Value),
     Arrow(ArrowPayload),
+    ArrowRecord(Arc<RecordBatch>),
 }
 
 #[derive(Clone, Debug)]
@@ -247,13 +248,17 @@ pub(crate) fn payload_bytes(payload: &ObjectPayload) -> Result<Vec<u8>> {
     match payload {
         ObjectPayload::Bytes(bytes) => Ok(bytes.clone()),
         ObjectPayload::Json(value) => canonical_json(value).map(String::into_bytes),
-        ObjectPayload::Arrow(payload) => arrow_bytes(payload),
+        ObjectPayload::Arrow(payload) => {
+            let schema =
+                Schema::new(payload.fields.clone()).with_metadata(payload.metadata.clone());
+            arrow_bytes(Arc::new(schema), &payload.columns)
+        }
+        ObjectPayload::ArrowRecord(record) => arrow_bytes(record.schema(), record.columns()),
     }
 }
 
-fn arrow_bytes(payload: &ArrowPayload) -> Result<Vec<u8>> {
-    let schema = Schema::new(payload.fields.clone()).with_metadata(payload.metadata.clone());
-    let record = RecordBatch::try_new(Arc::new(schema), payload.columns.clone())
+fn arrow_bytes(schema: Arc<Schema>, columns: &[ArrayRef]) -> Result<Vec<u8>> {
+    let record = RecordBatch::try_new(schema, columns.to_vec())
         .map_err(|error| format_error(format!("checkpoint-v4 Arrow schema mismatch: {error}")))?;
     let mut bytes = Vec::new();
     let mut writer = FileWriter::try_new(&mut bytes, record.schema().as_ref())
