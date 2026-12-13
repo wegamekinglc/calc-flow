@@ -1,5 +1,12 @@
 # Native snapshot SQL
 
+Choose how to match complete input relations across aliases. Both modes
+require exact Arrow schemas and send whole results directly to sinks.
+Delivery requests for these outputs reject ExactlyOnce before sources open.
+Independent outputs retain their own delivery proofs.
+
+## Latest available relations
+
 `SnapshotSqlOperator::new(name, query, aliases, udfs)` declares a stream-only
 replacement query. Supply exact input and output Arrow schemas with
 `with_ports`. Project format 3 represents this as
@@ -19,9 +26,7 @@ Ingress FIFO order is preserved. Cross-source ordering does not define an
 event-time atomic cut. Idle does not initialize, clear, or recompute a relation.
 An ended input retains its latest relation while other inputs continue; an
 input that ends without data remains uninitialized. All inputs ending produces
-no extra result. Outputs currently connect directly to sinks, and delivery
-requests involving these outputs reject ExactlyOnce before opening sources.
-Independent outputs retain their existing delivery proofs.
+no extra result.
 
 Input relations and complete results must fit their edge budgets. There is no
 fragment reassembly protocol. The explicit Python runner rejects a known
@@ -47,4 +52,17 @@ versions, extra/missing/corrupt segments, incompatible schemas and current-budge
 violations. It prepares and validates all relations before atomically installing
 them. Managed live and terminal recovery use the job-owned cancellable SQL work
 queue. Checkpoint publication retains capture → stage → ACK → barrier ordering.
-Existing append-SQL layout 3/4/5 and fingerprints are unchanged.
+
+## Version-aligned relations
+
+`SnapshotSqlOperator::new_aligned(name, query, aliases, udfs)` uses the
+same port declarations. Project v3 selects `kind: "aligned_snapshot_sql"`.
+Every input must be a direct, lossless source with exact replay. Each
+`Batch` carries an unsigned 64-bit `cut_id` in its metadata. The operator
+holds pending relations by ID and emits a complete result with that ID
+when all aliases have contributed.
+
+Managed checkpoints retain incomplete cuts, progress per alias, and the
+last emitted ID. Switching modes requires a new checkpoint lineage. See
+[version-aligned snapshot SQL](streaming-guide.md#version-aligned-snapshot-sql)
+for ordering rules, pending state limits, and Python bindings.

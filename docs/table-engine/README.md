@@ -26,8 +26,8 @@ Python and Rust relation graph.
   row-local operations, rolling calculations, windows, and joins.
 - [Query history and portability](query-history-portability.md) explains
   the analysis used to compare results across modes.
-- [Snapshot SQL](snapshot-sql-native.md) defines the separate latest-replacement
-  query contract.
+- [Snapshot SQL](snapshot-sql-native.md) covers queries over the latest
+  relations or a shared application version.
 - [SQL performance controls](sql-datafusion-performance.md) covers partitions,
   memory, query metrics, and the conditions for native rewrites.
 

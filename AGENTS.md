@@ -264,13 +264,12 @@ statements, multiple statements, and table backend selectors.
   `sql_state_budget` limits cumulative input and `sql_compact_state_budget`
   independently requires and limits compact state per aggregate node. See
   `docs/table-engine/streaming-guide.md` for admission, ordering and recovery boundaries.
-  `snapshot_sql` is a separate stream-only complete-replacement query over
-  latest initialized relations with exact schemas. In the current minimum
-  viable product (MVP), its independent state budget accounts for candidates
-  and checkpoint captures.
-  Edge admission checks complete input and output messages against configured
-  row/byte budgets and rejects oversized messages.
-  Outputs currently connect directly to sinks and reject ExactlyOnce.
+  Stream-only `snapshot_sql` queries the latest complete relation for each
+  alias. `aligned_snapshot_sql` waits for matching `cut_id` values from
+  direct, lossless sources with exact replay. Both require exact schemas,
+  whole messages within edge budgets, and direct sinks without ExactlyOnce.
+  `sql_snapshot_state_budget` covers latest relations or pending cuts,
+  candidates, and checkpoint captures.
 - `compute` and `collect` return Arrow tables using logical declaration names.
   Each convenience call owns a fresh batch plan. Async calls capture mappings
   and Batch references at entry; Arrow buffers remain shared and read-only.
@@ -282,9 +281,9 @@ statements, multiple statements, and table backend selectors.
   to validated nondecreasing arrival times and native watermarks at
   `max_seen - 1 microsecond`, published after every advancing batch (zero
   emission interval). `watermarks` selects existing policies by logical
-  input name; supplied `SourceBinding` policies cannot be overridden. Inputs
-  without event time retain per-batch output, except SQL aggregates with
-  cumulative snapshots. `StreamRuntimeConfig.checkpointing=None` resolves to
+  input name; supplied `SourceBinding` policies cannot be overridden.
+  Row-local stages without event time process each batch independently.
+  `StreamRuntimeConfig.checkpointing=None` resolves to
   off for convenience streams and on for `StreamingRunner`. Ordinary iterables
   have no replay; opt-in temporary checkpoints do not provide durable restart or
   exactly-once application delivery.
