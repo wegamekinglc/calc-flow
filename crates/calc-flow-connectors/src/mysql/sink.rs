@@ -102,9 +102,12 @@ impl MySqlSink {
         let insert = self.check_staging_schema(schema)?;
         let (rows, memory) = self.staged_totals(batch.num_rows() as u64, payload.batches())?;
         payload.batches().iter().try_for_each(validate_record)?;
-        // Encode only the new batches incrementally and validate the encoded
-        // bound before publishing any change to owned state.
-        self.append_encoded(schema, payload.batches())?;
+        // Only transactional epochs publish a prepared Arrow segment. Ordinary
+        // append/upsert writes use the staged record batches directly and would
+        // otherwise encode the whole payload for bytes no caller ever reads.
+        if self.config.mode == SinkMode::Transactional {
+            self.append_encoded(schema, payload.batches())?;
+        }
         self.records.extend(payload.batches().iter().cloned());
         self.schema = Some(Arc::clone(schema));
         self.rows = rows;
@@ -753,17 +756,32 @@ mod tests {
         datatypes::{DataType, Field},
     };
 
-    fn sink() -> MySqlSink {
+    fn sink_with_mode(mode: &str) -> MySqlSink {
         MySqlSink::new(
             SinkConfig::parse(&JsonMap::from([
                 ("table".into(), json!("orders")),
-                ("mode".into(), json!("transactional")),
+                ("mode".into(), json!(mode)),
                 ("pipeline".into(), json!("p")),
                 ("output".into(), json!("o")),
             ]))
             .unwrap(),
             String::new(),
         )
+    }
+
+    fn sink() -> MySqlSink {
+        sink_with_mode("transactional")
+    }
+
+    #[test]
+    fn append_staging_does_not_encode_an_unused_prepared_segment() {
+        let mut sink = sink_with_mode("append");
+        sink.active = Some(Epoch::INITIAL);
+        sink.stage(&batch("value", vec![1, 2])).unwrap();
+        assert!(sink.encoder.is_none());
+        assert_eq!(sink.rows, 2);
+        assert_eq!(sink.records.len(), 1);
+        assert!(sink.prepared.is_none());
     }
 
     fn batch(name: &str, values: Vec<i64>) -> Batch {
