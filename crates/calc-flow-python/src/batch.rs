@@ -401,6 +401,26 @@ impl PyBatch {
         external_array_batch(py, object, len, backend, metadata)
     }
 
+    fn _with_metadata_from(
+        &self,
+        py: Python<'_>,
+        source: &PyBatch,
+        updates: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let inner = self.clone_inner()?;
+        let source_inner = source.clone_inner()?;
+        let updates = metadata_from_python(py, Some(updates))?;
+        let mut attributes = source_inner.metadata().attributes().clone();
+        attributes.extend(updates.attributes().clone());
+        let metadata = calc_flow::BatchMetadata::new(
+            source_inner.metadata().source(),
+            source_inner.metadata().sequence(),
+            attributes,
+        )
+        .map_err(crate::error::to_py_err)?;
+        Self::from_inner_python(py, inner.with_metadata(metadata))
+    }
+
     #[staticmethod]
     fn _from_external(
         object: Py<PyAny>,
@@ -938,6 +958,48 @@ mod tests {
             let inner = replaced.clone_inner().unwrap();
             assert_eq!(inner.metadata(), &metadata);
             assert_eq!(inner.num_rows(), 3);
+        });
+    }
+
+    #[test]
+    fn with_metadata_from_preserves_source_and_merges_updates() {
+        Python::initialize();
+        Python::attach(|py| {
+            let source_metadata = calc_flow::BatchMetadata::new(
+                "source",
+                11,
+                std::collections::BTreeMap::from([(
+                    "base".to_owned(),
+                    serde_json::Value::Bool(true),
+                )]),
+            )
+            .unwrap();
+            let (source_table, _) = table();
+            let source_table = source_table.into_pyarrow(py).unwrap();
+            let source =
+                table_batch_from_pyarrow(&source_table, || Ok(source_metadata.clone())).unwrap();
+            let (output_table, _) = table();
+            let output_table = output_table.into_pyarrow(py).unwrap();
+            let output =
+                table_batch_from_pyarrow(&output_table, || Ok(calc_flow::BatchMetadata::default()))
+                    .unwrap();
+            let updates = PyDict::new(py);
+            updates.set_item("extra", 7_i64).unwrap();
+            let merged = output
+                ._with_metadata_from(py, &source, updates.as_any())
+                .unwrap();
+            let inner = merged.clone_inner().unwrap();
+            assert_eq!(inner.metadata().source(), "source");
+            assert_eq!(inner.metadata().sequence(), 11);
+            assert_eq!(inner.metadata().attributes().len(), 2);
+            assert_eq!(
+                inner.metadata().attributes()["base"],
+                serde_json::Value::Bool(true)
+            );
+            assert_eq!(
+                inner.metadata().attributes()["extra"],
+                serde_json::Value::from(7)
+            );
         });
     }
 
