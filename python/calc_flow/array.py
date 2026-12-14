@@ -945,22 +945,18 @@ class _TableMatmulProvider:
             )
             np.matmul(dense, weights, out=output)
 
-        metadata = table_batch.metadata
-        metadata.update(
-            {
-                "backend": self.backend,
-                "columns": list(columns),
-                "operation": "table_matmul",
-            }
-        )
-        return {
-            "output": _native.Batch._from_owned_array(
-                output,
-                backend=self.backend,
-                token=token,
-                metadata=metadata,
-            )
+        updates = {
+            "backend": self.backend,
+            "columns": list(columns),
+            "operation": "table_matmul",
         }
+        output_batch = _native.Batch._from_owned_array(
+            output,
+            backend=self.backend,
+            token=token,
+            metadata={},
+        )
+        return {"output": output_batch._with_metadata_from(table_batch, updates)}
 
 
 _SYMBOLIC_BINARY = {
@@ -1347,22 +1343,21 @@ class _SymbolicMatrixProvider:
         attached = table
         for index, name in enumerate(names):
             attached = attached.append_column(name, pa.array(output_host[:, index]))
-        metadata = table_batch.metadata
-        metadata.update(
-            {
-                "backend": self.backend,
-                "copy_bytes": {
-                    "array_to_table": int(output_host.nbytes),
-                    "table_to_array": int(host.nbytes),
-                    "weights": int(
-                        weights_batch.metadata.get("static_placement_bytes", 0)
-                    ),
-                },
-                "operation": "symbolic_matrix",
-                "provider_calls": 1,
-            }
-        )
-        return {"output": _native.Batch.from_pyarrow(attached, metadata)}
+        updates = {
+            "backend": self.backend,
+            "copy_bytes": {
+                "array_to_table": int(output_host.nbytes),
+                "table_to_array": int(host.nbytes),
+                "weights": int(weights_batch.metadata.get("static_placement_bytes", 0)),
+            },
+            "operation": "symbolic_matrix",
+            "provider_calls": 1,
+        }
+        return {
+            "output": _native.Batch.from_pyarrow(attached)._with_metadata_from(
+                table_batch, updates
+            )
+        }
 
 
 def register_native(runtime: Runtime) -> None:
