@@ -3202,7 +3202,7 @@ fn utf8_offset_lag_matches(offsets: &[i32], period: usize, displacement: i32) ->
     earlier
         .iter()
         .zip(later)
-        .all(|(a, b)| (0..BLOCK).fold(true, |ok, i| ok & (b[i] - a[i] == displacement)))
+        .all(|(a, b)| std::array::from_fn(|i| b[i] - a[i]) == [displacement; BLOCK])
         && left.iter().zip(right).all(|(&a, &b)| b - a == displacement)
 }
 
