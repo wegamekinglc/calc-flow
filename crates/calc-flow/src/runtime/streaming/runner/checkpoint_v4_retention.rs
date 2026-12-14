@@ -11,7 +11,10 @@ pub(super) async fn retain(checkpoint: &OpenedCheckpointRuntime) -> Result<usize
     retain_root(&checkpoint.manifest_root, checkpoint.config.retained_epochs).await
 }
 
-pub(super) async fn retain_root(root: &Path, retained_epochs: usize) -> Result<usize> {
+pub(in crate::runtime::streaming) async fn retain_root(
+    root: &Path,
+    retained_epochs: usize,
+) -> Result<usize> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || retain_sync(&root, retained_epochs))
         .await

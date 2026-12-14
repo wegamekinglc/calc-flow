@@ -1,6 +1,6 @@
 //! Synchronous durable session checkpoints.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{
     BTreeMap, Duration, EventTime, GeneratedWatermarkState, Lifecycle, Result, SessionInput,
@@ -25,9 +25,10 @@ use crate::{
 };
 
 pub(super) struct SessionCheckpoints {
-    _opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
+    opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
     coordinator: V4Coordinator,
     runtime: Option<tokio::runtime::Runtime>,
+    retained_epochs: usize,
 }
 
 impl Drop for SessionCheckpoints {
@@ -42,12 +43,26 @@ impl SessionCheckpoints {
     fn new(
         opened: crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
         last_completed: u64,
+        retained_epochs: usize,
     ) -> Result<Self> {
+        let runtime = session_runtime()?;
+        let retained = session_block_on(
+            &runtime,
+            crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root(
+                opened.manifest_root(),
+                retained_epochs,
+            ),
+        );
+        if let Err(error) = retained {
+            release_session_runtime(runtime);
+            return Err(error);
+        }
         let store = V4Store::new(opened.manifest_root().join("lineage"));
         Ok(Self {
-            _opened: opened,
+            opened,
             coordinator: V4Coordinator::with_completed(store, last_completed),
-            runtime: Some(session_runtime()?),
+            runtime: Some(runtime),
+            retained_epochs,
         })
     }
 
@@ -121,6 +136,8 @@ impl SessionCheckpoints {
 
     fn capture(&mut self, session: &mut StreamSession) -> Result<Epoch> {
         let epoch = self.coordinator.last_completed().unwrap_or(0) + 1;
+        let manifest_root = self.opened.manifest_root().to_owned();
+        let retained_epochs = self.retained_epochs;
         let result = {
             let SessionCheckpoints {
                 coordinator,
@@ -130,12 +147,13 @@ impl SessionCheckpoints {
             let runtime = runtime
                 .as_ref()
                 .expect("session checkpoint runtime is present until drop");
-            session_block_on(runtime, Self::capture_async(coordinator, session, epoch))
+            session_block_on(
+                runtime,
+                Self::capture_async(coordinator, session, epoch, &manifest_root, retained_epochs),
+            )
         };
-        if result.is_err() {
-            if self.coordinator.active_epoch().is_some() {
-                session.lifecycle = Lifecycle::Failed;
-            }
+        if result.is_err() && self.coordinator.active_epoch().is_some() {
+            session.lifecycle = Lifecycle::Failed;
             self.coordinator.stop();
         }
         result
@@ -145,6 +163,8 @@ impl SessionCheckpoints {
         coordinator: &mut V4Coordinator,
         session: &mut StreamSession,
         epoch: u64,
+        manifest_root: &Path,
+        retained_epochs: usize,
     ) -> Result<Epoch> {
         let mut table = StateTable::with_checkpointing(true);
         let manifest = session.manifest_for_checkpoint(epoch)?;
@@ -169,6 +189,11 @@ impl SessionCheckpoints {
         coordinator.precommit_sink(epoch)?;
         coordinator.publish_manifest(epoch)?;
         coordinator.commit_sink(epoch)?;
+        crate::runtime::streaming::runner::checkpoint_v4_retention::retain_root(
+            manifest_root,
+            retained_epochs,
+        )
+        .await?;
         coordinator.acknowledge_source(&mut table, epoch)?;
         Epoch::new(epoch).ok_or_else(|| session_error("checkpoint epoch is zero"))
     }
@@ -203,8 +228,9 @@ impl StreamSession {
         }
         let mut session = Self::new_with_checkpointing(plan, config, watermarks, true)?;
         let opened = Self::open_storage(&session, checkpoints)?;
-        SessionCheckpoints::ensure_fresh(&opened)?;
-        session.checkpoints = Some(SessionCheckpoints::new(opened, 0)?);
+        let checkpoints = SessionCheckpoints::new(opened, 0, config.retained_epochs)?;
+        SessionCheckpoints::ensure_fresh(&checkpoints.opened)?;
+        session.checkpoints = Some(checkpoints);
         Ok(session)
     }
 
@@ -249,7 +275,11 @@ impl StreamSession {
         } else {
             Lifecycle::Open
         };
-        session.checkpoints = Some(SessionCheckpoints::new(opened, manifest.epoch)?);
+        session.checkpoints = Some(SessionCheckpoints::new(
+            opened,
+            manifest.epoch,
+            config.retained_epochs,
+        )?);
         Ok(session)
     }
 
@@ -303,6 +333,25 @@ impl StreamSession {
     }
 
     fn restore_input(&mut self, source: &SourceV4) -> Result<()> {
+        let mode_matches = matches!(
+            (&self.input.mode, &source.watermark_policy),
+            (
+                WatermarkMode::Explicit,
+                SourceWatermarkManifestState::SourceProvided { .. }
+            ) | (
+                WatermarkMode::Disabled,
+                SourceWatermarkManifestState::Disabled { .. }
+            ) | (
+                WatermarkMode::Generated { .. },
+                SourceWatermarkManifestState::BoundedOutOfOrderness { .. },
+            )
+        );
+        if !mode_matches {
+            return Err(crate::CalcFlowError::CheckpointMismatch {
+                message: "checkpoint watermark policy does not match the restored session mode"
+                    .into(),
+            });
+        }
         self.input.progress.next_sequence = Some(source.next_sequence);
         self.input.progress.watermark = source.watermark_policy.last_emitted_micros();
         let ordered_event_time = match &self.input.mode {

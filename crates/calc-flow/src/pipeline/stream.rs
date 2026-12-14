@@ -155,9 +155,28 @@ impl StreamRuntimeConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`CalcFlowError::InvalidArgument`] when a duration is not an
-    /// exact multiple of one microsecond or exceeds the microsecond range.
+    /// Returns [`CalcFlowError::InvalidArgument`] when a duration is not
+    /// positive, is not an exact multiple of one microsecond, or exceeds the
+    /// microsecond range, or when `retained_epochs` is zero.
     pub fn validate(&self) -> Result<()> {
+        if self.checkpoint_interval.is_zero() {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "checkpoint_interval".into(),
+                message: "must be positive".into(),
+            });
+        }
+        if self.checkpoint_timeout.is_zero() {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "checkpoint_timeout".into(),
+                message: "must be positive".into(),
+            });
+        }
+        if self.retained_epochs == 0 {
+            return Err(CalcFlowError::InvalidArgument {
+                field: "retained_epochs".into(),
+                message: "must be positive".into(),
+            });
+        }
         exact_micros(self.checkpoint_interval, "checkpoint_interval")?;
         exact_micros(self.checkpoint_timeout, "checkpoint_timeout")?;
         EdgeBudget::new(self.edge_budget.max_rows, self.edge_budget.max_bytes)?;
@@ -2662,6 +2681,39 @@ mod runtime_config_tests {
                 ..config
             };
             assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn checkpoint_durations_and_retention_must_be_positive() {
+        let config = StreamRuntimeConfig::default();
+        for (invalid, field) in [
+            (
+                StreamRuntimeConfig {
+                    checkpoint_interval: Duration::ZERO,
+                    ..config
+                },
+                "checkpoint_interval",
+            ),
+            (
+                StreamRuntimeConfig {
+                    checkpoint_timeout: Duration::ZERO,
+                    ..config
+                },
+                "checkpoint_timeout",
+            ),
+            (
+                StreamRuntimeConfig {
+                    retained_epochs: 0,
+                    ..config
+                },
+                "retained_epochs",
+            ),
+        ] {
+            assert!(matches!(
+                invalid.validate(),
+                Err(CalcFlowError::InvalidArgument { field: actual, .. }) if actual == field
+            ));
         }
     }
 }
