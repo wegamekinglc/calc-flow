@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from calc_flow._schema_cache import schema_bytes
 from calc_flow.symbolic.types import Field
 
 
@@ -36,10 +37,7 @@ def sql_plan(runtime, node, schemas):
     key = (
         "finite_union_v1",
         query,
-        tuple(
-            (name, schema.serialize().to_pybytes())
-            for name, schema in sorted(schemas.items())
-        ),
+        tuple((name, schema_bytes(schema)) for name, schema in sorted(schemas.items())),
     )
     return runtime._cached_symbolic_compile(
         key, lambda: json.loads(runtime._inner._plan_union_all(query, schemas))

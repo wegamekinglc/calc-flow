@@ -13,6 +13,7 @@ from typing_extensions import TypeAlias, Unpack
 
 from calc_flow import _native
 from calc_flow._compat import StrEnum, dataclass
+from calc_flow._schema_cache import schema_bytes
 from calc_flow.asof_join_spec import AsofJoinSide, AsofJoinSpec
 from calc_flow.capabilities import (
     ProviderArrayRules,
@@ -214,7 +215,7 @@ class Runtime:
         self, select: Sequence[str], filter_sql: str | None, schema: Any, /
     ) -> Any:
         """Cache native planning metadata independently of owning stream plans."""
-        key = (tuple(select), filter_sql, schema.serialize().to_pybytes())
+        key = (tuple(select), filter_sql, schema_bytes(schema))
         with self._registration_lock:
             cached = self._symbolic_schema_cache.get(key)
             if cached is not None:
@@ -240,7 +241,7 @@ class Runtime:
             "sql",
             query,
             aggregate_output,
-            tuple((name, schema.serialize().to_pybytes()) for name, schema in ordered),
+            tuple((name, schema_bytes(schema)) for name, schema in ordered),
         )
         with self._registration_lock:
             cached = self._symbolic_schema_cache.get(key)
