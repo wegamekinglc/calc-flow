@@ -72,7 +72,7 @@ def prepare(name, rows, threads):
                 assert table.num_rows == rows
             return {"passed": True, "rows": 2 * rows, "reference_plans": 2}
 
-        return plan, inputs, ("first.output", "second.output"), check, None
+        return plan, inputs, (("first.output", "second.output"), check), None
 
     backend = "calc-flow-sql-1t" if threads == 1 else "calc-flow-sql"
     config = next(
@@ -85,10 +85,16 @@ def prepare(name, rows, threads):
         dict(config, id=f"batch/{rows}/{backend}/{name}", rows=rows), Path.cwd()
     )
     ctx = inspect.getclosurevars(case.calculate).nonlocals
-    return ctx["plan"], ctx["inputs"], ("output",), lambda t: case.validate(t[0]), case
+    return (
+        ctx["plan"],
+        ctx["inputs"],
+        (("output",), lambda t: case.validate(t[0])),
+        case,
+    )
 
 
-def sample(plan, inputs, names, check, name, mode):
+def sample(plan, inputs, output, name, mode):
+    names, check = output
     memory = mode == "memory"
     if memory:
         gc.collect()
@@ -146,7 +152,7 @@ def main():
     assert sha == os.environ["BATCH_SHA"]
     assert sorted(os.sched_getaffinity(0)) == [2, 4, 6, 8][:threads]
     assert int(os.environ["TOKIO_WORKER_THREADS"]) == threads
-    plan, inputs, names, check, case = prepare(name, int(rows), threads)
+    plan, inputs, output, case = prepare(name, int(rows), threads)
     try:
         identity = dict(
             sha=sha,
@@ -157,7 +163,7 @@ def main():
         )
 
         def run(phase):
-            return sample(plan, inputs, names, check, name, phase)
+            return sample(plan, inputs, output, name, phase)
 
         first = run("memory" if mode == "memory" else "warmup")
         identity["input"] = digest(tuple(v.to_pyarrow() for v in inputs.values()))

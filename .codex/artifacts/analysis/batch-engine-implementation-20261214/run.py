@@ -55,40 +55,53 @@ def summary(rounds, field, rows):
     return result
 
 
+def worker_command(case, hashes, mode, arm):
+    scenario, rows, threads, _ = case
+    folder = BUILDS / arm
+    env = dict(
+        os.environ,
+        BATCH_SHA=hashes[arm],
+        BATCH_NATIVE=str(folder / "calc_flow/_native.so"),
+        PYTHONPATH=str(folder) + os.pathsep + os.environ["PYTHONPATH"],
+        TOKIO_WORKER_THREADS=str(threads),
+        RAYON_NUM_THREADS=str(threads),
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        PYTHONDONTWRITEBYTECODE="1",
+        TMPDIR=str(BUILDS),
+    )
+    cmd = [
+        "taskset",
+        "-c",
+        "2" if threads == 1 else "2,4,6,8",
+        sys.executable,
+        "-P",
+        str(HERE / "worker.py"),
+        scenario,
+        str(rows),
+        str(threads),
+        mode,
+    ]
+    return cmd, env
+
+
+def check_outputs(record, expected_rows, digest):
+    if digest is None:
+        digest = record["base"]["output"]
+    for arm in ARMS:
+        obs = record[arm]
+        assert obs["check"]["passed"] and obs["check"]["rows"] == expected_rows
+        assert obs["output"] == digest, (arm, digest, obs["output"])
+    return digest
+
+
 def run(case, hashes, mode):
     scenario, rows, threads, count = case
     name = f"{scenario}-{threads}"
     observations, preflight, identities = [], [], {}
-    uid = None
-
-    def start(arm):
-        folder = BUILDS / arm
-        env = dict(
-            os.environ,
-            BATCH_SHA=hashes[arm],
-            BATCH_NATIVE=str(folder / "calc_flow/_native.so"),
-            PYTHONPATH=str(folder) + os.pathsep + os.environ["PYTHONPATH"],
-            TOKIO_WORKER_THREADS=str(threads),
-            RAYON_NUM_THREADS=str(threads),
-            OMP_NUM_THREADS="1",
-            MKL_NUM_THREADS="1",
-            OPENBLAS_NUM_THREADS="1",
-            PYTHONDONTWRITEBYTECODE="1",
-            TMPDIR=str(BUILDS),
-        )
-        cmd = [
-            "taskset",
-            "-c",
-            "2" if threads == 1 else "2,4,6,8",
-            sys.executable,
-            "-P",
-            str(HERE / "worker.py"),
-            scenario,
-            str(rows),
-            str(threads),
-            mode,
-        ]
-        return cmd, env
+    expected_rows = rows * (2 if scenario == "sce14" else 1)
+    digest = None
 
     def verify(arm, response):
         signature = response["identity"]
@@ -99,24 +112,13 @@ def run(case, hashes, mode):
             assert dict(a, sha=None) == dict(b, sha=None)
         return response["sample"]
 
-    def check(record):
-        nonlocal uid
-        for arm in ARMS:
-            obs = record[arm]
-            assert obs["check"]["passed"] and obs["check"]["rows"] == rows * (
-                2 if scenario == "sce14" else 1
-            )
-            if uid is None:
-                uid = obs["output"]
-            assert obs["output"] == uid, (name, arm, uid, obs["output"])
-
     for rep in range(2):
         samples = []
         with ExitStack() as stack:
             workers, warm = {}, {}
             if mode == "timing":
                 for arm in ARMS:
-                    cmd, env = start(arm)
+                    cmd, env = worker_command(case, hashes, mode, arm)
                     proc = stack.enter_context(
                         subprocess.Popen(
                             cmd,
@@ -128,7 +130,7 @@ def run(case, hashes, mode):
                     )
                     workers[arm] = proc
                     warm[arm] = verify(arm, json.loads(proc.stdout.readline()))
-                check(warm)
+                digest = check_outputs(warm, expected_rows, digest)
                 preflight.append(warm)
             for index in range(count if mode == "timing" else 10):
                 pair = {}
@@ -139,12 +141,12 @@ def run(case, hashes, mode):
                         proc.stdin.flush()
                         pair[arm] = json.loads(proc.stdout.readline())
                     else:
-                        cmd, env = start(arm)
+                        cmd, env = worker_command(case, hashes, mode, arm)
                         response = subprocess.check_output(
                             cmd, env=env, text=True, timeout=30
                         )
                         pair[arm] = verify(arm, json.loads(response))
-                check(pair)
+                digest = check_outputs(pair, expected_rows, digest)
                 samples.append(pair)
             for proc in workers.values():
                 proc.stdin.close()
