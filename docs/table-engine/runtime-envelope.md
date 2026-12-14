@@ -1023,11 +1023,23 @@ observations without a project configuration switch.
 For canonical ordered input and supported bounded typed Rows, Duration, and
 mixed windows, rolling buffers immutable Arrow batches until finality and
 computes directly from their columns. When the order key is a non-null
-microsecond event time, one
-non-null Utf8 entity, and one non-null `UInt64` sequence, the ordering proof
-compares those Arrow values in place and row-encodes only each batch's first
-and last identities. Whenever the only entity column is a non-null Utf8
-column, whatever the time and sequence types, entity routing assigns
+microsecond event time, one non-null Utf8 entity and one non-null `Int64`
+or `UInt64` sequence, the ordering proof compares Arrow values in place and
+row-encodes only each batch's first and last identities.
+
+For batches of at least 1,024 rows that start with two increasing keys at
+the same time, the proof can check a repeated cycle of up to 128 keys.
+Strictly increasing keys within the cycle break time ties. Times must
+be nondecreasing and advance strictly at every cycle boundary. The proof
+checks the first cycle's keys, timestamps and string offsets before
+comparing the full string payload. Both offsets and bytes must repeat
+through the last row, including a partial final cycle. If any condition
+fails, the usual row comparison still checks the sequence and identifies
+the first violation. Comparisons across batch boundaries continue to use
+encoded identities.
+
+Whenever the only entity column is a non-null Utf8 column, whatever the
+time and sequence types, entity routing assigns
 batch-local IDs from the string values and row-encodes each distinct entity
 once. Other key shapes use the full Arrow row encoding. The checkpoint-disabled
 in-place path also keeps a rebuildable resident text-to-ID index so warm

@@ -82,6 +82,8 @@ thread_local! {
     pub(super) static GENERIC_F64_BUILDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSTALLATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTITY_SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static UTF8_LAG_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_ORDER_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_ENTITY_KEY_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DENSE_ENTITY_ROUTE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -549,7 +551,46 @@ impl<'a> DirectOrderColumns<'a> {
         })
     }
 
+    /// Strictly increasing keys break every time tie inside a cycle. At a
+    /// wrap the time must advance, including the start of a partial cycle.
+    fn proves_periodic_order(&self) -> bool {
+        // Avoid probing the key period for small, single-key or untied input.
+        if self.times.len() < REPEATED_UTF8_MIN_ROWS
+            || self.times[0] != self.times[1]
+            || self.entities.value(0) >= self.entities.value(1)
+        {
+            return false;
+        }
+        let Some(period) = utf8_period_candidate(self.entities) else {
+            return false;
+        };
+        (2..period).all(|row| self.entities.value(row - 1) < self.entities.value(row))
+            && self.times_follow_cycles(period)
+            && self.keys_repeat(period)
+    }
+
+    fn times_follow_cycles(&self, period: usize) -> bool {
+        let mut previous = None;
+        for tick in self.times.chunks(period) {
+            if previous.is_some_and(|last| last >= tick[0]) || !tick.is_sorted() {
+                return false;
+            }
+            previous = tick.last().copied();
+        }
+        true
+    }
+
+    // Scan the string payload only after the keys, times and offsets pass.
+    fn keys_repeat(&self, period: usize) -> bool {
+        let offsets = self.entities.value_offsets();
+        let displacement = offsets[period] - offsets[0];
+        utf8_offset_lag_matches(offsets, period, displacement)
+            && utf8_byte_lag_matches(self.entities, displacement) == Some(true)
+    }
+
     fn compare(&self, left: usize, right: usize) -> Ordering {
+        #[cfg(test)]
+        DIRECT_ORDER_COMPARISONS.set(DIRECT_ORDER_COMPARISONS.get() + 1);
         self.times[left]
             .cmp(&self.times[right])
             .then_with(|| {
@@ -1498,8 +1539,12 @@ impl RollingKernelPlan {
         let Some(columns) = DirectOrderColumns::new(self, input) else {
             return self.encoded_order_scan(input, node_id);
         };
-        let violation = (1..input.num_rows())
-            .find_map(|row| self.order_violation(columns.compare(row - 1, row), row));
+        let violation = if columns.proves_periodic_order() {
+            None
+        } else {
+            (1..input.num_rows())
+                .find_map(|row| self.order_violation(columns.compare(row - 1, row), row))
+        };
         let bounds = input
             .num_rows()
             .checked_sub(1)
@@ -3131,23 +3176,45 @@ fn direct_entity_column<'a>(
         .filter(|entities| entities.null_count() == 0)
 }
 
-fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
+fn utf8_period_candidate(entities: &StringArray) -> Option<usize> {
     if entities.len() < REPEATED_UTF8_MIN_ROWS || entities.null_count() != 0 {
         return None;
     }
     let first = entities.value(0);
-    let period = (1..=REPEATED_UTF8_MAX_PERIOD).find(|&row| entities.value(row) == first)?;
+    (1..=REPEATED_UTF8_MAX_PERIOD).find(|&row| entities.value(row) == first)
+}
+
+fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
+    let period = utf8_period_candidate(entities)?;
     let offsets = entities.value_offsets();
     let displacement = offsets[period] - offsets[0];
     let repeated = utf8_byte_lag_matches(entities, displacement)?
-        && offsets[period..]
-            .iter()
-            .zip(offsets)
-            .all(|(&later, &earlier)| later - earlier == displacement);
+        && utf8_offset_lag_matches(offsets, period, displacement);
     repeated.then_some(period)
 }
 
+fn utf8_offset_lag_matches(offsets: &[i32], period: usize, displacement: i32) -> bool {
+    // Check a fixed block without a branch per offset, but stop at the first
+    // bad block. The suffix includes the end offset of a partial cycle.
+    const BLOCK: usize = 32;
+    let (earlier, left) = offsets[..offsets.len() - period].as_chunks::<BLOCK>();
+    let (later, right) = offsets[period..].as_chunks::<BLOCK>();
+    for (a, b) in earlier.iter().zip(later) {
+        // Any unequal displacement leaves at least one bit set in the block.
+        let mut difference = 0;
+        for i in 0..BLOCK {
+            difference |= (b[i] - a[i]) ^ displacement;
+        }
+        if difference != 0 {
+            return false;
+        }
+    }
+    left.iter().zip(right).all(|(&a, &b)| b - a == displacement)
+}
+
 fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bool> {
+    #[cfg(test)]
+    UTF8_LAG_CHECKS.set(UTF8_LAG_CHECKS.get() + 1);
     let lag = usize::try_from(displacement).ok().filter(|&lag| lag != 0)?;
     let offsets = entities.value_offsets();
     let start = usize::try_from(offsets[0]).ok()?;
@@ -6510,6 +6577,90 @@ mod tests {
             .ordered_stream_bounds(input, "r", None)
             .map_err(|error| error.to_string());
         assert_eq!(actual, encoded_order_bounds(plan, input), "{input:?}");
+    }
+
+    #[test]
+    fn periodic_stream_order_skips_per_row_comparisons_on_sliced_input() {
+        let keys = ["", "a", "ab", "é"];
+        let rows = (0..4_104)
+            .map(|i| (i64::try_from(i / 4).unwrap(), Some(keys[i % 4]), 0))
+            .collect::<Vec<_>>();
+        let input = order_rows(&rows).slice(4, 4_097);
+        let plan = stream_order_plan();
+        DIRECT_ORDER_COMPARISONS.set(0);
+        assert_order_parity(&plan, &input);
+        assert!(
+            DIRECT_ORDER_COMPARISONS.get() <= keys.len(),
+            "scalar comparisons = {}",
+            DIRECT_ORDER_COMPARISONS.get()
+        );
+    }
+
+    #[test]
+    fn periodic_stream_order_rejects_bad_cycles_before_scanning_key_bytes() {
+        let plan = stream_order_plan();
+        let rows = (0..2_049)
+            .map(|i| {
+                (
+                    i64::try_from(i / 4).unwrap(),
+                    Some(["a", "bb", "ccc", "dddd"][i % 4]),
+                    0,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut bad_key = rows.clone();
+        for row in bad_key.iter_mut().skip(2).step_by(4) {
+            row.1 = Some("aa");
+        }
+        let mut bad_wrap = rows.clone();
+        bad_wrap[2_048].0 = 511;
+        let mut bad_offsets = rows;
+        bad_offsets[2_046].1 = Some("cccdddd");
+        bad_offsets[2_047].1 = Some("");
+        for input in [bad_key, bad_wrap, bad_offsets] {
+            UTF8_LAG_CHECKS.set(0);
+            assert_order_parity(&plan, &order_rows(&input));
+            assert_eq!(UTF8_LAG_CHECKS.get(), 0);
+        }
+    }
+
+    #[test]
+    fn periodic_stream_order_preserves_first_violation_and_ties() {
+        let plan = stream_order_plan();
+        let keys = ["a", "bb", "ccc", "dddd"];
+        let rows = (0..2_049)
+            .map(|i| (i64::try_from(i / 4).unwrap(), Some(keys[i % 4]), 0))
+            .collect::<Vec<_>>();
+        for (index, replacement) in [
+            (2_048, (511, Some("a"), 0)),    // no time advance at the wrap
+            (2_047, (510, Some("dddd"), 0)), // descending inside a tick
+            (2_047, (511, Some("ccc"), 0)),  // duplicate identity
+            (2_047, (511, Some("ccc"), 1)),  // sequence breaks the tie
+            (2_047, (511, Some("aaaa"), 1)), // changed bytes, same length
+        ] {
+            let mut changed = rows.clone();
+            changed[index] = replacement;
+            assert_order_parity(&plan, &order_rows(&changed));
+        }
+
+        // Repetition alone cannot rule out duplicate keys inside a cycle.
+        let mut repeated = rows;
+        for row in repeated.iter_mut().skip(2).step_by(4) {
+            row.1 = Some("bb");
+        }
+        assert_order_parity(&plan, &order_rows(&repeated));
+    }
+
+    #[test]
+    fn periodic_offsets_check_every_block_position_and_tail() {
+        // Nonzero start, two complete comparison blocks and a short tail.
+        let mut offsets = (1..=75).map(|i| i * 3).collect::<Vec<_>>();
+        assert!(utf8_offset_lag_matches(&offsets, 4, 12));
+        for index in 0..offsets.len() {
+            offsets[index] += 1;
+            assert!(!utf8_offset_lag_matches(&offsets, 4, 12), "offset {index}");
+            offsets[index] -= 1;
+        }
     }
 
     #[test]
