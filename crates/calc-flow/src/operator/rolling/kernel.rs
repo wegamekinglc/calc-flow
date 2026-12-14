@@ -3199,11 +3199,17 @@ fn utf8_offset_lag_matches(offsets: &[i32], period: usize, displacement: i32) ->
     const BLOCK: usize = 32;
     let (earlier, left) = offsets[..offsets.len() - period].as_chunks::<BLOCK>();
     let (later, right) = offsets[period..].as_chunks::<BLOCK>();
-    earlier
-        .iter()
-        .zip(later)
-        .all(|(a, b)| std::array::from_fn(|i| b[i] - a[i]) == [displacement; BLOCK])
-        && left.iter().zip(right).all(|(&a, &b)| b - a == displacement)
+    for (a, b) in earlier.iter().zip(later) {
+        // Any unequal displacement leaves at least one bit set in the block.
+        let mut difference = 0;
+        for i in 0..BLOCK {
+            difference |= (b[i] - a[i]) ^ displacement;
+        }
+        if difference != 0 {
+            return false;
+        }
+    }
+    left.iter().zip(right).all(|(&a, &b)| b - a == displacement)
 }
 
 fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bool> {
