@@ -64,9 +64,10 @@ def _normalized_table_batch(data: TableData, table: pa.Table | pa.RecordBatch) -
     if table.schema.metadata is not None or any(
         field.metadata is not None for field in table.schema
     ):
+        metadata = data.metadata if isinstance(data, Batch) else None
         return Batch.from_pyarrow(
             _without_arrow_metadata(table),
-            metadata=data.metadata if isinstance(data, Batch) else None,
+            metadata=metadata or None,
         )
     return data if isinstance(data, Batch) else Batch.from_pyarrow(table)
 

@@ -580,6 +580,9 @@ pub(crate) fn metadata_to_python<'py>(
     py: Python<'py>,
     metadata: &calc_flow::BatchMetadata,
 ) -> PyResult<Bound<'py, PyAny>> {
+    if metadata.attributes().is_empty() {
+        return Ok(PyDict::new(py).into_any());
+    }
     let encoded = serde_json::to_string(metadata.attributes())
         .map_err(|error| PyTypeError::new_err(error.to_string()))?;
     py.import(intern!(py, "json"))?
@@ -820,6 +823,15 @@ mod tests {
             assert!(format!("{payload:?}").contains("numpy"));
             let error = batch.to_pyarrow(py).unwrap_err();
             assert!(error.is_instance_of::<PyTypeError>(py));
+        });
+    }
+
+    #[test]
+    fn empty_metadata_to_python_returns_an_empty_dict() {
+        Python::initialize();
+        Python::attach(|py| {
+            let value = metadata_to_python(py, &calc_flow::BatchMetadata::default()).unwrap();
+            assert!(value.cast::<PyDict>().unwrap().is_empty());
         });
     }
 

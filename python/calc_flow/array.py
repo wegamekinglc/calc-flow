@@ -860,8 +860,11 @@ class _ArrayProvider:
             result = _owned_jax(result)
             if not isinstance(result, jax.Array):
                 raise TypeError("JAX provider output must remain a jax.Array")
+        metadata = batch.metadata
         return _native.Batch.from_array(
-            result, backend=self.backend, metadata=batch.metadata
+            result,
+            backend=self.backend,
+            metadata=metadata or None,
         )
 
 
