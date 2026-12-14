@@ -802,6 +802,40 @@ def test_projection_twenty_derived_columns(
     assert len(derived) == PROJECTION_COLUMN_COUNT
     assert sum(output[name].null_count for name in derived) == 0
 
+    source = workload.batch.to_pyarrow()
+    close = source["close"].to_numpy()
+    volume = source["volume"].to_numpy()
+    expected = {
+        "f01": np.log(close),
+        "f02": np.sqrt(close),
+        "f03": close * volume / 10_000.0,
+        "f04": close / volume * 1_000.0,
+        "f05": np.power(close, 2) / 10_000.0,
+        "f06": np.abs(close - 100.0),
+        "f07": np.log(volume),
+        "f08": np.sqrt(volume),
+        "f09": close + volume / 10_000.0,
+        "f10": close - volume / 100_000.0,
+        "f11": np.exp(close / 100.0),
+        "f12": np.log(close * volume),
+        "f13": np.sqrt(close * volume / 10_000.0),
+        "f14": np.power(close / 100.0, 3),
+        "f15": np.abs(volume - 5_000.0),
+        "f16": np.log(np.abs(close - 100.0) + 1.0),
+        "f17": np.sqrt(np.abs(close - 100.0) + 1.0),
+        "f18": close / (volume + 1.0),
+        "f19": np.log(volume + 1.0),
+        "f20": np.power(volume / 10_000.0, 2),
+    }
+    assert output.column_names == ["sequence", *expected]
+    np.testing.assert_array_equal(
+        output["sequence"].to_numpy(), source["sequence"].to_numpy()
+    )
+    for name, values in expected.items():
+        np.testing.assert_allclose(
+            output[name].to_numpy(), values, rtol=1e-12, atol=1e-12
+        )
+
 
 @pytest.mark.benchmark(
     group=benchmark_group("sce05-row-local-pair"), min_rounds=3, max_time=0.5
