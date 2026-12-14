@@ -61,6 +61,7 @@ fn fits(charged: &EnvelopeCost, cost: &EnvelopeCost, budget: &EdgeBudget) -> boo
 }
 
 impl EdgeQueueCore {
+    #[cfg(test)]
     pub(super) fn message_cost(&self, message: &StreamMessage) -> Result<EnvelopeCost> {
         let cost = EnvelopeCost::of_message(message)?;
         self.validate_cost(&cost)?;
