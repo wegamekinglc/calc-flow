@@ -1,6 +1,9 @@
 //! Independent copies of first-touched pages for a verified repeated entity cycle.
 
-use datafusion::arrow::array::Float64Builder;
+use datafusion::arrow::{
+    array::{BooleanBufferBuilder, Float64Builder},
+    buffer::NullBuffer,
+};
 
 use super::{
     EntityId, Float64Array, KeyGroupId, NumericAccumulator, Result, RingColumn, RingPage,
@@ -16,10 +19,13 @@ pub(crate) struct MeanLane {
     width: usize,
     nan_as_value: bool,
     minimum: u64,
+    output: Vec<f64>,
+    valid: BooleanBufferBuilder,
+    last_null_end: usize,
 }
 
-fn emit(builder: &mut Float64Builder, stats: &NumericAccumulator, minimum: u64) {
-    builder.append_option((stats.valid_count >= minimum).then(|| stats.mean()));
+fn mean(stats: &NumericAccumulator, minimum: u64) -> Option<f64> {
+    (stats.valid_count >= minimum).then(|| stats.mean())
 }
 
 impl MeanLane {
@@ -43,21 +49,33 @@ impl MeanLane {
                 + 1
                 + "numeric".len(),
         )?;
-        rows.checked_mul(size_of::<f64>())?
-            .checked_add(rows.div_ceil(8))?
+        Self::output_bytes(rows, width, lanes)?
             .checked_add(pages)?
             .checked_add(metadata)
+    }
+
+    fn output_bytes(rows: usize, width: usize, lanes: usize) -> Option<usize> {
+        // Account for the first tick and each separately rounded Arrow bitmap.
+        let mask = |len: usize| len.div_ceil(8).checked_next_multiple_of(64);
+        let lane_rows = rows.checked_sub(width)?.checked_div(lanes)?;
+        rows.checked_mul(size_of::<f64>())?
+            .checked_add(mask(width)?)?
+            .checked_add(lanes.checked_mul(mask(lane_rows)?)?)
     }
 
     pub(crate) fn row_count(&self) -> usize {
         (self.values.len() / self.width - 1) * self.pages.len()
     }
 
+    /// Exclusive upper bound on nullable rows in this lane's output.
+    pub(crate) fn last_null_end(&self) -> usize {
+        self.last_null_end
+    }
+
     pub(crate) fn evaluate(
         &mut self,
         mut visit: impl FnMut(usize) -> Result<()>,
     ) -> Result<Float64Array> {
-        let mut output = Float64Builder::with_capacity(self.row_count());
         let window = StateTable::numeric_max_window(&self.schema)?;
         for tick in (self.width..self.values.len()).step_by(self.width) {
             for (offset, (_, slot, page)) in self.pages.iter_mut().enumerate() {
@@ -73,10 +91,20 @@ impl MeanLane {
                     *slot,
                     value,
                 )?;
-                emit(&mut output, &stats[0], self.minimum);
+                if let Some(value) = mean(&stats[0], self.minimum) {
+                    self.output.push(value);
+                } else {
+                    self.valid.set_bit(self.output.len(), false);
+                    self.output.push(0.0);
+                    self.last_null_end = self.output.len();
+                }
             }
         }
-        Ok(output.finish())
+        let nulls = (self.last_null_end != 0).then(|| NullBuffer::new(self.valid.finish()));
+        Ok(Float64Array::new(
+            std::mem::take(&mut self.output).into(),
+            nulls,
+        ))
     }
 
     pub(crate) fn install(&mut self, table: &mut StateTable) {
@@ -129,7 +157,7 @@ impl StateTable {
         }
         let mut first = Float64Builder::with_capacity(width);
         self.write_numeric_first_tick(0, order, values, nan_as_value, &mut |_, stats| {
-            emit(&mut first, &stats[0], minimum);
+            first.append_option(mean(&stats[0], minimum));
             Ok(())
         })?;
         let id = self
@@ -143,6 +171,9 @@ impl StateTable {
             .expect("validated partition")
             .rings[0];
         let window = Self::numeric_max_window(&self.rings[0])?;
+        // Allocate on the operator after scratch admission. Workers only clear
+        // bits for missing means and leave the dense suffix untouched.
+        let lane_rows = (values.len() - width) / lanes;
         let requests = order
             .chunks_exact(stride)
             .enumerate()
@@ -155,7 +186,12 @@ impl StateTable {
                         (row, slot, page.clone())
                     })
                     .collect();
+                let mut valid = BooleanBufferBuilder::new(lane_rows);
+                valid.append_n(lane_rows, true);
                 MeanLane {
+                    output: Vec::with_capacity(lane_rows),
+                    valid,
+                    last_null_end: 0,
                     pages: local,
                     transaction: Transaction {
                         id,
