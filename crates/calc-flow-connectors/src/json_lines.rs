@@ -91,6 +91,7 @@ impl JsonLinesCodec {
 }
 
 impl JsonLinesCodec {
+    #[cfg(feature = "clickhouse")]
     pub(crate) fn decode_explicit_schema(
         &self,
         bytes: &[u8],
