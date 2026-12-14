@@ -82,6 +82,7 @@ thread_local! {
     pub(super) static GENERIC_F64_BUILDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSTALLATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTITY_SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static UTF8_LAG_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_ORDER_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_ENTITY_KEY_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DENSE_ENTITY_ROUTE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3175,6 +3176,8 @@ fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
 }
 
 fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bool> {
+    #[cfg(test)]
+    UTF8_LAG_CHECKS.set(UTF8_LAG_CHECKS.get() + 1);
     let lag = usize::try_from(displacement).ok().filter(|&lag| lag != 0)?;
     let offsets = entities.value_offsets();
     let start = usize::try_from(offsets[0]).ok()?;
@@ -6554,6 +6557,34 @@ mod tests {
             "scalar comparisons = {}",
             DIRECT_ORDER_COMPARISONS.get()
         );
+    }
+
+    #[test]
+    fn periodic_stream_order_rejects_bad_cycles_before_scanning_key_bytes() {
+        let plan = stream_order_plan();
+        let rows = (0..2_049)
+            .map(|i| {
+                (
+                    i64::try_from(i / 4).unwrap(),
+                    Some(["a", "bb", "ccc", "dddd"][i % 4]),
+                    0,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut bad_key = rows.clone();
+        for row in bad_key.iter_mut().skip(2).step_by(4) {
+            row.1 = Some("aa");
+        }
+        let mut bad_wrap = rows.clone();
+        bad_wrap[2_048].0 = 511;
+        let mut bad_offsets = rows;
+        bad_offsets[2_046].1 = Some("cccdddd");
+        bad_offsets[2_047].1 = Some("");
+        for input in [bad_key, bad_wrap, bad_offsets] {
+            UTF8_LAG_CHECKS.set(0);
+            assert_order_parity(&plan, &order_rows(&input));
+            assert_eq!(UTF8_LAG_CHECKS.get(), 0);
+        }
     }
 
     #[test]

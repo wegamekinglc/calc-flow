@@ -1,0 +1,32 @@
+--- a/measure.py
++++ b/measure.py
+@@ -75,0 +76,24 @@
++def resident_kib(lib, prefix):
++    """Sample Linux process and extension residency outside the timed call."""
++    with Path("/proc/self/status").open() as f:
++        status = {
++            fields[0][:-1]: int(fields[1])
++            for line in f
++            if (fields := line.split()) and fields[0] in ("RssAnon:", "RssFile:")
++        }
++    suffix = f" {lib}\n"
++    mapped = 0
++    with Path("/proc/self/smaps").open() as f:
++        for line in f:
++            if line.endswith(suffix):
++                rss = next(row for row in f if row.startswith("Rss:"))
++                mapped += int(rss.split()[1])
++    if not mapped:
++        raise ValueError("missing native module mapping")
++    return {
++        f"{prefix}_anonymous_kib": status["RssAnon"],
++        f"{prefix}_file_kib": status["RssFile"],
++        f"{prefix}_native_kib": mapped,
++    }
++
++
+@@ -119,0 +144 @@
++        initial = resident_kib(lib, "fixture")
+@@ -130,0 +156,2 @@
++                **initial,
++                **resident_kib(lib, "checked"),
