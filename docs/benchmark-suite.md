@@ -400,15 +400,35 @@ first timed cursor is `H0 + append_rows`; subsequent appends advance it.
 Each raw sample records its exact `start_row`, checked against that sequence
 on both sides. Warm cases retain the existing decimal input fixture.
 
-| Scope                  | Included in measurement                                                                    | Excluded                                                    |
-|------------------------|--------------------------------------------------------------------------------------------|-------------------------------------------------------------|
-| Calc Flow SQL          | Plan execution, run session, registration, SQL planning/execution, output `to_pyarrow`     | Input construction, graph compilation, warm-up, validation  |
-| Raw DataFusion         | Python `SessionContext`, table registration, SQL planning/collection, Arrow table          | Input construction, query text, warm-up, validation         |
-| Polars                 | Streaming-engine lazy-plan collection and Arrow output                                     | Arrow input conversion, lazy expression construction        |
-| TA-Lib                 | Per-entity contiguous copies, SMA calls, composition, Arrow output                         | Input construction and validation                           |
-| Finance-Python         | Public operator `transform` over a prepared pandas frame and NumPy extraction              | Frame construction, worker startup, warm-up, validation     |
-| Ready native streaming | Input enqueue, sources/tasks/channels, rolling, watermarks, sink and combined Arrow output | Plans, input events, runner startup/readiness, EOF/shutdown |
-| Warm native streaming  | Preconstructed data enqueue, live source/task/channel, rolling/finalization, sink to Arrow | Compilation, runner start, historical preload, validation   |
+| Scope                  | Included in measurement                                                                                                              | Excluded                                                    |
+|------------------------|--------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
+| Calc Flow SQL          | Compiled-plan execution, run session, registration, SQL execution after warm query-template reuse, output `to_pyarrow`               | Input construction, graph compilation, warm-up, validation  |
+| Raw DataFusion         | Python `SessionContext`, table registration, SQL planning/collection, Arrow table                                                    | Input construction, query text, warm-up, validation         |
+| Polars                 | Streaming-engine lazy-plan collection and Arrow output                                                                               | Arrow input conversion, lazy expression construction        |
+| TA-Lib                 | Per-entity contiguous copies, SMA calls, composition, Arrow output                                                                   | Input construction and validation                           |
+| Finance-Python         | Engine-matrix public operator `transform` over a prepared pandas frame plus copy/first-window masking, NumPy extraction, GC disabled | Frame construction, worker startup, warm-up, validation     |
+| Ready native streaming | Input enqueue, sources/tasks/channels, rolling, watermarks, sink and combined Arrow output                                           | Plans, input events, runner startup/readiness, EOF/shutdown |
+| Warm native streaming  | Preconstructed data enqueue, live source/task/channel, rolling/finalization, sink to Arrow                                           | Compilation, runner start, historical preload, validation   |
+
+The scope table records what each column intends to measure. It is not a claim
+that every column performs equal work. Calc Flow SQL executes one compiled plan,
+and its untimed warm-up can populate the per-plan query-template cache, so
+eligible immutable queries may skip SQL planning in later samples. Raw
+DataFusion creates a new `SessionContext` and plans every sample. At small row
+counts, fixed-mode Calc Flow runs can also use fewer effective partitions than
+the requested `4T`; the heading names the requested configuration, not a
+measured concurrency value.
+
+The engineering engine matrix and the report-operator Finance-Python table are
+separate scopes. Engine-matrix samples include the prepared-frame copy, first
+window masking, and disabled GC described above. The report-operator table times
+only the public `transform` call and leaves GC enabled. Do not compare those two
+Finance-Python columns directly. The engine matrix's native-stream `filter`
+scenario is intentionally SQL-backed because the expression language lacks a
+modulo operator. Python pytest benchmark shards use their test assertions as
+their correctness gate; some operator-lifecycle shards check shape, nullability,
+and representative values rather than full independent value oracles. The
+engine matrix has separate full-value oracles.
 
 The shared hash-locked benchmark environment uses Polars 2.2.0 and the published
 DataFusion Python 55.0.0 package. Rust uses DataFusion 56.0.0 with Arrow 60.2.

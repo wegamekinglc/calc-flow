@@ -463,7 +463,14 @@ def _result_tables(
                 "Native streaming starts with empty rolling state on a ready runner "
                 "and excludes runner startup and shutdown; enqueue, tasks/channels, "
                 "rolling, watermarks and Arrow materialization remain timed. "
-                "Other columns "
+                "Calc Flow SQL executes a compiled plan whose per-plan query-template "
+                "cache is warmed before sampling; raw DataFusion creates a fresh "
+                "`SessionContext` and plans each sample. Effective Calc Flow "
+                "partitions can be lower than the requested 4T. Finance-Python engine "
+                "samples include frame copy/masking with GC disabled; the "
+                "report-operator Finance table times only `transform`. See "
+                "docs/benchmark-suite.md for pinned versions, batch sizes, and "
+                "exact scopes. Other columns "
                 "use their declared execute-to-Arrow boundaries. This is not a "
                 "kernel-only ranking. Ten-row SMA cases have no full-window outputs.",
                 "",
@@ -498,7 +505,10 @@ def _report_operator_section(cases: list[dict]) -> list[str]:
         "Head P50 milliseconds on 64,000 rows and 64 entities. Native Batch "
         "executes compiled expressions. Streaming measures a ready runner over "
         "ten complete timestamp chunks. Finance-Python measures the public "
-        "transform over the prepared frame.",
+        "transform over the prepared frame and leaves GC enabled. The engine "
+        "matrix's Finance-Python cases additionally copy the prepared frame, mask "
+        "the first window, and disable GC, so the two Finance-Python scopes are "
+        "not directly comparable.",
         "",
         table(
             ["Operator", "Native Batch", "Native Streaming", "Finance-Python"],
