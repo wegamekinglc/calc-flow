@@ -504,14 +504,26 @@ impl PostgresSource {
             return Err(error);
         }
         if self.config.mode == PgSourceMode::Snapshot {
-            if let Err(error) = self
-                .client
-                .as_ref()
-                .expect("connection established")
+            let client = self.client.as_ref().expect("connection established");
+            if let Err(error) = client
                 .batch_execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
             {
                 let primary = fail("open", &error.to_string());
+                let _ = settle_connection(&mut self.client, &mut self.connection_driver).await;
+                return Err(primary);
+            }
+            let declare = format!(
+                "DECLARE calc_flow_snapshot NO SCROLL CURSOR FOR SELECT {} FROM {}",
+                self.selection(),
+                self.config.table
+            );
+            if let Err(error) = client.batch_execute(&declare).await {
+                let _ = client.batch_execute("ROLLBACK").await;
+                let primary = fail(
+                    "open",
+                    &format!("snapshot cursor declaration failed: {error}"),
+                );
                 let _ = settle_connection(&mut self.client, &mut self.connection_driver).await;
                 return Err(primary);
             }
@@ -718,11 +730,8 @@ impl PostgresSource {
     fn build_query(&self) -> String {
         match self.config.mode {
             PgSourceMode::Snapshot => format!(
-                "SELECT {} FROM {} ORDER BY ctid LIMIT {} OFFSET {}",
-                self.selection(),
-                self.config.table,
-                self.config.max_batch_rows,
-                self.snapshot_offset
+                "FETCH FORWARD {} FROM calc_flow_snapshot",
+                self.config.max_batch_rows
             ),
             PgSourceMode::IncrementalQuery => {
                 let mut sql = format!("SELECT {} FROM {}", self.selection(), self.config.table);
@@ -2456,7 +2465,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_query_advances_by_the_checkpointed_offset() {
+    fn snapshot_query_uses_a_server_cursor_and_tracks_output_for_cursor_identity() {
         let config = PostgresSourceConfig::from_options(&BTreeMap::from([
             ("table".into(), serde_json::json!("orders")),
             ("mode".into(), serde_json::json!("snapshot")),
@@ -2464,7 +2473,11 @@ mod tests {
         .unwrap();
         let mut source = PostgresSource::new(config).unwrap();
         source.snapshot_offset = 16;
-        assert!(source.build_query().ends_with("LIMIT 8192 OFFSET 16"));
+        assert_eq!(
+            source.build_query(),
+            "FETCH FORWARD 8192 FROM calc_flow_snapshot"
+        );
+        assert!(!source.build_query().contains("OFFSET"));
         assert_eq!(
             source.cursor_from_values().unwrap().payload()["snapshot_offset"],
             serde_json::json!(16)

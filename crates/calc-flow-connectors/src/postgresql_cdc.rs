@@ -178,7 +178,22 @@ impl PostgresCdcSource {
                 .map_err(|error| {
                     cdc_error("snapshot", safe_replication_error(&error.to_string()))
                 })?;
-            load_snapshot_columns(&client, &self.config).await
+            let columns = load_snapshot_columns(&client, &self.config).await?;
+            let selection = columns
+                .iter()
+                .map(|column| column.pg.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            client
+                .batch_execute(&format!(
+                    "DECLARE calc_flow_cdc_snapshot NO SCROLL CURSOR FOR SELECT {selection} FROM {}",
+                    self.config.table
+                ))
+                .await
+                .map_err(|error| {
+                    cdc_error("snapshot", safe_replication_error(&error.to_string()))
+                })?;
+            Ok(columns)
         }
         .await;
         // The imported transaction now owns the snapshot. Keeping the raw
@@ -304,22 +319,11 @@ impl PostgresCdcSource {
             .ok_or_else(|| cdc_error("snapshot", "snapshot client is not open"))?;
         let limit = i64::try_from(self.config.max_batch_rows)
             .map_err(|_| cdc_error("snapshot", "max_batch_rows exceeds PostgreSQL bigint"))?;
-        let offset = i64::try_from(self.snapshot_offset)
-            .map_err(|_| cdc_error("snapshot", "snapshot offset exceeds PostgreSQL bigint"))?;
-        let selection = self
-            .snapshot_columns
-            .iter()
-            .map(|column| column.pg.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
         let fetch = limit.saturating_add(1);
         let mut rows = client
             .query(
-                &format!(
-                    "SELECT {selection} FROM {} ORDER BY ctid LIMIT $1 OFFSET $2",
-                    self.config.table
-                ),
-                &[&fetch, &offset],
+                &format!("FETCH FORWARD {fetch} FROM calc_flow_cdc_snapshot"),
+                &[],
             )
             .await
             .map_err(|error| cdc_error("snapshot", safe_replication_error(&error.to_string())))?;
