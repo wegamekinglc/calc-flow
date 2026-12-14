@@ -6,14 +6,14 @@ use datafusion::arrow::{
 };
 
 use super::{
-    EntityId, Float64Array, KeyGroupId, NumericAccumulator, Result, RingColumn, RingPage,
-    RingValue, StateTable, Transaction, Undo, internal,
+    Arc, EntityId, Float64Array, KeyGroupId, NumericAccumulator, Result, RingPage, RingValue,
+    StateTable, Undo, internal,
 };
 
 pub(crate) struct MeanLane {
     pages: Vec<(usize, u32, RingPage)>,
-    transaction: Transaction,
-    schema: RingColumn,
+    transaction_id: u64,
+    window: usize,
     values: Float64Array,
     start: usize,
     width: usize,
@@ -29,26 +29,22 @@ fn mean(stats: &NumericAccumulator, minimum: u64) -> Option<f64> {
 }
 
 impl MeanLane {
-    /// Only the lane copies and their output are additional to the serial path.
-    /// Each ring slot can contribute one stamp and one prior value to undo.
+    /// The original page stays alive through the transaction. Installation
+    /// records its Arc once, regardless of how often the private ring wraps.
     pub(crate) fn scratch_bytes(
         rows: usize,
         width: usize,
         window: usize,
         lanes: usize,
     ) -> Option<usize> {
-        let slots = window
-            .checked_mul(size_of::<RingValue>() + size_of::<u64>() + 2 * size_of::<Undo>())?;
-        let pages = width.checked_mul(slots.checked_add(
-            size_of::<(usize, u32, RingPage)>() + size_of::<NumericAccumulator>(),
-        )?)?;
-        let metadata = lanes.checked_mul(
-            size_of::<Self>()
-                + size_of::<Float64Array>()
-                + size_of::<usize>()
-                + 1
-                + "numeric".len(),
-        )?;
+        let slots = window.checked_mul(size_of::<RingValue>() + size_of::<u64>())?;
+        let page = size_of::<(usize, u32, RingPage)>()
+            + size_of::<NumericAccumulator>()
+            + size_of::<Undo>()
+            + size_of::<RingPage>()
+            + 2 * size_of::<usize>();
+        let pages = width.checked_mul(slots.checked_add(page)?)?;
+        let metadata = lanes.checked_mul(size_of::<Self>() + size_of::<Float64Array>())?;
         Self::output_bytes(rows, width, lanes)?
             .checked_add(pages)?
             .checked_add(metadata)
@@ -76,21 +72,20 @@ impl MeanLane {
         &mut self,
         mut visit: impl FnMut(usize) -> Result<()>,
     ) -> Result<Float64Array> {
-        let window = StateTable::numeric_max_window(&self.schema)?;
         for tick in (self.width..self.values.len()).step_by(self.width) {
-            for (offset, (_, slot, page)) in self.pages.iter_mut().enumerate() {
+            for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
                 let row = tick + self.start + offset;
                 visit(row)?;
                 let value = StateTable::numeric_input_value(&self.values, row, self.nan_as_value);
-                let stats = StateTable::push_numeric_recurrent_page(
-                    &mut self.transaction,
+                let update = page.ring.write_numeric(page.ring.next_write_index(), value);
+                StateTable::update_numeric_windows(
                     page,
-                    &self.schema,
-                    window,
-                    KeyGroupId(0),
-                    *slot,
+                    &[self.window],
+                    self.window,
+                    update,
                     value,
                 )?;
+                let stats = page.numeric.as_deref().expect("numeric group");
                 if let Some(value) = mean(&stats[0], self.minimum) {
                     self.output.push(value);
                 } else {
@@ -112,18 +107,23 @@ impl MeanLane {
             .transaction
             .as_mut()
             .expect("first tick owns a transaction");
-        assert_eq!(transaction.id, self.transaction.id);
+        assert_eq!(transaction.id, self.transaction_id);
         let pages = &mut table
             .partitions
             .get_mut(&KeyGroupId(0))
             .expect("validated partition")
             .rings[0];
         for (row, slot, updated) in self.pages.drain(..) {
-            let (current, page) = StateTable::borrow_numeric_page(&mut pages[row]);
-            assert_eq!(current, slot);
-            *page = updated;
+            let page = pages[row].as_mut().expect("first tick touched the page");
+            assert_eq!(page.id.slot, slot);
+            // Reverse replay restores this page before undoing the first tick.
+            let value = std::mem::replace(&mut page.value, Arc::new(updated));
+            transaction.undo.push(Undo::RingPage {
+                group: KeyGroupId(0),
+                slot,
+                value,
+            });
         }
-        transaction.undo.append(&mut self.transaction.undo);
     }
 }
 
@@ -155,22 +155,26 @@ impl StateTable {
         if !Self::full_tick_order_is_valid(order) || !self.full_tick_entities_are_valid(order) {
             return Err(internal("invalid rolling mean cycle"));
         }
+        let window = Self::numeric_max_window(&self.rings[0])?;
+        if self.rings[0].numeric_windows != [window] {
+            return Err(internal("rolling mean requires one numeric window"));
+        }
         let mut first = Float64Builder::with_capacity(width);
         self.write_numeric_first_tick(0, order, values, nan_as_value, &mut |_, stats| {
             first.append_option(mean(&stats[0], minimum));
             Ok(())
         })?;
-        let id = self
+        let transaction = self
             .transaction
-            .as_ref()
-            .expect("first tick owns a transaction")
-            .id;
+            .as_mut()
+            .expect("first tick owns a transaction");
+        transaction.undo.reserve(width);
+        let transaction_id = transaction.id;
         let pages = &mut self
             .partitions
             .get_mut(&KeyGroupId(0))
             .expect("validated partition")
             .rings[0];
-        let window = Self::numeric_max_window(&self.rings[0])?;
         // Allocate on the operator after scratch admission. Workers only clear
         // bits for missing means and leave the dense suffix untouched.
         let lane_rows = (values.len() - width) / lanes;
@@ -193,11 +197,8 @@ impl StateTable {
                     valid,
                     last_null_end: 0,
                     pages: local,
-                    transaction: Transaction {
-                        id,
-                        undo: Vec::with_capacity(2 * stride * window),
-                    },
-                    schema: self.rings[0].clone(),
+                    transaction_id,
+                    window,
                     values: values.clone(),
                     start: lane * stride,
                     width,

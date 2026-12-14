@@ -108,6 +108,9 @@ impl Schedule<'_> {
         if let Some(recorder) = observer {
             recorder.add(RollingWork::NumericRows, first.len());
         }
+        // Reserve the final buffer alongside the lane buffers, before a
+        // suspension can move the operator to a different allocator arena.
+        let output = Vec::with_capacity(values.len());
         let mut exits = run_ordered_morsels(
             self.owner,
             requests,
@@ -122,7 +125,7 @@ impl Schedule<'_> {
         let mut results =
             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
         let results = results.as_mut_slice();
-        let output = interleave(&first, results, values.len());
+        let output = interleave(&first, results, output);
         for (lane, _) in results {
             lane.install(table);
         }
@@ -229,17 +232,16 @@ impl OrderedMorsel for MeanLane {
 fn interleave(
     first: &Float64Array,
     results: &[(MeanLane, Float64Array)],
-    rows: usize,
+    mut values: Vec<f64>,
 ) -> Float64Array {
     let stride = first.len() / results.len();
-    let mut values = Vec::with_capacity(rows);
     values.extend_from_slice(first.values());
     for start in (0..results[0].1.len()).step_by(stride) {
         for (_, lane) in results {
             values.extend_from_slice(&lane.values()[start..start + stride]);
         }
     }
-    let nulls = interleave_validity(first, results, stride, rows);
+    let nulls = interleave_validity(first, results, stride, values.len());
     Float64Array::new(values.into(), nulls)
 }
 

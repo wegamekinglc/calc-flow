@@ -174,6 +174,36 @@ impl Ring {
             .collect()
     }
 
+    fn next_write_index(&self) -> usize {
+        if self.len == self.capacity() {
+            self.head
+        } else {
+            self.position(self.len)
+        }
+    }
+
+    fn write_numeric(&mut self, index: usize, value: Option<f64>) -> NumericRingUpdate {
+        let previous_head = self.head;
+        let previous_len = self.len;
+        let previous = std::mem::replace(&mut self.slots[index], RingValue::Float64(value));
+        let evicted = if previous_len == self.capacity() {
+            let next = previous_head + 1;
+            self.head = if next == self.capacity() { 0 } else { next };
+            let RingValue::Float64(previous) = previous else {
+                unreachable!()
+            };
+            previous
+        } else {
+            self.len += 1;
+            None
+        };
+        NumericRingUpdate {
+            previous_head,
+            previous_len,
+            evicted,
+        }
+    }
+
     fn value_bytes(&self, kind: RingKind) -> usize {
         self.capacity() * kind.width() + (self.capacity() * kind.validity_bits()).div_ceil(8)
     }
@@ -821,6 +851,11 @@ enum Undo {
         head: usize,
         len: usize,
         capacity: usize,
+    },
+    RingPage {
+        group: KeyGroupId,
+        slot: u32,
+        value: Arc<RingPage>,
     },
     RingSlot {
         group: KeyGroupId,
@@ -1967,17 +2002,7 @@ impl StateTable {
         value: Option<f64>,
     ) -> Result<NumericRingUpdate> {
         let transaction_id = transaction.id;
-        let previous_head = page.ring.head;
-        let previous_len = page.ring.len;
-        // Once the ring fills, the next write always overwrites the head.
-        let capacity = page.ring.capacity();
-        let full = previous_len == capacity;
-        let index = if full {
-            previous_head
-        } else {
-            page.ring.position(previous_len)
-        };
-        let previous = page.ring.slots[index];
+        let index = page.ring.next_write_index();
         let stamp_index =
             u32::try_from(index).map_err(|_| internal("rolling ring slot index exceeds u32"))?;
         if page.slot_stamps[index] != transaction_id {
@@ -1995,28 +2020,11 @@ impl StateTable {
                 group,
                 slot,
                 index,
-                value: previous,
+                value: page.ring.slots[index],
             });
             page.slot_stamps[index] = transaction_id;
         }
-        let evicted = full.then_some(previous);
-        if evicted.is_some() {
-            let next = previous_head + 1;
-            page.ring.head = if next == capacity { 0 } else { next };
-        } else {
-            page.ring.len += 1;
-        }
-        page.ring.slots[index] = RingValue::Float64(value);
-        let evicted = match evicted {
-            Some(RingValue::Float64(value)) => value,
-            None => None,
-            _ => unreachable!(),
-        };
-        Ok(NumericRingUpdate {
-            previous_head,
-            previous_len,
-            evicted,
-        })
+        Ok(page.ring.write_numeric(index, value))
     }
 
     fn update_numeric_windows(
@@ -3701,6 +3709,17 @@ impl StateTable {
             | Undo::PageCreate { .. }
             | Undo::PageReplace { .. }
             | Undo::PageRemove { .. }) => self.apply_page_undo(undo),
+            Undo::RingPage { group, slot, value } => {
+                let partition = self.partitions.get_mut(&group).expect("prepared group");
+                let PageLocation::Ring { column, row } = partition.locations[&slot] else {
+                    return Err(internal("ring page undo kind mismatch"));
+                };
+                partition.rings[column][row]
+                    .as_mut()
+                    .expect("ring page")
+                    .value = value;
+                Ok(())
+            }
             undo => self.apply_value_undo(undo),
         }
     }
