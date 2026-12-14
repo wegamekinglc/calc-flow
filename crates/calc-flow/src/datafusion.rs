@@ -306,13 +306,10 @@ impl DataFusionRuntime {
     ) -> Result<Self> {
         let mut runtime = Self::new(config)?;
         runtime.single_batch_node = single_batch_node;
-        // Adaptive partition policies can choose different physical layouts as
-        // row counts or trusted entity statistics change between runs; the
-        // fixed policy shares the cache because template reuse is keyed by the
-        // effective partition count of each run.
-        if config.parallelism_mode == DataFusionParallelismMode::Fixed {
-            runtime.templates = templates;
-        }
+        // Template reuse is keyed by the effective partition count. Adaptive
+        // policies may choose a different count between runs, but only a count
+        // that matches the captured plan can bind it.
+        runtime.templates = templates;
         Ok(runtime)
     }
 
