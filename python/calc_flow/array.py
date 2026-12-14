@@ -660,11 +660,11 @@ def _owned_numpy(value: object) -> object:
     return np.frombuffer(immutable_bytes, dtype=array.dtype).reshape(array.shape)
 
 
-def _validate_numpy_dtype(dtype: object) -> None:
+@lru_cache(maxsize=1)
+def _allowed_numpy_dtypes() -> frozenset:
     import numpy as np
 
-    normalized = np.dtype(dtype)
-    allowed_dtypes = frozenset(
+    return frozenset(
         np.dtype(scalar_type)
         for scalar_type in (
             np.bool_,
@@ -682,7 +682,13 @@ def _validate_numpy_dtype(dtype: object) -> None:
             np.complex128,
         )
     )
-    if normalized not in allowed_dtypes or not normalized.isnative:
+
+
+def _validate_numpy_dtype(dtype: object) -> None:
+    import numpy as np
+
+    normalized = np.dtype(dtype)
+    if normalized not in _allowed_numpy_dtypes() or not normalized.isnative:
         raise ValueError(
             f"NumPy arrays require a NumPy Array API dtype; received {normalized}"
         )
@@ -797,6 +803,12 @@ def _validate_jax_operation_result(value: object) -> None:
     raise TypeError("JAX provider operations must produce arrays or numeric scalars")
 
 
+_OPERATION_VALIDATORS = {
+    "jax": _validate_jax_operation_result,
+    "numpy": _validate_numpy_operation_result,
+}
+
+
 def _owned_jax(value: object) -> object:
     import jax
     import jax.numpy as jnp
@@ -840,10 +852,7 @@ class _ArrayProvider:
                 f"provider requires backend {self.backend}, received {batch.backend}"
             )
         parsed = _validate_options(options)
-        validate_result = {
-            "jax": _validate_jax_operation_result,
-            "numpy": _validate_numpy_operation_result,
-        }[self.backend]
+        validate_result = _OPERATION_VALIDATORS[self.backend]
         result = _evaluate(parsed.body, batch.array, self.namespace, validate_result)
         if self.backend == "jax":
             import jax
