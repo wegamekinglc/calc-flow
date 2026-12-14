@@ -2,6 +2,8 @@
 
 以下命令从包含本目录的仓库根目录执行，需有两次提交的 Git 对象、Rust 1.95.0、带 benchmark 依赖的 CPython 3.13，以及可用的 Linux 逻辑 CPU 2、4、6、8。实测版本见原始记录。两侧共用同一源码路径与 Cargo 配置，替换前先保存基线扩展模块。所有本地构建和 Arrow 临时文件均留在 target 下。
 
+实测时的本地提交是 `24d39bb8`。GitHub 发布提交 `7fe8bdf8` 与它的 Git 文件树完全一致，提交元数据不同。下方使用已发布的提交并核对文件树，原始记录保留实测时的本地提交号。
+
 ```bash
 set -euo pipefail
 export D="$PWD/.codex/artifacts/analysis/batch-engine-implementation-20261214"
@@ -13,15 +15,11 @@ export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
 export PYO3_PYTHON="$(command -v python3.13)"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$T/src"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+git rev-parse b7168b4f032af4302ac62fa90b62b00b3ac46371^{commit} > "$T/base.sha"
+git rev-parse 7fe8bdf8aabf49bf9b402c70b42b06d073752bee^{commit} > "$T/candidate.sha"
+test "$(git rev-parse "$(cat "$T/candidate.sha")^{tree}")" = 65d7727c4f814e963b72ef22c1c92f6508897af1
 for arm in base candidate
 do
-    field=$arm
-    if [ "$arm" = base ]
-    then
-        field=source
-    fi
-    "$PYO3_PYTHON" -c 'import json, sys
-print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$D/samples/host.json" "$field" > "$T/$arm.sha"
     mkdir "$T/$arm" "$T/src"
     git archive "$(cat "$T/$arm.sha")" | tar -x -C "$T/src"
     (
