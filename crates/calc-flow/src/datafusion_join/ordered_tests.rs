@@ -9,11 +9,22 @@ use std::{collections::BTreeMap, sync::Arc};
 const CUMULATIVE: &str = "SELECT sequence, AVG(price) OVER (PARTITION BY symbol ORDER BY event_time, sequence ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS value FROM input";
 
 async fn finite_query(query: &str, left: &Batch, right: &Batch) -> (String, RecordBatch) {
+    finite_query_config(query, left, right, 2, true).await
+}
+
+async fn finite_query_config(
+    query: &str,
+    left: &Batch,
+    right: &Batch,
+    batch_size: usize,
+    enable_rolling_rewrite: bool,
+) -> (String, RecordBatch) {
     let runtime = DataFusionRuntime::with_batch_templates(
         DataFusionConfig {
-            batch_size: 2,
+            batch_size,
             min_rows_per_partition: 1,
             target_partitions: 4,
+            enable_rolling_rewrite,
             ..DataFusionConfig::default()
         },
         Arc::default(),
@@ -39,7 +50,7 @@ async fn finite_query(query: &str, left: &Batch, right: &Batch) -> (String, Reco
                 .unwrap()
                 .batches()
                 .iter()
-                .all(|b| b.num_rows() <= 2)
+                .all(|b| b.num_rows() <= batch_size)
         );
     }
     (
@@ -63,6 +74,50 @@ async fn ordered_average_is_incremental_across_blocks() {
         asof_rows(&reference(CUMULATIVE, &left, &left).await)
     );
     assert!(name.contains("CalcFlowOrderedAvgExec"), "{name}");
+}
+
+#[tokio::test]
+async fn ordered_average_handles_cancelling_values_and_multiple_entities() {
+    let left = batch(&[
+        (1, 1, "A", Some(1e16)),
+        (1, 2, "B", Some(-1e16)),
+        (2, 3, "A", Some(1.0)),
+        (2, 4, "B", Some(1e-9)),
+        (3, 5, "A", Some(-1e16)),
+        (3, 6, "B", Some(1e16)),
+        (4, 7, "A", Some(3.0)),
+        (4, 8, "B", Some(-1e16 + 2.0)),
+        (5, 9, "A", Some(1e-9)),
+        (5, 10, "B", Some(4.0)),
+    ]);
+    let expected = asof_rows(&reference(CUMULATIVE, &left, &left).await);
+    for batch_size in [1, 2, 8] {
+        for rewrite in [true, false] {
+            let (name, result) =
+                finite_query_config(CUMULATIVE, &left, &left, batch_size, rewrite).await;
+            if rewrite {
+                assert!(name.contains("CalcFlowOrderedAvgExec"), "{name}");
+            }
+            let actual = asof_rows(&result);
+            assert_eq!(actual.len(), expected.len());
+            for ((actual_sequence, actual_value), (expected_sequence, expected_value)) in
+                actual.into_iter().zip(&expected)
+            {
+                assert_eq!(actual_sequence, *expected_sequence);
+                match (actual_value, expected_value) {
+                    (Some(actual_value), Some(expected_value)) => {
+                        let tolerance =
+                            1e-12 * actual_value.abs().max(expected_value.abs()).max(1.0);
+                        assert!(
+                            (actual_value - expected_value).abs() <= tolerance,
+                            "batch_size {batch_size}, rewrite {rewrite}, sequence {actual_sequence}: {actual_value} != {expected_value}"
+                        );
+                    }
+                    (actual_value, expected_value) => assert_eq!(actual_value, *expected_value),
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
