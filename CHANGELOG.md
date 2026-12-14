@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-14 — Reserve output buffers before dispatching
+  [rolling mean](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
+  workers and merge the all-valid suffix in bulk.
+  See the [allocation and timing results](.codex/artifacts/analysis/rolling-mean-buffers-20261214/README.md).
+
 - 2026-12-14 — Run large, complete cycles of a single
   [rolling mean](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   on two or four managed CPU workers in checkpointed streams.

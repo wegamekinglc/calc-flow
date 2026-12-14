@@ -1084,11 +1084,15 @@ shape leaves the update on the serial path. Synchronous sessions retain their
 caller-thread execution.
 
 The first cycle runs on the operator to make touched pages writable and record
-transaction metadata. Each CPU lane receives private copies of the pages for
-its keys and processes subsequent cycles in arrival order. The operator
-interleaves values and validity bits in input order and installs the resulting
-pages and undo records only after every lane succeeds. Dropping the callback
-rolls back the first cycle. Delivery and checkpoint formats are unchanged.
+transaction metadata. After scratch admission the operator reserves each
+lane's value buffer and validity bitmap before dispatch. Each CPU lane
+processes subsequent cycles in arrival order using private copies of the
+pages for its keys. It clears validity bits for missing means and records
+the position of the last null. The operator interleaves values in input
+order, copies validity through the last cycle containing any null and marks
+the remaining rows valid in bulk. It installs pages and undo records only
+after every lane succeeds. Dropping the callback rolls back the first cycle.
+Delivery and checkpoint formats are unchanged.
 The first cycle counts toward `numeric_rows`. Only worker transitions count
 toward `numeric_parallel_rows`.
 
