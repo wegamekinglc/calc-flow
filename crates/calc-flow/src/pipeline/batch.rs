@@ -697,6 +697,15 @@ impl BatchExecutionPlan {
             .collect::<BTreeMap<_, _>>();
         let mut produced_values = BTreeMap::new();
         let mut timings = BTreeMap::new();
+        let mut remaining_consumers = BTreeMap::<PortEndpoint, usize>::new();
+        for node in &self.nodes {
+            for source in node.inbound.values() {
+                *remaining_consumers.entry(source.clone()).or_default() += 1;
+            }
+        }
+        for endpoint in self.external_outputs.values() {
+            *remaining_consumers.entry(endpoint.clone()).or_default() += 1;
+        }
 
         context.check_cancelled()?;
         for node in &self.nodes {
@@ -714,6 +723,28 @@ impl BatchExecutionPlan {
             node_context.check_cancelled()?;
             let operator_outputs = process_result?;
             validate_and_store_outputs(node, &operator_outputs, &mut produced_values)?;
+            for source in node.inbound.values() {
+                let exhausted = {
+                    let Some(count) = remaining_consumers.get_mut(source) else {
+                        continue;
+                    };
+                    *count -= 1;
+                    *count == 0
+                };
+                if exhausted {
+                    remaining_consumers.remove(source);
+                    produced_values.remove(source);
+                }
+            }
+            for port in &node.output_ports {
+                let endpoint = PortEndpoint {
+                    node_id: node.node_id.clone(),
+                    port: port.name().into(),
+                };
+                if !remaining_consumers.contains_key(&endpoint) {
+                    produced_values.remove(&endpoint);
+                }
+            }
             timings.insert(
                 node.node_id.clone(),
                 NodeTiming {
