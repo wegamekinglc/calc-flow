@@ -99,6 +99,18 @@ impl MeanLane {
     }
 }
 
+fn mean_stride(width: usize, rows: usize, lanes: usize) -> Result<usize> {
+    if lanes < 2
+        || width < lanes
+        || !width.is_multiple_of(lanes)
+        || rows <= width
+        || !rows.is_multiple_of(width)
+    {
+        return Err(internal("invalid rolling mean cycle"));
+    }
+    Ok(width / lanes)
+}
+
 impl StateTable {
     /// The first tick owns copy-on-write and metadata undo. Workers can be
     /// discarded at any await point without touching the live transaction.
@@ -111,14 +123,8 @@ impl StateTable {
         lanes: usize,
     ) -> Result<(Float64Array, Vec<MeanLane>)> {
         let width = order.len();
-        if lanes < 2
-            || width < lanes
-            || !width.is_multiple_of(lanes)
-            || !values.len().is_multiple_of(width)
-            || values.len() <= width
-            || !Self::full_tick_order_is_valid(order)
-            || !self.full_tick_entities_are_valid(order)
-        {
+        let stride = mean_stride(width, values.len(), lanes)?;
+        if !Self::full_tick_order_is_valid(order) || !self.full_tick_entities_are_valid(order) {
             return Err(internal("invalid rolling mean cycle"));
         }
         let mut first = Float64Builder::with_capacity(width);
@@ -136,7 +142,6 @@ impl StateTable {
             .get_mut(&KeyGroupId(0))
             .expect("validated partition")
             .rings[0];
-        let stride = width / lanes;
         let window = Self::numeric_max_window(&self.rings[0])?;
         let requests = order
             .chunks_exact(stride)

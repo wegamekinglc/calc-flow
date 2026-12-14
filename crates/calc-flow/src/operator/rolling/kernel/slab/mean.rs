@@ -23,38 +23,41 @@ use crate::{
             ordered_stream::{OrderedMorsel, run_ordered_morsels},
         },
     },
-    runtime::streaming::morsel_pool::{MorselLease, NumericReservation},
-    state::MeanLane,
+    runtime::streaming::{
+        TaskId,
+        morsel_pool::{JobMorselOwner, MorselLease, NumericReservation},
+    },
+    state::{EntityId, MeanLane, StateTable},
 };
 
 const ROWS_PER_LANE: usize = 131_072;
 
-struct Schedule {
+struct Schedule<'a> {
+    owner: &'a JobMorselOwner,
+    task_id: TaskId,
     lanes: usize,
     minimum: u64,
     reservation: Arc<NumericReservation>,
 }
 
 impl PendingSlab<'_> {
-    fn schedule(
-        &self,
-        plan: &RollingKernelPlan,
-        context: &StreamOperatorContext<'_>,
-    ) -> Option<Schedule> {
+    // Only a verified distinct cycle elides per-row IDs.
+    fn has_complete_cycles(&self) -> bool {
         let width = self.routing.entity_ids.len();
-        // Only the verified distinct cycle elides per-row IDs. A partial tail
-        // or an ordinary dense route stays on the existing serial loop.
-        if !context.job().checkpointing()
-            || self.rows < 2 * ROWS_PER_LANE
-            || width < 2
-            || width >= self.rows
-            || !self.rows.is_multiple_of(width)
-        {
+        self.rows >= 2 * ROWS_PER_LANE
+            && (2..self.rows).contains(&width)
+            && self.rows.is_multiple_of(width)
+    }
+
+    fn lane_count(&self, context: &StreamOperatorContext<'_>, window: usize) -> Option<usize> {
+        if !context.job().checkpointing() || !self.has_complete_cycles() {
             return None;
         }
-        let (window, minimum) = plan.cycle_mean()?;
-        context.task_id()?;
-        let owner = context.job().morsel_owner()?;
+        let width = self.routing.entity_ids.len();
+        // Keep copied slots and undo small relative to the repeated transitions.
+        if window > self.rows / width / 64 {
+            return None;
+        }
         let workers = tokio::runtime::Handle::try_current()
             .ok()?
             .metrics()
@@ -62,20 +65,68 @@ impl PendingSlab<'_> {
         let capacity = workers
             .min(context.job().morsel_worker_count())
             .min(self.rows / ROWS_PER_LANE);
-        let lanes = [4, 2]
+        [4, 2]
             .into_iter()
-            .find(|&n| n <= capacity && width.is_multiple_of(n))?;
-        // Keep the copied slots and undo small relative to the repeated transitions.
-        if window > self.rows / width / 64 {
-            return None;
-        }
-        let bytes = MeanLane::scratch_bytes(self.rows, width, window, lanes)?;
+            .find(|&n| n <= capacity && width.is_multiple_of(n))
+    }
+
+    fn schedule<'a>(
+        &self,
+        plan: &RollingKernelPlan,
+        context: &'a StreamOperatorContext<'_>,
+    ) -> Option<Schedule<'a>> {
+        let (window, minimum) = plan.cycle_mean()?;
+        let task_id = context.task_id()?;
+        let owner = context.job().morsel_owner()?;
+        let lanes = self.lane_count(context, window)?;
+        let bytes =
+            MeanLane::scratch_bytes(self.rows, self.routing.entity_ids.len(), window, lanes)?;
         let reservation = owner.reserve_numeric(self.rows, bytes)?;
         Some(Schedule {
+            owner,
+            task_id,
             lanes,
             minimum,
             reservation,
         })
+    }
+}
+
+impl Schedule<'_> {
+    async fn execute(
+        self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        values: &Float64Array,
+        nan_as_value: bool,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<Float64Array> {
+        let observer = context.rolling_metrics();
+        let numeric_stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
+        let (first, requests) =
+            table.split_mean_cycle(resolved, values, nan_as_value, self.minimum, self.lanes)?;
+        if let Some(recorder) = observer {
+            recorder.add(RollingWork::NumericRows, first.len());
+        }
+        let mut exits = run_ordered_morsels(
+            self.owner,
+            requests,
+            self.reservation,
+            observer,
+            self.task_id,
+            format!("operator:{}", context.operator_id()),
+        )
+        .await?;
+        drop(numeric_stage);
+        let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
+        let mut results =
+            take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
+        let results = results.as_mut_slice();
+        let output = interleave(&first, results, values.len());
+        for (lane, _) in results {
+            lane.install(table);
+        }
+        Ok(output)
     }
 }
 
@@ -128,35 +179,9 @@ impl RollingKernelPlan {
         };
         let table = pending.state.slab.as_mut().expect("slab initialized");
         let (resolved, _) = Self::prepare_slab_entities(table, &pending.routing, node, false)?;
-        let numeric_stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
-        let (first, requests) = table.split_mean_cycle(
-            &resolved,
-            values,
-            self.nan_as_value,
-            schedule.minimum,
-            schedule.lanes,
-        )?;
-        if let Some(recorder) = observer {
-            recorder.add(RollingWork::NumericRows, first.len());
-        }
-        let mut exits = run_ordered_morsels(
-            context.job().morsel_owner().expect("checked in schedule"),
-            requests,
-            schedule.reservation,
-            observer,
-            context.task_id().expect("checked in schedule"),
-            format!("operator:{node}"),
-        )
-        .await?;
-        drop(numeric_stage);
-        let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
-        let mut results =
-            take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
-        let results = results.as_mut_slice();
-        let output = interleave(&first, results, pending.rows);
-        for (lane, _) in results {
-            lane.install(table);
-        }
+        let output = schedule
+            .execute(table, &resolved, values, self.nan_as_value, context)
+            .await?;
         Ok(pending.finish(self, vec![Arc::new(output)]))
     }
 }
