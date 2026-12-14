@@ -144,11 +144,14 @@ impl QueryTemplates {
         tables: &BTreeMap<String, Batch>,
         partitions: usize,
     ) -> Option<Arc<QueryTemplate>> {
-        self.entries
-            .lock()
+        let mut entries = self.entries.lock();
+        let position = entries
             .iter()
-            .find(|template| template.matches(query, tables, partitions))
-            .cloned()
+            .position(|template| template.matches(query, tables, partitions))?;
+        let template = entries.remove(position);
+        let result = Arc::clone(&template);
+        entries.push(template);
+        Some(result)
     }
 
     /// Captures an eligible plan; ineligible plans are ignored.

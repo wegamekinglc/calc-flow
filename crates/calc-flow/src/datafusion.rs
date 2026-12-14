@@ -1830,6 +1830,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_template_cache_evicts_least_recently_used() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        let record = RecordBatch::try_from_iter(vec![(
+            "a",
+            Arc::new(datafusion::arrow::array::Int64Array::from(vec![1, 2, 3])) as _,
+        )])
+        .unwrap();
+        let tables = BTreeMap::from([(
+            "input".to_owned(),
+            Batch::table(vec![record], BatchMetadata::default()).unwrap(),
+        )]);
+        for offset in 0..8 {
+            runtime
+                .sql(
+                    &format!("SELECT a + {offset} AS b FROM input"),
+                    &tables,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        runtime
+            .sql("SELECT a + 0 AS b FROM input", &tables, None)
+            .await
+            .unwrap();
+        runtime
+            .sql("SELECT a + 8 AS b FROM input", &tables, None)
+            .await
+            .unwrap();
+        runtime
+            .sql("SELECT a + 0 AS b FROM input", &tables, None)
+            .await
+            .unwrap();
+        assert_eq!(runtime.metrics().last().unwrap().physical_planning_count, 0);
+        runtime
+            .sql("SELECT a + 1 AS b FROM input", &tables, None)
+            .await
+            .unwrap();
+        assert_eq!(runtime.metrics().last().unwrap().physical_planning_count, 1);
+    }
+
+    #[tokio::test]
     async fn cached_templates_do_not_retain_input_rows() {
         let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
         let record = RecordBatch::try_from_iter(vec![(
