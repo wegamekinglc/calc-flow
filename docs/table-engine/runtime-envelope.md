@@ -1072,8 +1072,7 @@ Rows mean on a StateTable. The finalized input must form complete repetitions
 of a cycle of distinct, non-null Utf8 keys in a single partition column. The
 router verifies both string bytes and offsets for the whole batch. A cycle
 contains at most 128 keys. Each key must have at least 64 times as many input
-rows as retained window slots to bound the cost of copying ring pages and undo
-records.
+rows as retained window slots to bound the cost of copying ring pages.
 
 The runner selects four lanes when at least four Tokio workers and four job
 CPU workers are available, the batch has at least 524,288 rows, and the cycle
@@ -1084,15 +1083,19 @@ shape leaves the update on the serial path. Synchronous sessions retain their
 caller-thread execution.
 
 The first cycle runs on the operator to make touched pages writable and record
-transaction metadata. After scratch admission the operator reserves each
-lane's value buffer and validity bitmap before dispatch. Each CPU lane
-processes subsequent cycles in arrival order using private copies of the
-pages for its keys. It clears validity bits for missing means and records
-the position of the last null. The operator interleaves values in input
+transaction metadata. After scratch admission the operator reserves the
+final value buffer and each lane's value buffer and validity bitmap before
+dispatch. Each lane processes subsequent cycles in arrival order on private
+copies of its keys' pages. It clears validity bits for missing means and
+records the last null position. The operator interleaves values in input
 order, copies validity through the last cycle containing any null and marks
-the remaining rows valid in bulk. It installs pages and undo records only
-after every lane succeeds. Dropping the callback rolls back the first cycle.
-Delivery and checkpoint formats are unchanged.
+the remaining rows valid in bulk.
+
+The operator installs the private pages only after every lane succeeds.
+It retains each replaced page in a single undo record. If the update rolls
+back, the transaction restores those pages before undoing the first cycle.
+Dropping the callback while workers run discards their private copies and
+rolls back the first cycle. Delivery and checkpoint formats are unchanged.
 The first cycle counts toward `numeric_rows`. Only worker transitions count
 toward `numeric_parallel_rows`.
 
