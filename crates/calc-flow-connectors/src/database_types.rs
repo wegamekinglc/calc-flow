@@ -438,6 +438,33 @@ fn invalid_evidence(message: &str) -> CalcFlowError {
 type ToSqlResult =
     std::result::Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Send + Sync>>;
 
+fn pg_value_type_matches(value: &PgValue, ty: &PgType) -> bool {
+    match value {
+        PgValue::Null => true,
+        PgValue::Boolean(_) => ty == &PgType::BOOL,
+        PgValue::Int16(_) => ty == &PgType::INT2,
+        PgValue::Int32(_) => ty == &PgType::INT4,
+        PgValue::Int64(_) => ty == &PgType::INT8,
+        PgValue::Float32(_) => ty == &PgType::FLOAT4,
+        PgValue::Float64(_) => ty == &PgType::FLOAT8,
+        PgValue::Text(_) => {
+            ty == &PgType::TEXT
+                || ty == &PgType::VARCHAR
+                || ty == &PgType::BPCHAR
+                || ty == &PgType::NAME
+                || ty == &PgType::JSON
+                || ty == &PgType::JSONB
+                || ty == &PgType::NUMERIC
+        }
+        PgValue::Bytes(_) => ty == &PgType::BYTEA,
+        PgValue::Numeric(_) => ty == &PgType::NUMERIC,
+        PgValue::Date32(_) => ty == &PgType::DATE,
+        PgValue::Timestamp(_) => ty == &PgType::TIMESTAMP,
+        PgValue::TimestampTz(_) => ty == &PgType::TIMESTAMPTZ,
+        PgValue::Uuid(_) => ty == &PgType::UUID,
+    }
+}
+
 impl ToSql for PgValue {
     fn to_sql(
         &self,
@@ -445,6 +472,13 @@ impl ToSql for PgValue {
         out: &mut tokio_postgres::types::private::BytesMut,
     ) -> ToSqlResult {
         use tokio_postgres::types::IsNull;
+        if !pg_value_type_matches(self, ty) {
+            return Err(format!(
+                "PostgreSQL parameter type mismatch: expected {ty}, value variant {:?}",
+                std::mem::discriminant(self)
+            )
+            .into());
+        }
         match self {
             PgValue::Null => Ok(IsNull::Yes),
             PgValue::Boolean(v) => v.to_sql(&PgType::BOOL, out),
@@ -483,6 +517,9 @@ impl ToSql for PgValue {
     }
 
     fn accepts(_ty: &PgType) -> bool {
+        // `ToSql::accepts` is value-independent for this heterogeneous enum.
+        // `to_sql` below validates each non-null value against the exact
+        // server-expected type before writing bytes.
         true
     }
 
@@ -802,6 +839,21 @@ mod tests {
             let result = value.to_sql(&data_type, &mut buffer).unwrap();
             assert_eq!(matches!(result, IsNull::Yes), value == PgValue::Null);
             assert!(PgValue::accepts(&data_type));
+        }
+        for (value, mismatch) in [
+            (PgValue::Int64(4), PgType::TEXT),
+            (PgValue::Boolean(true), PgType::INT4),
+            (PgValue::Text("12".into()), PgType::INT4),
+        ] {
+            let mut buffer = tokio_postgres::types::private::BytesMut::new();
+            assert!(value.to_sql(&mismatch, &mut buffer).is_err());
+        }
+        for (value, matched) in [
+            (PgValue::Text("12.5".into()), PgType::NUMERIC),
+            (PgValue::Text("{\"ok\":true}".into()), PgType::JSONB),
+        ] {
+            let mut buffer = tokio_postgres::types::private::BytesMut::new();
+            assert!(value.to_sql(&matched, &mut buffer).is_ok());
         }
     }
 

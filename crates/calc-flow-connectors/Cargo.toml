@@ -80,6 +80,7 @@ websocket = [
 ]
 postgresql = [
     "dep:chrono",
+    "dep:url",
     "dep:datafusion",
     "dep:futures-util",
     "dep:hex",

@@ -356,6 +356,9 @@ fn read_ranges(
 }
 
 fn freeze_range(consumer: &BaseConsumer, topic: &str, partition: i32, start: i64) -> Result<Range> {
+    // `history_config` sets isolation.level=read_committed; librdkafka passes
+    // that isolation level to ListOffsets, so the high watermark queried here
+    // is the partition's last stable offset rather than the log-end offset.
     let (low, end) = watermarks(consumer, topic, partition, "open")?;
     if !(low..=end).contains(&start) {
         return Err(fail(
