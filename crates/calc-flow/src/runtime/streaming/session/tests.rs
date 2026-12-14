@@ -391,6 +391,106 @@ fn durable_session_checkpoint_restores_operator_and_input_progress() {
     assert_eq!(restored.checkpoint().unwrap(), Epoch::new(2).unwrap());
 }
 
+#[test]
+fn durable_session_checkpoint_retains_configured_epochs() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("managed");
+    let mut config = session_config();
+    config.checkpointing = true;
+    config.retained_epochs = 1;
+    let mut session = StreamSession::new_with_checkpoints(
+        rolling_projection_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    )
+    .unwrap();
+    let input = session.input_ids()[0].to_owned();
+    session
+        .push(&input, input_batch(&[(10, "a", 0, 1.0)]), Some(micros(10)))
+        .unwrap();
+    assert_eq!(session.checkpoint().unwrap(), Epoch::new(1).unwrap());
+    session
+        .push(&input, input_batch(&[(11, "a", 1, 2.0)]), Some(micros(11)))
+        .unwrap();
+    assert_eq!(session.checkpoint().unwrap(), Epoch::new(2).unwrap());
+    let manifests = root.join("manifests/lineage/manifests");
+    let mut names = std::fs::read_dir(manifests)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| {
+            name.starts_with("epoch-")
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["epoch-2.json"]);
+    drop(session);
+}
+
+#[test]
+fn durable_session_creation_removes_stale_manifest_temps() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("managed");
+    let manifests = root.join("manifests/lineage/manifests");
+    std::fs::create_dir_all(&manifests).unwrap();
+    let stale = manifests.join("epoch-1.tmp");
+    std::fs::write(&stale, b"partial").unwrap();
+    let mut config = session_config();
+    config.checkpointing = true;
+    let session = StreamSession::new_with_checkpoints(
+        rolling_projection_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    )
+    .unwrap();
+    assert!(!stale.exists());
+    drop(session);
+}
+
+#[test]
+fn durable_session_restore_rejects_changed_watermark_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("managed");
+    let mut config = session_config();
+    config.checkpointing = true;
+    let plan = rolling_projection_plan();
+    let input = source_id(&plan);
+    let watermarks = BTreeMap::from([(
+        input.clone(),
+        SessionWatermark::BoundedOutOfOrderness {
+            event_time_column: "ts".into(),
+            max_out_of_orderness: std::time::Duration::from_secs(1),
+        },
+    )]);
+    let mut session = StreamSession::new_with_checkpoints(
+        plan,
+        &config,
+        watermarks,
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    )
+    .unwrap();
+    session
+        .push(&input, input_batch(&[(10, "a", 0, 1.0)]), Some(micros(10)))
+        .unwrap();
+    assert_eq!(session.checkpoint().unwrap(), Epoch::new(1).unwrap());
+    drop(session);
+
+    let restored = StreamSession::restore(
+        rolling_projection_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    );
+    assert!(matches!(
+        restored,
+        Err(CalcFlowError::CheckpointMismatch { .. })
+    ));
+}
+
 fn timestamp_schema(unit: TimeUnit) -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("ts", DataType::Timestamp(unit, Some("UTC".into())), false),

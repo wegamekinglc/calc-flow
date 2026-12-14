@@ -2,7 +2,7 @@ mod asof;
 mod checkpoint_task;
 pub(in crate::runtime::streaming) mod checkpoint_v4;
 mod checkpoint_v4_metadata;
-mod checkpoint_v4_retention;
+pub(in crate::runtime::streaming) mod checkpoint_v4_retention;
 pub(in crate::runtime::streaming) mod checkpoint_v4_selection;
 mod expression_chain;
 mod join_terminal;
