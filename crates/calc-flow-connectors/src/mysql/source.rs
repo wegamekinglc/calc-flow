@@ -23,6 +23,7 @@ pub(super) struct MySqlSource {
     values: Vec<Value>,
     sequence: u64,
     offset: u64,
+    keyset: bool,
     exhausted: bool,
     idle: bool,
 }
@@ -60,6 +61,7 @@ impl MySqlSource {
             values: Vec::new(),
             sequence: 0,
             offset: 0,
+            keyset: false,
             exhausted: false,
             idle: false,
         })
@@ -80,6 +82,11 @@ impl MySqlSource {
         } else {
             snapshot_ordering(&mut unique)?
         };
+        self.keyset = self.config.incremental
+            || self
+                .ordering
+                .iter()
+                .all(|name| self.schema.field_with_name(name).is_ok());
         self.ordering
             .iter()
             .try_for_each(|name| identifier(name).map(drop))
@@ -214,7 +221,7 @@ impl MySqlSource {
         }
         write!(sql, " ORDER BY {ordering} LIMIT ?").expect("write to string");
         params.push(Value::UInt(self.config.rows));
-        if !self.config.incremental {
+        if !self.config.incremental && !self.keyset {
             sql.push_str(" OFFSET ?");
             params.push(Value::UInt(self.offset));
         }
@@ -327,12 +334,14 @@ impl MySqlSource {
             .sequence
             .checked_add(1)
             .ok_or_else(|| fail("read", "cursor sequence exhausted"))?;
-        self.offset = self
-            .offset
-            .checked_add(rows.len() as u64)
-            .ok_or_else(|| fail("read", "snapshot offset exhausted"))?;
-        if self.config.incremental {
+        if self.keyset {
             self.values = self.last_cursor_values(rows.last().expect("nonempty rows"))?;
+        } else {
+            self.offset = self
+                .offset
+                .checked_add(rows.len() as u64)
+                .ok_or_else(|| fail("read", "snapshot offset exhausted"))?;
+            self.values.clear();
         }
         Ok(())
     }
@@ -507,5 +516,67 @@ impl StreamSource for MySqlSource {
             database("close", self.config.connection.timeout, conn.disconnect()).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_source() -> MySqlSource {
+        let config = SourceConfig::parse(&JsonMap::from([
+            ("table".into(), json!("orders")),
+            ("mode".into(), json!("snapshot")),
+            ("max_batch_rows".into(), json!(2)),
+        ]))
+        .unwrap();
+        let mut source = MySqlSource::new(config, String::new()).unwrap();
+        source.schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        source.ordering = vec!["id".into()];
+        source.keyset = true;
+        source
+    }
+
+    #[test]
+    fn snapshot_pagination_uses_a_primary_key_keyset() {
+        let mut source = snapshot_source();
+        let (sql, params) = source.query().unwrap();
+        assert_eq!(
+            sql,
+            "SELECT `id`, `label` FROM `orders` ORDER BY `id` LIMIT ?"
+        );
+        assert_eq!(params.len(), 1);
+        assert!(!sql.contains("OFFSET"));
+        source.values = vec![Value::Int(7)];
+        let (sql, params) = source.query().unwrap();
+        assert_eq!(
+            sql,
+            "SELECT `id`, `label` FROM `orders` WHERE (`id`) > (?) ORDER BY `id` LIMIT ?"
+        );
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0], Value::Int(7));
+        assert_eq!(params[1], Value::UInt(2));
+        assert!(!sql.contains("OFFSET"));
+    }
+
+    #[test]
+    fn snapshot_projection_without_primary_key_keeps_offset_fallback() {
+        let mut source = snapshot_source();
+        source.schema = Arc::new(Schema::new(vec![Field::new(
+            "label",
+            DataType::Utf8,
+            false,
+        )]));
+        source.keyset = false;
+        source.offset = 4;
+        let (sql, params) = source.query().unwrap();
+        assert_eq!(
+            sql,
+            "SELECT `label` FROM `orders` ORDER BY `id` LIMIT ? OFFSET ?"
+        );
+        assert_eq!(params, vec![Value::UInt(2), Value::UInt(4)]);
     }
 }

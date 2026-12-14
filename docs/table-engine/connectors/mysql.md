@@ -358,7 +358,9 @@ SQLSTATE without SQL values, passwords, or connection URLs.
 
 Both source modes require an existing InnoDB table. `snapshot` is the default
 and reads a single repeatable-read consistent transaction in bounded pages,
-ordered by the table's required primary key. A snapshot cannot resume its
+ordered by the table's required primary key. Pages use a primary-key keyset
+condition when every key column is present in the projection; projections that
+omit a key column retain OFFSET pagination. A snapshot cannot resume its
 original transaction after restart; use a best-effort delivery request.
 The optional `columns` list contains exact `ArrowFieldSpec` projections,
 including nullability. Unsupported types, schema drift, and oversized batches

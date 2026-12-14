@@ -289,6 +289,7 @@ impl EdgeSender {
     ///
     /// The operator collector applies this to every fan-out branch before
     /// its first send, which keeps validation failures side-effect free.
+    #[cfg(test)]
     pub(crate) fn validate_message(&self, message: &StreamMessage) -> Result<()> {
         self.shared.message_cost(message).map(|_| ())
     }
