@@ -228,6 +228,8 @@ def _result_row(case: dict, result: dict | None) -> list[object]:
     dimensions = f"N={case.get('rows', '—')}"
     if "history_rows" in case:
         dimensions += f", H0={case['history_rows']}"
+    if "batch_rows" in case:
+        dimensions += f", B={case['batch_rows']:,}"
     scope = case["scope"]
     if "dependency_migration" in case.get("metadata", {}):
         scope += " (cross-dependency release)"

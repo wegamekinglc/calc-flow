@@ -124,25 +124,93 @@ def _provenance(reports: list[dict], base: str, head: str) -> str:
                 _native_hash(report, "candidate"),
             ]
         )
-    return "\n".join(
-        [
-            "## Provenance",
-            "",
-            f"Baseline: `{base}`. Candidate: `{head}`.",
-            "",
-            "Worker identities, dependency versions, raw samples and exact timing "
-            "scopes are retained in the JSON artifacts. Multi-thread engine, warm "
-            "and diagnostic workers use four Tokio/Polars threads and four "
-            "SQL/DataFusion target partitions; explicit single-thread references "
-            "use one. BLAS helpers use one thread. Legacy fixtures retain their "
-            "own query configuration. "
-            "Each shard compares versions on its own runner, never "
-            "across hosts.",
-            "",
-            table(["Shard", "Base native SHA256", "Head native SHA256"], rows),
-            "",
-        ]
+    parts = [
+        "## Provenance",
+        "",
+        f"Baseline: `{base}`. Candidate: `{head}`.",
+        "",
+        "Worker identities, dependency versions, raw samples and exact timing "
+        "scopes are retained in the JSON artifacts. Multi-thread engine, warm "
+        "and diagnostic workers use four Tokio/Polars threads and four "
+        "SQL/DataFusion target partitions; explicit single-thread references "
+        "use one. BLAS helpers use one thread. Legacy fixtures retain their "
+        "own query configuration. "
+        "Each shard compares versions on its own runner, never "
+        "across hosts.",
+        "",
+        table(["Shard", "Base native SHA256", "Head native SHA256"], rows),
+        "",
+    ]
+    environment_rows = [
+        _environment_row(report) for report in reports if _report_environment(report)
+    ]
+    if environment_rows:
+        parts.extend(
+            [
+                "## Worker environments",
+                "",
+                "Versions and thread settings reported by each shard's worker. "
+                "Effective target partitions can be lower than the requested "
+                "four under fixed or adaptive row-count policies; per-case "
+                "evidence retains the effective counts.",
+                "",
+                table(
+                    [
+                        "Shard",
+                        "Python",
+                        "NumPy",
+                        "PyArrow",
+                        "Packages",
+                        "Threads",
+                    ],
+                    environment_rows,
+                ),
+                "",
+            ]
+        )
+    return "\n".join(parts)
+
+
+def _report_environment(report: dict) -> dict:
+    environment = report.get("environment")
+    if isinstance(environment, dict):
+        return environment
+    for case in report.get("cases", []):
+        evidence = case.get("evidence")
+        if not isinstance(evidence, list):
+            continue
+        for round_ in evidence:
+            if not isinstance(round_, dict):
+                continue
+            environment = round_.get("environment")
+            if isinstance(environment, dict):
+                return environment
+    return {}
+
+
+def _environment_row(report: dict) -> list[object]:
+    environment = _report_environment(report)
+    packages = environment.get("packages")
+    package_text = (
+        ", ".join(f"{name} {version}" for name, version in sorted(packages.items()))
+        if isinstance(packages, dict)
+        else "—"
     )
+    threads = []
+    if environment.get("tokio_worker_threads") is not None:
+        threads.append(f"Tokio {environment['tokio_worker_threads']}")
+    if environment.get("polars_threads") is not None:
+        threads.append(f"Polars {environment['polars_threads']}")
+    if environment.get("polars_engine") is not None:
+        threads.append(f"Polars engine {environment['polars_engine']}")
+    return [
+        report["shard"]["id"],
+        environment.get("python", "—"),
+        environment.get("numpy", "—"),
+        environment.get("pyarrow", "—"),
+        package_text,
+        ", ".join(threads) or "—",
+    ]
 
 
 def _native_hash(report: dict, side: str) -> str:

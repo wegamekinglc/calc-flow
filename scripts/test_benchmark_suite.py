@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts.benchmark_suite import catalog
+from scripts.benchmark_suite.aggregate import _provenance
 from scripts.benchmark_suite.catalog import (
     ROW_SCALES,
     baseline_case_ids,
@@ -920,6 +921,32 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "nonfinite"),
             ):
                 comparison(measured_case(candidate=[candidate] * 2))
+
+    def test_report_exposes_batch_rows_and_worker_environment(self):
+        report = render_report([measured_case(batch_rows=64_000)], [])
+        self.assertIn("N=100, B=64,000", report)
+
+        provenance = _provenance(
+            [
+                {
+                    "shard": {"id": "engines/100", "family": "engines"},
+                    "environment": {
+                        "python": "3.13.1",
+                        "numpy": "2.0.0",
+                        "pyarrow": "20.0.0",
+                        "packages": {"datafusion": "56.0.0", "polars": "1.2.3"},
+                        "tokio_worker_threads": "4",
+                        "polars_threads": 4,
+                    },
+                }
+            ],
+            "base",
+            "head",
+        )
+        self.assertIn("## Worker environments", provenance)
+        self.assertIn("datafusion 56.0.0", provenance)
+        self.assertIn("Python", provenance)
+        self.assertIn("Tokio 4", provenance)
 
     def test_report_shows_paired_uncertainty_and_original_minima(self):
         report = render_report([measured_case()], [])
