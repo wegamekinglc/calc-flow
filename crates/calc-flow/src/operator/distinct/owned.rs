@@ -163,8 +163,14 @@ pub(in crate::operator) fn normalize(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<OwnedBatch> {
     check()?;
-    let (data, metadata) = normalization_leases(raw, columns, pool, domain, check)?;
-    let batch = copy_table(raw, columns, domain, check)?;
+    let table = raw.table_payload()?;
+    let counts = table
+        .batches()
+        .iter()
+        .map(|record| count_record(record, domain, check))
+        .collect::<Result<Vec<_>>>()?;
+    let (data, metadata) = normalization_leases(raw, columns, pool, domain, &counts, check)?;
+    let batch = copy_table(raw, columns, domain, &counts, check)?;
     validate_backing(&batch, data.size())?;
     check()?;
     Ok(OwnedBatch {
@@ -178,6 +184,7 @@ fn normalization_leases(
     columns: &[String],
     pool: &Arc<dyn MemoryPool>,
     domain: Option<&DistinctHistory>,
+    counts: &[usize],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<(MemoryReservation, MemoryReservation)> {
     let table = raw.table_payload()?;
@@ -187,8 +194,9 @@ fn normalization_leases(
     let bound = table
         .batches()
         .iter()
-        .try_fold(column_schema_bound(fields)?, |n, r| {
-            add(n, record_bound(r, columns, domain, check)?)
+        .zip(counts)
+        .try_fold(column_schema_bound(fields)?, |n, (r, count)| {
+            add(n, record_bound(r, *count, columns, domain, check)?)
         })?;
     let data = reserve(pool, bound, "normalization/schema")?;
     let metadata = reserve_copy_metadata(raw.metadata(), pool)?;
@@ -211,11 +219,11 @@ fn column_schema_bound<'a>(mut fields: impl Iterator<Item = Result<&'a Field>>) 
 }
 fn record_bound(
     record: &RecordBatch,
+    n: usize,
     columns: &[String],
     domain: Option<&DistinctHistory>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
-    let n = count_record(record, domain, check)?;
     columns
         .iter()
         .try_fold(RECORD_DESCRIPTOR_BYTES, |bound, name| {
@@ -232,6 +240,7 @@ fn copy_table(
     raw: &Batch,
     columns: &[String],
     domain: Option<&DistinctHistory>,
+    counts: &[usize],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Batch> {
     let table = raw.table_payload()?;
@@ -241,7 +250,8 @@ fn copy_table(
     let records = table
         .batches()
         .iter()
-        .map(|r| copy_record(r, &schema, columns, domain, check))
+        .zip(counts)
+        .map(|(r, count)| copy_record(r, *count, &schema, columns, domain, check))
         .collect::<Result<Vec<_>>>()?;
     Batch::table(records, copy_metadata(raw.metadata())?)
 }
@@ -250,13 +260,13 @@ fn copy_metadata(raw: &BatchMetadata) -> Result<BatchMetadata> {
 }
 fn copy_record(
     record: &RecordBatch,
+    n: usize,
     schema: &SchemaRef,
     columns: &[String],
     domain: Option<&DistinctHistory>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<RecordBatch> {
     check()?;
-    let n = count_record(record, domain, check)?;
     let arrays = columns
         .iter()
         .map(|name| {
