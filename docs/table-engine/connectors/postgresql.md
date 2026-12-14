@@ -128,7 +128,8 @@ All PostgreSQL bindings require the secret slot `url`, for example:
 }
 ```
 
-A repeatable-read snapshot uses `"mode": "snapshot"` and is intentionally
+A repeatable-read snapshot uses `"mode": "snapshot"` and reads bounded pages
+from a server-side cursor inside that transaction. It is intentionally
 unreplayable because a restarted process cannot recreate the same database
 transaction. Exact incremental polling uses a unique ordered composite cursor:
 
