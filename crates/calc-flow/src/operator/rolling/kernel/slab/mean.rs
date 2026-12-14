@@ -108,6 +108,9 @@ impl Schedule<'_> {
         if let Some(recorder) = observer {
             recorder.add(RollingWork::NumericRows, first.len());
         }
+        // Reserve the final buffer alongside the lane buffers, before a
+        // suspension can move the operator to a different allocator arena.
+        let output = Vec::with_capacity(values.len());
         let mut exits = run_ordered_morsels(
             self.owner,
             requests,
@@ -122,7 +125,7 @@ impl Schedule<'_> {
         let mut results =
             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
         let results = results.as_mut_slice();
-        let output = interleave(&first, results, values.len());
+        let output = interleave(&first, results, output);
         for (lane, _) in results {
             lane.install(table);
         }
@@ -225,17 +228,41 @@ impl OrderedMorsel for MeanLane {
     }
 }
 
-// Each lane writes a contiguous subrange of every tick. Copy the same ranges
-// of the validity bitmap, including when the stride is not byte-aligned.
+// Each lane owns the same contiguous range of keys in every tick.
 fn interleave(
     first: &Float64Array,
     results: &[(MeanLane, Float64Array)],
-    rows: usize,
+    mut values: Vec<f64>,
 ) -> Float64Array {
-    let mut values = Vec::with_capacity(rows);
+    let stride = first.len() / results.len();
+    values.extend_from_slice(first.values());
+    for start in (0..results[0].1.len()).step_by(stride) {
+        for (_, lane) in results {
+            values.extend_from_slice(&lane.values()[start..start + stride]);
+        }
+    }
+    let nulls = interleave_validity(first, results, stride, values.len());
+    Float64Array::new(values.into(), nulls)
+}
+
+// Copy complete ticks through the last null in any lane. A cold start can
+// have a short warmup followed by millions of valid means.
+fn interleave_validity(
+    first: &Float64Array,
+    results: &[(MeanLane, Float64Array)],
+    stride: usize,
+    rows: usize,
+) -> Option<NullBuffer> {
+    let end = results
+        .iter()
+        .map(|(lane, _)| lane.last_null_end())
+        .max()
+        .unwrap_or(0);
+    if end == 0 && first.null_count() == 0 {
+        return None;
+    }
     let mut valid = BooleanBufferBuilder::new(rows);
     let mut append = |array: &Float64Array, start, count| {
-        values.extend_from_slice(&array.values()[start..start + count]);
         if let Some(mask) = array.nulls() {
             let offset = mask.offset() + start;
             valid.append_packed_range(offset..offset + count, mask.validity());
@@ -244,12 +271,11 @@ fn interleave(
         }
     };
     append(first, 0, first.len());
-    let stride = first.len() / results.len();
-    for start in (0..results[0].1.len()).step_by(stride) {
+    for start in (0..end).step_by(stride) {
         for (_, lane) in results {
             append(lane, start, stride);
         }
     }
-    let nulls = NullBuffer::new(valid.finish());
-    Float64Array::new(values.into(), (nulls.null_count() != 0).then_some(nulls))
+    valid.append_n(rows - valid.len(), true);
+    Some(NullBuffer::new(valid.finish()))
 }

@@ -224,3 +224,39 @@ async fn busy_owner_and_checkpoint_free_jobs_keep_mean_serial() {
     }
     owner.close_and_drain().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mean_validity_follows_the_last_null_across_unequal_lanes() {
+    use datafusion::arrow::array::Array;
+
+    let (mut plan, batch) = fixture(262_144);
+    plan.outputs[0].min_periods = 1;
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(2);
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    // Four keys give a two-bit stride. Check an all-valid batch, a null
+    // confined to the first tick, and a longer gap in just the second lane.
+    for missing in [0, 1, 23] {
+        let mut columns = batch.columns().to_vec();
+        let values = (0..batch.num_rows())
+            .map(|row| (row % 4 != 2 || row / 4 >= missing).then_some(2.0))
+            .collect::<Float64Array>();
+        columns[2] = Arc::new(values);
+        let input = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        let mut state = RollingKernelState::default();
+        let mut update = plan
+            .prepare_managed_slab(&mut state, &input, &context)
+            .await
+            .unwrap();
+        let output = update.take_columns();
+        let actual = output[0].as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(actual.null_count(), missing);
+        assert_eq!(actual.nulls().is_none(), missing == 0);
+        assert_eq!(actual.to_data(), input.column(2).to_data());
+        update.commit(&mut state);
+    }
+    assert_eq!(launches.load(Ordering::SeqCst), 6);
+    owner.close_and_drain().await.unwrap();
+}
