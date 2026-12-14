@@ -7524,7 +7524,7 @@ async fn checkpointed_runner_cleans_pre_manifest_state_before_retry() {
                     owner: "node".into(),
                     object_id: "published".into(),
                     generation: 1,
-                    bytes: orphan_bytes.to_vec(),
+                    bytes: orphan_bytes.to_vec().into(),
                     sha256: hex::encode(Sha256::digest(orphan_bytes)),
                 }],
             )
@@ -7605,7 +7605,7 @@ async fn checkpointed_runner_cleans_pre_manifest_state_before_retry() {
                 owner: "node".into(),
                 object_id: "published".into(),
                 generation: 1,
-                bytes: retry_bytes.to_vec(),
+                bytes: retry_bytes.to_vec().into(),
                 sha256: hex::encode(Sha256::digest(retry_bytes)),
             }],
         )

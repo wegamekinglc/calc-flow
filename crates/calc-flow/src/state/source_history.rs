@@ -12,7 +12,6 @@ use super::SourceHistoryManifestEntry;
 use super::v4::{OpaqueObject, SourceHistorySegmentHandle, V4Store, native::V4ObjectStore};
 use crate::{CalcFlowError, Epoch, JsonMap, Result, StateSegment};
 use parking_lot::Mutex;
-use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     io::Read as _,
@@ -404,13 +403,12 @@ async fn persist_archived_segment<S: V4ObjectStore + ?Sized>(
     segment: StateSegment,
     storage: StorageCredit,
 ) -> Result<(SourceHistorySegmentHandle, Arc<Segment>)> {
-    let bytes = segment.bytes().to_vec();
     let object = OpaqueObject {
         owner: source_id.into(),
         object_id: segment_id.into(),
         generation: epoch.as_u64(),
-        sha256: hex::encode(Sha256::digest(&bytes)),
-        bytes,
+        sha256: segment.sha256().to_owned(),
+        bytes: segment.bytes_arc(),
     };
     let mut encoded = store.write_opaque(epoch.as_u64(), vec![object]).await?;
     let handle = encoded.remove(0).handle;

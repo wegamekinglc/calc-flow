@@ -57,15 +57,12 @@ impl V4OpaqueAdapter {
         let blocks = snapshot
             .segments
             .iter()
-            .map(|(id, segment)| {
-                let bytes = segment.bytes().to_vec();
-                OpaqueObject {
-                    owner: owner.to_owned(),
-                    object_id: id.clone(),
-                    generation: epoch,
-                    sha256: hex::encode(Sha256::digest(&bytes)),
-                    bytes,
-                }
+            .map(|(id, segment)| OpaqueObject {
+                owner: owner.to_owned(),
+                object_id: id.clone(),
+                generation: epoch,
+                sha256: segment.sha256().to_owned(),
+                bytes: segment.bytes_arc(),
             })
             .collect();
         Self {
@@ -148,5 +145,29 @@ impl V4OpaqueAdapter {
             inline_metadata: inline_metadata.clone(),
             segments,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use super::V4OpaqueAdapter;
+    use crate::{OperatorStateSnapshot, StateSegment};
+
+    #[test]
+    fn snapshot_keeps_segment_bytes_and_digest_shared() {
+        let segment = StateSegment::new(vec![1, 2, 3, 4]);
+        let expected = segment.bytes_arc();
+        let digest = segment.sha256().to_owned();
+        let snapshot = OperatorStateSnapshot {
+            inline_metadata: BTreeMap::new(),
+            segments: BTreeMap::from([("segment".into(), segment)]),
+        };
+
+        let mut blocks = V4OpaqueAdapter::from_snapshot("owner", &snapshot).blocks_for_encoding();
+        let block = blocks.remove(0);
+        assert!(Arc::ptr_eq(&block.bytes, &expected));
+        assert_eq!(block.sha256, digest);
     }
 }

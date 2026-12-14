@@ -735,7 +735,7 @@ mod tests {
             object_id: "base".into(),
             generation: 4,
             sha256: hex::encode(Sha256::digest(&bytes)),
-            bytes: bytes.clone(),
+            bytes: bytes.clone().into(),
         };
         let encoded = store.write_opaque(7, vec![object]).await.unwrap().remove(0);
         assert_eq!(store.stats().content_hashes, 0);

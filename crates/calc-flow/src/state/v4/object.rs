@@ -128,7 +128,7 @@ pub(crate) struct OpaqueObject {
     pub(crate) owner: String,
     pub(crate) object_id: String,
     pub(crate) generation: u64,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<Vec<u8>>,
     pub(crate) sha256: String,
 }
 
@@ -156,7 +156,7 @@ pub(crate) fn encode_opaque(
     };
     handle.validate(epoch)?;
     Ok(EncodedObject {
-        bytes: object.bytes.clone(),
+        bytes: Arc::clone(&object.bytes),
         handle,
     })
 }
@@ -174,7 +174,7 @@ pub(crate) fn decode_opaque(handle: &V4Handle, bytes: &[u8]) -> Result<Vec<u8>> 
 
 #[derive(Clone, Debug)]
 pub(crate) struct EncodedObject {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<Vec<u8>>,
     pub(crate) handle: V4Handle,
 }
 
@@ -201,7 +201,10 @@ pub(crate) fn encode_object(object: &NewObject, root: &Path, epoch: u64) -> Resu
         sha256,
     };
     handle.validate(epoch)?;
-    Ok(EncodedObject { bytes, handle })
+    Ok(EncodedObject {
+        bytes: Arc::new(bytes),
+        handle,
+    })
 }
 
 pub(crate) fn decode_object(handle: &V4Handle, bytes: &[u8]) -> Result<DecodedObject> {
@@ -356,7 +359,7 @@ mod tests {
                 .relative_path
                 .contains("epochs/7/rolling/pages/0/0/3/")
         );
-        let mut damaged = encoded.bytes.clone();
+        let mut damaged = encoded.bytes.to_vec();
         *damaged.last_mut().unwrap() ^= 1;
         assert!(decode_object(&encoded.handle, &damaged).is_err());
         assert!(decode_object(&encoded.handle, &encoded.bytes[..10]).is_err());
@@ -365,7 +368,7 @@ mod tests {
     #[test]
     fn object_envelope_rejects_unknown_kind_and_truncation() {
         let encoded = encode_object(&object(), Path::new("lineage"), 7).unwrap();
-        let mut unknown = encoded.bytes.clone();
+        let mut unknown = encoded.bytes.to_vec();
         unknown[6] = 99;
         assert!(decode_object(&encoded.handle, &unknown).is_err());
         assert!(decode_object(&encoded.handle, b"CFST4\0").is_err());
