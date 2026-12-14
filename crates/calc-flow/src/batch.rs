@@ -278,18 +278,26 @@ impl TableBatch {
     }
 
     fn measure_bytes(&self) -> std::result::Result<usize, String> {
-        self.batches()
-            .iter()
-            .filter(|batch| batch.num_rows() != 0)
-            .try_fold(0_usize, |total, batch| {
-                batch.columns().iter().try_fold(total, |total, column| {
-                    let bytes = column_slice_bytes(column.as_ref())?;
-                    total
-                        .checked_add(bytes)
-                        .ok_or_else(|| "size sum overflowed usize".to_owned())
-                })
-            })
+        self.batches().iter().try_fold(0_usize, |total, batch| {
+            let bytes = record_estimated_bytes(batch)?;
+            total
+                .checked_add(bytes)
+                .ok_or_else(|| "size sum overflowed usize".to_owned())
+        })
     }
+}
+
+/// Charges one Arrow record's visible columns with the same rules as a Batch.
+pub(crate) fn record_estimated_bytes(record: &RecordBatch) -> std::result::Result<usize, String> {
+    if record.num_rows() == 0 {
+        return Ok(0);
+    }
+    record.columns().iter().try_fold(0_usize, |total, column| {
+        let bytes = column_slice_bytes(column.as_ref())?;
+        total
+            .checked_add(bytes)
+            .ok_or_else(|| "size sum overflowed usize".to_owned())
+    })
 }
 
 /// Matches Arrow's visible slice charge without assembling `ArrayData` for primitive leaves.
