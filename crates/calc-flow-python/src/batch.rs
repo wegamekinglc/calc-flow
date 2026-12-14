@@ -371,22 +371,27 @@ impl PyBatch {
         if backend == "native" {
             return native_array_batch(py, array, metadata, active_entities);
         }
-        let prepared = py
-            .import(intern!(py, "calc_flow.array"))?
-            .getattr(intern!(py, "_prepare_array"))?
-            .call1((array, &backend))?;
-        let (object, len): (Py<PyAny>, usize) = prepared.extract()?;
+        let (object, len) = prepare_python_array(py, array, &backend)?;
         let metadata = metadata_from_python_with_active_entities(py, metadata, active_entities)?;
-        let estimated_bytes = estimate_payload_bytes(object.bind(py), len);
-        let payload = PythonPayload {
-            object,
-            backend,
-            len,
-            estimated_bytes,
-        };
-        let inner = calc_flow::Batch::external(Arc::new(payload), metadata)
-            .map_err(crate::error::to_py_err)?;
-        Ok(Self::from_inner(inner))
+        external_array_batch(py, object, len, backend, metadata)
+    }
+
+    fn _replace_array(&self, py: Python<'_>, array: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let inner = self.clone_inner()?;
+        let payload = inner.external_payload().map_err(|_| {
+            PyTypeError::new_err("only Python array batches can replace their array")
+        })?;
+        let backend = payload
+            .as_any()
+            .downcast_ref::<PythonPayload>()
+            .ok_or_else(|| {
+                PyTypeError::new_err("only Python array batches can replace their array")
+            })?
+            .backend()
+            .to_owned();
+        let metadata = inner.metadata().clone();
+        let (object, len) = prepare_python_array(py, array, &backend)?;
+        external_array_batch(py, object, len, backend, metadata)
     }
 
     #[staticmethod]
@@ -506,6 +511,37 @@ impl PyBatch {
         let inner = self.inner.write().take();
         drop(inner);
     }
+}
+
+fn prepare_python_array(
+    py: Python<'_>,
+    array: &Bound<'_, PyAny>,
+    backend: &str,
+) -> PyResult<(Py<PyAny>, usize)> {
+    let prepared = py
+        .import(intern!(py, "calc_flow.array"))?
+        .getattr(intern!(py, "_prepare_array"))?
+        .call1((array, backend))?;
+    prepared.extract()
+}
+
+fn external_array_batch(
+    py: Python<'_>,
+    object: Py<PyAny>,
+    len: usize,
+    backend: String,
+    metadata: calc_flow::BatchMetadata,
+) -> PyResult<PyBatch> {
+    let estimated_bytes = estimate_payload_bytes(object.bind(py), len);
+    let payload = PythonPayload {
+        object,
+        backend,
+        len,
+        estimated_bytes,
+    };
+    let inner =
+        calc_flow::Batch::external(Arc::new(payload), metadata).map_err(crate::error::to_py_err)?;
+    Ok(PyBatch::from_inner(inner))
 }
 
 fn native_array_batch(
@@ -823,6 +859,40 @@ mod tests {
             assert!(format!("{payload:?}").contains("numpy"));
             let error = batch.to_pyarrow(py).unwrap_err();
             assert!(error.is_instance_of::<PyTypeError>(py));
+        });
+    }
+
+    #[test]
+    fn replace_array_preserves_full_metadata_without_python_serialization() {
+        Python::initialize();
+        Python::attach(|py| {
+            let metadata = calc_flow::BatchMetadata::new(
+                "source",
+                7,
+                std::collections::BTreeMap::from([(
+                    "tag".to_owned(),
+                    serde_json::Value::Bool(true),
+                )]),
+            )
+            .unwrap();
+            let first = py
+                .import("numpy")
+                .unwrap()
+                .call_method1("arange", (3,))
+                .unwrap();
+            let batch = PyBatch::from_inner(
+                batch_from_python_array(py, first.unbind(), "numpy".into(), metadata.clone())
+                    .unwrap(),
+            );
+            let second = py
+                .import("numpy")
+                .unwrap()
+                .call_method1("arange", (4,))
+                .unwrap();
+            let replaced = batch._replace_array(py, &second).unwrap();
+            let inner = replaced.clone_inner().unwrap();
+            assert_eq!(inner.metadata(), &metadata);
+            assert_eq!(inner.num_rows(), 4);
         });
     }
 
