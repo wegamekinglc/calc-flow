@@ -6,7 +6,10 @@ use datafusion::arrow::{
     record_batch::RecordBatch,
 };
 
-use crate::{Batch, BatchMetadata, CalcFlowError, EdgeBudget, Result, StreamCollector};
+use crate::{
+    Batch, BatchMetadata, CalcFlowError, EdgeBudget, Result, StreamCollector,
+    batch::record_estimated_bytes,
+};
 
 use super::error;
 
@@ -130,7 +133,12 @@ impl<'a> LateOutputPlan<'a> {
 
     pub(crate) fn prepare(mut self) -> Result<PreparedLateOutput<'a>> {
         for index in 0..self.rows.len() {
-            self.rows[index].bytes = self.prepare_row(&self.rows[index])?;
+            let bytes = self.prepare_row(&self.rows[index])?;
+            if index == 0 {
+                // Validate Arrow construction once; every later row has the same schema.
+                self.record(&self.rows[0])?;
+            }
+            self.rows[index].bytes = bytes;
         }
         if !self.rows.is_empty() {
             BatchMetadata::new(
@@ -145,7 +153,8 @@ impl<'a> LateOutputPlan<'a> {
 
     fn row_bytes(&self, row: &LateRow) -> Result<usize> {
         let input = self.input.table_payload()?.batches()[row.record].slice(row.row, 1);
-        let raw_bytes = Batch::table(vec![input], BatchMetadata::default())?.estimated_bytes()?;
+        let raw_bytes =
+            record_estimated_bytes(&input).map_err(|message| error(self.node, &message))?;
         let bytes = raw_bytes
             .checked_add(self.diagnostic_bytes()?)
             .ok_or_else(|| error(self.node, "late row byte count overflowed"))?;
@@ -163,8 +172,6 @@ impl<'a> LateOutputPlan<'a> {
                 ),
             ));
         }
-        // Validate Arrow construction before the first emit, without retaining chunks.
-        self.record(row)?;
         Ok(bytes)
     }
 
