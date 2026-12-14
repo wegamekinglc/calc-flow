@@ -1103,6 +1103,13 @@ records the last null position. The operator interleaves values in input
 order, copies validity through the last cycle containing any null and marks
 the remaining rows valid in bulk.
 
+Between scheduled rebuilds, a lane can replace a finite value with another
+finite value using the same compensated sum operation. Both counts stay
+unchanged. This requires a mean-only accumulator with at least two finite
+samples and no other valid values. A missing operand, a non-finite operand
+or a non-finite intermediate sum uses the full window update. The rebuild
+schedule and floating-point operation order stay the same.
+
 The operator installs the private pages only after every lane succeeds.
 It retains each replaced page in a single undo record. If the update rolls
 back, the transaction restores those pages before undoing the first cycle.

@@ -1,7 +1,9 @@
 //! Shared compensated arithmetic for rolling windows.
 //!
 //! Families own only floating-point sums. Window containers retain sample
-//! validity and history, and call [`NumericAccumulator::finish_rows`] or
+//! validity and history. A successful [`NumericAccumulator::try_mean_pair`]
+//! completes the row, including the rebuild counter update. For all other
+//! transitions, call [`NumericAccumulator::finish_rows`] or
 //! [`NumericAccumulator::finish_duration`] once after each finalized row.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
