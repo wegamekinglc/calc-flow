@@ -393,6 +393,7 @@ jobs:
             scripts.test_repair_rust_toolchain \
             scripts.test_release_collectors \
             scripts.test_release_config \
+            scripts.test_release_snapshot \
             scripts.test_release_workflow \
             scripts.test_resolve_coverage_baseline \
             scripts.test_run_examples \
