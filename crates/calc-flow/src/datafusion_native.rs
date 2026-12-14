@@ -1,5 +1,5 @@
 //! Leaf physical plans over immutable, run-local Arrow inputs.
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use datafusion::{
     arrow::datatypes::SchemaRef,
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     DataFusionConfig, RollingRewriteAuditSnapshot,
-    datafusion_join::{self, JoinSpec, ordered_asof::OrderedAsof},
+    datafusion_join::{self, AsofSpec, JoinSpec, ordered_asof::OrderedAsof},
 };
 use crate::{Batch, datafusion_rolling::ordered_avg::OrderedAvg, expression::ValidatedQuery};
 
@@ -34,6 +34,44 @@ enum NativeQuery {
 }
 
 impl NativeQuery {
+    async fn asof(
+        spec: AsofSpec,
+        partitions: usize,
+        size: usize,
+        tables: &BTreeMap<String, Batch>,
+    ) -> Self {
+        let input = spec.clone();
+        let rows = tables
+            .values()
+            .map(Batch::num_rows)
+            .fold(0usize, usize::saturating_add);
+        match prepare(rows, move |stop| {
+            OrderedAsof::try_new(input, partitions, size, stop)
+        })
+        .await
+        {
+            Some(plan) => Self::Exact(plan),
+            None => Self::Join(JoinSpec::Asof(spec)),
+        }
+    }
+
+    async fn average(logical: &LogicalPlan, tables: &BTreeMap<String, Batch>) -> Option<Self> {
+        let (columns, table) = OrderedAvg::columns(logical, tables)?;
+        let input = table.clone();
+        prepare(input.num_rows(), move |stop| {
+            OrderedAvg::try_new(columns, &input, stop)
+        })
+        .await
+        .map(Self::Average)
+    }
+
+    fn audit(&self) -> RollingRewriteAuditSnapshot {
+        match self {
+            Self::Average(_) => RollingRewriteAuditSnapshot::ordered_average(),
+            Self::Exact(_) | Self::Join(_) => RollingRewriteAuditSnapshot::default(),
+        }
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Join(join) => join.name(),
@@ -77,7 +115,7 @@ fn suitable_blocks(table: &Batch, batch_size: usize) -> bool {
 
 pub(super) async fn plan(
     query: &ValidatedQuery,
-    tables: &std::collections::BTreeMap<String, Batch>,
+    tables: &BTreeMap<String, Batch>,
     schema: SchemaRef,
     partitions: usize,
     single: Option<&LogicalPlan>,
@@ -90,35 +128,13 @@ pub(super) async fn plan(
     });
     let spec = match datafusion_join::plan(query, tables) {
         Some(JoinSpec::Asof(spec)) if single.is_some() => {
-            let input = spec.clone();
-            let size = config.batch_size;
-            let rows = tables
-                .values()
-                .map(Batch::num_rows)
-                .fold(0usize, usize::saturating_add);
-            let ordered = prepare(rows, move |stop| {
-                OrderedAsof::try_new(input, partitions, size, stop)
-            })
-            .await;
-            match ordered {
-                Some(plan) => NativeQuery::Exact(plan),
-                None => NativeQuery::Join(JoinSpec::Asof(spec)),
-            }
+            NativeQuery::asof(spec, partitions, config.batch_size, tables).await
         }
         Some(join) => NativeQuery::Join(join),
-        None if config.enable_rolling_rewrite => {
-            let (columns, table) = OrderedAvg::columns(single?, tables)?;
-            let rows = table.num_rows();
-            let input = table.clone();
-            let avg = prepare(rows, move |stop| OrderedAvg::try_new(columns, &input, stop)).await?;
-            NativeQuery::Average(avg)
-        }
+        None if config.enable_rolling_rewrite => NativeQuery::average(single?, tables).await?,
         None => return None,
     };
-    let audit = match spec {
-        NativeQuery::Average(_) => RollingRewriteAuditSnapshot::ordered_average(),
-        _ => RollingRewriteAuditSnapshot::default(),
-    };
+    let audit = spec.audit();
     Some((Arc::new(NativeExec::new(spec, schema, partitions)), audit))
 }
 

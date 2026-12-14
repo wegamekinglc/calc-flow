@@ -52,15 +52,66 @@ struct Probe {
     right: Vec<Prices>,
 }
 
+impl Prices {
+    fn read(batch: &RecordBatch, spec: &AsofSpec) -> Option<Self> {
+        Some(Self {
+            times: batch
+                .column(spec.right_time)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()?
+                .clone(),
+            keys: batch
+                .column(spec.right_key)
+                .as_any()
+                .downcast_ref::<StringArray>()?
+                .clone(),
+            seq: batch
+                .column(spec.right_sequence)
+                .as_any()
+                .downcast_ref::<UInt64Array>()?
+                .clone(),
+            values: batch
+                .column(spec.right_output)
+                .as_any()
+                .downcast_ref::<Float64Array>()?
+                .clone(),
+        })
+    }
+}
+
+// A timestamp may continue across both probe tiles and Arrow batches.
+#[derive(Default)]
+struct TimeRun {
+    stamp: Option<i64>,
+    width: usize,
+    pieces: usize,
+}
+
+impl TimeRun {
+    fn extend(&mut self, group: &[i64]) -> Option<()> {
+        let stamp = group[0];
+        if self.stamp.is_some_and(|previous| previous > stamp) {
+            return None;
+        }
+        if self.stamp != Some(stamp) {
+            self.stamp = Some(stamp);
+            self.width = 0;
+            self.pieces = 0;
+        }
+        self.width += group.len();
+        self.pieces += 1;
+        // Each left piece can rebuild the same right-side winners.
+        (self.width <= MAX_TIME_ROWS && self.pieces <= 4).then_some(())
+    }
+}
+
 fn ordered_time(
     input: &NativeInput,
     index: usize,
     size: usize,
     stop: &CancellationToken,
 ) -> Option<usize> {
-    let mut last = None;
-    let mut width = 0;
-    let mut pieces = 0;
+    let mut run = TimeRun::default();
     let mut rows = 0;
     for batch in input.batches.iter() {
         let times = batch
@@ -75,26 +126,33 @@ fn ordered_time(
                 return None;
             }
             for group in tile.chunk_by(|a, b| a == b) {
-                let stamp = group[0];
-                if last.is_some_and(|previous| previous > stamp) {
-                    return None;
-                }
-                if last != Some(stamp) {
-                    width = 0;
-                    pieces = 0;
-                }
-                width += group.len();
-                pieces += 1;
-                // Each left piece can rebuild the same right-side winners.
-                if width > MAX_TIME_ROWS || pieces > 4 {
-                    return None;
-                }
-                last = Some(stamp);
+                run.extend(group)?;
             }
             rows += tile.len();
         }
     }
     Some(rows)
+}
+
+fn ordered_sizes(
+    spec: &AsofSpec,
+    batch_size: usize,
+    stop: &CancellationToken,
+) -> Option<(usize, usize)> {
+    if spec.left.schema.field(spec.left_output).data_type() != &DataType::UInt64
+        || spec.right.schema.field(spec.right_output).data_type() != &DataType::Float64
+    {
+        return None;
+    }
+    let size = batch_size.min(TILE_ROWS);
+    let rows = ordered_time(&spec.left, spec.left_time, size, stop)?;
+    // Preflight a conservative ceiling including two validity bitmaps.
+    // Larger results must use the existing bounded serial collector.
+    if rows == 0 || rows > crate::datafusion::MAX_SQL_RESULT_BYTES / 18 {
+        return None;
+    }
+    let right_rows = ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?;
+    Some((rows, right_rows))
 }
 
 impl OrderedAsof {
@@ -104,48 +162,13 @@ impl OrderedAsof {
         batch_size: usize,
         stop: &CancellationToken,
     ) -> Option<Self> {
-        if spec.left.schema.field(spec.left_output).data_type() != &DataType::UInt64
-            || spec.right.schema.field(spec.right_output).data_type() != &DataType::Float64
-        {
-            return None;
-        }
-        let size = batch_size.min(TILE_ROWS);
-        let rows = ordered_time(&spec.left, spec.left_time, size, stop)?;
-        // Preflight a conservative ceiling including two validity bitmaps.
-        // Larger results must use the existing bounded serial collector.
-        if rows == 0 || rows > crate::datafusion::MAX_SQL_RESULT_BYTES / 18 {
-            return None;
-        }
-        let right_rows = ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?;
+        let (rows, right_rows) = ordered_sizes(&spec, batch_size, stop)?;
         let right = spec
             .right
             .batches
             .iter()
             .filter(|b| b.num_rows() != 0)
-            .map(|batch| {
-                Some(Prices {
-                    times: batch
-                        .column(spec.right_time)
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()?
-                        .clone(),
-                    keys: batch
-                        .column(spec.right_key)
-                        .as_any()
-                        .downcast_ref::<StringArray>()?
-                        .clone(),
-                    seq: batch
-                        .column(spec.right_sequence)
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()?
-                        .clone(),
-                    values: batch
-                        .column(spec.right_output)
-                        .as_any()
-                        .downcast_ref::<Float64Array>()?
-                        .clone(),
-                })
-            })
+            .map(|batch| Prices::read(batch, &spec))
             .collect::<Option<Vec<_>>>()?;
         let lanes = partitions
             .clamp(1, MAX_PARALLELISM)

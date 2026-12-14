@@ -11,7 +11,11 @@ use datafusion::{
         datatypes::SchemaRef,
         record_batch::RecordBatch,
     },
-    logical_expr::{Expr, LogicalPlan, WindowFrameBound, WindowFrameUnits},
+    common::{Column, DFSchema},
+    logical_expr::{
+        Expr, LogicalPlan, Projection, TableScan, Window, WindowFrame, WindowFrameBound,
+        WindowFrameUnits, expr::WindowFunctionParams,
+    },
     physical_plan::{
         SendableRecordBatchStream, metrics::BaselineMetrics, stream::RecordBatchStreamAdapter,
     },
@@ -60,6 +64,157 @@ fn unalias(expr: &Expr) -> &Expr {
     }
 }
 
+fn scan_input<'a>(scan: &TableScan, tables: &'a BTreeMap<String, Batch>) -> Option<&'a Batch> {
+    if scan.projection.is_some()
+        || !scan.filters.is_empty()
+        || scan.fetch.is_some()
+        || scan.skip.is_some()
+        || tables.len() != 1
+    {
+        return None;
+    }
+    let input = tables.get(scan.table_name.table())?;
+    let limit = MAX_SQL_RESULT_ROWS.min(MAX_SQL_RESULT_BYTES / 16);
+    (1..=limit).contains(&input.num_rows()).then_some(input)
+}
+
+// The output must be exactly the ordering sequence and the sole window result.
+fn projected_sequence<'a>(projection: &'a Projection, window: &Window) -> Option<&'a Column> {
+    let [first, second] = projection.expr.as_slice() else {
+        return None;
+    };
+    let (Expr::Column(first), Expr::Column(second)) = (unalias(first), unalias(second)) else {
+        return None;
+    };
+    let position = window.schema.index_of_column(second).ok()?;
+    (position == window.input.schema().fields().len()).then_some(first)
+}
+
+fn cumulative_average(window: &Window) -> Option<&WindowFunctionParams> {
+    let [one] = window.window_expr.as_slice() else {
+        return None;
+    };
+    let function = logical_window_function(one).ok()?;
+    if inspect_logical_aggregate(function).ok()? != AggregateKind::Average {
+        return None;
+    }
+    let params = &function.params;
+    (logical_options_supported(params) && cumulative_frame(&params.window_frame)).then_some(params)
+}
+
+fn cumulative_frame(frame: &WindowFrame) -> bool {
+    frame.units == WindowFrameUnits::Rows
+        && matches!(&frame.start_bound, WindowFrameBound::Preceding(value) if value.is_null())
+        && frame.end_bound == WindowFrameBound::CurrentRow
+}
+
+fn ascending_order<'a>(
+    params: &'a WindowFunctionParams,
+    projected: &Column,
+) -> Option<(&'a Column, &'a Column)> {
+    let [time, seq] = params.order_by.as_slice() else {
+        return None;
+    };
+    let (Expr::Column(stamp), Expr::Column(sequence)) = (&time.expr, &seq.expr) else {
+        return None;
+    };
+    (time.asc && seq.asc && projected == sequence).then_some((stamp, sequence))
+}
+
+impl Columns {
+    fn resolve(
+        schema: &DFSchema,
+        params: &WindowFunctionParams,
+        projected: &Column,
+    ) -> Option<Self> {
+        let ([Expr::Column(key)], [Expr::Column(value)]) =
+            (params.partition_by.as_slice(), params.args.as_slice())
+        else {
+            return None;
+        };
+        let (stamp, sequence) = ascending_order(params, projected)?;
+        Some(Self {
+            key: schema.index_of_column(key).ok()?,
+            time: schema.index_of_column(stamp).ok()?,
+            sequence: schema.index_of_column(sequence).ok()?,
+            value: schema.index_of_column(value).ok()?,
+        })
+    }
+}
+
+// Keep the last ordering key and the same entity IDs across Arrow batches.
+// The borrowed keys are discarded once all blocks have been prepared.
+#[derive(Default)]
+struct Encoder<'a> {
+    last: Option<(i64, u64)>,
+    dictionary: HashMap<&'a str, u16, RandomState>,
+}
+
+impl<'a> Encoder<'a> {
+    fn entity(&mut self, key: &'a str) -> Option<u16> {
+        let next = u16::try_from(self.dictionary.len()).ok()?;
+        let id = *self.dictionary.entry(key).or_insert(next);
+        (usize::from(id) < MAX_ENTITIES).then_some(id)
+    }
+
+    fn encode(
+        &mut self,
+        times: &TimestampMicrosecondArray,
+        sequence: &UInt64Array,
+        keys: &'a StringArray,
+        values: &Float64Array,
+        stop: &CancellationToken,
+    ) -> Option<Vec<u16>> {
+        let mut entities = Vec::with_capacity(times.len());
+        for row in 0..times.len() {
+            let current = (times.value(row), sequence.value(row));
+            if self.last.is_some_and(|prev| prev >= current)
+                || !values.value(row).is_finite()
+                || (row.is_multiple_of(4096) && stop.is_cancelled())
+            {
+                return None;
+            }
+            self.last = Some(current);
+            entities.push(self.entity(keys.value(row))?);
+        }
+        Some(entities)
+    }
+
+    fn block(
+        &mut self,
+        batch: &'a RecordBatch,
+        columns: Columns,
+        stop: &CancellationToken,
+    ) -> Option<Block> {
+        let times = batch
+            .column(columns.time)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()?;
+        let sequence = batch
+            .column(columns.sequence)
+            .as_any()
+            .downcast_ref::<UInt64Array>()?;
+        let keys = batch
+            .column(columns.key)
+            .as_any()
+            .downcast_ref::<StringArray>()?;
+        let values = batch
+            .column(columns.value)
+            .as_any()
+            .downcast_ref::<Float64Array>()?;
+        if times.null_count() + sequence.null_count() + keys.null_count() + values.null_count() != 0
+        {
+            return None;
+        }
+        let entities = self.encode(times, sequence, keys, values, stop)?;
+        Some(Block {
+            sequence: sequence.clone(),
+            values: values.clone(),
+            entities,
+        })
+    }
+}
+
 impl OrderedAvg {
     pub(crate) fn columns<'a>(
         logical: &LogicalPlan,
@@ -74,63 +229,10 @@ impl OrderedAvg {
         let LogicalPlan::TableScan(scan) = window.input.as_ref() else {
             return None;
         };
-        if scan.projection.is_some()
-            || !scan.filters.is_empty()
-            || scan.fetch.is_some()
-            || scan.skip.is_some()
-            || tables.len() != 1
-        {
-            return None;
-        }
-        let [first, second] = projection.expr.as_slice() else {
-            return None;
-        };
-        let (Expr::Column(first), Expr::Column(second)) = (unalias(first), unalias(second)) else {
-            return None;
-        };
-        let [one] = window.window_expr.as_slice() else {
-            return None;
-        };
-        let function = logical_window_function(one).ok()?;
-        let params = &function.params;
-        let frame = &params.window_frame;
-        if inspect_logical_aggregate(function).ok()? != AggregateKind::Average
-            || !logical_options_supported(params)
-            || frame.units != WindowFrameUnits::Rows
-            || !matches!(&frame.start_bound, WindowFrameBound::Preceding(value) if value.is_null())
-            || frame.end_bound != WindowFrameBound::CurrentRow
-        {
-            return None;
-        }
-        let ([Expr::Column(key)], [Expr::Column(value)], [time, seq]) = (
-            params.partition_by.as_slice(),
-            params.args.as_slice(),
-            params.order_by.as_slice(),
-        ) else {
-            return None;
-        };
-        let (Expr::Column(stamp), Expr::Column(sequence)) = (&time.expr, &seq.expr) else {
-            return None;
-        };
-        if !time.asc
-            || !seq.asc
-            || first != sequence
-            || window.schema.index_of_column(second).ok()? != scan.projected_schema.fields().len()
-        {
-            return None;
-        }
-        let schema = &scan.projected_schema;
-        let input = tables.get(scan.table_name.table())?;
-        let rows = input.num_rows();
-        if rows > MAX_SQL_RESULT_ROWS.min(MAX_SQL_RESULT_BYTES / 16) || rows == 0 {
-            return None;
-        }
-        let columns = Columns {
-            key: schema.index_of_column(key).ok()?,
-            time: schema.index_of_column(stamp).ok()?,
-            sequence: schema.index_of_column(sequence).ok()?,
-            value: schema.index_of_column(value).ok()?,
-        };
+        let input = scan_input(scan, tables)?;
+        let projected = projected_sequence(projection, window)?;
+        let params = cumulative_average(window)?;
+        let columns = Columns::resolve(&scan.projected_schema, params, projected)?;
         Some((columns, input))
     }
 
@@ -140,59 +242,15 @@ impl OrderedAvg {
         stop: &CancellationToken,
     ) -> Option<Self> {
         let mut blocks = Vec::new();
-        let mut last = None;
-        let mut dictionary = HashMap::<&str, u16, RandomState>::with_hasher(RandomState::new());
+        let mut encoder = Encoder::default();
         for batch in input.table_payload().ok()?.batches() {
-            if batch.num_rows() == 0 {
-                continue;
+            if batch.num_rows() != 0 {
+                blocks.push(encoder.block(batch, columns, stop)?);
             }
-            let times = batch
-                .column(columns.time)
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()?;
-            let sequence = batch
-                .column(columns.sequence)
-                .as_any()
-                .downcast_ref::<UInt64Array>()?;
-            let keys = batch
-                .column(columns.key)
-                .as_any()
-                .downcast_ref::<StringArray>()?;
-            let values = batch
-                .column(columns.value)
-                .as_any()
-                .downcast_ref::<Float64Array>()?;
-            if times.null_count() + sequence.null_count() + keys.null_count() + values.null_count()
-                != 0
-            {
-                return None;
-            }
-            let mut entities = Vec::with_capacity(batch.num_rows());
-            for row in 0..batch.num_rows() {
-                let current = (times.value(row), sequence.value(row));
-                if last.is_some_and(|prev| prev >= current)
-                    || !values.value(row).is_finite()
-                    || (row.is_multiple_of(4096) && stop.is_cancelled())
-                {
-                    return None;
-                }
-                last = Some(current);
-                let next = u16::try_from(dictionary.len()).ok()?;
-                let id = *dictionary.entry(keys.value(row)).or_insert(next);
-                if usize::from(id) >= MAX_ENTITIES {
-                    return None;
-                }
-                entities.push(id);
-            }
-            blocks.push(Block {
-                sequence: sequence.clone(),
-                values: values.clone(),
-                entities,
-            });
         }
         Some(Self {
             blocks: blocks.into(),
-            entities: dictionary.len(),
+            entities: encoder.dictionary.len(),
         })
     }
 
