@@ -209,3 +209,42 @@ impl StateTable {
         Ok((first.finish(), requests))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Float64Array, StateTable};
+    use crate::state::EntityKey;
+
+    #[test]
+    fn mean_install_records_one_undo_per_page_even_after_wraparound() {
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("mean", 20);
+        table.begin().unwrap();
+        let order = [b"a", b"b", b"c", b"d"].map(|key| {
+            table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        for &entity in &order {
+            table.push_numeric_rows(column, entity, Some(7.0)).unwrap();
+        }
+        table.commit().unwrap();
+        let original = table.canonical_state_for_test();
+        let values = Float64Array::from_iter_values((0..1024).map(f64::from));
+        table.begin().unwrap();
+        let (_, mut lanes) = table
+            .split_mean_cycle(&order, &values, false, 20, 2)
+            .unwrap();
+        let before = table.transaction.as_ref().unwrap().undo.len();
+        for lane in &mut lanes {
+            lane.evaluate(|_| Ok(())).unwrap();
+            lane.install(&mut table);
+        }
+        let installed = table.transaction.as_ref().unwrap().undo.len() - before;
+        // A subsequent write in the same transaction must also roll back.
+        table.push_numeric_rows(column, order[0], None).unwrap();
+        table.rollback().unwrap();
+        assert_eq!(table.canonical_state_for_test(), original);
+        assert_eq!(installed, order.len());
+    }
+}
