@@ -57,5 +57,6 @@ exclude_paths:
   # Agent tooling and internal planning notes
   - ".claude/**"
   - ".codex/**"
+  - ".agents/**"
   - ".superpowers/**"
   - "docs/superpowers/**"

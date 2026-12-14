@@ -33,6 +33,17 @@ MIRRORS = (
     ),
 )
 
+SUPPORTED_CLAUDE_COLORS = {
+    "red",
+    "blue",
+    "green",
+    "yellow",
+    "purple",
+    "orange",
+    "pink",
+    "cyan",
+}
+
 LEGACY_AGENT_MARKERS = (
     ".claude/",
     "EnterWorktree",
@@ -92,7 +103,9 @@ class CodexAgentConfigTests(unittest.TestCase):
             for path in (ROOT / ".claude/agents").glob("*.md")
             if path.name != "README.md"
         }
+        roster_colors = self._claude_roster_colors()
         self.assertEqual(set(configs), set(mirrors))
+        self.assertEqual(set(roster_colors), set(mirrors))
         for role, path in mirrors.items():
             with self.subTest(role=role):
                 _, header, body = path.read_text(encoding="utf-8").split("---", 2)
@@ -103,6 +116,8 @@ class CodexAgentConfigTests(unittest.TestCase):
                 self.assertEqual(
                     json.loads(metadata["description"]), configs[role]["description"]
                 )
+                self.assertIn(metadata["color"], SUPPORTED_CLAUDE_COLORS)
+                self.assertEqual(roster_colors[role], metadata["color"])
                 check_policy(role, body)
                 check_policy(role, str(configs[role]["developer_instructions"]))
 
@@ -114,6 +129,18 @@ class CodexAgentConfigTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "still specifies"):
             check_policy("cf-orchestrator", body + " their full PR workflow otherwise")
+
+    @staticmethod
+    def _claude_roster_colors() -> dict[str, str]:
+        readme = (ROOT / ".claude/agents/README.md").read_text(encoding="utf-8")
+        colors: dict[str, str] = {}
+        for line in readme.splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) == 5 and cells[1].startswith("`cf-"):
+                colors[cells[1].strip("`")] = cells[2]
+        return colors
 
     def _agent_configs(self) -> dict[str, dict[str, object]]:
         agent_dir = ROOT / ".codex/agents"

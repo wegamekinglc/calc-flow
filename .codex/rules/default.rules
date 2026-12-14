@@ -31,6 +31,21 @@ prefix_rule(
 )
 
 prefix_rule(
+    pattern = ["gh", "pr", ["review", "merge", "close"]],
+    decision = "prompt",
+    justification = "Submitting a review, merging, or closing a pull request changes GitHub state.",
+    match = [
+        "gh pr review 3 --approve --body-file review.md",
+        "gh pr merge 3 --squash",
+        "gh pr close 3",
+    ],
+    not_match = [
+        "gh pr view 3",
+        "gh pr diff 3",
+    ],
+)
+
+prefix_rule(
     pattern = ["uv", "sync"],
     decision = "prompt",
     justification = "Synchronizing dependencies can access the network and change the environment.",

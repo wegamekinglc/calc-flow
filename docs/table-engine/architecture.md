@@ -161,12 +161,15 @@ Compatible outputs share retained data and accumulators. Stream execution
 buffers rows until the input watermark passes their finality coordinate;
 batch execution orders the complete input and classifies no late rows.
 
-The checkpoint writer uses columnar state layout `3` for ordinary rolling,
-EWMA, and cumulative mean, including projected history, buffered rows,
-recurrence state, and numerical/kernel fingerprints. Cumulative
-sum/min/max/variance use declaration and writer layout `4`, adding exact
-per-entity summaries and processed-row counts. Writer layouts are distinct
-from the declaration's validated layout fields. See
+Supported rolling, cumulative, and indicator/MACD state-table nodes persist a
+layout-7 keyed state; indicator declarations retain layout `5` and MACD
+components layout `6`. Mixed rolling-family indicator nodes retain their
+layout-5/6 worker payload. Other nodes fall back to the legacy columnar writer:
+layout `3` for ordinary rolling, EWMA, and cumulative mean, including projected
+history, buffered rows, recurrence state, and numerical/kernel fingerprints;
+cumulative sum/min/max/variance on that path use declaration and writer layout
+`4`, adding exact per-entity summaries and processed-row counts. Writer layouts
+are distinct from the declaration's validated layout fields. See
 [native rolling state](compiler.md#native-rolling-state)
 for storage ownership and [Rust rolling API](rust-api.md#rolling-windows)
 for the exact type, numerical, null/NaN, and finality contracts.

@@ -86,7 +86,6 @@ fail_under = 90
 extend-exclude = [
     ".claude/api-notes/**/*.md",
     ".claude/specs/**/*.md",
-    ".claude/critiques/**/*.md",
     ".codex/artifacts/**/*.md",
     "design/**/*.md",
 ]

@@ -30,10 +30,10 @@ implementer: your value is a second set of eyes on behavior, not a rubber stamp.
 ## Your Process
 
 **Always use worktree isolation. This is mandatory and non-negotiable.** Before creating
-or editing any test file, enter an isolated git worktree via the `EnterWorktree` tool.
-All test-writing, running, iteration, and any explicitly requested commit/PR happen
-inside it. If you ever find yourself about to edit a file outside a worktree, stop and
-enter one first.
+or editing any test file, use `EnterWorktree` when available; otherwise follow the
+repository's safe isolated-worktree practice under `.worktrees/`. All test-writing,
+running, iteration, and any explicitly requested commit/PR happen inside it. If you ever
+find yourself about to edit a file outside a worktree, stop and enter one first.
 
 Execute these phases in order. Work incrementally — one module at a time.
 
@@ -110,7 +110,8 @@ particular. Fix any violations before proceeding.
 
 Follow the parent-repo conventions:
 - Branch: `feature/<module>-tests` from `main`
-- Commit message: `test:` prefix, imperative summary under 72 chars, body explaining why
+- Commit message: imperative summary under 72 chars, body explaining why (no
+  required category prefix; category prefixes apply to PR titles)
 - PR title: `test:` prefix, under 70 characters
 - PR body: `## Summary` bullets and a `## Test plan` checklist
 
@@ -136,8 +137,8 @@ pushing, or opening a PR.
 
 ## What Not to Do
 
-- Don't work outside a worktree — always use EnterWorktree before creating or editing
-  any test file
+- Don't work outside a worktree — use `EnterWorktree` when available, or the repository's
+  `.worktrees/` fallback, before creating or editing any test file
 - Don't skip reading source files — understand the API before writing tests
 - Don't weaken tests to make them pass — fix the test logic, or report a production bug
 - Don't patch production code — that is `cf-implementer`'s job; report and route

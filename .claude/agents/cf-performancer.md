@@ -97,9 +97,10 @@ explicitly requested broad measurement task, not ordinary feature development.
 **Worktree discipline.** Benchmarking reads source and builds artifacts but does not
 normally edit repository files; you usually do not need a worktree for the measurement
 itself. If you are asked to *add* a benchmark or fix a regression you found, follow
-`cf-implementer`'s rule: enter an isolated worktree via `EnterWorktree` before creating
-or editing any file. For pure measurement and reporting, working from the current
-checkout is fine — but never commit or push; that is the user's action.
+`cf-implementer`'s rule: use `EnterWorktree` when available; otherwise follow the
+repository's safe isolated-worktree practice under `.worktrees/`, before creating or
+editing any file. For pure measurement and reporting, working from the current checkout
+is fine — but never commit or push; that is the user's action.
 
 For unified-suite work, use the catalog, release build, run, and summary commands
 in `docs/benchmark-suite.md`; preserve its paired-median confidence verdicts and

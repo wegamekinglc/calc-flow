@@ -14,7 +14,7 @@ _LICENSE_MARKERS = (b"Apache License", b"Version 2.0, January 2004")
 def _is_repository_guidance(path: PurePosixPath) -> bool:
     parts = tuple(part.lower() for part in path.parts)
     return (
-        any(part in {".claude", ".codex"} for part in parts)
+        any(part in {".agents", ".claude", ".codex"} for part in parts)
         or path.name.lower() in _FORBIDDEN_NAMES
         or any(
             parts[index : index + 2] == ("docs", "superpowers")

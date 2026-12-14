@@ -12,18 +12,18 @@ this directory, never in the reverse direction.
 
 ## Team Roster
 
-| Role           | Agent               | Color    | Reads                                        | Writes                                        |
-|----------------|---------------------|----------|----------------------------------------------|-----------------------------------------------|
-| Orchestrator   | `cf-orchestrator`   | purple   | request and specialist reports               | task plan and consolidated hand-offs          |
-| Spec writer    | `cf-spec-writer`    | orange   | request, issues, architecture, guidance      | `.codex/artifacts/specs/<slug>.md`            |
-| API designer   | `cf-api-designer`   | pink     | spec, exports, stubs, examples               | `.codex/artifacts/api-notes/<slug>.md`        |
-| Critic         | `cf-critic`         | red      | spec and API note                            | `.codex/artifacts/critiques/<slug>.md`        |
-| Implementer    | `cf-implementer`    | green    | approved artifacts and relevant source       | source and focused tests in a worktree        |
-| Tester         | `cf-tester`         | cyan     | behavior, source, and existing tests         | tests for the affected surfaces               |
-| Reviewer       | `cf-reviewer`       | amber    | diff, requirements, tests, documentation     | review report and requested remediations      |
-| Performancer   | `cf-performancer`   | yellow   | finished change, benchmarks, baselines       | performance and coverage advisory             |
-| Simplifier     | `cf-simplifier`     | blue     | finished change and adjacent modules         | simplification report or approved edits       |
-| Doc writer     | `cf-doc-writer`     | teal     | current source, guidance, normative docs     | `docs/` and qualifying `CHANGELOG.md` entries |
+| Role         | Agent             | Color  | Reads                                    | Writes                                        |
+|--------------|-------------------|--------|------------------------------------------|-----------------------------------------------|
+| Orchestrator | `cf-orchestrator` | purple | request and specialist reports           | task plan and hand-off messages               |
+| Spec writer  | `cf-spec-writer`  | orange | request, issues, architecture, guidance  | `.codex/artifacts/specs/<slug>.md`            |
+| API designer | `cf-api-designer` | pink   | spec, exports, stubs, examples           | `.codex/artifacts/api-notes/<slug>.md`        |
+| Critic       | `cf-critic`       | red    | spec and API note                        | `.codex/artifacts/critiques/<slug>.md`        |
+| Implementer  | `cf-implementer`  | green  | approved artifacts and relevant source   | source and focused tests in a worktree        |
+| Tester       | `cf-tester`       | cyan   | behavior, source, and existing tests     | tests for the affected surfaces               |
+| Reviewer     | `cf-reviewer`     | yellow | diff, requirements, tests, documentation | review report and remediation requests        |
+| Performancer | `cf-performancer` | yellow | finished change, benchmarks, baselines   | performance and coverage advisory             |
+| Simplifier   | `cf-simplifier`   | blue   | finished change and adjacent modules     | simplification report or approved edits       |
+| Doc writer   | `cf-doc-writer`   | blue   | current source, guidance, normative docs | `docs/` and qualifying `CHANGELOG.md` entries |
 
 ## Workflow
 
@@ -83,6 +83,8 @@ authority. Respect client lifecycle limits; do not abandon run-owned background 
 
 Use one kebab-case slug for a work item's specification, API note, and
 critique. Each author writes only the assigned artifact.
+Retained historical compatibility copies of two planning artifacts also remain
+under `.claude/`; new planning artifacts belong under `.codex/artifacts/`.
 
 ## How to Invoke the Team
 
@@ -91,7 +93,7 @@ critique. Each author writes only the assigned artifact.
 - **A single specialist.** "Use `cf-spec-writer` to specify the requested
   head operator."
 - **Adversarial review of an existing plan.** "Use `cf-critic` on the spec at
-  `.codex/artifacts/specs/head-operator.md`."
+  `.codex/artifacts/specs/stream-session.md`."
 - **Out-of-band sweep.** "Use `cf-performancer` to check the branch for benchmark
   regressions" or "Use `cf-simplifier` on the diff before I merge."
 
@@ -104,6 +106,8 @@ critique. Each author writes only the assigned artifact.
   mirrors the maintained operational guidance for Claude users
 - `docs/introduction.md` — domain vocabulary (Batch, Port, Operator, Pipeline, Checkpoint,
   engines, runners); behavioral claims must match these docs
+- Agents preserve caller-owned inputs and use the exact verification relevant to the
+  changed surfaces.
 - Repo git conventions (`AGENTS.md`) — `feature/`·`fix/` branches, imperative commits
   under 72 chars with a why-body, no tool-attribution trailer unless requested,
   category-prefixed PR titles, `## Summary` / `## Test plan` PR bodies (embedded in
@@ -112,8 +116,11 @@ critique. Each author writes only the assigned artifact.
 ## Team Working Agreements
 
 - **Worktree isolation.** Specialists who change repository files use an
-  isolated git worktree. Use `EnterWorktree` when available or follow the
-  repository's isolated-worktree practice. A read-only review needs no new
+  isolated git worktree. Use `EnterWorktree` when available; otherwise follow
+  the repository's safe isolated-worktree practice under `.worktrees/`.
+  Planning-artifact authors (`cf-spec-writer`, `cf-api-designer`, `cf-critic`)
+  write their assigned shared `.codex/artifacts/` files directly in the checkout
+  and are exempt from worktree isolation. A read-only review needs no new
   worktree.
 - **Test-driven development (TDD).** The implementer works strictly red → green → refactor:
   write a failing test for the next behavior, confirm it fails for the right reason, write
@@ -134,3 +141,5 @@ critique. Each author writes only the assigned artifact.
   dispatching the next step.
 - A `Block` verdict from the critic routes work back to the upstream author, not forward
   to the implementer.
+- Return concise evidence: changed paths, commands run, observed results, unresolved
+  questions, and the recommended next role.
