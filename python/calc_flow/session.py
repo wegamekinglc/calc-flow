@@ -463,12 +463,15 @@ def _open_session(
         if not native_config["checkpointing"]:
             raise ValueError("options.checkpoint_directory requires checkpointing")
         checkpoints = ManagedCheckpointRuntime(directory)
-    plan, names, sinks, _ = _compile_stream(
+    plan, names, sinks, _, document = _compile_stream(
         _StreamRequest(
             program, {}, runtime, config, watermarks, datafusion=selected.datafusion
         )
     )
-    schemas = program.collect_schema(runtime)
+    from calc_flow.symbolic.lower.schema import infer_document_schemas
+    from calc_flow.symbolic.program import _selected_runtime
+
+    schemas = infer_document_schemas(document, _selected_runtime(runtime))
     physical: dict[str, str] = {}
     for name in dynamic:
         ports = names.get(name, ())
