@@ -505,6 +505,24 @@ def test_compute_preserves_batch_identity_metadata_and_sync_options(monkeypatch)
     assert batch.metadata["sequence"] == 7
 
 
+def test_compute_strips_arrow_metadata_while_preserving_batch_metadata(monkeypatch):
+    table = pa.table({"x": [1.0]}).replace_schema_metadata({"owner": "upstream"})
+    batch = cf.Batch.from_pyarrow(table, metadata={"tag": "v"})
+    captured = []
+    execute = cf.BatchExecutionPlan.execute
+
+    def record(self, inputs, *, options=None):
+        captured.append(inputs["input"])
+        return execute(self, inputs, options=options)
+
+    monkeypatch.setattr(cf.BatchExecutionPlan, "execute", record)
+    result = cf.compute(batch, lambda t: t.select(y=t["x"] + 1.0))
+    assert result.to_pydict() == {"y": [2.0]}
+    assert captured[0] is not batch
+    assert captured[0].metadata == {"tag": "v"}
+    assert captured[0].to_pyarrow().schema.metadata is None
+
+
 def test_compute_expired_deadline_uses_native_cancellation():
     from datetime import datetime, timedelta, timezone
 
