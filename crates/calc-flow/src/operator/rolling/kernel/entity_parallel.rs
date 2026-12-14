@@ -94,8 +94,8 @@ impl fmt::Debug for LocatedPanic {
 }
 
 #[derive(Debug)]
-pub(crate) enum NumericLaneOutcome {
-    Complete(NumericLaneResult),
+pub(crate) enum NumericLaneOutcome<T = NumericLaneResult> {
+    Complete(T),
     OrdinaryError(TaggedNumericError),
     Cancelled,
     Panicked(LocatedPanic),
@@ -104,8 +104,8 @@ pub(crate) enum NumericLaneOutcome {
 }
 
 #[derive(Debug)]
-pub(crate) struct NumericLaneExit {
-    pub outcome: NumericLaneOutcome,
+pub(crate) struct NumericLaneExit<T = NumericLaneResult> {
+    pub outcome: NumericLaneOutcome<T>,
     pub work: ActualNumericWork,
 }
 
@@ -337,7 +337,7 @@ impl ScratchPlan {
         let lane_headers = Self::lane_header_capacity(lanes)?;
         let merge_headers = Self::merge_header_capacity(outputs)?;
         let fixed_headers = NULL_FREE_MERGE_METADATA_BYTES
-            + size_of::<NumericResults>()
+            + size_of::<NumericResults<NumericLaneResult>>()
             + size_of::<LaneRoutes>()
             + size_of::<PreparedNumericInput>();
         controls
@@ -1997,13 +1997,13 @@ fn take_numeric_input(results: &mut [NumericLaneResult]) -> Result<PreparedNumer
     clippy::large_enum_variant,
     reason = "the two-lane case preserves its existing allocation-free merge metadata"
 )]
-enum NumericResults {
-    Two([NumericLaneResult; 2]),
-    Many(Vec<NumericLaneResult>),
+pub(super) enum NumericResults<T> {
+    Two([T; 2]),
+    Many(Vec<T>),
 }
 
-impl NumericResults {
-    fn as_mut_slice(&mut self) -> &mut [NumericLaneResult] {
+impl<T> NumericResults<T> {
+    pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
         match self {
             Self::Two(results) => results,
             Self::Many(results) => results,
@@ -2011,7 +2011,10 @@ impl NumericResults {
     }
 }
 
-fn take_numeric_results(exits: &mut [NumericLaneExit], run_id: &str) -> Result<NumericResults> {
+pub(super) fn take_numeric_results<T>(
+    exits: &mut [NumericLaneExit<T>],
+    run_id: &str,
+) -> Result<NumericResults<T>> {
     // Unlocated panics are task failures, never assigned the last active row.
     let selected = exits
         .iter()
@@ -2050,7 +2053,7 @@ fn take_numeric_results(exits: &mut [NumericLaneExit], run_id: &str) -> Result<N
             run_id: run_id.to_owned(),
         });
     }
-    let take = |exit: &mut NumericLaneExit| match mem::replace(
+    let take = |exit: &mut NumericLaneExit<T>| match mem::replace(
         &mut exit.outcome,
         NumericLaneOutcome::Consumed,
     ) {

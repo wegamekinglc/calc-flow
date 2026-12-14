@@ -24,10 +24,14 @@ impl RollingOperator {
             && self.compiled.kernel_plan.supports_typed_transition()
     }
 
-    pub(crate) fn prefers_owned_mean_difference_lanes(&self, job: &StreamJobContext) -> bool {
-        self.compiled.kernel_plan.is_shared_rows_mean_difference()
-            && job.morsel_owner().is_some()
-            && job.morsel_worker_count() >= 2
+    pub(crate) fn prefers_owned_numeric_lanes(&self, job: &StreamJobContext) -> bool {
+        let plan = &self.compiled.kernel_plan;
+        let eligible = plan.is_shared_rows_mean_difference()
+            || (plan
+                .supports_mean_lanes(self.input_ports[0].schema().expect("rolling input schema"))
+                && tokio::runtime::Handle::try_current()
+                    .is_ok_and(|runtime| runtime.metrics().num_workers() >= 2));
+        eligible && job.morsel_owner().is_some() && job.morsel_worker_count() >= 2
     }
 
     pub(crate) fn into_sync(self) -> SyncRollingOperator {

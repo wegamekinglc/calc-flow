@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
 
@@ -34,7 +34,13 @@ struct JobMorselInner {
     hooks: Mutex<MorselTestHooks>,
 }
 
+/// Exclusive numeric group ownership extends beyond individual ticket refunds.
+pub(crate) struct NumericReservation {
+    pub(crate) bytes: usize,
+}
+
 struct JobMorselState {
+    numeric: Weak<NumericReservation>,
     pool: Option<MorselPool>,
     abandoned: Vec<BoxFuture<'static, Vec<TaskFailure>>>,
     #[cfg(test)]
@@ -64,6 +70,7 @@ impl JobMorselOwner {
                     inline_rows: 0,
                 },
                 state: Mutex::new(JobMorselState {
+                    numeric: Weak::new(),
                     pool: None,
                     abandoned: Vec::new(),
                     #[cfg(test)]
@@ -121,11 +128,29 @@ impl JobMorselOwner {
         rows <= self.inner.config.max_rows && bytes <= self.inner.config.max_bytes
     }
 
+    pub(crate) fn reserve_numeric(
+        &self,
+        rows: usize,
+        bytes: usize,
+    ) -> Option<Arc<NumericReservation>> {
+        if !self.admits(rows, bytes) {
+            return None;
+        }
+        let mut state = lock(&self.inner.state);
+        if state.closed || state.numeric.strong_count() != 0 {
+            return None;
+        }
+        let reservation = Arc::new(NumericReservation { bytes });
+        state.numeric = Arc::downgrade(&reservation);
+        Some(reservation)
+    }
+
     pub(crate) fn retain_abandoned<T, F>(
         &self,
         tickets: Vec<MorselTicket<T>>,
         task_id: TaskId,
         task_name: String,
+        reservation: Option<Arc<NumericReservation>>,
         classify: F,
     ) where
         T: Send + 'static,
@@ -146,6 +171,7 @@ impl JobMorselOwner {
                     });
                 }
             }
+            drop(reservation);
             failures
         };
         lock(&self.inner.state).abandoned.push(Box::pin(abandoned));
@@ -290,6 +316,7 @@ impl<T: Send + 'static> Drop for CancelOnDrop<T> {
                 vec![ticket],
                 task,
                 std::mem::take(&mut self.task_name),
+                None,
                 |result| match result {
                     Ok(Ok(_) | Err(CalcFlowError::Cancelled { .. }))
                     | Err(CalcFlowError::Cancelled { .. }) => None,

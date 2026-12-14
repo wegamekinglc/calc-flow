@@ -18,7 +18,7 @@ use crate::{CalcFlowError, Result};
 mod job;
 #[cfg(test)]
 pub(crate) use job::MorselTestHooks;
-pub(crate) use job::{JobMorselOwner, ManagedMorsel, execute_managed};
+pub(crate) use job::{JobMorselOwner, ManagedMorsel, NumericReservation, execute_managed};
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
