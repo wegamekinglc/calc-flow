@@ -1065,6 +1065,35 @@ queue capacity and all cursors. Lane scheduling includes the length of each
 logical window. Checkpoint-enabled and restored plans use their existing
 durable history and state layout.
 
+### Periodic rolling means
+
+A checkpoint-enabled runner can use its managed CPU pool for one Float64
+Rows mean on a StateTable. The finalized input must form complete repetitions
+of a cycle of distinct, non-null Utf8 keys in a single partition column. The
+router verifies both string bytes and offsets for the whole batch. A cycle
+contains at most 128 keys. Each key must have at least 64 times as many input
+rows as retained window slots to bound the cost of copying ring pages and undo
+records.
+
+The runner selects four lanes when at least four Tokio workers and four job
+CPU workers are available, the batch has at least 524,288 rows, and the cycle
+divides evenly into four parts. Otherwise it can select two lanes with two
+workers of each kind, at least 262,144 rows, and an even cycle length. A busy
+numeric group, insufficient scratch allowance, incomplete cycle or unsupported
+shape leaves the update on the serial path. Synchronous sessions retain their
+caller-thread execution.
+
+The first cycle runs on the operator to make touched pages writable and record
+transaction metadata. Each CPU lane receives private copies of the pages for
+its keys and processes subsequent cycles in arrival order. The operator
+interleaves values and validity bits in input order and installs the resulting
+pages and undo records only after every lane succeeds. Dropping the callback
+rolls back the first cycle. Delivery and checkpoint formats are unchanged.
+The first cycle counts toward `numeric_rows`. Only worker transitions count
+toward `numeric_parallel_rows`.
+
+### General entity scheduling
+
 Ordered typed plans can assign whole entities to owned CPU lanes when every
 group supports the same independent owned transition and every output is
 Float64. This includes Rows, Duration and mixed windows, multiple groups and
