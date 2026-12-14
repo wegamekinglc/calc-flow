@@ -82,6 +82,7 @@ thread_local! {
     pub(super) static GENERIC_F64_BUILDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSTALLATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTITY_SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_ORDER_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_ENTITY_KEY_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DENSE_ENTITY_ROUTE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -550,6 +551,8 @@ impl<'a> DirectOrderColumns<'a> {
     }
 
     fn compare(&self, left: usize, right: usize) -> Ordering {
+        #[cfg(test)]
+        DIRECT_ORDER_COMPARISONS.set(DIRECT_ORDER_COMPARISONS.get() + 1);
         self.times[left]
             .cmp(&self.times[right])
             .then_with(|| {
@@ -6510,6 +6513,49 @@ mod tests {
             .ordered_stream_bounds(input, "r", None)
             .map_err(|error| error.to_string());
         assert_eq!(actual, encoded_order_bounds(plan, input), "{input:?}");
+    }
+
+    #[test]
+    fn periodic_stream_order_skips_per_row_comparisons_on_sliced_input() {
+        let keys = ["", "a", "ab", "é"];
+        let rows = (0..4_104)
+            .map(|i| (i64::try_from(i / 4).unwrap(), Some(keys[i % 4]), 0))
+            .collect::<Vec<_>>();
+        let input = order_rows(&rows).slice(4, 4_097);
+        let plan = stream_order_plan();
+        DIRECT_ORDER_COMPARISONS.set(0);
+        assert_order_parity(&plan, &input);
+        assert!(
+            DIRECT_ORDER_COMPARISONS.get() <= keys.len(),
+            "scalar comparisons = {}",
+            DIRECT_ORDER_COMPARISONS.get()
+        );
+    }
+
+    #[test]
+    fn periodic_stream_order_preserves_first_violation_and_ties() {
+        let plan = stream_order_plan();
+        let keys = ["a", "bb", "ccc", "dddd"];
+        let rows = (0..2_049)
+            .map(|i| (i64::try_from(i / 4).unwrap(), Some(keys[i % 4]), 0))
+            .collect::<Vec<_>>();
+        for (index, replacement) in [
+            (2_048, (511, Some("a"), 0)),    // no time advance at the wrap
+            (2_047, (510, Some("dddd"), 0)), // descending inside a tick
+            (2_047, (511, Some("ccc"), 0)),  // duplicate identity
+            (2_047, (511, Some("ccc"), 1)),  // sequence breaks the tie
+            (2_047, (511, Some("aaaa"), 1)), // changed bytes, same length
+        ] {
+            let mut changed = rows.clone();
+            changed[index] = replacement;
+            assert_order_parity(&plan, &order_rows(&changed));
+        }
+
+        // Identical concatenated bytes can hide a changed key boundary.
+        let mut changed = rows;
+        changed[2_046].1 = Some("cccdddd");
+        changed[2_047].1 = Some("");
+        assert_order_parity(&plan, &order_rows(&changed));
     }
 
     #[test]
