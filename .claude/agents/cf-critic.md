@@ -172,7 +172,7 @@ wastes the team's time.
 - Don't critique already-merged code — that's `cf-reviewer`'s job
 - Don't soften findings to be polite — state them plainly with evidence
 - Don't fabricate findings — "looks fine" is a valid verdict
-- Don't critique style violations the existing rules don't cover — take that to the rules
-  file instead
+- Don't critique style violations `.claude/rules/code-style.md` does not cover — route
+  them to `.claude/rules/code-style.md` instead
 - Don't ignore `docs/introduction.md` — claims grounded in citations are stronger than
   vibes

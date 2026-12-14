@@ -575,9 +575,11 @@ publication remains available to restore.
 
 Generated watermark state is restored with explicit units. Ordered inputs keep
 the largest raw event time in its declared Arrow unit; the generator separately
-keeps the observed maximum and last emitted watermark as actual microseconds.
-This preserves seconds, milliseconds, microseconds and nanoseconds, including
+persists its observed maximum and last emitted watermark as actual microseconds.
+Seconds, milliseconds, microseconds and nanoseconds remain supported, including
 negative values and empty or non-advancing pushes, across repeated checkpoints.
+The observed maximum therefore returns at microsecond precision, which bounds a
+nanosecond `max_out_of_orderness` supplied through the Rust API.
 
 `config.edge_budget` bounds each input and internal message. The caller's
 thread drains the session's queues without queue backpressure. A call can

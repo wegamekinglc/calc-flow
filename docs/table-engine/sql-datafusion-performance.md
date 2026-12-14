@@ -347,6 +347,10 @@ Rollback in this order:
 3. Set `collect_diagnostics=false` only to remove observational overhead; this
    does not change query results or physical planning.
 
-Cross-run DataFusion session or plan caching and partition-preserving DAG
-envelopes are not enabled. Python's symbolic runtime compile cache is a
-separate mechanism; see [symbolic compiler design](../symbolic-design.md#compile-cache-and-inspection).
+DataFusion query templates are private to one compiled plan and are not shared
+across plans; each convenience `compute` or `collect` call still compiles a
+fresh plan. Partition-preserving DAG envelopes are not enabled. Python's
+symbolic runtime compile cache is a separate mechanism; see
+[symbolic compiler design](../symbolic-design.md#compile-cache-and-inspection)
+and [the Python API](python-api.md#reusable-programs-and-collection) for template
+eligibility.

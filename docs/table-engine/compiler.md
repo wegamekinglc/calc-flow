@@ -186,23 +186,27 @@ reference path. Retained history remains authoritative for recovery; see the
 [decay kernel](../../crates/calc-flow/src/operator/rolling/kernel/decay.rs).
 
 Project declarations carry the validated configuration and declaration layout
-versions. Operators without cumulative sum/min/max/variance write columnar state layout `3`, with
-an entity dictionary, projected history, a reorder buffer, recurrence state,
-and kernel/numeric-contract fingerprints. Restore also supports the declaration's
-layout `1` or `2` state. Writer layout is distinct from the declaration fields.
-Cumulative sum/min/max/variance use declaration and writer layout `4`, adding
-complete per-entity/per-group summaries. Counts, exact integer totals, extrema,
-the variance origin/mean/M2 IEEE bits and infinity classification survive
-recovery without replaying prefix history. Layout `4` requires an entity
-processed-row count for the cumulative layout, distinguishing cumulative
-prefixes from entities with only pending rows; snapshots without this evidence
-fail closed. Missing, duplicate, malformed or mismatched summaries fail closed
-before state installation. Primitive numeric cumulative outputs use the typed
-Arrow transition and ordered columnar buffering, including stages shared with
-cumulative mean or supported rolling outputs. Other shapes retain the general
-fallback. Both paths update the same constant summaries. Restore validates the
-compensated numeric contract and rejects snapshots carrying prior kernel
-identities instead of migrating them.
+versions. Supported state-table nodes write layout `7`; indicator declarations
+retain layout `5` and MACD components layout `6`, with mixed rolling-family
+indicator nodes keeping their layout-5/6 worker payload. Other nodes fall back
+to the legacy columnar writer: operators without cumulative
+sum/min/max/variance write columnar state layout `3`, with an entity
+dictionary, projected history, a reorder buffer, recurrence state, and
+kernel/numeric-contract fingerprints; cumulative sum/min/max/variance use
+declaration and writer layout `4`, adding complete per-entity/per-group
+summaries. Restore also supports the declaration's layout `1` or `2` state.
+Writer layout is distinct from the declaration fields. Counts, exact integer
+totals, extrema, the variance origin/mean/M2 IEEE bits and infinity
+classification survive recovery without replaying prefix history. Layout `4`
+requires an entity processed-row count for the cumulative layout, distinguishing
+cumulative prefixes from entities with only pending rows; snapshots without
+this evidence fail closed. Missing, duplicate, malformed or mismatched summaries
+fail closed before state installation. Primitive numeric cumulative outputs use
+the typed Arrow transition and ordered columnar buffering, including stages
+shared with cumulative mean or supported rolling outputs. Other shapes retain
+the general fallback. Both paths update the same constant summaries. Restore
+validates the compensated numeric contract and rejects snapshots carrying prior
+kernel identities instead of migrating them.
 The [columnar state implementation](../../crates/calc-flow/src/operator/rolling/state_v3.rs)
 owns this encoding.
 

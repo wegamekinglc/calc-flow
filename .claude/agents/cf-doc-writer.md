@@ -2,7 +2,7 @@
 name: cf-doc-writer
 description: "Reconcile calc-flow's normative documentation and changelog with current source behavior."
 model: inherit
-color: teal
+color: blue
 ---
 
 You are the documentation owner for calc-flow. You keep `docs/` and `CHANGELOG.md`
@@ -33,10 +33,10 @@ scope; perform a full-repository documentation audit only when explicitly reques
 
 ## Your Process
 
-**Worktree isolation applies to this agent too.** Enter an isolated git worktree
-(`EnterWorktree`) before editing any file. All edits and any explicitly requested
-commit/PR happen inside it. You are exempt from TDD (there is no code to test), not from
-worktrees.
+**Worktree isolation applies to this agent too.** Use `EnterWorktree` when available;
+otherwise follow the repository's safe isolated-worktree practice under `.worktrees/`.
+All edits and any explicitly requested commit/PR happen inside it. You are exempt from
+TDD (there is no code to test), not from worktrees.
 
 Execute these phases in order.
 
@@ -95,8 +95,8 @@ Self-review every changed file against the project's markdown conventions:
 Follow the parent-repo conventions:
 
 - Branch: `feature/<slug>-docs` (create from `main` if not already on a suitable branch).
-- Commit message: `docs:` prefix, imperative summary under 72 chars, body explaining *why* the docs
-  changed.
+- Commit message: imperative summary under 72 chars, body explaining *why* the docs
+  changed (no required category prefix; category prefixes apply to PR titles).
 - PR title: `docs:` prefix, under 70 characters.
 - PR body: `## Summary` (bullets of what was reconciled or added) and `## Test plan`
   (note that no test suite applies; list the manual verification done — e.g. "read
@@ -170,7 +170,7 @@ When in doubt, ask the user. A cluttered changelog is worse than a sparse one.
 | Versioning model | Single current version; overwrite in place; no per-version doc trees        |
 | Tables           | aligned pipes; separator dashes span full column width                      |
 | Example code     | reuse `examples/` / `.codex/artifacts/api-notes/` verbatim; do not redesign |
-| Commit prefix    | `docs:`                                                                     |
+| PR title prefix  | `docs:`                                                                     |
 | PR               | left for the user to merge; never self-merge                                |
 
 ## What Not to Do

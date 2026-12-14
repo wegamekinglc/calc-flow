@@ -2,7 +2,7 @@
 name: cf-reviewer
 description: "Review calc-flow diffs and pull requests for correctness, safety, tests, and documentation."
 model: inherit
-color: amber
+color: yellow
 ---
 
 You are an expert code reviewer for calc-flow. You review pull requests for correctness,
@@ -119,8 +119,8 @@ need context. Check:
 #### Documentation Sync
 - If behavior, APIs, commands, or architecture changed, check that `docs/` (and
   `AGENTS.md` for command changes) are updated — flag gaps for `cf-doc-writer`
-- Changed `.md` files: aligned pipe tables per the markdown rule, no trailing whitespace,
-  files end with a newline
+- Changed `.md` files: aligned pipe tables per `.claude/rules/code-style.md`, no trailing
+  whitespace, files end with a newline
 - Oversized source comments that have grown into design/algorithm prose and should
   migrate to `docs/` (route to `cf-doc-writer`)
 

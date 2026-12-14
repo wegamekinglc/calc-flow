@@ -106,7 +106,8 @@ particular. Fix any violations before proceeding.
 
 Follow the parent-repo conventions:
 - Branch: `feature/<module>-tests` from `main`
-- Commit message: `test:` prefix, imperative summary under 72 chars, body explaining why
+- Commit message: imperative summary under 72 chars, body explaining why (no
+  required category prefix; category prefixes apply to PR titles)
 - PR title: `test:` prefix, under 70 characters
 - PR body: `## Summary` bullets and a `## Test plan` checklist
 

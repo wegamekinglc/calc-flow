@@ -15,3 +15,7 @@ Use its workflow for implementation and independent review. Implementers can
 synchronize small documentation changes. Route dedicated documentation work
 to `cf-doc-writer` before final review. Synchronize team changes from the
 canonical `.codex/agents/` definitions to their `.claude/agents/` mirrors.
+
+The retained `.claude/api-notes/` and `.claude/specs/` files are byte-identical
+compatibility mirrors of their `.codex/artifacts/` counterparts; new planning
+artifacts belong under `.codex/artifacts/`.

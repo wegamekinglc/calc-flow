@@ -98,9 +98,11 @@ one native calculation; `pipe` calls this function during declaration.
 The source schema must match the transport's Arrow field order, types, and
 nullability. File and Kafka examples pass a fixed codec schema. PostgreSQL,
 MySQL, and ClickHouse declarations match the prepared non-null database
-columns. HTTP and WebSocket infer JSON fields in name order, so their
-`table_input` schemas use `id`, `price`, `quantity`; these transports do not
-accept a codec-schema override.
+columns. HTTP and WebSocket infer JSON fields in name order by default, so
+their `table_input` schemas use `id`, `price`, `quantity`. WebSocket does not
+accept a codec-schema override. HTTP can decode the declared schema when
+`fixed_json_schema` is enabled; see
+[HTTP Fixed-schema NDJSON](http.md#fixed-schema-ndjson).
 
 Connector configuration and secret references stay data-only. The numbered
 examples add transport settings and a checkpoint root in `build_project`

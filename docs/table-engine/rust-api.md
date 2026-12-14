@@ -513,11 +513,13 @@ envelope under `error`, dropping each late row and recording metrics under
 `drop`, or routing it to `late` under `side_output`. See the
 [late-row policy contract](#late-row-policy-contract) for diagnostic routing
 and recovery. Duplicate row identities are rejected. Rolling
-stream state checkpoints at the aligned epoch cut using columnar writer
-layout `3`, or layout `4` when cumulative sum/min/max/variance are present.
-It stores projected history, buffered rows, recurrence state, and any
-cumulative summaries and processed-row counts;
-restore validates the schema and fingerprints before rebuilding the kernel.
+stream state checkpoints at the aligned epoch cut using the selected writer
+layout: layout `7` for supported state-table nodes, layout `5` or `6` for
+indicator/MACD nodes that retain the worker path, and legacy columnar layouts
+`3` or `4` for other nodes. Legacy columnar state stores projected history,
+buffered rows, recurrence state, and any cumulative summaries and processed-row
+counts; restore validates the schema and fingerprints before rebuilding the
+kernel.
 See [symbolic compiler design](compiler.md#native-rolling-state) for
 the distinction between declaration versions and checkpoint writer layout.
 Rows groups rebuild every `max(window_size, 64)` finalized entity positions.

@@ -204,8 +204,8 @@ the team's time.
   the change
 - Don't flag duplication inside generated code (build outputs under `target/`) — flag
   hand-written code that duplicates it instead
-- Don't cite style violations the existing rules don't cover — take that to the rules
-  file instead
+- Don't cite style violations `$code-style` does not cover — route them to
+  `$code-style` instead
 '''
 
 [[skills.config]]

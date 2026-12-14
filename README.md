@@ -206,30 +206,11 @@ serialization, and reloading a graph. Historical changes are recorded in
 ## Development
 
 Large Cargo and Maturin outputs should use the repository `target/` tree.
-The complete CI/full-verification command reference is below. Local changes use
-the smallest affected checks under [AGENTS.md Verification](AGENTS.md#verification);
-full regression and Rust 90% coverage belong to
-CI; routine benchmark measurements run on their own schedule:
-
-```bash
-uv sync --extra dev
-cargo fmt --all --check
-cargo clippy --workspace --lib --bins --tests --examples --all-features -- -D warnings
-uv run python scripts/run_rust_tests.py
-CALC_FLOW_CONNECTOR_CONTAINERS=1 \
-  CALC_FLOW_KAFKA_BOOTSTRAP=localhost:9092 \
-  CALC_FLOW_PG_TEST_URL=postgresql://postgres:postgres@localhost:5432/postgres \
-  CALC_FLOW_MYSQL_TEST_URL="${CALC_FLOW_MYSQL_TEST_URL:?set the MySQL test URL}" \
-  CH_TEST_URL=http://localhost:8123 \
-  uv run python scripts/run_rust_coverage.py
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
-
-uv run maturin develop
-JAX_PLATFORMS=cpu uv run pytest python/tests -q
-JAX_PLATFORMS=cpu uv run --no-sync python scripts/run_examples.py
-uv run ruff check .
-uv run ruff format --check .
-```
+The complete CI and full-verification command reference is maintained in
+[AGENTS.md Commands](AGENTS.md#commands). Local changes use the smallest
+affected checks under [AGENTS.md Verification](AGENTS.md#verification);
+full regression and Rust 90% coverage belong to CI; routine benchmark
+measurements run on their own schedule.
 
 Regular CI runs `cargo audit`, `cargo deny --locked check`, core package
 inspectors, and isolated wheel smoke tests. The Python release workflow builds,

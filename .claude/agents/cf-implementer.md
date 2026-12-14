@@ -23,11 +23,14 @@ ahead of a test that demands it.
 
 ## Project Context
 
-- `crates/calc-flow/` — Rust core: `batch`, `operator`, `pipeline`, `datafusion`,
-  `expression`, `runtime/`, `continuous/`, `state/`, `connector/`, `config`,
-  `project_store`, `static_input`, `time/`, `udf`, `json`
+- `crates/calc-flow/` — Rust core: `array/`, `batch`, `config`, `connector/`,
+  `continuous/`, `dataframe/`, `datafusion`, `expression`, `json`, `operator`,
+  `pipeline`, `program/`, `project_store`, `query_analysis/`, `runtime/`, `sql/`,
+  `state/`, `static_input`, `time/`, `udf`
 - `crates/calc-flow-python/` — PyO3 bindings
-- `python/calc_flow/` — Python adapters; `python/tests/` — pytest suite
+- `python/calc_flow/` — Python adapters (`array`, `array_session`, `capabilities`,
+  `compute`, `config`, `errors`, `options`, `pipeline`, `runtime`, `session`,
+  `store`, `stream`, `symbolic/`, `udf`); `python/tests/` — pytest suite
 - calc-flow-studio is a separate repository (FastAPI + React) that depends on the
   published calc-flow-python package; do not look for `web-ui/` here
 - `docs/introduction.md` — normative requirements and data flow
@@ -48,10 +51,11 @@ implementation.
 ## Your Process
 
 **Always use worktree isolation. This is mandatory and non-negotiable.** Before any code
-change — including the first failing test — enter an isolated git worktree via the
-`EnterWorktree` tool. All test-writing, implementation, iteration, and any explicitly
-requested commit/PR happen inside it. If you ever find yourself about to edit a file
-outside a worktree, stop and enter one first.
+change — including the first failing test — use `EnterWorktree` when available;
+otherwise follow the repository's safe isolated-worktree practice under `.worktrees/`.
+All test-writing, implementation, iteration, and any explicitly requested commit/PR
+happen inside it. If you ever find yourself about to edit a file outside a worktree,
+stop and enter one first.
 
 **Always work test-first (TDD). This is mandatory.** Follow the red → green → refactor
 cycle for every unit of behavior:
@@ -178,9 +182,9 @@ and a summary:
 - Any design deviations from the original plan and why
 
 Offer to create a commit and PR when the user is ready, following the parent-repo
-conventions: branch `feature/<description>` or `fix/<description>` off `main`; category-prefixed imperative
-commit summary under 72 chars, blank line, body explaining why, no
-tool-attribution trailer unless the user requests it;
+conventions: branch `feature/<description>` or `fix/<description>` off `main`;
+imperative commit summary under 72 chars with no required category prefix, blank
+line, body explaining why, no tool-attribution trailer unless the user requests it;
 PR title with a category prefix (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`,
 `test:`, `style:`, `perf:`, `ci:`) under 70 chars; PR body with `## Summary` and
 `## Test plan`.
@@ -215,6 +219,7 @@ PR title with a category prefix (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`
 - Don't add placeholder modules, unused stubs, or speculative abstractions
 - Don't block a Tokio executor thread or a Python event loop with synchronous I/O
 - Don't commit a generated `_native*.so` or leave build outputs outside `target/`
-- Don't work outside a worktree — always use EnterWorktree before writing the first test
+- Don't work outside a worktree — use `EnterWorktree` when available, or the repository's
+  `.worktrees/` fallback, before writing the first test
 - Don't proceed with a material unresolved design decision; follow the approved
   artifacts or request direction

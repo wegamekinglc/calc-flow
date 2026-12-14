@@ -15,13 +15,13 @@ changes from this directory to those mirrors, never in the reverse direction.
 
 | Role         | Agent             | Reads                                    | Writes                                        |
 |--------------|-------------------|------------------------------------------|-----------------------------------------------|
-| Orchestrator | `cf-orchestrator` | request and specialist reports           | task plan and consolidated hand-offs          |
+| Orchestrator | `cf-orchestrator` | request and specialist reports           | task plan and hand-off messages               |
 | Spec writer  | `cf-spec-writer`  | request, issues, architecture, guidance  | `.codex/artifacts/specs/<slug>.md`            |
 | API designer | `cf-api-designer` | spec, exports, stubs, examples           | `.codex/artifacts/api-notes/<slug>.md`        |
 | Critic       | `cf-critic`       | spec and API note                        | `.codex/artifacts/critiques/<slug>.md`        |
 | Implementer  | `cf-implementer`  | approved artifacts and relevant source   | source and focused tests in a worktree        |
 | Tester       | `cf-tester`       | behavior, source, and existing tests     | tests for the affected surfaces               |
-| Reviewer     | `cf-reviewer`     | diff, requirements, tests, documentation | review report and requested remediations      |
+| Reviewer     | `cf-reviewer`     | diff, requirements, tests, documentation | review report and remediation requests        |
 | Performancer | `cf-performancer` | finished change, benchmarks, baselines   | performance and coverage advisory             |
 | Simplifier   | `cf-simplifier`   | finished change and adjacent modules     | simplification report or approved edits       |
 | Doc writer   | `cf-doc-writer`   | current source, guidance, normative docs | `docs/` and qualifying `CHANGELOG.md` entries |
@@ -89,7 +89,7 @@ critique.
 - Direct specialist: “Use `cf-spec-writer` to specify the requested head
   operator.”
 - Adversarial review: “Use `cf-critic` on
-  `.codex/artifacts/specs/head-operator.md`.”
+  `.codex/artifacts/specs/stream-session.md`.”
 - Out-of-band sweep: “Use `cf-performancer` to check this branch for
   regressions” or “Use `cf-simplifier` to review the finished diff.”
 
@@ -107,8 +107,11 @@ critique.
 
 - File-changing specialists use `superpowers:using-git-worktrees` when
   available and otherwise follow the repository's safe isolated-worktree
-  practice. That worktree skill is an optional external installation; this
-  repository vendors only its own project-specific skills.
+  practice. Planning-artifact authors (`cf-spec-writer`, `cf-api-designer`, and
+  `cf-critic`) write their assigned shared `.codex/artifacts/` files directly in
+  the checkout and are exempt from worktree isolation. That worktree skill is an
+  optional external installation; this repository vendors only its own
+  project-specific skills.
 - Behavior changes proceed red, green, refactor: observe the focused test fail
   for the expected reason before implementation.
 - Planning agents write only their assigned artifact. One agent owns an

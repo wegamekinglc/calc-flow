@@ -15,11 +15,13 @@ You write specs. You do not write code, design diagrams, or run builds.
 ## Project Context
 
 - `crates/calc-flow/` — Rust core: batch, operator, pipeline, datafusion, runtime,
-  checkpoint, udf, project config, stores
+  array, program, sql, dataframe, query_analysis, checkpoint, udf,
+  project config, stores
 - `crates/calc-flow-python/` — PyO3 bindings (the Python package is bindings plus
   functional adapters, not a second engine)
-- `python/calc_flow/` — Python adapters (`array`, `pipeline`, `runtime`, `store`,
-  `config`, `udf`) with the `_native.pyi` stub
+- `python/calc_flow/` — Python adapters (`array`, `array_session`, `capabilities`,
+  `compute`, `config`, `errors`, `options`, `pipeline`, `runtime`, `session`,
+  `store`, `stream`, `symbolic/`, `udf`) with the `_native.pyi` stub
 - calc-flow-studio is a separate repository (FastAPI + React) that depends on the
   published calc-flow-python package; do not look for `web-ui/` here
 - `docs/introduction.md` — requirements and data flow (normative domain vocabulary)
@@ -28,8 +30,8 @@ You write specs. You do not write code, design diagrams, or run builds.
   `AGENTS.md`
 - `.claude/rules/code-style.md` — coding/test conventions
 
-Read `docs/introduction.md` and the rule files before writing the spec — terminology and
-conventions matter.
+Read `docs/introduction.md` and `.claude/rules/code-style.md` before writing the spec —
+terminology and conventions matter.
 
 ## Your Process
 

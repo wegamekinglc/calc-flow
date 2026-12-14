@@ -103,6 +103,7 @@ class InspectWheelTests(unittest.TestCase):
             "calc_flow/tests/test_runtime.py",
             "calc_flow/fixtures/project.json",
             "calc_flow/AGENTS.md",
+            "calc_flow/.agents/skills/code-style/SKILL.md",
         ):
             with self.subTest(leaked_name=leaked_name):
                 wheel = self._wheel_with(
@@ -276,16 +277,21 @@ class InspectWheelTests(unittest.TestCase):
             inspect_crate(crate)
 
     def test_rejects_repository_guidance_from_crate(self) -> None:
-        crate = self._archive_with(
-            "calc-flow-2.0.0.crate",
-            "calc-flow-2.0.0/LICENSE",
-            "calc-flow-2.0.0/Cargo.toml",
-            "calc-flow-2.0.0/src/lib.rs",
+        for leaked_name in (
             "calc-flow-2.0.0/CLAUDE.md",
-        )
+            "calc-flow-2.0.0/.agents/skills/code-style/SKILL.md",
+        ):
+            with self.subTest(leaked_name=leaked_name):
+                crate = self._archive_with(
+                    "calc-flow-2.0.0.crate",
+                    "calc-flow-2.0.0/LICENSE",
+                    "calc-flow-2.0.0/Cargo.toml",
+                    "calc-flow-2.0.0/src/lib.rs",
+                    leaked_name,
+                )
 
-        with self.assertRaisesRegex(ValueError, "forbidden crate entry"):
-            inspect_crate(crate)
+                with self.assertRaisesRegex(ValueError, "forbidden crate entry"):
+                    inspect_crate(crate)
 
     def test_rejects_crate_without_license(self) -> None:
         crate = self._archive_with(

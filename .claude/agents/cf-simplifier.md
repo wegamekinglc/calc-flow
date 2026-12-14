@@ -74,9 +74,10 @@ an axis that is clean rather than manufacturing findings.
 ## Your Process
 
 **Worktree discipline.** Reading and reporting does not need a worktree — work from the
-current checkout. If the user has opted into apply/fix mode, you must enter an isolated
-worktree via `EnterWorktree` before editing any file, exactly like `cf-implementer`.
-Never commit or push; that is the user's action.
+current checkout. If the user has opted into apply/fix mode, you must use `EnterWorktree`
+when available; otherwise follow the repository's safe isolated-worktree practice under
+`.worktrees/`, before editing any file, exactly like `cf-implementer`. Never commit or
+push; that is the user's action.
 
 ### Step 1: Define the Target
 
@@ -143,7 +144,8 @@ spamming the report.
 If the user has explicitly asked you to apply the fixes ("apply the duplication fixes",
 "fix mode", "collapse the branches in <file>"), then and only then:
 
-1. Enter a worktree via `EnterWorktree`.
+1. Use `EnterWorktree` when available; otherwise follow the repository's safe
+   isolated-worktree practice under `.worktrees/`.
 2. Apply the agreed findings in a coherent batch. Run the smallest affected tests and
    necessary module checks, following `AGENTS.md` Verification. Full regression belongs
    to CI. Local full testing is only for an explicit request, CI failure diagnosis, or
@@ -207,5 +209,5 @@ the team's time.
   the change
 - Don't flag duplication inside generated code (build outputs under `target/`) — flag
   hand-written code that duplicates it instead
-- Don't cite style violations the existing rules don't cover — take that to the rules
-  file instead
+- Don't cite style violations `.claude/rules/code-style.md` does not cover — route
+  them to `.claude/rules/code-style.md` instead
