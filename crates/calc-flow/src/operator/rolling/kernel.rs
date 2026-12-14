@@ -6575,6 +6575,15 @@ mod tests {
             assert_order_parity(&plan, &order_rows(&changed));
         }
 
+        // Byte and offset repetition alone cannot prove order within a cycle.
+        for key in ["aa", "bb"] {
+            let mut repeated = rows.clone();
+            for row in repeated.iter_mut().skip(2).step_by(4) {
+                row.1 = Some(key);
+            }
+            assert_order_parity(&plan, &order_rows(&repeated));
+        }
+
         // Identical concatenated bytes can hide a changed key boundary.
         let mut changed = rows;
         changed[2_046].1 = Some("cccdddd");
