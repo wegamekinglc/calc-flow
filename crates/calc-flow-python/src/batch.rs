@@ -350,13 +350,20 @@ impl PyBatch {
         metadata: Option<&Bound<'_, PyAny>>,
         active_entities: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let (mut batches, schema) = arrow_compat::import_table(table)?;
-        if batches.is_empty() {
-            batches.push(RecordBatch::new_empty(schema));
+        table_batch_from_pyarrow(table, || {
+            metadata_from_python_with_active_entities(py, metadata, active_entities)
+        })
+    }
+
+    fn _replace_table(&self, table: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let inner = self.clone_inner()?;
+        if inner.table_payload().is_err() {
+            return Err(PyTypeError::new_err(
+                "only table batches can replace their PyArrow table",
+            ));
         }
-        let metadata = metadata_from_python_with_active_entities(py, metadata, active_entities)?;
-        let inner = calc_flow::Batch::table(batches, metadata).map_err(crate::error::to_py_err)?;
-        Ok(Self::from_inner(inner))
+        let metadata = inner.metadata().clone();
+        table_batch_from_pyarrow(table, || Ok(metadata))
     }
 
     #[staticmethod]
@@ -511,6 +518,19 @@ impl PyBatch {
         let inner = self.inner.write().take();
         drop(inner);
     }
+}
+
+fn table_batch_from_pyarrow(
+    table: &Bound<'_, PyAny>,
+    metadata: impl FnOnce() -> PyResult<calc_flow::BatchMetadata>,
+) -> PyResult<PyBatch> {
+    let (mut batches, schema) = arrow_compat::import_table(table)?;
+    if batches.is_empty() {
+        batches.push(RecordBatch::new_empty(schema));
+    }
+    let metadata = metadata()?;
+    let inner = calc_flow::Batch::table(batches, metadata).map_err(crate::error::to_py_err)?;
+    Ok(PyBatch::from_inner(inner))
 }
 
 fn prepare_python_array(
@@ -893,6 +913,31 @@ mod tests {
             let inner = replaced.clone_inner().unwrap();
             assert_eq!(inner.metadata(), &metadata);
             assert_eq!(inner.num_rows(), 4);
+        });
+    }
+
+    #[test]
+    fn replace_table_preserves_full_metadata_without_python_serialization() {
+        Python::initialize();
+        Python::attach(|py| {
+            let metadata = calc_flow::BatchMetadata::new(
+                "source",
+                9,
+                std::collections::BTreeMap::from([(
+                    "tag".to_owned(),
+                    serde_json::Value::Bool(true),
+                )]),
+            )
+            .unwrap();
+            let (source_table, _) = table();
+            let py_table = source_table.into_pyarrow(py).unwrap();
+            let batch = table_batch_from_pyarrow(&py_table, || Ok(metadata.clone())).unwrap();
+            let (replacement, _) = table();
+            let replacement = replacement.into_pyarrow(py).unwrap();
+            let replaced = batch._replace_table(&replacement).unwrap();
+            let inner = replaced.clone_inner().unwrap();
+            assert_eq!(inner.metadata(), &metadata);
+            assert_eq!(inner.num_rows(), 3);
         });
     }
 
