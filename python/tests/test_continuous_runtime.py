@@ -853,6 +853,24 @@ def test_blocking_start_async_terminal_closes_owned_event_loop(
     assert job._blocking_loop is None
 
 
+def test_blocking_started_observer_cancellation_keeps_terminal_api_usable(
+    tmp_path: Path,
+) -> None:
+    job = _blocking_started_job(tmp_path / "observer", finite=False)
+
+    async def exercise() -> str:
+        observer = asyncio.create_task(job.wait_async())
+        await asyncio.sleep(0.05)
+        observer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await observer
+        outcome = await asyncio.wait_for(job.cancel_async(), timeout=5)
+        return outcome.state
+
+    assert asyncio.run(exercise()) == "cancelled"
+    assert job.wait().state == "cancelled"
+
+
 @pytest.mark.parametrize("cancel_count", (1, 3), ids=("single", "multiple"))
 def test_blocking_start_native_terminal_outcome_wins_cleanup_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_count: int
@@ -1262,6 +1280,76 @@ def test_cancelling_terminal_observer_preserves_owner_cleanup(
         assert job.status()["task_count"] == 0
 
     asyncio.run(exercise())
+
+
+def test_cancelling_shutdown_observer_releases_async_job_roots(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> int:
+        close_entered = asyncio.Event()
+        close_release = asyncio.Event()
+        closed = asyncio.Event()
+
+        class Source:
+            def capabilities(self) -> SourceCapabilities:
+                return SourceCapabilities(
+                    ReplayPositioning.UNSUPPORTED,
+                    SourceDeliveryCapability.LOSSY,
+                    max_batch_rows=1,
+                    max_batch_bytes=1,
+                    native_watermarks=NativeWatermarkCapability.NEVER_EMITS,
+                )
+
+            async def open(self, cursor: Cursor | None) -> None:
+                return None
+
+            async def next(self) -> None:
+                await asyncio.Event().wait()
+
+            async def close(self) -> None:
+                close_entered.set()
+                await close_release.wait()
+                closed.set()
+
+        class Sink:
+            async def open(self) -> None:
+                return None
+
+            async def write(self, batch: Batch) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+        source = Source()
+        sink = Sink()
+        source_ref = weakref.ref(source)
+        sink_ref = weakref.ref(sink)
+        job = await StreamingRunner(
+            PipelineBuilder("cancel-shutdown-observer-roots")
+            .expression("copy", "b = a")
+            .compile_stream(),
+            {"input": SourceBinding(source, watermark_policy=DisabledWatermarks())},
+            {"output": [SinkBinding.ordinary("archive", sink)]},
+            ManagedCheckpointRuntime(tmp_path),
+        ).start_async()
+        observer = asyncio.create_task(job.shutdown_async())
+        await close_entered.wait()
+        observer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await observer
+        release = job._release_task
+        assert release is not None
+        close_release.set()
+        await asyncio.wait_for(closed.wait(), timeout=1)
+        await asyncio.wait_for(release, timeout=1)
+        del source, sink
+        gc.collect()
+        assert source_ref() is None
+        assert sink_ref() is None
+        return job.status()["task_count"]
+
+    assert asyncio.run(exercise()) == 0
 
 
 def test_cancelling_checkpoint_observer_does_not_cancel_checkpoint_or_job(

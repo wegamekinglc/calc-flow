@@ -409,6 +409,12 @@ def _session_controls(
     ManagedCheckpointRuntime | None,
     bool,
 ]:
+    if restore is not _RESTORE_UNSET and type(restore) is not bool:
+        raise TypeError("session.restore: expected a bool")
+    if checkpoints is not None and not isinstance(
+        checkpoints, ManagedCheckpointRuntime
+    ):
+        raise TypeError("session.checkpoints: expected ManagedCheckpointRuntime")
     config = _legacy_option("stream", selected.stream, config)
     watermarks = _legacy_option("watermarks", selected.watermarks, watermarks)
     if selected._restore is not None and restore is not _RESTORE_UNSET:
