@@ -319,7 +319,18 @@ impl EdgeSender {
         message: StreamMessage,
         observation: Option<&crate::operator::rolling_metrics::RollingMetricsRecorder>,
     ) -> Result<()> {
-        let cost = self.shared.message_cost(&message)?;
+        let cost = EnvelopeCost::of_message(&message)?;
+        self.send_observed_with_cost(message, cost, observation)
+            .await
+    }
+
+    pub(crate) async fn send_observed_with_cost(
+        &mut self,
+        message: StreamMessage,
+        cost: EnvelopeCost,
+        observation: Option<&crate::operator::rolling_metrics::RollingMetricsRecorder>,
+    ) -> Result<()> {
+        self.shared.validate_cost(&cost)?;
         let mut message = Some(message);
         let notified = self.shared.capacity_available.notified();
         tokio::pin!(notified);

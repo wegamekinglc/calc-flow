@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use super::{EnvelopeCost, OperatorEdgeSender, OperatorTaskInputs, control, send_emission};
+use super::{
+    EnvelopeCost, OperatorEdgeSender, OperatorTaskInputs, control, send_emission_with_cost,
+};
 use crate::{
     EventTime, IngressProgressSnapshot, Result, StreamMessage,
     operator::{
@@ -373,9 +375,11 @@ async fn flush(
             .emitter_mut()
             .output_mut(emission.port)
             .expect("validated emission port");
-        send_emission(
+        let cost = emission.cost;
+        send_emission_with_cost(
             &mut output.senders,
             emission.message,
+            cost,
             context.job().cancellation(),
             context.job().job_id(),
             observation,

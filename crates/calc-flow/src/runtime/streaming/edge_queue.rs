@@ -63,8 +63,12 @@ fn fits(charged: &EnvelopeCost, cost: &EnvelopeCost, budget: &EdgeBudget) -> boo
 impl EdgeQueueCore {
     pub(super) fn message_cost(&self, message: &StreamMessage) -> Result<EnvelopeCost> {
         let cost = EnvelopeCost::of_message(message)?;
-        self.reject_oversize(&cost)?;
+        self.validate_cost(&cost)?;
         Ok(cost)
+    }
+
+    pub(super) fn validate_cost(&self, cost: &EnvelopeCost) -> Result<()> {
+        self.reject_oversize(cost)
     }
 
     fn prepare_enqueue(

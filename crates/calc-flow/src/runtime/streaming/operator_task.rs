@@ -2854,11 +2854,12 @@ impl StreamCollector for ChannelStreamCollector<'_> {
             .outputs
             .get_mut(port)
             .ok_or_else(|| runtime_routes_error(self.node_id, port))?;
-        validate_senders(senders, &message, self.node_id, port)?;
+        validate_senders(senders, &cost, self.node_id, port)?;
         drop(validation);
-        send_emission(
+        send_emission_with_cost(
             senders,
             message,
+            cost,
             self.cancellation,
             self.job_id,
             self.rolling_metrics.as_ref(),
@@ -2886,7 +2887,7 @@ fn validate_emission(
 
 fn validate_senders(
     senders: &[OperatorEdgeSender],
-    message: &StreamMessage,
+    cost: &EnvelopeCost,
     node_id: &str,
     port: &str,
 ) -> Result<()> {
@@ -2894,14 +2895,27 @@ fn validate_senders(
         return Err(runtime_routes_error(node_id, port));
     }
     for sender in senders {
-        sender.validate_message(message)?;
+        sender.validate_cost(cost)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 async fn send_emission(
     senders: &mut [OperatorEdgeSender],
     message: StreamMessage,
+    cancellation: &CancellationToken,
+    job_id: u64,
+    observation: Option<&RollingMetricsRecorder>,
+) -> Result<()> {
+    let cost = EnvelopeCost::of_message(&message)?;
+    send_emission_with_cost(senders, message, cost, cancellation, job_id, observation).await
+}
+
+async fn send_emission_with_cost(
+    senders: &mut [OperatorEdgeSender],
+    message: StreamMessage,
+    cost: EnvelopeCost,
     cancellation: &CancellationToken,
     job_id: u64,
     observation: Option<&RollingMetricsRecorder>,
@@ -2910,14 +2924,23 @@ async fn send_emission(
         return Ok(());
     };
     for sender in rest {
-        send_observed_edge(sender, message.clone(), cancellation, job_id, observation).await?;
+        send_observed_edge(
+            sender,
+            message.clone(),
+            cost,
+            cancellation,
+            job_id,
+            observation,
+        )
+        .await?;
     }
-    send_observed_edge(last, message, cancellation, job_id, observation).await
+    send_observed_edge(last, message, cost, cancellation, job_id, observation).await
 }
 
 async fn send_observed_edge(
     sender: &mut OperatorEdgeSender,
     message: StreamMessage,
+    cost: EnvelopeCost,
     cancellation: &CancellationToken,
     job_id: u64,
     observation: Option<&RollingMetricsRecorder>,
@@ -2927,7 +2950,7 @@ async fn send_observed_edge(
         () = cancellation.cancelled() => Err(CalcFlowError::Cancelled {
             run_id: job_id.to_string(),
         }),
-        result = sender.send_observed(message, observation) => result,
+        result = sender.send_observed_with_cost(message, cost, observation) => result,
     }
 }
 

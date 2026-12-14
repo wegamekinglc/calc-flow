@@ -49,12 +49,13 @@ pub(super) fn local_edge(
 }
 
 impl LocalEdgeSender {
-    async fn send_observed(
+    async fn send_observed_with_cost(
         &mut self,
         message: StreamMessage,
+        cost: EnvelopeCost,
         observation: Option<&RollingMetricsRecorder>,
     ) -> Result<()> {
-        let cost = self.0.core.message_cost(&message)?;
+        self.0.core.validate_cost(&cost)?;
         let mut message = Some(message);
         let mut blocked_since = None;
         let mut metrics_blocked_since = None;
@@ -176,20 +177,9 @@ impl SessionEdgeSender {
         self.queue.producer.store(producer, Ordering::Relaxed);
     }
 
-    pub(super) fn validate_message(&self, message: &StreamMessage) -> Result<()> {
-        self.check_cost(&EnvelopeCost::of_message(message)?)
-    }
-
     /// Applies the runtime edges' oversize rule to an already computed cost.
     pub(super) fn check_cost(&self, cost: &EnvelopeCost) -> Result<()> {
         reject_oversize(&self.queue.edge, self.queue.budget, cost)
-    }
-
-    /// Appends after the runtime edges' oversize rule; never waits.
-    pub(super) fn push(&self, message: StreamMessage) -> Result<()> {
-        self.validate_message(&message)?;
-        self.enqueue(message);
-        Ok(())
     }
 
     /// Appends a message whose envelope the caller already admitted.
@@ -349,15 +339,6 @@ impl OperatorEdgeSender {
         }
     }
 
-    pub(crate) fn validate_message(&self, message: &StreamMessage) -> Result<()> {
-        match self {
-            Self::Physical(sender) => sender.validate_message(message),
-            Self::Local(sender) => sender.0.core.message_cost(message).map(|_| ()),
-            Self::Session(sender) => sender.validate_message(message),
-            Self::Direct(_) => self.validate_cost(&EnvelopeCost::of_message(message)?),
-        }
-    }
-
     pub(crate) fn validate_cost(&self, cost: &EnvelopeCost) -> Result<()> {
         reject_oversize(self.edge(), self.budget(), cost)
     }
@@ -392,14 +373,34 @@ impl OperatorEdgeSender {
         message: StreamMessage,
         observation: Option<&RollingMetricsRecorder>,
     ) -> Result<()> {
+        let cost = EnvelopeCost::of_message(&message)?;
+        self.send_observed_with_cost(message, cost, observation)
+            .await
+    }
+
+    pub(crate) async fn send_observed_with_cost(
+        &mut self,
+        message: StreamMessage,
+        cost: EnvelopeCost,
+        observation: Option<&RollingMetricsRecorder>,
+    ) -> Result<()> {
         match self {
-            Self::Physical(sender) => sender.send_observed(message, observation).await,
-            Self::Local(sender) => sender.send_observed(message, observation).await,
-            Self::Session(sender) => sender.push(message),
-            Self::Direct(sender) => {
-                let cost = EnvelopeCost::of_message(&message)?;
-                sender.handoff(message, cost)
+            Self::Physical(sender) => {
+                sender
+                    .send_observed_with_cost(message, cost, observation)
+                    .await
             }
+            Self::Local(sender) => {
+                sender
+                    .send_observed_with_cost(message, cost, observation)
+                    .await
+            }
+            Self::Session(sender) => {
+                sender.check_cost(&cost)?;
+                sender.enqueue(message);
+                Ok(())
+            }
+            Self::Direct(sender) => sender.handoff(message, cost),
         }
     }
 
