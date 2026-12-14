@@ -1,22 +1,13 @@
-use std::{fmt, sync::Arc};
+use std::sync::Arc;
 
-use datafusion::{
-    arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
-    common::{DataFusionError, Result as DataFusionResult, tree_node::TreeNodeRecursion},
-    execution::TaskContext,
-    physical_expr::{EquivalenceProperties, PhysicalExpr},
-    physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
-        SendableRecordBatchStream, Statistics,
-        execution_plan::{Boundedness, EmissionType},
-        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet},
-    },
-};
+use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 
 use crate::{Batch, expression::ValidatedQuery};
 
 #[path = "datafusion_join/execution.rs"]
-mod execution;
+pub(super) mod execution;
+#[path = "datafusion_join/ordered_asof.rs"]
+pub(super) mod ordered_asof;
 #[path = "datafusion_join/planning.rs"]
 mod planning;
 
@@ -66,20 +57,20 @@ pub(super) struct BandSpec {
 }
 
 #[derive(Clone, Debug)]
-enum JoinSpec {
+pub(super) enum JoinSpec {
     Asof(AsofSpec),
     Band(BandSpec),
 }
 
 impl JoinSpec {
-    fn name(&self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Asof(_) => "CalcFlowAsofJoinExec",
             Self::Band(_) => "CalcFlowBandJoinExec",
         }
     }
 
-    fn partitions(&self, configured: usize) -> usize {
+    pub(super) fn partitions(&self, configured: usize) -> usize {
         match self {
             Self::Asof(_) => 1,
             Self::Band(_) => configured.max(1),
@@ -87,124 +78,16 @@ impl JoinSpec {
     }
 }
 
-#[derive(Debug)]
-struct CalcFlowJoinExec {
-    spec: JoinSpec,
-    schema: SchemaRef,
-    properties: Arc<PlanProperties>,
-    metrics: ExecutionPlanMetricsSet,
-    partitions: usize,
-}
-
-impl CalcFlowJoinExec {
-    fn new(spec: JoinSpec, schema: SchemaRef, partitions: usize) -> Self {
-        let partitions = spec.partitions(partitions);
-        let properties = PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&schema)),
-            Partitioning::UnknownPartitioning(partitions),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        );
-        Self {
-            spec,
-            schema,
-            properties: Arc::new(properties),
-            metrics: ExecutionPlanMetricsSet::new(),
-            partitions,
-        }
-    }
-}
-
-impl DisplayAs for CalcFlowJoinExec {
-    fn fmt_as(&self, format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match format {
-            DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(f, "{}: route=native_arrow", self.spec.name())
-            }
-            DisplayFormatType::TreeRender => write!(f, "route=native_arrow"),
-        }
-    }
-}
-
-impl ExecutionPlan for CalcFlowJoinExec {
-    fn name(&self) -> &str {
-        self.spec.name()
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if children.is_empty() {
-            return Ok(self);
-        }
-        Err(DataFusionError::Internal(format!(
-            "{} requires no children",
-            self.spec.name()
-        )))
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        if partition >= self.partitions {
-            return Err(DataFusionError::Internal(format!(
-                "{} has {} output partitions",
-                self.spec.name(),
-                self.partitions
-            )));
-        }
-        let metrics = BaselineMetrics::new(&self.metrics, partition);
-        Ok(execution::execute(
-            &self.spec,
-            Arc::clone(&self.schema),
-            context.session_config().batch_size(),
-            metrics,
-            partition,
-            self.partitions,
-        ))
-    }
-
-    fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
-    }
-
-    fn statistics_from_inputs(
-        &self,
-        _input_stats: &[Arc<Statistics>],
-        _args: &datafusion::physical_plan::statistics::StatisticsArgs,
-    ) -> DataFusionResult<Arc<Statistics>> {
-        Ok(Arc::new(Statistics::new_unknown(&self.schema)))
-    }
-}
-
-pub(crate) fn plan(
+pub(super) fn plan(
     query: &ValidatedQuery,
     tables: &std::collections::BTreeMap<String, Batch>,
-    schema: SchemaRef,
-    partitions: usize,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    planning::plan(query, tables).map(|spec| {
-        Arc::new(CalcFlowJoinExec::new(spec, schema, partitions)) as Arc<dyn ExecutionPlan>
-    })
+) -> Option<JoinSpec> {
+    planning::plan(query, tables)
 }
+
+#[cfg(test)]
+#[path = "datafusion_join/ordered_tests.rs"]
+mod ordered_tests;
 
 #[cfg(test)]
 mod tests {
@@ -224,7 +107,7 @@ mod tests {
 
     use crate::{Batch, BatchMetadata, DataFusionConfig, DataFusionRuntime};
 
-    const ASOF_SQL: &str = "SELECT input.sequence, reference.price AS value FROM input LEFT JOIN \
+    pub(super) const ASOF_SQL: &str = "SELECT input.sequence, reference.price AS value FROM input LEFT JOIN \
         (SELECT symbol, event_time, price, ROW_NUMBER() OVER \
         (PARTITION BY symbol, event_time ORDER BY sequence DESC) AS position \
         FROM reference) AS reference ON input.symbol = reference.symbol \
@@ -259,7 +142,7 @@ mod tests {
         ]))
     }
 
-    fn batch(rows: &[(i64, u64, &str, Option<f64>)]) -> Batch {
+    pub(super) fn batch(rows: &[(i64, u64, &str, Option<f64>)]) -> Batch {
         let event_time = Arc::new(
             rows.iter()
                 .map(|row| Some(row.0))
@@ -285,7 +168,7 @@ mod tests {
         Batch::table(records, BatchMetadata::default()).unwrap()
     }
 
-    fn combined(batch: &Batch) -> RecordBatch {
+    pub(super) fn combined(batch: &Batch) -> RecordBatch {
         let table = batch.table_payload().unwrap();
         concat_batches(table.schema(), table.batches()).unwrap()
     }
@@ -318,7 +201,7 @@ mod tests {
         (schema, batches)
     }
 
-    async fn reference(query: &str, left: &Batch, right: &Batch) -> RecordBatch {
+    pub(super) async fn reference(query: &str, left: &Batch, right: &Batch) -> RecordBatch {
         let (schema, batches) = reference_batches(query, left, right).await;
         if batches.iter().any(|batch| batch.num_rows() > 0) {
             concat_batches(&schema, batches.iter().filter(|batch| batch.num_rows() > 0)).unwrap()
@@ -343,7 +226,7 @@ mod tests {
         (runtime, output)
     }
 
-    fn asof_rows(batch: &RecordBatch) -> Vec<(u64, Option<f64>)> {
+    pub(super) fn asof_rows(batch: &RecordBatch) -> Vec<(u64, Option<f64>)> {
         let sequences = batch
             .column(0)
             .as_any()
@@ -1067,7 +950,7 @@ mod tests {
         }
     }
 
-    fn nullable_batch(rows: &[(i64, Option<u64>, &str, Option<f64>)]) -> Batch {
+    pub(super) fn nullable_batch(rows: &[(i64, Option<u64>, &str, Option<f64>)]) -> Batch {
         let schema = Arc::new(Schema::new(vec![
             Field::new(
                 "event_time",

@@ -633,6 +633,19 @@ impl CrossSectionOperator {
                 &self.name,
             );
         }
+        if let [partition] = self.compiled.partition_columns.as_slice()
+            && self.supports_flat_input()
+            && table.schema().field(partition.index).data_type() == &DataType::Utf8
+            && let Some(record) = columnar::canonical_record(table.batches(), &self.compiled, None)
+        {
+            return columnar::build_partitioned(
+                record,
+                partition.index,
+                &self.compiled,
+                self.output_schema(),
+                &self.name,
+            );
+        }
         let rows = read_rows(table, &self.compiled, &self.name)?;
         let groups = self.assemble(rows, &self.name)?;
         build_grouped_record(&groups, &self.compiled, self.output_schema(), &self.name)
@@ -940,8 +953,11 @@ impl CrossSectionOperator {
     }
 
     fn supports_columnar_input(&self) -> bool {
+        self.spec.partition_by.is_empty() && self.supports_flat_input()
+    }
+
+    fn supports_flat_input(&self) -> bool {
         if !matches!(self.spec.grouping, CrossSectionGroupingSpec::ExactTime)
-            || !self.spec.partition_by.is_empty()
             || self.compiled.entity_columns.len() != 1
             || self.compiled.sequence_columns.len() != 1
         {
@@ -4246,6 +4262,79 @@ mod tests {
     async fn test_columnar_rank_batch_reuses_canonical_input_columns() {
         let record = mean_input_record();
         let mut operator = rank_operator();
+        let run =
+            crate::RunContext::new(BTreeMap::new(), None, crate::CancellationToken::new()).unwrap();
+        let result = BatchOperator::process(
+            &mut operator,
+            &BTreeMap::from([("input".into(), mean_batch(record.clone()))]),
+            &BatchOperatorContext { run: &run },
+        )
+        .await
+        .unwrap();
+        let emitted = &result["output"].table_payload().unwrap().batches()[0];
+        assert_eq!(
+            emitted.column(5).as_ref(),
+            &Float64Array::from(vec![1.0, 2.0, 1.0, 2.0])
+        );
+        assert!(Arc::ptr_eq(emitted.column(1), record.column(1)));
+    }
+
+    #[test]
+    fn industry_reordering_preserves_nulls_and_rejects_cross_group_duplicates() {
+        let original = mean_input_record();
+        let mut cols = original.columns().to_vec();
+        cols[2] = Arc::new(StringArray::from(vec![
+            Some("X"),
+            None,
+            Some("Y"),
+            Some("Y"),
+        ]));
+        cols[4] = Arc::new(Float64Array::from(vec![
+            Some(f64::NAN),
+            None,
+            Some(3.0),
+            Some(3.0),
+        ]));
+        let input = RecordBatch::try_new(original.schema(), cols).unwrap();
+        let op = CrossSectionOperator::new("features", input.schema(), valid_spec()).unwrap();
+        let pieces = vec![input.slice(0, 1), input.slice(1, 3)];
+
+        let batch = Batch::table(pieces, BatchMetadata::default()).unwrap();
+        let rows = read_rows(batch.table_payload().unwrap(), &op.compiled, "features").unwrap();
+        let expected = build_grouped_record(
+            &op.assemble(rows, "features").unwrap(),
+            &op.compiled,
+            op.output_schema(),
+            "features",
+        )
+        .unwrap();
+        let run =
+            crate::RunContext::new(BTreeMap::new(), None, crate::CancellationToken::new()).unwrap();
+        let execute = |batch| {
+            op.batch_record(
+                &BTreeMap::from([("input".into(), batch)]),
+                &BatchOperatorContext { run: &run },
+            )
+        };
+        assert_eq!(execute(batch).unwrap(), expected);
+        let duplicate = Batch::table(
+            vec![input.slice(0, 1), original.slice(0, 1)],
+            BatchMetadata::default(),
+        )
+        .unwrap();
+        assert!(
+            execute(duplicate)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate row identity")
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_rank_preserves_canonical_input_buffers() {
+        let record = mean_input_record();
+        let mut operator =
+            CrossSectionOperator::new("features", Arc::new(input_schema()), valid_spec()).unwrap();
         let run =
             crate::RunContext::new(BTreeMap::new(), None, crate::CancellationToken::new()).unwrap();
         let result = BatchOperator::process(

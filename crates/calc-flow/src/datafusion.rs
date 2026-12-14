@@ -47,6 +47,8 @@ pub(crate) mod datafusion_join;
 #[cfg(test)]
 #[path = "datafusion_expression_prepare_observer.rs"]
 pub(crate) mod expression_prepare_observer;
+#[path = "datafusion_native.rs"]
+mod native;
 #[cfg(test)]
 #[path = "datafusion_owned.rs"]
 pub(crate) mod owned;
@@ -222,6 +224,9 @@ pub struct DataFusionQueryMetric {
 }
 
 pub struct DataFusionRuntime {
+    // An unordered SQL result can have consumers that observe its physical
+    // row order. Only optimize a standalone finite graph with no downstream.
+    single_batch_node: bool,
     compact_pool: Arc<crate::state_memory_pool::OwnedStatePool>,
     config: DataFusionConfig,
     /// Experimental input-table partition count (benchmark-only).
@@ -297,8 +302,10 @@ impl DataFusionRuntime {
     pub(crate) fn with_batch_templates(
         config: DataFusionConfig,
         templates: Arc<QueryTemplates>,
+        single_batch_node: bool,
     ) -> Result<Self> {
         let mut runtime = Self::new(config)?;
+        runtime.single_batch_node = single_batch_node;
         // Adaptive partition policies can choose different physical layouts as
         // row counts or trusted entity statistics change between runs; the
         // fixed policy shares the cache because template reuse is keyed by the
@@ -331,6 +338,7 @@ impl DataFusionRuntime {
         Ok(Self {
             config,
             input_partitions: 1,
+            single_batch_node: false,
             compact_pool: Arc::new(crate::state_memory_pool::OwnedStatePool::new(
                 runtime_env.memory_pool.clone(),
                 "SQL compact state budget",
@@ -931,29 +939,31 @@ impl DataFusionRuntime {
 
         let physical_planning_start = Instant::now();
         let partitions = context.task_ctx().session_config().target_partitions();
-        let native_plan = datafusion_join::plan(
+        let native_plan = native::plan(
             query,
             tables,
             Arc::new(dataframe.schema().as_arrow().clone()),
             partitions,
-        );
-        let is_native_join = native_plan.is_some();
-        let physical_plan = match native_plan {
-            Some(plan) => plan,
-            None => dataframe
-                .create_physical_plan()
-                .await
-                .map_err(|error| datafusion_error(node_id, error))?,
+            (self.single_batch_node && self.input_partitions == 1 && self.selected_udfs.is_empty())
+                .then_some(dataframe.logical_plan()),
+            &self.config,
+        )
+        .await;
+        let (physical_plan, native_audit) = match native_plan {
+            Some((plan, audit)) => (plan, Some(audit)),
+            None => (
+                dataframe
+                    .create_physical_plan()
+                    .await
+                    .map_err(|error| datafusion_error(node_id, error))?,
+                None,
+            ),
         };
         let (physical_plan_text, physical_plan_string_ns) = diagnostic(diagnostics, || {
             displayable(physical_plan.as_ref()).indent(true).to_string()
         });
         let audit_start = Instant::now();
-        let rolling_audit = if is_native_join {
-            RollingRewriteAuditSnapshot::default()
-        } else {
-            self.rolling_rewrite_audit.snapshot()
-        };
+        let rolling_audit = native_audit.unwrap_or_else(|| self.rolling_rewrite_audit.snapshot());
         let audit_ns = nanos(audit_start.elapsed());
         let physical_planning_ns = nanos(physical_planning_start.elapsed());
         if self.input_partitions == 1 {
@@ -1180,7 +1190,9 @@ fn physical_plan_statistics(
         ..PhysicalPlanStatistics::default()
     };
     let name = plan.name();
-    let is_window = name.contains("WindowAggExec") || name.contains("CalcFlowRollingExec");
+    let is_window = name.contains("WindowAggExec")
+        || name.contains("CalcFlowRollingExec")
+        || name == "CalcFlowOrderedAvgExec";
     let is_repartition = name.contains("RepartitionExec");
     let is_sort = name.contains("SortExec");
     statistics.window_operator_count = usize::from(is_window);

@@ -596,6 +596,7 @@ impl BatchExecutionPlan {
                 let mut runtime = DataFusionRuntime::with_batch_templates(
                     table.config,
                     Arc::clone(&self.query_templates),
+                    self.nodes.len() == 1,
                 )?;
                 runtime.register_udfs(&table.udfs, &table.selected_udfs)?;
                 runtime.set_input_partitions(self.input_partitions)?;

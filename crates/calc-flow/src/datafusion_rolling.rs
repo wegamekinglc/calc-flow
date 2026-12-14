@@ -47,6 +47,7 @@ use crate::operator::{
 };
 
 mod argmax;
+pub(crate) mod ordered_avg;
 #[cfg(test)]
 mod shared_rows_tests;
 mod sql_aggregate;
@@ -60,6 +61,16 @@ pub(crate) struct RollingRewriteAuditSnapshot {
     pub rewritten_windows: usize,
     pub fallback_reasons: Vec<String>,
     contains_count: bool,
+}
+
+impl RollingRewriteAuditSnapshot {
+    pub(crate) fn ordered_average() -> Self {
+        Self {
+            candidate_windows: 1,
+            rewritten_windows: 1,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Default)]
