@@ -561,14 +561,31 @@ impl<'a> DirectOrderColumns<'a> {
         {
             return false;
         }
-        let Some(period) = repeated_utf8_period(self.entities) else {
+        let Some(period) = utf8_period_candidate(self.entities) else {
             return false;
         };
         (2..period).all(|row| self.entities.value(row - 1) < self.entities.value(row))
-            && self.times.is_sorted()
-            && (period..self.times.len())
-                .step_by(period)
-                .all(|row| self.times[row - 1] < self.times[row])
+            && self.times_follow_cycles(period)
+            && self.keys_repeat(period)
+    }
+
+    fn times_follow_cycles(&self, period: usize) -> bool {
+        let mut previous = None;
+        for tick in self.times.chunks(period) {
+            if previous.is_some_and(|last| last >= tick[0]) || !tick.is_sorted() {
+                return false;
+            }
+            previous = tick.last().copied();
+        }
+        true
+    }
+
+    // Scan the string payload only after the keys, times and offsets pass.
+    fn keys_repeat(&self, period: usize) -> bool {
+        let offsets = self.entities.value_offsets();
+        let displacement = offsets[period] - offsets[0];
+        utf8_offset_lag_matches(offsets, period, displacement)
+            && utf8_byte_lag_matches(self.entities, displacement) == Some(true)
     }
 
     fn compare(&self, left: usize, right: usize) -> Ordering {
@@ -3159,20 +3176,34 @@ fn direct_entity_column<'a>(
         .filter(|entities| entities.null_count() == 0)
 }
 
-fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
+fn utf8_period_candidate(entities: &StringArray) -> Option<usize> {
     if entities.len() < REPEATED_UTF8_MIN_ROWS || entities.null_count() != 0 {
         return None;
     }
     let first = entities.value(0);
-    let period = (1..=REPEATED_UTF8_MAX_PERIOD).find(|&row| entities.value(row) == first)?;
+    (1..=REPEATED_UTF8_MAX_PERIOD).find(|&row| entities.value(row) == first)
+}
+
+fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
+    let period = utf8_period_candidate(entities)?;
     let offsets = entities.value_offsets();
     let displacement = offsets[period] - offsets[0];
     let repeated = utf8_byte_lag_matches(entities, displacement)?
-        && offsets[period..]
-            .iter()
-            .zip(offsets)
-            .all(|(&later, &earlier)| later - earlier == displacement);
+        && utf8_offset_lag_matches(offsets, period, displacement);
     repeated.then_some(period)
+}
+
+fn utf8_offset_lag_matches(offsets: &[i32], period: usize, displacement: i32) -> bool {
+    // Check a fixed block without a branch per offset, but stop at the first
+    // bad block. The suffix includes the end offset of a partial cycle.
+    const BLOCK: usize = 32;
+    let (earlier, left) = offsets[..offsets.len() - period].as_chunks::<BLOCK>();
+    let (later, right) = offsets[period..].as_chunks::<BLOCK>();
+    earlier
+        .iter()
+        .zip(later)
+        .all(|(a, b)| (0..BLOCK).fold(true, |ok, i| ok & (b[i] - a[i] == displacement)))
+        && left.iter().zip(right).all(|(&a, &b)| b - a == displacement)
 }
 
 fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bool> {
@@ -6606,20 +6637,24 @@ mod tests {
             assert_order_parity(&plan, &order_rows(&changed));
         }
 
-        // Byte and offset repetition alone cannot prove order within a cycle.
-        for key in ["aa", "bb"] {
-            let mut repeated = rows.clone();
-            for row in repeated.iter_mut().skip(2).step_by(4) {
-                row.1 = Some(key);
-            }
-            assert_order_parity(&plan, &order_rows(&repeated));
+        // Repetition alone cannot rule out duplicate keys inside a cycle.
+        let mut repeated = rows;
+        for row in repeated.iter_mut().skip(2).step_by(4) {
+            row.1 = Some("bb");
         }
+        assert_order_parity(&plan, &order_rows(&repeated));
+    }
 
-        // Identical concatenated bytes can hide a changed key boundary.
-        let mut changed = rows;
-        changed[2_046].1 = Some("cccdddd");
-        changed[2_047].1 = Some("");
-        assert_order_parity(&plan, &order_rows(&changed));
+    #[test]
+    fn periodic_offsets_check_every_block_position_and_tail() {
+        // Nonzero start, two complete comparison blocks and a short tail.
+        let mut offsets = (1..=75).map(|i| i * 3).collect::<Vec<_>>();
+        assert!(utf8_offset_lag_matches(&offsets, 4, 12));
+        for index in 0..offsets.len() {
+            offsets[index] += 1;
+            assert!(!utf8_offset_lag_matches(&offsets, 4, 12), "offset {index}");
+            offsets[index] -= 1;
+        }
     }
 
     #[test]
