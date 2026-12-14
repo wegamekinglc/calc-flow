@@ -1,0 +1,282 @@
+--- a/crates/calc-flow/src/state/table/core.rs
++++ b/crates/calc-flow/src/state/table/core.rs
+@@ -2109,6 +2109,126 @@
+         Ok(true)
+     }
+
++    // Isolated experiment for complete repeated cycles, one history page per entity.
++    pub(crate) fn poc_means(
++        &mut self,
++        order: &[EntityId],
++        values: &Float64Array,
++        nan_as_value: bool,
++        minimum: u64,
++    ) -> Result<Option<Float64Array>> {
++        let width = order.len();
++        if values.len() < 262_144
++            || width < 4
++            || !width.is_multiple_of(4)
++            || !values.len().is_multiple_of(width)
++            || !order
++                .windows(2)
++                .all(|p| p[0].row.checked_add(1) == Some(p[1].row))
++            || !self.full_tick_entities_are_valid(order)
++            || !Self::full_tick_order_is_valid(order)
++            || !tokio::runtime::Handle::try_current().is_ok_and(|h| h.metrics().num_workers() >= 4)
++        {
++            return Ok(None);
++        }
++        let mut output = Vec::with_capacity(values.len());
++        let mut missing = Vec::new();
++        self.write_numeric_first_tick(0, order, values, nan_as_value, &mut |row, stats| {
++            if stats[0].valid_count < minimum {
++                missing.push(row);
++                output.push(0.0);
++            } else {
++                output.push(stats[0].mean());
++            }
++            Ok(())
++        })?;
++        let schema = &self.rings[0];
++        let window = Self::numeric_max_window(schema)?;
++        let transaction = self
++            .transaction
++            .as_mut()
++            .ok_or_else(|| internal("no transaction"))?;
++        let id = transaction.id;
++        let first = order[0].row as usize;
++        let pages = &mut self
++            .partitions
++            .get_mut(&KeyGroupId(0))
++            .expect("validated")
++            .rings[0];
++        let stride = width / 4;
++        let mut chunks = tokio::task::block_in_place(|| {
++            std::thread::scope(|scope| {
++                let jobs = pages[first..first + width]
++                    .chunks_mut(stride)
++                    .enumerate()
++                    .map(|(lane, slice)| {
++                        scope.spawn(move || {
++                            let mut local = Transaction {
++                                id,
++                                undo: Vec::new(),
++                            };
++                            let mut out = Vec::with_capacity(values.len() / 4);
++                            let mut nulls = Vec::new();
++                            let result = (|| -> Result<()> {
++                                let mut slots = slice
++                                    .iter_mut()
++                                    .map(Self::borrow_numeric_page)
++                                    .collect::<Vec<_>>();
++                                for tick in (width..values.len()).step_by(width) {
++                                    for (offset, (slot, page)) in slots.iter_mut().enumerate() {
++                                        let row = tick + lane * stride + offset;
++                                        let value =
++                                            Self::numeric_input_value(values, row, nan_as_value);
++                                        let stats = Self::push_numeric_recurrent_page(
++                                            &mut local,
++                                            page,
++                                            schema,
++                                            window,
++                                            KeyGroupId(0),
++                                            *slot,
++                                            value,
++                                        )?;
++                                        if stats[0].valid_count < minimum {
++                                            nulls.push(row);
++                                            out.push(0.0);
++                                        } else {
++                                            out.push(stats[0].mean());
++                                        }
++                                    }
++                                }
++                                Ok(())
++                            })();
++                            (local.undo, result, out, nulls)
++                        })
++                    })
++                    .collect::<Vec<_>>();
++                jobs.into_iter()
++                    .map(|j| j.join().expect("POC worker panicked"))
++                    .collect::<Vec<_>>()
++            })
++        });
++        let mut success = Ok(());
++        for (undo, result, _, nulls) in &mut chunks {
++            transaction.undo.append(undo);
++            success = success.and(std::mem::replace(result, Ok(())));
++            missing.append(nulls);
++        }
++        success?;
++        for tick in 0..values.len() / width - 1 {
++            for (_, _, lane, _) in &chunks {
++                output.extend_from_slice(&lane[tick * stride..(tick + 1) * stride]);
++            }
++        }
++        let nulls = (!missing.is_empty()).then(|| {
++            let mut validity = vec![true; values.len()];
++            for row in missing {
++                validity[row] = false;
++            }
++            datafusion::arrow::buffer::NullBuffer::from(validity)
++        });
++        Ok(Some(Float64Array::new(output.into(), nulls)))
++    }
++
+     fn full_tick_order_is_valid(order: &[EntityId]) -> bool {
+         if order.windows(2).all(|pair| pair[0].index < pair[1].index) {
+             return true;
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab.rs
+@@ -836,6 +836,32 @@
+             .map(|output| SlabBuilder::new(output, input_rows))
+             .collect::<Result<Vec<_>>>()?;
+         let _stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
++        if routing.entity_ids.len() < input_rows
++            && indicator::numeric_only(&self.groups)
++            && let [
++                TypedOutputPlan {
++                    group: 0,
++                    kind: TypedOutputKind::Statistic(Statistic::Mean),
++                    min_periods,
++                    ..
++                },
++            ] = self.outputs.as_slice()
++            && let Some(TypedGroupInput::Single(values)) = inputs.first()
++            && let Some(array) =
++                table.poc_means(&resolved, values, self.nan_as_value, (*min_periods).max(1))?
++        {
++            eprintln!("poc sma20 lanes=4");
++            if let Some(recorder) = observer {
++                recorder.add(RollingWork::NumericRows, input_rows);
++                recorder.add(
++                    RollingWork::NumericParallelRows,
++                    input_rows - resolved.len(),
++                );
++                recorder.add(RollingWork::NumericLanesStarted, 4);
++                recorder.add(RollingWork::NumericParallelCalls, 1);
++            }
++            return Ok(vec![Arc::new(array)]);
++        }
+         let locals = &routing.entity_ids;
+         if !self.write_slab_ticks(table, &resolved, locals, inputs, node_id, &mut builders)? {
+             for (row, &local) in row_ids(locals, input_rows).iter().enumerate() {
+--- a/crates/calc-flow/src/operator/join/runs.rs
++++ b/crates/calc-flow/src/operator/join/runs.rs
+@@ -1570,6 +1570,104 @@
+         let mut next_row_id = self.next_row_id(incoming_side);
+         let mut prepared = Vec::<Prepared>::new();
+         let mut runs = Vec::new();
++        let dense = if incoming_side == JoinSide::Left
++            && output.join_type == StreamJoinType::Inner
++            && output.pack_terminal_equi
++            && output.product.is_some()
++            && incoming.len() >= 64
++            && incoming.iter().all(|part| part.retain.true_count() == 0)
++            && tokio::runtime::Handle::try_current().is_ok_and(|h| h.metrics().num_workers() >= 4)
++        {
++            let right = &self.sides[JoinSide::Right.index()];
++            let bounds = self.bounds;
++            tokio::task::block_in_place(|| {
++                std::thread::scope(|scope| {
++                    let workers = incoming
++                        .chunks(incoming.len().div_ceil(4))
++                        .map(|part| {
++                            scope.spawn(move || {
++                                part.iter()
++                                    .map(|item| Probe::dense_dimension(right, item, bounds))
++                                    .collect::<Option<Vec<_>>>()
++                            })
++                        })
++                        .collect::<Vec<_>>();
++                    workers
++                        .into_iter()
++                        .map(|w| w.join().expect("POC probe worker panicked"))
++                        .collect::<Option<Vec<_>>>()
++                })
++            })
++        } else {
++            None
++        };
++        if let Some(lanes) = dense {
++            for (incoming, probe) in incoming.into_iter().zip(lanes.into_iter().flatten()) {
++                check()?;
++                if incoming.next_row_id < self.next_row_id(incoming_side) {
++                    return Err(run_error("Join run row-ID frontier regressed"));
++                }
++                next_row_id = incoming.next_row_id;
++                let probe = self.finish_probe(&mut matches, probe)?;
++                prepared.push(Prepared {
++                    incoming_is_left: true,
++                    incoming,
++                    probe,
++                });
++            }
++            let template = BatchMetadata::new(&self.name, 0, BTreeMap::new())?;
++            let state = &*self;
++            let layout = &output;
++            let pieces = tokio::task::block_in_place(|| {
++                std::thread::scope(|scope| {
++                    let workers = prepared
++                        .chunks(prepared.len().div_ceil(4))
++                        .map(|part| {
++                            scope.spawn(move || {
++                                let mut metadata = None;
++                                part.iter()
++                                    .map(|piece| {
++                                        piece.materialize(
++                                            state,
++                                            layout,
++                                            None,
++                                            &mut metadata,
++                                            &mut || Ok(()),
++                                        )
++                                    })
++                                    .collect::<Result<Vec<_>>>()
++                            })
++                        })
++                        .collect::<Vec<_>>();
++                    workers
++                        .into_iter()
++                        .map(|w| w.join().expect("POC output worker panicked"))
++                        .collect::<Result<Vec<_>>>()
++                })
++            })?;
++            let envelopes = pack_output_envelopes(
++                pieces.into_iter().flatten().flatten(),
++                &template,
++                self.next_output,
++                output.budget,
++                check,
++            )?;
++            let next = next_output_sequence(self.next_output, envelopes.len())?;
++            check()?;
++            matches.witnesses.seal(self);
++            eprintln!("poc join lanes=4");
++            return Ok(PreparedRuns {
++                incoming_side,
++                matched_rows: matches.count,
++                witnesses: matches.witnesses,
++                row_ids: self.next_row_id(incoming_side)..next_row_id,
++                output_sequences: self.next_output..next,
++                outputs: vec![envelopes],
++                planned: None,
++                update: None,
++                next_run,
++            });
++        }
+         for incoming in incoming {
+             next_row_id = incoming.next_row_id;
+             let (next, run) = self.prepare(
+--- a/crates/calc-flow/src/operator/window/partitioned.rs
++++ b/crates/calc-flow/src/operator/window/partitioned.rs
+@@ -842,7 +842,8 @@
+             };
+             updates[lane] = Some(update);
+         }
++        eprintln!("poc window_sum lanes={}", updates.iter().flatten().count());
+         Ok(Some(updates))
+     }
+
+     fn route_records(

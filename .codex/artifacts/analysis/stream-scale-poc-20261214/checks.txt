@@ -1,0 +1,34 @@
+Baseline dispatch check (expected failure)
+AssertionError: expected four-lane path for ['join', 'sma20']
+
+Candidate release checks
+join {'passed': True, 'rows': 1000000, 'finite_rows': 1000000, 'max_abs_error': 0.0}
+sma20 {'passed': True, 'rows': 1000000, 'finite_rows': 998784, 'max_abs_error': 2.842170943040401e-14}
+poc window_sum lanes=4
+poc window_sum lanes=4
+poc window_sum lanes=4
+poc window_sum lanes=4
+poc window_sum lanes=4
+window_sum {'passed': True, 'rows': 100032, 'finite_rows': 100032, 'max_abs_error': 0.0}
+restore {'terminal_epoch': 3, 'source_offset': 1, 'correctness': {'passed': True, 'rows': 64}}
+demotion {'terminal_epoch': 3, 'source_offset': 0, 'correctness': {'passed': True, 'rows': 4096}}
+
+Candidate Rust tests (including rollback-test.patch)
+running 16 tests
+test operator::join::runs::test_probe_compacts_consecutive_single_matches ... ok
+test operator::join::runs::packed_output_checks_only_final_envelope_sequences ... ok
+test operator::join::run_tests::test_match_limit_rejects_before_run_or_frontier_commit ... ok
+test state::table::page_tests::test_checkpointed_full_ticks_reuse_writable_pages_after_frozen_cut ... ok
+test operator::join::run_tests::test_later_morsel_sequence_overflow_fails_before_emission ... ok
+test state::table::page_tests::numeric_tick_tail_requires_the_same_entity_prefix_before_any_write ... ok
+test operator::window::partitioned::tests::test_window_sharding_failed_close_restores_lane_state_without_debiting_budget ... ok
+test state::table::page_tests::test_recurrent_tick_error_rolls_back_and_retries_restored_windows ... ok
+test operator::window::partitioned::tests::test_managed_window_empty_demotion_replaces_old_inventory ... ok
+test operator::window::partitioned::tests::test_managed_window_declines_shards_without_checkpoint_workspace ... ok
+test operator::window::partitioned::tests::test_managed_window_restores_existing_opaque_cut_over_shard_workspace ... ok
+test operator::rolling::kernel::slab::tests::repeated_numeric_tick_matches_dense_slices_after_restore_and_retry ... ok
+test operator::window::partitioned::tests::test_managed_window_demotion_keeps_existing_base_and_serial_delta ... ok
+test operator::rolling::kernel::slab::tests::test_numeric_slab_reuses_local_entity_indices_for_repeated_ticks ... ok
+test state::table::page_tests::test_poc_complete_cycle_rollback_nulls_and_frozen_pages ... ok
+test continuous::window_sharding_tests::test_managed_window_sharding_restores_canonical_cut ... ok
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 3564 filtered out; finished in 0.26s

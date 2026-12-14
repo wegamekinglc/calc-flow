@@ -1,0 +1,62 @@
+--- a/crates/calc-flow/src/state/table/page_tests.rs
++++ b/crates/calc-flow/src/state/table/page_tests.rs
+@@ -556,3 +556,59 @@
+     assert!(table.f64_history(history, a).unwrap().is_empty());
+     assert!(table.f64_history(history, b).unwrap().is_empty());
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn test_poc_complete_cycle_rollback_nulls_and_frozen_pages() {
++    use datafusion::arrow::array::Float64Array;
++    let mut table = StateTable::with_checkpointing(true);
++    let history = table.add_numeric_rows_column("mean", 20);
++    let order = [b"a", b"b", b"c", b"d"].map(|key| entity(&mut table, key));
++    table.begin().unwrap();
++    for id in order {
++        table.push_numeric_rows(history, id, Some(5.0)).unwrap();
++    }
++    table.commit().unwrap();
++    let mut serial = table.clone();
++    let _cut = table.freeze(1).unwrap();
++    let values = Float64Array::from_iter((0..262_144).map(|row| match row % 127 {
++        0 => None,
++        1 => Some(f64::NAN),
++        _ => Some(f64::from(row % 53) / 3.0),
++    }));
++    let mut expected = Vec::new();
++    serial.begin().unwrap();
++    serial
++        .write_numeric_repeated_tick(history, &order, 262_144, &values, false, |_, stats| {
++            expected.push((stats[0].valid_count >= 20).then(|| stats[0].mean().to_bits()));
++            Ok(())
++        })
++        .unwrap();
++    serial.commit().unwrap();
++    for retry in [false, true] {
++        table.begin().unwrap();
++        let result = table
++            .poc_means(&order, &values, false, 20)
++            .unwrap()
++            .unwrap();
++        assert!(
++            result
++                .iter()
++                .map(|v| v.map(f64::to_bits))
++                .eq(expected.iter().copied())
++        );
++        if retry {
++            table.commit().unwrap();
++            for id in order {
++                assert_eq!(
++                    table.f64_history(history, id).unwrap(),
++                    serial.f64_history(history, id).unwrap()
++                );
++            }
++        } else {
++            table.rollback().unwrap();
++            for id in order {
++                assert_eq!(table.f64_history(history, id).unwrap(), vec![Some(5.0)]);
++            }
++        }
++    }
++}
