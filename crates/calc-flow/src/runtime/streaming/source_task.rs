@@ -2068,7 +2068,7 @@ async fn send_source_data(
     sequence: u64,
 ) -> Result<bool> {
     inputs.metrics.record_data(cost, sequence)?;
-    if !send_fanout(&mut inputs.outputs, message, &inputs.cancellation).await? {
+    if !send_fanout_with_cost(&mut inputs.outputs, message, cost, &inputs.cancellation).await? {
         return Ok(false);
     }
     drain_inline(inputs).await?;
@@ -2227,26 +2227,37 @@ async fn send_fanout(
     message: StreamMessage,
     cancellation: &crate::CancellationToken,
 ) -> Result<bool> {
+    let cost = EnvelopeCost::of_message(&message)?;
+    send_fanout_with_cost(outputs, message, cost, cancellation).await
+}
+
+async fn send_fanout_with_cost(
+    outputs: &mut [OperatorEdgeSender],
+    message: StreamMessage,
+    cost: EnvelopeCost,
+    cancellation: &crate::CancellationToken,
+) -> Result<bool> {
     let Some((last, rest)) = outputs.split_last_mut() else {
         return Ok(true);
     };
     for output in rest {
-        if !send_edge(output, message.clone(), cancellation).await? {
+        if !send_edge(output, message.clone(), cost, cancellation).await? {
             return Ok(false);
         }
     }
-    send_edge(last, message, cancellation).await
+    send_edge(last, message, cost, cancellation).await
 }
 
 async fn send_edge(
     output: &mut OperatorEdgeSender,
     message: StreamMessage,
+    cost: EnvelopeCost,
     cancellation: &crate::CancellationToken,
 ) -> Result<bool> {
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Ok(false),
-        result = output.send(message) => match result {
+        result = output.send_observed_with_cost(message, cost, None) => match result {
             Err(CalcFlowError::EdgeClosed { .. }) if cancellation.is_cancelled() => Ok(false),
             result => result.map(|()| true),
         },
