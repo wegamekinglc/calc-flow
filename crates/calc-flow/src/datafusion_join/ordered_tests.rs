@@ -220,7 +220,7 @@ fn ordered_input() -> Batch {
     batch(&rows)
 }
 
-async fn check_scheduling(sql: &str) {
+async fn check_scheduling(sql: &str, release_worker: Option<tokio::sync::oneshot::Sender<()>>) {
     use futures::{FutureExt, StreamExt};
     let input = ordered_input();
     let mut tables = BTreeMap::from([("input".into(), input.clone())]);
@@ -251,6 +251,7 @@ async fn check_scheduling(sql: &str) {
     };
     assert!(drain.now_or_never().is_none());
     drop(stream);
+    drop(release_worker);
     // A cancelled probe can still be running on a blocking worker. All
     // references to the per-query output schema must be released promptly.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -264,12 +265,27 @@ async fn check_scheduling(sql: &str) {
 
 #[tokio::test]
 async fn ordered_serial_average_yields() {
-    check_scheduling(CUMULATIVE).await;
+    check_scheduling(CUMULATIVE, None).await;
 }
 
-#[tokio::test]
-async fn ordered_serial_probe_yields() {
-    check_scheduling(ASOF_SQL).await;
+#[test]
+fn ordered_serial_probe_yields() {
+    // Occupy the only blocking thread until the first poll and stream drop.
+    // An inline probe would still complete immediately on the caller.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let worker = runtime.spawn_blocking(move || {
+        ready.send(()).unwrap();
+        let _ = gate.blocking_recv();
+    });
+    started.blocking_recv().unwrap();
+    runtime.block_on(check_scheduling(ASOF_SQL, Some(release)));
+    runtime.block_on(worker).unwrap();
 }
 
 #[tokio::test]

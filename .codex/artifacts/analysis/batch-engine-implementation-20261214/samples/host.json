@@ -1,0 +1,29 @@
+{
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "start": 1797210759.8879204,
+  "load": [
+    2.033203125,
+    3.48876953125,
+    2.9296875
+  ],
+  "candidate": "24d39bb8e37f706c47ce93826d6da336769ca067",
+  "source": "b7168b4f032af4302ac62fa90b62b00b3ac46371",
+  "sha256": {
+    "base": "87bc5d316e3819cca5f31d5630269d0b46b6f06caa301c38113901ca994f8b0a",
+    "candidate": "3cadd469cde4ec8d7f1e172cc42ef912cea8b4847b0f1093d7dc82d02ef904ab"
+  },
+  "files": {
+    "plan.md": "bfcc76008195f99efb08bc5a2e8fa32f4cdbf9174599a1ca60676069b3a0d1f1",
+    "run.py": "9eaa3ea21ae02089f36df4404a483adc506e792e803796a1619ce6019a565960",
+    "worker.py": "7b02c7357f1cbad16f412d429fa5d78ab688e23740501eaaae9b4e7ecf6f2d0b"
+  },
+  "lock": "00fd245596861588b357563ea3b0b9a3d470ca360de281b32235c5fcdcedadc7",
+  "compiler": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-unknown-linux-gnu\nrelease: 1.95.0\nLLVM version: 22.1.2\n",
+  "cpu": "model name\t: 13th Gen Intel(R) Core(TM) i9-13900HX",
+  "elapsed": 178.55149302299833,
+  "end_load": [
+    2.3193359375,
+    2.67919921875,
+    2.69189453125
+  ]
+}

@@ -1,0 +1,720 @@
+{
+  "case": [
+    "sma20",
+    200000,
+    4,
+    10
+  ],
+  "identities": {
+    "base": {
+      "sha": "87bc5d316e3819cca5f31d5630269d0b46b6f06caa301c38113901ca994f8b0a",
+      "arrow": "24.0.0",
+      "numpy": "2.5.5",
+      "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+      "affinity": [
+        2,
+        4,
+        6,
+        8
+      ],
+      "input": "694c1a811ad88f92a5f934e2a15b8d2a231e62c99cd5e865a86ca54bada8586c"
+    },
+    "candidate": {
+      "sha": "3cadd469cde4ec8d7f1e172cc42ef912cea8b4847b0f1093d7dc82d02ef904ab",
+      "arrow": "24.0.0",
+      "numpy": "2.5.5",
+      "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+      "affinity": [
+        2,
+        4,
+        6,
+        8
+      ],
+      "input": "694c1a811ad88f92a5f934e2a15b8d2a231e62c99cd5e865a86ca54bada8586c"
+    }
+  },
+  "warmup": [
+    {
+      "base": {
+        "plans": [
+          "ProjectionExec: expr=[event_time@0 as event_time, sequence@1 as sequence, symbol@2 as symbol, price@3 as price, CASE WHEN count(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@4 = 20 THEN avg(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@5 END as value]\n  CalcFlowRollingExec: windows=2, route=sorted_partitions, kernel=sql-sum-count-v1:4b6e2a8d6074d1b52bc95e602b2d1b122e9a86cc3edc1da55544ea8ceaa46ff0, state_bytes_per_entity=384\n    SortExec: expr=[symbol@2 ASC NULLS LAST, event_time@0 ASC NULLS LAST, sequence@1 ASC NULLS LAST], preserve_partitioning=[true]\n      RepartitionExec: partitioning=Hash([symbol@2], 4), input_partitions=4\n        DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]\n"
+        ],
+        "node_timings": {
+          "query": {
+            "duration_ns": 16996172,
+            "input_rows": {
+              "input": 200000
+            },
+            "output_rows": {
+              "output": 200000
+            }
+          }
+        },
+        "wall_ns": 17439280,
+        "cpu_ns": 44228324,
+        "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+        "check": {
+          "passed": true,
+          "rows": 200000,
+          "finite_rows": 198784,
+          "max_abs_error": 2.842170943040401e-14
+        }
+      },
+      "candidate": {
+        "plans": [
+          "ProjectionExec: expr=[event_time@0 as event_time, sequence@1 as sequence, symbol@2 as symbol, price@3 as price, CASE WHEN count(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@4 = 20 THEN avg(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@5 END as value]\n  CalcFlowRollingExec: windows=2, route=sorted_partitions, kernel=sql-sum-count-v1:4b6e2a8d6074d1b52bc95e602b2d1b122e9a86cc3edc1da55544ea8ceaa46ff0, state_bytes_per_entity=384\n    SortExec: expr=[symbol@2 ASC NULLS LAST, event_time@0 ASC NULLS LAST, sequence@1 ASC NULLS LAST], preserve_partitioning=[true]\n      RepartitionExec: partitioning=Hash([symbol@2], 4), input_partitions=4\n        DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]\n"
+        ],
+        "node_timings": {
+          "query": {
+            "duration_ns": 15533374,
+            "input_rows": {
+              "input": 200000
+            },
+            "output_rows": {
+              "output": 200000
+            }
+          }
+        },
+        "wall_ns": 16020864,
+        "cpu_ns": 44679613,
+        "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+        "check": {
+          "passed": true,
+          "rows": 200000,
+          "finite_rows": 198784,
+          "max_abs_error": 2.842170943040401e-14
+        }
+      }
+    },
+    {
+      "base": {
+        "plans": [
+          "ProjectionExec: expr=[event_time@0 as event_time, sequence@1 as sequence, symbol@2 as symbol, price@3 as price, CASE WHEN count(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@4 = 20 THEN avg(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@5 END as value]\n  CalcFlowRollingExec: windows=2, route=sorted_partitions, kernel=sql-sum-count-v1:4b6e2a8d6074d1b52bc95e602b2d1b122e9a86cc3edc1da55544ea8ceaa46ff0, state_bytes_per_entity=384\n    SortExec: expr=[symbol@2 ASC NULLS LAST, event_time@0 ASC NULLS LAST, sequence@1 ASC NULLS LAST], preserve_partitioning=[true]\n      RepartitionExec: partitioning=Hash([symbol@2], 4), input_partitions=4\n        DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]\n"
+        ],
+        "node_timings": {
+          "query": {
+            "duration_ns": 17817516,
+            "input_rows": {
+              "input": 200000
+            },
+            "output_rows": {
+              "output": 200000
+            }
+          }
+        },
+        "wall_ns": 18339211,
+        "cpu_ns": 45646157,
+        "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+        "check": {
+          "passed": true,
+          "rows": 200000,
+          "finite_rows": 198784,
+          "max_abs_error": 2.842170943040401e-14
+        }
+      },
+      "candidate": {
+        "plans": [
+          "ProjectionExec: expr=[event_time@0 as event_time, sequence@1 as sequence, symbol@2 as symbol, price@3 as price, CASE WHEN count(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@4 = 20 THEN avg(input.price) PARTITION BY [input.symbol] ORDER BY [input.event_time ASC NULLS LAST, input.sequence ASC NULLS LAST] ROWS BETWEEN 19 PRECEDING AND CURRENT ROW@5 END as value]\n  CalcFlowRollingExec: windows=2, route=sorted_partitions, kernel=sql-sum-count-v1:4b6e2a8d6074d1b52bc95e602b2d1b122e9a86cc3edc1da55544ea8ceaa46ff0, state_bytes_per_entity=384\n    SortExec: expr=[symbol@2 ASC NULLS LAST, event_time@0 ASC NULLS LAST, sequence@1 ASC NULLS LAST], preserve_partitioning=[true]\n      RepartitionExec: partitioning=Hash([symbol@2], 4), input_partitions=4\n        DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]\n"
+        ],
+        "node_timings": {
+          "query": {
+            "duration_ns": 17040985,
+            "input_rows": {
+              "input": 200000
+            },
+            "output_rows": {
+              "output": 200000
+            }
+          }
+        },
+        "wall_ns": 17535676,
+        "cpu_ns": 44893822,
+        "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+        "check": {
+          "passed": true,
+          "rows": 200000,
+          "finite_rows": 198784,
+          "max_abs_error": 2.842170943040401e-14
+        }
+      }
+    }
+  ],
+  "rounds": [
+    [
+      {
+        "base": {
+          "wall_ns": 14910758,
+          "cpu_ns": 39358640,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 282931200
+        },
+        "candidate": {
+          "wall_ns": 14185868,
+          "cpu_ns": 38565674,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 282968064
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 14291515,
+          "cpu_ns": 40613945,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 283996160
+        },
+        "base": {
+          "wall_ns": 15234299,
+          "cpu_ns": 40952488,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 285011968
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 14260573,
+          "cpu_ns": 39340586,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 286453760
+        },
+        "candidate": {
+          "wall_ns": 14146310,
+          "cpu_ns": 40135743,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 285036544
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 13977334,
+          "cpu_ns": 39386875,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 286695424
+        },
+        "base": {
+          "wall_ns": 15182557,
+          "cpu_ns": 40123254,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287952896
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 13360094,
+          "cpu_ns": 38425459,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288018432
+        },
+        "candidate": {
+          "wall_ns": 14988899,
+          "cpu_ns": 40405188,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287174656
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 16964311,
+          "cpu_ns": 41075410,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287580160
+        },
+        "base": {
+          "wall_ns": 14156539,
+          "cpu_ns": 39743432,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287612928
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 14736329,
+          "cpu_ns": 41998215,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288038912
+        },
+        "candidate": {
+          "wall_ns": 13345241,
+          "cpu_ns": 39236362,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287768576
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 13668168,
+          "cpu_ns": 38190688,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288686080
+        },
+        "base": {
+          "wall_ns": 15332398,
+          "cpu_ns": 39794257,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288038912
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 13013863,
+          "cpu_ns": 38199273,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288530432
+        },
+        "candidate": {
+          "wall_ns": 13721072,
+          "cpu_ns": 39372620,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 289345536
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 13361527,
+          "cpu_ns": 38886870,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 290549760
+        },
+        "base": {
+          "wall_ns": 14523478,
+          "cpu_ns": 40261340,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288530432
+        }
+      }
+    ],
+    [
+      {
+        "candidate": {
+          "wall_ns": 12899215,
+          "cpu_ns": 38858712,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 283652096
+        },
+        "base": {
+          "wall_ns": 14881597,
+          "cpu_ns": 39425781,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 285933568
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 13863971,
+          "cpu_ns": 38281591,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287952896
+        },
+        "candidate": {
+          "wall_ns": 13319954,
+          "cpu_ns": 39086907,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 285102080
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 13158116,
+          "cpu_ns": 37412488,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 286109696
+        },
+        "base": {
+          "wall_ns": 13869328,
+          "cpu_ns": 37722864,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287952896
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 14118962,
+          "cpu_ns": 38480589,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288739328
+        },
+        "candidate": {
+          "wall_ns": 13238686,
+          "cpu_ns": 38546609,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 287428608
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 13843305,
+          "cpu_ns": 38304865,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288477184
+        },
+        "base": {
+          "wall_ns": 13719768,
+          "cpu_ns": 37280391,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 288800768
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 14793215,
+          "cpu_ns": 39128724,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 289062912
+        },
+        "candidate": {
+          "wall_ns": 20163274,
+          "cpu_ns": 47676264,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 289464320
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 14757626,
+          "cpu_ns": 38719938,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 290054144
+        },
+        "base": {
+          "wall_ns": 13994176,
+          "cpu_ns": 39137354,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 289091584
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 13788330,
+          "cpu_ns": 39348294,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 289259520
+        },
+        "candidate": {
+          "wall_ns": 13379389,
+          "cpu_ns": 37615472,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 290054144
+        }
+      },
+      {
+        "candidate": {
+          "wall_ns": 13415135,
+          "cpu_ns": 38400563,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 290316288
+        },
+        "base": {
+          "wall_ns": 14231946,
+          "cpu_ns": 38240053,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 289390592
+        }
+      },
+      {
+        "base": {
+          "wall_ns": 12690022,
+          "cpu_ns": 38045083,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 289390592
+        },
+        "candidate": {
+          "wall_ns": 13163745,
+          "cpu_ns": 36688217,
+          "output": "a6793795611aac72be434f6bdc488add44566d2bdf1ad087c43cc3c603638616",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 198784,
+            "max_abs_error": 2.842170943040401e-14
+          },
+          "released": 290316288
+        }
+      }
+    ]
+  ],
+  "primary": "wall_ns",
+  "stats": {
+    "head_p50": 13694620.0,
+    "head_p95": 17124259.150000002,
+    "head_min": 12899215,
+    "head_max": 20163274,
+    "rows_per_second": 14604275.255538307,
+    "samples": 20,
+    "base_p50": 14194242.5,
+    "change_percent": -3.5198954787478143,
+    "round_changes": [
+      -5.525042608314445,
+      -3.444905494904532
+    ],
+    "round_min_changes": [
+      2.5463461540973675,
+      1.648484139743811
+    ],
+    "round_intervals": [
+      {
+        "median": -5.525042608314445,
+        "low": -9.439854389787305,
+        "high": 12.19156841261746,
+        "coverage": 0.978515625
+      },
+      {
+        "median": -3.444905494904532,
+        "low": -6.234707622274216,
+        "high": 5.455483766961344,
+        "coverage": 0.978515625
+      }
+    ],
+    "verdict": "inconclusive",
+    "base_p95": 15239203.950000001,
+    "base_rows_per_second": 14090220.03111473
+  },
+  "medians": {
+    "cpu_ns": {
+      "base": 39238970.0,
+      "candidate": 38872791.0
+    },
+    "released": {
+      "base": 288038912.0,
+      "candidate": 287674368.0
+    }
+  },
+  "elapsed": 33.11858907499118,
+  "load": [
+    1.6376953125,
+    3.25,
+    2.8671875
+  ]
+}

@@ -1,0 +1,696 @@
+{
+  "case": [
+    "asof_join",
+    200000,
+    1,
+    10
+  ],
+  "identities": {
+    "base": {
+      "sha": "87bc5d316e3819cca5f31d5630269d0b46b6f06caa301c38113901ca994f8b0a",
+      "arrow": "24.0.0",
+      "numpy": "2.5.5",
+      "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+      "affinity": [
+        2
+      ],
+      "input": "607eda7a8e6a8a4626b323a9dd179d59220b227bed3732239d5f35a54e5a142c"
+    },
+    "candidate": {
+      "sha": "3cadd469cde4ec8d7f1e172cc42ef912cea8b4847b0f1093d7dc82d02ef904ab",
+      "arrow": "24.0.0",
+      "numpy": "2.5.5",
+      "python": "3.13.18 (main, Dec  1 2026, 15:54:21) [Clang 23.1.3 ]",
+      "affinity": [
+        2
+      ],
+      "input": "607eda7a8e6a8a4626b323a9dd179d59220b227bed3732239d5f35a54e5a142c"
+    }
+  },
+  "warmup": [],
+  "rounds": [
+    [
+      {
+        "base": {
+          "before": 185716736,
+          "peak": 235753472,
+          "held": 235753472,
+          "released": 213700608,
+          "growth": 50036736,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185257984,
+          "peak": 216129536,
+          "held": 216129536,
+          "released": 216735744,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 185298944,
+          "peak": 216178688,
+          "held": 216178688,
+          "released": 216784896,
+          "growth": 30879744,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185364480,
+          "peak": 235511808,
+          "held": 235511808,
+          "released": 213348352,
+          "growth": 50147328,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185384960,
+          "peak": 235573248,
+          "held": 235573248,
+          "released": 213372928,
+          "growth": 50188288,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185077760,
+          "peak": 215953408,
+          "held": 215953408,
+          "released": 216559616,
+          "growth": 30875648,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 185372672,
+          "peak": 216248320,
+          "held": 216248320,
+          "released": 216854528,
+          "growth": 30875648,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185536512,
+          "peak": 235741184,
+          "held": 235741184,
+          "released": 213524480,
+          "growth": 50204672,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185720832,
+          "peak": 235745280,
+          "held": 235745280,
+          "released": 213700608,
+          "growth": 50024448,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 184946688,
+          "peak": 215818240,
+          "held": 215818240,
+          "released": 216424448,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 184897536,
+          "peak": 215777280,
+          "held": 215777280,
+          "released": 216383488,
+          "growth": 30879744,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185454592,
+          "peak": 235642880,
+          "held": 235642880,
+          "released": 213442560,
+          "growth": 50188288,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185434112,
+          "peak": 235610112,
+          "held": 235610112,
+          "released": 213422080,
+          "growth": 50176000,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185323520,
+          "peak": 216199168,
+          "held": 216199168,
+          "released": 216805376,
+          "growth": 30875648,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 185511936,
+          "peak": 216383488,
+          "held": 216383488,
+          "released": 216989696,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185380864,
+          "peak": 235581440,
+          "held": 235581440,
+          "released": 213364736,
+          "growth": 50200576,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185446400,
+          "peak": 235597824,
+          "held": 235597824,
+          "released": 213430272,
+          "growth": 50151424,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185012224,
+          "peak": 215887872,
+          "held": 215887872,
+          "released": 216494080,
+          "growth": 30875648,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 185180160,
+          "peak": 216051712,
+          "held": 216051712,
+          "released": 216657920,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185282560,
+          "peak": 235470848,
+          "held": 235470848,
+          "released": 213270528,
+          "growth": 50188288,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      }
+    ],
+    [
+      {
+        "candidate": {
+          "before": 185507840,
+          "peak": 216379392,
+          "held": 216379392,
+          "released": 216985600,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185417728,
+          "peak": 235622400,
+          "held": 235622400,
+          "released": 213405696,
+          "growth": 50204672,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185360384,
+          "peak": 235536384,
+          "held": 235536384,
+          "released": 213348352,
+          "growth": 50176000,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185126912,
+          "peak": 215998464,
+          "held": 215998464,
+          "released": 216604672,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 185397248,
+          "peak": 216276992,
+          "held": 216276992,
+          "released": 216883200,
+          "growth": 30879744,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185290752,
+          "peak": 235442176,
+          "held": 235442176,
+          "released": 213274624,
+          "growth": 50151424,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185315328,
+          "peak": 235491328,
+          "held": 235491328,
+          "released": 213303296,
+          "growth": 50176000,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185409536,
+          "peak": 216285184,
+          "held": 216285184,
+          "released": 216891392,
+          "growth": 30875648,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 184975360,
+          "peak": 215822336,
+          "held": 215822336,
+          "released": 216428544,
+          "growth": 30846976,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185405440,
+          "peak": 235606016,
+          "held": 235606016,
+          "released": 213389312,
+          "growth": 50200576,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185470976,
+          "peak": 235646976,
+          "held": 235646976,
+          "released": 213458944,
+          "growth": 50176000,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185200640,
+          "peak": 216072192,
+          "held": 216072192,
+          "released": 216678400,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 185171968,
+          "peak": 216047616,
+          "held": 216047616,
+          "released": 216653824,
+          "growth": 30875648,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185417728,
+          "peak": 235622400,
+          "held": 235622400,
+          "released": 213405696,
+          "growth": 50204672,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185307136,
+          "peak": 235458560,
+          "held": 235458560,
+          "released": 213291008,
+          "growth": 50151424,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185270272,
+          "peak": 216145920,
+          "held": 216145920,
+          "released": 216752128,
+          "growth": 30875648,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "candidate": {
+          "before": 185339904,
+          "peak": 216211456,
+          "held": 216211456,
+          "released": 216817664,
+          "growth": 30871552,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "base": {
+          "before": 185810944,
+          "peak": 235814912,
+          "held": 235814912,
+          "released": 213794816,
+          "growth": 50003968,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      },
+      {
+        "base": {
+          "before": 185712640,
+          "peak": 235745280,
+          "held": 235745280,
+          "released": 213692416,
+          "growth": 50032640,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        },
+        "candidate": {
+          "before": 185192448,
+          "peak": 216072192,
+          "held": 216072192,
+          "released": 216678400,
+          "growth": 30879744,
+          "output": "8077c3ed479eb4de457d76545debbeb0a2e10c65de40b08d50649d5683aadbbf",
+          "check": {
+            "passed": true,
+            "rows": 200000,
+            "finite_rows": 200000,
+            "max_abs_error": 0.0
+          }
+        }
+      }
+    ]
+  ],
+  "primary": "peak",
+  "stats": {
+    "head_p50": 216100864.0,
+    "head_p95": 216379596.8,
+    "head_min": 215777280,
+    "head_max": 216383488,
+    "rows_per_second": null,
+    "samples": 20,
+    "base_p50": 235608064.0,
+    "change_percent": -8.279512877793515,
+    "round_changes": [
+      -8.296339335518665,
+      -8.300950505191818
+    ],
+    "round_min_changes": [
+      -8.363484553298084,
+      -8.333188357892174
+    ],
+    "round_intervals": [
+      {
+        "median": -8.296339335518665,
+        "low": -8.430384147401359,
+        "high": -8.208981181954156,
+        "coverage": 0.978515625
+      },
+      {
+        "median": -8.300950505191818,
+        "low": -8.345061245764917,
+        "high": -8.155775485711303,
+        "coverage": 0.978515625
+      }
+    ],
+    "verdict": "improved",
+    "base_p95": 235756544.0
+  },
+  "medians": {
+    "before": {
+      "base": 185417728.0,
+      "candidate": 185229312.0
+    },
+    "growth": {
+      "base": 50176000.0,
+      "candidate": 30875648.0
+    },
+    "held": {
+      "base": 235608064.0,
+      "candidate": 216100864.0
+    },
+    "released": {
+      "base": 213405696.0,
+      "candidate": 216707072.0
+    }
+  },
+  "elapsed": 100.0346615749877,
+  "load": [
+    1.28857421875,
+    2.806640625,
+    2.73828125
+  ]
+}

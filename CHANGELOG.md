@@ -14,6 +14,7 @@ measurements. Use the current guides for supported behavior.
   Run bounded parallel probes for ordered zero-tolerance joins and scan
   cumulative averages by key in eligible
   [single-node batch queries](docs/table-engine/sql-datafusion-performance.md#ordered-batch-queries).
+  See the [batch performance and memory report](.codex/artifacts/analysis/batch-engine-implementation-20261214/README.md).
 
 - 2026-12-14 — Keep ordinary window groups in one row loop and verify
   repeated integer keys before reusing their group IDs. Clear checkpoint
