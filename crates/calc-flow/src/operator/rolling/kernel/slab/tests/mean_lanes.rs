@@ -240,9 +240,10 @@ async fn mean_validity_follows_the_last_null_across_unequal_lanes() {
     // confined to the first tick, and a longer gap in just the second lane.
     for missing in [0, 1, 23] {
         let mut columns = batch.columns().to_vec();
-        columns[2] = Arc::new(Float64Array::from_iter(
-            (0..batch.num_rows()).map(|row| (row % 4 != 2 || row / 4 >= missing).then_some(2.0)),
-        ));
+        let values = (0..batch.num_rows())
+            .map(|row| (row % 4 != 2 || row / 4 >= missing).then_some(2.0))
+            .collect::<Float64Array>();
+        columns[2] = Arc::new(values);
         let input = RecordBatch::try_new(batch.schema(), columns).unwrap();
         let mut state = RollingKernelState::default();
         let mut update = plan

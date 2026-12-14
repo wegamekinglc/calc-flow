@@ -347,7 +347,7 @@ fn mean_worker_uses_reserved_output_storage() {
     let result = result.unwrap();
     assert_eq!(result.len(), lanes[0].row_count());
     assert_eq!(result.null_count(), 36);
-    assert_eq!(result.value(36), 2.0);
+    assert_eq!(result.value(36).to_bits(), 2.0_f64.to_bits());
     // Allow small Arrow metadata, but neither the 1 MiB value buffer nor
     // the 16 KiB validity bitmap should be allocated by the worker.
     eprintln!("mean worker {allocation:?}");
