@@ -153,6 +153,7 @@ def _compile_stream(
     dict[str, tuple[str, ...]],
     dict[str, tuple[str, str]],
     frozenset[str],
+    dict[str, Any],
 ]:
     from calc_flow.symbolic.lower.program import lower_program_document
 
@@ -194,6 +195,7 @@ def _compile_stream(
             names,
             sinks,
             _snapshot_inputs(document, bindings),
+            document,
         )
 
 
@@ -347,7 +349,7 @@ class StreamResults(Generic[T]):
         )
         config = _resolved_config(self._request.config, False)
         config._native()
-        plan, names, outputs, snapshots = await _run_blocking_compile(
+        plan, names, outputs, snapshots, _ = await _run_blocking_compile(
             _compile_stream, self._request
         )
         plan._inner.validate_runtime_config(config._native())
