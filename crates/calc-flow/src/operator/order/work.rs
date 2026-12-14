@@ -42,7 +42,10 @@ impl FinalWork {
         let pool: Arc<dyn MemoryPool> = self.pool.clone();
         check()?;
         let table = history.batch.table_payload()?;
-        let input = concat_batches(table.schema(), table.batches()).map_err(owned::error)?;
+        let input = match table.batches() {
+            [single] => single.clone(),
+            batches => concat_batches(table.schema(), batches).map_err(owned::error)?,
+        };
         let indices = self.sorted_indices(&input)?;
         let batch = take_batch(&input, &indices, check)?;
         let batch = match &self.analytic {
