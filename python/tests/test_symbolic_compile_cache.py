@@ -324,3 +324,29 @@ def test_collect_does_not_repopulate_template_invalidated_during_lowering(monkey
         result = program.collect({"events": pa.table({"value": [1]})}, runtime=runtime)
         assert result["result"].to_pydict() == {"incremented": [2]}
     assert len(preparations) == 2
+
+
+def test_schema_cache_key_serialization_is_reused() -> None:
+    from calc_flow._schema_cache import schema_bytes
+
+    class Serialized:
+        def to_pybytes(self) -> bytes:
+            return b"schema"
+
+    class Schema:
+        calls = 0
+
+        def __hash__(self) -> int:
+            return 7919
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Schema)
+
+        def serialize(self) -> Serialized:
+            self.calls += 1
+            return Serialized()
+
+    schema = Schema()
+    assert schema_bytes(schema) == b"schema"
+    assert schema_bytes(schema) == b"schema"
+    assert schema.calls == 1
