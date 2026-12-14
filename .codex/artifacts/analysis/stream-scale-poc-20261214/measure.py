@@ -145,6 +145,17 @@ def finish(proc):
         raise RuntimeError("worker failed")
 
 
+def check_dispatch(name, threads, arm, pair, stderr):
+    expected = (
+        arm == "candidate" and threads == 4 and name in {"join", "sma20", "window_sum"}
+    )
+    markers = [line for line in stderr.splitlines() if line.startswith("poc ")]
+    wanted = [f"poc {name} lanes=4"] * (pair + 1) if expected else []
+    if markers != wanted:
+        raise ValueError(f"unexpected dispatch {name} {arm} {markers}")
+    return bool(markers)
+
+
 def run_case(name, threads):
     rows = []
     reference = None
@@ -182,19 +193,8 @@ def run_case(name, threads):
                     if not line:
                         raise RuntimeError(log.read_text())
                     sample = json.loads(line)
-                    expected = (
-                        arm == "candidate"
-                        and threads == 4
-                        and name in {"join", "sma20", "window_sum"}
-                    )
-                    hits = log.read_text().splitlines().count(f"poc {name} lanes=4")
-                    if hits != (pair + 1 if expected else 0):
-                        raise ValueError(
-                            f"unexpected dispatch {name} {arm} {hits} {log.read_text()}"
-                        )
-                    if sample["rolling_lanes"] != (
-                        4 if expected and name == "sma20" else 0
-                    ):
+                    hit = check_dispatch(name, threads, arm, pair, log.read_text())
+                    if sample["rolling_lanes"] != (4 if hit and name == "sma20" else 0):
                         raise ValueError("unexpected numeric work")
                     key = (sample["digest"], sample["rows"], sample["batches"])
                     if reference is None:
@@ -209,7 +209,7 @@ def run_case(name, threads):
                             pair=pair,
                             position=position,
                             arm=arm,
-                            parallel_hit=int(expected),
+                            parallel_hit=int(hit),
                             **sample,
                         )
                     )
