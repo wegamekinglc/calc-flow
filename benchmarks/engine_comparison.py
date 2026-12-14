@@ -322,7 +322,11 @@ def _calc_flow(data: Workload, scenario: str, target_partitions: int = THREADS):
     )
     plan = (
         PipelineBuilder("suite-sql")
-        .with_datafusion_config(target_partitions=target_partitions, batch_size=8192)
+        .with_datafusion_config(
+            target_partitions=target_partitions,
+            batch_size=8192,
+            collect_diagnostics=False,
+        )
         .sql("query", sql_query(scenario), aliases=aliases)
         .compile_batch()
     )
@@ -337,7 +341,12 @@ def _calc_flow(data: Workload, scenario: str, target_partitions: int = THREADS):
 def _native_window_batch(data: Workload):
     program = stream_program("group_by", data.table, data.dimension).for_mode("batch")
     plan = program.compile_batch(
-        options=RunOptions(datafusion=DataFusionConfig(target_partitions=1))
+        options=RunOptions(
+            datafusion=DataFusionConfig(
+                target_partitions=1,
+                collect_diagnostics=False,
+            )
+        )
     )
     (source,) = plan.external_inputs
     (output,) = plan.external_outputs

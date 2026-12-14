@@ -419,6 +419,11 @@ counts, fixed-mode Calc Flow runs can also use fewer effective partitions than
 the requested `4T`; the heading names the requested configuration, not a
 measured concurrency value.
 
+Engine-matrix Calc Flow SQL and native-window cases compile with
+`collect_diagnostics=False`, so plan text and physical metric traversal are not
+part of either side of those comparisons. The dedicated SQL performance
+benchmark and runtime diagnostics still exercise them.
+
 The engineering engine matrix and the report-operator Finance-Python table are
 separate scopes. Engine-matrix samples include the prepared-frame copy, first
 window masking, and disabled GC described above. The report-operator table times
