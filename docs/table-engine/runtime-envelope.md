@@ -1103,6 +1103,10 @@ records the last null position. The operator interleaves values in input
 order, copies validity through the last cycle containing any null and marks
 the remaining rows valid in bulk.
 
+A lane reads Float64 values directly when its input slice has no nulls.
+Nullable input keeps the Arrow validity check. Both paths apply the same
+NaN policy.
+
 Between scheduled rebuilds, a lane can replace a finite value with another
 finite value using the same compensated sum operation. Both counts stay
 unchanged. This requires a mean-only accumulator with at least two finite

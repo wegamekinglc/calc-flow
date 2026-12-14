@@ -12,7 +12,7 @@ measurements. Use the current guides for supported behavior.
 - 2026-12-15 — Skip redundant counter updates when
   [rolling mean workers](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   replace finite samples between rebuilds.
-  See the [paired measurements](.codex/artifacts/analysis/rolling-finite-mean-20261215/README.md).
+  See the [paired measurements](.codex/artifacts/analysis/rolling-finite-mean-20261215/dense-input/README.md).
 
 - 2026-12-14 — Verify repeated Utf8 keys and timestamps separately for
   [ordered rolling input](docs/table-engine/runtime-envelope.md#execution-paths).
