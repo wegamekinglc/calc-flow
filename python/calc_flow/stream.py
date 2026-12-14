@@ -160,15 +160,67 @@ def _compile_stream(
     selected = _selected_runtime(request.runtime)
     with selected._registration_lock:
         _gate(request.program, selected, request.portability)
-        bindings = _BatchBindings()
-        document = lower_program_document(
-            request.program,
-            selected,
-            "stream",
-            _bindings=bindings,
-            datafusion=request.datafusion,
-        )
-        names, outputs = bindings.names()
+        connector_inputs = _connector_inputs(request)
+        if connector_inputs:
+            bindings = _BatchBindings()
+            document = lower_program_document(
+                request.program,
+                selected,
+                "stream",
+                _bindings=bindings,
+                datafusion=request.datafusion,
+            )
+            names, outputs = bindings.names()
+            snapshots = _snapshot_inputs(document, bindings)
+            canonical = None
+        else:
+            from calc_flow.symbolic.distinct import (
+                cache_policy as distinct_cache_policy,
+            )
+            from calc_flow.symbolic.event_window_sql import (
+                cache_policy as window_cache_policy,
+            )
+            from calc_flow.symbolic.inner_join_sql import (
+                cache_policy as join_cache_policy,
+            )
+            from calc_flow.symbolic.order import cache_policy as order_cache_policy
+            from calc_flow.symbolic.over import cache_policy as over_cache_policy
+            from calc_flow.symbolic.union import cache_policy
+
+            key = (
+                "stream_lowering",
+                request.program.fingerprint,
+                tuple(value._node.node_bytes for value in request.program.inputs),
+                request.datafusion,
+                *cache_policy(request.program, selected),
+                *window_cache_policy(request.program),
+                *distinct_cache_policy(request.program),
+                *order_cache_policy(request.program),
+                *over_cache_policy(request.program),
+                *join_cache_policy(request.program),
+            )
+
+            def lower():
+                bindings = _BatchBindings()
+                document = lower_program_document(
+                    request.program,
+                    selected,
+                    "stream",
+                    _bindings=bindings,
+                    datafusion=request.datafusion,
+                )
+                names, outputs = bindings.names()
+                return (
+                    document,
+                    _canonical(document),
+                    names,
+                    outputs,
+                    _snapshot_inputs(document, bindings),
+                )
+
+            document, canonical, names, outputs, snapshots = (
+                selected._cached_symbolic_compile(key, lower)
+            )
         reserved = {node["id"] for node in document["graph"]["nodes"]}
         sinks = {}
         for index, (logical, physical) in enumerate(outputs.items()):
@@ -177,7 +229,7 @@ def _compile_stream(
                 sink_id += "_"
             reserved.add(sink_id)
             sinks[logical] = (physical, sink_id)
-        if _connector_inputs(request):
+        if connector_inputs:
             expected = _validate_request(request)
             document["sources"] = _source_entries(request.inputs, expected, names)
             budget = (request.config or StreamRuntimeConfig()).edge_budget
@@ -185,16 +237,17 @@ def _compile_stream(
                 max_batch_rows=budget.max_rows,
                 max_batch_bytes=budget.max_bytes,
             )
+            canonical = _canonical(document)
             plan = StreamExecutionPlan(
-                selected._inner._compile_stream_connector_results(_canonical(document))
+                selected._inner._compile_stream_connector_results(canonical)
             )
         else:
-            plan = selected._compile_stream_graph_project(_canonical(document))
+            plan = selected._compile_stream_graph_project(canonical)
         return (
             plan,
             names,
             sinks,
-            _snapshot_inputs(document, bindings),
+            snapshots,
             document,
         )
 
