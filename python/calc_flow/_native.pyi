@@ -380,6 +380,9 @@ class Batch:
     ) -> Batch:
         """Build an internal Python-provider batch; this is not a stable public API."""
         ...
+    def _replace_array(self, array: object) -> Batch:
+        """Replace a Python-provider batch array while preserving its metadata."""
+        ...
     @staticmethod
     def _new_owned_numpy(shape: Sequence[int], dtype: str) -> tuple[object, object]:
         """Allocate private Rust-owned NumPy storage."""
