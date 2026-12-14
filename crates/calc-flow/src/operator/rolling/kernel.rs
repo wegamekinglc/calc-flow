@@ -550,6 +550,26 @@ impl<'a> DirectOrderColumns<'a> {
         })
     }
 
+    /// Strictly increasing keys break every time tie inside a cycle. At a
+    /// wrap the time must advance, including the start of a partial cycle.
+    fn proves_periodic_order(&self) -> bool {
+        // Avoid probing the key period for small, single-key or untied input.
+        if self.times.len() < REPEATED_UTF8_MIN_ROWS
+            || self.times[0] != self.times[1]
+            || self.entities.value(0) >= self.entities.value(1)
+        {
+            return false;
+        }
+        let Some(period) = repeated_utf8_period(self.entities) else {
+            return false;
+        };
+        (2..period).all(|row| self.entities.value(row - 1) < self.entities.value(row))
+            && self.times.is_sorted()
+            && (period..self.times.len())
+                .step_by(period)
+                .all(|row| self.times[row - 1] < self.times[row])
+    }
+
     fn compare(&self, left: usize, right: usize) -> Ordering {
         #[cfg(test)]
         DIRECT_ORDER_COMPARISONS.set(DIRECT_ORDER_COMPARISONS.get() + 1);
@@ -1501,8 +1521,12 @@ impl RollingKernelPlan {
         let Some(columns) = DirectOrderColumns::new(self, input) else {
             return self.encoded_order_scan(input, node_id);
         };
-        let violation = (1..input.num_rows())
-            .find_map(|row| self.order_violation(columns.compare(row - 1, row), row));
+        let violation = if columns.proves_periodic_order() {
+            None
+        } else {
+            (1..input.num_rows())
+                .find_map(|row| self.order_violation(columns.compare(row - 1, row), row))
+        };
         let bounds = input
             .num_rows()
             .checked_sub(1)
