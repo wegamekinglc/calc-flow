@@ -1,0 +1,151 @@
+--- a/crates/calc-flow/src/state/table/core.rs
++++ b/crates/calc-flow/src/state/table/core.rs
+@@ -2119,15 +2119,15 @@
+     ) -> Result<Option<Float64Array>> {
+         let width = order.len();
+         if values.len() < 262_144
+-            || width < 4
+-            || !width.is_multiple_of(4)
++            || width < 2
++            || !width.is_multiple_of(2)
+             || !values.len().is_multiple_of(width)
+             || !order
+                 .windows(2)
+                 .all(|p| p[0].row.checked_add(1) == Some(p[1].row))
+             || !self.full_tick_entities_are_valid(order)
+             || !Self::full_tick_order_is_valid(order)
+-            || !tokio::runtime::Handle::try_current().is_ok_and(|h| h.metrics().num_workers() >= 4)
++            || !tokio::runtime::Handle::try_current().is_ok_and(|h| h.metrics().num_workers() >= 2)
+         {
+             return Ok(None);
+         }
+@@ -2155,7 +2155,7 @@
+             .get_mut(&KeyGroupId(0))
+             .expect("validated")
+             .rings[0];
+-        let stride = width / 4;
++        let stride = width / 2;
+         let mut chunks = tokio::task::block_in_place(|| {
+             std::thread::scope(|scope| {
+                 let jobs = pages[first..first + width]
+@@ -2167,7 +2167,7 @@
+                                 id,
+                                 undo: Vec::new(),
+                             };
+-                            let mut out = Vec::with_capacity(values.len() / 4);
++                            let mut out = Vec::with_capacity(values.len() / 2);
+                             let mut nulls = Vec::new();
+                             let result = (|| -> Result<()> {
+                                 let mut slots = slice
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab.rs
+@@ -850,14 +850,14 @@
+             && let Some(array) =
+                 table.poc_means(&resolved, values, self.nan_as_value, (*min_periods).max(1))?
+         {
+-            eprintln!("poc sma20 lanes=4");
++            eprintln!("poc sma20 lanes=2");
+             if let Some(recorder) = observer {
+                 recorder.add(RollingWork::NumericRows, input_rows);
+                 recorder.add(
+                     RollingWork::NumericParallelRows,
+                     input_rows - resolved.len(),
+                 );
+-                recorder.add(RollingWork::NumericLanesStarted, 4);
++                recorder.add(RollingWork::NumericLanesStarted, 2);
+                 recorder.add(RollingWork::NumericParallelCalls, 1);
+             }
+             return Ok(vec![Arc::new(array)]);
+--- a/crates/calc-flow/src/operator/join/runs.rs
++++ b/crates/calc-flow/src/operator/join/runs.rs
+@@ -1576,14 +1576,14 @@
+             && output.product.is_some()
+             && incoming.len() >= 64
+             && incoming.iter().all(|part| part.retain.true_count() == 0)
+-            && tokio::runtime::Handle::try_current().is_ok_and(|h| h.metrics().num_workers() >= 4)
++            && tokio::runtime::Handle::try_current().is_ok_and(|h| h.metrics().num_workers() >= 2)
+         {
+             let right = &self.sides[JoinSide::Right.index()];
+             let bounds = self.bounds;
+             tokio::task::block_in_place(|| {
+                 std::thread::scope(|scope| {
+                     let workers = incoming
+-                        .chunks(incoming.len().div_ceil(4))
++                        .chunks(incoming.len().div_ceil(2))
+                         .map(|part| {
+                             scope.spawn(move || {
+                                 part.iter()
+@@ -1621,7 +1621,7 @@
+             let pieces = tokio::task::block_in_place(|| {
+                 std::thread::scope(|scope| {
+                     let workers = prepared
+-                        .chunks(prepared.len().div_ceil(4))
++                        .chunks(prepared.len().div_ceil(2))
+                         .map(|part| {
+                             scope.spawn(move || {
+                                 let mut metadata = None;
+@@ -1655,7 +1655,7 @@
+             let next = next_output_sequence(self.next_output, envelopes.len())?;
+             check()?;
+             matches.witnesses.seal(self);
+-            eprintln!("poc join lanes=4");
++            eprintln!("poc join lanes=2");
+             return Ok(PreparedRuns {
+                 incoming_side,
+                 matched_rows: matches.count,
+--- a/crates/calc-flow/src/operator/window/partitioned.rs
++++ b/crates/calc-flow/src/operator/window/partitioned.rs
+@@ -26,7 +26,7 @@
+
+ mod checkpoint;
+
+-const LANES: usize = 4;
++const LANES: usize = 2;
+ const PILOT_MIN_ROWS: usize = 262_144;
+ const ROW_WORK_BYTES: usize = 512;
+ const UTF8_TILE_WORDS: usize = 8;
+@@ -36,7 +36,7 @@
+ struct WindowPartitionRequest {
+     pilot: bool,
+     #[cfg(test)]
+-    work: Option<Arc<[std::sync::atomic::AtomicUsize; LANES]>>,
++    work: Option<Arc<[std::sync::atomic::AtomicUsize; 4]>>,
+     #[cfg(test)]
+     route_probe: Option<Arc<WindowRouteProbe>>,
+ }
+@@ -611,7 +611,7 @@
+     hash: ahash::RandomState,
+     pilot: bool,
+     #[cfg(test)]
+-    work: Option<Arc<[std::sync::atomic::AtomicUsize; LANES]>>,
++    work: Option<Arc<[std::sync::atomic::AtomicUsize; 4]>>,
+     #[cfg(test)]
+     route_probe: Option<Arc<WindowRouteProbe>>,
+ }
+@@ -673,7 +673,7 @@
+     fn take_committed_for_serial(&mut self) -> BTreeMap<WindowKey, AccumulatorRow> {
+         let base = (0..LANES)
+             .max_by_key(|&lane| self.replicas[lane].state.accumulators.len())
+-            .expect("four Window lanes");
++            .expect("two Window lanes");
+         let mut committed = mem::take(&mut self.replica_mut(base).state.accumulators);
+         // Move one entry at a time instead of rebuilding and retaining whole trees.
+         for lane in (0..LANES).filter(|&lane| lane != base) {
+@@ -1117,7 +1117,7 @@
+ fn balanced_routes(routes: &[Route; LANES], rows: usize) -> bool {
+     routes
+         .iter()
+-        .all(|route| route.rows != 0 && route.rows <= rows / 2)
++        .all(|route| route.rows != 0 && route.rows <= rows - rows.div_ceil(4))
+ }
+
+ struct Route {
+@@ -1196,7 +1196,7 @@
+     operator_id: String,
+     watermark: Option<EventTime>,
+     #[cfg(test)]
+-    work: Option<Arc<[std::sync::atomic::AtomicUsize; LANES]>>,
++    work: Option<Arc<[std::sync::atomic::AtomicUsize; 4]>>,
+ }
+
+ impl WindowShardWork {

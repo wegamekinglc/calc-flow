@@ -17,10 +17,10 @@ from scripts.benchmark_suite.report import (
 )
 
 
-def aggregate(data):
+def aggregate(data, left="base", right="candidate"):
     measured = [r for r in data if int(r["pair"])]
     rows = {}
-    for arm in ("base", "candidate"):
+    for arm in (left, right):
         values = [r for r in measured if r["arm"] == arm]
         rounds = [
             [float(v["seconds"]) for v in values if int(v["round"]) == rnd]
@@ -49,7 +49,7 @@ def aggregate(data):
         change_pct=100 * (b["p50_ms"] / a["p50_ms"] - 1),
         speedup=a["p50_ms"] / b["p50_ms"],
     )
-    for label, arm in rows.items():
+    for label, arm in zip(("base", "candidate"), (a, b), strict=True):
         for key, val in arm.items():
             if key != "rounds":
                 row[label + "_" + key] = val
@@ -63,10 +63,12 @@ def verify(data):
     actual = [
         (int(v["round"]), int(v["pair"]), int(v["position"]), v["arm"]) for v in data
     ]
+    two = data[0]["threads"] == "2"
+    budget = 2 if data[0]["case"] == "sma20/cpu-2" else 4
     expected = []
     for rnd in range(ROUNDS):
         for i in range(SAMPLES + 1):
-            arms = ("base", "candidate")
+            arms = ("base", "original", "candidate") if two else ("base", "candidate")
             if (rnd + max(0, i - 1)) % 2:
                 arms = arms[::-1]
             expected.extend((rnd + 1, i, k, a) for k, a in enumerate(arms))
@@ -76,7 +78,7 @@ def verify(data):
     if len(keys) != 1 or any(v["passed"] != "True" for v in data):
         raise ValueError("oracle or delivery order mismatch")
     for v in data:
-        if not 0 < float(v["cpu_seconds"]) <= 4 * float(v["clock_wall"]):
+        if not 0 < float(v["cpu_seconds"]) <= budget * float(v["clock_wall"]):
             raise ValueError("unexpected resource usage")
 
 
@@ -88,12 +90,26 @@ def summarize(path):
         grouped.setdefault((v["case"], v["threads"]), []).append(v)
     for data in grouped.values():
         verify(data)
-        yield aggregate(data)
+        if data[0]["threads"] == "2":
+            for left, right in [
+                ("base", "candidate"),
+                ("base", "original"),
+                ("original", "candidate"),
+            ]:
+                yield dict(left=left, right=right, **aggregate(data, left, right))
+        else:
+            yield aggregate(data)
 
 
 if __name__ == "__main__":
     results = list(summarize(Path(sys.argv[1])))
-    if [(r["case"], r["threads"]) for r in results] != [
+    if results and results[0]["threads"] == "2":
+        names = ("join", "window_sum", "sma20", "join/batch-1024", "sma20/cpu-2")
+        if [(r["case"], r["threads"]) for r in results] != [
+            (name, "2") for name in names for _ in range(3)
+        ]:
+            raise ValueError("incomplete two-worker POC")
+    elif [(r["case"], r["threads"]) for r in results] != [
         ("join", "4"),
         ("window_sum", "4"),
         ("sma20", "4"),

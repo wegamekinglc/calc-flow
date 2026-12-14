@@ -34,20 +34,20 @@ def exercise(scenario: str) -> None:
             harness.close()
 
 
-def check() -> None:
+def check(lanes: int) -> None:
     missing = []
     for name in ("join", "sma20"):
         child = subprocess.run(
             [sys.executable, "-P", __file__, name],
-            env=dict(os.environ, TOKIO_WORKER_THREADS="4"),
+            env=dict(os.environ, TOKIO_WORKER_THREADS=str(lanes)),
             text=True,
             stderr=subprocess.PIPE,
             check=True,
         )
-        if f"poc {name} lanes=4" not in child.stderr.splitlines():
+        if f"poc {name} lanes={lanes}" not in child.stderr.splitlines():
             missing.append(name)
     if missing:
-        raise AssertionError(f"expected four-lane path for {missing}")
+        raise AssertionError(f"expected {lanes}-lane path for {missing}")
 
 
 def check_window() -> None:
@@ -73,8 +73,8 @@ def check_window() -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2:
+    if len(sys.argv) == 2 and sys.argv[1] != "--two":
         exercise(sys.argv[1])
     else:
-        check()
+        check(2 if sys.argv[1:] == ["--two"] else 4)
         check_window()

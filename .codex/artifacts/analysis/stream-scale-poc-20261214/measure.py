@@ -1,4 +1,4 @@
-"""Replay five stream cases on two installed builds. See plan.md."""
+"""Replay the original or two-worker stream comparison on installed builds."""
 
 from __future__ import annotations
 
@@ -29,6 +29,13 @@ CASES = (
     ("sma20", 4),
     ("join/batch-1024", 4),
     ("sma20", 1),
+)
+TWO_WORKER_CASES = (
+    ("join", 2),
+    ("window_sum", 2),
+    ("sma20", 2),
+    ("join/batch-1024", 2),
+    ("sma20/cpu-2", 2),
 )
 OUT = Path(os.environ["POC_OUT"])
 ARMS = ("base", "candidate")
@@ -82,13 +89,20 @@ def worker(arm, name, threads):
     lib = Path(os.environ[arm.upper() + "_SITE"]) / "calc_flow/_native.so"
     if Path(native.__file__).resolve() != lib.resolve():
         raise ValueError("wrong installation")
+    cpus = [20, 22] if name.endswith("/cpu-2") else [20, 22, 24, 26]
+    if sorted(os.sched_getaffinity(0)) != cpus:
+        raise ValueError("worker CPU affinity differs from plan")
+    name = name.removesuffix("/cpu-2")
     backend = "calc-flow-stream" + ("-1t" if threads == 1 else "")
     case = next(
         c
         for c in engine_cases(1_000_000)
         if c["id"] == f"engines/1000000/{backend}/{name}"
     )
-    if worker_thread_count(case) != threads or threads != int(
+    # The catalog has only 1T and 4T fixtures. At 2T reuse the ordinary
+    # 4T inputs and set Tokio's process environment before Python starts.
+    catalog_threads = 4 if threads == 2 else threads
+    if worker_thread_count(case) != catalog_threads or threads != int(
         os.environ["TOKIO_WORKER_THREADS"]
     ):
         raise ValueError("wrong thread count")
@@ -98,7 +112,7 @@ def worker(arm, name, threads):
     async def timed(bindings, **kw):
         result = await ready(bindings, phase_clock=PhaseClock, **kw)
         cpu = result[2]["cpu_evidence"]
-        validate_cpu_evidence(cpu, threads=4, budget=4.0)
+        validate_cpu_evidence(cpu, threads=len(cpus), budget=float(len(cpus)))
         extra.update(
             cpu_seconds=cpu["process_cpu_seconds"],
             clock_wall=cpu["wall_seconds"],
@@ -109,7 +123,7 @@ def worker(arm, name, threads):
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(es, "_measure_ready_clock", timed))
-        if name == "window_sum" and arm == "candidate":
+        if name == "window_sum" and arm in {"candidate", "original"}:
             stack.enter_context(
                 patch.object(
                     es,
@@ -146,11 +160,14 @@ def finish(proc):
 
 
 def check_dispatch(name, threads, arm, pair, stderr):
+    name = name.removesuffix("/cpu-2")
     expected = (
-        arm == "candidate" and threads == 4 and name in {"join", "sma20", "window_sum"}
+        arm == "candidate"
+        and threads in (2, 4)
+        and name in {"join", "sma20", "window_sum"}
     )
     markers = [line for line in stderr.splitlines() if line.startswith("poc ")]
-    wanted = [f"poc {name} lanes=4"] * (pair + 1) if expected else []
+    wanted = [f"poc {name} lanes={threads}"] * (pair + 1) if expected else []
     if markers != wanted:
         raise ValueError(f"unexpected dispatch {name} {arm} {markers}")
     return bool(markers)
@@ -162,7 +179,8 @@ def run_case(name, threads):
     for rnd in range(ROUNDS):
         with ExitStack() as stack:
             children = {}
-            order = ARMS if rnd == 0 else ARMS[::-1]
+            arms = ("base", "original", "candidate") if threads == 2 else ARMS
+            order = arms if rnd == 0 else arms[::-1]
             for arm in order:
                 log = OUT / f"{name.replace('/', '_')}-{threads}-{rnd}-{arm}.log"
                 env = dict(
@@ -172,8 +190,11 @@ def run_case(name, threads):
                     + os.pathsep
                     + os.environ["PYTHONPATH"],
                 )
+                command = [sys.executable, "-P", __file__, arm, name, str(threads)]
+                if name.endswith("/cpu-2"):
+                    command = ["taskset", "-c", "20,22", *command]
                 proc = subprocess.Popen(
-                    [sys.executable, "-P", __file__, arm, name, str(threads)],
+                    command,
                     env=env,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
@@ -194,7 +215,10 @@ def run_case(name, threads):
                         raise RuntimeError(log.read_text())
                     sample = json.loads(line)
                     hit = check_dispatch(name, threads, arm, pair, log.read_text())
-                    if sample["rolling_lanes"] != (4 if hit and name == "sma20" else 0):
+                    numeric = hit and name.removesuffix("/cpu-2") == "sma20"
+                    if sample["rolling_lanes"] != (threads if numeric else 0) or sample[
+                        "parallel_rows"
+                    ] != (999_936 if numeric else 0):
                         raise ValueError("unexpected numeric work")
                     key = (sample["digest"], sample["rows"], sample["batches"])
                     if reference is None:
@@ -216,12 +240,12 @@ def run_case(name, threads):
     return rows
 
 
-def run():
+def run(cases):
     if sorted(os.sched_getaffinity(0)) != [20, 22, 24, 26]:
         raise ValueError("CPU affinity differs from plan")
     start = time.monotonic()
     with (OUT / "samples.csv").open("x", newline="") as f:
-        for index, (name, threads) in enumerate(CASES):
+        for index, (name, threads) in enumerate(cases):
             rows = run_case(name, threads)
             if index == 0:
                 writer = csv.DictWriter(f, rows[0], lineterminator="\n")
@@ -236,5 +260,7 @@ def run():
 if __name__ == "__main__":
     if len(sys.argv) == 4:
         worker(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+    elif sys.argv[1:] in ([], ["--two"]):
+        run(TWO_WORKER_CASES if sys.argv[1:] else CASES)
     else:
-        run()
+        raise SystemExit("usage: measure.py [--two]")

@@ -1,0 +1,17 @@
+--- a/crates/calc-flow/src/operator/window/partitioned.rs
++++ b/crates/calc-flow/src/operator/window/partitioned.rs
+@@ -880,7 +880,13 @@
+
+                 probe.records.lock().push(RouteObservation {
+                     hashes: probe.hashes.load(std::sync::atomic::Ordering::Relaxed) - before,
+-                    ordinals: selected.each_ref().map(|rows| rows.ordinals().collect()),
++                    // The test probe has four slots. Unused lanes receive no ordinals.
++                    ordinals: array::from_fn(|lane| {
++                        selected
++                            .get(lane)
++                            .map(|rows| rows.ordinals().collect())
++                            .unwrap_or_default()
++                    }),
+                 });
+             }
+             for (route, selection) in routes.iter_mut().zip(selected) {
