@@ -140,13 +140,52 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(valid["native_sha256"], release["native_sha256"])
 
-    async def test_calc_flow_pair_still_rejects_changed_execution_environment(self):
+    def test_worker_package_versions_must_match_lock(self):
         release = {"native_sha256": "a" * 64}
+        packages = measure._benchmark_packages()
         environment = {
             **release,
             "polars_threads": 4,
             "tokio_worker_threads": "4",
-            "packages": {"polars": "2.0.0", "numpy": "2.4.4"},
+            "numpy": packages["numpy"],
+            "pyarrow": packages["pyarrow"],
+            "packages": {
+                name: packages[name]
+                for name in ("datafusion", "polars", "ta-lib", "jax", "jaxlib")
+            },
+        }
+        self.assertEqual(
+            measure.validate_environment(
+                environment, release, expected_packages=packages
+            ),
+            {
+                key: value
+                for key, value in environment.items()
+                if key != "native_sha256"
+            },
+        )
+        mismatched = {
+            **environment,
+            "packages": {**environment["packages"], "polars": "0.0.0"},
+        }
+        with self.assertRaisesRegex(ValueError, "benchmark lock"):
+            measure.validate_environment(
+                mismatched, release, expected_packages=packages
+            )
+
+    async def test_calc_flow_pair_still_rejects_changed_execution_environment(self):
+        release = {"native_sha256": "a" * 64}
+        packages = measure._benchmark_packages()
+        environment = {
+            **release,
+            "polars_threads": 4,
+            "tokio_worker_threads": "4",
+            "numpy": packages["numpy"],
+            "pyarrow": packages["pyarrow"],
+            "packages": {
+                name: packages[name]
+                for name in ("datafusion", "polars", "ta-lib", "jax", "jaxlib")
+            },
             "platform": "same-host",
         }
         for changed in (
@@ -188,10 +227,14 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
             "baseline": {"native_sha256": "a" * 64},
             "candidate": {"native_sha256": "b" * 64},
         }
+        packages = measure._benchmark_packages()
         environment = {
             "polars_threads": 4,
             "tokio_worker_threads": "4",
-            "packages": {"polars": "2.0.0", "numpy": "2.4.4"},
+            "packages": {
+                "polars": packages["polars"],
+                "numpy": packages["numpy"],
+            },
         }
         workers = {}
         for side, release in releases.items():

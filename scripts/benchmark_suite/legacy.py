@@ -340,7 +340,10 @@ async def validate_sources(roots: dict, releases: dict) -> None:
 async def observe_workers(
     sites: dict, releases: dict, roots: dict, output: Path
 ) -> dict:
-    from scripts.benchmark_suite.measure import validate_environment
+    from scripts.benchmark_suite.measure import (
+        _benchmark_packages,
+        validate_environment,
+    )
     from scripts.benchmark_suite.process import Worker
 
     observed = {}
@@ -350,7 +353,9 @@ async def observe_workers(
         )
         try:
             observed[side] = validate_environment(
-                await worker.request(operation="hello"), releases[side]
+                await worker.request(operation="hello"),
+                releases[side],
+                expected_packages=_benchmark_packages(),
             )
         finally:
             await worker.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 
 from benchmarks.report_operator_cases import (
@@ -26,8 +27,18 @@ from scripts.benchmark_suite.catalog import (
 from scripts.benchmark_suite.cross_section import validate_cross_section_sample
 from scripts.benchmark_suite.diagnostics import observe, persist
 from scripts.benchmark_suite.process import ROOT, Worker, install
-from scripts.benchmark_suite.provenance import harness_sha256
+from scripts.benchmark_suite.provenance import harness_sha256, locked_versions
 from scripts.benchmark_suite.report import ROUNDS, SAMPLES, comparison
+
+
+@lru_cache(maxsize=1)
+def _benchmark_packages() -> dict[str, str]:
+    locked = locked_versions()
+    names = ("datafusion", "polars", "ta-lib", "jax", "jaxlib", "numpy", "pyarrow")
+    missing = [name for name in names if name not in locked]
+    if missing:
+        raise ValueError(f"benchmark lock is missing pinned packages: {missing}")
+    return {name: locked[name] for name in names}
 
 
 def validate_environment(
@@ -37,6 +48,7 @@ def validate_environment(
     polars_threads: int = THREADS,
     tokio_threads: int = THREADS,
     backend: str = "calc-flow",
+    expected_packages: dict[str, str] | None = None,
 ) -> dict:
     if environment["native_sha256"] != release["native_sha256"]:
         raise ValueError(
@@ -46,6 +58,24 @@ def validate_environment(
         "tokio_worker_threads"
     ] != str(tokio_threads):
         raise ValueError("worker thread configuration does not match the catalog")
+    if expected_packages is not None:
+        observed = {
+            name.lower(): version
+            for name, version in environment.get("packages", {}).items()
+        }
+        for name in ("numpy", "pyarrow"):
+            if name in environment:
+                observed[name] = environment[name]
+        mismatches = [
+            f"{name}={observed[name]} (expected {version})"
+            for name, version in expected_packages.items()
+            if name in observed and observed[name] != version
+        ]
+        if mismatches:
+            raise ValueError(
+                "worker package versions differ from the benchmark lock: "
+                + ", ".join(sorted(mismatches))
+            )
     is_polars = backend in ("polars", "polars-1t")
     if is_polars and environment.get("polars_engine") != POLARS_ENGINE:
         raise ValueError("unexpected Polars collection engine")
@@ -134,6 +164,7 @@ async def _prepare(workers: dict, releases: dict, case: dict, contexts: dict) ->
             polars_threads=polars_thread_count(case),
             tokio_threads=worker_thread_count(case),
             backend=case["backend"],
+            expected_packages=_benchmark_packages(),
         )
         response = await worker.request(
             operation="prepare",
