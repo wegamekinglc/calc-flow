@@ -166,8 +166,10 @@ call per accepted micro-batch. Native ArrayExpr lowers into Rust IR segments
 through the same table/SQL graph; at most one matmul occurs in each native IR.
 
 Explicit compilation on a supplied `Runtime` uses its bounded expression
-compile cache. Convenience `compute`/`collect` execution creates a fresh plan
-every time and neither reuses nor resets the caller's cached batch plans.
+compile cache. Calls without a runtime share the process default `Runtime` and
+its cache; a supplied runtime is never replaced. Convenience `compute`/`collect`
+execution creates a fresh plan every time and neither reuses nor resets the
+caller's cached batch plans.
 Convenience `stream` also compiles a fresh owning plan for its one native job;
 state persists inside that job until termination.
 `Program.to_project` exports the same lowered data-only graph for persistence.

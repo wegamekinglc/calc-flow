@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 
 _PROGRAM_TAG = 0x21
 _OMITTED = object()
+_DEFAULT_RUNTIME: Runtime | None = None
 
 
 def _engine_selection(engine: object, mode: object) -> Literal["sql", "streaming"]:
@@ -1169,4 +1170,9 @@ def _selected_runtime(runtime: Runtime | None, /) -> Runtime:
 
     if runtime is not None and not isinstance(runtime, Runtime):
         raise TypeError("expected a calc_flow Runtime or None")
-    return Runtime() if runtime is None else runtime
+    if runtime is not None:
+        return runtime
+    global _DEFAULT_RUNTIME
+    if _DEFAULT_RUNTIME is None:
+        _DEFAULT_RUNTIME = Runtime()
+    return _DEFAULT_RUNTIME

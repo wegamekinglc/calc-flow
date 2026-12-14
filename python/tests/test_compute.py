@@ -564,6 +564,31 @@ def test_multi_output_conversion_reads_native_outputs_once() -> None:
     ]
 
 
+def test_default_convenience_calls_share_the_process_runtime(monkeypatch) -> None:
+    import calc_flow.symbolic.lower.program as lowering
+    from calc_flow.symbolic import program as program_module
+
+    monkeypatch.setattr(program_module, "_DEFAULT_RUNTIME", None)
+    calls = 0
+    original = lowering.lower_program_document
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lowering, "lower_program_document", counting)
+    table = pa.table({"a": [1, 2], "b": [3, 4]})
+    first = cf.compute(table, lambda t: t.select(total=t["a"] + t["b"]))
+    second = cf.compute(table.slice(1), lambda t: t.select(total=t["a"] + t["b"]))
+    assert calls == 1
+    assert first.column("total").to_pylist() == [4, 6]
+    assert second.column("total").to_pylist() == [6]
+    assert program_module._selected_runtime(None) is program_module._DEFAULT_RUNTIME
+    explicit = cf.Runtime()
+    assert program_module._selected_runtime(explicit) is explicit
+
+
 def test_repeated_collect_reuses_the_lowered_document(monkeypatch) -> None:
     import calc_flow.symbolic.lower.program as lowering
 
