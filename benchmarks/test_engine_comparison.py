@@ -670,6 +670,29 @@ def test_full_window_oracle_matches_direct_slices(count: int):
         np.testing.assert_allclose(expected["value"].to_numpy(), direct, equal_nan=True)
 
 
+def test_engine_matrix_disables_calc_flow_diagnostics(monkeypatch) -> None:
+    from benchmarks import engine_comparison
+
+    seen = {}
+    original = engine_comparison.PipelineBuilder.with_datafusion_config
+
+    def capture(self, **kwargs):
+        seen.update(kwargs)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(
+        engine_comparison.PipelineBuilder,
+        "with_datafusion_config",
+        capture,
+    )
+    engine_comparison._calc_flow(
+        engine_comparison.workload(20),
+        "projection",
+        target_partitions=1,
+    )
+    assert seen["collect_diagnostics"] is False
+
+
 def test_corrupted_output_is_rejected(tmp_path: Path):
     case = next(c for c in engine_cases(101) if c["backend"] == "ta-lib")
     runner = EngineCase(case, tmp_path)
