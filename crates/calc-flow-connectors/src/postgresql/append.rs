@@ -68,6 +68,56 @@ fn insert_sql(table: &str, names: &[String], rows: usize) -> String {
     sql
 }
 
+pub(super) async fn write_prepared_rows(
+    transaction: &Transaction<'_>,
+    table: &str,
+    names: &[String],
+    rows: &[Vec<PgValue>],
+    configured_rows: usize,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let width = names.len();
+    if width == 0 {
+        return Err(fail(
+            "commit",
+            "transactional insert requires at least one column",
+        ));
+    }
+    let rows_per_statement = bounded_statement_rows(width, configured_rows);
+    if rows_per_statement == 0 {
+        return Err(fail(
+            "commit",
+            "column count exceeds the PostgreSQL parameter limit",
+        ));
+    }
+    let mut prepared: Option<(usize, Statement)> = None;
+    for chunk in rows.chunks(rows_per_statement) {
+        let statement = match &mut prepared {
+            Some((previous_rows, statement)) if *previous_rows == chunk.len() => &*statement,
+            _ => {
+                let sql = insert_sql(table, names, chunk.len());
+                let statement = transaction
+                    .prepare(&sql)
+                    .await
+                    .map_err(|error| fail("commit", &error.to_string()))?;
+                &prepared.insert((chunk.len(), statement)).1
+            }
+        };
+        let params = chunk
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|value| value as &(dyn ToSql + Sync))
+            .collect::<Vec<_>>();
+        transaction
+            .execute_raw(statement, params)
+            .await
+            .map_err(|error| fail("commit", &error.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn insert_group(
     transaction: &Transaction<'_>,
     table: &str,
