@@ -90,18 +90,23 @@ impl JsonLinesCodec {
     }
 }
 
-impl FormatDecoder for JsonLinesCodec {
-    fn identity(&self) -> FormatIdentity {
-        self.identity.clone()
-    }
-
-    fn decode(
+impl JsonLinesCodec {
+    pub(crate) fn decode_explicit_schema(
         &self,
         bytes: &[u8],
         bounds: &DecodeBounds,
         schema: &[ArrowFieldSpec],
     ) -> Result<Batch> {
-        let arrow_schema = self.resolve_schema(bytes, schema)?;
+        let arrow_schema = schema_from_spec(schema)?;
+        self.decode_with_schema(bytes, bounds, arrow_schema)
+    }
+
+    fn decode_with_schema(
+        &self,
+        bytes: &[u8],
+        bounds: &DecodeBounds,
+        arrow_schema: SchemaRef,
+    ) -> Result<Batch> {
         let batch_rows = usize::try_from(bounds.max_rows).unwrap_or(usize::MAX);
         let mut reader = ReaderBuilder::new(arrow_schema)
             .with_batch_size(batch_rows.max(1))
@@ -116,6 +121,22 @@ impl FormatDecoder for JsonLinesCodec {
             batches.push(batch);
         }
         bounded_table_batch(&self.identity, batches, bounds, IDENTITY, 0)
+    }
+}
+
+impl FormatDecoder for JsonLinesCodec {
+    fn identity(&self) -> FormatIdentity {
+        self.identity.clone()
+    }
+
+    fn decode(
+        &self,
+        bytes: &[u8],
+        bounds: &DecodeBounds,
+        schema: &[ArrowFieldSpec],
+    ) -> Result<Batch> {
+        let arrow_schema = self.resolve_schema(bytes, schema)?;
+        self.decode_with_schema(bytes, bounds, arrow_schema)
     }
 }
 

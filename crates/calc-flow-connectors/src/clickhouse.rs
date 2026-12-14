@@ -19,10 +19,9 @@ use calc_flow::{
     ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, ConnectorCapabilities,
     ConnectorDescriptor, ConnectorError, ConnectorFactories, ConnectorIdentity, ConnectorKind,
     ConnectorOperation, ConnectorRegistry, ConnectorSinkFactory, ConnectorSourceFactory, Cursor,
-    DecodeBounds, DeliveryCapability, FormatDecoder, JsonMap, Result, SecretHandle,
-    SecretReference, SecretResolver, SecretResolverKind, SourceCapabilities, SourceEvent,
-    SourceSchema, StreamSink, StreamSource, TransactionSupport, TransactionalStreamSink,
-    WatermarkSupport,
+    DecodeBounds, DeliveryCapability, JsonMap, Result, SecretHandle, SecretReference,
+    SecretResolver, SecretResolverKind, SourceCapabilities, SourceEvent, SourceSchema, StreamSink,
+    StreamSource, TransactionSupport, TransactionalStreamSink, WatermarkSupport,
 };
 use serde_json::Value;
 use tokio::task::{JoinError, JoinHandle};
@@ -727,6 +726,7 @@ impl ClickHouseSource {
             &self.config.cursor_column,
             &self.config.tie_breaker_column,
         )?;
+        self.validate_json_fields(rows)?;
         let json = rows
             .iter()
             .map(serde_json::to_string)
@@ -734,7 +734,7 @@ impl ClickHouseSource {
             .map_err(|error| fail("read", &format!("could not encode JSON rows: {error}")))?
             .join("\n");
         let decoded = crate::json_lines::JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?
-            .decode(
+            .decode_explicit_schema(
                 json.as_bytes(),
                 &DecodeBounds::new(self.config.max_batch_rows, self.config.max_batch_bytes)?,
                 &self.config.columns,
@@ -743,6 +743,29 @@ impl ClickHouseSource {
             records: decoded.table_payload()?.batches().to_vec(),
             cursor,
         }))
+    }
+
+    fn validate_json_fields(&self, rows: &[Value]) -> Result<()> {
+        let expected = self
+            .config
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for row in rows {
+            let Some(object) = row.as_object() else {
+                return Err(fail("read", "ClickHouse JSON rows must be objects"));
+            };
+            if object.len() != expected.len()
+                || !expected.iter().all(|name| object.contains_key(*name))
+            {
+                return Err(fail(
+                    "read",
+                    "payload fields do not match the explicit schema",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate_json_decimals(&self, rows: &[Value]) -> Result<()> {
@@ -1420,6 +1443,22 @@ mod tests {
         for rejected in ["Nullable(UInt64)", "Float64", "UInt64); DROP TABLE events"] {
             assert!(validate_cursor_type(rejected).is_err(), "{rejected}");
         }
+    }
+
+    #[test]
+    fn explicit_schema_rejects_missing_json_fields_before_arrow_decode() {
+        let source = ClickHouseSource::new(config()).unwrap();
+        let error = match source.decode_json_page(&[serde_json::json!({
+            "updated_at": "2026-01-01",
+            "id": 7
+        })]) {
+            Ok(_) => panic!("missing fields must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("payload fields do not match"),
+            "{error}"
+        );
     }
 
     #[test]
