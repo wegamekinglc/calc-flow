@@ -54,8 +54,68 @@ fn fail(operation: &str, detail: &str) -> CalcFlowError {
 pub(crate) type ConnectionDriver =
     tokio::task::JoinHandle<std::result::Result<(), tokio_postgres::Error>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PostgresUrlSslMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+/// Parses the libpq-style `sslmode` accepted by PostgreSQL connection URLs.
+///
+/// `verify-ca` and `verify-full` are supported by Calc Flow even though
+/// `tokio-postgres` does not parse those spellings directly. The ordinary SQL
+/// driver always verifies certificates, so those modes are normalized to
+/// `require` for its URL parser; the replication path receives the exact mode.
+pub(crate) fn postgres_ssl_mode(
+    url: &str,
+) -> std::result::Result<PostgresUrlSslMode, &'static str> {
+    let parsed = url::Url::parse(url).map_err(|_| "the connection URL could not be parsed")?;
+    let mode = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "sslmode")
+        .map(|(_, value)| value.to_ascii_lowercase());
+    match mode.as_deref() {
+        None | Some("prefer") => Ok(PostgresUrlSslMode::Prefer),
+        Some("disable") => Ok(PostgresUrlSslMode::Disable),
+        Some("require") => Ok(PostgresUrlSslMode::Require),
+        Some("verify-ca") => Ok(PostgresUrlSslMode::VerifyCa),
+        Some("verify-full") => Ok(PostgresUrlSslMode::VerifyFull),
+        _ => Err("unsupported PostgreSQL sslmode"),
+    }
+}
+
+pub(crate) fn normalized_postgres_url(url: &str) -> std::result::Result<String, &'static str> {
+    let mode = postgres_ssl_mode(url)?;
+    if !matches!(
+        mode,
+        PostgresUrlSslMode::VerifyCa | PostgresUrlSslMode::VerifyFull
+    ) {
+        return Ok(url.to_owned());
+    }
+    let mut parsed = url::Url::parse(url).map_err(|_| "the connection URL could not be parsed")?;
+    let pairs = parsed
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    let mut query = parsed.query_pairs_mut();
+    query.clear();
+    for (key, value) in pairs {
+        if key == "sslmode" {
+            query.append_pair("sslmode", "require");
+        } else {
+            query.append_pair(&key, &value);
+        }
+    }
+    drop(query);
+    Ok(parsed.to_string())
+}
+
 pub(crate) async fn connect_postgres(url: &str) -> Result<(Client, ConnectionDriver)> {
-    let config = tokio_postgres::Config::from_str(url)
+    let normalized = normalized_postgres_url(url).map_err(|message| fail("open", message))?;
+    let config = tokio_postgres::Config::from_str(&normalized)
         .map_err(|_| fail("open", "the connection URL could not be parsed"))?;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots();
@@ -515,6 +575,12 @@ impl PostgresSource {
                     ),
                 ));
             }
+            if column.nullable {
+                return Err(fail(
+                    "open",
+                    &format!("cursor column {name:?} must not be nullable"),
+                ));
+            }
         }
         Ok(())
     }
@@ -523,14 +589,16 @@ impl PostgresSource {
         let client = self.client.as_ref().expect("connection established");
         let indexes = client
             .query(
-                "SELECT array_agg(a.attname ORDER BY key.ordinality) \
+                "SELECT array_agg(a.attname ORDER BY key.ordinality), \
+                        COALESCE(bool_and(a.attnotnull), false) \
                  FROM pg_index i \
                  JOIN pg_class c ON c.oid = i.indrelid \
                  JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS key(attnum, ordinality) \
                    ON key.ordinality <= i.indnkeyatts \
                  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = key.attnum \
                  WHERE c.oid = to_regclass($1) \
-                   AND i.indisunique AND i.indisvalid \
+                   AND i.indisunique AND i.indisvalid AND i.indisready \
+                   AND i.indpred IS NULL AND i.indexprs IS NULL \
                  GROUP BY i.indexrelid",
                 &[&self.config.table],
             )
@@ -538,9 +606,11 @@ impl PostgresSource {
             .map_err(|error| fail("open", &error.to_string()))?;
         let cursor_is_unique = indexes.iter().any(|row| {
             let columns: Vec<String> = row.get(0);
-            columns
-                .iter()
-                .all(|column| self.config.cursor_columns.contains(column))
+            let not_null: bool = row.get(1);
+            not_null
+                && columns
+                    .iter()
+                    .all(|column| self.config.cursor_columns.contains(column))
         });
         if !cursor_is_unique {
             return Err(fail(
@@ -778,9 +848,32 @@ impl PostgresSource {
     }
 }
 
+fn normalize_pg_type(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    let mut depth = 0u32;
+    let mut space = false;
+    for ch in name.chars() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            ch if ch.is_whitespace() => space = !normalized.is_empty(),
+            ch => {
+                if space {
+                    normalized.push(' ');
+                    space = false;
+                }
+                normalized.push(ch.to_ascii_lowercase());
+            }
+        }
+    }
+    normalized
+}
+
 pub(crate) fn parse_pg_type(name: &str) -> tokio_postgres::types::Type {
     use tokio_postgres::types::Type;
-    match name {
+    let normalized = normalize_pg_type(name);
+    match normalized.as_str() {
         "boolean" => Type::BOOL,
         "smallint" => Type::INT2,
         "integer" => Type::INT4,
@@ -2229,6 +2322,77 @@ mod tests {
             sink.validate_evidence(epoch, &evidence, Vec::new())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn postgres_url_ssl_modes_normalize_verified_modes_for_sql_driver() {
+        assert_eq!(
+            postgres_ssl_mode("postgresql://user:pass@localhost/db?sslmode=verify-full").unwrap(),
+            PostgresUrlSslMode::VerifyFull
+        );
+        assert_eq!(
+            normalized_postgres_url("postgresql://user:pass@localhost/db?sslmode=verify-ca")
+                .unwrap(),
+            "postgresql://user:pass@localhost/db?sslmode=require"
+        );
+        assert_eq!(
+            normalized_postgres_url("postgresql://user:pass@localhost/db?sslmode=require").unwrap(),
+            "postgresql://user:pass@localhost/db?sslmode=require"
+        );
+        assert_eq!(
+            postgres_ssl_mode("postgresql://user:pass@localhost/db").unwrap(),
+            PostgresUrlSslMode::Prefer
+        );
+        assert!(postgres_ssl_mode("postgresql://user:pass@localhost/db?sslmode=future").is_err());
+    }
+
+    #[test]
+    fn pg_type_modifiers_normalize_to_reviewed_types() {
+        use tokio_postgres::types::Type;
+
+        assert_eq!(parse_pg_type("numeric(10,2)"), Type::NUMERIC);
+        assert_eq!(parse_pg_type("numeric(10, 2)"), Type::NUMERIC);
+        assert_eq!(
+            parse_pg_type("timestamp(3) without time zone"),
+            Type::TIMESTAMP
+        );
+        assert_eq!(
+            parse_pg_type("timestamp(6) with time zone"),
+            Type::TIMESTAMPTZ
+        );
+        assert_eq!(parse_pg_type("double precision"), Type::FLOAT8);
+        assert_eq!(parse_pg_type("future(3)"), Type::TEXT);
+    }
+
+    #[test]
+    fn incremental_cursor_rejects_nullable_columns() {
+        use tokio_postgres::types::Type;
+
+        let config = PostgresSourceConfig::from_options(&BTreeMap::from([
+            ("table".into(), serde_json::json!("orders")),
+            ("mode".into(), serde_json::json!("incremental_query")),
+            (
+                "cursor_columns".into(),
+                serde_json::json!(["updated_at", "id"]),
+            ),
+        ]))
+        .unwrap();
+        let mut source = PostgresSource::new(config).unwrap();
+        source.columns = vec![
+            PgColumn {
+                name: "updated_at".into(),
+                data_type: Type::TIMESTAMPTZ,
+                nullable: true,
+            },
+            PgColumn {
+                name: "id".into(),
+                data_type: Type::INT8,
+                nullable: false,
+            },
+        ];
+        assert!(source.validate_cursor_columns().is_err());
+        source.columns[0].nullable = false;
+        source.validate_cursor_columns().unwrap();
     }
 
     #[test]

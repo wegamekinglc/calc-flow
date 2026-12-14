@@ -145,6 +145,11 @@ transaction. Exact incremental polling uses a unique ordered composite cursor:
 }
 ```
 
+Incremental polling requires every cursor column to be `NOT NULL` and the
+cursor to cover every key of a complete, valid, non-partial, non-expression
+unique index. A nullable cursor column or a partial/expression unique index is
+rejected when the source opens.
+
 Logical CDC requires a frozen Arrow schema, an existing publication, and an
 explicit durable slot policy:
 
@@ -167,6 +172,14 @@ explicit durable slot policy:
   }
 }
 ```
+
+The connection URL must select `sslmode` explicitly. `sslmode=require` and
+`sslmode=verify-full` both require certificate-chain and hostname verification,
+`sslmode=verify-ca` verifies the chain without the hostname, `sslmode=disable`
+is the explicit local/demo exception, and omitting `sslmode` or using
+`sslmode=prefer` is rejected for logical CDC because it can downgrade to
+plaintext. Verification uses the built-in Mozilla roots; custom CA files are
+not accepted by this connector yet.
 
 The exported snapshot and `pgoutput` start LSN form one gap-free boundary.
 Large transactions may produce several bounded batches, but checkpoint

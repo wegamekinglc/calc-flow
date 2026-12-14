@@ -845,6 +845,54 @@ fn append_ids(records: &[&[i64]]) -> calc_flow::Batch {
 
 #[tokio::test]
 #[ignore = "requires the PostgreSQL connector test service"]
+async fn incremental_cursor_requires_non_null_complete_unique_index() {
+    use calc_flow::ConnectorSourceFactory as _;
+    use calc_flow_connectors::postgresql::PostgresSourceFactory;
+
+    if !containers_enabled() {
+        return;
+    }
+    let (client, connection) = tokio_postgres::connect(&connection_url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let suffix = std::process::id();
+    let nullable = format!("cursor_nullable_{suffix}");
+    let partial = format!("cursor_partial_{suffix}");
+    let valid = format!("cursor_valid_{suffix}");
+    client
+        .batch_execute(&format!(
+            "DROP TABLE IF EXISTS {nullable}, {partial}, {valid};
+             CREATE TABLE {nullable} (id BIGINT NOT NULL, updated_at TIMESTAMPTZ,
+                 UNIQUE (id, updated_at));
+             CREATE TABLE {partial} (id BIGINT NOT NULL, updated_at TIMESTAMPTZ NOT NULL);
+             CREATE UNIQUE INDEX {partial}_index ON {partial} (id, updated_at) WHERE id > 0;
+             CREATE TABLE {valid} (id BIGINT NOT NULL, updated_at TIMESTAMPTZ NOT NULL,
+                 UNIQUE (id, updated_at));"
+        ))
+        .await
+        .unwrap();
+    let factory = PostgresSourceFactory::new();
+    for (table, expected_ok) in [
+        (nullable.as_str(), false),
+        (partial.as_str(), false),
+        (valid.as_str(), true),
+    ] {
+        let options = BTreeMap::from([
+            ("table".to_string(), json!(table)),
+            ("mode".to_string(), json!("incremental_query")),
+            ("cursor_columns".to_string(), json!(["updated_at", "id"])),
+        ]);
+        let mut source = factory.open(&options, &PassUrl).await.unwrap();
+        let outcome = source.open(None).await;
+        assert_eq!(outcome.is_ok(), expected_ok, "table={table}: {outcome:?}");
+        let _ = source.close().await;
+    }
+    driver.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL connector test service"]
 async fn ordinary_append_groups_statements_with_batch_atomicity() {
     use calc_flow::ConnectorSinkFactory;
     use calc_flow_connectors::postgresql::PostgresSinkFactory;

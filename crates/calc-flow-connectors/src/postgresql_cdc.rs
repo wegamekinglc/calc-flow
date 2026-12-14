@@ -28,16 +28,14 @@ use pgwire_replication::protocol::framing::{
 };
 use pgwire_replication::protocol::messages::{parse_auth_request, parse_error_response};
 use pgwire_replication::tls::rustls::{MaybeTlsStream, maybe_upgrade_to_tls};
-use pgwire_replication::{
-    Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent, SslMode, TlsConfig,
-};
+use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationEvent, TlsConfig};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, watch};
-use tokio_postgres::config::{Host, SslMode as PgSslMode};
+use tokio_postgres::config::Host;
 use tokio_postgres::types::Type as PgType;
 use tokio_postgres::{Client, Row};
 
@@ -1035,7 +1033,23 @@ fn replication_config(
     source: &PostgresSourceConfig,
     start_lsn: u64,
 ) -> Result<ReplicationConfig> {
-    let parsed = tokio_postgres::Config::from_str(endpoint_url)
+    let ssl_mode = crate::postgresql::postgres_ssl_mode(endpoint_url)
+        .map_err(|message| cdc_error("open", message))?;
+    let tls = match ssl_mode {
+        crate::postgresql::PostgresUrlSslMode::Disable => TlsConfig::disabled(),
+        crate::postgresql::PostgresUrlSslMode::Require
+        | crate::postgresql::PostgresUrlSslMode::VerifyFull => TlsConfig::verify_full(None),
+        crate::postgresql::PostgresUrlSslMode::VerifyCa => TlsConfig::verify_ca(None),
+        crate::postgresql::PostgresUrlSslMode::Prefer => {
+            return Err(cdc_error(
+                "open",
+                "logical_cdc requires sslmode=require, verify-ca, verify-full, or disable",
+            ));
+        }
+    };
+    let normalized_url = crate::postgresql::normalized_postgres_url(endpoint_url)
+        .map_err(|message| cdc_error("open", message))?;
+    let parsed = tokio_postgres::Config::from_str(&normalized_url)
         .map_err(|_| cdc_error("open", "connection URL could not be parsed"))?;
     if parsed.get_hosts().len() != 1 || parsed.get_ports().len() > 1 {
         return Err(cdc_error(
@@ -1059,18 +1073,6 @@ fn replication_config(
     let database = parsed
         .get_dbname()
         .ok_or_else(|| cdc_error("open", "connection URL is missing a database"))?;
-    let mut tls = TlsConfig::disabled();
-    tls.mode = match parsed.get_ssl_mode() {
-        PgSslMode::Disable => SslMode::Disable,
-        PgSslMode::Prefer => SslMode::Prefer,
-        PgSslMode::Require => SslMode::Require,
-        _ => {
-            return Err(cdc_error(
-                "open",
-                "unsupported PostgreSQL sslmode for logical_cdc",
-            ));
-        }
-    };
     let mut config = ReplicationConfig::new(
         host,
         user,
@@ -2178,6 +2180,48 @@ fn cdc_column_array(column: &RelationColumn, values: &[Option<&[u8]>]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgwire_replication::SslMode;
+
+    #[test]
+    fn replication_tls_requires_certificate_verification() {
+        let source = cdc_config();
+        let full = replication_config(
+            "postgresql://user:password@localhost:5432/db?sslmode=verify-full",
+            &source,
+            0,
+        )
+        .unwrap();
+        assert_eq!(full.tls.mode, SslMode::VerifyFull);
+        let required = replication_config(
+            "postgresql://user:password@localhost:5432/db?sslmode=require",
+            &source,
+            0,
+        )
+        .unwrap();
+        assert_eq!(required.tls.mode, SslMode::VerifyFull);
+        let chain = replication_config(
+            "postgresql://user:password@localhost:5432/db?sslmode=verify-ca",
+            &source,
+            0,
+        )
+        .unwrap();
+        assert_eq!(chain.tls.mode, SslMode::VerifyCa);
+        let disabled = replication_config(
+            "postgresql://user:password@localhost:5432/db?sslmode=disable",
+            &source,
+            0,
+        )
+        .unwrap();
+        assert_eq!(disabled.tls.mode, SslMode::Disable);
+        assert!(
+            replication_config(
+                "postgresql://user:password@localhost:5432/db?sslmode=prefer",
+                &source,
+                0,
+            )
+            .is_err()
+        );
+    }
 
     fn cdc_config() -> PostgresSourceConfig {
         PostgresSourceConfig::from_options(&BTreeMap::from([

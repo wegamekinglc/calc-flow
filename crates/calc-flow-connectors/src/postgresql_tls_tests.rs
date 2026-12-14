@@ -1,5 +1,6 @@
 use super::*;
 use crate::tls_test_support::{bounded, listener};
+use pgwire_replication::SslMode;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn config(port: u16, mode: SslMode) -> ReplicationConfig {
