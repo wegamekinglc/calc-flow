@@ -240,6 +240,17 @@ Collection accepts optional `runtime` and `options` arguments, and
 with reusable mappings for returns, Bollinger bands, RSI, EMA/MACD, and
 cross-section statistics. See [expression workflows](../symbolic-workflows.md).
 
+### Grouped cross sections
+
+For exact timestamps and one Utf8 partition such as industry, batch
+execution can keep flat Arrow columns intact. This requires a single Utf8
+entity key, a UInt64 sequence key, Float64 operands, and rows already ordered
+by timestamp, entity and sequence across all input batches. Within a timestamp
+the engine groups by partition and preserves the original identity order.
+It only gathers columns when that grouping changes the order. Duplicate row
+identities still fail validation, even across different industries. Other
+input shapes keep the general grouping path.
+
 ### Native RSI and ATR
 
 `cf.ts.rsi(price, period=14)` and

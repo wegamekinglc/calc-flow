@@ -1,0 +1,114 @@
+Base → implementation
+b7168b4f032af4302ac62fa90b62b00b3ac46371
+24d39bb8e37f706c47ce93826d6da336769ca067
+
+Initial focused failures on base
+test operator::cross_section::tests::grouped_rank_preserves_canonical_input_buffers ... FAILED
+test datafusion::datafusion_join::tests::ordered::exact_match_checks_missing_and_nullable_sequence ... FAILED
+test datafusion::datafusion_join::tests::ordered::ordered_average_is_incremental_across_blocks ... FAILED
+test datafusion::datafusion_join::tests::ordered::ordered_asof_preserves_left_order_and_sequence_winner ... FAILED
+FAILED python/tests/test_batch_ordered_sql.py::test_average_rechecks_order_and_state_with_one_compiled_plan
+FAILED python/tests/test_batch_ordered_sql.py::test_ordered_asof_matches_across_blocks_without_reordering_left_rows
+FAILED python/tests/test_batch_ordered_sql.py::test_average_preserves_prefix_rounding_and_overflow[values0-expected0]
+FAILED python/tests/test_batch_ordered_sql.py::test_average_preserves_prefix_rounding_and_overflow[values1-expected1]
+FAILED python/tests/test_batch_ordered_sql.py::test_average_preserves_prefix_rounding_and_overflow[values2-expected2]
+
+Additional failures on the initial ordered implementation
+test datafusion::datafusion_join::ordered_tests::ordered_serial_average_yields ... FAILED
+test datafusion::datafusion_join::ordered_tests::ordered_fragmented_inputs_fall_back ... FAILED
+test datafusion::datafusion_join::ordered_tests::ordered_serial_probe_yields ... FAILED
+
+After implementation and scheduling changes, per-test coverage (latest execution per group)
+test operator::cross_section::tests::cached_bucket_base_matches_the_uncached_division ... ok
+test operator::cross_section::tests::columnar_bound_covers_nullable_flat_payloads ... ok
+test operator::cross_section::tests::columnar_bound_over_budget_uses_exact_row_admission ... ok
+test operator::cross_section::tests::closing_groups_survive_a_failed_watermark_emit ... ok
+test operator::cross_section::tests::columnar_mean_accepts_split_arrow_batches ... ok
+test operator::cross_section::tests::columnar_mean_duplicate_batch_keeps_pending_state ... ok
+test operator::cross_section::tests::columnar_mean_admission_covers_checkpoint_materialization_of_wide_rows ... ok
+test operator::cross_section::tests::columnar_mean_preserves_null_nan_and_infinity_policy ... ok
+test operator::cross_section::tests::complete_sorted_mean_group_uses_columnar_input ... ok
+test operator::cross_section::tests::declaration_validation_reports_each_stable_field ... ok
+test operator::cross_section::tests::columnar_mean_partial_watermark_restores_open_group ... ok
+test operator::cross_section::tests::failed_watermark_emit_restores_budget_charge ... ok
+test operator::cross_section::tests::group_coordinates_reject_unrepresentable_ranges ... ok
+test operator::cross_section::tests::grouped_rank_preserves_canonical_input_buffers ... ok
+test operator::cross_section::tests::frontier::overflowing_last_group_rejects_watermarks_without_removing_any_rows ... ok
+test operator::cross_section::tests::key_values_cover_every_scalar_and_total_order_variant ... ok
+test operator::cross_section::tests::industry_reordering_preserves_nulls_and_rejects_cross_group_duplicates ... ok
+test operator::cross_section::tests::columnar_mean_respects_open_state_budget_before_buffering ... ok
+test operator::cross_section::tests::late::side_output_checks_open_state_budget_before_emitting_late_rows ... ok
+test operator::cross_section::tests::columnar_mean_checkpoint_materializes_pending_batch ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_aborted_emit_poison_is_retained ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_emit_failure_preserves_state_and_forbids_live_retry ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_empty_no_watermark_and_independent_sequences ... ok
+test operator::cross_section::tests::late::test_late_preflight_cross_section_does_not_copy_oversize_late_payload ... ok
+test operator::cross_section::tests::late_metrics_and_chunking_cover_failure_boundaries ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_invalid_time_and_key_are_never_diagnostics ... ok
+test operator::cross_section::tests::metadata_accessors_and_empty_group_record_are_observable ... ok
+test operator::cross_section::tests::order_and_statistic_helpers_cover_edge_semantics ... ok
+test operator::cross_section::tests::output_validation_reports_each_stable_field ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_exact_and_bucket_boundaries_match_drop ... ok
+test operator::cross_section::tests::snapshot_metadata_rejects_each_identity_and_inventory_mismatch ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_schema_cancellation_and_metric_sink_fail_before_emit ... ok
+test operator::cross_section::tests::snapshot_segments_revalidate_presence_length_and_checksum ... ok
+test operator::cross_section::tests::segment_schema_metadata_rejects_mismatch_and_missing_identity ... ok
+test operator::cross_section::tests::schema_compilation_rejects_unsupported_columns ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_rejects_bucket_overflow_and_cross_group_duplicates ... ok
+test operator::cross_section::tests::test_columnar_rank_batch_reuses_canonical_input_columns ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_preflight_errors_leave_the_whole_envelope_uninstalled ... ok
+test operator::cross_section::tests::streaming_mean_reorders_ties_across_arrow_batches ... ok
+test operator::cross_section::tests::test_side_output_direct_execution_completes_both_ports ... ok
+test operator::cross_section::tests::open_groups_survive_a_failed_end_emit ... ok
+test operator::cross_section::tests::timestamp_regression_uses_general_grouping ... ok
+test operator::cross_section::tests::test_columnar_rank_stream_retains_the_open_group_across_sorted_envelopes ... ok
+test operator::cross_section::tests::streaming_mean_reorders_the_shared_group_only_after_validating_duplicates ... ok
+test operator::cross_section::tests::type_tables_cover_every_supported_key_and_numeric_class ... ok
+test datafusion_rolling::shared_rows_tests::p3_actual_sql_two_avg_frames_use_one_sorted_node_and_keep_datafusion_limits ... ok
+test operator::cross_section::tests::frontier::nonclosing_watermarks_probe_only_the_frontier_endpoints ... ok
+test datafusion::datafusion_join::ordered_tests::ordered_serial_probe_yields ... ok
+test datafusion::datafusion_join::ordered_tests::exact_match_checks_missing_and_nullable_sequence ... ok
+test datafusion::datafusion_join::tests::native_interval_checks_timestamp_before_null_key_join ... ok
+test datafusion::datafusion_join::tests::native_asof_stops_materializing_at_the_output_limit ... ok
+test datafusion::datafusion_join::tests::native_interval_rejects_out_of_range_source_before_shift ... ok
+test datafusion::datafusion_join::ordered_tests::ordered_average_is_incremental_across_blocks ... ok
+test datafusion::datafusion_join::tests::native_interval_rejects_invalid_timestamp_timezone ... ok
+test datafusion::datafusion_join::ordered_tests::ordered_serial_average_yields ... ok
+test datafusion::datafusion_join::tests::native_interval_dense_positions_allow_wide_timestamp_spans ... ok
+test datafusion::datafusion_join::tests::native_asof_additional_right_relation_uses_datafusion_fallback ... ok
+test datafusion::datafusion_join::tests::native_join_admission_preserves_asof_nested_cte ... ok
+test datafusion::datafusion_join::ordered_tests::ordered_asof_preserves_left_order_and_sequence_winner ... ok
+test datafusion::datafusion_join::tests::native_interval_out_of_order_probes_reset_exhausted_cursors ... ok
+test datafusion::datafusion_join::tests::native_interval_dense_time_positions_match_plain_datafusion ... ok
+test datafusion::datafusion_join::tests::native_join_admission_does_not_reuse_rolling_audit ... ok
+test datafusion::datafusion_join::tests::native_interval_rejects_unrepresentable_timestamp_arithmetic ... ok
+test datafusion::datafusion_join::tests::native_interval_band_join_matches_plain_datafusion ... ok
+test datafusion::datafusion_join::tests::native_join_admission_preserves_interval_nested_cte ... ok
+test datafusion::datafusion_join::tests::native_interval_null_sequences_do_not_filter_matches ... ok
+test datafusion::datafusion_join::tests::native_interval_supports_second_timestamps_and_duplicate_matches ... ok
+test datafusion::datafusion_join::tests::native_asof_selects_latest_sequence_and_preserves_unmatched_left_rows ... ok
+test datafusion::datafusion_join::tests::native_asof_null_sequence_uses_nulls_first ... ok
+test datafusion::datafusion_join::ordered_tests::parallel_probes_merge_in_left_order_across_chunks ... ok
+test datafusion::datafusion_join::tests::native_asof_out_of_order_times_match_plain_datafusion ... ok
+test datafusion::datafusion_join::tests::native_interval_limited_offsets_use_datafusion_fallback ... ok
+test datafusion::datafusion_join::tests::native_asof_explicit_nulls_last_uses_datafusion_fallback ... ok
+test datafusion::datafusion_join::tests::native_join_admission_preserves_derived_column_aliases ... ok
+test datafusion::datafusion_join::tests::native_join_chunks_output_at_configured_batch_size ... ok
+test datafusion::datafusion_join::tests::native_asof_computed_right_payload_uses_datafusion_fallback ... ok
+test datafusion::datafusion_join::tests::native_join_admission_preserves_table_column_aliases ... ok
+test datafusion::datafusion_join::tests::native_interval_outer_projection_uses_datafusion_fallback ... ok
+test datafusion::datafusion_join::tests::native_join_empty_relations_match_plain_datafusion ... ok
+test datafusion::datafusion_join::tests::native_asof_elapsed_compute_includes_initialization ... ok
+test datafusion::datafusion_join::ordered_tests::ordered_fragmented_inputs_fall_back ... ok
+test datafusion::datafusion_join::ordered_tests::rejects_unordered_and_unproved_windows ... ok
+test datafusion::datafusion_join::ordered_tests::oversized_timestamp_and_high_cardinality_fall_back ... ok
+test datafusion::datafusion_join::tests::native_interval_uses_multiple_partitions_without_changing_results ... ok
+
+Python on the release extension
+.........................                                                [100%]
+25 passed in 0.57s
+Differential checks passed 11
+
+After fixing the schedule in the cancellation tests
+test datafusion::datafusion_join::ordered_tests::ordered_serial_probe_yields ... ok
+test datafusion::datafusion_join::ordered_tests::ordered_serial_average_yields ... ok

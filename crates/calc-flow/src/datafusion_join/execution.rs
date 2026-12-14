@@ -25,7 +25,7 @@ use futures::stream;
 
 use super::{AsofSpec, BandSpec, JoinSpec, NativeInput};
 
-pub(super) fn execute(
+pub(in crate::datafusion) fn execute(
     spec: &JoinSpec,
     schema: SchemaRef,
     batch_size: usize,

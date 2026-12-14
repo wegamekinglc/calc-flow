@@ -298,9 +298,78 @@ pub(super) fn build_record(
     {
         vec![mean_column(input, times, output.input_index, min_samples)]
     } else {
-        grouped_columns(input, times, compiled)
+        grouped_columns(input, groups(times), compiled)
     };
     let columns = input.columns().iter().cloned().chain(derived).collect();
+    RecordBatch::try_new(Arc::clone(output_schema), columns)
+        .map_err(|error| operator_error(node_id, &error.to_string()))
+}
+
+fn partition_keys(input: &RecordBatch, index: usize) -> &StringArray {
+    input
+        .column(index)
+        .as_any()
+        .downcast_ref()
+        .expect("validated Utf8 partition")
+}
+
+fn key_at(keys: &StringArray, index: usize) -> Option<&str> {
+    keys.is_valid(index).then(|| keys.value(index))
+}
+
+/// Canonical input has already passed the global duplicate-identity check.
+/// Sorting within a timestamp by (partition, original position) preserves
+/// identity order even when the same industry occurs in disjoint runs.
+fn partition_order(
+    input: &RecordBatch,
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+) -> Option<UInt64Array> {
+    let keys = partition_keys(input, partition);
+    let mut permutation = None;
+    for group in groups(times(input, compiled).values()) {
+        if group.clone().is_sorted_by_key(|row| key_at(keys, row)) {
+            continue;
+        }
+        let indices =
+            permutation.get_or_insert_with(|| (0..input.num_rows() as u64).collect::<Vec<_>>());
+        indices[group].sort_unstable_by_key(|&row| {
+            let index = usize::try_from(row).expect("row originated as usize");
+            (key_at(keys, index), index)
+        });
+    }
+    permutation.map(UInt64Array::from)
+}
+
+pub(super) fn build_partitioned(
+    input: RecordBatch,
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<RecordBatch> {
+    let ordered = match partition_order(&input, partition, compiled) {
+        None => input,
+        Some(indices) => take_record_batch(&input, &indices)
+            .map_err(|error| operator_error(node_id, &error.to_string()))?,
+    };
+    let keys = partition_keys(&ordered, partition);
+    let stamps = times(&ordered, compiled).values();
+    let mut start = 0;
+    // Consume boundaries lazily. A high-cardinality partition column can
+    // otherwise require one allocated range per input row.
+    let ranges = std::iter::from_fn(|| {
+        let begin = start;
+        let stamp = *stamps.get(begin)?;
+        let key = key_at(keys, begin);
+        start += 1;
+        while start < stamps.len() && stamps[start] == stamp && key_at(keys, start) == key {
+            start += 1;
+        }
+        Some(begin..start)
+    });
+    let derived = grouped_columns(&ordered, ranges, compiled);
+    let columns = ordered.columns().iter().cloned().chain(derived).collect();
     RecordBatch::try_new(Arc::clone(output_schema), columns)
         .map_err(|error| operator_error(node_id, &error.to_string()))
 }
@@ -360,7 +429,7 @@ fn grouped_means(
 
 fn grouped_columns(
     input: &RecordBatch,
-    times: &[i64],
+    ranges: impl Iterator<Item = Range<usize>>,
     compiled: &CompiledCrossSectionSpec,
 ) -> Vec<ArrayRef> {
     let mut builders = compiled
@@ -368,7 +437,7 @@ fn grouped_columns(
         .iter()
         .map(|output| OutputBuilder::new(&output.data_type, input.num_rows()))
         .collect::<Vec<_>>();
-    for group in groups(times) {
+    for group in ranges {
         let operand = |index| float_column(input, index).slice(group.start, group.len());
         let columns = compute_group_outputs(
             compiled,

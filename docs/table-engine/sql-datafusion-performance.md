@@ -39,7 +39,7 @@ either route. DataFusion query metrics record actual DataFusion executions.
 | `max_partitions`           | `32`      | Requested-partition cap for `auto`, `auto_rows`, and `auto_plan`                                                                                 |
 | `min_rows_per_partition`   | `65536`   | Row-based work cap in every mode, including `fixed`                                                                                              |
 | `small_rows_threshold`     | `10001`   | Smaller automatic-policy workloads remain p1                                                                                                     |
-| `enable_rolling_rewrite`   | `true`    | Enables supported bounded SQL rolling rewrites                                                                                                   |
+| `enable_rolling_rewrite`   | `true`    | Enables bounded SQL window rewrites and ordered cumulative AVG                                                                                   |
 | `collect_diagnostics`      | `true`    | Collects plan strings and physical metric traversal                                                                                              |
 
 The project schema accepts non-negative numeric values for compatibility with
@@ -132,8 +132,8 @@ bindings.
 Set `collect_diagnostics=false` when plan text and recursive physical metrics
 are not required. Planning and execution continue unchanged, while plan strings
 are empty and the expensive traversal is skipped. Set
-`enable_rolling_rewrite=false` to route every SQL window through DataFusion's
-standard executor. Set `parallelism_mode="fixed", target_partitions=1` for the
+`enable_rolling_rewrite=false` to disable rolling and cumulative AVG rewrites.
+Set `parallelism_mode="fixed", target_partitions=1` for the
 fixed single-partition execution.
 
 ## Fair benchmark and evidence gates
@@ -249,9 +249,45 @@ query retains `sequence % 4 = 0`; the separately named
 comparison and a same-query revision comparison answer different questions.
 Physical-plan matching remains mandatory for the fair benchmark above.
 
+## Ordered batch queries
+
+A single-node finite plan can exploit the order of the current Arrow inputs
+when it has one input partition per table and no selected UDFs. Each execution
+checks all relevant batch boundaries before it emits any rows. Ineligible
+queries keep their existing execution path. These optimizations do not apply
+to streams or graphs with downstream nodes.
+
+- `CalcFlowOrderedAsofExec` handles the zero-tolerance left join that selects
+  the first right row per key and timestamp using `ROW_NUMBER()` ordered by
+  descending UInt64 sequence. The two tables need nondecreasing, non-null
+  microsecond timestamps and Utf8 keys. The projection is a left UInt64 column
+  and a right Float64 column. Null keys never match. Null sequences win and
+  equal sequences retain the first right row. A probe indexes only the
+  current timestamp. Groups above 4,096 rows, groups split across more than
+  four probe pieces, and heavily fragmented large inputs fall back.
+  This route is independent of the rolling switch. It does not handle
+  general predecessor searches with `ASOF JOIN`.
+- `CalcFlowOrderedAvgExec` handles a sequence column and one built-in
+  `AVG(Float64)` with `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
+  It requires one Utf8 partition key and a strictly increasing global
+  (microsecond timestamp, UInt64 sequence) pair in ascending order. All four
+  inputs must be non-null and the values finite. Execution keeps a running
+  sum and count per key, up to 4,096 keys, and a two-byte key ID per row.
+  This path counts as one rewritten window. A bounded frame, outer sort or
+  filter, tied ordering pair, or disabled rolling rewrite keeps the original
+  planner. Both ordered paths also skip large inputs with very small batches
+  to bound per-block metadata. As with any SQL query, use an outer `ORDER BY` to require a
+  particular result order.
+
+Both routes keep a single output partition and enforce the usual result
+limits. The ordered join can probe up to four left slices concurrently,
+bounded by the effective partition count and available work. Its physical
+plan reports this limit as `parallelism`. Results are delivered in left
+input order. The cumulative AVG scan is serial.
+
 ## Rolling rewrite boundary
 
-The rewrite accepts bounded `ROWS ... PRECEDING AND CURRENT ROW` windows
+The bounded rewrite accepts bounded `ROWS ... PRECEDING AND CURRENT ROW` windows
 over `AVG(Float64Column)`, with compatible `COUNT` guards for the same value
 column and frame. It requires simple partition columns, ascending non-null
 microsecond event-time and sequence columns, supported key encoding, and
@@ -275,7 +311,7 @@ and key types record a fallback reason instead of partially rewriting the
 query. Map keys, including unsupported nested encodings, therefore retain the
 ordinary DataFusion path.
 
-AVG-only queries use the shared Native compensated sliding sum and divide only
+Bounded AVG-only queries use the shared Native compensated sliding sum and divide only
 at readout. They preserve DataFusion's sticky-NaN policy: once a NaN enters a
 partition, later rewritten AVG results in that partition remain NaN. This is
 not a bitwise sum/count equivalence promise on arbitrary floating inputs. The

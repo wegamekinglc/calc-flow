@@ -1,0 +1,11 @@
+asof_join-1-memory improved
+asof_join-1-timing improved
+asof_join-4-memory improved
+asof_join-4-timing improved
+average-4-memory improved
+average-4-timing improved
+sce14-4-memory improved
+sce14-4-timing improved
+sma20-4-memory no-confirmed-regression
+sma20-4-timing inconclusive
+verified 500 280 200
