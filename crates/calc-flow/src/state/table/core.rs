@@ -25,6 +25,7 @@ const PAGE_DESCRIPTOR_BYTES: usize = 64;
 
 #[cfg(test)]
 thread_local! {
+    static NUMERIC_WINDOW_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RECURRENT_PAGE_BORROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2034,6 +2035,8 @@ impl StateTable {
         update: NumericRingUpdate,
         value: Option<f64>,
     ) -> Result<()> {
+        #[cfg(test)]
+        NUMERIC_WINDOW_UPDATES.set(NUMERIC_WINDOW_UPDATES.get() + 1);
         let numeric = page.numeric.as_mut().expect("numeric group");
         let advance = |accumulator: &mut NumericAccumulator, window, offset, leaving| {
             let history = NumericHistory {
