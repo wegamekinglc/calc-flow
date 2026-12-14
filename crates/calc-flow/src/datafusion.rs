@@ -644,11 +644,14 @@ impl DataFusionRuntime {
         node_id: Option<&str>,
     ) -> Result<Batch> {
         self.ensure_open()?;
-        let runtime = Self::new_with_pool(
+        let mut runtime = Self::new_with_pool(
             crate::pipeline::order::serial_config(self.config),
             self.runtime_env.memory_pool.clone(),
             Instant::now(),
         )?;
+        if self.config.parallelism_mode == DataFusionParallelismMode::Fixed {
+            runtime.templates = Arc::clone(&self.templates);
+        }
         let output = runtime.sql_validated(query, tables, node_id).await?;
         self.metrics.lock().extend(runtime.metrics());
         Ok(output)
@@ -1797,6 +1800,34 @@ fn is_identifier(value: &str) -> bool {
 mod tests {
     use super::*;
     use crate::UdfRegistry;
+
+    #[tokio::test]
+    async fn ordered_sql_reuses_shared_query_templates() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        let record = RecordBatch::try_from_iter(vec![(
+            "a",
+            Arc::new(datafusion::arrow::array::Int64Array::from(vec![1, 2, 3])) as _,
+        )])
+        .unwrap();
+        let tables = BTreeMap::from([(
+            "input".to_owned(),
+            Batch::table(vec![record], BatchMetadata::default()).unwrap(),
+        )]);
+        let query = parse_select_query("SELECT a + 1 AS b FROM input WHERE a > 0").unwrap();
+
+        runtime
+            .sql_ordered(&query, &tables, Some("ordered"))
+            .await
+            .unwrap();
+        assert_eq!(runtime.templates.len(), 1);
+        runtime
+            .sql_ordered(&query, &tables, Some("ordered"))
+            .await
+            .unwrap();
+        let metrics = runtime.metrics();
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[1].physical_planning_count, 0);
+    }
 
     #[tokio::test]
     async fn cached_templates_do_not_retain_input_rows() {

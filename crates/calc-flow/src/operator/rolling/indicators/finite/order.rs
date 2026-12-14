@@ -5,6 +5,19 @@ use crate::operator::rolling::{BufferedRow, Result, operator_error};
 /// an additional row buffer. Duplicate identities fail before evaluation.
 pub(super) fn sort(rows: &mut [BufferedRow], node: &str, check: Check<'_>) -> Result<()> {
     check()?;
+    let mut ordered = true;
+    for (position, pair) in rows.windows(2).enumerate() {
+        if pair[0].identity > pair[1].identity {
+            ordered = false;
+            break;
+        }
+        if position.is_multiple_of(4_096) {
+            check()?;
+        }
+    }
+    if ordered {
+        return duplicates(rows, node, check);
+    }
     for root in (0..rows.len() / 2).rev() {
         sift(rows, root, rows.len(), check)?;
     }
@@ -75,6 +88,7 @@ mod tests {
             vec![],
             vec![1],
             vec![4, 1, 3, 0, 2],
+            (0..513).collect(),
             (0..513).rev().collect(),
         ] {
             let mut rows: Vec<_> = times.into_iter().map(row).collect();
