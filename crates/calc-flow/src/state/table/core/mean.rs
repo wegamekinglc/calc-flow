@@ -242,7 +242,7 @@ mod tests {
             let expected = (1..256).map(|tick| {
                 (tick >= 19).then(|| f64::from(2 * tick + i32::try_from(index).unwrap() - 19))
             });
-            assert_eq!(output, Float64Array::from_iter(expected));
+            assert_eq!(output, expected.collect::<Float64Array>());
         }
         // After the first tick, each lane has 19 warmup updates and
         // rebuilds at ticks 64, 128, 192 and 256.
