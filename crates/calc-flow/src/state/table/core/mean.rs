@@ -78,13 +78,16 @@ impl MeanLane {
                 visit(row)?;
                 let value = StateTable::numeric_input_value(&self.values, row, self.nan_as_value);
                 let update = page.ring.write_numeric(page.ring.next_write_index(), value);
-                StateTable::update_numeric_windows(
-                    page,
-                    &[self.window],
-                    self.window,
-                    update,
-                    value,
-                )?;
+                let stats = &mut page.numeric.as_mut().expect("numeric group")[0];
+                if !stats.try_mean_pair(update.evicted, value, self.window) {
+                    StateTable::update_numeric_windows(
+                        page,
+                        &[self.window],
+                        self.window,
+                        update,
+                        value,
+                    )?;
+                }
                 let stats = page.numeric.as_deref().expect("numeric group");
                 if let Some(value) = mean(&stats[0], self.minimum) {
                     self.output.push(value);
