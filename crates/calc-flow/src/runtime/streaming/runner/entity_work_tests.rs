@@ -350,7 +350,7 @@ async fn checkpointed_single_mean_dispatches_at_the_finalized_batch_boundary() {
         let slice = input.slice(start, ROWS.min(COUNT - start));
         events.push_back(SourceEvent::Data {
             batch: Batch::table(vec![slice], BatchMetadata::default()).unwrap(),
-            cursor: Cursor::unbound(start.to_le_bytes().to_vec(), JsonMap::new()).unwrap(),
+            cursor: Cursor::unbound(start.to_be_bytes().to_vec(), JsonMap::new()).unwrap(),
         });
     }
     events.push_back(SourceEvent::Watermark(EventTime::from_micros(4095)));

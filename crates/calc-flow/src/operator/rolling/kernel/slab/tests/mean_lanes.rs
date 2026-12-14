@@ -73,7 +73,7 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
         let expected = columns[0].as_any().downcast_ref::<Float64Array>().unwrap();
         reference.commit(&mut serial);
         let before = managed.canonical_state_for_test();
-        let _cut = managed.slab.as_mut().map(|table| {
+        let cut = managed.slab.as_mut().map(|table| {
             table.enable_checkpointing();
             table.freeze(1).unwrap()
         });
@@ -103,6 +103,10 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
             managed.canonical_state_for_test(),
             serial.canonical_state_for_test()
         );
+        if cut.is_some() {
+            managed.slab.as_mut().unwrap().abort_freeze(1).unwrap();
+        }
+        drop(cut);
         // Decode normalizes the physical ring head. Compare both raw and
         // persisted state with the same restore boundaries on each side.
         assert_eq!(
