@@ -1029,12 +1029,14 @@ row-encodes only each batch's first and last identities.
 
 For batches of at least 1,024 rows that start with two increasing keys at
 the same time, the proof can check a repeated cycle of up to 128 keys.
-It verifies string bytes and offsets across the entire batch, including a
-partial final cycle. Strictly increasing keys within the cycle break time
-ties. Times must be nondecreasing and advance strictly at every cycle
-boundary. If any condition fails, the usual row comparison still checks
-the sequence and identifies the first violation. Comparisons across batch
-boundaries continue to use encoded identities.
+Strictly increasing keys within the cycle break time ties. Times must
+be nondecreasing and advance strictly at every cycle boundary. The proof
+checks the first cycle's keys, timestamps and string offsets before
+comparing the full string payload. Both offsets and bytes must repeat
+through the last row, including a partial final cycle. If any condition
+fails, the usual row comparison still checks the sequence and identifies
+the first violation. Comparisons across batch boundaries continue to use
+encoded identities.
 
 Whenever the only entity column is a non-null Utf8 column, whatever the
 time and sequence types, entity routing assigns
