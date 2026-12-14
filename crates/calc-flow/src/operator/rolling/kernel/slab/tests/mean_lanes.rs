@@ -1,0 +1,226 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{
+    Arc, Float64Array, RecordBatch, RollingKernelPlan, RollingKernelState, StringArray, TypedFrame,
+    TypedGroupPlan, input, plan,
+};
+use crate::{
+    CancellationToken, StreamJobContext,
+    operator::StreamOperatorContext,
+    runtime::streaming::{TaskId, morsel_pool::JobMorselOwner},
+};
+
+fn fixture(rows: i32) -> (RollingKernelPlan, RecordBatch) {
+    let mut plan = plan();
+    plan.groups = vec![TypedGroupPlan::Numeric {
+        input_index: 2,
+        frame: TypedFrame::Rows(20),
+        dispersion: false,
+    }];
+    plan.outputs.truncate(1);
+    plan.outputs[0].min_periods = 17;
+    let times = (0..rows).map(i64::from).collect::<Vec<_>>();
+    let values = (0..rows)
+        .map(|row| match row % 127 {
+            0..=4 => None,
+            5 => Some(f64::NAN),
+            _ => Some(f64::from(row % 53) / 3.0),
+        })
+        .collect::<Vec<_>>();
+    let batch = input(&times, &values);
+    let mut columns = batch.columns().to_vec();
+    columns[1] = Arc::new(StringArray::from_iter_values(
+        ["é", "a", "c", ""].into_iter().cycle().take(times.len()),
+    ));
+    (plan, RecordBatch::try_new(batch.schema(), columns).unwrap())
+}
+
+fn job(owner: &JobMorselOwner) -> StreamJobContext {
+    StreamJobContext::new(
+        7,
+        "plan",
+        crate::JsonMap::new(),
+        None,
+        CancellationToken::new(),
+    )
+    .with_morsel_owner(owner.clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
+    let (plan, batch) = fixture(524_288);
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 4, Arc::clone(&launches));
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut serial = RollingKernelState::default();
+    let mut managed = RollingKernelState::default();
+    let mut expected_launches = 0;
+    for (cpus, rows, lanes) in [
+        (2, 262_144, 2),
+        (1, 262_144, 0),
+        (4, 262_143, 0),
+        (4, 262_145, 0),
+        (2, 262_144, 2),
+        (4, 524_288, 4),
+    ] {
+        owner.set_worker_limit_for_test(cpus);
+        let slice = batch.slice(0, rows);
+        let mut reference = plan
+            .prepare_slab_ordered_stream(&mut serial, &slice, "r", None)
+            .unwrap();
+        let columns = reference.take_columns();
+        let expected = columns[0].as_any().downcast_ref::<Float64Array>().unwrap();
+        reference.commit(&mut serial);
+        let before = managed.canonical_state_for_test();
+        let cut = managed.slab.as_mut().map(|table| {
+            table.enable_checkpointing();
+            table.freeze(1).unwrap()
+        });
+        for retry in [false, true] {
+            let mut update = plan
+                .prepare_managed_slab(&mut managed, &slice, &context)
+                .await
+                .unwrap();
+            expected_launches += lanes;
+            assert_eq!(launches.load(Ordering::SeqCst), expected_launches);
+            let columns = update.take_columns();
+            let actual = columns[0].as_any().downcast_ref::<Float64Array>().unwrap();
+            assert!(
+                actual
+                    .iter()
+                    .map(|x| x.map(f64::to_bits))
+                    .eq(expected.iter().map(|x| x.map(f64::to_bits)))
+            );
+            if retry {
+                update.commit(&mut managed);
+            } else {
+                update.rollback(&mut managed);
+                assert_eq!(managed.canonical_state_for_test(), before);
+            }
+        }
+        assert_eq!(
+            managed.canonical_state_for_test(),
+            serial.canonical_state_for_test()
+        );
+        if cut.is_some() {
+            managed.slab.as_mut().unwrap().abort_freeze(1).unwrap();
+        }
+        drop(cut);
+        // Decode normalizes the physical ring head. Compare both raw and
+        // persisted state with the same restore boundaries on each side.
+        assert_eq!(
+            RollingKernelPlan::encode_slab_state(&managed).unwrap(),
+            RollingKernelPlan::encode_slab_state(&serial).unwrap(),
+        );
+        serial = plan
+            .decode_slab_state(
+                &RollingKernelPlan::encode_slab_state(&serial).unwrap(),
+                RollingKernelPlan::slab_last_identity(&serial),
+            )
+            .unwrap();
+        managed = plan
+            .decode_slab_state(
+                &RollingKernelPlan::encode_slab_state(&managed).unwrap(),
+                RollingKernelPlan::slab_last_identity(&managed),
+            )
+            .unwrap();
+    }
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
+    use crate::runtime::streaming::morsel_pool::MorselTestHooks;
+    use futures::FutureExt;
+    let (plan, batch) = fixture(262_144);
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(2);
+    let gate = Arc::new(parking_lot::Mutex::new(()));
+    let worker_gate = Arc::clone(&gate);
+    owner.set_hooks(MorselTestHooks {
+        before_run: Some(Arc::new(move |_| drop(worker_gate.lock()))),
+        ..MorselTestHooks::default()
+    });
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut state = RollingKernelState::default();
+    for warm in [false, true] {
+        if warm {
+            plan.prepare_slab_ordered_stream(&mut state, &batch.slice(0, 80), "r", None)
+                .unwrap()
+                .commit(&mut state);
+        }
+        let before = state.canonical_state_for_test();
+        // Poll once while the workers are held outside their first transition.
+        // now_or_never drops the pending future before the gate opens.
+        let held = gate.lock();
+        let result = plan
+            .prepare_managed_slab(&mut state, &batch, &context)
+            .now_or_never();
+        drop(held);
+        assert!(result.is_none());
+        assert!(owner.reserve_numeric(1, 1).is_none());
+        assert!(owner.drain_failures().await.is_empty());
+        assert!(owner.reserve_numeric(1, 1).is_some());
+        assert_eq!(state.canonical_state_for_test(), before);
+    }
+    assert_eq!(launches.load(Ordering::SeqCst), 4);
+    owner.close_and_drain().await.unwrap();
+    assert_eq!(owner.active_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn insufficient_mean_scratch_keeps_serial_state_and_output() {
+    let (plan, batch) = fixture(262_144);
+    let launches = Arc::new(AtomicU64::default());
+    let mut owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(2);
+    owner.cap_bytes_before_start(1024);
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut managed = RollingKernelState::default();
+    let mut serial = RollingKernelState::default();
+    let mut fallback = plan
+        .prepare_managed_slab(&mut managed, &batch, &context)
+        .await
+        .unwrap();
+    let mut reference = plan
+        .prepare_slab_ordered_stream(&mut serial, &batch, "r", None)
+        .unwrap();
+    assert_eq!(
+        fallback.take_columns()[0].to_data(),
+        reference.take_columns()[0].to_data()
+    );
+    fallback.commit(&mut managed);
+    reference.commit(&mut serial);
+    assert_eq!(
+        managed.canonical_state_for_test(),
+        serial.canonical_state_for_test()
+    );
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_owner_and_checkpoint_free_jobs_keep_mean_serial() {
+    let (plan, batch) = fixture(262_144);
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(2);
+    let mut state = RollingKernelState::default();
+    for checkpointing in [false, true] {
+        let job = job(&owner).with_checkpointing(checkpointing);
+        let context =
+            StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+        let held = checkpointing.then(|| owner.reserve_numeric(1, 1).unwrap());
+        plan.prepare_managed_slab(&mut state, &batch, &context)
+            .await
+            .unwrap()
+            .commit(&mut state);
+        drop(held);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
+    owner.close_and_drain().await.unwrap();
+}

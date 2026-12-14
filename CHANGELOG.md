@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-14 — Run large, complete cycles of a single
+  [rolling mean](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
+  on two or four managed CPU workers in checkpointed streams.
+  See the [paired measurements](.codex/artifacts/analysis/rolling-slab-lanes-20261214/README.md).
+
 - 2026-12-14 — Preserve Arrow columns in eligible
   [grouped batch cross sections](docs/table-engine/batch-guide.md#grouped-cross-sections).
   Run bounded parallel probes for ordered zero-tolerance joins and scan

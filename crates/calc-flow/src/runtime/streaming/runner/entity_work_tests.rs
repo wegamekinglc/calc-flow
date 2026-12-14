@@ -55,24 +55,28 @@ fn price(row: usize) -> f64 {
 }
 
 fn input() -> RecordBatch {
+    input_rows(TOTAL)
+}
+
+fn input_rows(rows: usize) -> RecordBatch {
     let symbols = (0..ENTITIES)
         .map(|entity| format!("S{entity:03}"))
         .collect::<Vec<_>>();
     let columns: Vec<ArrayRef> = vec![
         Arc::new(
             TimestampMicrosecondArray::from_iter_values(
-                (0..TOTAL).map(|row| i64::try_from(row / ENTITIES).unwrap()),
+                (0..rows).map(|row| i64::try_from(row / ENTITIES).unwrap()),
             )
             .with_timezone("UTC"),
         ),
         Arc::new(UInt64Array::from_iter_values(
-            (0..TOTAL).map(|row| u64::try_from(row).unwrap()),
+            (0..rows).map(|row| u64::try_from(row).unwrap()),
         )),
         Arc::new(StringArray::from_iter_values(
-            (0..TOTAL).map(|row| symbols[row % ENTITIES].as_str()),
+            (0..rows).map(|row| symbols[row % ENTITIES].as_str()),
         )),
-        Arc::new(Float64Array::from_iter_values((0..TOTAL).map(price))),
-        Arc::new(Float64Array::from_iter_values((0..TOTAL).map(price))),
+        Arc::new(Float64Array::from_iter_values((0..rows).map(price))),
+        Arc::new(Float64Array::from_iter_values((0..rows).map(price))),
     ];
     RecordBatch::try_new(schema(), columns).unwrap()
 }
@@ -88,13 +92,23 @@ fn sma_plan(right_input: &str, late_policy: &serde_json::Value) -> StreamExecuti
             "frame": {"kind": "rows", "size": size}, "min_periods": size,
         })
     };
+    rolling_plan(
+        late_policy,
+        &json!({"kind": "difference", "primitive_version": 1,
+            "left": leaf(5, "price"), "right": leaf(20, right_input), "output": "spread"}),
+    )
+}
+
+fn rolling_plan(
+    late_policy: &serde_json::Value,
+    output: &serde_json::Value,
+) -> StreamExecutionPlan {
     let spec = serde_json::from_value(json!({
         "configuration_version": 1, "state_layout_version": 1,
         "partition_by": ["symbol"], "event_time": "event_time", "sequence_by": ["sequence"],
         "allowed_lateness_micros": 0, "late_policy": late_policy,
         "value_policy": "stateful_numeric_v1",
-        "outputs": [{"kind": "difference", "primitive_version": 1,
-            "left": leaf(5, "price"), "right": leaf(20, right_input), "output": "spread"}],
+        "outputs": [output],
     }))
     .unwrap();
     PipelineBuilder::new("owned-entity-lanes")
@@ -318,4 +332,82 @@ async fn checkpointed_shared_dual_sma_uses_owned_lanes_and_matches_caller_sessio
     assert_eq!(actual, expected);
     assert_eq!(launched, 2, "shared dual SMA should use the owned lanes");
     assert_eq!(parallel_rows, ROWS as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpointed_single_mean_dispatches_at_the_finalized_batch_boundary() {
+    const COUNT: usize = 262_144;
+    let plan = rolling_plan(
+        &json!({"kind": "error", "scope": "envelope"}),
+        &json!({"kind": "mean", "primitive_version": 1, "input": "price", "output": "mean",
+            "frame": {"kind": "rows", "size": 20}, "min_periods": 20}),
+    );
+    let input = input_rows(COUNT);
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = job_spec(plan, &input, Arc::clone(&records));
+    let mut events = VecDeque::new();
+    for start in (0..COUNT).step_by(ROWS) {
+        let slice = input.slice(start, ROWS.min(COUNT - start));
+        events.push_back(SourceEvent::Data {
+            batch: Batch::table(vec![slice], BatchMetadata::default()).unwrap(),
+            cursor: Cursor::unbound(start.to_be_bytes().to_vec(), JsonMap::new()).unwrap(),
+        });
+    }
+    events.push_back(SourceEvent::Watermark(EventTime::from_micros(4095)));
+    spec.sources[0].binding = SourceBinding::new(Box::new(Source(events)), None, 0).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = CheckpointRuntimeSpec::managed(
+        ManagedCheckpointRuntime::new(directory.path().join("runner")).unwrap(),
+        StreamRuntimeConfig {
+            checkpointing: true,
+            edge_budget: spec.edge_budget,
+            ..StreamRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+    let mut runner = ContinuousRunner::new();
+    let start = runner.start_checkpointed(spec, checkpoint);
+    start
+        .core
+        .as_ref()
+        .unwrap()
+        .morsels
+        .set_worker_limit_for_test(2);
+    let job = start.await.unwrap();
+    let outcome = job.wait().await;
+    assert_eq!(
+        outcome.state,
+        ContinuousJobState::Completed,
+        "{:?}",
+        outcome.errors
+    );
+    let metrics = job.rolling_metrics().remove("rolling").unwrap().watermark;
+    assert_eq!(metrics.numeric_lanes_started, 2);
+    assert_eq!(
+        metrics.numeric_parallel_rows,
+        u64::try_from(COUNT - ENTITIES).unwrap()
+    );
+    assert_eq!(metrics.numeric_rows, u64::try_from(COUNT).unwrap());
+    drop(job);
+    runner.shutdown().await.unwrap();
+    let records = records.lock();
+    let actual = concat_batches(&records[0].schema(), records.iter()).unwrap();
+    assert_eq!(&actual.columns()[..input.num_columns()], input.columns());
+    let means = actual
+        .column(input.num_columns())
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    for row in 0..COUNT {
+        let expected = (row >= 19 * ENTITIES).then(|| {
+            (0..20)
+                .map(|offset| price(row - offset * ENTITIES))
+                .sum::<f64>()
+                / 20.0
+        });
+        assert_eq!(
+            means.is_valid(row).then(|| means.value(row).to_bits()),
+            expected.map(f64::to_bits)
+        );
+    }
 }

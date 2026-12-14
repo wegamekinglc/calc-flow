@@ -20,7 +20,7 @@ use crate::runtime::streaming::TaskId;
 #[cfg(test)]
 use crate::runtime::streaming::morsel_pool::MorselTestHooks;
 use crate::runtime::streaming::morsel_pool::{
-    JobMorselOwner, MorselCost, MorselLease, MorselTicket,
+    JobMorselOwner, MorselCost, MorselLease, MorselTicket, NumericReservation,
 };
 use parking_lot::Mutex;
 
@@ -460,12 +460,14 @@ impl RollingOperator {
         Some(update.map(|update| update.expect("in-place update was checked above")))
     }
 
-    fn prepare_slab_update(
+    fn slab_state(
         &mut self,
-        input: &RecordBatch,
-        node_id: &str,
-        observer: Option<&RollingMetricsRecorder>,
-    ) -> Option<Result<StreamKernelUpdate>> {
+    ) -> Result<
+        Option<(
+            &super::kernel::RollingKernelPlan,
+            &mut super::kernel::RollingKernelState,
+        )>,
+    > {
         let plan = &self.compiled.kernel_plan;
         let prior = self
             .state
@@ -473,23 +475,15 @@ impl RollingOperator {
             .as_deref()
             .expect("state initialized above");
         if !plan.can_use_slab(prior) {
-            return None;
+            return Ok(None);
         }
-        let state = match self.state.owned_mut() {
-            Ok(state) => state,
-            Err(error) => return Some(Err(error)),
-        };
-        Some(
-            plan.prepare_slab_ordered_stream(
-                state
-                    .typed_kernel_state
-                    .as_deref_mut()
-                    .expect("state initialized above"),
-                input,
-                node_id,
-                observer,
-            ),
-        )
+        let state = self
+            .state
+            .owned_mut()?
+            .typed_kernel_state
+            .as_deref_mut()
+            .expect("state initialized above");
+        Ok(Some((plan, state)))
     }
 
     async fn prepare_ordered_update(
@@ -500,8 +494,8 @@ impl RollingOperator {
     ) -> Result<StreamKernelUpdate> {
         let observer = context.rolling_metrics();
         let node_id = context.operator_id();
-        if let Some(update) = self.prepare_slab_update(input, node_id, observer) {
-            return update;
+        if let Some((plan, state)) = self.slab_state()? {
+            return plan.prepare_managed_slab(state, input, context).await;
         }
         if let Some(update) = self.prepare_ordered_update_in_place(
             input,
@@ -557,6 +551,12 @@ impl RollingOperator {
             }
             return prepared.finish_serial(observer);
         };
+        let Some(reservation) = owner.reserve_numeric(input.num_rows(), bytes) else {
+            if let Some(recorder) = observer {
+                recorder.add(RollingWork::ParallelFallbackOwnerBusy, 1);
+            }
+            return prepared.finish_serial(observer);
+        };
         match prepared.split() {
             Ok((seed, requests)) => {
                 let stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
@@ -567,7 +567,7 @@ impl RollingOperator {
                 };
                 let task_name = format!("operator:{}", context.operator_id());
                 let mut exits =
-                    run_ordered_morsels(owner, requests, bytes, observer, task_id, task_name)
+                    run_ordered_morsels(owner, requests, reservation, observer, task_id, task_name)
                         .await?;
                 drop(stage);
                 let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
@@ -618,8 +618,8 @@ impl RollingOperator {
     ) -> Result<StreamKernelUpdate> {
         let node_id = context.operator_id();
         let observer = context.rolling_metrics();
-        if let Some(update) = self.prepare_slab_update(input, node_id, observer) {
-            return update;
+        if let Some((plan, state)) = self.slab_state()? {
+            return plan.prepare_slab_ordered_stream(state, input, node_id, observer);
         }
         if let Some(update) = self.prepare_ordered_update_in_place(
             input,
@@ -986,8 +986,36 @@ impl NumericMorselMetrics {
     }
 }
 
-struct NumericMorselInput {
-    request: Option<NumericLaneRequest>,
+pub(super) trait OrderedMorsel: Send + 'static {
+    type Output: Send + 'static;
+
+    fn row_count(&self) -> usize;
+
+    fn run(
+        self,
+        lease: &MorselLease,
+        progress: &mut LaneProgress,
+    ) -> std::result::Result<Self::Output, NumericLaneStop>;
+}
+
+impl OrderedMorsel for NumericLaneRequest {
+    type Output = super::kernel::entity_parallel::NumericLaneResult;
+
+    fn row_count(&self) -> usize {
+        self.row_count()
+    }
+
+    fn run(
+        self,
+        lease: &MorselLease,
+        progress: &mut LaneProgress,
+    ) -> std::result::Result<Self::Output, NumericLaneStop> {
+        run_numeric_lane(self, lease, progress)
+    }
+}
+
+struct NumericMorselInput<Q> {
+    request: Option<Q>,
     cost: MorselCost,
     metrics: Arc<NumericMorselMetrics>,
     completed: bool,
@@ -997,8 +1025,8 @@ struct NumericMorselInput {
     hooks: MorselTestHooks,
 }
 
-impl NumericMorselInput {
-    fn execute(mut self, lease: &MorselLease) -> NumericLaneExit {
+impl<Q: OrderedMorsel> NumericMorselInput<Q> {
+    fn execute(mut self, lease: &MorselLease) -> NumericLaneExit<Q::Output> {
         let request = self
             .request
             .take()
@@ -1009,7 +1037,7 @@ impl NumericMorselInput {
             if let Some(hook) = &self.hooks.before_run {
                 hook(self.lane);
             }
-            let result = run_numeric_lane(request, lease, &mut progress);
+            let result = request.run(lease, &mut progress);
             #[cfg(test)]
             if let Some(hook) = &self.hooks.after_run {
                 hook(self.lane);
@@ -1035,7 +1063,7 @@ impl NumericMorselInput {
     }
 }
 
-impl Drop for NumericMorselInput {
+impl<Q> Drop for NumericMorselInput<Q> {
     fn drop(&mut self) {
         if !self.completed {
             self.completed = true;
@@ -1044,22 +1072,23 @@ impl Drop for NumericMorselInput {
     }
 }
 
-struct NumericMorselGroup {
-    pending: VecDeque<NumericMorselInput>,
-    tickets: VecDeque<MorselTicket<NumericLaneExit>>,
-    cancellations: VecDeque<MorselTicket<NumericLaneExit>>,
-    consumed: Vec<Result<NumericLaneExit>>,
+struct NumericMorselGroup<Q: OrderedMorsel> {
+    pending: VecDeque<NumericMorselInput<Q>>,
+    tickets: VecDeque<MorselTicket<NumericLaneExit<Q::Output>>>,
+    cancellations: VecDeque<MorselTicket<NumericLaneExit<Q::Output>>>,
+    consumed: Vec<Result<NumericLaneExit<Q::Output>>>,
     metrics: Arc<NumericMorselMetrics>,
     owner: JobMorselOwner,
     task_id: TaskId,
     task_name: String,
     observed: bool,
+    reservation: Arc<NumericReservation>,
 }
 
-impl NumericMorselGroup {
+impl<Q: OrderedMorsel> NumericMorselGroup<Q> {
     fn new(
-        requests: Vec<NumericLaneRequest>,
-        bytes: usize,
+        requests: Vec<Q>,
+        reservation: Arc<NumericReservation>,
         observer: Option<&RollingMetricsRecorder>,
         owner: &JobMorselOwner,
         task_id: TaskId,
@@ -1068,8 +1097,8 @@ impl NumericMorselGroup {
     ) -> Self {
         let lanes = requests.len();
         let metrics = Arc::new(NumericMorselMetrics::new(observer, lanes));
-        let base = bytes / lanes;
-        let remainder = bytes % lanes;
+        let base = reservation.bytes / lanes;
+        let remainder = reservation.bytes % lanes;
         let pending = requests
             .into_iter()
             .enumerate()
@@ -1098,6 +1127,7 @@ impl NumericMorselGroup {
             task_id,
             task_name,
             observed: false,
+            reservation,
         }
     }
 
@@ -1137,11 +1167,12 @@ impl NumericMorselGroup {
         }
     }
 
-    async fn join(&mut self) -> Result<NumericMorselExits> {
+    async fn join(&mut self) -> Result<NumericMorselExits<Q::Output>> {
         self.metrics.seal();
         while self.join_next().await? {}
         self.observed = true;
         Ok(NumericMorselExits {
+            _reservation: Arc::clone(&self.reservation),
             exits: self
                 .consumed
                 .drain(..)
@@ -1154,7 +1185,7 @@ impl NumericMorselGroup {
     }
 }
 
-impl Drop for NumericMorselGroup {
+impl<Q: OrderedMorsel> Drop for NumericMorselGroup<Q> {
     fn drop(&mut self) {
         self.cancel();
         self.metrics.seal();
@@ -1169,29 +1200,32 @@ impl Drop for NumericMorselGroup {
         }
         let tickets = std::mem::take(&mut self.cancellations);
         self.tickets.clear();
+        // Abandoned tickets can retain completed lane output until the job drains.
         self.owner.retain_abandoned(
             tickets.into(),
             task_id,
             self.task_name.clone(),
+            Some(Arc::clone(&self.reservation)),
             move |result| abandoned_lane_failure(result, task_id),
         );
     }
 }
 
-struct NumericMorselExits {
-    exits: Vec<NumericLaneExit>,
+pub(super) struct NumericMorselExits<T: Send + 'static> {
+    exits: Vec<NumericLaneExit<T>>,
+    _reservation: Arc<NumericReservation>,
     owner: JobMorselOwner,
     task_id: TaskId,
     task_name: String,
 }
 
-impl NumericMorselExits {
-    fn as_mut_slice(&mut self) -> &mut [NumericLaneExit] {
+impl<T: Send + 'static> NumericMorselExits<T> {
+    pub(super) fn as_mut_slice(&mut self) -> &mut [NumericLaneExit<T>] {
         &mut self.exits
     }
 }
 
-impl Drop for NumericMorselExits {
+impl<T: Send + 'static> Drop for NumericMorselExits<T> {
     fn drop(&mut self) {
         let exits = std::mem::take(&mut self.exits);
         let task_id = self.task_id;
@@ -1204,8 +1238,8 @@ impl Drop for NumericMorselExits {
     }
 }
 
-fn abandoned_lane_failure(
-    result: Result<NumericLaneExit>,
+fn abandoned_lane_failure<T>(
+    result: Result<NumericLaneExit<T>>,
     task_id: TaskId,
 ) -> Option<super::CalcFlowError> {
     let error = match result {
@@ -1231,18 +1265,18 @@ fn abandoned_lane_failure(
     Some(error)
 }
 
-async fn run_ordered_morsels(
+pub(super) async fn run_ordered_morsels<Q: OrderedMorsel>(
     owner: &JobMorselOwner,
-    requests: Vec<NumericLaneRequest>,
-    bytes: usize,
+    requests: Vec<Q>,
+    reservation: Arc<NumericReservation>,
     observer: Option<&RollingMetricsRecorder>,
     task_id: TaskId,
     task_name: String,
-) -> Result<NumericMorselExits> {
+) -> Result<NumericMorselExits<Q::Output>> {
     let client = owner.client()?;
     let mut group = NumericMorselGroup::new(
         requests,
-        bytes,
+        reservation,
         observer,
         owner,
         task_id,
@@ -1896,7 +1930,9 @@ mod tests {
         let task_id = super::TaskId::new(11);
         let mut group = super::NumericMorselGroup::new(
             requests.into(),
-            scratch.accounted_bytes().unwrap(),
+            owner
+                .reserve_numeric(1, scratch.accounted_bytes().unwrap())
+                .unwrap(),
             None,
             &owner,
             task_id,
@@ -1973,7 +2009,9 @@ mod tests {
         let task_id = super::TaskId::new(12);
         let mut group = super::NumericMorselGroup::new(
             requests.into(),
-            scratch.accounted_bytes().unwrap(),
+            owner
+                .reserve_numeric(1, scratch.accounted_bytes().unwrap())
+                .unwrap(),
             None,
             &owner,
             task_id,
@@ -2059,7 +2097,9 @@ mod tests {
         let task_id = super::TaskId::new(13);
         let mut group = super::NumericMorselGroup::new(
             requests.into(),
-            scratch.accounted_bytes().unwrap(),
+            owner
+                .reserve_numeric(1, scratch.accounted_bytes().unwrap())
+                .unwrap(),
             None,
             &owner,
             task_id,
@@ -2123,7 +2163,9 @@ mod tests {
         let mut exits = super::run_ordered_morsels(
             &owner,
             requests.into(),
-            scratch.accounted_bytes().unwrap(),
+            owner
+                .reserve_numeric(1, scratch.accounted_bytes().unwrap())
+                .unwrap(),
             None,
             task_id,
             "operator:rolling".into(),
@@ -2188,7 +2230,9 @@ mod tests {
         let task_id = super::TaskId::new(15);
         let mut group = super::NumericMorselGroup::new(
             requests,
-            scratch.accounted_bytes().unwrap(),
+            owner
+                .reserve_numeric(1, scratch.accounted_bytes().unwrap())
+                .unwrap(),
             None,
             &owner,
             task_id,

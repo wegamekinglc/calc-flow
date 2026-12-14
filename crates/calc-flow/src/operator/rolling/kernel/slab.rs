@@ -1,6 +1,7 @@
 //! State-table ownership for typed rolling stream transitions.
 
 mod indicator;
+mod mean;
 
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
@@ -865,21 +866,32 @@ impl RollingKernelPlan {
         builders.into_iter().map(SlabBuilder::finish).collect()
     }
 
-    fn finish_slab_columns(
-        state: &mut RollingKernelState,
-        created: bool,
-        result: Result<Vec<ArrayRef>>,
-    ) -> Result<Vec<ArrayRef>> {
-        match result {
-            Ok(columns) => Ok(columns),
-            Err(error) => {
-                state.slab.as_mut().expect("slab initialized").rollback()?;
-                if created {
-                    state.slab = None;
-                }
-                Err(error)
-            }
-        }
+    fn begin_slab<'a>(
+        &self,
+        state: &'a mut RollingKernelState,
+        input: &RecordBatch,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Result<PendingSlab<'a>> {
+        self.validate_state(state, node_id)?;
+        let batch = self.slab_input(input, node_id)?;
+        let (routing, entity_encode_ns) = self.route_slab(state, input, node_id, observer)?;
+        let created = state.slab.is_none();
+        self.ensure_slab(state);
+        let table = state.slab.as_mut().expect("slab initialized");
+        let previous_charge = charge(table, node_id)?;
+        table.begin()?;
+        Ok(PendingSlab {
+            state,
+            batch,
+            routing,
+            entity_encode_ns,
+            rows: input.num_rows(),
+            update: Some(SlabUpdate {
+                previous_charge,
+                created,
+            }),
+        })
     }
 
     pub(in crate::operator::rolling) fn prepare_slab_ordered_stream(
@@ -889,57 +901,84 @@ impl RollingKernelPlan {
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
     ) -> Result<StreamKernelUpdate> {
-        self.validate_state(state, node_id)?;
-        let created = state.slab.is_none();
-        self.ensure_slab(state);
-        let batch = self.slab_input(input, node_id)?;
-        let (routing, entity_encode_ns) = self.route_slab(state, input, node_id, observer)?;
-        let previous_charge = charge(state.slab.as_ref().expect("slab initialized"), node_id)?;
-        state.slab.as_mut().expect("slab initialized").begin()?;
-        let entities = routing.keys.len();
-        let result = self.fill_slab_rows(
-            state.slab.as_mut().expect("slab initialized"),
-            &batch.inputs,
-            &routing,
-            input.num_rows(),
+        self.begin_slab(state, input, node_id, observer)?
+            .serial(self, node_id, observer)
+    }
+}
+
+/// Keep the first tick guarded even when a managed callback is dropped at an await.
+struct PendingSlab<'a> {
+    state: &'a mut RollingKernelState,
+    update: Option<SlabUpdate>,
+    batch: SlabInput,
+    routing: EntityRouting,
+    entity_encode_ns: u64,
+    rows: usize,
+}
+
+impl Drop for PendingSlab<'_> {
+    fn drop(&mut self) {
+        if let Some(update) = self.update.take() {
+            update.rollback(self.state);
+        }
+    }
+}
+
+impl PendingSlab<'_> {
+    fn serial(
+        mut self,
+        plan: &RollingKernelPlan,
+        node_id: &str,
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Result<StreamKernelUpdate> {
+        let columns = plan.fill_slab_rows(
+            self.state.slab.as_mut().expect("slab initialized"),
+            &self.batch.inputs,
+            &self.routing,
+            self.rows,
             node_id,
             observer,
-        );
-        let columns = Self::finish_slab_columns(state, created, result)?;
+        )?;
+        Ok(self.finish(plan, columns))
+    }
+
+    fn finish(&mut self, plan: &RollingKernelPlan, columns: Vec<ArrayRef>) -> StreamKernelUpdate {
         // Routing reserves for resident entities; delivery only retains the touched subset.
-        let mut entity_rows = routing.rows;
+        let mut entity_rows = std::mem::take(&mut self.routing.rows);
         entity_rows.shrink_to_fit();
         let local = RollingKernelState {
-            kernel_fingerprint: Some(self.fingerprint.clone()),
-            last_identity: batch.last_identity,
+            kernel_fingerprint: Some(plan.fingerprint.clone()),
+            last_identity: self.batch.last_identity.take(),
             ..RollingKernelState::default()
         };
-        Ok(StreamKernelUpdate {
+        StreamKernelUpdate {
             execution: RollingKernelExecution {
                 columns,
-                entity_ids: routing.entity_ids,
+                entity_ids: std::mem::take(&mut self.routing.entity_ids),
                 entity_rows,
                 metrics: RollingKernelMetrics {
-                    entity_encode_ns,
-                    entities,
-                    input_rows: input.num_rows(),
-                    output_rows: input.num_rows(),
-                    state_bytes: state.slab.as_ref().map_or(0, StateTable::logical_bytes),
+                    entity_encode_ns: self.entity_encode_ns,
+                    entities: self.routing.keys.len(),
+                    input_rows: self.rows,
+                    output_rows: self.rows,
+                    state_bytes: self
+                        .state
+                        .slab
+                        .as_ref()
+                        .map_or(0, StateTable::logical_bytes),
                     ..RollingKernelMetrics::default()
                 },
                 state: local,
             },
             in_place: None,
-            slab: Some(SlabUpdate {
-                previous_charge,
-                created,
-            }),
-        })
+            slab: self.update.take(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod mean_lanes;
     use std::sync::Arc;
 
     use datafusion::arrow::{
