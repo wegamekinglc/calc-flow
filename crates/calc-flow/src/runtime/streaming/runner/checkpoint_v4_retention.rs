@@ -198,7 +198,7 @@ mod tests {
                     object_id: id.into(),
                     generation: epoch,
                     sha256: hex::encode(Sha256::digest(&bytes)),
-                    bytes,
+                    bytes: bytes.into(),
                 }],
             )
             .await

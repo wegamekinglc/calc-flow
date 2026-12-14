@@ -972,7 +972,7 @@ async fn rewrite_opaque_segment(
         owner: old.owner,
         object_id: segment_id.into(),
         generation: epoch,
-        bytes: bytes.to_vec(),
+        bytes: bytes.to_vec().into(),
         sha256: digest.clone(),
     };
     let encoded = store.write_opaque(epoch, vec![object]).await.unwrap();

@@ -599,7 +599,7 @@ async fn write_bytes(
         owner: owner.into(),
         object_id: object_id.into(),
         generation: epoch,
-        bytes,
+        bytes: bytes.into(),
         sha256,
     };
     let encoded = encode_objects(job, owner, vec![object], store.root().to_owned(), epoch).await?;
