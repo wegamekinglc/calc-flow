@@ -2027,18 +2027,28 @@ impl StateTable {
         value: Option<f64>,
     ) -> Result<()> {
         let numeric = page.numeric.as_mut().expect("numeric group");
-        for (numeric, &window) in numeric.iter_mut().zip(windows) {
+        let advance = |accumulator: &mut NumericAccumulator, window, offset, leaving| {
             let history = NumericHistory {
                 ring: &page.ring,
-                offset: page.ring.len.saturating_sub(window),
+                offset,
             };
-            let leaving = Self::numeric_leaving(&page.ring, update, window, max_window);
-            numeric
+            accumulator
                 .rows(leaving, value)
-                .and_then(|()| numeric.finish_rows(window, history))
-                .map_err(|error| {
-                    internal(&format!("rolling numeric arithmetic failed: {error:?}"))
-                })?;
+                .and_then(|()| accumulator.finish_rows(window, history))
+                .map_err(|error| internal(&format!("rolling numeric arithmetic failed: {error:?}")))
+        };
+        // A single full-ring window has no shorter history to locate.
+        // Before the ring fills, the push reports no evicted value.
+        if let [only] = numeric.as_mut_slice()
+            && windows == [max_window]
+            && page.ring.capacity() == max_window
+        {
+            return advance(only, max_window, 0, update.evicted);
+        }
+        for (numeric, &window) in numeric.iter_mut().zip(windows) {
+            let offset = page.ring.len.saturating_sub(window);
+            let leaving = Self::numeric_leaving(&page.ring, update, window, max_window);
+            advance(numeric, window, offset, leaving)?;
         }
         Ok(())
     }
