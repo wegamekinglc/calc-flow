@@ -94,6 +94,29 @@ def test_session_lowers_the_program_once(monkeypatch) -> None:
     assert calls == 1
 
 
+def test_repeated_sessions_reuse_the_lowered_document(monkeypatch) -> None:
+    import calc_flow.symbolic.lower.program as lowering
+
+    calls = 0
+    original = lowering.lower_program_document
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lowering, "lower_program_document", counting)
+    runtime = cf.Runtime()
+    for _ in range(2):
+        with _signals().session(
+            runtime=runtime,
+            config=CONFIG,
+            watermarks=cf.SourceProvidedWatermarks(),
+        ) as session:
+            session.push(_rows((0, "a", 0, 1.0)), watermark=_at(0))
+    assert calls == 1
+
+
 def test_durable_session_checkpoint_restore(tmp_path) -> None:
     storage = cf.ManagedCheckpointRuntime(tmp_path / "managed")
     config = cf.StreamRuntimeConfig(checkpointing=True)
