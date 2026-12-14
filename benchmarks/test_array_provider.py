@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from benchmarks.array_support import (
     ARRAY_WORKLOADS,
     ArrayBackend,
     ArrayWorkload,
+    array_value,
     batch_for,
     benchmark_calculation,
     dtype_for,
     namespace_for,
+    numpy_reference_for,
     output_shape_for,
     shape_for,
     values_for,
@@ -56,3 +59,11 @@ def test_provider_boundary(
     assert isinstance(result, Batch)
     assert shape_for(result) == output_shape_for(workload, scale)
     assert dtype_for(result) == dtype_for(input_batch)
+    actual = np.asarray(array_value(result))
+    tolerance = 1e-5 if actual.dtype.itemsize < 8 else 1e-10
+    np.testing.assert_allclose(
+        actual,
+        numpy_reference_for(workload, scale),
+        rtol=tolerance,
+        atol=tolerance,
+    )

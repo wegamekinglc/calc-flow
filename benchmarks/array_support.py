@@ -113,6 +113,11 @@ def values_for(
     return cast(Any, namespace_for(backend)).asarray(source)
 
 
+def numpy_reference_for(workload: ArrayWorkload, scale: BenchmarkScale) -> object:
+    """Evaluate the workload semantics independently of the selected backend."""
+    return workload.operation(workload.input_factory(scale), np)
+
+
 def runtime_for(backend: ArrayBackend) -> Runtime:
     runtime = Runtime()
     if backend == "numpy":
