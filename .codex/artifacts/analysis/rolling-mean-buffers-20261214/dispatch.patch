@@ -1,0 +1,26 @@
+--- a/measure.py
++++ b/measure.py
+@@ -184,9 +184,5 @@
+                     sample = json.loads(line)
+                     hit = sample["rolling_lanes"] > 0
+-                    expected = (
+-                        arm == "candidate"
+-                        and threads > 1
+-                        and not name.endswith("/small")
+-                    )
++                    expected = threads > 1 and not name.endswith("/small")
+                     if (sample["rolling_lanes"], sample["parallel_rows"]) != (
+                         (threads, 999_936) if expected else (0, 0)
+--- a/summarize.py
++++ b/summarize.py
+@@ -78,9 +78,5 @@
+         raise ValueError("oracle or delivery order mismatch")
+     for v in data:
+-        expected = (
+-            v["arm"] == "candidate"
+-            and v["threads"] != "1"
+-            and not v["case"].endswith("/small")
+-        )
++        expected = v["threads"] != "1" and not v["case"].endswith("/small")
+         if (
+             int(v["rolling_lanes"]),

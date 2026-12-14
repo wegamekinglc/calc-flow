@@ -329,6 +329,33 @@ fn rollback_restores_keyed_page_capacity_after_growth() {
 }
 
 #[test]
+fn mean_worker_uses_reserved_output_storage() {
+    use datafusion::arrow::array::{Array, Float64Array};
+
+    let mut table = StateTable::with_checkpointing(true);
+    table.add_numeric_rows_column("mean", 20);
+    let order = [b"a", b"b", b"c", b"d"].map(|key| entity(&mut table, key));
+    let values = Float64Array::from(vec![2.0; 262_144]);
+    table.begin().unwrap();
+    let (_, mut lanes) = table
+        .split_mean_cycle(&order, &values, false, 20, 2)
+        .unwrap();
+    let mut result = None;
+    let allocation = allocation_counter::measure(|| {
+        result = Some(lanes[0].evaluate(|_| Ok(())).unwrap());
+    });
+    let result = result.unwrap();
+    assert_eq!(result.len(), lanes[0].row_count());
+    assert_eq!(result.null_count(), 36);
+    assert_eq!(result.value(36), 2.0);
+    // Allow small Arrow metadata, but neither the 1 MiB value buffer nor
+    // the 16 KiB validity bitmap should be allocated by the worker.
+    eprintln!("mean worker {allocation:?}");
+    assert!(allocation.bytes_total < 4096, "{allocation:?}");
+    table.rollback().unwrap();
+}
+
+#[test]
 fn test_recurrent_full_ticks_borrow_each_contiguous_page_once() {
     use datafusion::arrow::array::Float64Array;
 
