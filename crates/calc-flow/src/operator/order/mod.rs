@@ -323,7 +323,8 @@ impl BoundedOrderOperator {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<owned::OwnedBatch> {
         self.input[0].validate(raw, "sort.input")?;
-        let count = owned::count(raw, Some(&self.domain), check)?;
+        let counts = owned::counts(raw, Some(&self.domain), check)?;
+        let count = owned::total(&counts)?;
         if count as u64 > self.spec.state_budget().max_rows() {
             return Err(history_error(
                 &self.name,
@@ -334,7 +335,7 @@ impl BoundedOrderOperator {
                 ),
             ));
         }
-        owned::normalize(raw, &self.columns, pool, Some(&self.domain), check)
+        owned::normalize_with_counts(raw, &self.columns, pool, Some(&self.domain), &counts, check)
     }
 }
 fn validate_declaration(
