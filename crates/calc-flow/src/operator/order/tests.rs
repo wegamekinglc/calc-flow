@@ -37,6 +37,33 @@ fn raw(op: &BoundedOrderOperator) -> Batch {
     .unwrap()
 }
 
+#[test]
+fn test_order_preserves_arrow_schema_metadata() {
+    let field_metadata = std::collections::HashMap::from([("unit".to_owned(), "row".to_owned())]);
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![Field::new("x", DataType::Int64, true).with_metadata(field_metadata.clone())],
+        std::collections::HashMap::from([("source".to_owned(), "orders".to_owned())]),
+    ));
+    let op = BoundedOrderOperator::new(
+        "order",
+        schema.clone(),
+        vec![
+            SortKey::new(
+                "x",
+                crate::SortDirection::Ascending,
+                crate::NullPlacement::Last,
+            )
+            .unwrap(),
+        ],
+        Some(1),
+        SortSpec::bounded_source(crate::StateBudget::new(4, 1 << 20).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let input = op.input[0].schema().unwrap();
+    assert_eq!(input.metadata(), schema.metadata());
+    assert_eq!(input.field(0).metadata(), schema.field(0).metadata());
+}
+
 #[tokio::test]
 async fn test_stream_finalize_uses_morsels_after_gather_admission_closes() {
     let mut op = operator(8 << 20);

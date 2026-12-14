@@ -51,12 +51,21 @@ impl MeanLane {
     }
 
     fn output_bytes(rows: usize, width: usize, lanes: usize) -> Option<usize> {
-        // Account for the first tick and each separately rounded Arrow bitmap.
+        if lanes == 0 {
+            return None;
+        }
+        // Account for the first-tick, per-lane and final value buffers, plus
+        // each separately rounded Arrow bitmap.
         let mask = |len: usize| len.div_ceil(8).checked_next_multiple_of(64);
         let lane_rows = rows.checked_sub(width)?.checked_div(lanes)?;
-        rows.checked_mul(size_of::<f64>())?
+        let value_bytes = width
+            .checked_mul(size_of::<f64>())?
+            .checked_add(rows.checked_sub(width)?.checked_mul(size_of::<f64>())?)?
+            .checked_add(rows.checked_mul(size_of::<f64>())?)?;
+        value_bytes
             .checked_add(mask(width)?)?
-            .checked_add(lanes.checked_mul(mask(lane_rows)?)?)
+            .checked_add(lanes.checked_mul(mask(lane_rows)?)?)?
+            .checked_add(mask(rows)?)
     }
 
     pub(crate) fn row_count(&self) -> usize {
@@ -213,7 +222,7 @@ impl StateTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{Float64Array, StateTable};
+    use super::{Float64Array, MeanLane, StateTable};
     use crate::state::EntityKey;
 
     #[test]
@@ -247,5 +256,19 @@ mod tests {
         table.rollback().unwrap();
         assert_eq!(table.canonical_state_for_test(), original);
         assert_eq!(installed, order.len());
+    }
+
+    #[test]
+    fn mean_output_reservation_covers_first_lane_and_final_buffers() {
+        let rows = 1_024;
+        let width = 20;
+        let lanes = 2;
+        let mask = |len: usize| len.div_ceil(8).checked_next_multiple_of(64).unwrap();
+        let lane_rows = (rows - width) / lanes;
+        let expected = (width + (rows - width) + rows) * size_of::<f64>()
+            + mask(width)
+            + lanes * mask(lane_rows)
+            + mask(rows);
+        assert_eq!(MeanLane::output_bytes(rows, width, lanes), Some(expected));
     }
 }

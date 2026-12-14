@@ -27,7 +27,7 @@ use crate::{CalcFlowError, Result};
 pub(crate) fn split_assignment(expression: &str) -> Option<(&str, &str)> {
     static ASSIGNMENT: OnceLock<Regex> = OnceLock::new();
     let regex = ASSIGNMENT.get_or_init(|| {
-        Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*)$")
+        Regex::new(r"(?s)\A\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*)\z")
             .expect("constant regex is valid")
     });
     let captures = regex.captures(expression)?;
@@ -735,6 +735,18 @@ mod tests {
         assert_eq!(split_assignment("left != right"), None);
         assert_eq!(split_assignment("left <= right"), None);
         assert_eq!(split_assignment("left >= right"), None);
+    }
+
+    #[test]
+    fn assignment_decodes_rhs_newlines_without_turning_into_a_comparison() {
+        assert_eq!(
+            split_assignment("total = a +\n b"),
+            Some(("total", "a +\n b"))
+        );
+        assert_eq!(
+            sql_projection("total = a +\n b\n", "input").unwrap(),
+            "SELECT *, (a +\n b) AS total FROM input"
+        );
     }
 
     #[test]

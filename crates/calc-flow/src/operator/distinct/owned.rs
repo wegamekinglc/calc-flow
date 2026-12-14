@@ -147,9 +147,12 @@ fn schema_projection(schema: &SchemaRef, columns: &[String], allow_ms: bool) -> 
         if !seen.insert(name) { return Err(invalid(&path, "duplicate_name", name)); }
         let field = schema.field_with_name(name).map_err(|_| invalid(&path, "unresolved_type", format!("unknown key {name:?}")))?;
         if !(key_type(field.data_type()) || allow_ms && matches!(field.data_type(),DataType::Timestamp(TimeUnit::Millisecond,None))) { return Err(invalid(&path, "unsupported_type", format!("keys require Boolean, integers, Utf8/LargeUtf8, dates or timestamp[us] naive/UTC; found {}", field.data_type()))); }
-        Ok(Field::new(field.name(), own_dtype(field.data_type()), field.is_nullable()))
+        Ok(field.clone().with_data_type(own_dtype(field.data_type())))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(Schema::new(fields)))
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )))
 }
 
 pub(in crate::operator) fn normalize(
