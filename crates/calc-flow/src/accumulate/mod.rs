@@ -460,8 +460,20 @@ impl NumericAccumulator {
             || squares.abs() < f64::MIN_POSITIVE
     }
 
+    #[inline]
     fn rows_cadence(window: usize) -> u64 {
         u64::try_from(window.max(64)).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    fn can_replace_finite_mean(&self) -> bool {
+        // A disabled dispersion family normally has zero squares. Preserve
+        // full rebuild checks for any other restored representation.
+        self.sum.enabled
+            && !self.dispersion.enabled
+            && self.dispersion.squares.read() == 0.0
+            && self.finite_count > 1
+            && self.finite_count == self.valid_count
     }
 
     /// A finite replacement preserves both counts. Leave the accumulator
@@ -481,17 +493,14 @@ impl NumericAccumulator {
         };
         if !old.is_finite()
             || !new.is_finite()
-            || self.finite_count <= 1
-            || self.finite_count != self.valid_count
-            || !self.sum.enabled
-            || self.dispersion.enabled
+            || !self.can_replace_finite_mean()
             || u64::from(next) >= Self::rows_cadence(window)
         {
             return false;
         }
         let mut sum = self.sum;
         sum.pair(new, old);
-        if sum.is_non_finite() || self.dispersion.loses_dispersion(self.finite_count) {
+        if sum.is_non_finite() {
             return false;
         }
         self.sum = sum;
@@ -880,6 +889,18 @@ mod tests {
             .unwrap();
     }
 
+    fn mean_pair_sample(i: i32) -> Option<f64> {
+        match i {
+            70 => None,
+            130 => Some(-1.0e308),
+            131 | 133 => Some(1.0e308),
+            240 => Some(f64::INFINITY),
+            241 => Some(f64::NEG_INFINITY),
+            390 => Some(f64::NAN),
+            _ => Some(f64::from(i) / 3.0),
+        }
+    }
+
     #[test]
     fn finite_mean_pairs_match_scalar_state_across_rebuilds_and_fallbacks() {
         for window in [1, 3, 65] {
@@ -887,15 +908,7 @@ mod tests {
             let mut lane = scalar;
             let mut history = Vec::new();
             for i in 0..512 {
-                let value = match i {
-                    70 => None,
-                    130 => Some(-1.0e308),
-                    131 | 133 => Some(1.0e308),
-                    240 => Some(f64::INFINITY),
-                    241 => Some(f64::NEG_INFINITY),
-                    390 => Some(f64::NAN),
-                    _ => Some(f64::from(i) / 3.0),
-                };
+                let value = mean_pair_sample(i);
                 let leaving = if history.len() == window {
                     history[0]
                 } else {

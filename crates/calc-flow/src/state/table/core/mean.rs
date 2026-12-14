@@ -1,7 +1,7 @@
 //! Independent copies of first-touched pages for a verified repeated entity cycle.
 
 use datafusion::arrow::{
-    array::{BooleanBufferBuilder, Float64Builder},
+    array::{Array, BooleanBufferBuilder, Float64Builder},
     buffer::NullBuffer,
 };
 
@@ -26,6 +26,19 @@ pub(crate) struct MeanLane {
 
 fn mean(stats: &NumericAccumulator, minimum: u64) -> Option<f64> {
     (stats.valid_count >= minimum).then(|| stats.mean())
+}
+
+// Keep the validity check outside the row loop on dense Arrow slices.
+fn mean_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) -> Option<f64> + '_ {
+    let dense = (values.null_count() == 0).then(|| values.values());
+    move |row| {
+        if let Some(data) = dense {
+            let raw = data[row];
+            (nan_as_value || !raw.is_nan()).then_some(raw)
+        } else {
+            StateTable::numeric_input_value(values, row, nan_as_value)
+        }
+    }
 }
 
 impl MeanLane {
@@ -72,11 +85,12 @@ impl MeanLane {
         &mut self,
         mut visit: impl FnMut(usize) -> Result<()>,
     ) -> Result<Float64Array> {
+        let value_at = mean_input(&self.values, self.nan_as_value);
         for tick in (self.width..self.values.len()).step_by(self.width) {
             for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
                 let row = tick + self.start + offset;
                 visit(row)?;
-                let value = StateTable::numeric_input_value(&self.values, row, self.nan_as_value);
+                let value = value_at(row);
                 let update = page.ring.write_numeric(page.ring.next_write_index(), value);
                 let stats = &mut page.numeric.as_mut().expect("numeric group")[0];
                 if !stats.try_mean_pair(update.evicted, value, self.window) {
@@ -249,6 +263,18 @@ mod tests {
         // rebuilds at ticks 64, 128, 192 and 256.
         assert_eq!(NUMERIC_WINDOW_UPDATES.get(), 2 * (19 + 4));
         assert_eq!(NUMERIC_INPUT_READS.get(), 0);
+    }
+
+    #[test]
+    fn dense_mean_input_uses_the_arrow_slice_and_nan_policy() {
+        let values = Float64Array::from(vec![0.0, -0.0, f64::NAN, f64::INFINITY]).slice(1, 3);
+        for policy in [false, true] {
+            let read = super::mean_input(&values, policy);
+            for row in 0..3 {
+                let expected = StateTable::numeric_input_value(&values, row, policy);
+                assert_eq!(read(row).map(f64::to_bits), expected.map(f64::to_bits));
+            }
+        }
     }
 
     #[test]
