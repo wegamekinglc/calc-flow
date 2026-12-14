@@ -6,8 +6,8 @@ use datafusion::arrow::{
 };
 
 use crate::{
-    Batch, BatchExecutionPlan, BatchMetadata, ExecutionOptions, PipelineBuilder, SqlOperator,
-    UdfRegistry,
+    Batch, BatchExecutionPlan, BatchMetadata, DataFusionConfig, DataFusionParallelismMode,
+    ExecutionOptions, PipelineBuilder, SqlOperator, UdfRegistry,
 };
 
 fn plan(query: &str, aliases: &[&str]) -> BatchExecutionPlan {
@@ -79,6 +79,56 @@ fn rows(batch: &Batch) -> Vec<(String, i64)> {
         .collect::<Vec<_>>();
     rows.sort();
     rows
+}
+
+#[tokio::test]
+async fn auto_parallel_policies_reuse_templates_for_matching_partition_counts() {
+    let plan = PipelineBuilder::new("auto reusable finite query")
+        .unwrap()
+        .with_datafusion_config(DataFusionConfig {
+            parallelism_mode: DataFusionParallelismMode::AutoRows,
+            target_partitions: 4,
+            max_partitions: 4,
+            min_rows_per_partition: 16,
+            small_rows_threshold: 4,
+            ..DataFusionConfig::default()
+        })
+        .add_node(
+            "query",
+            Box::new(
+                SqlOperator::new(
+                    "query",
+                    "SELECT value + 1 AS result FROM input",
+                    vec!["input".into()],
+                    vec![],
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
+        .compile_batch(&UdfRegistry::new().snapshot())
+        .unwrap();
+    for index in 0..2 {
+        let record = RecordBatch::try_from_iter(vec![(
+            "value",
+            Arc::new(Int64Array::from_iter_values(0..64)) as _,
+        )])
+        .unwrap();
+        let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        let result = plan
+            .execute(
+                BTreeMap::from([("input".into(), input)]),
+                ExecutionOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.datafusion_metrics.len(), 1);
+        assert_eq!(
+            result.datafusion_metrics[0].physical_planning_count,
+            u32::from(index == 0)
+        );
+        assert_eq!(plan.query_templates.len(), 1);
+    }
 }
 
 #[tokio::test]
