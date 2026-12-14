@@ -158,7 +158,8 @@ impl DistinctOperator {
         let check = || context.run.check_cancelled();
         check()?;
         self.input[0].validate(input, "distinct.input")?;
-        let rows = owned::count(input, Some(self.spec.history()), &check)?;
+        let counts = owned::counts(input, Some(self.spec.history()), &check)?;
+        let rows = owned::total(&counts)?;
         if rows as u64 > self.spec.state_budget().max_rows() {
             return Err(invalid(
                 "distinct.spec.state_budget",
@@ -172,11 +173,12 @@ impl DistinctOperator {
         }
         let pool: Arc<dyn MemoryPool> = self.pool.clone();
         // The borrowed input never enters this function's asynchronous query scope.
-        let history = owned::normalize(
+        let history = owned::normalize_with_counts(
             input,
             &self.columns,
             &pool,
             Some(self.spec.history()),
+            &counts,
             &check,
         )?;
         Ok(self.finalize(&history, pool, &check).await?.batch)
@@ -468,14 +470,16 @@ impl DistinctOperator {
     }
 
     fn admit_arrow(&mut self, raw: Batch, check: &dyn Fn() -> Result<()>) -> Result<()> {
-        let accepted = self.accepted_rows(owned::count(&raw, Some(self.spec.history()), check)?)?;
+        let counts = owned::counts(&raw, Some(self.spec.history()), check)?;
+        let accepted = self.accepted_rows(owned::total(&counts)?)?;
         self.ensure_stream()?;
         let state = self.stream.as_ref().unwrap();
-        let copy = owned::normalize(
+        let copy = owned::normalize_with_counts(
             &raw,
             &self.columns,
             &state.pool,
             Some(self.spec.history()),
+            &counts,
             check,
         )?;
         drop(raw);

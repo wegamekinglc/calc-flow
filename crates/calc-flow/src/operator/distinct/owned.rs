@@ -162,15 +162,25 @@ pub(in crate::operator) fn normalize(
     domain: Option<&DistinctHistory>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<OwnedBatch> {
+    let counts = counts(raw, domain, check)?;
+    normalize_with_counts(raw, columns, pool, domain, &counts, check)
+}
+
+pub(in crate::operator) fn normalize_with_counts(
+    raw: &Batch,
+    columns: &[String],
+    pool: &Arc<dyn MemoryPool>,
+    domain: Option<&DistinctHistory>,
+    counts: &[usize],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<OwnedBatch> {
     check()?;
     let table = raw.table_payload()?;
-    let counts = table
-        .batches()
-        .iter()
-        .map(|record| count_record(record, domain, check))
-        .collect::<Result<Vec<_>>>()?;
-    let (data, metadata) = normalization_leases(raw, columns, pool, domain, &counts, check)?;
-    let batch = copy_table(raw, columns, domain, &counts, check)?;
+    if counts.len() != table.batches().len() {
+        return Err(error("normalization count mismatch"));
+    }
+    let (data, metadata) = normalization_leases(raw, columns, pool, domain, counts, check)?;
+    let batch = copy_table(raw, columns, domain, counts, check)?;
     validate_backing(&batch, data.size())?;
     check()?;
     Ok(OwnedBatch {
@@ -576,10 +586,21 @@ pub(in crate::operator) fn count(
     domain: Option<&DistinctHistory>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
+    total(&counts(raw, domain, check)?)
+}
+pub(in crate::operator) fn counts(
+    raw: &Batch,
+    domain: Option<&DistinctHistory>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<usize>> {
     raw.table_payload()?
         .batches()
         .iter()
-        .try_fold(0, |n, r| add(n, count_record(r, domain, check)?))
+        .map(|record| count_record(record, domain, check))
+        .collect()
+}
+pub(in crate::operator) fn total(counts: &[usize]) -> Result<usize> {
+    counts.iter().try_fold(0, |total, count| add(total, *count))
 }
 fn count_record(
     record: &RecordBatch,
