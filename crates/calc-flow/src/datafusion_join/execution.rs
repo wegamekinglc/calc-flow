@@ -121,6 +121,9 @@ fn arrow(error: ArrowError) -> DataFusionError {
 }
 
 fn concat(input: &NativeInput) -> DataFusionResult<RecordBatch> {
+    if input.batches.len() == 1 {
+        return Ok(input.batches[0].clone());
+    }
     concat_batches(&input.schema, input.batches.iter()).map_err(arrow)
 }
 
