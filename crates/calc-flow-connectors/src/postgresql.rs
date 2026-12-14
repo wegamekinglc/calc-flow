@@ -31,6 +31,7 @@ use crate::database_types::{PgColumn, arrow_schema, pg_identifier, record_batch}
 use crate::options::{bool_option, required_string, u64_option};
 
 const PREPARED_SEGMENT_ID: &str = "prepared-rows";
+const TRANSACTION_STATEMENT_ROWS: usize = 256;
 
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
@@ -1622,7 +1623,6 @@ impl TransactionalPostgresSink {
                 "pre-commit columns differ from the active epoch",
             ));
         }
-        let sql = compile_insert_sql(&self.config, &columns)?;
         crate::evidence::check_schema_hash(evidence).map_err(protocol)?;
         if self.active == Some(epoch) {
             let expected = self
@@ -1648,7 +1648,7 @@ impl TransactionalPostgresSink {
         crate::evidence::check_rows(evidence, u64::try_from(rows.len()).unwrap_or(u64::MAX))
             .map_err(protocol)?;
         Ok(PreparedPostgresCommit {
-            sql,
+            columns,
             rows,
             target: self.config.table.clone(),
             schema_hash: crate::evidence::string_field(evidence, "schema_hash")
@@ -1699,15 +1699,14 @@ impl TransactionalPostgresSink {
             .await
             .map_err(|error| fail("commit", &error.to_string()))?;
         if inserted.is_some() {
-            for row_values in &prepared.rows {
-                let params = row_values
-                    .iter()
-                    .map(|value| value as &(dyn ToSql + Sync))
-                    .collect::<Vec<_>>();
-                tx.execute(&prepared.sql, &params)
-                    .await
-                    .map_err(|error| fail("commit", &error.to_string()))?;
-            }
+            append::write_prepared_rows(
+                &tx,
+                &self.config.table,
+                &prepared.columns,
+                &prepared.rows,
+                TRANSACTION_STATEMENT_ROWS,
+            )
+            .await?;
         } else {
             let recorded = tx
                 .query_one(
@@ -1742,7 +1741,7 @@ impl TransactionalPostgresSink {
 }
 
 struct PreparedPostgresCommit {
-    sql: String,
+    columns: Vec<String>,
     rows: Vec<Vec<crate::database_types::PgValue>>,
     target: String,
     schema_hash: String,
@@ -2283,7 +2282,7 @@ mod tests {
             .validate_evidence(epoch, &evidence, sink.pending_rows.clone())
             .unwrap();
         assert_eq!(prepared.rows.len(), 1);
-        assert_eq!(prepared.sql, "INSERT INTO orders (id) VALUES ($1)");
+        assert_eq!(prepared.columns, vec!["id"]);
         crate::evidence::assert_recovery_contract(&evidence, "target", |candidate| {
             sink.validate_evidence(epoch, candidate, sink.pending_rows.clone())
                 .is_ok()
