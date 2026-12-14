@@ -426,9 +426,11 @@ only the public `transform` call and leaves GC enabled. Do not compare those two
 Finance-Python columns directly. The engine matrix's native-stream `filter`
 scenario is intentionally SQL-backed because the expression language lacks a
 modulo operator. Python pytest benchmark shards use their test assertions as
-their correctness gate; some operator-lifecycle shards check shape, nullability,
-and representative values rather than full independent value oracles. The
-engine matrix has separate full-value oracles.
+their correctness gate. The stream-operator and DataFusion shards validate
+output schema, full values, and null masks against independent oracles (with
+order-insensitive comparison where SQL does not define row order); other
+shards may still use lighter representative checks. The engine matrix has
+separate full-value oracles.
 
 The shared hash-locked benchmark environment uses Polars 2.2.0 and the published
 DataFusion Python 55.0.0 package. Rust uses DataFusion 56.0.0 with Arrow 60.2.

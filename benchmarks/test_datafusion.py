@@ -7,6 +7,14 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
+from benchmarks.datafusion_oracles import (
+    validate_expression,
+    validate_filter,
+    validate_group_by,
+    validate_join,
+    validate_projection,
+    validate_window,
+)
 from benchmarks.support import (
     BenchmarkFixture,
     benchmark_group,
@@ -90,7 +98,7 @@ def test_projection_and_calculated_column(
     )
     output = _output(result)
 
-    assert output.num_rows == batch.num_rows
+    validate_projection(output.to_pyarrow(), batch.to_pyarrow())
 
 
 @pytest.mark.benchmark(
@@ -119,7 +127,7 @@ def test_filter_selectivity(benchmark: BenchmarkFixture, _scale: str) -> None:
     )
     output = _output(result)
 
-    assert 0 < output.num_rows < batch.num_rows
+    validate_filter(output.to_pyarrow(), batch.to_pyarrow())
 
 
 @pytest.mark.benchmark(
@@ -147,7 +155,7 @@ def test_group_by_aggregation(benchmark: BenchmarkFixture, _scale: str) -> None:
     )
     output = _output(result)
 
-    assert output.num_rows > 0
+    validate_group_by(output.to_pyarrow(), batch.to_pyarrow())
 
 
 @pytest.mark.benchmark(
@@ -176,7 +184,11 @@ def test_join_cardinality(benchmark: BenchmarkFixture, _scale: str) -> None:
     )
     output = _output(result)
 
-    assert output.num_rows == inputs.fact.num_rows
+    validate_join(
+        output.to_pyarrow(),
+        inputs.fact.to_pyarrow(),
+        inputs.dimension.to_pyarrow(),
+    )
 
 
 @pytest.mark.benchmark(
@@ -205,7 +217,7 @@ def test_window_function(benchmark: BenchmarkFixture, _scale: str) -> None:
     )
     output = _output(result)
 
-    assert output.num_rows == batch.num_rows
+    validate_window(output.to_pyarrow(), batch.to_pyarrow())
 
 
 @pytest.mark.parametrize("implementation", ("builtin", "registered_udf"))
@@ -251,7 +263,10 @@ def test_builtin_versus_registered_udf(
     )
     output = _output(result)
 
-    assert output.num_rows == batch.num_rows
+    fact = batch.to_pyarrow()
+    validate_expression(
+        output.to_pyarrow(), fact, "doubled", fact["amount"].to_numpy() * 2
+    )
 
 
 @pytest.mark.parametrize(
@@ -286,7 +301,13 @@ def test_execution_configuration(
     )
     output = _output(result)
 
-    assert output.num_rows == batch.num_rows
+    fact = batch.to_pyarrow()
+    validate_expression(
+        output.to_pyarrow(),
+        fact,
+        "gross",
+        fact["amount"].to_numpy() * fact["quantity"].to_numpy(),
+    )
 
 
 @pytest.mark.benchmark(
@@ -311,4 +332,7 @@ def test_repeated_compiled_plan_execution(
     )
     output = _output(result)
 
-    assert output.num_rows == batch.num_rows
+    fact = batch.to_pyarrow()
+    validate_expression(
+        output.to_pyarrow(), fact, "value", fact["amount"].to_numpy() + 1
+    )
