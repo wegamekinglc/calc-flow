@@ -183,9 +183,10 @@ collect one native ArrayExpr with `collect_array`. Mixed table/array Program
 results remain unsupported. See the
 [capability matrix](../symbolic-api.md#symbolic-declarations-and-static-analysis).
 
-Omitting `runtime` for table collection selects a fresh default `Runtime`; pass
-one explicitly for registered providers/UDFs. Native `collect_array` requires
-an explicit runtime. Every convenience `compute` or `collect` call creates
+Omitting `runtime` for table collection selects the process default `Runtime`;
+its bounded lowering cache is shared by those calls. Pass one explicitly for
+registered providers/UDFs. Native `collect_array` requires an explicit runtime.
+Every convenience `compute` or `collect` call creates
 a fresh batch plan, including repeated/concurrent calls using the same runtime.
 Rolling state does not carry between those calls, and explicitly compiled cached
 plans are neither reused nor reset. Use explicit plans for snapshot/restore/reset,
