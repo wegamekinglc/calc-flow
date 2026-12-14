@@ -8,6 +8,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def locked_versions() -> dict[str, str]:
+    """Return the pinned package versions from the benchmark requirements lock."""
+    versions = {}
+    for line in (
+        (ROOT / "benchmarks/requirements.lock").read_text(encoding="utf-8").splitlines()
+    ):
+        if not line or line[0].isspace() or line.startswith("#"):
+            continue
+        name, marker, rest = line.partition("==")
+        if not marker:
+            continue
+        versions[name.strip().lower()] = rest.split("\\", 1)[0].strip()
+    return versions
+
+
 def harness_sha256() -> str:
     paths = [
         *ROOT.glob("scripts/benchmark_suite/*.py"),
