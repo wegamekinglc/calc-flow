@@ -99,6 +99,19 @@ def test_durable_session_checkpoint_restore(tmp_path) -> None:
         assert restored.checkpoint() == 2
 
 
+def test_session_rejects_invalid_checkpoint_controls(tmp_path) -> None:
+    with pytest.raises(TypeError, match="session.checkpoints"):
+        _signals().session(
+            config=cf.StreamRuntimeConfig(checkpointing=True),
+            checkpoints=tmp_path,
+        )
+    with pytest.raises(TypeError, match="session.restore"):
+        _signals().session(
+            config=cf.StreamRuntimeConfig(checkpointing=False),
+            restore=1,
+        )
+
+
 def test_checkpoint_rejects_running_loop(tmp_path) -> None:
     session = _signals().session(
         config=cf.StreamRuntimeConfig(checkpointing=True),

@@ -1026,11 +1026,12 @@ def _reject_active_loop(method: str) -> None:
 
 
 class _BlockingEventLoop:
-    __slots__ = ("_closed", "_loop", "_ready", "_thread")
+    __slots__ = ("_closed", "_loop", "_ready", "_stopping", "_thread")
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
         self._closed = threading.Event()
+        self._stopping = threading.Event()
         self._ready = threading.Event()
         self._thread = threading.Thread(
             target=self._run,
@@ -1055,9 +1056,12 @@ class _BlockingEventLoop:
     def _submit(
         self, factory: Callable[[], Awaitable[T]]
     ) -> concurrent.futures.Future[T]:
-        if self._closed.is_set():
+        if self._closed.is_set() or self._stopping.is_set():
             raise RuntimeError("the calc-flow continuous event loop is closed")
         return asyncio.run_coroutine_threadsafe(self._invoke(factory), self._loop)
+
+    def stopping(self) -> bool:
+        return self._stopping.is_set() or self._closed.is_set()
 
     def run(self, factory: Callable[[], Awaitable[T]]) -> T:
         return self._submit(factory).result()
@@ -1089,8 +1093,9 @@ class _BlockingEventLoop:
         return threading.current_thread() is self._thread
 
     def _request_stop(self) -> None:
-        if self._closed.is_set():
+        if self._closed.is_set() or self._stopping.is_set():
             return
+        self._stopping.set()
         try:
             if self.owns_current_thread():
                 self._loop.stop()
@@ -1115,7 +1120,7 @@ class _BlockingEventLoop:
 class StreamingJob:
     """Sole lifecycle owner returned after a streaming runner starts."""
 
-    __slots__ = ("_blocking_loop", "_inner", "__weakref__")
+    __slots__ = ("_blocking_loop", "_inner", "_release_task", "__weakref__")
 
     def __init__(
         self,
@@ -1124,6 +1129,7 @@ class StreamingJob:
     ) -> None:
         self._inner = inner
         self._blocking_loop = blocking_loop
+        self._release_task: asyncio.Task[None] | None = None
 
     def _run_blocking(
         self,
@@ -1134,6 +1140,11 @@ class StreamingJob:
     ) -> T:
         _reject_active_loop(method)
         loop = self._blocking_loop
+        if loop is not None and loop.stopping():
+            loop.close()
+            if self._blocking_loop is loop:
+                self._blocking_loop = None
+            loop = None
         if loop is None:
             return asyncio.run(factory())
         try:
@@ -1143,12 +1154,47 @@ class StreamingJob:
                 loop.close()
                 self._blocking_loop = None
 
+    def _schedule_release_after_terminal(self) -> None:
+        task = self._release_task
+        if task is not None and not task.done():
+            return
+
+        async def release() -> None:
+            try:
+                await self._inner.wait_async()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            finally:
+                self._inner._release_roots()
+
+        task = asyncio.ensure_future(release())
+        self._release_task = task
+        task.add_done_callback(self._clear_release_task)
+
+    def _clear_release_task(self, task: asyncio.Task[None]) -> None:
+        if self._release_task is task:
+            self._release_task = None
+
     async def _run_terminal_async(
         self, factory: Callable[[], Awaitable[Mapping[str, object]]]
     ) -> JobOutcome:
         loop = self._blocking_loop
+        if loop is not None and loop.stopping() and not loop.owns_current_thread():
+            await _finish_cleanup(loop.close_async())
+            if self._blocking_loop is loop:
+                self._blocking_loop = None
+            loop = None
         if loop is None or loop.owns_current_thread():
-            value = await factory()
+            try:
+                value = await factory()
+            except asyncio.CancelledError:
+                if loop is not None:
+                    loop.close_after(self._inner.wait_async, self._inner._release_roots)
+                else:
+                    self._schedule_release_after_terminal()
+                raise
         else:
             try:
                 value = await loop.run_async(factory)

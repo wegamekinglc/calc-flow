@@ -66,6 +66,7 @@ from calc_flow.runtime import (
     _finish_cleanup,
     _resolved_config,
 )
+from calc_flow.symbolic import errors
 from calc_flow.symbolic.expr import Parameter, TableExpr
 from calc_flow.symbolic.lower.bindings import _BatchBindings
 from calc_flow.symbolic.program import Program, _node_name, _selected_runtime
@@ -409,9 +410,16 @@ class StreamResults(Generic[T]):
         static: dict[str, Batch] = {}
         for name, value in expected.items():
             data = self._request.inputs[name]
+            ports = names.get(name, ())
+            if not ports:
+                errors.raise_compile(
+                    f"stream.inputs.{name}",
+                    errors.INVALID_LITERAL,
+                    "unconsumed explicit input; remove it from Program.inputs",
+                )
             if isinstance(value, Parameter):
                 batch = _input_batch(data, value, f"stream.inputs.{name}")
-                static.update((physical, batch) for physical in names[name])
+                static.update((physical, batch) for physical in ports)
             elif not self._connector_sources:
                 binding, adapter = _source_binding(
                     data,
@@ -420,7 +428,6 @@ class StreamResults(Generic[T]):
                     policies.get(name),
                     complete_snapshot=name in snapshots,
                 )
-                ports = names.get(name, ())
                 if len(ports) != 1:
                     raise ValueError(
                         f"stream.inputs.{name}: expected one native ingress"
