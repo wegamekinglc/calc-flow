@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn finite_mean_lanes_skip_generic_updates_between_rebuilds() {
-        use super::super::NUMERIC_WINDOW_UPDATES;
+        use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
         let mut table = StateTable::with_checkpointing(true);
         let column = table.add_numeric_rows_column("mean", 20);
         table.set_numeric_dispersion(column, 0, false);
@@ -231,10 +231,11 @@ mod tests {
                 .resolve_or_append(EntityKey::new(key.to_vec()))
                 .unwrap()
         });
-        let values = Float64Array::from_iter_values((0..512).map(f64::from));
+        let values = Float64Array::from_iter_values((-1..513).map(f64::from)).slice(1, 512);
         let (_, mut lanes) = table
             .split_mean_cycle(&order, &values, false, 20, 2)
             .unwrap();
+        NUMERIC_INPUT_READS.set(0);
         NUMERIC_WINDOW_UPDATES.set(0);
         for (index, lane) in lanes.iter_mut().enumerate() {
             let output = lane.evaluate(|_| Ok(())).unwrap();
@@ -247,6 +248,43 @@ mod tests {
         // After the first tick, each lane has 19 warmup updates and
         // rebuilds at ticks 64, 128, 192 and 256.
         assert_eq!(NUMERIC_WINDOW_UPDATES.get(), 2 * (19 + 4));
+        assert_eq!(NUMERIC_INPUT_READS.get(), 0);
+    }
+
+    #[test]
+    fn sliced_mean_lanes_preserve_nulls_and_nan_policy() {
+        for nan_as_value in [false, true] {
+            let mut table = StateTable::with_checkpointing(true);
+            let column = table.add_numeric_rows_column("mean", 2);
+            table.set_numeric_dispersion(column, 0, false);
+            table.begin().unwrap();
+            let order = [b"a", b"b"].map(|key| {
+                table
+                    .resolve_or_append(EntityKey::new(key.to_vec()))
+                    .unwrap()
+            });
+            let values = Float64Array::from(vec![
+                None,
+                Some(1.0),
+                Some(2.0),
+                Some(f64::NAN),
+                None,
+                Some(3.0),
+                Some(4.0),
+            ])
+            .slice(1, 6);
+            let (_, mut lanes) = table
+                .split_mean_cycle(&order, &values, nan_as_value, 1, 2)
+                .unwrap();
+            let a = lanes[0].evaluate(|_| Ok(())).unwrap();
+            let b = lanes[1].evaluate(|_| Ok(())).unwrap();
+            if nan_as_value {
+                assert!(a.iter().all(|value| value.is_some_and(f64::is_nan)));
+            } else {
+                assert_eq!(a, Float64Array::from(vec![1.0, 3.0]));
+            }
+            assert_eq!(b, Float64Array::from(vec![2.0, 4.0]));
+        }
     }
 
     #[test]
