@@ -11,16 +11,19 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
+from benchmarks.report_operator_oracles import _cross_section, _ema
+from benchmarks.rolling_indicator_comparison import expected_rolling_mean
 from benchmarks.support import (
     BenchmarkFixture,
     benchmark_group,
     record_comparable_identity,
     selected_scale,
 )
-from benchmarks.warm_stream import SCHEMA, _segment
+from benchmarks.warm_stream import BASE, SCHEMA, _segment
 from calc_flow import AsofStateLimits, JoinStateLimits, JoinTimeBounds
 from calc_flow.symbolic import (
     Field,
@@ -51,14 +54,6 @@ SCENARIOS = (
     "stream_join",
     "stream_asof_join",
 )
-NONNULL_OUTPUTS = {
-    "rolling_state": ("mean", "average", "ewma"),
-    "cross_section": ("mean", "residual", "top", "bottom"),
-    "window_aggregate": ("value",),
-    "stream_join": ("right__price",),
-    "stream_asof_join": ("right__price",),
-}
-ROLLING_SCAN_NONNULL = ("argmax", "argmin", "rank", "unique_count", "decay")
 
 
 def _source(name: str):
@@ -195,6 +190,163 @@ async def _run(program: Program, parts: tuple[pa.Table, ...], joined: bool) -> p
     return pa.concat_tables(outputs)
 
 
+RTOL = 1e-10
+ATOL = 1e-10
+
+_ROLLING_SCAN_SCHEMA = (
+    ("sequence", pa.uint64(), False),
+    ("argmax", pa.uint64(), True),
+    ("argmin", pa.uint64(), True),
+    ("rank", pa.uint64(), True),
+    ("quantile", pa.float64(), True),
+    ("unique_count", pa.uint64(), True),
+    ("decay", pa.float64(), True),
+)
+EXPECTED_SCHEMAS = {
+    "expression": (
+        ("sequence", pa.uint64(), False),
+        ("value", pa.float64(), False),
+    ),
+    "sql": (
+        ("sequence", pa.uint64(), False),
+        ("value", pa.float64(), False),
+    ),
+    "rolling_state": (
+        ("sequence", pa.uint64(), False),
+        ("mean", pa.float64(), True),
+        ("average", pa.float64(), True),
+        ("ewma", pa.float64(), True),
+    ),
+    "rolling_scan_64": _ROLLING_SCAN_SCHEMA,
+    "rolling_scan_256": _ROLLING_SCAN_SCHEMA,
+    "cross_section": (
+        ("sequence", pa.uint64(), False),
+        ("mean", pa.float64(), True),
+        ("residual", pa.float64(), True),
+        ("top", pa.bool_(), True),
+        ("bottom", pa.bool_(), True),
+    ),
+    "window_aggregate": (
+        ("window_start", pa.timestamp("us", tz="UTC"), False),
+        ("window_end", pa.timestamp("us", tz="UTC"), False),
+        ("symbol", pa.string(), False),
+        ("value", pa.float64(), True),
+    ),
+    "stream_join": (
+        ("left__sequence", pa.uint64(), False),
+        ("right__price", pa.float64(), False),
+    ),
+    "stream_asof_join": (
+        ("left__sequence", pa.uint64(), False),
+        ("right__price", pa.float64(), True),
+    ),
+}
+
+
+def _assert_schema(scenario: str, output: pa.Table) -> None:
+    actual = [(field.name, field.type, field.nullable) for field in output.schema]
+    assert actual == list(EXPECTED_SCHEMAS[scenario]), (
+        f"{scenario} output schema changed: {actual}"
+    )
+
+
+def _assert_column(
+    output: pa.Table,
+    name: str,
+    expected: np.ndarray,
+    *,
+    nulls: np.ndarray | None = None,
+) -> None:
+    column = output[name]
+    expected_values = np.asarray(expected)
+    expected_nulls = (
+        np.zeros(output.num_rows, dtype=bool)
+        if nulls is None
+        else np.asarray(nulls, dtype=bool)
+    )
+    assert expected_values.shape == (output.num_rows,), (
+        f"{name} expected shape {expected_values.shape}, got {output.num_rows}"
+    )
+    assert expected_nulls.shape == (output.num_rows,)
+    actual_nulls = np.asarray(column.is_null().to_pylist(), dtype=bool)
+    np.testing.assert_array_equal(actual_nulls, expected_nulls)
+    actual = column.to_numpy(zero_copy_only=False)[~expected_nulls]
+    wanted = expected_values[~expected_nulls]
+    if pa.types.is_boolean(column.type):
+        np.testing.assert_array_equal(actual, wanted.astype(bool))
+    elif pa.types.is_integer(column.type):
+        np.testing.assert_array_equal(actual, wanted.astype(actual.dtype))
+    elif pa.types.is_floating(column.type):
+        np.testing.assert_allclose(
+            actual.astype(np.float64),
+            wanted.astype(np.float64),
+            rtol=RTOL,
+            atol=ATOL,
+            equal_nan=True,
+        )
+    else:
+        raise AssertionError(f"unexpected benchmark output type {column.type}")
+
+
+def _rolling_scan_expected(
+    prices: np.ndarray, sequence: np.ndarray, window: int
+) -> dict[str, np.ndarray]:
+    matrix = prices.reshape(-1, ENTITIES)
+    rows = len(prices)
+    columns = {
+        name: np.full(rows, np.nan, dtype=np.float64)
+        for name in (
+            "argmax",
+            "argmin",
+            "rank",
+            "quantile",
+            "unique_count",
+            "decay",
+        )
+    }
+    for entity in range(ENTITIES):
+        series = matrix[:, entity]
+        for end in range(len(series)):
+            values = series[max(0, end + 1 - window) : end + 1]
+            count = len(values)
+            current = values[-1]
+            position = end * ENTITIES + entity
+            columns["argmax"][position] = count - 1 - int(np.argmax(values))
+            columns["argmin"][position] = count - 1 - int(np.argmin(values))
+            rank = int(np.sum(values < current))
+            columns["rank"][position] = rank
+            columns["quantile"][position] = rank / (count - 1) if count > 1 else np.nan
+            columns["unique_count"][position] = int(np.unique(values).size)
+            weights = np.arange(window - count + 1, window + 1, dtype=np.float64)
+            columns["decay"][position] = np.average(values, weights=weights)
+    columns["sequence"] = sequence
+    return columns
+
+
+def _window_expected(
+    source: pa.Table,
+) -> tuple[list[object], list[object], list[str], np.ndarray]:
+    sequence = source["sequence"].to_numpy()
+    prices = source["price"].to_numpy()
+    symbols = source["symbol"].to_pylist()
+    groups: dict[tuple[int, str], float] = {}
+    for seq, symbol, price in zip(sequence, symbols, prices, strict=True):
+        window = int(seq) // ENTITIES // WINDOW_TICKS
+        key = (window, str(symbol))
+        groups[key] = groups.get(key, 0.0) + float(price)
+    ordered = sorted(groups.items())
+    starts = [
+        BASE + timedelta(seconds=window * WINDOW_TICKS) for (window, _), _ in ordered
+    ]
+    ends = [
+        BASE + timedelta(seconds=(window + 1) * WINDOW_TICKS)
+        for (window, _), _ in ordered
+    ]
+    names = [symbol for (_, symbol), _ in ordered]
+    values = np.asarray([value for _, value in ordered], dtype=np.float64)
+    return starts, ends, names, values
+
+
 def _validate(scenario: str, output: pa.Table, source: pa.Table) -> None:
     expected_rows = (
         source.num_rows // WINDOW_TICKS
@@ -202,17 +354,86 @@ def _validate(scenario: str, output: pa.Table, source: pa.Table) -> None:
         else source.num_rows
     )
     assert output.num_rows == expected_rows
+    _assert_schema(scenario, output)
+    prices = source["price"].to_numpy()
+    sequence = source["sequence"].to_numpy()
     if scenario in ("expression", "sql"):
-        ordered = output.sort_by("sequence")
-        assert ordered["value"][0].as_py() == source["price"][0].as_py() * 2 + 1
+        _assert_column(output, "sequence", sequence)
+        _assert_column(output, "value", prices * 2 + 1)
+        return
+    if scenario == "rolling_state":
+        matrix = prices.reshape(-1, ENTITIES)
+        average = (
+            np.cumsum(matrix, axis=0) / np.arange(1, len(matrix) + 1)[:, None]
+        ).reshape(-1)
+        _assert_column(output, "sequence", sequence)
+        _assert_column(
+            output,
+            "mean",
+            expected_rolling_mean(prices, entities=ENTITIES, window=20),
+        )
+        _assert_column(output, "average", average)
+        _assert_column(output, "ewma", _ema(matrix, 20).reshape(-1))
         return
     if scenario.startswith("rolling_scan_"):
-        names = ROLLING_SCAN_NONNULL
-        assert 0 < output["quantile"].null_count < output.num_rows
-    else:
-        names = NONNULL_OUTPUTS[scenario]
-    for name in names:
-        assert output[name].null_count == 0
+        window = int(scenario.rsplit("_", 1)[1])
+        expected = _rolling_scan_expected(prices, sequence, window)
+        quantile_nulls = np.asarray(sequence) < ENTITIES
+        _assert_column(output, "sequence", sequence)
+        for name in (
+            "argmax",
+            "argmin",
+            "rank",
+            "quantile",
+            "unique_count",
+            "decay",
+        ):
+            _assert_column(
+                output,
+                name,
+                expected[name],
+                nulls=quantile_nulls if name == "quantile" else None,
+            )
+        return
+    if scenario == "cross_section":
+        data = {
+            "x": prices,
+            "y": sequence,
+            "fill": np.zeros(len(prices), dtype=np.float64),
+        }
+        _assert_column(output, "sequence", sequence)
+        _assert_column(
+            output, "mean", _cross_section("cs_mean", data, ENTITIES).reshape(-1)
+        )
+        _assert_column(
+            output,
+            "residual",
+            _cross_section("cs_residual", data, ENTITIES).reshape(-1),
+        )
+        _assert_column(
+            output,
+            "top",
+            _cross_section("cs_top_quantile25", data, ENTITIES).reshape(-1),
+        )
+        _assert_column(
+            output,
+            "bottom",
+            _cross_section("cs_bottom_quantile25", data, ENTITIES).reshape(-1),
+        )
+        return
+    if scenario == "window_aggregate":
+        starts, ends, names, values = _window_expected(source)
+        assert len(starts) == expected_rows
+        assert output["window_start"].to_pylist() == starts
+        assert output["window_end"].to_pylist() == ends
+        assert output["symbol"].to_pylist() == names
+        _assert_column(output, "value", values)
+        return
+    if scenario in ("stream_join", "stream_asof_join"):
+        _assert_column(output, "left__sequence", sequence)
+        _assert_column(output, "right__price", prices)
+        return
+    raise AssertionError(f"unhandled stream benchmark scenario {scenario}")
 
 
 @pytest.mark.benchmark(
