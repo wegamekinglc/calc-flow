@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from benchmarks.array_support import (
@@ -7,9 +8,11 @@ from benchmarks.array_support import (
     TRANSPOSE_DIAGNOSTIC,
     ArrayBackend,
     ArrayWorkload,
+    array_value,
     batch_for,
     benchmark_calculation,
     dtype_for,
+    numpy_reference_for,
     output_shape_for,
     plan_for,
     runtime_for,
@@ -61,3 +64,11 @@ def test_plan_end_to_end(
     assert isinstance(result, Batch)
     assert shape_for(result) == output_shape_for(workload, scale)
     assert dtype_for(result) == dtype_for(values)
+    actual = np.asarray(array_value(result))
+    tolerance = 1e-5 if actual.dtype.itemsize < 8 else 1e-10
+    np.testing.assert_allclose(
+        actual,
+        numpy_reference_for(workload, scale),
+        rtol=tolerance,
+        atol=tolerance,
+    )
