@@ -1,0 +1,7 @@
+--- a/measure.py
++++ b/measure.py
+@@ -69,0 +70,4 @@
++        numeric_ns=numeric["numeric_update_duration_ns"],
++        arrow_ns=numeric["arrow_output_duration_ns"],
++        entity_ns=numeric["entity_resolution_duration_ns"],
++        send_ns=numeric["send_wait_duration_ns"],

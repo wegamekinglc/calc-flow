@@ -1,7 +1,9 @@
 //! Shared compensated arithmetic for rolling windows.
 //!
 //! Families own only floating-point sums. Window containers retain sample
-//! validity and history, and call [`NumericAccumulator::finish_rows`] or
+//! validity and history. A successful [`NumericAccumulator::try_mean_pair`]
+//! completes the row, including the rebuild counter update. For all other
+//! transitions, call [`NumericAccumulator::finish_rows`] or
 //! [`NumericAccumulator::finish_duration`] once after each finalized row.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -458,6 +460,54 @@ impl NumericAccumulator {
             || squares.abs() < f64::MIN_POSITIVE
     }
 
+    #[inline]
+    fn rows_cadence(window: usize) -> u64 {
+        u64::try_from(window.max(64)).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    fn can_replace_finite_mean(&self) -> bool {
+        // A disabled dispersion family normally has zero squares. Preserve
+        // full rebuild checks for any other restored representation.
+        self.sum.enabled
+            && !self.dispersion.enabled
+            && self.dispersion.squares.read() == 0.0
+            && self.finite_count > 1
+            && self.finite_count == self.valid_count
+    }
+
+    /// A finite replacement preserves both counts. Leave the accumulator
+    /// untouched if the caller must run the full transition and rebuild.
+    #[inline]
+    pub(crate) fn try_mean_pair(
+        &mut self,
+        leaving: Option<f64>,
+        entering: Option<f64>,
+        window: usize,
+    ) -> bool {
+        let (Some(old), Some(new)) = (leaving, entering) else {
+            return false;
+        };
+        let Some(next) = self.since_rebuild.checked_add(1) else {
+            return false;
+        };
+        if !old.is_finite()
+            || !new.is_finite()
+            || !self.can_replace_finite_mean()
+            || u64::from(next) >= Self::rows_cadence(window)
+        {
+            return false;
+        }
+        let mut sum = self.sum;
+        sum.pair(new, old);
+        if sum.is_non_finite() {
+            return false;
+        }
+        self.sum = sum;
+        self.since_rebuild = next;
+        true
+    }
+
     /// Applies one Rows-frame transition, pairing finite leave/enter operands
     /// whenever the post-eviction group still has a finite shift.
     pub(crate) fn rows(
@@ -545,8 +595,7 @@ impl NumericAccumulator {
         window: usize,
         history: impl Iterator<Item = Option<f64>> + Clone,
     ) -> Result<(), ArithmeticError> {
-        let cadence = u64::try_from(window.max(64)).unwrap_or(u64::MAX);
-        self.finish(cadence, history)
+        self.finish(Self::rows_cadence(window), history)
     }
 
     pub(crate) fn finish_duration(
@@ -838,6 +887,47 @@ mod tests {
         accumulator
             .finish_rows(window, history.iter().copied())
             .unwrap();
+    }
+
+    fn mean_pair_sample(i: i32) -> Option<f64> {
+        match i {
+            70 => None,
+            130 => Some(-1.0e308),
+            131 | 133 => Some(1.0e308),
+            240 => Some(f64::INFINITY),
+            241 => Some(f64::NEG_INFINITY),
+            390 => Some(f64::NAN),
+            _ => Some(f64::from(i) / 3.0),
+        }
+    }
+
+    #[test]
+    fn finite_mean_pairs_match_scalar_state_across_rebuilds_and_fallbacks() {
+        for window in [1, 3, 65] {
+            let mut scalar = NumericAccumulator::mean_only();
+            let mut lane = scalar;
+            let mut history = Vec::new();
+            for i in 0..512 {
+                let value = mean_pair_sample(i);
+                let leaving = if history.len() == window {
+                    history[0]
+                } else {
+                    None
+                };
+                advance(&mut scalar, &mut history, window, value);
+                if !lane.try_mean_pair(leaving, value, window) {
+                    lane.rows(leaving, value).unwrap();
+                    lane.finish_rows(window, history.iter().copied()).unwrap();
+                }
+                assert_eq!(lane.mean().to_bits(), scalar.mean().to_bits());
+                assert_eq!(lane.sum.sum.value.to_bits(), scalar.sum.sum.value.to_bits());
+                assert_eq!(lane.sum.sum.error.to_bits(), scalar.sum.sum.error.to_bits());
+                assert_eq!(lane.since_rebuild, scalar.since_rebuild);
+                assert_eq!(lane.n_prev, scalar.n_prev);
+                assert_eq!(lane.valid_count, scalar.valid_count);
+                assert_eq!(lane.finite_count, scalar.finite_count);
+            }
+        }
     }
 
     fn mean_bits(samples: &[Option<f64>], chunks: &[usize]) -> Vec<u64> {

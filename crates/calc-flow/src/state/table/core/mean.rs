@@ -1,7 +1,7 @@
 //! Independent copies of first-touched pages for a verified repeated entity cycle.
 
 use datafusion::arrow::{
-    array::{BooleanBufferBuilder, Float64Builder},
+    array::{Array, BooleanBufferBuilder, Float64Builder},
     buffer::NullBuffer,
 };
 
@@ -26,6 +26,19 @@ pub(crate) struct MeanLane {
 
 fn mean(stats: &NumericAccumulator, minimum: u64) -> Option<f64> {
     (stats.valid_count >= minimum).then(|| stats.mean())
+}
+
+// Keep the validity check outside the row loop on dense Arrow slices.
+fn mean_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) -> Option<f64> + '_ {
+    let dense = (values.null_count() == 0).then(|| values.values());
+    move |row| {
+        if let Some(data) = dense {
+            let raw = data[row];
+            (nan_as_value || !raw.is_nan()).then_some(raw)
+        } else {
+            StateTable::numeric_input_value(values, row, nan_as_value)
+        }
+    }
 }
 
 impl MeanLane {
@@ -81,19 +94,23 @@ impl MeanLane {
         &mut self,
         mut visit: impl FnMut(usize) -> Result<()>,
     ) -> Result<Float64Array> {
+        let value_at = mean_input(&self.values, self.nan_as_value);
         for tick in (self.width..self.values.len()).step_by(self.width) {
             for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
                 let row = tick + self.start + offset;
                 visit(row)?;
-                let value = StateTable::numeric_input_value(&self.values, row, self.nan_as_value);
+                let value = value_at(row);
                 let update = page.ring.write_numeric(page.ring.next_write_index(), value);
-                StateTable::update_numeric_windows(
-                    page,
-                    &[self.window],
-                    self.window,
-                    update,
-                    value,
-                )?;
+                let stats = &mut page.numeric.as_mut().expect("numeric group")[0];
+                if !stats.try_mean_pair(update.evicted, value, self.window) {
+                    StateTable::update_numeric_windows(
+                        page,
+                        &[self.window],
+                        self.window,
+                        update,
+                        value,
+                    )?;
+                }
                 let stats = page.numeric.as_deref().expect("numeric group");
                 if let Some(value) = mean(&stats[0], self.minimum) {
                     self.output.push(value);
@@ -224,6 +241,86 @@ impl StateTable {
 mod tests {
     use super::{Float64Array, MeanLane, StateTable};
     use crate::state::EntityKey;
+
+    #[test]
+    fn finite_mean_lanes_skip_generic_updates_between_rebuilds() {
+        use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("mean", 20);
+        table.set_numeric_dispersion(column, 0, false);
+        table.begin().unwrap();
+        let order = [b"a", b"b"].map(|key| {
+            table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        let values = Float64Array::from_iter_values((-1..513).map(f64::from)).slice(1, 512);
+        let (_, mut lanes) = table
+            .split_mean_cycle(&order, &values, false, 20, 2)
+            .unwrap();
+        NUMERIC_INPUT_READS.set(0);
+        NUMERIC_WINDOW_UPDATES.set(0);
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            let output = lane.evaluate(|_| Ok(())).unwrap();
+            // The mean of 20 consecutive values two apart trails by 19.
+            let expected = (1..256).map(|tick| {
+                (tick >= 19).then(|| f64::from(2 * tick + i32::try_from(index).unwrap() - 19))
+            });
+            assert_eq!(output, expected.collect::<Float64Array>());
+        }
+        // After the first tick, each lane has 19 warmup updates and
+        // rebuilds at ticks 64, 128, 192 and 256.
+        assert_eq!(NUMERIC_WINDOW_UPDATES.get(), 2 * (19 + 4));
+        assert_eq!(NUMERIC_INPUT_READS.get(), 0);
+    }
+
+    #[test]
+    fn dense_mean_input_uses_the_arrow_slice_and_nan_policy() {
+        let values = Float64Array::from(vec![0.0, -0.0, f64::NAN, f64::INFINITY]).slice(1, 3);
+        for policy in [false, true] {
+            let read = super::mean_input(&values, policy);
+            for row in 0..3 {
+                let expected = StateTable::numeric_input_value(&values, row, policy);
+                assert_eq!(read(row).map(f64::to_bits), expected.map(f64::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn sliced_mean_lanes_preserve_nulls_and_nan_policy() {
+        for nan_as_value in [false, true] {
+            let mut table = StateTable::with_checkpointing(true);
+            let column = table.add_numeric_rows_column("mean", 2);
+            table.set_numeric_dispersion(column, 0, false);
+            table.begin().unwrap();
+            let order = [b"a", b"b"].map(|key| {
+                table
+                    .resolve_or_append(EntityKey::new(key.to_vec()))
+                    .unwrap()
+            });
+            let values = Float64Array::from(vec![
+                None,
+                Some(1.0),
+                Some(2.0),
+                Some(f64::NAN),
+                None,
+                Some(3.0),
+                Some(4.0),
+            ])
+            .slice(1, 6);
+            let (_, mut lanes) = table
+                .split_mean_cycle(&order, &values, nan_as_value, 1, 2)
+                .unwrap();
+            let a = lanes[0].evaluate(|_| Ok(())).unwrap();
+            let b = lanes[1].evaluate(|_| Ok(())).unwrap();
+            if nan_as_value {
+                assert!(a.iter().all(|value| value.is_some_and(f64::is_nan)));
+            } else {
+                assert_eq!(a, Float64Array::from(vec![1.0, 3.0]));
+            }
+            assert_eq!(b, Float64Array::from(vec![2.0, 4.0]));
+        }
+    }
 
     #[test]
     fn mean_install_records_one_undo_per_page_even_after_wraparound() {
