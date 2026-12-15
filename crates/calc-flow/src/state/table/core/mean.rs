@@ -288,6 +288,20 @@ mod tests {
     use super::{Float64Array, MeanLane, StateTable};
     use crate::state::EntityKey;
 
+    fn sliced_history_values(rows: usize) -> Float64Array {
+        (0..=rows)
+            .map(|row| match row % 173 {
+                1 => None,
+                8 => Some(f64::NAN),
+                20 => Some(f64::INFINITY),
+                34 => Some(f64::NEG_INFINITY),
+                50 => Some(-0.0),
+                _ => Some(f64::from(u32::try_from(row).unwrap()) / 7.0),
+            })
+            .collect::<Float64Array>()
+            .slice(1, rows)
+    }
+
     #[test]
     fn input_history_matches_scalar_means_and_next_batch_state() {
         for (window, nan_as_value) in [(1, true), (7, false), (65, true)] {
@@ -307,17 +321,7 @@ mod tests {
             let (mut reference, column, ids) = setup();
             for ticks in [window * 64 + 3, window * 64] {
                 let rows = ticks * 2;
-                let values = (0..=rows)
-                    .map(|row| match row % 173 {
-                        1 => None,
-                        8 => Some(f64::NAN),
-                        20 => Some(f64::INFINITY),
-                        34 => Some(f64::NEG_INFINITY),
-                        50 => Some(-0.0),
-                        _ => Some(f64::from(u32::try_from(row).unwrap()) / 7.0),
-                    })
-                    .collect::<Float64Array>()
-                    .slice(1, rows);
+                let values = sliced_history_values(rows);
                 let (first, mut lanes) = table
                     .split_mean_cycle(&order, &values, nan_as_value, 1, 2)
                     .unwrap();
