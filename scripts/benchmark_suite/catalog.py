@@ -306,6 +306,10 @@ def engine_cases(rows: int | None = None) -> list[dict]:
             )
             if case["backend"].startswith("calc-flow-stream"):
                 case.update(stream_dimensions("interval_join", BATCH_ROWS, False))
+        if case["scenario"] == "filter" and case["backend"].startswith(
+            "calc-flow-stream"
+        ):
+            case["execution"] = "sql"
     return [
         *cases,
         *(
