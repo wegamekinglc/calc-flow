@@ -5,15 +5,161 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.benchmark_suite.legacy import combine_blocks
+from scripts.benchmark_suite.legacy import _pytest_source_hashes, combine_blocks
 from scripts.benchmark_suite.normalize import (
     criterion_rows,
     pytest_rows,
     read_json,
 )
+from scripts.toolkit import fingerprint_json, sha256_file
+
+
+def _oracle_block(name, descriptor, source, **helpers):
+    metadata = {
+        **descriptor,
+        "benchmark_source_sha256": source,
+        "benchmark_support_sha256": "b" * 64,
+        **helpers,
+    }
+    for key, raw in (
+        ("machine", {"cpu": "fixture"}),
+        ("dependency", {"numpy": "fixture"}),
+        ("workload", descriptor),
+    ):
+        metadata[f"{key}_identity"] = raw
+        metadata[f"{key}_fingerprint"] = fingerprint_json(raw)
+    return {
+        name: {
+            "samples": [1.0, 2.0],
+            "rows": descriptor["input_rows"],
+            "scope": descriptor["scope"],
+            "metadata": metadata,
+        }
+    }
 
 
 class BenchmarkNormalizeTests(unittest.TestCase):
+    def test_reviewed_oracle_requires_exact_nodes_and_four_source_pairs(self):
+        name = (
+            "benchmarks/test_array_kernel.py::test_backend_kernel"
+            "[overhead-array_mean-numpy]"
+        )
+        shard = {"id": "python-overhead", "family": "python", "scale": "overhead"}
+        original = "792c2e0b68eec99924ad24b3ca860e6115c2ba57824e720de622dabad9702cf3"
+        current = "93adbded3615ab815a20ad83e3fb9c43a1b497b7c6e7e9918adacaf9367b65f2"
+        old_helper = "8899c389850ac600c1bf9c9310a28da56ed641505f3970c35f298747e0865aef"
+        new_helper = "f793115e40dfb0203402608ee3281300d95c73d266f6cdb04057ff949ee2730f"
+        descriptor = {
+            "scenario": "array_mean",
+            "scale": "overhead",
+            "backend": "numpy",
+            "scope": "backend_kernel",
+            "input_rows": 1000,
+            "output_rows": 1,
+        }
+
+        def block_for(source, helper):
+            return _oracle_block(
+                name, descriptor, source, benchmark_array_support_sha256=helper
+            )
+
+        base = block_for(original, old_helper)
+        head = block_for(current, new_helper)
+        blocks = {"baseline": [base, base], "candidate": [head, head]}
+        row = combine_blocks(shard, blocks)[0]
+        self.assertEqual(row["status"], "ok", row.get("error"))
+        self.assertEqual(row["comparison"], "suite-blocks")
+        self.assertEqual(row["metadata"]["benchmark_source_sha256"], current)
+        self.assertEqual(
+            row["metadata"]["oracle_source_sha256"],
+            {"baseline": original, "candidate": current},
+        )
+        self.assertEqual(
+            row["metadata"]["oracle_array_support_sha256"],
+            {"baseline": old_helper, "candidate": new_helper},
+        )
+        for side in blocks:
+            for index, block in enumerate(blocks[side]):
+                for field in (
+                    "benchmark_source_sha256",
+                    "benchmark_array_support_sha256",
+                    "benchmark_support_sha256",
+                    "dependency_fingerprint",
+                    "output_rows",
+                ):
+                    with self.subTest(side=side, index=index, field=field):
+                        changed = {**block[name]["metadata"], field: "f" * 64}
+                        pair = list(blocks[side])
+                        pair[index] = {name: {**block[name], "metadata": changed}}
+                        invalid = combine_blocks(shard, {**blocks, side: pair})[0]
+                        self.assertEqual(invalid["status"], "error")
+                        self.assertNotIn("result", invalid)
+
+        unknown = name.replace("array_mean", "array_unknown")
+        helper_only = block_for(original, new_helper)
+        for invalid in (
+            {"baseline": [head, head], "candidate": [base, base]},
+            {**blocks, "baseline": [base, {}]},
+            {**blocks, "baseline": [{}, {}]},
+            {**blocks, "baseline": []},
+            {**blocks, "candidate": [head, _oracle_block(name, descriptor, current)]},
+            {**blocks, "candidate": [helper_only, helper_only]},
+            {side: [{unknown: pair[0][name]}] * 2 for side, pair in blocks.items()},
+        ):
+            self.assertEqual(combine_blocks(shard, invalid)[0]["status"], "error")
+        lifecycle = {"id": "lifecycle", "family": "lifecycle"}
+        self.assertEqual(combine_blocks(lifecycle, blocks)[0]["status"], "error")
+
+    def test_oracle_helper_provenance_comes_from_the_measured_checkout(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            tests = root / "benchmarks"
+            tests.mkdir()
+            name = "benchmarks/test_datafusion.py::test_window_function[small]"
+            (tests / "test_datafusion.py").write_text("# benchmark")
+            key = "benchmark_datafusion_oracles_sha256"
+            self.assertIsNone(_pytest_source_hashes(root, name)[key])
+            helper = tests / "datafusion_oracles.py"
+            helper.write_text("# local oracle")
+            self.assertEqual(
+                _pytest_source_hashes(root, name)[key], sha256_file(helper)
+            )
+
+    def test_datafusion_oracle_requires_explicit_absence_on_the_release_side(self):
+        shard = {"id": "python-small", "family": "python", "scale": "small"}
+        name = "benchmarks/test_datafusion.py::test_window_function[small]"
+        original = "3e1ba0775fe6d81581c302fba3f3f1f59eb56e253867fd5e6703f3b610ac8451"
+        current = "c3fc3b3916209146650badb4c6089c6d49571a458e7e0c94fda8fe5071884a5e"
+        helper = "e88c87149c4c2d0278198f6515ceef1478865c8585d5ed417bc1a734b8492813"
+        descriptor = {
+            "scenario": "datafusion_window",
+            "scale": "small",
+            "scope": "pytest-native-boundary",
+            "input_rows": 10000,
+            "output_rows": 10000,
+        }
+        base = _oracle_block(
+            name, descriptor, original, benchmark_datafusion_oracles_sha256=None
+        )
+        head = _oracle_block(
+            name, descriptor, current, benchmark_datafusion_oracles_sha256=helper
+        )
+        blocks = {"baseline": [base, base], "candidate": [head, head]}
+        row = combine_blocks(shard, blocks)[0]
+        self.assertEqual(row["status"], "ok", row.get("error"))
+        self.assertEqual(
+            row["metadata"]["oracle_datafusion_oracles_sha256"],
+            {"baseline": None, "candidate": helper},
+        )
+        for invalid in (
+            _oracle_block(name, descriptor, original),
+            _oracle_block(
+                name, descriptor, original, benchmark_datafusion_oracles_sha256=helper
+            ),
+        ):
+            broken = {**blocks, "baseline": [invalid, base]}
+            self.assertEqual(combine_blocks(shard, broken)[0]["status"], "error")
+
     def test_json_overflow_is_not_a_finite_measurement(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "invalid.json"
@@ -83,8 +229,6 @@ class BenchmarkNormalizeTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "error")
 
     def test_only_reviewed_rolling_diagnostics_compare_across_releases(self):
-        from scripts.toolkit import fingerprint_json
-
         original = "9abc1fc9a800ee545bc70c83b7c5550e0323f49eb34959b2d3f699a0d0b6fd4f"
         current = "947f95f5b2093dd36a83a2f12cbcfeff76f56b72a992cabdcb57515dc847ed9a"
         shard = {"id": "python-overhead", "family": "python"}
@@ -182,10 +326,9 @@ class BenchmarkNormalizeTests(unittest.TestCase):
                 self.assertEqual(result["status"], "error")
 
     def test_reviewed_symbolic_projection_keeps_python_and_lifecycle_pairing(self):
-        from scripts.toolkit import fingerprint_json
-
         original = "4c4b583bbc55a1593a9427f374f6adae380e8a95ad823ffb0885fe9af3eb7380"
         current = "7001c9da8376288d8257862fbd35da0a0f2efdec17bcb3e84aaf2f2dfaba5935"
+        oracle = "7e0c9810ccfc973ecf51a596a449f5735371418a563ff22f4918da1599d97215"
         helper = "ed5f917ac167a31ca29e28e31c362dd2795ab9b045db136b060ed3426bcd03f9"
 
         def block(name, source, symbolic_support=helper):
@@ -233,6 +376,18 @@ class BenchmarkNormalizeTests(unittest.TestCase):
                         shard, {**blocks, "candidate": [head, unreviewed]}
                     )[0]
                     self.assertEqual(row["status"], "error")
+
+                checked = block(name, oracle)
+                reviewed = {"baseline": [head, head], "candidate": [checked, checked]}
+                result = combine_blocks(shard, reviewed)[0]
+                self.assertEqual(result["status"], "ok", result.get("error"))
+                self.assertEqual(
+                    result["metadata"]["oracle_source_sha256"],
+                    {"baseline": current, "candidate": oracle},
+                )
+                # Two separate reviews never authorize a transitive transition.
+                skipped = {**reviewed, "baseline": [base, base]}
+                self.assertEqual(combine_blocks(shard, skipped)[0]["status"], "error")
 
     def test_empty_blocks_cannot_pass(self):
         with self.assertRaises(ValueError):
