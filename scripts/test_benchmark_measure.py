@@ -154,10 +154,9 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
                 for name in ("datafusion", "polars", "ta-lib", "jax", "jaxlib")
             },
         }
+        measure.validate_package_versions(environment, packages)
         self.assertEqual(
-            measure.validate_environment(
-                environment, release, expected_packages=packages
-            ),
+            measure.validate_environment(environment, release),
             {
                 key: value
                 for key, value in environment.items()
@@ -169,9 +168,7 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
             "packages": {**environment["packages"], "polars": "0.0.0"},
         }
         with self.assertRaisesRegex(ValueError, "benchmark lock"):
-            measure.validate_environment(
-                mismatched, release, expected_packages=packages
-            )
+            measure.validate_package_versions(mismatched, packages)
 
     async def test_calc_flow_pair_still_rejects_changed_execution_environment(self):
         release = {"native_sha256": "a" * 64}

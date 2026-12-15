@@ -178,7 +178,7 @@ jobs:
           --health-retries 5
     env:
       CALC_FLOW_CONNECTOR_CONTAINERS: "1"
-      CALC_FLOW_PG_TEST_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      CALC_FLOW_PG_TEST_URL: postgresql://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - name: Check out repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -730,7 +730,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CALC_FLOW_CONNECTOR_CONTAINERS: "1"
       CALC_FLOW_KAFKA_BOOTSTRAP: localhost:9092
-      CALC_FLOW_PG_TEST_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      CALC_FLOW_PG_TEST_URL: postgresql://postgres:postgres@localhost:5432/postgres?sslmode=disable
       CALC_FLOW_MYSQL_TEST_URL: mysql://root:calcflow-test@localhost:3306/calcflow
       CH_TEST_URL: http://localhost:8123
     steps:
