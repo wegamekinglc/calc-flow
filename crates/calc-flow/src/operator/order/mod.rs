@@ -245,9 +245,9 @@ impl BoundedOrderOperator {
         )?;
         Ok(Some((combined, pool)))
     }
-    fn accepted_rows(&self, raw: &Batch, context: &StreamOperatorContext<'_>) -> Result<usize> {
+    fn accepted_rows(&self, counts: &[usize]) -> Result<usize> {
         let old = self.stream.as_ref().map_or(0, |s| s.accepted);
-        let rows = owned::count(raw, Some(&self.domain), &|| context.check_cancelled())?;
+        let rows = owned::total(counts)?;
         let accepted = owned::add(old, rows)?;
         if accepted as u64 > self.spec.state_budget().max_rows() {
             return Err(history_error(
@@ -262,11 +262,13 @@ impl BoundedOrderOperator {
         Ok(accepted)
     }
     fn admit_data(&mut self, raw: Batch, context: &StreamOperatorContext<'_>) -> Result<()> {
-        let accepted = self.accepted_rows(&raw, context)?;
+        let counts = owned::counts(&raw, Some(&self.domain), &|| context.check_cancelled())?;
+        let accepted = self.accepted_rows(&counts)?;
         self.ensure_stream()?;
         let state = self.stream.as_ref().unwrap();
         let pool: Arc<dyn MemoryPool> = state.pool.clone();
-        let (history, candidate_lease) = self.copy_candidate(raw, state, &pool, context)?;
+        let (history, candidate_lease) =
+            self.copy_candidate(raw, state, &pool, context, &counts)?;
         let sequence_frontier =
             self.validate_candidate(&history, state.sequence_frontier, &pool, &|| {
                 context.check_cancelled()
@@ -286,10 +288,16 @@ impl BoundedOrderOperator {
         state: &StreamState,
         pool: &Arc<dyn MemoryPool>,
         context: &StreamOperatorContext<'_>,
+        counts: &[usize],
     ) -> Result<(Vec<Arc<owned::OwnedBatch>>, MemoryReservation)> {
-        let copy = owned::normalize(&raw, &self.columns, pool, Some(&self.domain), &|| {
-            context.check_cancelled()
-        })?;
+        let copy = owned::normalize_with_counts(
+            &raw,
+            &self.columns,
+            pool,
+            Some(&self.domain),
+            counts,
+            &|| context.check_cancelled(),
+        )?;
         drop(raw);
         let lease = history_candidate_lease(state, pool)?;
         let mut history = Vec::with_capacity(state.history.len() + 1);

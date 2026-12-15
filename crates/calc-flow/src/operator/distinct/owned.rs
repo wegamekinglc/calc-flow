@@ -581,13 +581,6 @@ fn string_offsets<O: OffsetSizeTrait>(n: usize) -> Result<MutableBuffer> {
     )?))
 }
 
-pub(in crate::operator) fn count(
-    raw: &Batch,
-    domain: Option<&DistinctHistory>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<usize> {
-    total(&counts(raw, domain, check)?)
-}
 pub(in crate::operator) fn counts(
     raw: &Batch,
     domain: Option<&DistinctHistory>,
