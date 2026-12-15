@@ -30,7 +30,8 @@ use crate::{
     state::{EntityId, MeanLane, StateTable},
 };
 
-const ROWS_PER_LANE: usize = 131_072;
+const ROWS_PER_WORKER: usize = 131_072;
+const MIN_KEYS_PER_SPLIT: usize = 8;
 
 struct Schedule<'a> {
     owner: &'a JobMorselOwner,
@@ -44,12 +45,12 @@ impl PendingSlab<'_> {
     // Only a verified distinct cycle elides per-row IDs.
     fn has_complete_cycles(&self) -> bool {
         let width = self.routing.entity_ids.len();
-        self.rows >= 2 * ROWS_PER_LANE
+        self.rows >= 2 * ROWS_PER_WORKER
             && (2..self.rows).contains(&width)
             && self.rows.is_multiple_of(width)
     }
 
-    fn lane_count(&self, context: &StreamOperatorContext<'_>, window: usize) -> Option<usize> {
+    fn worker_count(&self, context: &StreamOperatorContext<'_>, window: usize) -> Option<usize> {
         if !context.job().checkpointing() || !self.has_complete_cycles() {
             return None;
         }
@@ -64,7 +65,7 @@ impl PendingSlab<'_> {
             .num_workers();
         let capacity = workers
             .min(context.job().morsel_worker_count())
-            .min(self.rows / ROWS_PER_LANE);
+            .min(self.rows / ROWS_PER_WORKER);
         [4, 2]
             .into_iter()
             .find(|&n| n <= capacity && width.is_multiple_of(n))
@@ -78,9 +79,23 @@ impl PendingSlab<'_> {
         let (window, minimum) = plan.cycle_mean()?;
         let task_id = context.task_id()?;
         let owner = context.job().morsel_owner()?;
-        let lanes = self.lane_count(context, window)?;
-        let bytes =
-            MeanLane::scratch_bytes(self.rows, self.routing.entity_ids.len(), window, lanes)?;
+        let workers = self.worker_count(context, window)?;
+        let width = self.routing.entity_ids.len();
+        let scratch = |lanes| MeanLane::scratch_bytes(self.rows, width, window, lanes);
+        // Offer a second task to workers that finish early. A wider pool could
+        // run extra tasks concurrently and exceed the original worker limit.
+        let split = 2 * workers;
+        let (lanes, bytes) = if self.rows >= 4 * ROWS_PER_WORKER
+            && width >= split * MIN_KEYS_PER_SPLIT
+            && width.is_multiple_of(split)
+            && owner.parallelism(usize::MAX) == workers
+            && let Some(bytes) = scratch(split)
+            && owner.admits(self.rows, bytes)
+        {
+            (split, bytes)
+        } else {
+            (workers, scratch(workers)?)
+        };
         let reservation = owner.reserve_numeric(self.rows, bytes)?;
         Some(Schedule {
             owner,
