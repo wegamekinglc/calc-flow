@@ -4,7 +4,7 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{
-            Array, ArrayRef, Float64Array, StringArray, UInt64Array,
+            Array, ArrayRef, Float64Array, PrimitiveArray, StringArray, UInt64Array,
             cast::AsArray,
             types::{
                 TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -127,21 +127,59 @@ fn concat(input: &NativeInput) -> DataFusionResult<RecordBatch> {
     concat_batches(&input.schema, input.batches.iter()).map_err(arrow)
 }
 
-fn timestamps(array: &ArrayRef) -> DataFusionResult<Vec<Option<i64>>> {
-    macro_rules! values {
-        ($type:ty) => {
-            Ok(array.as_primitive::<$type>().iter().collect())
-        };
+#[derive(Clone, Debug)]
+enum Timestamps {
+    Second(PrimitiveArray<TimestampSecondType>),
+    Millisecond(PrimitiveArray<TimestampMillisecondType>),
+    Microsecond(PrimitiveArray<TimestampMicrosecondType>),
+    Nanosecond(PrimitiveArray<TimestampNanosecondType>),
+}
+
+impl Timestamps {
+    fn len(&self) -> usize {
+        match self {
+            Self::Second(values) => values.len(),
+            Self::Millisecond(values) => values.len(),
+            Self::Microsecond(values) => values.len(),
+            Self::Nanosecond(values) => values.len(),
+        }
     }
-    match array.data_type() {
-        DataType::Timestamp(TimeUnit::Second, _) => values!(TimestampSecondType),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => values!(TimestampMillisecondType),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => values!(TimestampMicrosecondType),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => values!(TimestampNanosecondType),
-        other => Err(DataFusionError::Internal(format!(
-            "native join expected a timestamp column, got {other}"
-        ))),
+
+    fn get(&self, row: usize) -> Option<i64> {
+        macro_rules! value {
+            ($values:expr) => {
+                (!$values.is_null(row)).then(|| $values.value(row))
+            };
+        }
+        match self {
+            Self::Second(values) => value!(values),
+            Self::Millisecond(values) => value!(values),
+            Self::Microsecond(values) => value!(values),
+            Self::Nanosecond(values) => value!(values),
+        }
     }
+}
+
+fn timestamps(array: &ArrayRef) -> DataFusionResult<Timestamps> {
+    Ok(match array.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            Timestamps::Second(array.as_primitive::<TimestampSecondType>().clone())
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            Timestamps::Millisecond(array.as_primitive::<TimestampMillisecondType>().clone())
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            Timestamps::Microsecond(array.as_primitive::<TimestampMicrosecondType>().clone())
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            Timestamps::Nanosecond(array.as_primitive::<TimestampNanosecondType>().clone())
+        }
+        other => {
+            return Err(DataFusionError::Internal(format!(
+                "native join expected a timestamp column, got {other}"
+            )));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -169,7 +207,7 @@ struct AsofState {
     left: RecordBatch,
     right: RecordBatch,
     left_keys: StringArray,
-    left_times: Vec<Option<i64>>,
+    left_times: Timestamps,
     latest: AsofMap,
     left_output: usize,
     right_output: usize,
@@ -184,7 +222,7 @@ fn asof_entries<'a>(latest: &'a mut AsofMap, key: &str) -> &'a mut AsofEntries {
 fn asof_right_inputs<'a>(
     right: &'a RecordBatch,
     spec: &AsofSpec,
-) -> DataFusionResult<(&'a StringArray, Vec<Option<i64>>, &'a UInt64Array)> {
+) -> DataFusionResult<(&'a StringArray, Timestamps, &'a UInt64Array)> {
     let right_keys = right
         .column(spec.right_key)
         .as_any()
@@ -202,13 +240,16 @@ fn asof_right_inputs<'a>(
 fn build_asof_latest(right: &RecordBatch, spec: &AsofSpec) -> DataFusionResult<AsofMap> {
     let (right_keys, right_times, right_sequences) = asof_right_inputs(right, spec)?;
     let mut latest = AsofMap::with_hasher(RandomState::new());
-    for (row, time) in right_times.iter().copied().enumerate() {
-        if right_keys.is_null(row) || time.is_none() {
+    for row in 0..right_times.len() {
+        if right_keys.is_null(row) {
             continue;
         }
+        let Some(time) = right_times.get(row) else {
+            continue;
+        };
         let sequence = (!right_sequences.is_null(row)).then(|| right_sequences.value(row));
         asof_entries(&mut latest, right_keys.value(row)).push(AsofEntry {
-            time: time.expect("checked non-null timestamp"),
+            time,
             sequence,
             row,
         });
@@ -258,7 +299,7 @@ impl AsofState {
                 if self.left_keys.is_null(row) {
                     return None;
                 }
-                let time = self.left_times[row]?;
+                let time = self.left_times.get(row)?;
                 self.latest
                     .get(self.left_keys.value(row))
                     .and_then(|entries| {
@@ -352,7 +393,7 @@ fn index_bands(groups: BandGroups, spec: &BandSpec) -> BandMap {
 
 type BandRightInputs<'a> = (
     &'a StringArray,
-    Vec<Option<i64>>,
+    Timestamps,
     &'a UInt64Array,
     &'a Float64Array,
 );
@@ -391,16 +432,14 @@ fn band_entry(time: i64, row: usize, sequences: &UInt64Array, prices: &Float64Ar
 fn build_bands(right: &RecordBatch, spec: &BandSpec) -> DataFusionResult<BandMap> {
     let (right_keys, right_times, right_sequences, right_prices) = band_right_inputs(right, spec)?;
     let mut groups = BandGroups::default();
-    for (row, time) in right_times.iter().copied().enumerate() {
-        if right_keys.is_null(row) || time.is_none() {
+    for row in 0..right_times.len() {
+        if right_keys.is_null(row) {
             continue;
         }
-        let entry = band_entry(
-            time.expect("checked non-null timestamp"),
-            row,
-            right_sequences,
-            right_prices,
-        );
+        let Some(time) = right_times.get(row) else {
+            continue;
+        };
+        let entry = band_entry(time, row, right_sequences, right_prices);
         push_band(&mut groups, right_keys.value(row), entry);
     }
     Ok(index_bands(groups, spec))
@@ -471,7 +510,7 @@ pub(super) struct BandShared {
 pub(super) struct BandPrepared {
     bands: Arc<BandMap>,
     left_keys: StringArray,
-    left_times: Arc<[Option<i64>]>,
+    left_times: Timestamps,
     left_sequences: UInt64Array,
     left_prices: Float64Array,
     time_bounds: (i64, i64),
@@ -479,7 +518,7 @@ pub(super) struct BandPrepared {
 
 type BandLeftInputs = (
     StringArray,
-    Arc<[Option<i64>]>,
+    Timestamps,
     UInt64Array,
     Float64Array,
     (i64, i64),
@@ -525,7 +564,7 @@ fn band_left_arrays(
 
 fn band_left_inputs(left: &RecordBatch, spec: &BandSpec) -> DataFusionResult<BandLeftInputs> {
     let (left_keys, left_sequences, left_prices) = band_left_arrays(left, spec)?;
-    let left_times = timestamps(left.column(spec.left_time))?.into();
+    let left_times = timestamps(left.column(spec.left_time))?;
     let time_bounds = band_time_bounds(left, spec.left_time)?;
     Ok((
         left_keys,
@@ -575,7 +614,7 @@ struct BandState {
     bands: Arc<BandMap>,
     cursors: Vec<Vec<usize>>,
     left_keys: StringArray,
-    left_times: Arc<[Option<i64>]>,
+    left_times: Timestamps,
     left_sequences: UInt64Array,
     left_prices: Float64Array,
     offsets: Arc<[i64]>,
@@ -620,7 +659,7 @@ impl BandState {
             bands: Arc::clone(&prepared.bands),
             cursors,
             left_keys: prepared.left_keys.clone(),
-            left_times: Arc::clone(&prepared.left_times),
+            left_times: prepared.left_times.clone(),
             left_sequences: prepared.left_sequences.clone(),
             left_prices: prepared.left_prices.clone(),
             offsets: Arc::clone(&spec.offsets),
@@ -671,7 +710,7 @@ impl BandState {
                 self.advance_row();
                 continue;
             }
-            let Some(time) = self.left_times[self.row] else {
+            let Some(time) = self.left_times.get(self.row) else {
                 self.advance_row();
                 continue;
             };
