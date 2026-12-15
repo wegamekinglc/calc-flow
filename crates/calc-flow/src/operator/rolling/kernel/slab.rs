@@ -636,6 +636,7 @@ impl RollingKernelPlan {
         input: &RecordBatch,
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
+        cycle: Option<&super::VerifiedCycle>,
     ) -> Result<(EntityRouting, u64)> {
         let started = Instant::now();
         let residents = state.slab.as_ref().map_or(0, StateTable::entity_count);
@@ -647,6 +648,7 @@ impl RollingKernelPlan {
                 residents,
                 node_id,
                 indicator::numeric_only(&self.groups),
+                cycle,
             )?
         } else {
             self.encoded_entity_routing(input, residents, node_id)?
@@ -872,10 +874,12 @@ impl RollingKernelPlan {
         input: &RecordBatch,
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
+        cycle: Option<&super::VerifiedCycle>,
     ) -> Result<PendingSlab<'a>> {
         self.validate_state(state, node_id)?;
         let batch = self.slab_input(input, node_id)?;
-        let (routing, entity_encode_ns) = self.route_slab(state, input, node_id, observer)?;
+        let (routing, entity_encode_ns) =
+            self.route_slab(state, input, node_id, observer, cycle)?;
         let created = state.slab.is_none();
         self.ensure_slab(state);
         let table = state.slab.as_mut().expect("slab initialized");
@@ -901,7 +905,7 @@ impl RollingKernelPlan {
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
     ) -> Result<StreamKernelUpdate> {
-        self.begin_slab(state, input, node_id, observer)?
+        self.begin_slab(state, input, node_id, observer, None)?
             .serial(self, node_id, observer)
     }
 }
@@ -1127,7 +1131,7 @@ mod tests {
             let mut state = RollingKernelState::default();
             plan.ensure_slab(&mut state);
             let inputs = plan.slab_input(&fixture, "r").unwrap();
-            let (routing, _) = plan.route_slab(&state, &fixture, "r", None).unwrap();
+            let (routing, _) = plan.route_slab(&state, &fixture, "r", None, None).unwrap();
             let table = state.slab.as_mut().unwrap();
             table.begin().unwrap();
             let mut result = None;
@@ -1260,7 +1264,7 @@ mod tests {
         plan.prepare_slab_ordered_stream(&mut state, &seed, "r", None)
             .unwrap()
             .commit(&mut state);
-        let (mut routing, _) = plan.route_slab(&state, &seed, "r", None).unwrap();
+        let (mut routing, _) = plan.route_slab(&state, &seed, "r", None, None).unwrap();
         let table = state.slab.as_mut().unwrap();
         table.begin().unwrap();
         let b = table
@@ -1567,7 +1571,7 @@ mod tests {
             let batch = RecordBatch::try_new(seed.schema(), columns).unwrap();
             let expected = plan.encoded_entity_routing(&batch, 3, "r").unwrap();
             super::super::take_direct_entity_key_encodings();
-            let (routing, _) = plan.route_slab(&state, &batch, "r", None).unwrap();
+            let (routing, _) = plan.route_slab(&state, &batch, "r", None, None).unwrap();
             assert_eq!(super::super::take_direct_entity_key_encodings(), 3);
             assert_eq!(routing.keys, expected.keys);
             assert_eq!(routing.rows, expected.rows);
@@ -1591,7 +1595,7 @@ mod tests {
             let expected = plan.encoded_entity_routing(batch, 16, "r").unwrap();
             let mut actual = None;
             let usage = allocation_counter::measure(|| {
-                actual = Some(plan.route_slab(&state, batch, "r", None).unwrap().0);
+                actual = Some(plan.route_slab(&state, batch, "r", None, None).unwrap().0);
             });
             let actual = actual.unwrap();
             assert_eq!(actual.keys, expected.keys);

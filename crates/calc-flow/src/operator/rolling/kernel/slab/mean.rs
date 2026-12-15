@@ -170,10 +170,11 @@ impl RollingKernelPlan {
         state: &mut RollingKernelState,
         input: &RecordBatch,
         context: &StreamOperatorContext<'_>,
+        cycle: Option<&super::super::VerifiedCycle>,
     ) -> Result<StreamKernelUpdate> {
         let node = context.operator_id();
         let observer = context.rolling_metrics();
-        let mut pending = self.begin_slab(state, input, node, observer)?;
+        let mut pending = self.begin_slab(state, input, node, observer, cycle)?;
         let Some(schedule) = pending.schedule(self, context) else {
             return pending.serial(self, node, observer);
         };

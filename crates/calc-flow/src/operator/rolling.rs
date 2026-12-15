@@ -2623,7 +2623,7 @@ impl RollingOperator {
                     })
                     .transpose()?
                     .flatten()
-                    .map(|(_, end)| end);
+                    .map(|order| order.bounds.1);
                 ordered.restore_pending(records, last_identity);
             }
             return Ok(DecodedRollingState {

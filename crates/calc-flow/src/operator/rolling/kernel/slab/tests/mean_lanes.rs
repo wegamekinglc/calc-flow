@@ -79,7 +79,7 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
         });
         for retry in [false, true] {
             let mut update = plan
-                .prepare_managed_slab(&mut managed, &slice, &context)
+                .prepare_managed_slab(&mut managed, &slice, &context, None)
                 .await
                 .unwrap();
             expected_launches += lanes;
@@ -157,7 +157,7 @@ async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
         // now_or_never drops the pending future before the gate opens.
         let held = gate.lock();
         let result = plan
-            .prepare_managed_slab(&mut state, &batch, &context)
+            .prepare_managed_slab(&mut state, &batch, &context, None)
             .now_or_never();
         drop(held);
         assert!(result.is_none());
@@ -183,7 +183,7 @@ async fn insufficient_mean_scratch_keeps_serial_state_and_output() {
     let mut managed = RollingKernelState::default();
     let mut serial = RollingKernelState::default();
     let mut fallback = plan
-        .prepare_managed_slab(&mut managed, &batch, &context)
+        .prepare_managed_slab(&mut managed, &batch, &context, None)
         .await
         .unwrap();
     let mut reference = plan
@@ -215,7 +215,7 @@ async fn busy_owner_and_checkpoint_free_jobs_keep_mean_serial() {
         let context =
             StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
         let held = checkpointing.then(|| owner.reserve_numeric(1, 1).unwrap());
-        plan.prepare_managed_slab(&mut state, &batch, &context)
+        plan.prepare_managed_slab(&mut state, &batch, &context, None)
             .await
             .unwrap()
             .commit(&mut state);
@@ -247,7 +247,7 @@ async fn mean_validity_follows_the_last_null_across_unequal_lanes() {
         let input = RecordBatch::try_new(batch.schema(), columns).unwrap();
         let mut state = RollingKernelState::default();
         let mut update = plan
-            .prepare_managed_slab(&mut state, &input, &context)
+            .prepare_managed_slab(&mut state, &input, &context, None)
             .await
             .unwrap();
         let output = update.take_columns();

@@ -429,58 +429,66 @@ async fn observed_watermark(
 async fn ordered_mean_checks_the_utf8_cycle_once_per_complete_batch() {
     use crate::operator::rolling::kernel::UTF8_LAG_CHECKS;
 
-    let keys = ["", "a", "ab", "é"];
-    let rows = (0..4096)
-        .map(|i| {
-            (
-                i64::from(i / 4),
-                keys[usize::try_from(i % 4).unwrap()],
-                0,
-                Some(f64::from(i)),
-            )
-        })
+    let rows = ["", "a", "ab", "é"]
+        .into_iter()
+        .cycle()
+        .zip(0..4096)
+        .map(|(key, i)| (i64::from(i / 4), key, 0, Some(f64::from(i))))
         .collect::<Vec<_>>();
     let input = float64_fast_record(&rows);
-    let spec = kernel_spec(json!([aggregate_output("mean", "price", "mean", 20)]));
-    let mut operator = RollingOperator::new("rolling", input.schema(), spec).unwrap();
-    let expected = reference_output(&operator, &input);
-    let job = crate::StreamJobContext::new(
-        7,
-        TEST_FINGERPRINT,
-        JsonMap::new(),
-        None,
-        crate::CancellationToken::new(),
-    );
-    let store = RollingMetricsStore::default();
-    let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
-    UTF8_LAG_CHECKS.set(0);
-    observed_data(&mut operator, &job, &store, &mut output, input)
-        .await
-        .unwrap();
-    assert_eq!(UTF8_LAG_CHECKS.get(), 1);
-    observed_watermark(&mut operator, &job, &store, &mut output, 1023)
-        .await
-        .unwrap();
-    assert_eq!(
-        UTF8_LAG_CHECKS.get(),
-        1,
-        "routing rescanned the ordered batch"
-    );
-    let records = output
-        .drain("output")
-        .into_iter()
-        .flat_map(|message| {
-            message
-                .as_data()
-                .unwrap()
-                .table_payload()
-                .unwrap()
-                .batches()
-                .to_vec()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        concat_batches(&expected.schema(), &records).unwrap(),
-        expected
-    );
+    // One whole batch reuses the proof. A split or concatenation gets a fresh
+    // key array and must verify it again before routing.
+    for (batch_rows, watermarks, scans) in [
+        (4096, &[1023][..], 1),
+        (4096, &[511, 1023][..], 3),
+        (2048, &[1023][..], 3),
+    ] {
+        let spec = kernel_spec(json!([aggregate_output("mean", "price", "mean", 20)]));
+        let mut operator = RollingOperator::new("rolling", input.schema(), spec).unwrap();
+        let expected = reference_output(&operator, &input);
+        let job = crate::StreamJobContext::new(
+            7,
+            TEST_FINGERPRINT,
+            JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        );
+        let store = RollingMetricsStore::default();
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        UTF8_LAG_CHECKS.set(0);
+        for start in (0..input.num_rows()).step_by(batch_rows) {
+            let batch = input.slice(start, batch_rows);
+            observed_data(&mut operator, &job, &store, &mut output, batch)
+                .await
+                .unwrap();
+        }
+        assert_eq!(UTF8_LAG_CHECKS.get(), input.num_rows() / batch_rows);
+        for &time in watermarks {
+            observed_watermark(&mut operator, &job, &store, &mut output, time)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            UTF8_LAG_CHECKS.get(),
+            scans,
+            "rows {batch_rows}, watermarks {watermarks:?}"
+        );
+        let records = output
+            .drain("output")
+            .into_iter()
+            .flat_map(|message| {
+                message
+                    .as_data()
+                    .unwrap()
+                    .table_payload()
+                    .unwrap()
+                    .batches()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            concat_batches(&expected.schema(), &records).unwrap(),
+            expected
+        );
+    }
 }

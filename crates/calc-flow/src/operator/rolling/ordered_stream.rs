@@ -38,6 +38,8 @@ pub(super) struct OrderedStreamBuffer {
     #[cfg(test)]
     pub(super) closing_coordinates_checked: usize,
     records: VecDeque<RecordBatch>,
+    // At most one proof per operator. A different array or a slice is rechecked.
+    cycle: Option<super::kernel::VerifiedCycle>,
     // Record ends checked against this operator's fixed allowed lateness.
     checked_records: usize,
     retry_records: Vec<RecordBatch>,
@@ -59,6 +61,7 @@ impl OrderedStreamBuffer {
         last_identity: Option<Vec<u8>>,
     ) {
         self.checked_records = 0;
+        self.cycle = None;
         for record in records.into_iter().rev() {
             self.records.push_front(record);
         }
@@ -80,6 +83,7 @@ impl OrderedStreamBuffer {
 
     pub(super) fn clear(&mut self) {
         self.checked_records = 0;
+        self.cycle = None;
         self.records.clear();
         self.retry_records.clear();
         self.last_identity = None;
@@ -224,7 +228,7 @@ impl RollingOperator {
         record: &RecordBatch,
         watermark: Option<EventTime>,
         observer: Option<&RollingMetricsRecorder>,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    ) -> Result<Option<super::kernel::StreamOrder>> {
         let validation = observer.map(|recorder| recorder.stage(RollingStage::InputValidation));
         let on_time = self.wholly_on_time(record, watermark)?;
         if !on_time {
@@ -248,16 +252,17 @@ impl RollingOperator {
             return Ok(false);
         }
         let mut last = self.state.ordered.last_identity.clone();
+        let mut cycle = None;
         let mut prepared = Vec::new();
         for record in table
             .batches()
             .iter()
             .filter(|record| record.num_rows() != 0)
         {
-            let Some((first, end)) = self.buffered_order_bounds(record, watermark, observer)?
-            else {
+            let Some(order) = self.buffered_order_bounds(record, watermark, observer)? else {
                 return Ok(false);
             };
+            let (first, end) = order.bounds;
             if self.state.ordered.is_retry_record(record) {
                 // A rejected emission restores its records for retry. Reoffering
                 // one of those exact records is idempotent; it is not new state.
@@ -269,6 +274,7 @@ impl RollingOperator {
             {
                 return Ok(false);
             }
+            cycle = order.cycle;
             prepared.push(record.clone());
             last = Some(end.into_boxed_slice());
         }
@@ -279,9 +285,11 @@ impl RollingOperator {
         };
         let next_charge = self.state.charge.checked_add(incoming, &self.name)?;
         self.check_state_budget(next_charge, &self.name)?;
-        self.state.owned_mut()?.ordered.records.extend(prepared);
-        self.state.owned_mut()?.ordered.last_identity = last;
-        self.state.owned_mut()?.charge = next_charge;
+        let state = self.state.owned_mut()?;
+        state.ordered.records.extend(prepared);
+        state.ordered.cycle = cycle;
+        state.ordered.last_identity = last;
+        state.charge = next_charge;
         Ok(true)
     }
 
@@ -494,8 +502,11 @@ impl RollingOperator {
     ) -> Result<StreamKernelUpdate> {
         let observer = context.rolling_metrics();
         let node_id = context.operator_id();
+        let cycle = self.state.owned_mut()?.ordered.cycle.take();
         if let Some((plan, state)) = self.slab_state()? {
-            return plan.prepare_managed_slab(state, input, context).await;
+            return plan
+                .prepare_managed_slab(state, input, context, cycle.as_ref())
+                .await;
         }
         if let Some(update) = self.prepare_ordered_update_in_place(
             input,

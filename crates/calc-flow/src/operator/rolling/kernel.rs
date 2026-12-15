@@ -9,7 +9,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     mem::size_of,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -460,15 +460,35 @@ enum OrderViolation {
     Descending,
 }
 
+/// Bound the proof to the original immutable Arrow array without retaining its buffers.
+#[derive(Clone)]
+pub(super) struct VerifiedCycle {
+    keys: Weak<dyn Array>,
+    period: usize,
+}
+
+impl VerifiedCycle {
+    fn period_for(&self, keys: &StringArray) -> Option<usize> {
+        let original = self.keys.upgrade()?;
+        std::ptr::eq(original.as_string_opt::<i32>()?, keys).then_some(self.period)
+    }
+}
+
+pub(super) struct StreamOrder {
+    pub(super) bounds: OrderBounds,
+    pub(super) cycle: Option<VerifiedCycle>,
+}
+
 struct OrderScan {
     violation: Option<OrderViolation>,
     bounds: Option<OrderBounds>,
+    period: Option<usize>,
 }
 
 /// A proven batch carries its bounds unless it is empty.
 enum CanonicalOrder {
     Unproven,
-    Proven(Option<OrderBounds>),
+    Proven(Option<OrderBounds>, Option<usize>),
 }
 
 /// Non-null microsecond time, Utf8 entity, and 64-bit integer sequence columns,
@@ -553,20 +573,19 @@ impl<'a> DirectOrderColumns<'a> {
 
     /// Strictly increasing keys break every time tie inside a cycle. At a
     /// wrap the time must advance, including the start of a partial cycle.
-    fn proves_periodic_order(&self) -> bool {
+    fn ordered_period(&self) -> Option<usize> {
         // Avoid probing the key period for small, single-key or untied input.
         if self.times.len() < REPEATED_UTF8_MIN_ROWS
             || self.times[0] != self.times[1]
             || self.entities.value(0) >= self.entities.value(1)
         {
-            return false;
+            return None;
         }
-        let Some(period) = utf8_period_candidate(self.entities) else {
-            return false;
-        };
-        (2..period).all(|row| self.entities.value(row - 1) < self.entities.value(row))
+        let period = utf8_period_candidate(self.entities)?;
+        ((2..period).all(|row| self.entities.value(row - 1) < self.entities.value(row))
             && self.times_follow_cycles(period)
-            && self.keys_repeat(period)
+            && self.keys_repeat(period))
+        .then_some(period)
     }
 
     fn times_follow_cycles(&self, period: usize) -> bool {
@@ -927,7 +946,7 @@ impl RollingKernelPlan {
         input: &RecordBatch,
         node_id: &str,
         observer: Option<&RollingMetricsRecorder>,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    ) -> Result<Option<StreamOrder>> {
         {
             let _stage = observer.map(|recorder| recorder.stage(RollingStage::InputValidation));
             self.validate_required_values(input, node_id)?;
@@ -937,7 +956,13 @@ impl RollingKernelPlan {
             recorder.add(RollingWork::OrderProofRows, input.num_rows());
         }
         Ok(match self.canonical_order_bounds(input, None, node_id)? {
-            CanonicalOrder::Proven(bounds) => bounds,
+            CanonicalOrder::Proven(bounds, period) => bounds.map(|bounds| StreamOrder {
+                bounds,
+                cycle: period.map(|period| VerifiedCycle {
+                    keys: Arc::downgrade(input.column(self.partition_columns[0])),
+                    period,
+                }),
+            }),
             CanonicalOrder::Unproven => None,
         })
     }
@@ -1411,7 +1436,8 @@ impl RollingKernelPlan {
     ) -> Result<Option<OrderProof>> {
         let started = Instant::now();
         let prior = prior_state.and_then(|state| state.last_identity.as_deref());
-        let CanonicalOrder::Proven(bounds) = self.canonical_order_bounds(input, prior, node_id)?
+        let CanonicalOrder::Proven(bounds, _) =
+            self.canonical_order_bounds(input, prior, node_id)?
         else {
             return Ok(None);
         };
@@ -1455,7 +1481,7 @@ impl RollingKernelPlan {
         // Resident entities bound the usual touched set of a stream batch.
         let expected = state.states.len().max(16);
         let routing = match direct_entity_column(self, input) {
-            Some(entities) => direct_entity_routing(entities, expected, node_id, false)?,
+            Some(entities) => direct_entity_routing(entities, expected, node_id, false, None)?,
             None => self.encoded_entity_routing(input, expected, node_id)?,
         };
         let (state, entity_ids, entity_rows) =
@@ -1520,7 +1546,7 @@ impl RollingKernelPlan {
                 node_id,
             )?),
             Some(OrderViolation::Descending) => Ok(CanonicalOrder::Unproven),
-            None => Ok(CanonicalOrder::Proven(scan.bounds)),
+            None => Ok(CanonicalOrder::Proven(scan.bounds, scan.period)),
         }
     }
 
@@ -1539,7 +1565,8 @@ impl RollingKernelPlan {
         let Some(columns) = DirectOrderColumns::new(self, input) else {
             return self.encoded_order_scan(input, node_id);
         };
-        let violation = if columns.proves_periodic_order() {
+        let period = columns.ordered_period();
+        let violation = if period.is_some() {
             None
         } else {
             (1..input.num_rows())
@@ -1550,7 +1577,11 @@ impl RollingKernelPlan {
             .checked_sub(1)
             .map(|last| encode_bounds(input, last, &self.order_columns, node_id))
             .transpose()?;
-        Ok(OrderScan { violation, bounds })
+        Ok(OrderScan {
+            violation,
+            bounds,
+            period,
+        })
     }
 
     fn encoded_order_scan(&self, input: &RecordBatch, node_id: &str) -> Result<OrderScan> {
@@ -1561,7 +1592,11 @@ impl RollingKernelPlan {
             .num_rows()
             .checked_sub(1)
             .map(|last| (rows.row(0).data().to_vec(), rows.row(last).data().to_vec()));
-        Ok(OrderScan { violation, bounds })
+        Ok(OrderScan {
+            violation,
+            bounds,
+            period: None,
+        })
     }
 
     fn allows_order_peers(&self) -> bool {
@@ -3225,11 +3260,14 @@ fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bo
     Some(bytes[lag..] == bytes[..prefix])
 }
 
-fn repeated_utf8_entity_ids(
-    entities: &StringArray,
+fn repeated_utf8_entity_ids<'a>(
+    entities: &'a StringArray,
     keep_cycle: bool,
-) -> Option<(Vec<&str>, EntityRows, Vec<usize>)> {
-    let period = repeated_utf8_period(entities)?;
+    cycle: Option<&VerifiedCycle>,
+) -> Option<(Vec<&'a str>, EntityRows, Vec<usize>)> {
+    let period = cycle
+        .and_then(|proof| proof.period_for(entities))
+        .or_else(|| repeated_utf8_period(entities))?;
     let (keys, mut rows, cycle) =
         dense_entity_ids((0..period).map(|row| entities.value(row)), period);
     if keys.len() != period {
@@ -3261,8 +3299,9 @@ fn direct_entity_routing(
     expected_entities: usize,
     node_id: &str,
     keep_cycle: bool,
+    cycle: Option<&VerifiedCycle>,
 ) -> Result<EntityRouting> {
-    let (distinct, entity_rows, entity_ids) = repeated_utf8_entity_ids(entities, keep_cycle)
+    let (distinct, entity_rows, entity_ids) = repeated_utf8_entity_ids(entities, keep_cycle, cycle)
         .unwrap_or_else(|| {
             let values = (0..entities.len()).map(|row| entities.value(row));
             dense_entity_ids(values, expected_entities)
@@ -6575,6 +6614,7 @@ mod tests {
     fn assert_order_parity(plan: &RollingKernelPlan, input: &RecordBatch) {
         let actual = plan
             .ordered_stream_bounds(input, "r", None)
+            .map(|order| order.map(|proof| proof.bounds))
             .map_err(|error| error.to_string());
         assert_eq!(actual, encoded_order_bounds(plan, input), "{input:?}");
     }
@@ -6794,8 +6834,9 @@ mod tests {
             let (_, prior) = plan
                 .ordered_stream_bounds(&first, "r", None)
                 .unwrap()
-                .unwrap();
-            let CanonicalOrder::Proven(bounds) = plan
+                .unwrap()
+                .bounds;
+            let CanonicalOrder::Proven(bounds, _) = plan
                 .canonical_order_bounds(&next, Some(&prior), "r")
                 .unwrap()
             else {
@@ -7012,7 +7053,7 @@ mod tests {
 
     fn assert_repeated_utf8_routing_parity(entities: &StringArray) -> usize {
         DENSE_ENTITY_ROUTE_VISITS.with(|counter| counter.set(0));
-        let actual = direct_entity_routing(entities, 16, "r", false).unwrap();
+        let actual = direct_entity_routing(entities, 16, "r", false, None).unwrap();
         let visits = DENSE_ENTITY_ROUTE_VISITS.with(|counter| counter.replace(0));
         let encoded = encode_arrays(&[Arc::new(entities.clone())], "r").unwrap();
         let (keys, rows, entity_ids) = dense_entity_ids(encoded_keys(&encoded, entities.len()), 16);
