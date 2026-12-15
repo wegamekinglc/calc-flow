@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from benchmarks.support import (
@@ -40,3 +41,17 @@ def test_graph_fan_out(benchmark: BenchmarkFixture, _scale: str) -> None:
     result = benchmark(plan.execute, {"input": batch})
 
     assert len(result.outputs) == 3
+    source = batch.to_pyarrow()
+    amount = source["amount"].to_numpy()
+    quantity = source["quantity"].to_numpy()
+    outputs = {
+        name: result.outputs[name].to_pyarrow()
+        for name in ("flag.output", "gross.output", "tax.output")
+    }
+    np.testing.assert_array_equal(
+        outputs["gross.output"]["gross"].to_numpy(), amount * quantity
+    )
+    np.testing.assert_array_equal(outputs["tax.output"]["tax"].to_numpy(), amount // 5)
+    np.testing.assert_array_equal(
+        outputs["flag.output"]["large"].to_numpy(), amount >= 5000
+    )
