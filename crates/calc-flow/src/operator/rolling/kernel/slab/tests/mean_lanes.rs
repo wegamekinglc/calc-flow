@@ -56,6 +56,7 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
     let mut serial = RollingKernelState::default();
     let mut managed = RollingKernelState::default();
     let mut expected_launches = 0;
+    let mut expected_groups = 0;
     for (cpus, rows, lanes) in [
         (2, 262_144, 2),
         (1, 262_144, 0),
@@ -83,6 +84,8 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
                 .await
                 .unwrap();
             expected_launches += lanes;
+            expected_groups += usize::from(lanes > 0);
+            assert_eq!(owner.client().unwrap().submitted_groups(), expected_groups);
             assert_eq!(launches.load(Ordering::SeqCst), expected_launches);
             let columns = update.take_columns();
             let actual = columns[0].as_any().downcast_ref::<Float64Array>().unwrap();

@@ -761,3 +761,52 @@ fn grouped_admission_never_consumes_a_prefix_when_the_group_does_not_fit() {
         pool.close_and_join().unwrap();
     }
 }
+
+#[test]
+fn grouped_submission_preserves_busy_limits_and_rejects_cancellation() {
+    let mut pool = MorselPool::new("busy", config(2)).unwrap();
+    let client = pool.client();
+    let (release, wait) = mpsc::channel();
+    let active = client
+        .submit((), cost(1_020, 8), move |(), _| {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        })
+        .unwrap();
+    let before = client.usage();
+    let mut lanes = std::collections::VecDeque::from([3, 7]);
+    assert!(
+        client
+            .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(client.usage(), before);
+    assert_eq!(lanes, [3, 7]);
+    release.send(()).unwrap();
+    active.join().unwrap();
+    pool.cancellation().cancel();
+    assert_cancelled(client.try_submit_group(
+        &mut lanes,
+        |&rows| cost(rows, 8),
+        |rows, _| Ok(rows),
+    ));
+    assert_eq!(lanes, [3, 7]);
+    pool.close_and_join().unwrap();
+    assert_eq!(client.usage(), MorselUsage::default());
+}
+
+#[test]
+fn wide_pool_leaves_group_for_individual_wakeups() {
+    let mut pool = MorselPool::new("wide", config(5)).unwrap();
+    let client = pool.client();
+    let mut lanes = std::collections::VecDeque::from([3, 7]);
+    assert!(
+        client
+            .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(lanes, [3, 7]);
+    pool.close_and_join().unwrap();
+}

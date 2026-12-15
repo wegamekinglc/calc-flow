@@ -190,6 +190,8 @@ impl RollingKernelPlan {
 }
 
 impl OrderedMorsel for MeanLane {
+    const GROUP_SUBMISSION: bool = true;
+
     type Output = (Self, Float64Array);
 
     fn row_count(&self) -> usize {

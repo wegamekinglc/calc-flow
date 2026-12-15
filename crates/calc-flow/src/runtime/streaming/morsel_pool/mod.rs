@@ -62,6 +62,8 @@ pub(crate) struct MorselUsage {
 struct PoolState {
     queue: VecDeque<Box<dyn Job>>,
     usage: MorselUsage,
+    #[cfg(test)]
+    submitted_groups: usize,
     closed: bool,
 }
 
@@ -373,6 +375,67 @@ impl MorselClient {
         O: Send + 'static,
         F: FnOnce(T, &MorselLease) -> Result<O> + Send + 'static,
     {
+        let work = self.work(input, cost, operation, id);
+        let ticket = work.ticket.clone();
+        self.inner.enqueue(work)?;
+        Ok(ticket)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submitted_groups(&self) -> usize {
+        lock(&self.inner.state).submitted_groups
+    }
+
+    /// Publish a small group together or leave all inputs for ordinary admission.
+    /// Never wait for a second charge while holding the first one.
+    pub(crate) fn try_submit_group<T, O>(
+        &self,
+        inputs: &mut VecDeque<T>,
+        cost: impl Fn(&T) -> MorselCost,
+        operation: fn(T, &MorselLease) -> Result<O>,
+    ) -> Result<Option<Vec<MorselTicket<O>>>>
+    where
+        T: Send + 'static,
+        O: Send + 'static,
+    {
+        Inner::reject_nested()?;
+        let count = inputs.len();
+        // Avoid broadcasting to large pools for just a handful of lanes.
+        if !matches!(count, 2 | 4) || !(count..=4).contains(&self.inner.config.workers) {
+            return Ok(None);
+        }
+        let mut costs = [MorselCost::default(); 4];
+        for (slot, input) in costs.iter_mut().zip(inputs.iter()) {
+            *slot = cost(input);
+            self.inner.validate_cost(*slot)?;
+        }
+        let mut state = lock(&self.inner.state);
+        self.inner.ensure_open(&state)?;
+        let mut usage = state.usage;
+        for &charge in &costs[..count] {
+            let Some(next) = self.inner.next_usage(usage, charge, charge.bytes()?)? else {
+                return Ok(None);
+            };
+            usage = next;
+        }
+        let mut tickets = Vec::with_capacity(count);
+        state.usage = usage;
+        for (input, charge) in inputs.drain(..).zip(costs) {
+            let id = self.inner.next_ticket.fetch_add(1, Ordering::Relaxed);
+            let work = self.work(input, charge, operation, id);
+            tickets.push(work.ticket.clone());
+            state.queue.push_back(Box::new(work));
+        }
+        #[cfg(test)]
+        {
+            state.submitted_groups += 1;
+        }
+        drop(state);
+        self.inner.ready.notify_all();
+        Ok(Some(tickets))
+    }
+
+    fn work<T, O, F>(&self, input: T, cost: MorselCost, operation: F, id: u64) -> Work<T, O, F> {
         let ticket = MorselTicket {
             id,
             pool: Arc::downgrade(&self.inner),
@@ -387,13 +450,11 @@ impl MorselClient {
             cancelled: Arc::new(AtomicBool::new(false)),
             cost,
         };
-        let work = Work {
-            ticket: ticket.clone(),
+        Work {
+            ticket,
             input: Some(input),
             operation: Some(operation),
-        };
-        self.inner.enqueue(work)?;
-        Ok(ticket)
+        }
     }
 
     pub(crate) fn execute<T, O, F>(&self, input: T, cost: MorselCost, operation: F) -> Result<O>
@@ -444,6 +505,8 @@ impl MorselPool {
             state: Mutex::new(PoolState {
                 queue: VecDeque::new(),
                 usage: MorselUsage::default(),
+                #[cfg(test)]
+                submitted_groups: 0,
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -566,7 +629,11 @@ impl Inner {
     }
 
     fn check_open(&self) -> Result<()> {
-        if lock(&self.state).closed || self.cancelled.load(Ordering::Acquire) {
+        self.ensure_open(&lock(&self.state))
+    }
+
+    fn ensure_open(&self, state: &PoolState) -> Result<()> {
+        if state.closed || self.cancelled.load(Ordering::Acquire) {
             return Err(CalcFlowError::Cancelled {
                 run_id: self.name.clone(),
             });
@@ -611,24 +678,30 @@ impl Inner {
         cost: MorselCost,
         bytes: usize,
     ) -> Result<Option<u64>> {
-        if state.closed || self.cancelled.load(Ordering::Acquire) {
-            return Err(CalcFlowError::Cancelled {
-                run_id: self.name.clone(),
-            });
+        self.ensure_open(state)?;
+        if let Some(next) = self.next_usage(state.usage, cost, bytes)? {
+            state.usage = next;
+            return Ok(Some(self.next_ticket.fetch_add(1, Ordering::Relaxed)));
         }
+        Ok(None)
+    }
+
+    fn next_usage(
+        &self,
+        usage: MorselUsage,
+        cost: MorselCost,
+        bytes: usize,
+    ) -> Result<Option<MorselUsage>> {
         let next = MorselUsage {
-            morsels: state
-                .usage
+            morsels: usage
                 .morsels
                 .checked_add(1)
                 .ok_or_else(|| invalid("morsel.count", "morsel count overflowed"))?,
-            rows: state
-                .usage
+            rows: usage
                 .rows
                 .checked_add(cost.rows)
                 .ok_or_else(|| invalid("morsel.rows", "morsel row charge overflowed"))?,
-            bytes: state
-                .usage
+            bytes: usage
                 .bytes
                 .checked_add(bytes)
                 .ok_or_else(|| invalid("morsel.bytes", "morsel byte charge overflowed"))?,
@@ -637,8 +710,7 @@ impl Inner {
             && next.rows <= self.config.max_rows
             && next.bytes <= self.config.max_bytes
         {
-            state.usage = next;
-            return Ok(Some(self.next_ticket.fetch_add(1, Ordering::Relaxed)));
+            return Ok(Some(next));
         }
         Ok(None)
     }

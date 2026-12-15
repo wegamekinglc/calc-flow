@@ -987,6 +987,8 @@ impl NumericMorselMetrics {
 }
 
 pub(super) trait OrderedMorsel: Send + 'static {
+    const GROUP_SUBMISSION: bool = false;
+
     type Output: Send + 'static;
 
     fn row_count(&self) -> usize;
@@ -1129,6 +1131,14 @@ impl<Q: OrderedMorsel> NumericMorselGroup<Q> {
             observed: false,
             reservation,
         }
+    }
+
+    fn track(&mut self, ticket: MorselTicket<NumericLaneExit<Q::Output>>) {
+        #[cfg(test)]
+        self.owner.record_launch();
+        self.metrics.launched();
+        self.cancellations.push_back(ticket.clone());
+        self.tickets.push_back(ticket);
     }
 
     fn cancel(&self) {
@@ -1284,6 +1294,17 @@ pub(super) async fn run_ordered_morsels<Q: OrderedMorsel>(
         #[cfg(test)]
         &owner.hooks(),
     );
+    if Q::GROUP_SUBMISSION
+        && let Some(tickets) = client.try_submit_group(
+            &mut group.pending,
+            |input| input.cost,
+            |input, lease| Ok(input.execute(lease)),
+        )?
+    {
+        for ticket in tickets {
+            group.track(ticket);
+        }
+    }
     while let Some(input) = group.pending.pop_front() {
         #[cfg(test)]
         assert!(
@@ -1295,13 +1316,7 @@ pub(super) async fn run_ordered_morsels<Q: OrderedMorsel>(
             .submit_async(input, cost, |input, lease| Ok(input.execute(lease)))
             .await
         {
-            Ok(ticket) => {
-                #[cfg(test)]
-                owner.record_launch();
-                group.metrics.launched();
-                group.cancellations.push_back(ticket.clone());
-                group.tickets.push_back(ticket);
-            }
+            Ok(ticket) => group.track(ticket),
             Err(error) => {
                 group.cancel();
                 let _ = group.join().await;
