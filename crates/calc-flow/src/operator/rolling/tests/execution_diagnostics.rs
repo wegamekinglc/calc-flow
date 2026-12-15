@@ -424,3 +424,63 @@ async fn observed_watermark(
     callback.complete(&result);
     result
 }
+
+#[tokio::test]
+async fn ordered_mean_checks_the_utf8_cycle_once_per_complete_batch() {
+    use crate::operator::rolling::kernel::UTF8_LAG_CHECKS;
+
+    let keys = ["", "a", "ab", "é"];
+    let rows = (0..4096)
+        .map(|i| {
+            (
+                i64::from(i / 4),
+                keys[usize::try_from(i % 4).unwrap()],
+                0,
+                Some(f64::from(i)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let input = float64_fast_record(&rows);
+    let spec = kernel_spec(json!([aggregate_output("mean", "price", "mean", 20)]));
+    let mut operator = RollingOperator::new("rolling", input.schema(), spec).unwrap();
+    let expected = reference_output(&operator, &input);
+    let job = crate::StreamJobContext::new(
+        7,
+        TEST_FINGERPRINT,
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let store = RollingMetricsStore::default();
+    let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+    UTF8_LAG_CHECKS.set(0);
+    observed_data(&mut operator, &job, &store, &mut output, input)
+        .await
+        .unwrap();
+    assert_eq!(UTF8_LAG_CHECKS.get(), 1);
+    observed_watermark(&mut operator, &job, &store, &mut output, 1023)
+        .await
+        .unwrap();
+    assert_eq!(
+        UTF8_LAG_CHECKS.get(),
+        1,
+        "routing rescanned the ordered batch"
+    );
+    let records = output
+        .drain("output")
+        .into_iter()
+        .flat_map(|message| {
+            message
+                .as_data()
+                .unwrap()
+                .table_payload()
+                .unwrap()
+                .batches()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        concat_batches(&expected.schema(), &records).unwrap(),
+        expected
+    );
+}
