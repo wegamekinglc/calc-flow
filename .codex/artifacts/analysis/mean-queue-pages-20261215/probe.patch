@@ -1,0 +1,197 @@
+--- a/crates/calc-flow/Cargo.toml
++++ b/crates/calc-flow/Cargo.toml
+@@ -14,7 +14,7 @@
+ exclude = ["tests/**"]
+
+ [target.'cfg(target_os = "linux")'.dependencies]
+-nix = { version = "=0.27.1", default-features = false, features = ["time"], optional = true }
++nix = { version = "=0.27.1", default-features = false, features = ["time", "resource"], optional = true }
+
+ [features]
+ benchmark-internals = ["dep:nix"]
+--- a/crates/calc-flow/src/benchmark_internals.rs
++++ b/crates/calc-flow/src/benchmark_internals.rs
+@@ -1,5 +1,7 @@
+ //! Opt-in, data-only fixtures for native performance acceptance.
+
++/// Per-sample probes for the isolated Linux mean replay.
++pub mod history;
+ mod dispatch_trace;
+ pub use dispatch_trace::DispatchTraceOwner;
+ mod join_cpu_trace;
+--- a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
++++ b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+@@ -253,7 +253,10 @@
+             run_id: pool.name.clone(),
+         };
+         lease.check()?;
+-        operation(input, &lease)
++        crate::benchmark_internals::history::mark("start", self.ticket.id);
++        let result = operation(input, &lease);
++        crate::benchmark_internals::history::mark("end", self.ticket.id);
++        result
+     }
+ }
+
+@@ -663,6 +666,7 @@
+             });
+         }
+         state.queue.push_back(Box::new(work));
++        crate::benchmark_internals::history::mark("queued", state.queue.back().unwrap().id());
+         self.ready.notify_one();
+         Ok(())
+     }
+@@ -680,15 +684,18 @@
+                 return None;
+             }
+             if let Some(job) = state.queue.pop_front() {
++                crate::benchmark_internals::history::mark("dequeued", job.id());
+                 return Some(job);
+             }
+             if state.closed {
+                 return None;
+             }
++            crate::benchmark_internals::history::mark("waiting", 0);
+             state = self
+                 .ready
+                 .wait(state)
+                 .unwrap_or_else(|error| panic!("morsel queue lock poisoned: {error}"));
++            crate::benchmark_internals::history::mark("awake", 0);
+         }
+     }
+
+@@ -736,6 +743,7 @@
+     reason = "the spawned worker owns its pool Arc for its full lifetime"
+ )]
+ fn worker_loop(inner: Arc<Inner>) {
++    crate::benchmark_internals::history::mark("online", 0);
+     while let Some(job) = inner.next_job() {
+         CURRENT_POOL.with(|current| current.set(inner.id));
+         job.execute(&inner);
+--- a/crates/calc-flow-python/src/lib.rs
++++ b/crates/calc-flow-python/src/lib.rs
+@@ -30,10 +30,22 @@
+     calc_flow::VERSION
+ }
+
++#[pyfunction]
++fn _history_reset() {
++    calc_flow::benchmark_internals::history::reset();
++}
++
++#[pyfunction]
++fn _history_read() -> String {
++    calc_flow::benchmark_internals::history::read()
++}
++
+ #[pymodule(gil_used = true)]
+ #[pyo3(name = "_native")]
+ fn calc_flow_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
+     module.add_function(wrap_pyfunction!(version, module)?)?;
++    module.add_function(wrap_pyfunction!(_history_reset, module)?)?;
++    module.add_function(wrap_pyfunction!(_history_read, module)?)?;
+     register_types(module)?;
+     register_runtime(module)
+ }
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
+@@ -1,5 +1,6 @@
+ //! Parallel mean for complete, proven repeated UTF-8 cycles.
+
++use crate::benchmark_internals::history::mark;
+ use datafusion::arrow::{
+     array::{Array, BooleanBufferBuilder},
+     buffer::NullBuffer,
+@@ -103,6 +104,7 @@
+     ) -> Result<Float64Array> {
+         let observer = context.rolling_metrics();
+         let numeric_stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
++        mark("split", 0);
+         let (first, requests) =
+             table.split_mean_cycle(resolved, values, nan_as_value, self.minimum, self.lanes)?;
+         if let Some(recorder) = observer {
+@@ -111,6 +113,7 @@
+         // Reserve the final buffer alongside the lane buffers, before a
+         // suspension can move the operator to a different allocator arena.
+         let output = Vec::with_capacity(values.len());
++        mark("dispatch", 0);
+         let mut exits = run_ordered_morsels(
+             self.owner,
+             requests,
+@@ -120,15 +123,19 @@
+             format!("operator:{}", context.operator_id()),
+         )
+         .await?;
++        mark("resumed", 0);
+         drop(numeric_stage);
+         let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
+         let mut results =
+             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
+         let results = results.as_mut_slice();
++        mark("merge", 0);
+         let output = interleave(&first, results, output);
++        mark("merged", 0);
+         for (lane, _) in results {
+             lane.install(table);
+         }
++        mark("installed", 0);
+         Ok(output)
+     }
+ }
+--- /dev/null
++++ b/crates/calc-flow/src/benchmark_internals/history.rs
+@@ -0,0 +1,54 @@
++//! The harness runs one job at a time in each child process.
++use std::thread::ThreadId;
++
++use nix::{
++    sys::resource::{UsageWho, getrusage},
++    time::{ClockId, clock_gettime},
++};
++use parking_lot::Mutex;
++
++type Point = (&'static str, u64, i64, i64, i64, i64, i64, i64, ThreadId);
++static EVENTS: Mutex<Vec<Point>> = Mutex::new(Vec::new());
++
++fn now(clock: ClockId) -> i64 {
++    let t = clock_gettime(clock).unwrap();
++    t.tv_sec() * 1_000_000_000 + t.tv_nsec()
++}
++
++/// Called by Python before the sample clock starts.
++pub fn reset() {
++    let mut records = EVENTS.lock();
++    records.clear();
++    records.reserve(256);
++}
++
++pub(crate) fn mark(tag: &'static str, id: u64) {
++    let wall = now(ClockId::CLOCK_MONOTONIC);
++    let cpu = now(ClockId::CLOCK_THREAD_CPUTIME_ID);
++    let r = getrusage(UsageWho::RUSAGE_THREAD).unwrap();
++    let mut records = EVENTS.lock();
++    assert!(records.len() < 256);
++    records.push((
++        tag,
++        id,
++        wall,
++        cpu,
++        r.minor_page_faults(),
++        r.major_page_faults(),
++        r.involuntary_context_switches(),
++        r.voluntary_context_switches(),
++        std::thread::current().id(),
++    ));
++}
++
++/// Format the events after the ready-to-output clock stops.
++pub fn read() -> String {
++    let rows: Vec<_> = EVENTS
++        .lock()
++        .iter()
++        .map(|&(tag, id, t, c, f, m, i, v, thread)| {
++            (tag, id, t, c, f, m, i, v, format!("{thread:?}"))
++        })
++        .collect();
++    serde_json::to_string(&rows).unwrap()
++}
