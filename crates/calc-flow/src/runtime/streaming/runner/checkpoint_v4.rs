@@ -555,14 +555,7 @@ async fn persist_sinks(
         for (sink_id, entry) in entries {
             let blocks = match view.sink_captures.get(sink_id) {
                 Some(segments) => {
-                    let mut blocks = Vec::with_capacity(segments.len());
-                    for (segment_id, bytes) in segments {
-                        blocks.push(
-                            write_bytes(store, job, sink_id, segment_id, bytes.clone(), epoch)
-                                .await?,
-                        );
-                    }
-                    blocks
+                    write_bytes_batch(store, job, sink_id, segments.iter(), epoch).await?
                 }
                 None => Vec::new(),
             };
@@ -584,6 +577,51 @@ async fn persist_sinks(
         }
     }
     Ok(sinks)
+}
+
+async fn write_bytes_batch<'a>(
+    store: &mut V4Store,
+    job: &StreamJobContext,
+    owner: &str,
+    segments: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>,
+    epoch: u64,
+) -> Result<Vec<V4Handle>> {
+    let segments: Vec<(&String, &Vec<u8>)> = segments.into_iter().collect();
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let objects = segments
+        .iter()
+        .map(|(segment_id, bytes)| {
+            let sha256 = hex::encode(Sha256::digest(bytes));
+            OpaqueObject {
+                owner: owner.into(),
+                object_id: (*segment_id).clone(),
+                generation: epoch,
+                bytes: (*bytes).clone().into(),
+                sha256,
+            }
+        })
+        .collect::<Vec<_>>();
+    let encoded = encode_objects(job, owner, objects, store.root().to_owned(), epoch).await?;
+    let encoded = store.write_encoded_opaque(encoded).await?;
+    let handles = encoded
+        .into_iter()
+        .map(|object| (object.handle.object_id.clone(), object.handle))
+        .collect::<BTreeMap<_, _>>();
+    segments
+        .iter()
+        .map(|(segment_id, _)| {
+            handles
+                .get(segment_id.as_str())
+                .cloned()
+                .ok_or_else(|| CalcFlowError::Internal {
+                    message: format!(
+                        "checkpoint sink segment {segment_id:?} lost its encoded handle"
+                    ),
+                })
+        })
+        .collect()
 }
 
 async fn write_bytes(
@@ -661,6 +699,37 @@ mod tests {
             .unwrap();
         assert_eq!(store.read_opaque(&handle).unwrap(), b"payload");
         assert_eq!(store.stats().opaque_blocks, 1);
+    }
+
+    #[tokio::test]
+    async fn sink_segment_batch_preserves_manifest_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = V4Store::new(directory.path().join("lineage"));
+        let job = StreamJobContext::new(
+            954,
+            "v4-sink-batch",
+            crate::JsonMap::new(),
+            None,
+            crate::CancellationToken::new(),
+        );
+        let segments = BTreeMap::from([
+            ("a-segment".to_owned(), b"first".to_vec()),
+            ("z-segment".to_owned(), b"last".to_vec()),
+        ]);
+        let handles = write_bytes_batch(&mut store, &job, "sink", segments.iter(), 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles
+                .iter()
+                .map(|handle| handle.object_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a-segment", "z-segment"]
+        );
+        assert_eq!(handles.len(), 2);
+        assert_eq!(store.read_opaque(&handles[0]).unwrap(), b"first");
+        assert_eq!(store.read_opaque(&handles[1]).unwrap(), b"last");
+        assert_eq!(store.stats().opaque_blocks, 2);
     }
 
     #[tokio::test]
