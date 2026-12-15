@@ -82,6 +82,7 @@ pub(crate) struct PostgresCdcSource {
     snapshot_driver: Option<ConnectionDriver>,
     snapshot_columns: Vec<SnapshotColumn>,
     snapshot_offset: u64,
+    snapshot_pending: Vec<Row>,
     snapshot_lsn: Option<u64>,
     snapshot_time_unix_micros: i64,
 }
@@ -132,6 +133,7 @@ impl PostgresCdcSource {
             snapshot_driver: None,
             snapshot_columns: Vec::new(),
             snapshot_offset: 0,
+            snapshot_pending: Vec::new(),
             snapshot_lsn: None,
             snapshot_time_unix_micros: 0,
         })
@@ -206,6 +208,7 @@ impl PostgresCdcSource {
                 self.snapshot_client = Some(client);
                 self.snapshot_driver = Some(driver);
                 self.snapshot_offset = 0;
+                self.snapshot_pending.clear();
                 self.snapshot_lsn = Some(export.consistent_lsn);
                 self.snapshot_time_unix_micros = snapshot_time_unix_micros;
                 self.last_commit_lsn = export.consistent_lsn;
@@ -317,24 +320,28 @@ impl PostgresCdcSource {
             .snapshot_client
             .as_ref()
             .ok_or_else(|| cdc_error("snapshot", "snapshot client is not open"))?;
-        let limit = i64::try_from(self.config.max_batch_rows)
-            .map_err(|_| cdc_error("snapshot", "max_batch_rows exceeds PostgreSQL bigint"))?;
-        let fetch = limit.saturating_add(1);
-        let mut rows = client
+        let limit = usize::try_from(self.config.max_batch_rows).unwrap_or(usize::MAX);
+        let fetch = limit
+            .saturating_add(1)
+            .saturating_sub(self.snapshot_pending.len());
+        let fetched = client
             .query(
                 &format!("FETCH FORWARD {fetch} FROM calc_flow_cdc_snapshot"),
                 &[],
             )
             .await
             .map_err(|error| cdc_error("snapshot", safe_replication_error(&error.to_string())))?;
+        let complete = fetched.len() < fetch;
+        let mut rows = std::mem::take(&mut self.snapshot_pending);
+        rows.extend(fetched);
         // Even an empty relation needs one cursor carrying the snapshot LSN.
         if rows.is_empty() && self.sequence != 0 {
             self.finish_snapshot().await?;
             return Ok(None);
         }
-        let page_size = usize::try_from(limit).unwrap_or(usize::MAX);
-        let complete = rows.len() <= page_size;
-        rows.truncate(page_size);
+        if rows.len() > limit {
+            self.snapshot_pending = rows.split_off(limit);
+        }
         self.snapshot_offset = self
             .snapshot_offset
             .checked_add(u64::try_from(rows.len()).unwrap_or(u64::MAX))
@@ -377,6 +384,7 @@ impl PostgresCdcSource {
     }
 
     async fn finish_snapshot(&mut self) -> Result<()> {
+        self.snapshot_pending.clear();
         if let Some(client) = self.snapshot_client.as_ref() {
             client.batch_execute("COMMIT").await.map_err(|error| {
                 cdc_error("snapshot", safe_replication_error(&error.to_string()))

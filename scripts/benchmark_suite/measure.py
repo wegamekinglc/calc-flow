@@ -41,6 +41,40 @@ def _benchmark_packages() -> dict[str, str]:
     return {name: locked[name] for name in names}
 
 
+def _observed_packages(environment: dict) -> dict[str, object]:
+    observed = {
+        name.lower(): version
+        for name, version in environment.get("packages", {}).items()
+    }
+    for name in ("numpy", "pyarrow"):
+        if name in environment:
+            observed[name] = environment[name]
+    return observed
+
+
+def _package_mismatches(
+    observed: dict[str, object], expected_packages: dict[str, str]
+) -> list[str]:
+    return [
+        f"{name}={observed[name]} (expected {version})"
+        for name, version in expected_packages.items()
+        if name in observed and observed[name] != version
+    ]
+
+
+def validate_package_versions(
+    environment: dict, expected_packages: dict[str, str] | None
+) -> None:
+    if expected_packages is None:
+        return
+    mismatches = _package_mismatches(_observed_packages(environment), expected_packages)
+    if mismatches:
+        raise ValueError(
+            "worker package versions differ from the benchmark lock: "
+            + ", ".join(sorted(mismatches))
+        )
+
+
 def validate_environment(
     environment: dict,
     release: dict,
@@ -48,7 +82,6 @@ def validate_environment(
     polars_threads: int = THREADS,
     tokio_threads: int = THREADS,
     backend: str = "calc-flow",
-    expected_packages: dict[str, str] | None = None,
 ) -> dict:
     if environment["native_sha256"] != release["native_sha256"]:
         raise ValueError(
@@ -58,24 +91,6 @@ def validate_environment(
         "tokio_worker_threads"
     ] != str(tokio_threads):
         raise ValueError("worker thread configuration does not match the catalog")
-    if expected_packages is not None:
-        observed = {
-            name.lower(): version
-            for name, version in environment.get("packages", {}).items()
-        }
-        for name in ("numpy", "pyarrow"):
-            if name in environment:
-                observed[name] = environment[name]
-        mismatches = [
-            f"{name}={observed[name]} (expected {version})"
-            for name, version in expected_packages.items()
-            if name in observed and observed[name] != version
-        ]
-        if mismatches:
-            raise ValueError(
-                "worker package versions differ from the benchmark lock: "
-                + ", ".join(sorted(mismatches))
-            )
     is_polars = backend in ("polars", "polars-1t")
     if is_polars and environment.get("polars_engine") != POLARS_ENGINE:
         raise ValueError("unexpected Polars collection engine")
@@ -155,16 +170,17 @@ def _validate_checkpoint_proof(case: dict, sample: dict, evidence: dict) -> None
 async def _prepare(workers: dict, releases: dict, case: dict, contexts: dict) -> dict:
     identities = {}
     for side, worker in workers.items():
+        environment = await worker.request(
+            operation="hello",
+            context={**contexts[side], "phase": "hello", "sample": None},
+        )
+        validate_package_versions(environment, _benchmark_packages())
         identities[side] = validate_environment(
-            await worker.request(
-                operation="hello",
-                context={**contexts[side], "phase": "hello", "sample": None},
-            ),
+            environment,
             releases[side],
             polars_threads=polars_thread_count(case),
             tokio_threads=worker_thread_count(case),
             backend=case["backend"],
-            expected_packages=_benchmark_packages(),
         )
         response = await worker.request(
             operation="prepare",

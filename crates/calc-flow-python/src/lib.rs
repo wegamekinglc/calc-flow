@@ -68,6 +68,36 @@ mod tests {
 
     use super::*;
 
+    // The Rust test executable runs before a Python wheel is installed.
+    // Register this build once and check the real adapter used by each test.
+    pub(crate) fn load_source_module(py: Python<'_>, name: &str) {
+        static SOURCE: pyo3::sync::PyOnceLock<std::path::PathBuf> = pyo3::sync::PyOnceLock::new();
+        let source = SOURCE.get_or_init(py, || {
+            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../python")
+                .canonicalize()
+                .unwrap();
+            let sys = py.import("sys").unwrap();
+            sys.getattr("path")
+                .unwrap()
+                .call_method1("insert", (0, source.to_str().unwrap()))
+                .unwrap();
+            let native = PyModule::new(py, "calc_flow._native").unwrap();
+            calc_flow_python(&native).unwrap();
+            sys.getattr("modules")
+                .unwrap()
+                .set_item("calc_flow._native", native)
+                .unwrap();
+            source
+        });
+        let module = py.import(name).unwrap();
+        let loaded: String = module.getattr("__file__").unwrap().extract().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(loaded).unwrap(),
+            source.join(format!("{}.py", name.replace('.', "/")))
+        );
+    }
+
     #[test]
     fn initializes_the_native_module_surface() {
         Python::initialize();

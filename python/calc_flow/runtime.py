@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import inspect
 import os
 import sys
@@ -1026,10 +1027,11 @@ def _reject_active_loop(method: str) -> None:
 
 
 class _BlockingEventLoop:
-    __slots__ = ("_closed", "_loop", "_ready", "_stopping", "_thread")
+    __slots__ = ("_active", "_closed", "_loop", "_ready", "_stopping", "_thread")
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
+        self._active = 0
         self._closed = threading.Event()
         self._stopping = threading.Event()
         self._ready = threading.Event()
@@ -1058,7 +1060,20 @@ class _BlockingEventLoop:
     ) -> concurrent.futures.Future[T]:
         if self._closed.is_set() or self._stopping.is_set():
             raise RuntimeError("the calc-flow continuous event loop is closed")
-        return asyncio.run_coroutine_threadsafe(self._invoke(factory), self._loop)
+        self._active += 1
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._invoke(factory), self._loop)
+        except BaseException:
+            self._active -= 1
+            raise
+        future.add_done_callback(self._submission_finished)
+        return future
+
+    def _submission_finished(self, _future: concurrent.futures.Future[object]) -> None:
+        self._active -= 1
+        if self._active == 0 and self._stopping.is_set() and not self._closed.is_set():
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._loop.stop)
 
     def stopping(self) -> bool:
         return self._stopping.is_set() or self._closed.is_set()
@@ -1096,6 +1111,8 @@ class _BlockingEventLoop:
         if self._closed.is_set() or self._stopping.is_set():
             return
         self._stopping.set()
+        if self._active:
+            return
         try:
             if self.owns_current_thread():
                 self._loop.stop()

@@ -355,7 +355,8 @@ impl PyBatch {
         })
     }
 
-    fn _replace_table(&self, table: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(name = "_replace_table")]
+    fn replace_table(&self, table: &Bound<'_, PyAny>) -> PyResult<Self> {
         let inner = self.clone_inner()?;
         if inner.table_payload().is_err() {
             return Err(PyTypeError::new_err(
@@ -383,7 +384,8 @@ impl PyBatch {
         external_array_batch(py, object, len, backend, metadata)
     }
 
-    fn _replace_array(&self, py: Python<'_>, array: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(name = "_replace_array")]
+    fn replace_array(&self, py: Python<'_>, array: &Bound<'_, PyAny>) -> PyResult<Self> {
         let inner = self.clone_inner()?;
         let payload = inner.external_payload().map_err(|_| {
             PyTypeError::new_err("only Python array batches can replace their array")
@@ -401,7 +403,8 @@ impl PyBatch {
         external_array_batch(py, object, len, backend, metadata)
     }
 
-    fn _with_metadata_from(
+    #[pyo3(name = "_with_metadata_from")]
+    fn with_metadata_from(
         &self,
         py: Python<'_>,
         source: &PyBatch,
@@ -906,6 +909,7 @@ mod tests {
     fn replace_array_preserves_full_metadata_without_python_serialization() {
         Python::initialize();
         Python::attach(|py| {
+            crate::tests::load_source_module(py, "calc_flow.array");
             let metadata = calc_flow::BatchMetadata::new(
                 "source",
                 7,
@@ -929,7 +933,7 @@ mod tests {
                 .unwrap()
                 .call_method1("arange", (4,))
                 .unwrap();
-            let replaced = batch._replace_array(py, &second).unwrap();
+            let replaced = batch.replace_array(py, &second).unwrap();
             let inner = replaced.clone_inner().unwrap();
             assert_eq!(inner.metadata(), &metadata);
             assert_eq!(inner.num_rows(), 4);
@@ -954,7 +958,7 @@ mod tests {
             let batch = table_batch_from_pyarrow(&py_table, || Ok(metadata.clone())).unwrap();
             let (replacement, _) = table();
             let replacement = replacement.into_pyarrow(py).unwrap();
-            let replaced = batch._replace_table(&replacement).unwrap();
+            let replaced = batch.replace_table(&replacement).unwrap();
             let inner = replaced.clone_inner().unwrap();
             assert_eq!(inner.metadata(), &metadata);
             assert_eq!(inner.num_rows(), 3);
@@ -986,7 +990,7 @@ mod tests {
             let updates = PyDict::new(py);
             updates.set_item("extra", 7_i64).unwrap();
             let merged = output
-                ._with_metadata_from(py, &source, updates.as_any())
+                .with_metadata_from(py, &source, updates.as_any())
                 .unwrap();
             let inner = merged.clone_inner().unwrap();
             assert_eq!(inner.metadata().source(), "source");

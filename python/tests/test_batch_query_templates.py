@@ -73,7 +73,7 @@ def test_batch_query_templates_match_exact_schema_and_metadata():
     ("config", "counts"),
     (
         ({"target_partitions": 2}, (1, 0)),
-        ({"parallelism_mode": "auto"}, (1, 1)),
+        ({"parallelism_mode": "auto"}, (1, 0)),
     ),
 )
 def test_batch_query_templates_follow_partition_policies(config, counts):

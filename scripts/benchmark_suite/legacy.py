@@ -434,6 +434,7 @@ async def observe_workers(
     from scripts.benchmark_suite.measure import (
         _benchmark_packages,
         validate_environment,
+        validate_package_versions,
     )
     from scripts.benchmark_suite.process import Worker
 
@@ -443,11 +444,9 @@ async def observe_workers(
             site, output / side / "identity", source=roots[side]
         )
         try:
-            observed[side] = validate_environment(
-                await worker.request(operation="hello"),
-                releases[side],
-                expected_packages=_benchmark_packages(),
-            )
+            environment = await worker.request(operation="hello")
+            validate_package_versions(environment, _benchmark_packages())
+            observed[side] = validate_environment(environment, releases[side])
         finally:
             await worker.close()
     if observed["baseline"] != observed["candidate"]:

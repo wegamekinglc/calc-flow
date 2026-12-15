@@ -1448,12 +1448,11 @@ mod tests {
     #[test]
     fn explicit_schema_rejects_missing_json_fields_before_arrow_decode() {
         let source = ClickHouseSource::new(config()).unwrap();
-        let error = match source.decode_json_page(&[serde_json::json!({
+        let Err(error) = source.decode_json_page(&[serde_json::json!({
             "updated_at": "2026-01-01",
             "id": 7
-        })]) {
-            Ok(_) => panic!("missing fields must fail"),
-            Err(error) => error,
+        })]) else {
+            panic!("missing fields must fail");
         };
         assert!(
             error.to_string().contains("payload fields do not match"),
