@@ -1358,6 +1358,9 @@ pub struct RollingOperator {
     compiled: Arc<CompiledRollingSpec>,
     state_layout_version: u32,
     state: indicators::StateOwner,
+    // Transient routing hint. The indicator budget charges every state packet,
+    // including those that never buffer ordered records.
+    ordered_cycle: Option<kernel::VerifiedCycle>,
     state_budget: StateBudget,
     indicator_resources: Option<indicators::Resources>,
     indicator_capture: Option<indicators::Capture>,
@@ -1427,6 +1430,7 @@ impl RollingOperator {
             },
             compiled,
             state,
+            ordered_cycle: None,
             state_budget: StateBudget::default(),
             indicator_resources,
             indicator_capture: None,
@@ -2014,6 +2018,7 @@ impl StreamOperator for RollingOperator {
         if let Some(restored) = replacement {
             *self = restored;
         }
+        self.ordered_cycle = None;
         Ok(())
     }
 
@@ -2033,10 +2038,12 @@ impl StreamOperator for RollingOperator {
         if let Some(restored) = replacement {
             *self = restored;
         }
+        self.ordered_cycle = None;
         Ok(())
     }
 
     fn reset(&mut self) -> Result<()> {
+        self.ordered_cycle = None;
         self.paged_checkpoint = checkpoint::PagedCheckpointState::default();
         if let Some(resources) = &self.indicator_resources {
             let state = indicators::StateOwner::Shared(resources.empty_state());

@@ -38,8 +38,6 @@ pub(super) struct OrderedStreamBuffer {
     #[cfg(test)]
     pub(super) closing_coordinates_checked: usize,
     records: VecDeque<RecordBatch>,
-    // At most one proof per operator. A different array or a slice is rechecked.
-    cycle: Option<super::kernel::VerifiedCycle>,
     // Record ends checked against this operator's fixed allowed lateness.
     checked_records: usize,
     retry_records: Vec<RecordBatch>,
@@ -61,7 +59,6 @@ impl OrderedStreamBuffer {
         last_identity: Option<Vec<u8>>,
     ) {
         self.checked_records = 0;
-        self.cycle = None;
         for record in records.into_iter().rev() {
             self.records.push_front(record);
         }
@@ -83,7 +80,6 @@ impl OrderedStreamBuffer {
 
     pub(super) fn clear(&mut self) {
         self.checked_records = 0;
-        self.cycle = None;
         self.records.clear();
         self.retry_records.clear();
         self.last_identity = None;
@@ -190,6 +186,7 @@ impl RollingOperator {
             .owned_mut()?
             .ordered
             .restore_front(records, last_identity);
+        self.ordered_cycle = None;
         if self.state.deferred_history {
             self.state.owned_mut()?.charge = original_charge;
             return Err(error);
@@ -287,7 +284,7 @@ impl RollingOperator {
         self.check_state_budget(next_charge, &self.name)?;
         let state = self.state.owned_mut()?;
         state.ordered.records.extend(prepared);
-        state.ordered.cycle = cycle;
+        self.ordered_cycle = cycle;
         state.ordered.last_identity = last;
         state.charge = next_charge;
         Ok(true)
@@ -311,6 +308,7 @@ impl RollingOperator {
         self.check_state_budget(next_charge, &self.name)?;
         self.state.owned_mut()?.buffer.extend(materialized);
         self.state.owned_mut()?.ordered.clear();
+        self.ordered_cycle = None;
         self.state.owned_mut()?.charge = next_charge;
         Ok(())
     }
@@ -502,7 +500,7 @@ impl RollingOperator {
     ) -> Result<StreamKernelUpdate> {
         let observer = context.rolling_metrics();
         let node_id = context.operator_id();
-        let cycle = self.state.owned_mut()?.ordered.cycle.take();
+        let cycle = self.ordered_cycle.take();
         if let Some((plan, state)) = self.slab_state()? {
             return plan
                 .prepare_managed_slab(state, input, context, cycle.as_ref())

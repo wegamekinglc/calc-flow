@@ -63,6 +63,7 @@ impl RollingOperator {
         let next_sequence = prepared.emit(output).await?;
         self.state.owned_mut()?.buffer.extend(accepted);
         self.state.owned_mut()?.ordered.clear();
+        self.ordered_cycle = None;
         self.state.owned_mut()?.metrics = next_metrics;
         self.state.owned_mut()?.charge = next_charge;
         self.state.owned_mut()?.next_late_output_sequence = next_sequence;
