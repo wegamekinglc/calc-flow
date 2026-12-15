@@ -231,9 +231,9 @@ impl<'a> LateOutputPlan<'a> {
         };
         let count = rows.len();
         let string = |value: &str| {
-            Arc::new(StringArray::from_iter_values(
-                std::iter::repeat(value).take(count),
-            )) as ArrayRef
+            Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                value, count,
+            ))) as ArrayRef
         };
         let int = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
         let uint = |values: Vec<u64>| Arc::new(UInt64Array::from(values)) as ArrayRef;

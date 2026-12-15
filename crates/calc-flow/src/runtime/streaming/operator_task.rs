@@ -1557,145 +1557,163 @@ fn ingress_key(map_name: &str, ingress: &OperatorIngress) -> Arc<str> {
     }
 }
 
-async fn receive_ready(
+fn ingress_active(
+    name: &str,
+    ingress: &OperatorIngress,
+    barrier_alignment: &OperatorBarrierAlignment,
+) -> bool {
+    !ingress.saw_explicit_eof && !barrier_alignment.is_blocked(name)
+}
+
+async fn receive_ready_one(
+    ingresses: &mut BTreeMap<String, OperatorIngress>,
+    barrier_alignment: &OperatorBarrierAlignment,
+) -> Result<(Arc<str>, Option<StreamMessage>)> {
+    let (map_name, ingress) = ingresses
+        .iter_mut()
+        .find(|(name, ingress)| ingress_active(name, ingress, barrier_alignment))
+        .expect("one active ingress");
+    let key = ingress_key(map_name, ingress);
+    Ok((key, ingress.recv().await?))
+}
+
+async fn receive_ready_two(
     ingresses: &mut BTreeMap<String, OperatorIngress>,
     barrier_alignment: &OperatorBarrierAlignment,
     last_ingress: Option<&str>,
 ) -> Result<(Arc<str>, Option<StreamMessage>)> {
-    let is_active = |name: &str, ingress: &OperatorIngress| {
-        !ingress.saw_explicit_eof && !barrier_alignment.is_blocked(name)
+    let mut active = ingresses
+        .iter_mut()
+        .filter(|(name, ingress)| ingress_active(name, ingress, barrier_alignment));
+    let (name_a, ingress_a) = active.next().expect("first active ingress");
+    let (name_b, ingress_b) = active.next().expect("second active ingress");
+    let poll_b_first =
+        last_ingress.is_some_and(|last| name_a.as_str() <= last && last < name_b.as_str());
+    let (first_name, first_ingress, second_name, second_ingress) = if poll_b_first {
+        (name_b.as_str(), ingress_b, name_a.as_str(), ingress_a)
+    } else {
+        (name_a.as_str(), ingress_a, name_b.as_str(), ingress_b)
     };
-    let active_count = ingresses
-        .iter()
-        .filter(|(name, ingress)| is_active(name, ingress))
-        .take(5)
-        .count();
-    match active_count {
-        1 => {
-            let (map_name, ingress) = ingresses
-                .iter_mut()
-                .find(|(name, ingress)| is_active(name, ingress))
-                .expect("one active ingress");
-            let key = ingress_key(map_name, ingress);
-            return Ok((key, ingress.recv().await?));
+    tokio::select! {
+        biased;
+        result = first_ingress.recv() => {
+            let message = result?;
+            Ok((ingress_key(first_name, first_ingress), message))
         }
-        2 => {
-            let mut active = ingresses
-                .iter_mut()
-                .filter(|(name, ingress)| is_active(name, ingress));
-            let (name_a, ingress_a) = active.next().expect("first active ingress");
-            let (name_b, ingress_b) = active.next().expect("second active ingress");
-            let poll_b_first =
-                last_ingress.is_some_and(|last| name_a.as_str() <= last && last < name_b.as_str());
-            let (first_name, first_ingress, second_name, second_ingress) = if poll_b_first {
-                (name_b.as_str(), ingress_b, name_a.as_str(), ingress_a)
-            } else {
-                (name_a.as_str(), ingress_a, name_b.as_str(), ingress_b)
-            };
-            return tokio::select! {
-                biased;
-                result = first_ingress.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(first_name, first_ingress), message))
-                }
-                result = second_ingress.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(second_name, second_ingress), message))
-                }
-            };
+        result = second_ingress.recv() => {
+            let message = result?;
+            Ok((ingress_key(second_name, second_ingress), message))
         }
-        3 => {
-            let mut active = ingresses
-                .iter_mut()
-                .filter(|(name, ingress)| is_active(name, ingress));
-            let (name_a, ingress_a) = active.next().expect("first active ingress");
-            let (name_b, ingress_b) = active.next().expect("second active ingress");
-            let (name_c, ingress_c) = active.next().expect("third active ingress");
-            let mut entries = [
-                (name_a.as_str(), ingress_a),
-                (name_b.as_str(), ingress_b),
-                (name_c.as_str(), ingress_c),
-            ];
-            let start = last_ingress
-                .and_then(|last| entries.iter().position(|(name, _)| *name > last))
-                .unwrap_or(0);
-            entries.rotate_left(start);
-            let [
-                (name_a, ingress_a),
-                (name_b, ingress_b),
-                (name_c, ingress_c),
-            ] = entries;
-            return tokio::select! {
-                biased;
-                result = ingress_a.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(name_a, ingress_a), message))
-                }
-                result = ingress_b.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(name_b, ingress_b), message))
-                }
-                result = ingress_c.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(name_c, ingress_c), message))
-                }
-            };
-        }
-        4 => {
-            let mut active = ingresses
-                .iter_mut()
-                .filter(|(name, ingress)| is_active(name, ingress));
-            let (name_a, ingress_a) = active.next().expect("first active ingress");
-            let (name_b, ingress_b) = active.next().expect("second active ingress");
-            let (name_c, ingress_c) = active.next().expect("third active ingress");
-            let (name_d, ingress_d) = active.next().expect("fourth active ingress");
-            let mut entries = [
-                (name_a.as_str(), ingress_a),
-                (name_b.as_str(), ingress_b),
-                (name_c.as_str(), ingress_c),
-                (name_d.as_str(), ingress_d),
-            ];
-            let start = last_ingress
-                .and_then(|last| entries.iter().position(|(name, _)| *name > last))
-                .unwrap_or(0);
-            entries.rotate_left(start);
-            let [
-                (name_a, ingress_a),
-                (name_b, ingress_b),
-                (name_c, ingress_c),
-                (name_d, ingress_d),
-            ] = entries;
-            return tokio::select! {
-                biased;
-                result = ingress_a.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(name_a, ingress_a), message))
-                }
-                result = ingress_b.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(name_b, ingress_b), message))
-                }
-                result = ingress_c.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(name_c, ingress_c), message))
-                }
-                result = ingress_d.recv() => {
-                    let message = result?;
-                    Ok((ingress_key(name_d, ingress_d), message))
-                }
-            };
-        }
-        _ => {}
     }
+}
+
+async fn receive_ready_three(
+    ingresses: &mut BTreeMap<String, OperatorIngress>,
+    barrier_alignment: &OperatorBarrierAlignment,
+    last_ingress: Option<&str>,
+) -> Result<(Arc<str>, Option<StreamMessage>)> {
+    let mut active = ingresses
+        .iter_mut()
+        .filter(|(name, ingress)| ingress_active(name, ingress, barrier_alignment));
+    let (name_a, ingress_a) = active.next().expect("first active ingress");
+    let (name_b, ingress_b) = active.next().expect("second active ingress");
+    let (name_c, ingress_c) = active.next().expect("third active ingress");
+    let mut entries = [
+        (name_a.as_str(), ingress_a),
+        (name_b.as_str(), ingress_b),
+        (name_c.as_str(), ingress_c),
+    ];
+    let start = last_ingress
+        .and_then(|last| entries.iter().position(|(name, _)| *name > last))
+        .unwrap_or(0);
+    entries.rotate_left(start);
+    let [
+        (name_a, ingress_a),
+        (name_b, ingress_b),
+        (name_c, ingress_c),
+    ] = entries;
+    tokio::select! {
+        biased;
+        result = ingress_a.recv() => {
+            let message = result?;
+            Ok((ingress_key(name_a, ingress_a), message))
+        }
+        result = ingress_b.recv() => {
+            let message = result?;
+            Ok((ingress_key(name_b, ingress_b), message))
+        }
+        result = ingress_c.recv() => {
+            let message = result?;
+            Ok((ingress_key(name_c, ingress_c), message))
+        }
+    }
+}
+
+async fn receive_ready_four(
+    ingresses: &mut BTreeMap<String, OperatorIngress>,
+    barrier_alignment: &OperatorBarrierAlignment,
+    last_ingress: Option<&str>,
+) -> Result<(Arc<str>, Option<StreamMessage>)> {
+    let mut active = ingresses
+        .iter_mut()
+        .filter(|(name, ingress)| ingress_active(name, ingress, barrier_alignment));
+    let (name_a, ingress_a) = active.next().expect("first active ingress");
+    let (name_b, ingress_b) = active.next().expect("second active ingress");
+    let (name_c, ingress_c) = active.next().expect("third active ingress");
+    let (name_d, ingress_d) = active.next().expect("fourth active ingress");
+    let mut entries = [
+        (name_a.as_str(), ingress_a),
+        (name_b.as_str(), ingress_b),
+        (name_c.as_str(), ingress_c),
+        (name_d.as_str(), ingress_d),
+    ];
+    let start = last_ingress
+        .and_then(|last| entries.iter().position(|(name, _)| *name > last))
+        .unwrap_or(0);
+    entries.rotate_left(start);
+    let [
+        (name_a, ingress_a),
+        (name_b, ingress_b),
+        (name_c, ingress_c),
+        (name_d, ingress_d),
+    ] = entries;
+    tokio::select! {
+        biased;
+        result = ingress_a.recv() => {
+            let message = result?;
+            Ok((ingress_key(name_a, ingress_a), message))
+        }
+        result = ingress_b.recv() => {
+            let message = result?;
+            Ok((ingress_key(name_b, ingress_b), message))
+        }
+        result = ingress_c.recv() => {
+            let message = result?;
+            Ok((ingress_key(name_c, ingress_c), message))
+        }
+        result = ingress_d.recv() => {
+            let message = result?;
+            Ok((ingress_key(name_d, ingress_d), message))
+        }
+    }
+}
+
+async fn receive_ready_many(
+    ingresses: &mut BTreeMap<String, OperatorIngress>,
+    barrier_alignment: &OperatorBarrierAlignment,
+    last_ingress: Option<&str>,
+) -> Result<(Arc<str>, Option<StreamMessage>)> {
     let start = last_ingress.map_or(0, |last| {
         ingresses
             .iter()
-            .filter(|(name, ingress)| name.as_str() <= last && is_active(name, ingress))
+            .filter(|(name, ingress)| {
+                name.as_str() <= last && ingress_active(name, ingress, barrier_alignment)
+            })
             .count()
     });
     let mut receives = ingresses
         .iter_mut()
-        .filter(|(name, ingress)| is_active(name, ingress))
+        .filter(|(name, ingress)| ingress_active(name, ingress, barrier_alignment))
         .map(|(name, ingress)| {
             let name = ingress_key(name, ingress);
             Box::pin(async move { (name, ingress.recv().await) }) as ReceiveFuture<'_>
@@ -1706,6 +1724,25 @@ async fn receive_ready(
     }
     let ((name, result), _, _) = select_all(receives).await;
     Ok((name, result?))
+}
+
+async fn receive_ready(
+    ingresses: &mut BTreeMap<String, OperatorIngress>,
+    barrier_alignment: &OperatorBarrierAlignment,
+    last_ingress: Option<&str>,
+) -> Result<(Arc<str>, Option<StreamMessage>)> {
+    let active_count = ingresses
+        .iter()
+        .filter(|(name, ingress)| ingress_active(name, ingress, barrier_alignment))
+        .take(5)
+        .count();
+    match active_count {
+        1 => receive_ready_one(ingresses, barrier_alignment).await,
+        2 => receive_ready_two(ingresses, barrier_alignment, last_ingress).await,
+        3 => receive_ready_three(ingresses, barrier_alignment, last_ingress).await,
+        4 => receive_ready_four(ingresses, barrier_alignment, last_ingress).await,
+        _ => receive_ready_many(ingresses, barrier_alignment, last_ingress).await,
+    }
 }
 
 async fn dispatch_message(
