@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -18,8 +19,13 @@ from scripts.benchmark_suite.identity import (
 from scripts.benchmark_suite.normalize import pytest_rows, read_json
 from scripts.benchmark_suite.process import ROOT, child_environment, command, install
 from scripts.benchmark_suite.provenance import harness_sha256
+from scripts.benchmark_suite.pytest_sources import (
+    ORACLE_CASES,
+    ORACLE_HASHES,
+    SYMBOLIC_SUPPORT_SHA256,
+)
 from scripts.benchmark_suite.report import comparison, validate_shards
-from scripts.toolkit import sha256_file
+from scripts.toolkit import FULL_SHA, git_output, sha256_file
 
 _SOURCE_CHANGE = "benchmark benchmark_source_sha256 changed; no timing classification"
 # Commit 83088c5d removed an obsolete profile label from an untimed plan assertion.
@@ -27,9 +33,6 @@ _ROLLING_EXPLAIN_SOURCES = {
     "baseline": "9abc1fc9a800ee545bc70c83b7c5550e0323f49eb34959b2d3f699a0d0b6fd4f",
     "candidate": "947f95f5b2093dd36a83a2f12cbcfeff76f56b72a992cabdcb57515dc847ed9a",
 }
-_SYMBOLIC_SUPPORT_SHA256 = (
-    "ed5f917ac167a31ca29e28e31c362dd2795ab9b045db136b060ed3426bcd03f9"
-)
 _ROLLING_EXPLAIN_CASES = frozenset(
     f"benchmarks/test_rolling_kernel.py::test_rolling_kernel_{indicator}[{scale}]"
     for indicator in ("sma20", "dual_sma")
@@ -45,6 +48,13 @@ _SYMBOLIC_PROJECTION_SOURCES = {
 
 
 def _reviewed_pytest_source(family: str, name: str, blocks: dict) -> dict:
+    if name in ORACLE_CASES.get(family, ()):
+        hashes = ORACLE_HASHES[name.partition("::")[0]]
+        if _matches_reviewed_blocks(name, blocks, hashes):
+            return {
+                f"oracle_{key}_sha256": {"baseline": base, "candidate": head}
+                for key, (base, head) in hashes.items()
+            }
     if family == "python" and name in _ROLLING_EXPLAIN_CASES:
         label, sources = "rolling_explain_source_sha256", _ROLLING_EXPLAIN_SOURCES
     elif family in ("python", "lifecycle") and (
@@ -56,37 +66,56 @@ def _reviewed_pytest_source(family: str, name: str, blocks: dict) -> dict:
         )
     else:
         return {}
-    if all(
-        _matches_reviewed_source(block[name]["metadata"], expected)
-        for side, expected in sources.items()
-        for block in blocks[side]
-    ):
+    hashes = {
+        "source": (sources["baseline"], sources["candidate"]),
+        "symbolic_support": (SYMBOLIC_SUPPORT_SHA256,) * 2,
+    }
+    if _matches_reviewed_blocks(name, blocks, hashes):
         return {label: sources.copy()}
     return {}
 
 
-def _matches_reviewed_source(metadata: dict, expected: str) -> bool:
+def _reviewed_hashes(hashes: dict, index: int) -> dict:
+    return {f"benchmark_{key}_sha256": pair[index] for key, pair in hashes.items()}
+
+
+def _matches_reviewed_blocks(name: str, blocks: dict, hashes: dict) -> bool:
+    for index, side in enumerate(("baseline", "candidate")):
+        expected = _reviewed_hashes(hashes, index)
+        for block in blocks[side]:
+            if not _matches_reviewed_source(block[name]["metadata"], expected):
+                return False
+    return True
+
+
+def _matches_reviewed_source(metadata: dict, expected: dict) -> bool:
     try:
         validate_identity(metadata)
     except ValueError:
         return False
     support = metadata.get("benchmark_support_sha256")
     return (
-        metadata.get("benchmark_source_sha256") == expected
-        and metadata.get("benchmark_symbolic_support_sha256")
-        == _SYMBOLIC_SUPPORT_SHA256
+        all(
+            key in metadata and metadata[key] == value
+            for key, value in expected.items()
+        )
         and isinstance(support, str)
         and re.fullmatch(r"[0-9a-f]{64}", support) is not None
     )
 
 
 def _pytest_source_hashes(source: Path, name: str) -> dict:
-    benchmark = source / name.split("::", 1)[0]
+    path = name.partition("::")[0]
+    benchmark = source / path
     hashes = {"benchmark_source_sha256": sha256_file(benchmark)}
-    if (
-        name in _ROLLING_EXPLAIN_CASES
-        or benchmark == source / _SYMBOLIC_BENCHMARK_SOURCE
-    ):
+    for module, (baseline, _) in ORACLE_HASHES.get(path, {}).items():
+        if module == "source":
+            continue
+        helper = source / "benchmarks" / f"{module}.py"
+        hashes[f"benchmark_{module}_sha256"] = (
+            None if baseline is None and not helper.exists() else sha256_file(helper)
+        )
+    if name in _ROLLING_EXPLAIN_CASES:
         hashes["benchmark_symbolic_support_sha256"] = sha256_file(
             source / "benchmarks/symbolic_support.py"
         )
@@ -158,13 +187,43 @@ async def _setup(releases: dict, output: Path) -> dict:
     return sites
 
 
-def combine_blocks(shard: dict, blocks: dict) -> list[dict]:
+def _baseline_pytest_files(source: Path, revision: str) -> frozenset[str]:
+    """Read the reviewed paths from the sealed commit, independent of collection."""
+    if not FULL_SHA.fullmatch(revision):
+        raise ValueError("expected a full baseline commit SHA")
+    files = git_output(
+        source, "ls-tree", "--name-only", f"{revision}^{{commit}}", "--", *ORACLE_HASHES
+    )
+    return frozenset(files.splitlines())
+
+
+def _absent_pytest_files(
+    blocks: dict, baseline_files: frozenset[str] | None
+) -> frozenset[str]:
+    """Two collections can omit the same node. Require independent source evidence."""
+    if not baseline_files:
+        return frozenset()
+    absent = frozenset(ORACLE_HASHES) - baseline_files
+    measured = {
+        name.partition("::")[0] for block in blocks["baseline"] for name in block
+    }
+    if absent & measured:
+        raise ValueError("baseline inventory contradicts the sealed source tree")
+    if any(len(pair) != 2 or not all(pair) for pair in blocks.values()):
+        return frozenset()
+    return absent
+
+
+def combine_blocks(
+    shard: dict, blocks: dict, *, baseline_files: frozenset[str] | None = None
+) -> list[dict]:
+    absent = _absent_pytest_files(blocks, baseline_files)
     available = [block for values in blocks.values() for block in values]
     names = sorted({name for block in available for name in block})
     result = []
     for name in names:
         descriptor = _latest_descriptor(name, available)
-        result.append(_block_row(shard, name, descriptor, blocks))
+        result.append(_block_row(shard, name, descriptor, blocks, absent))
     if not result:
         raise ValueError("legacy suite produced no cases")
     return result
@@ -174,17 +233,39 @@ def _latest_descriptor(name: str, available: list[dict]) -> dict:
     return next(block[name] for block in reversed(available) if name in block)
 
 
-def _is_new_coverage(name: str, blocks: dict) -> bool:
+def _is_new_coverage(
+    family: str, name: str, blocks: dict, absent: frozenset[str]
+) -> bool:
     """A benchmark the candidate added has no baseline to pair against."""
 
-    candidate_blocks = blocks["candidate"]
-    baseline_blocks = blocks["baseline"]
-    return all(name in block for block in candidate_blocks) and not any(
-        name in block for block in baseline_blocks
+    if any(name in block for block in blocks["baseline"]) or not all(
+        name in block for block in blocks["candidate"]
+    ):
+        return False
+    if name not in ORACLE_CASES.get(family, ()):
+        return True
+    path = name.partition("::")[0]
+    return path in absent and _verified_pytest_addition(name, path, blocks)
+
+
+def _verified_pytest_addition(name: str, path: str, blocks: dict) -> bool:
+    rows = [block[name] for block in blocks["candidate"]]
+    metadata = [row["metadata"] for row in rows]
+    expected = _reviewed_hashes(ORACLE_HASHES[path], 1)
+    return (
+        _descriptor_problem(rows) is None
+        and _fingerprint_problem(metadata) is None
+        and all(_matches_reviewed_source(item, expected) for item in metadata)
     )
 
 
-def _block_row(shard: dict, name: str, descriptor: dict, blocks: dict) -> dict:
+def _block_row(
+    shard: dict,
+    name: str,
+    descriptor: dict,
+    blocks: dict,
+    absent: frozenset[str],
+) -> dict:
     row = {
         "id": f"{shard['id']}/{name}",
         "family": shard["family"],
@@ -194,7 +275,7 @@ def _block_row(shard: dict, name: str, descriptor: dict, blocks: dict) -> dict:
         "scope": descriptor["scope"],
         "metadata": descriptor["metadata"],
     }
-    if _is_new_coverage(name, blocks):
+    if _is_new_coverage(shard["family"], name, blocks, absent):
         candidate = [block[name]["samples"] for block in blocks["candidate"]]
         return {
             **row,
@@ -297,6 +378,16 @@ def _matching_fingerprints_problem(
     source = metadata[0].get("benchmark_source_sha256")
     if any(row.get("benchmark_source_sha256") != source for row in metadata):
         return _SOURCE_CHANGE
+    # A helper-only edit cannot use a reviewed test-file transition.
+    helpers = {
+        key
+        for row in metadata
+        for key in row
+        if key.startswith("benchmark_") and key.endswith("_sha256")
+    } - {"benchmark_source_sha256", "benchmark_support_sha256"}
+    for key in sorted(helpers):
+        if any(key not in row or row[key] != metadata[0].get(key) for row in metadata):
+            return f"benchmark {key} changed; no timing classification"
     return None
 
 
@@ -399,7 +490,10 @@ async def measure_legacy(
             json.dumps(blocks, indent=2) + "\n", encoding="utf-8"
         )
     try:
-        report["cases"] = combine_blocks(shard, blocks)
+        baseline_files = await asyncio.to_thread(
+            _baseline_pytest_files, roots["baseline"], releases["baseline"]["git_sha"]
+        )
+        report["cases"] = combine_blocks(shard, blocks, baseline_files=baseline_files)
     except ValueError as error:
         report["errors"].append(str(error))
     report["expected_case_ids"] = [case["id"] for case in report["cases"]]

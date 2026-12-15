@@ -24,6 +24,70 @@ _SMOKE_DEPENDENCIES = (
 
 
 class PytestHarnessTests(unittest.IsolatedAsyncioTestCase):
+    def test_stream_operator_identity_binds_verified_row_counts(self):
+        from scripts.benchmark_suite.identity import validate_identity
+        from scripts.benchmark_suite.pytest_driver import load_shared_module
+
+        common = {
+            "scope": "program-stream-lifecycle-to-arrow",
+            "backend": "calc-flow-stream",
+            "scale": "overhead",
+        }
+        with patch.dict(sys.modules, _dependencies()):
+            support = load_shared_module("support")
+
+            def record(identity, rows):
+                fixture = SimpleNamespace(
+                    extra_info={**common, "scenario": identity["scenario"], **rows}
+                )
+                with patch.object(support, "version", return_value="1.0"):
+                    support.record_comparable_identity(
+                        fixture,
+                        workload_identity=identity,
+                        dependency_packages=("numpy", "pyarrow"),
+                    )
+                return fixture.extra_info
+
+            for scenario, inputs, outputs in (
+                ("expression", 960, 960),
+                ("stream_join", 1920, 960),
+                ("stream_asof_join", 1920, 960),
+                ("window_aggregate", 960, 96),
+            ):
+                workload = {
+                    **common,
+                    "scenario": scenario,
+                    "rows_per_input": 960,
+                    "window_ticks": 10,
+                    "batch_rows": 640,
+                    "entities": 16,
+                    "fixture": "warm_stream._segment",
+                }
+                counts = {"input_rows": inputs, "output_rows": outputs}
+
+                with self.subTest(scenario=scenario):
+                    metadata = record(workload, counts)
+                    validate_identity(metadata)
+                    self.assertEqual(
+                        metadata["workload_identity"], {**workload, **counts}
+                    )
+                    self.assertNotIn("input_rows", workload)
+                    self.assertNotIn("output_rows", workload)
+                for key in counts:
+                    with self.subTest(scenario=scenario, wrong=key):
+                        wrong = {**counts, key: counts[key] + 1}
+                        with self.assertRaises(ValueError):
+                            record(workload, wrong)
+                        with self.assertRaises(ValueError):
+                            record({**workload, **wrong}, counts)
+                if scenario == "window_aggregate":
+                    for invalid in ({"window_ticks": 0}, {"rows_per_input": 961}):
+                        with (
+                            self.subTest(invalid=invalid),
+                            self.assertRaises(ValueError),
+                        ):
+                            record({**workload, **invalid}, counts)
+
     @unittest.skipUnless(
         all(importlib.util.find_spec(name) for name in _SMOKE_DEPENDENCIES),
         "isolated recorder smoke requires the Python benchmark environment",

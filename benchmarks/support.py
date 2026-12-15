@@ -189,6 +189,43 @@ def record_benchmark(
     )
 
 
+def _expected_stream_rows(workload: Mapping[str, object], rows: int) -> dict[str, int]:
+    scenario = workload.get("scenario")
+    inputs = outputs = rows
+    if scenario in ("stream_join", "stream_asof_join"):
+        inputs = 2 * rows
+    elif scenario == "window_aggregate":
+        ticks = workload.get("window_ticks")
+        if type(ticks) is not int or ticks <= 0 or rows % ticks:
+            raise ValueError("invalid stream window_ticks for rows_per_input")
+        outputs = rows // ticks
+    elif scenario not in (
+        "expression",
+        "sql",
+        "rolling_state",
+        "rolling_scan_64",
+        "rolling_scan_256",
+        "cross_section",
+    ):
+        raise ValueError(f"unknown stream operator scenario: {scenario}")
+    return {"input_rows": inputs, "output_rows": outputs}
+
+
+def _stream_operator_rows(
+    workload: Mapping[str, object], descriptor: Mapping[str, object]
+) -> dict[str, int]:
+    """Check the complete-tick fixture before sealing its total row counts."""
+    rows = workload.get("rows_per_input")
+    if type(rows) is not int or rows <= 0:
+        raise ValueError("invalid stream rows_per_input")
+    counts = _expected_stream_rows(workload, rows)
+    for key, expected in counts.items():
+        for value in (descriptor.get(key), workload.get(key, expected)):
+            if type(value) is not int or value != expected:
+                raise ValueError(f"stream {key} disagrees with rows_per_input")
+    return counts
+
+
 def record_comparable_identity(
     benchmark: BenchmarkFixture,
     *,
@@ -215,6 +252,8 @@ def record_comparable_identity(
         },
     }
     workload = dict(workload_identity)
+    if workload.get("scope") == "program-stream-lifecycle-to-arrow":
+        workload.update(_stream_operator_rows(workload, benchmark.extra_info))
     benchmark.extra_info = {
         **benchmark.extra_info,
         "machine_identity": machine_identity,

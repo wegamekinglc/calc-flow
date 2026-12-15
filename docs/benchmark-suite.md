@@ -662,6 +662,25 @@ matching shared-support digest in all four blocks. The report retains the
 two pinned source hashes in release-to-main order under `rolling_explain_source_sha256`.
 All other fingerprint, support, dimension and sample checks still apply.
 
+The December 13 release comparison covers untimed value checks for array,
+DataFusion, fan-out, stream operator and symbolic benchmarks. The lifecycle
+case shares the symbolic test file. `scripts/benchmark_suite/pytest_sources.py`
+lists the exact nodes and ordered source and helper hashes. All four blocks
+must match. The report retains both sides under `oracle_source_sha256` and
+`oracle_<module>_sha256`. A null baseline for `datafusion_oracles` records
+the file's verified absence from that checkout.
+
+For an older baseline, a reviewed node can receive `new-coverage` only if
+the sealed Git tree lacks its test file. Both baseline blocks must be
+populated, and both candidate blocks must agree on identity and match the
+reviewed candidate sources. Missing observations alone cannot establish
+that a benchmark is new.
+
+The shared recorder checks stream operator row counts before fingerprinting
+them. Both joins read two inputs, window aggregation emits one row per
+`window_ticks` input rows, and the other scenarios preserve row counts.
+The workload retains `rows_per_input` alongside both totals.
+
 The Rust suite retains the full `Cargo.lock` hash and aggregate compiled
 dependency identity for provenance. Each case's comparison fingerprint covers
 only its own benchmark target's compiled packages, enabled features, target
