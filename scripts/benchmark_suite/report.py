@@ -224,6 +224,34 @@ def _milliseconds(value: float | None) -> str:
     return "—" if value is None else f"{value * 1000:.6f}"
 
 
+def _process_peak_rss_medians(case: dict) -> dict[str, float | None]:
+    values: dict[str, list[int]] = {"baseline": [], "candidate": []}
+    evidence = case.get("evidence")
+    if not isinstance(evidence, list):
+        return {"baseline": None, "candidate": None}
+    for round_ in evidence:
+        if not isinstance(round_, dict):
+            continue
+        samples = round_.get("samples")
+        if not isinstance(samples, dict):
+            continue
+        for side in values:
+            for sample in samples.get(side, ()) or ():
+                if not isinstance(sample, dict):
+                    continue
+                peak = sample.get("process_peak_rss_bytes")
+                if type(peak) is int and peak > 0:
+                    values[side].append(peak)
+    return {
+        side: statistics.median(samples) if samples else None
+        for side, samples in values.items()
+    }
+
+
+def _rss_mib(value: float | None) -> str:
+    return "—" if value is None else f"{value / 2**20:.2f}"
+
+
 def _result_row(case: dict, result: dict | None) -> list[object]:
     dimensions = f"N={case.get('rows', '—')}"
     if "history_rows" in case:
@@ -236,10 +264,13 @@ def _result_row(case: dict, result: dict | None) -> list[object]:
     if case.get("execution") == "sql":
         scope += " (SQL-backed)"
     prefix = [case["id"], dimensions, scope]
+    rss = _process_peak_rss_medians(case)
+    rss_cells = [_rss_mib(rss["baseline"]), _rss_mib(rss["candidate"])]
     if result is None:
         return [
             *prefix,
             *(["—"] * 7),
+            *rss_cells,
             "error",
         ]
     changes = (
@@ -254,6 +285,7 @@ def _result_row(case: dict, result: dict | None) -> list[object]:
         _milliseconds(result["head_p95"]),
         f"{throughput:,.0f}" if throughput is not None else "—",
         f"{change:+.2f}%" if change is not None else "—",
+        *rss_cells,
         changes,
         _paired_cell(result["round_intervals"]),
         result["verdict"],
@@ -419,6 +451,8 @@ def _result_tables(
         "P95 ms",
         "Rows/s",
         "Change",
+        "Base peak RSS MiB",
+        "Head peak RSS MiB",
         "Round min changes",
         "Paired median [CI]",
         "Result",
@@ -443,7 +477,8 @@ def _result_tables(
         "at ten pairs under the iid assumption. Intervals crossing +5% are "
         "inconclusive, not proof of equivalence. Round minima remain diagnostic.",
         "Existing suite-block comparisons and cross-library references "
-        "are informational.",
+        "are informational. Peak RSS columns report each worker process's "
+        "lifetime high-water mark.",
         "",
         table(header, rows),
     ]

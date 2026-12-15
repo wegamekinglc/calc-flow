@@ -43,6 +43,18 @@ def environment(scope: str = "all") -> dict:
     }
 
 
+def process_peak_rss_bytes() -> int:
+    """Return this worker process's peak resident set size in bytes."""
+    try:
+        import resource
+    except ImportError:
+        import psutil
+
+        return psutil.Process().memory_info().rss
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
 class WarmCase:
     """Own a continuous scenario across increments, with an untimed loop bridge."""
 
@@ -197,7 +209,13 @@ def dispatch(message: dict, active, root: Path):
                 raise ValueError("a benchmark is already active")
             return prepare_case(message["case"], root)
         case "sample":
-            return active.sample(), active
+            sample = active.sample()
+            if isinstance(sample, dict) and "correctness" in sample:
+                sample = {
+                    **sample,
+                    "process_peak_rss_bytes": process_peak_rss_bytes(),
+                }
+            return sample, active
         case "finish":
             return finish_case(active), None
         case _:
