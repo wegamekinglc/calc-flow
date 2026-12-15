@@ -46,6 +46,60 @@ fn job(owner: &JobMorselOwner) -> StreamJobContext {
     .with_morsel_owner(owner.clone())
 }
 
+fn wide_fixture(rows: i32, width: usize) -> (RollingKernelPlan, RecordBatch) {
+    let (plan, batch) = fixture(rows);
+    let keys = (0..width)
+        .map(|key| format!("k{key:03}"))
+        .collect::<Vec<_>>();
+    let mut columns = batch.columns().to_vec();
+    columns[1] = Arc::new(StringArray::from_iter_values(
+        keys.iter().cycle().take(batch.num_rows()),
+    ));
+    (plan, RecordBatch::try_new(batch.schema(), columns).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aligned_mean_lanes_write_in_output_order_without_copying_values() {
+    use super::super::mean::COPIED_MEAN_VALUES;
+
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 4, Arc::clone(&launches));
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut started = 0;
+    for (workers, width, rows) in [(2, 16, 262_144), (4, 64, 524_288), (4, 24, 524_304)] {
+        let (plan, batch) = wide_fixture(rows, width);
+        owner.set_worker_limit_for_test(workers);
+        let mut serial = RollingKernelState::default();
+        let mut managed = RollingKernelState::default();
+        let mut reference = plan
+            .prepare_slab_ordered_stream(&mut serial, &batch, "r", None)
+            .unwrap();
+        let expected = reference.take_columns();
+        reference.commit(&mut serial);
+        COPIED_MEAN_VALUES.set(0);
+        let mut update = plan
+            .prepare_managed_slab(&mut managed, &batch, &context)
+            .await
+            .unwrap();
+        started += u64::try_from(workers).unwrap();
+        assert_eq!(launches.load(Ordering::SeqCst), started);
+        assert_eq!(update.take_columns()[0].to_data(), expected[0].to_data());
+        update.commit(&mut managed);
+        assert_eq!(
+            managed.canonical_state_for_test(),
+            serial.canonical_state_for_test()
+        );
+        let copied = if width == 24 {
+            batch.num_rows() - width
+        } else {
+            0
+        };
+        assert_eq!(COPIED_MEAN_VALUES.get(), copied);
+    }
+    owner.close_and_drain().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
     let (plan, batch) = fixture(524_288);

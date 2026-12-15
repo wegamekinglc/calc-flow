@@ -30,6 +30,11 @@ use crate::{
     state::{EntityId, MeanLane, StateTable},
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static COPIED_MEAN_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const ROWS_PER_LANE: usize = 131_072;
 
 struct Schedule<'a> {
@@ -238,6 +243,8 @@ fn interleave(
     values.extend_from_slice(first.values());
     for start in (0..results[0].1.len()).step_by(stride) {
         for (_, lane) in results {
+            #[cfg(test)]
+            COPIED_MEAN_VALUES.set(COPIED_MEAN_VALUES.get() + stride);
             values.extend_from_slice(&lane.values()[start..start + stride]);
         }
     }
