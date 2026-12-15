@@ -248,7 +248,7 @@ impl OrderedMorsel for MeanTask {
                     error,
                 }));
             }
-        };
+        }
         progress.active_site = None;
         Ok((self.lane, self.output.into_local()))
     }
