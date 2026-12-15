@@ -24,3 +24,21 @@ cargo test --locked --offline -p calc-flow --features benchmark-internals \
   ordered_rolling_history_budget_failure_restores_records_for_retry \
   layout7_restore_matches_uninterrupted_bits_and_rejects_old_layouts
 ```
+
+## 分页恢复和会话
+
+bf3e7647 补齐两种清理场景。分页恢复有独立入口，在成功替换状态后清除旧证明。同步会话不消费证明，在接收有序数据后立即释放弱引用。以下四项单元测试和两项集成测试通过，修改文件通过 rustfmt，核心库通过 Clippy。
+
+```bash
+cargo test --locked --offline -p calc-flow --features benchmark-internals \
+  --test rolling_indicators --lib -- \
+  native_rolling_checkpoint_restores_pending_rows_at_the_next_watermark \
+  test_rolling_projection_with_explicit_watermarks_matches_runner \
+  test_ordered_watermark_keeps_latest_timestamp_open_until_later_push \
+  test_ordered_push_reuses_the_validated_timestamp_maximum \
+  test_finite_legacy_indicator_peak_budget_covers_candidate_and_output \
+  test_legacy_indicator_capture_requires_preparation_of_current_revision
+cargo clippy --locked --offline -p calc-flow --lib --profile test --features benchmark-internals -- -D warnings
+```
+
+这里只在 Linux 做定向回归，不能代替新提交的完整 CI 或覆盖率门禁。

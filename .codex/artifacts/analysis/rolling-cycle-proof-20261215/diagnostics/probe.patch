@@ -1,0 +1,31 @@
+--- a/crates/calc-flow/src/operator/rolling/kernel.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel.rs
+@@ -3265,9 +3265,16 @@
+     keep_cycle: bool,
+     cycle: Option<&VerifiedCycle>,
+ ) -> Option<(Vec<&'a str>, EntityRows, Vec<usize>)> {
+-    let period = cycle
++    // Isolate the cost of the second scan within one diagnostic extension.
++    let verified = cycle
+         .and_then(|proof| proof.period_for(entities))
+-        .or_else(|| repeated_utf8_period(entities))?;
++        .expect("expected a verified cycle on this exact input");
++    let period = match std::env::var("ROLLING_CHECK").as_deref() {
++        Ok("base") => repeated_utf8_period(entities).expect("failed to recheck cycle"),
++        Ok("candidate") => verified,
++        _ => panic!("unknown diagnostic arm"),
++    };
++    assert_eq!(period, verified);
+     let (keys, mut rows, cycle) =
+         dense_entity_ids((0..period).map(|row| entities.value(row)), period);
+     if keys.len() != period {
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab.rs
+@@ -638,6 +638,7 @@
+         observer: Option<&RollingMetricsRecorder>,
+         cycle: Option<&super::VerifiedCycle>,
+     ) -> Result<(EntityRouting, u64)> {
++        let _route = observer.map(|recorder| recorder.stage(RollingStage::EntityResolution));
+         let started = Instant::now();
+         let residents = state.slab.as_ref().map_or(0, StateTable::entity_count);
+         let routing = if input.num_rows() > 1
