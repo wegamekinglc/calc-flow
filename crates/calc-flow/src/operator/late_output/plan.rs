@@ -145,7 +145,7 @@ impl<'a> LateOutputPlan<'a> {
             let bytes = self.prepare_row(&self.rows[index])?;
             if index == 0 {
                 // Validate Arrow construction once; every later row has the same schema.
-                let diagnostics = self.diagnostic_arrays()?;
+                let diagnostics = self.diagnostic_arrays();
                 self.record(&self.rows[0], &diagnostics)?;
             }
             self.rows[index].bytes = bytes;
@@ -225,18 +225,18 @@ impl<'a> LateOutputPlan<'a> {
         end
     }
 
-    fn diagnostic_arrays(&self) -> Result<DiagnosticArrays> {
+    fn diagnostic_arrays(&self) -> DiagnosticArrays {
         let string = |value: &str| Arc::new(StringArray::from(vec![value])) as ArrayRef;
         let int = |value: i64| Arc::new(Int64Array::from(vec![value])) as ArrayRef;
         let uint = |value: u64| Arc::new(UInt64Array::from(vec![value])) as ArrayRef;
-        Ok(DiagnosticArrays {
+        DiagnosticArrays {
             node: string(self.node),
             input_port: string(DIAGNOSTIC_INPUT_PORT),
             watermark: int(self.watermark),
             reason: string(DIAGNOSTIC_REASON),
             source: string(self.input.metadata().source()),
             sequence: uint(self.input.metadata().sequence()),
-        })
+        }
     }
 
     fn record(&self, row: &LateRow, diagnostics: &DiagnosticArrays) -> Result<RecordBatch> {
@@ -268,7 +268,7 @@ impl<'a> LateOutputPlan<'a> {
 impl PreparedLateOutput<'_> {
     pub(crate) async fn emit(self, output: &mut dyn StreamCollector) -> Result<u64> {
         let Self(plan, next) = self;
-        let diagnostics = plan.diagnostic_arrays()?;
+        let diagnostics = plan.diagnostic_arrays();
         let mut start = 0;
         let mut sequence = plan.first_sequence;
         while start < plan.rows.len() {
