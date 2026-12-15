@@ -241,6 +241,48 @@ fn interleave(
 ) -> Float64Array {
     let stride = first.len() / results.len();
     values.extend_from_slice(first.values());
+    match stride {
+        1 => append_ticks::<1>(&mut values, results),
+        2 => append_ticks::<2>(&mut values, results),
+        4 => append_ticks::<4>(&mut values, results),
+        8 => append_ticks::<8>(&mut values, results),
+        16 => append_ticks::<16>(&mut values, results),
+        32 => append_ticks::<32>(&mut values, results),
+        64 => append_ticks::<64>(&mut values, results),
+        _ => append_lanes(&mut values, results, stride),
+    }
+    let nulls = interleave_validity(first, results, stride, values.len());
+    Float64Array::new(values.into(), nulls)
+}
+
+// Split each lane into complete ticks once. The fixed-size arrays give extend
+// the exact remaining length without reserving and appending each lane slice.
+fn append_ticks<const STRIDE: usize>(values: &mut Vec<f64>, results: &[(MeanLane, Float64Array)]) {
+    use std::iter::zip;
+
+    let len = results[0].1.len();
+    assert!(len.is_multiple_of(STRIDE));
+    let ticks = |i: usize| {
+        let lane = results[i].1.values();
+        assert_eq!(lane.len(), len);
+        lane.as_chunks::<STRIDE>().0
+    };
+    let left = zip(ticks(0), ticks(1));
+    match results.len() {
+        2 => values.extend(left.flat_map(|(&a, &b)| [a, b]).flatten()),
+        4 => {
+            let right = zip(ticks(2), ticks(3));
+            values.extend(
+                zip(left, right)
+                    .flat_map(|((&a, &b), (&c, &d))| [a, b, c, d])
+                    .flatten(),
+            );
+        }
+        _ => unreachable!("mean dispatch uses two or four lanes"),
+    }
+}
+
+fn append_lanes(values: &mut Vec<f64>, results: &[(MeanLane, Float64Array)], stride: usize) {
     for start in (0..results[0].1.len()).step_by(stride) {
         for (_, lane) in results {
             #[cfg(test)]
@@ -248,8 +290,6 @@ fn interleave(
             values.extend_from_slice(&lane.values()[start..start + stride]);
         }
     }
-    let nulls = interleave_validity(first, results, stride, values.len());
-    Float64Array::new(values.into(), nulls)
 }
 
 // Copy complete ticks through the last null in any lane. A cold start can
