@@ -8,6 +8,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -414,6 +415,56 @@ def test_stream_rejects_invalid_batches_by_logical_source(
 
     asyncio.run(run())
     assert feed.closed == 1
+
+
+def test_stream_rejects_unconsumed_explicit_input_before_opening_feeds() -> None:
+    events = cf.table_input("events", schema=pa.schema([("value", pa.int64())]))
+    unused = cf.table_input("unused", schema=pa.schema([("value", pa.int64())]))
+    program = cf.Program(
+        "unused-input",
+        engine="streaming",
+        inputs=[events, unused],
+        outputs=[("out", events)],
+    )
+    feeds = {
+        "events": _Feed([pa.table({"value": [1]})]),
+        "unused": _Feed([]),
+    }
+
+    async def run() -> None:
+        with pytest.raises(
+            cf.CompileError,
+            match=r"stream\.inputs\.unused: invalid_literal: unconsumed explicit input",
+        ):
+            async with program.stream(feeds):
+                pass
+
+    asyncio.run(run())
+    assert all(feed.opened == 0 for feed in feeds.values())
+
+
+def test_stream_rejects_unused_static_parameter_as_compile_error() -> None:
+    events = cf.table_input("events", schema=pa.schema([("value", pa.int64())]))
+    weights = cf.parameter(
+        "weights", kind="array", backend="numpy", dtype="float64", shape=(2, 1)
+    )
+    program = cf.Program(
+        "unused-static",
+        engine="streaming",
+        inputs=[events, weights],
+        outputs=[("out", events)],
+    )
+    feed = _Feed([pa.table({"value": [1]})])
+
+    async def run() -> None:
+        with pytest.raises(cf.CompileError, match=r"static_inputs\.weights"):
+            async with program.stream(
+                {"events": feed, "weights": np.ones((2, 1), dtype=np.float64)}
+            ):
+                pass
+
+    asyncio.run(run())
+    assert feed.opened == 0
 
 
 def test_stream_named_branches_consume_source_once_and_capture_mapping() -> None:
