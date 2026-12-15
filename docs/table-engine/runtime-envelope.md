@@ -1099,9 +1099,15 @@ transaction metadata. After scratch admission the operator reserves the
 final value buffer and each lane's value buffer and validity bitmap before
 dispatch. Each lane processes subsequent cycles in arrival order on private
 copies of its keys' pages. It clears validity bits for missing means and
-records the last null position. The operator interleaves values in input
-order, copies validity through the last cycle containing any null and marks
-the remaining rows valid in bulk.
+records the last null position.
+
+The operator interleaves the private buffers in input order. When each lane
+handles 1, 2, 4, 8, 16, 32 or 64 keys per cycle, the operator initializes
+the reserved output before dispatch. Once all lanes succeed, it copies
+fixed-size slices from the private buffers into each complete cycle.
+Other widths use a separate append for each lane in each cycle.
+Both paths copy validity through the last cycle containing any null and
+mark the remaining rows valid in bulk.
 
 A lane reads Float64 values directly when its input slice has no nulls.
 Nullable input keeps the Arrow validity check. Both paths apply the same

@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-15 — Merge complete cycles of
+  [parallel rolling means](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
+  from private worker buffers in one pass for common lane widths.
+  See the [paired measurements](.codex/artifacts/analysis/rolling-mean-merge-20261215/README.md).
+
 - 2026-12-15 — Skip redundant counter updates when
   [rolling mean workers](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   replace finite samples between rebuilds.
