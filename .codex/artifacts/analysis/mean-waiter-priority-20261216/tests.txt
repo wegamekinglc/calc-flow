@@ -1,0 +1,36 @@
+running 31 tests
+test runtime::streaming::morsel_pool::tests::async_ticket_join_does_not_block_the_caller ... ok
+test runtime::streaming::morsel_pool::tests::async_admission_waits_for_capacity_without_blocking ... ok
+test runtime::streaming::morsel_pool::tests::admission_accounting_uses_checked_arithmetic ... ok
+test runtime::streaming::morsel_pool::tests::abandoned_running_ticket_is_settled_and_refunded_by_teardown ... ok
+test runtime::streaming::morsel_pool::tests::individual_row_and_byte_bounds_are_rejected_before_queueing ... ok
+test runtime::streaming::morsel_pool::tests::closed_pool_rejects_inline_execution ... ok
+test runtime::streaming::morsel_pool::tests::nested_ticket_join_is_rejected_without_waiting ... ok
+test runtime::streaming::morsel_pool::tests::nested_large_execute_is_rejected_without_waiting ... ok
+test runtime::streaming::morsel_pool::tests::direct_cancellation_wakes_blocked_admission ... ok
+test runtime::streaming::morsel_pool::tests::panic_becomes_task_failure_cancels_siblings_and_refunds_reservations ... ok
+test runtime::streaming::morsel_pool::tests::ordinary_failure_cancels_siblings_and_refunds_reservations ... ok
+test runtime::streaming::morsel_pool::tests::queued_cancellation_contains_input_destructor_panics ... ok
+test runtime::streaming::morsel_pool::tests::nested_execution_is_rejected_across_pools ... ok
+test runtime::streaming::morsel_pool::tests::pool_cancellation_signals_running_lease_and_teardown_joins ... ok
+test runtime::streaming::morsel_pool::tests::queued_ticket_cancellation_settles_without_running_work ... ok
+test runtime::streaming::morsel_pool::tests::returning_worker_gives_a_waiter_one_chance_then_takes_the_head ... ok
+test runtime::streaming::morsel_pool::tests::returning_worker_rechecks_cancellation_after_yielding ... ok
+test runtime::streaming::morsel_pool::tests::settled_ticket_can_join_after_pool_drop ... ok
+test runtime::streaming::morsel_pool::tests::small_execute_runs_inline_without_pool_admission ... ok
+test runtime::streaming::morsel_pool::tests::workers_claim_immediately_without_a_spare_waiter ... ok
+test runtime::streaming::morsel_pool::tests::byte_admission_waits_for_capacity ... ok
+test runtime::streaming::morsel_pool::tests::count_admission_waits_for_capacity ... ok
+test runtime::streaming::morsel_pool::tests::row_admission_waits_for_capacity ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::dropping_pending_mean_restores_the_first_tick_and_drains_workers ... ok
+test runtime::streaming::morsel_pool::tests::cancellation_synchronizes_with_admission_entering_its_wait ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::mean_validity_follows_the_last_null_across_unequal_lanes ... ok
+test runtime::streaming::runner::entity_work_tests::lifecycle_tests::checkpoint_tests::native_rolling_checkpoint_restores_pending_rows_at_the_next_watermark ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::insufficient_mean_scratch_keeps_serial_state_and_output ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::busy_owner_and_checkpoint_free_jobs_keep_mean_serial ... ok
+test runtime::streaming::runner::entity_work_tests::checkpointed_single_mean_dispatches_at_the_finalized_batch_boundary ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 3593 filtered out; finished in 2.97s
+
+2026-12-16T00:21:19+08:00
