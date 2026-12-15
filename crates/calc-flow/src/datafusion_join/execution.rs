@@ -12,7 +12,7 @@ use datafusion::{
             },
         },
         compute::{concat_batches, take},
-        datatypes::{DataType, SchemaRef, TimeUnit},
+        datatypes::{DataType, Schema, SchemaRef, TimeUnit},
         error::ArrowError,
         record_batch::RecordBatch,
     },
@@ -120,11 +120,49 @@ fn arrow(error: ArrowError) -> DataFusionError {
     DataFusionError::ArrowError(Box::new(error), None)
 }
 
-fn concat(input: &NativeInput) -> DataFusionResult<RecordBatch> {
-    if input.batches.len() == 1 {
-        return Ok(input.batches[0].clone());
+fn project_columns(
+    input: &NativeInput,
+    columns: &[usize],
+) -> DataFusionResult<(RecordBatch, Vec<usize>)> {
+    let mut selected = Vec::new();
+    let mut indices = Vec::with_capacity(columns.len());
+    for &column in columns {
+        let index = match selected.iter().position(|existing| *existing == column) {
+            Some(index) => index,
+            None => {
+                selected.push(column);
+                selected.len() - 1
+            }
+        };
+        indices.push(index);
     }
-    concat_batches(&input.schema, input.batches.iter()).map_err(arrow)
+    let schema = Arc::new(Schema::new_with_metadata(
+        selected
+            .iter()
+            .map(|&index| input.schema.field(index).clone())
+            .collect::<Vec<_>>(),
+        input.schema.metadata().clone(),
+    ));
+    let batches = input
+        .batches
+        .iter()
+        .map(|batch| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                selected
+                    .iter()
+                    .map(|&index| batch.column(index).clone())
+                    .collect(),
+            )
+            .map_err(arrow)
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let projected = match batches.as_slice() {
+        [] => RecordBatch::new_empty(schema),
+        [single] => single.clone(),
+        _ => concat_batches(&schema, &batches).map_err(arrow)?,
+    };
+    Ok((projected, indices))
 }
 
 #[derive(Clone, Debug)]
@@ -221,24 +259,31 @@ fn asof_entries<'a>(latest: &'a mut AsofMap, key: &str) -> &'a mut AsofEntries {
 
 fn asof_right_inputs<'a>(
     right: &'a RecordBatch,
-    spec: &AsofSpec,
+    key: usize,
+    time: usize,
+    sequence: usize,
 ) -> DataFusionResult<(&'a StringArray, Timestamps, &'a UInt64Array)> {
     let right_keys = right
-        .column(spec.right_key)
+        .column(key)
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or_else(|| DataFusionError::Internal("native ASOF key must be Utf8".into()))?;
-    let right_times = timestamps(right.column(spec.right_time))?;
+    let right_times = timestamps(right.column(time))?;
     let right_sequences = right
-        .column(spec.right_sequence)
+        .column(sequence)
         .as_any()
         .downcast_ref::<UInt64Array>()
         .ok_or_else(|| DataFusionError::Internal("native ASOF sequence must be UInt64".into()))?;
     Ok((right_keys, right_times, right_sequences))
 }
 
-fn build_asof_latest(right: &RecordBatch, spec: &AsofSpec) -> DataFusionResult<AsofMap> {
-    let (right_keys, right_times, right_sequences) = asof_right_inputs(right, spec)?;
+fn build_asof_latest(
+    right: &RecordBatch,
+    key: usize,
+    time: usize,
+    sequence: usize,
+) -> DataFusionResult<AsofMap> {
+    let (right_keys, right_times, right_sequences) = asof_right_inputs(right, key, time, sequence)?;
     let mut latest = AsofMap::with_hasher(RandomState::new());
     for row in 0..right_times.len() {
         if right_keys.is_null(row) {
@@ -265,16 +310,28 @@ fn build_asof_latest(right: &RecordBatch, spec: &AsofSpec) -> DataFusionResult<A
 
 impl AsofState {
     fn new(spec: &AsofSpec, schema: SchemaRef, batch_size: usize) -> DataFusionResult<Self> {
-        let left = concat(&spec.left)?;
-        let right = concat(&spec.right)?;
-        let latest = build_asof_latest(&right, spec)?;
+        let (left, left_columns) = project_columns(
+            &spec.left,
+            &[spec.left_key, spec.left_time, spec.left_output],
+        )?;
+        let (right, right_columns) = project_columns(
+            &spec.right,
+            &[
+                spec.right_key,
+                spec.right_time,
+                spec.right_sequence,
+                spec.right_output,
+            ],
+        )?;
+        let latest =
+            build_asof_latest(&right, right_columns[0], right_columns[1], right_columns[2])?;
         let left_keys = left
-            .column(spec.left_key)
+            .column(left_columns[0])
             .as_any()
             .downcast_ref::<StringArray>()
             .ok_or_else(|| DataFusionError::Internal("native ASOF key must be Utf8".into()))?
             .clone();
-        let left_times = timestamps(left.column(spec.left_time))?;
+        let left_times = timestamps(left.column(left_columns[1]))?;
         Ok(Self {
             schema,
             left,
@@ -282,8 +339,8 @@ impl AsofState {
             left_keys,
             left_times,
             latest,
-            left_output: spec.left_output,
-            right_output: spec.right_output,
+            left_output: left_columns[2],
+            right_output: right_columns[3],
             position: 0,
             batch_size,
         })
@@ -400,21 +457,24 @@ type BandRightInputs<'a> = (
 
 fn band_right_inputs<'a>(
     right: &'a RecordBatch,
-    spec: &BandSpec,
+    key: usize,
+    time: usize,
+    sequence: usize,
+    price: usize,
 ) -> DataFusionResult<BandRightInputs<'a>> {
     let right_keys = right
-        .column(spec.right_key)
+        .column(key)
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or_else(|| DataFusionError::Internal("native band key must be Utf8".into()))?;
-    let right_times = timestamps(right.column(spec.right_time))?;
+    let right_times = timestamps(right.column(time))?;
     let right_sequences = right
-        .column(spec.right_sequence)
+        .column(sequence)
         .as_any()
         .downcast_ref::<UInt64Array>()
         .ok_or_else(|| DataFusionError::Internal("native band sequence must be UInt64".into()))?;
     let right_prices = right
-        .column(spec.right_price)
+        .column(price)
         .as_any()
         .downcast_ref::<Float64Array>()
         .ok_or_else(|| DataFusionError::Internal("native band price must be Float64".into()))?;
@@ -429,8 +489,16 @@ fn band_entry(time: i64, row: usize, sequences: &UInt64Array, prices: &Float64Ar
     }
 }
 
-fn build_bands(right: &RecordBatch, spec: &BandSpec) -> DataFusionResult<BandMap> {
-    let (right_keys, right_times, right_sequences, right_prices) = band_right_inputs(right, spec)?;
+fn build_bands(
+    right: &RecordBatch,
+    spec: &BandSpec,
+    key: usize,
+    time: usize,
+    sequence: usize,
+    price: usize,
+) -> DataFusionResult<BandMap> {
+    let (right_keys, right_times, right_sequences, right_prices) =
+        band_right_inputs(right, key, time, sequence, price)?;
     let mut groups = BandGroups::default();
     for row in 0..right_times.len() {
         if right_keys.is_null(row) {
@@ -539,22 +607,24 @@ fn band_time_bounds(left: &RecordBatch, left_time: usize) -> DataFusionResult<(i
 
 fn band_left_arrays(
     left: &RecordBatch,
-    spec: &BandSpec,
+    key: usize,
+    sequence: usize,
+    price: usize,
 ) -> DataFusionResult<(StringArray, UInt64Array, Float64Array)> {
     let left_keys = left
-        .column(spec.left_key)
+        .column(key)
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or_else(|| DataFusionError::Internal("native band key must be Utf8".into()))?
         .clone();
     let left_sequences = left
-        .column(spec.left_sequence)
+        .column(sequence)
         .as_any()
         .downcast_ref::<UInt64Array>()
         .ok_or_else(|| DataFusionError::Internal("native band sequence must be UInt64".into()))?
         .clone();
     let left_prices = left
-        .column(spec.left_price)
+        .column(price)
         .as_any()
         .downcast_ref::<Float64Array>()
         .ok_or_else(|| DataFusionError::Internal("native band price must be Float64".into()))?
@@ -562,10 +632,16 @@ fn band_left_arrays(
     Ok((left_keys, left_sequences, left_prices))
 }
 
-fn band_left_inputs(left: &RecordBatch, spec: &BandSpec) -> DataFusionResult<BandLeftInputs> {
-    let (left_keys, left_sequences, left_prices) = band_left_arrays(left, spec)?;
-    let left_times = timestamps(left.column(spec.left_time))?;
-    let time_bounds = band_time_bounds(left, spec.left_time)?;
+fn band_left_inputs(
+    left: &RecordBatch,
+    key: usize,
+    time: usize,
+    sequence: usize,
+    price: usize,
+) -> DataFusionResult<BandLeftInputs> {
+    let (left_keys, left_sequences, left_prices) = band_left_arrays(left, key, sequence, price)?;
+    let left_times = timestamps(left.column(time))?;
+    let time_bounds = band_time_bounds(left, time)?;
     Ok((
         left_keys,
         left_times,
@@ -577,11 +653,39 @@ fn band_left_inputs(left: &RecordBatch, spec: &BandSpec) -> DataFusionResult<Ban
 
 impl BandPrepared {
     fn new(spec: &BandSpec) -> DataFusionResult<Self> {
-        let left = concat(&spec.left)?;
-        let right = concat(&spec.right)?;
-        let bands = Arc::new(build_bands(&right, spec)?);
-        let (left_keys, left_times, left_sequences, left_prices, time_bounds) =
-            band_left_inputs(&left, spec)?;
+        let (left, left_columns) = project_columns(
+            &spec.left,
+            &[
+                spec.left_key,
+                spec.left_time,
+                spec.left_sequence,
+                spec.left_price,
+            ],
+        )?;
+        let (right, right_columns) = project_columns(
+            &spec.right,
+            &[
+                spec.right_key,
+                spec.right_time,
+                spec.right_sequence,
+                spec.right_price,
+            ],
+        )?;
+        let bands = Arc::new(build_bands(
+            &right,
+            spec,
+            right_columns[0],
+            right_columns[1],
+            right_columns[2],
+            right_columns[3],
+        )?);
+        let (left_keys, left_times, left_sequences, left_prices, time_bounds) = band_left_inputs(
+            &left,
+            left_columns[0],
+            left_columns[1],
+            left_columns[2],
+            left_columns[3],
+        )?;
         Ok(Self {
             bands,
             left_keys,
