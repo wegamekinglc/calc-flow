@@ -747,13 +747,30 @@ mod tests {
     use pyo3::{
         IntoPyObject,
         exceptions::{PyTypeError, PyValueError},
-        types::{PyDict, PyList, PySlice, PyTuple},
+        types::{PyDict, PyList, PyModule, PySlice, PyTuple},
     };
 
     use super::*;
 
     thread_local! {
         pub(super) static CLONE_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn install_python_package(py: Python<'_>) {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../python")
+            .canonicalize()
+            .unwrap();
+        let sys = py.import("sys").unwrap();
+        sys.getattr("path")
+            .unwrap()
+            .call_method1("insert", (0, source.to_str().unwrap()))
+            .unwrap();
+        let native = PyModule::new(py, "calc_flow._native").unwrap();
+        crate::calc_flow_python(&native).unwrap();
+        sys.getattr("modules")
+            .unwrap()
+            .set_item("calc_flow._native", native)
+            .unwrap();
     }
 
     #[test]
@@ -909,6 +926,7 @@ mod tests {
     fn replace_array_preserves_full_metadata_without_python_serialization() {
         Python::initialize();
         Python::attach(|py| {
+            install_python_package(py);
             let metadata = calc_flow::BatchMetadata::new(
                 "source",
                 7,
