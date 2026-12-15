@@ -127,12 +127,11 @@ fn project_columns(
     let mut selected = Vec::new();
     let mut indices = Vec::with_capacity(columns.len());
     for &column in columns {
-        let index = match selected.iter().position(|existing| *existing == column) {
-            Some(index) => index,
-            None => {
-                selected.push(column);
-                selected.len() - 1
-            }
+        let index = if let Some(index) = selected.iter().position(|existing| *existing == column) {
+            index
+        } else {
+            selected.push(column);
+            selected.len() - 1
         };
         indices.push(index);
     }
@@ -257,12 +256,12 @@ fn asof_entries<'a>(latest: &'a mut AsofMap, key: &str) -> &'a mut AsofEntries {
     latest.entry_ref(key).or_default()
 }
 
-fn asof_right_inputs<'a>(
-    right: &'a RecordBatch,
+fn asof_right_inputs(
+    right: &RecordBatch,
     key: usize,
     time: usize,
     sequence: usize,
-) -> DataFusionResult<(&'a StringArray, Timestamps, &'a UInt64Array)> {
+) -> DataFusionResult<(&StringArray, Timestamps, &UInt64Array)> {
     let right_keys = right
         .column(key)
         .as_any()
@@ -455,13 +454,13 @@ type BandRightInputs<'a> = (
     &'a Float64Array,
 );
 
-fn band_right_inputs<'a>(
-    right: &'a RecordBatch,
+fn band_right_inputs(
+    right: &RecordBatch,
     key: usize,
     time: usize,
     sequence: usize,
     price: usize,
-) -> DataFusionResult<BandRightInputs<'a>> {
+) -> DataFusionResult<BandRightInputs<'_>> {
     let right_keys = right
         .column(key)
         .as_any()

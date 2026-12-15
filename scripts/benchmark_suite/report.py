@@ -224,24 +224,30 @@ def _milliseconds(value: float | None) -> str:
     return "—" if value is None else f"{value * 1000:.6f}"
 
 
+def _peak_rss_samples(samples: object) -> list[int]:
+    if not isinstance(samples, list):
+        return []
+    peaks = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        peak = sample.get("process_peak_rss_bytes")
+        if type(peak) is int and peak > 0:
+            peaks.append(peak)
+    return peaks
+
+
 def _process_peak_rss_medians(case: dict) -> dict[str, float | None]:
-    values: dict[str, list[int]] = {"baseline": [], "candidate": []}
     evidence = case.get("evidence")
     if not isinstance(evidence, list):
         return {"baseline": None, "candidate": None}
+    values: dict[str, list[int]] = {"baseline": [], "candidate": []}
     for round_ in evidence:
-        if not isinstance(round_, dict):
-            continue
-        samples = round_.get("samples")
+        samples = round_.get("samples") if isinstance(round_, dict) else None
         if not isinstance(samples, dict):
             continue
         for side in values:
-            for sample in samples.get(side, ()) or ():
-                if not isinstance(sample, dict):
-                    continue
-                peak = sample.get("process_peak_rss_bytes")
-                if type(peak) is int and peak > 0:
-                    values[side].append(peak)
+            values[side].extend(_peak_rss_samples(samples.get(side)))
     return {
         side: statistics.median(samples) if samples else None
         for side, samples in values.items()
