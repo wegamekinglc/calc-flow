@@ -326,3 +326,51 @@ fn interleave_validity(
     valid.append_n(rows - valid.len(), true);
     Some(NullBuffer::new(valid.finish()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Float64Array, StateTable, interleave};
+    use crate::state::EntityKey;
+
+    #[test]
+    fn mean_merge_keeps_the_reserved_allocation_and_every_row() {
+        for lanes in [2, 4] {
+            for stride in [1, 2, 3, 4, 8, 16, 32, 64] {
+                let width: usize = lanes * stride;
+                let mut table = StateTable::with_checkpointing(true);
+                table.add_numeric_rows_column("mean", 1);
+                table.begin().unwrap();
+                let order = (0..width)
+                    .map(|key| {
+                        table
+                            .resolve_or_append(EntityKey::new(key.to_le_bytes().to_vec()))
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                table.commit().unwrap();
+                // With a one-row window the input itself is the output oracle.
+                let rows = width * 5;
+                let input = Float64Array::from_iter_values(
+                    (1..=u32::try_from(rows).unwrap()).map(f64::from),
+                );
+                table.begin().unwrap();
+                let (first, work) = table
+                    .split_mean_cycle(&order, &input, false, 1, lanes)
+                    .unwrap();
+                let parts = work
+                    .into_iter()
+                    .map(|mut lane| {
+                        let array = lane.evaluate(|_| Ok(())).unwrap();
+                        (lane, array)
+                    })
+                    .collect::<Vec<_>>();
+                let output = Vec::with_capacity(rows);
+                let reserved = output.as_ptr();
+                let merged = interleave(&first, &parts, output);
+                assert_eq!(merged.values().as_ptr(), reserved);
+                assert_eq!(merged, input, "lanes={lanes} stride={stride}");
+                table.rollback().unwrap();
+            }
+        }
+    }
+}
