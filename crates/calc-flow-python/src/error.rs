@@ -333,27 +333,7 @@ mod tests {
         };
         Python::initialize();
         Python::attach(|py| {
-            let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../python")
-                .canonicalize()
-                .unwrap();
-            let sys = py.import("sys").unwrap();
-            sys.getattr("path")
-                .unwrap()
-                .call_method1("insert", (0, source.to_str().unwrap()))
-                .unwrap();
-            let native = PyModule::new(py, "calc_flow._native").unwrap();
-            crate::calc_flow_python(&native).unwrap();
-            sys.getattr("modules")
-                .unwrap()
-                .set_item("calc_flow._native", native)
-                .unwrap();
-            let projection = py.import("calc_flow.symbolic.query_analysis").unwrap();
-            let loaded: String = projection.getattr("__file__").unwrap().extract().unwrap();
-            assert_eq!(
-                std::fs::canonicalize(loaded).unwrap(),
-                source.join("calc_flow/symbolic/query_analysis.py")
-            );
+            crate::tests::load_source_module(py, "calc_flow.symbolic.query_analysis");
             let translated = to_py_err(error);
             assert!(
                 translated.is_instance_of::<CompileError>(py),

@@ -906,6 +906,7 @@ mod tests {
     fn replace_array_preserves_full_metadata_without_python_serialization() {
         Python::initialize();
         Python::attach(|py| {
+            crate::tests::load_source_module(py, "calc_flow.array");
             let metadata = calc_flow::BatchMetadata::new(
                 "source",
                 7,
