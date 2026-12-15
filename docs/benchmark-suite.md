@@ -670,6 +670,12 @@ must match. The report retains both sides under `oracle_source_sha256` and
 `oracle_<module>_sha256`. A null baseline for `datafusion_oracles` records
 the file's verified absence from that checkout.
 
+For an older baseline, a reviewed node can receive `new-coverage` only if
+the sealed Git tree lacks its test file. Both baseline blocks must be
+populated, and both candidate blocks must agree on identity and match the
+reviewed candidate sources. Missing observations alone cannot establish
+that a benchmark is new.
+
 The shared recorder checks stream operator row counts before fingerprinting
 them. Both joins read two inputs, window aggregation emits one row per
 `window_ticks` input rows, and the other scenarios preserve row counts.

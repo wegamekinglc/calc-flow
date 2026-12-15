@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from scripts.benchmark_suite.pytest_sources import (
     SYMBOLIC_SUPPORT_SHA256,
 )
 from scripts.benchmark_suite.report import comparison, validate_shards
-from scripts.toolkit import sha256_file
+from scripts.toolkit import FULL_SHA, git_output, sha256_file
 
 _SOURCE_CHANGE = "benchmark benchmark_source_sha256 changed; no timing classification"
 # Commit 83088c5d removed an obsolete profile label from an untimed plan assertion.
@@ -74,11 +75,13 @@ def _reviewed_pytest_source(family: str, name: str, blocks: dict) -> dict:
     return {}
 
 
+def _reviewed_hashes(hashes: dict, index: int) -> dict:
+    return {f"benchmark_{key}_sha256": pair[index] for key, pair in hashes.items()}
+
+
 def _matches_reviewed_blocks(name: str, blocks: dict, hashes: dict) -> bool:
     for index, side in enumerate(("baseline", "candidate")):
-        expected = {
-            f"benchmark_{key}_sha256": pair[index] for key, pair in hashes.items()
-        }
+        expected = _reviewed_hashes(hashes, index)
         for block in blocks[side]:
             if not _matches_reviewed_source(block[name]["metadata"], expected):
                 return False
@@ -184,13 +187,43 @@ async def _setup(releases: dict, output: Path) -> dict:
     return sites
 
 
-def combine_blocks(shard: dict, blocks: dict) -> list[dict]:
+def _baseline_pytest_files(source: Path, revision: str) -> frozenset[str]:
+    """Read the reviewed paths from the sealed commit, independent of collection."""
+    if not FULL_SHA.fullmatch(revision):
+        raise ValueError("expected a full baseline commit SHA")
+    files = git_output(
+        source, "ls-tree", "--name-only", f"{revision}^{{commit}}", "--", *ORACLE_HASHES
+    )
+    return frozenset(files.splitlines())
+
+
+def _absent_pytest_files(
+    blocks: dict, baseline_files: frozenset[str] | None
+) -> frozenset[str]:
+    """Two collections can omit the same node. Require independent source evidence."""
+    if not baseline_files:
+        return frozenset()
+    absent = frozenset(ORACLE_HASHES) - baseline_files
+    measured = {
+        name.partition("::")[0] for block in blocks["baseline"] for name in block
+    }
+    if absent & measured:
+        raise ValueError("baseline inventory contradicts the sealed source tree")
+    if any(len(pair) != 2 or not all(pair) for pair in blocks.values()):
+        return frozenset()
+    return absent
+
+
+def combine_blocks(
+    shard: dict, blocks: dict, *, baseline_files: frozenset[str] | None = None
+) -> list[dict]:
+    absent = _absent_pytest_files(blocks, baseline_files)
     available = [block for values in blocks.values() for block in values]
     names = sorted({name for block in available for name in block})
     result = []
     for name in names:
         descriptor = _latest_descriptor(name, available)
-        result.append(_block_row(shard, name, descriptor, blocks))
+        result.append(_block_row(shard, name, descriptor, blocks, absent))
     if not result:
         raise ValueError("legacy suite produced no cases")
     return result
@@ -200,21 +233,39 @@ def _latest_descriptor(name: str, available: list[dict]) -> dict:
     return next(block[name] for block in reversed(available) if name in block)
 
 
-def _is_new_coverage(family: str, name: str, blocks: dict) -> bool:
+def _is_new_coverage(
+    family: str, name: str, blocks: dict, absent: frozenset[str]
+) -> bool:
     """A benchmark the candidate added has no baseline to pair against."""
 
-    # The release inventory already declares these scale-qualified pytest nodes.
-    # Even two populated blocks can both omit a required case.
-    if name in ORACLE_CASES.get(family, ()):
+    if any(name in block for block in blocks["baseline"]) or not all(
+        name in block for block in blocks["candidate"]
+    ):
         return False
-    candidate_blocks = blocks["candidate"]
-    baseline_blocks = blocks["baseline"]
-    return all(name in block for block in candidate_blocks) and not any(
-        name in block for block in baseline_blocks
+    if name not in ORACLE_CASES.get(family, ()):
+        return True
+    path = name.partition("::")[0]
+    return path in absent and _verified_pytest_addition(name, path, blocks)
+
+
+def _verified_pytest_addition(name: str, path: str, blocks: dict) -> bool:
+    rows = [block[name] for block in blocks["candidate"]]
+    metadata = [row["metadata"] for row in rows]
+    expected = _reviewed_hashes(ORACLE_HASHES[path], 1)
+    return (
+        _descriptor_problem(rows) is None
+        and _fingerprint_problem(metadata) is None
+        and all(_matches_reviewed_source(item, expected) for item in metadata)
     )
 
 
-def _block_row(shard: dict, name: str, descriptor: dict, blocks: dict) -> dict:
+def _block_row(
+    shard: dict,
+    name: str,
+    descriptor: dict,
+    blocks: dict,
+    absent: frozenset[str],
+) -> dict:
     row = {
         "id": f"{shard['id']}/{name}",
         "family": shard["family"],
@@ -224,7 +275,7 @@ def _block_row(shard: dict, name: str, descriptor: dict, blocks: dict) -> dict:
         "scope": descriptor["scope"],
         "metadata": descriptor["metadata"],
     }
-    if _is_new_coverage(shard["family"], name, blocks):
+    if _is_new_coverage(shard["family"], name, blocks, absent):
         candidate = [block[name]["samples"] for block in blocks["candidate"]]
         return {
             **row,
@@ -440,7 +491,10 @@ async def measure_legacy(
             json.dumps(blocks, indent=2) + "\n", encoding="utf-8"
         )
     try:
-        report["cases"] = combine_blocks(shard, blocks)
+        baseline_files = await asyncio.to_thread(
+            _baseline_pytest_files, roots["baseline"], releases["baseline"]["git_sha"]
+        )
+        report["cases"] = combine_blocks(shard, blocks, baseline_files=baseline_files)
     except ValueError as error:
         report["errors"].append(str(error))
     report["expected_case_ids"] = [case["id"] for case in report["cases"]]

@@ -5,7 +5,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.benchmark_suite.legacy import _pytest_source_hashes, combine_blocks
+from scripts.benchmark_suite.legacy import (
+    _baseline_pytest_files,
+    _pytest_source_hashes,
+    combine_blocks,
+)
 from scripts.benchmark_suite.normalize import (
     criterion_rows,
     pytest_rows,
@@ -13,7 +17,7 @@ from scripts.benchmark_suite.normalize import (
 )
 from scripts.benchmark_suite.pytest_sources import ORACLE_HASHES
 from scripts.benchmark_suite.report import build_report
-from scripts.toolkit import fingerprint_json, sha256_file
+from scripts.toolkit import fingerprint_json, git_output, sha256_file
 
 
 def _oracle_block(name, descriptor, source, **helpers):
@@ -41,6 +45,99 @@ def _oracle_block(name, descriptor, source, **helpers):
 
 
 class BenchmarkNormalizeTests(unittest.TestCase):
+    def test_baseline_pytest_files_use_the_sealed_revision(self):
+        shared = "benchmarks/test_array_kernel.py"
+        added = "benchmarks/test_stream_operators.py"
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            git_output(root, "init", "-q")
+            (root / "benchmarks").mkdir()
+            revisions = []
+            for file in (shared, added):
+                (root / file).touch()
+                git_output(root, "add", "--", file)
+                git_output(
+                    root,
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "-qm",
+                    "Add benchmark",
+                )
+                revisions.append(git_output(root, "rev-parse", "HEAD"))
+            old, current = (_baseline_pytest_files(root, sha) for sha in revisions)
+            self.assertEqual(old, {shared})
+            self.assertEqual(current, {shared, added})
+            with self.assertRaises(ValueError):
+                _baseline_pytest_files(root, "f" * 40)
+
+    def test_stream_cases_are_new_only_before_the_baseline_declares_the_file(self):
+        shard = {"id": "python-overhead", "family": "python", "scale": "overhead"}
+        path = "benchmarks/test_stream_operators.py"
+        name = f"{path}::test_stream_operator_lifecycle[overhead-expression]"
+        descriptor = {
+            "scenario": "expression",
+            "scale": "overhead",
+            "backend": "calc-flow-stream",
+            "scope": "program-stream-lifecycle-to-arrow",
+            "input_rows": 960,
+            "output_rows": 960,
+        }
+        hashes = ORACLE_HASHES[path]
+        helpers = {
+            f"benchmark_{key}_sha256": pair[1]
+            for key, pair in hashes.items()
+            if key != "source"
+        }
+        stream = _oracle_block(name, descriptor, hashes["source"][1], **helpers)
+        shared_path = "benchmarks/test_array_kernel.py"
+        array = ORACLE_HASHES[shared_path]
+        shared, updated = (
+            _oracle_block(
+                f"{shared_path}::test_backend_kernel[overhead-array_mean-numpy]",
+                {
+                    "scenario": "array_mean",
+                    "input_rows": 1000,
+                    "scope": "backend_kernel",
+                },
+                array["source"][side],
+                benchmark_array_support_sha256=array["array_support"][side],
+            )
+            for side in (0, 1)
+        )
+        head = {**updated, **stream}
+        blocks = {"baseline": [shared, shared], "candidate": [head, head]}
+
+        old = frozenset({shared_path})
+        current = frozenset({shared_path, path})
+        rows = combine_blocks(shard, blocks, baseline_files=old)
+        self.assertFalse(build_report(rows, []).errors)
+        self.assertEqual(rows[0]["comparison"], "suite-blocks")
+        self.assertEqual(rows[1]["result"]["verdict"], "new-coverage")
+        self.assertEqual(rows[1]["baseline"], [])
+        with self.assertRaisesRegex(ValueError, "baseline.*source"):
+            combine_blocks(
+                shard, {**blocks, "baseline": [head, head]}, baseline_files=old
+            )
+        drift = _oracle_block(
+            name,
+            descriptor,
+            hashes["source"][1],
+            **{**helpers, "benchmark_warm_stream_sha256": "d" * 64},
+        )
+        for files, evidence in (
+            (current, blocks),
+            (None, blocks),
+            (old, {**blocks, "baseline": [shared, {}]}),
+            (old, {**blocks, "candidate": [head, updated]}),
+            (old, {**blocks, "candidate": [head, {**updated, **drift}]}),
+        ):
+            row = combine_blocks(shard, evidence, baseline_files=files)[1]
+            self.assertEqual(row["status"], "error")
+            self.assertNotIn("result", row)
+
     def test_missing_known_node_in_two_populated_blocks_is_not_new_coverage(self):
         shard = {"id": "python-overhead", "family": "python", "scale": "overhead"}
         path = "benchmarks/test_array_kernel.py"
