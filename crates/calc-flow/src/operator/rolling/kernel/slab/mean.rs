@@ -115,7 +115,7 @@ impl Schedule<'_> {
         }
         // Reserve the final buffer alongside the lane buffers, before a
         // suspension can move the operator to a different allocator arena.
-        let output = Vec::with_capacity(values.len());
+        let output = reserve_values(values.len(), first.len() / self.lanes);
         let mut exits = run_ordered_morsels(
             self.owner,
             requests,
@@ -233,6 +233,16 @@ impl OrderedMorsel for MeanLane {
     }
 }
 
+// Fixed-width copies need initialized destinations. Keep the append path
+// for irregular widths so those buffers do not need a zero fill.
+fn reserve_values(rows: usize, stride: usize) -> Vec<f64> {
+    if stride.is_power_of_two() && stride <= 64 {
+        vec![0.0; rows]
+    } else {
+        Vec::with_capacity(rows)
+    }
+}
+
 // Each lane owns the same contiguous range of keys in every tick.
 fn interleave(
     first: &Float64Array,
@@ -240,43 +250,54 @@ fn interleave(
     mut values: Vec<f64>,
 ) -> Float64Array {
     let stride = first.len() / results.len();
-    values.extend_from_slice(first.values());
-    match stride {
-        1 => append_ticks::<1>(&mut values, results),
-        2 => append_ticks::<2>(&mut values, results),
-        4 => append_ticks::<4>(&mut values, results),
-        8 => append_ticks::<8>(&mut values, results),
-        16 => append_ticks::<16>(&mut values, results),
-        32 => append_ticks::<32>(&mut values, results),
-        64 => append_ticks::<64>(&mut values, results),
-        _ => append_lanes(&mut values, results, stride),
+    if values.is_empty() {
+        values.extend_from_slice(first.values());
+        append_lanes(&mut values, results, stride);
+    } else {
+        let (head, tail) = values.split_at_mut(first.len());
+        head.copy_from_slice(first.values());
+        match stride {
+            1 => copy_ticks::<1>(tail, results),
+            2 => copy_ticks::<2>(tail, results),
+            4 => copy_ticks::<4>(tail, results),
+            8 => copy_ticks::<8>(tail, results),
+            16 => copy_ticks::<16>(tail, results),
+            32 => copy_ticks::<32>(tail, results),
+            64 => copy_ticks::<64>(tail, results),
+            _ => unreachable!("only fixed-width outputs are initialized"),
+        }
     }
     let nulls = interleave_validity(first, results, stride, values.len());
     Float64Array::new(values.into(), nulls)
 }
 
-// Split each lane into complete ticks once. The fixed-size arrays give extend
-// the exact remaining length without reserving and appending each lane slice.
-fn append_ticks<const STRIDE: usize>(values: &mut Vec<f64>, results: &[(MeanLane, Float64Array)]) {
-    use std::iter::zip;
-
-    let len = results[0].1.len();
-    assert!(len.is_multiple_of(STRIDE));
-    let ticks = |i: usize| {
-        let lane = results[i].1.values();
-        assert_eq!(lane.len(), len);
-        lane.as_chunks::<STRIDE>().0
+// Group the destination into full ticks. Read each lane sequentially and
+// copy fixed-size slices directly into the reserved output, without staging.
+fn copy_ticks<const STRIDE: usize>(values: &mut [f64], results: &[(MeanLane, Float64Array)]) {
+    let (blocks, rest) = values.as_chunks_mut::<STRIDE>();
+    assert!(rest.is_empty());
+    let lane = |index: usize| {
+        let (parts, rem) = results[index].1.values().as_chunks::<STRIDE>();
+        assert!(rem.is_empty());
+        assert_eq!(parts.len() * results.len(), blocks.len());
+        parts
     };
-    let left = zip(ticks(0), ticks(1));
+    let (a, b) = (lane(0), lane(1));
     match results.len() {
-        2 => values.extend(left.flat_map(|(&a, &b)| [a, b]).flatten()),
+        2 => {
+            for (i, tick) in blocks.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                tick[0] = a[i];
+                tick[1] = b[i];
+            }
+        }
         4 => {
-            let right = zip(ticks(2), ticks(3));
-            values.extend(
-                zip(left, right)
-                    .flat_map(|((&a, &b), (&c, &d))| [a, b, c, d])
-                    .flatten(),
-            );
+            let (c, d) = (lane(2), lane(3));
+            for (i, tick) in blocks.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                tick[0] = a[i];
+                tick[1] = b[i];
+                tick[2] = c[i];
+                tick[3] = d[i];
+            }
         }
         _ => unreachable!("mean dispatch uses two or four lanes"),
     }
@@ -329,7 +350,7 @@ fn interleave_validity(
 
 #[cfg(test)]
 mod tests {
-    use super::{Float64Array, StateTable, interleave};
+    use super::{Float64Array, StateTable, interleave, reserve_values};
     use crate::state::EntityKey;
 
     #[test]
@@ -364,7 +385,7 @@ mod tests {
                         (lane, array)
                     })
                     .collect::<Vec<_>>();
-                let output = Vec::with_capacity(rows);
+                let output = reserve_values(rows, stride);
                 let reserved = output.as_ptr();
                 let merged = interleave(&first, &parts, output);
                 assert_eq!(merged.values().as_ptr(), reserved);
