@@ -1,0 +1,206 @@
+diff --git a/crates/calc-flow/Cargo.toml b/crates/calc-flow/Cargo.toml
+index 9273d531..f70eec0a 100644
+--- a/crates/calc-flow/Cargo.toml
++++ b/crates/calc-flow/Cargo.toml
+@@ -14,7 +14,7 @@ publish = ["crates-io"]
+ exclude = ["tests/**"]
+
+ [target.'cfg(target_os = "linux")'.dependencies]
+-nix = { version = "=0.27.1", default-features = false, features = ["time"], optional = true }
++nix = { version = "=0.27.1", default-features = false, features = ["time", "sched"], optional = true }
+
+ [features]
+ benchmark-internals = ["dep:nix"]
+diff --git a/crates/calc-flow/src/benchmark_internals/worker_probe.rs b/crates/calc-flow/src/benchmark_internals/worker_probe.rs
+new file mode 100644
+index 00000000..c2a23297
+--- /dev/null
++++ b/crates/calc-flow/src/benchmark_internals/worker_probe.rs
+@@ -0,0 +1,66 @@
++//! Linux-only probe for a single active benchmark job in this process.
++use std::{
++    sync::atomic::{AtomicBool, Ordering},
++    thread::ThreadId,
++};
++
++use nix::{
++    sched::{CpuSet, sched_getaffinity, sched_getcpu, sched_setaffinity},
++    time::{ClockId, clock_gettime},
++    unistd::Pid,
++};
++use parking_lot::Mutex;
++
++static PIN: AtomicBool = AtomicBool::new(false);
++type Point = (&'static str, u64, i64, ThreadId, usize);
++static EVENTS: Mutex<Vec<Point>> = Mutex::new(Vec::new());
++
++/// Prepare the next job after all previous workers have exited.
++pub fn reset(pin: bool) {
++    let mut events = EVENTS.lock();
++    events.clear();
++    events.reserve(128);
++    PIN.store(pin, Ordering::Relaxed);
++}
++
++pub(crate) fn mark(tag: &'static str, key: u64) {
++    let t = clock_gettime(ClockId::CLOCK_MONOTONIC).unwrap();
++    let ns = t.tv_sec() * 1_000_000_000 + t.tv_nsec();
++    let thread = std::thread::current().id();
++    let cpu = sched_getcpu().unwrap();
++    let mut events = EVENTS.lock();
++    assert!(events.len() < 128);
++    events.push((tag, key, ns, thread, cpu));
++}
++
++pub(crate) fn enter(index: usize) {
++    let key = u64::try_from(index).unwrap();
++    mark("entry", key);
++    let me = Pid::from_raw(0);
++    let inherited = sched_getaffinity(me).unwrap();
++    let cpu = (0..CpuSet::count())
++        .filter(|i| inherited.is_set(*i).unwrap())
++        .nth(index)
++        .unwrap();
++    let mut target = CpuSet::new();
++    target.set(cpu).unwrap();
++    let pin = PIN.load(Ordering::Relaxed);
++    if pin {
++        sched_setaffinity(me, &target).unwrap();
++    }
++    assert_eq!(
++        sched_getaffinity(me).unwrap(),
++        if pin { target } else { inherited }
++    );
++    mark("ready", key);
++}
++
++/// Export records outside the ready-to-output clock.
++pub fn read() -> String {
++    let rows: Vec<_> = EVENTS
++        .lock()
++        .iter()
++        .map(|&(tag, id, t, thread, cpu)| (tag, id, t, format!("{thread:?}"), cpu))
++        .collect();
++    serde_json::to_string(&rows).unwrap()
++}
+diff --git a/crates/calc-flow/src/benchmark_internals.rs b/crates/calc-flow/src/benchmark_internals.rs
+index f3b06fad..66515f25 100644
+--- a/crates/calc-flow/src/benchmark_internals.rs
++++ b/crates/calc-flow/src/benchmark_internals.rs
+@@ -1,5 +1,7 @@
+ //! Opt-in, data-only fixtures for native performance acceptance.
+
++/// Worker start and queue observations for Linux experiments.
++pub mod worker_probe;
+ mod dispatch_trace;
+ pub use dispatch_trace::DispatchTraceOwner;
+ mod join_cpu_trace;
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs b/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
+index d92abb1f..e85372be 100644
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
+@@ -111,6 +111,7 @@ impl Schedule<'_> {
+         // Reserve the final buffer alongside the lane buffers, before a
+         // suspension can move the operator to a different allocator arena.
+         let output = Vec::with_capacity(values.len());
++        crate::benchmark_internals::worker_probe::mark("dispatch", 0);
+         let mut exits = run_ordered_morsels(
+             self.owner,
+             requests,
+@@ -120,6 +121,7 @@ impl Schedule<'_> {
+             format!("operator:{}", context.operator_id()),
+         )
+         .await?;
++        crate::benchmark_internals::worker_probe::mark("resumed", 0);
+         drop(numeric_stage);
+         let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
+         let mut results =
+@@ -129,6 +131,7 @@ impl Schedule<'_> {
+         for (lane, _) in results {
+             lane.install(table);
+         }
++        crate::benchmark_internals::worker_probe::mark("installed", 0);
+         Ok(output)
+     }
+ }
+diff --git a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+index 0de3a495..e0c0b88b 100644
+--- a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
++++ b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+@@ -253,7 +253,10 @@ where
+             run_id: pool.name.clone(),
+         };
+         lease.check()?;
+-        operation(input, &lease)
++        crate::benchmark_internals::worker_probe::mark("start", self.ticket.id);
++        let result = operation(input, &lease);
++        crate::benchmark_internals::worker_probe::mark("end", self.ticket.id);
++        result
+     }
+ }
+
+@@ -452,13 +455,19 @@ impl MorselPool {
+             cancelled: Arc::new(AtomicBool::new(false)),
+             next_ticket: AtomicU64::new(1),
+         });
++        crate::benchmark_internals::worker_probe::mark(
++            "pool",
++            u64::try_from(config.workers).unwrap(),
++        );
+         let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(config.workers);
+         for index in 0..config.workers {
+             let worker_inner = Arc::clone(&inner);
+             let handle = match thread::Builder::new()
+                 .name(format!("{name}-morsel-{index}"))
+-                .spawn(move || worker_loop(worker_inner))
+-            {
++                .spawn(move || {
++                    crate::benchmark_internals::worker_probe::enter(index);
++                    worker_loop(worker_inner);
++                }) {
+                 Ok(handle) => handle,
+                 Err(error) => {
+                     inner.cancelled.store(true, Ordering::Release);
+@@ -475,6 +484,7 @@ impl MorselPool {
+             };
+             workers.push(handle);
+         }
++        crate::benchmark_internals::worker_probe::mark("spawned", 0);
+         Ok(Self {
+             inner,
+             workers,
+@@ -663,6 +673,7 @@ impl Inner {
+             });
+         }
+         state.queue.push_back(Box::new(work));
++        crate::benchmark_internals::worker_probe::mark("queued", state.queue.back().unwrap().id());
+         self.ready.notify_one();
+         Ok(())
+     }
+diff --git a/crates/calc-flow-python/src/lib.rs b/crates/calc-flow-python/src/lib.rs
+index 28fb348d..515fd5cf 100644
+--- a/crates/calc-flow-python/src/lib.rs
++++ b/crates/calc-flow-python/src/lib.rs
+@@ -30,10 +30,22 @@ fn version() -> &'static str {
+     calc_flow::VERSION
+ }
+
++#[pyfunction]
++fn _worker_probe_reset(pin: bool) {
++    calc_flow::benchmark_internals::worker_probe::reset(pin);
++}
++
++#[pyfunction]
++fn _worker_probe_read() -> String {
++    calc_flow::benchmark_internals::worker_probe::read()
++}
++
+ #[pymodule(gil_used = true)]
+ #[pyo3(name = "_native")]
+ fn calc_flow_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
+     module.add_function(wrap_pyfunction!(version, module)?)?;
++    module.add_function(wrap_pyfunction!(_worker_probe_reset, module)?)?;
++    module.add_function(wrap_pyfunction!(_worker_probe_read, module)?)?;
+     register_types(module)?;
+     register_runtime(module)
+ }
