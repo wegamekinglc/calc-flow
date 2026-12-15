@@ -119,6 +119,52 @@ mod tests {
     use super::{Float64Array, MeanOutput};
 
     #[test]
+    fn mean_worker_uses_reserved_output_storage() {
+        use crate::state::{EntityKey, StateTable};
+        use datafusion::arrow::array::Array;
+
+        for width in [4, 16] {
+            let mut table = StateTable::with_checkpointing(true);
+            table.add_numeric_rows_column("mean", 20);
+            table.begin().unwrap();
+            let order = (0..width)
+                .map(|key| table.resolve_or_append(EntityKey::new(vec![key])).unwrap())
+                .collect::<Vec<_>>();
+            table.commit().unwrap();
+            let values = Float64Array::from(vec![2.0; 262_144]);
+            table.begin().unwrap();
+            let (first, mut lanes) = table
+                .split_mean_cycle(&order, &values, false, 20, 2)
+                .unwrap();
+            let output = MeanOutput::new(values.len(), order.len(), 2);
+            let mut writers = lanes
+                .iter()
+                .map(|lane| output.for_lane(lane.row_count()))
+                .collect::<Vec<_>>();
+            let allocation = allocation_counter::measure(|| {
+                for (lane, writer) in lanes.iter_mut().zip(&mut writers) {
+                    lane.evaluate_into(|_| Ok(()), |row, value| writer.write(row, value))
+                        .unwrap();
+                }
+            });
+            // Neither worker may allocate a value buffer or validity bitmap.
+            assert!(allocation.bytes_total < 4096, "{allocation:?}");
+            let results = lanes
+                .into_iter()
+                .zip(writers.into_iter().map(MeanOutput::into_local))
+                .collect::<Vec<_>>();
+            let merged = output.finish(&first, &results).unwrap();
+            let nulls =
+                super::super::interleave_validity(&first, &results, order.len() / 2, merged.len());
+            let result = Float64Array::new(merged, nulls);
+            assert_eq!(result.len(), values.len());
+            assert_eq!(result.null_count(), order.len() * 19);
+            assert_eq!(result.value(order.len() * 19).to_bits(), 2.0_f64.to_bits());
+            table.rollback().unwrap();
+        }
+    }
+
+    #[test]
     fn direct_output_waits_for_exclusive_ownership() {
         let output = MeanOutput::new(32, 16, 2);
         let writer = output.for_lane(8);
