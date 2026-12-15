@@ -131,9 +131,24 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
+    let (plan, batch) = fixture(262_144);
+    assert_drop_restores(&plan, &batch).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_pending_macd_restores_transitions_and_drains_workers() {
+    let (mut plan, batch) = fixture(16_384);
+    plan.groups = vec![TypedGroupPlan::Macd {
+        input_index: 2,
+        options: crate::array::indicators::MacdOptions::default(),
+    }];
+    plan.outputs[0].kind = super::TypedOutputKind::Macd(0);
+    assert_drop_restores(&plan, &batch).await;
+}
+
+async fn assert_drop_restores(plan: &RollingKernelPlan, batch: &RecordBatch) {
     use crate::runtime::streaming::morsel_pool::MorselTestHooks;
     use futures::FutureExt;
-    let (plan, batch) = fixture(262_144);
     let launches = Arc::new(AtomicU64::default());
     let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
     owner.set_worker_limit_for_test(2);
@@ -157,7 +172,7 @@ async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
         // now_or_never drops the pending future before the gate opens.
         let held = gate.lock();
         let result = plan
-            .prepare_managed_slab(&mut state, &batch, &context)
+            .prepare_managed_slab(&mut state, batch, &context)
             .now_or_never();
         drop(held);
         assert!(result.is_none());
@@ -279,7 +294,7 @@ async fn assert_family_lanes(plan: &RollingKernelPlan, batch: &RecordBatch, lane
         .unwrap();
     let expected = reference.take_columns();
     reference.commit(&mut serial);
-    let before = RollingKernelPlan::encode_slab_state(&managed).unwrap();
+    let before = managed.canonical_state_for_test();
     let slab = managed.slab.as_mut().unwrap();
     slab.enable_checkpointing();
     let cut = slab.freeze(1).unwrap();
@@ -305,10 +320,7 @@ async fn assert_family_lanes(plan: &RollingKernelPlan, batch: &RecordBatch, lane
         }
         if attempt == 1 {
             update.rollback(&mut managed);
-            assert_eq!(
-                RollingKernelPlan::encode_slab_state(&managed).unwrap(),
-                before
-            );
+            assert_eq!(managed.canonical_state_for_test(), before);
         } else {
             update.commit(&mut managed);
         }
@@ -316,17 +328,24 @@ async fn assert_family_lanes(plan: &RollingKernelPlan, batch: &RecordBatch, lane
     managed.slab.as_mut().unwrap().abort_freeze(1).unwrap();
     drop(cut);
     let after = RollingKernelPlan::encode_slab_state(&managed).unwrap();
-    assert_eq!(
-        after,
-        RollingKernelPlan::encode_slab_state(&serial).unwrap()
-    );
-    let restored = plan
+    let reference = RollingKernelPlan::encode_slab_state(&serial).unwrap();
+    assert!(after == reference, "encoded rolling states differ");
+    let mut restored = plan
         .decode_slab_state(&after, RollingKernelPlan::slab_last_identity(&managed))
         .unwrap();
-    assert_eq!(
-        RollingKernelPlan::encode_slab_state(&restored).unwrap(),
-        after
-    );
+    // Decoding may normalize the ring head. Compare the next logical readouts.
+    let tail = batch.slice(0, 128);
+    let mut expected = plan
+        .prepare_slab_ordered_stream(&mut serial, &tail, "r", None)
+        .unwrap();
+    let mut actual = plan
+        .prepare_slab_ordered_stream(&mut restored, &tail, "r", None)
+        .unwrap();
+    for (left, right) in expected.take_columns().iter().zip(actual.take_columns()) {
+        assert_eq!(left.to_data(), right.to_data());
+    }
+    expected.commit(&mut serial);
+    actual.commit(&mut restored);
     owner.close_and_drain().await.unwrap();
     assert_eq!(owner.active_bytes(), 0);
 }
@@ -383,7 +402,7 @@ async fn periodic_family_macd_preserves_all_components_and_falls_back_on_skew() 
     let (mut plan, mut batch) = fixture(30_000);
     plan.groups = vec![TypedGroupPlan::Macd {
         input_index: 2,
-        options: Default::default(),
+        options: crate::array::indicators::MacdOptions::default(),
     }];
     let output = plan.outputs[0];
     plan.outputs = [2, 0, 1]

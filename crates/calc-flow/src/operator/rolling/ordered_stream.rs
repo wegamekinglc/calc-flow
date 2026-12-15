@@ -519,7 +519,7 @@ impl RollingOperator {
                 RollingWork::ParallelFallbackNoWorkClient,
             );
         };
-        if let Some(reason) = plan.entity_parallel_fallback(input) {
+        if let Some(reason) = plan.entity_parallel_fallback(input, context.job().checkpointing()) {
             return self.serial_ordered_update(input, node_id, observer, reason);
         }
         let cpus = owner.parallelism(context.job().morsel_worker_count());

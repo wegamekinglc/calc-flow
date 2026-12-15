@@ -36,3 +36,26 @@ failures:
 test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 3621 filtered out; finished in 1.02s
 
 error: test failed, to rerun pass `-p calc-flow --lib`
+
+Managed recovery.py candidate, TOKIO_WORKER_THREADS=2, before EWMA pair admission
+ts.macd(x) compiled to difference(ewma(x,12), ewma(x,26)).
+The first SMA and shared-window restore scenarios passed. The 3000-stocks
+case failed the dispatch assertion at recovery.py line 64, with these counters
+from the failed sample (two lanes and 30000 parallel rows expected).
+{
+  "resolved_rows": 30000,
+  "touched_entities": 3000,
+  "numeric_lanes_started": 0,
+  "numeric_parallel_rows": 0,
+  "parallel_fallback_no_work_client": 1
+}
+
+periodic_family_macd_preserves_all_components_and_falls_back_on_skew
+failed the encoded state equality assertion after freeze, rollback, retry
+and thaw. Both records were 236166 bytes. Only Arrow metadata logical_bytes
+differed (header and footer), 288048 in the frozen run and 226608 in serial.
+The frozen keyed pages started with 31 values and capacity 32.
+
+The lower recurrence threshold must leave large batches on the existing
+scheduler. Direct check of the recurrence-only rule for 64000 rows and 63
+keys returned None, whereas the existing scheduler admits two lanes.

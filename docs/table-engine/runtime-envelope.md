@@ -1079,48 +1079,65 @@ durable history and state layout.
 
 ### Periodic rolling means
 
-A checkpoint-enabled runner can use its managed CPU pool for one Float64
-Rows mean on a StateTable. The finalized input must form complete repetitions
-of a cycle of distinct, non-null Utf8 keys in a single partition column. The
-router verifies both string bytes and offsets for the whole batch. A cycle
-contains at most 128 keys. Each key must have at least 64 times as many input
-rows as retained window slots to bound the cost of copying ring pages.
+A checkpoint-enabled runner can assign whole keys to its managed CPU pool
+when the finalized batch repeats a complete cycle of distinct, non-null
+Utf8 keys in a single partition column. Each lane retains the same keys
+throughout the batch and visits each key's rows in arrival order. The runner
+chooses four lanes when the cycle divides evenly into four parts and the
+batch, Tokio runtime and job CPU pool all support four lanes. Otherwise
+it can use two lanes for an even cycle with sufficient capacity. A busy
+numeric group, insufficient scratch space, incomplete cycle or ineligible
+plan keeps the existing serial update. Synchronous sessions always execute
+on the caller's thread.
 
-The runner selects four lanes when at least four Tokio workers and four job
-CPU workers are available, the batch has at least 524,288 rows, and the cycle
-divides evenly into four parts. Otherwise it can select two lanes with two
-workers of each kind, at least 262,144 rows, and an even cycle length. A busy
-numeric group, insufficient scratch allowance, incomplete cycle or unsupported
-shape leaves the update on the serial path. Synchronous sessions retain their
-caller-thread execution.
+For numeric Rows windows, all groups must share one input and all outputs
+must be Float64 sums, means, variances or standard deviations. The router
+checks key bytes and offsets across the batch for cycles up to 128 keys.
+A batch needs 131,072 rows per lane and at least 64 times as many rows
+per key as the longest window has slots. These bounds limit the relative
+cost of copying ring pages.
 
-The first cycle runs on the operator to make touched pages writable and record
-transaction metadata. After scratch admission the operator reserves the
-final value buffer and each lane's value buffer and validity bitmap before
-dispatch. Each lane processes subsequent cycles in arrival order on private
-copies of its keys' pages. It clears validity bits for missing means and
-records the last null position. The operator interleaves values in input
-order, copies validity through the last cycle containing any null and marks
-the remaining rows valid in bulk.
+The operator processes the first cycle to make touched pages writable and
+record transaction metadata. Each lane works on private copies of its
+keys' pages. Multiple windows share a ring with separate accumulators and
+each output retains its own minimum sample count and degrees of freedom.
+Dense Float64 slices skip the Arrow validity check. The NaN policy is
+unchanged. Between scheduled rebuilds, a single window with only the sum
+family enabled may replace one finite value with another using the same
+compensated sum operation. This requires at least two finite samples and
+no other valid values. Missing or non-finite operands, non-finite sums
+and dispersion updates use the full window transition.
 
-A lane reads Float64 values directly when its input slice has no nulls.
-Nullable input keeps the Arrow validity check. Both paths apply the same
-NaN policy.
+### Periodic MACD
 
-Between scheduled rebuilds, a lane can replace a finite value with another
-finite value using the same compensated sum operation. Both counts stay
-unchanged. This requires a mean-only accumulator with at least two finite
-samples and no other valid values. A missing operand, a non-finite operand
-or a non-finite intermediate sum uses the full window update. The rebuild
-schedule and floating-point operation order stay the same.
+Moving average convergence divergence (MACD) has two representations.
+The periodic route checks all entity IDs against the first complete cycle.
+This check also handles cycles longer than 128 keys. Each batch needs at
+least eight cycles and 8,192 rows per lane. For example, ten complete
+ticks for 3,000 keys can use two lanes. Every lane processes the first
+cycle as well as subsequent cycles.
 
-The operator installs the private pages only after every lane succeeds.
-It retains each replaced page in a single undo record. If the update rolls
-back, the transaction restores those pages before undoing the first cycle.
-Dropping the callback while workers run discards their private copies and
-rolls back the first cycle. Delivery and checkpoint formats are unchanged.
-The first cycle counts toward `numeric_rows`. Only worker transitions count
-toward `numeric_parallel_rows`.
+- `ts.macd` compiles to a difference between two exponentially weighted
+  moving averages (EWMAs). When both use the same input, the runner can
+  assign their existing typed states to workers through the general entity
+  scheduler. The periodic route admits checkpointed batches with fewer
+  than 64,000 rows. Larger batches keep the general scheduling rules below.
+  Both updates retain their individual minimum sample counts.
+  The operator keeps its original history and checkpoint representation.
+- `ts.macd_components` uses a single native group for any combination of
+  line, signal and histogram. Its workers use the serial kernel for the
+  fast, slow and signal transitions and preserve the warm-up counts.
+
+For the numeric windows and native component group, scratch admission
+accounts for private state, lane outputs and final output buffers,
+including each column's validity bitmap. The operator reserves value
+buffers before dispatch and interleaves results
+in input order. It installs updated pages or MACD states only after every
+lane succeeds. Each replaced ring page has one undo record. Dropping the
+callback discards private results and rolls back operator-side changes.
+Delivery and checkpoint formats are unchanged. All transitions count
+toward `numeric_rows`. Only worker transitions count toward
+`numeric_parallel_rows`.
 
 ### General entity scheduling
 
@@ -1130,11 +1147,13 @@ Float64. This includes Rows, Duration and mixed windows, multiple groups and
 readouts under the single compensated numeric contract. The workers preserve
 the plan's numeric contract and NaN policy. Scan groups and Count, integer or
 Float32 outputs use the serial path. Cold and restored state can use lanes after
-reconstruction from the authoritative history. A finalized batch has at least
-64,000 rows and two touched entities. The lane count is the minimum of available
-CPU capacity, the batch's 16,000-row work units and touched entities; fewer than
-two lanes use the serial path. Routing uses incoming transitions, groups, readouts and retained
-work to estimate lane balance; no lane may own more than 5/8 of that estimate.
+reconstruction from the authoritative history. Except for the smaller
+paired EWMA batches described above, a finalized batch needs at least
+64,000 rows and two touched entities. Its lane count is the minimum of
+available CPU capacity, the batch's 16,000-row work units and touched
+entities. Fewer than two lanes use the serial path. Routing uses incoming
+transitions, groups, readouts and retained work to estimate lane balance.
+No lane may own more than 5/8 of that estimate.
 This estimate is a scheduling heuristic, not a work quota. Unsupported shapes,
 small or skewed batches and unavailable admission use the original serial loop.
 Preparing a serial fallback does not repeat entity resolution or state copying.

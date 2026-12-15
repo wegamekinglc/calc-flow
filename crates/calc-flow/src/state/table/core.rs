@@ -1,5 +1,5 @@
-mod mean;
-pub(crate) use mean::MeanLane;
+mod periodic;
+pub(crate) use periodic::NumericLane;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -271,10 +271,23 @@ pub(super) struct PartitionEntity {
     pub(super) key: EntityKey,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct KeyedPage {
     pub(super) kind: ValueKind,
     pub(super) values: Vec<KeyedValue>,
+}
+
+// Capacity contributes to layout-7 logical_bytes. A frozen, partly filled
+// page must keep the same growth sequence as a page updated in place.
+impl Clone for KeyedPage {
+    fn clone(&self) -> Self {
+        let mut values = Vec::with_capacity(self.values.capacity());
+        values.extend_from_slice(&self.values);
+        Self {
+            kind: self.kind,
+            values,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

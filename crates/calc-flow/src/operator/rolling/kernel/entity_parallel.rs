@@ -30,6 +30,22 @@ use route::GlobalRowCursor;
 pub(super) use route::{LaneRoute, RouteCursor, RouteStep, RoutingLayout};
 
 const ROWS_PER_LANE: usize = 16_000;
+const RECURRENCE_ROWS_PER_LANE: usize = 8_192;
+
+// Both representations route every row to a batch-local ID. Verify every
+// cycle, including wide inputs where the short UTF-8 proof does not apply.
+pub(super) fn recurrence_lanes(ids: &[usize], width: usize, cpus: usize) -> Option<usize> {
+    if width < 2 || ids.len() / width < 8 || !ids.len().is_multiple_of(width) {
+        return None;
+    }
+    let capacity = cpus.min(ids.len() / RECURRENCE_ROWS_PER_LANE);
+    let lanes = [4, 2]
+        .into_iter()
+        .find(|&n| n <= capacity && width.is_multiple_of(n))?;
+    let (first, rest) = ids.split_at(width);
+    (first.iter().copied().eq(0..width) && rest.chunks_exact(width).all(|tick| tick == first))
+        .then_some(lanes)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -424,19 +440,39 @@ pub(in crate::operator::rolling) struct EligibleOrderedKernel<'a> {
 }
 
 impl RollingKernelPlan {
+    // ts.macd lowers to the difference of two EWMA readouts. Keep its
+    // existing typed entity state, history and checkpoint representation.
+    pub(super) fn is_ewma_difference(&self) -> bool {
+        matches!(self.groups.as_slice(), [
+            TypedGroupPlan::Ewma { input_index: a, cumulative: false, .. },
+            TypedGroupPlan::Ewma { input_index: b, cumulative: false, .. },
+        ] if a == b)
+            && matches!(self.outputs.as_slice(), [TypedOutputPlan {
+                kind: TypedOutputKind::Difference { left, right },
+                storage: OutputStorage::Float64, ..
+            }] if left.kind == TypedFloatReadoutKind::Ewma
+                && right.kind == TypedFloatReadoutKind::Ewma && left.group != right.group)
+    }
+
     /// The sole route-off control point; managed owner initialization is outside it.
     pub(in crate::operator::rolling) fn supports_entity_parallel(
         &self,
         input: &RecordBatch,
     ) -> bool {
-        self.entity_parallel_fallback(input).is_none()
+        self.entity_parallel_fallback(input, true).is_none()
     }
 
     pub(in crate::operator::rolling) fn entity_parallel_fallback(
         &self,
         input: &RecordBatch,
+        checkpointing: bool,
     ) -> Option<RollingWork> {
-        if input.num_rows() < ENTITY_PARALLEL_MIN_ROWS {
+        if input.num_rows() < ENTITY_PARALLEL_MIN_ROWS
+            && (!checkpointing
+                || input.num_rows() < 2 * RECURRENCE_ROWS_PER_LANE
+                || !self.is_ewma_difference()
+                || super::direct_entity_column(self, input).is_none())
+        {
             return Some(RollingWork::ParallelFallbackSmallBatch);
         }
         let supported = self.parallel_dimensions(input)
@@ -512,9 +548,19 @@ impl<'a> PreparedOrderedKernel<'a> {
         {
             return Err(RollingWork::ParallelFallbackPreparedIneligible);
         }
-        let lanes = cpus
-            .min(self.fill.row_count / ROWS_PER_LANE)
-            .min(states.len());
+        let lanes = if self.fill.row_count < ENTITY_PARALLEL_MIN_ROWS {
+            let workers = tokio::runtime::Handle::try_current()
+                .map_or(cpus, |runtime| runtime.metrics().num_workers());
+            recurrence_lanes(
+                &self.fill.stream.entity_ids,
+                states.len(),
+                cpus.min(workers),
+            )
+            .ok_or(RollingWork::ParallelFallbackPreparedIneligible)?
+        } else {
+            cpus.min(self.fill.row_count / ROWS_PER_LANE)
+                .min(states.len())
+        };
         if lanes < 2 {
             return Err(RollingWork::ParallelFallbackPreparedIneligible);
         }

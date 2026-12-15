@@ -9,6 +9,14 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-16 — Extend [periodic rolling execution](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
+  to floating-point sums, variances, standard deviations and multiple
+  windows over a shared column. Checkpointed jobs can also process
+  [MACD](docs/table-engine/runtime-envelope.md#periodic-macd) on independent
+  keys for both the EWMA difference and native components, including wide
+  cycles. Preserve keyed page capacity when copying frozen state so
+  subsequent growth keeps the size recorded for checkpoint recovery.
+
 - 2026-12-15 — Skip redundant counter updates when
   [rolling mean workers](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   replace finite samples between rebuilds.

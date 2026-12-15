@@ -395,3 +395,44 @@ fn assert_parity_from(
     assert_eq!(actual.execution.entity_ids, expected.execution.entity_ids);
     visits
 }
+
+#[test]
+fn small_ewma_differences_require_complete_cycles_and_preserve_large_batches() {
+    let mut plan = lane_plan(true);
+    plan.shared_rows = None;
+    plan.groups = [12.0, 26.0]
+        .map(|span| TypedGroupPlan::Ewma {
+            input_index: 3,
+            alpha: 2.0 / (span + 1.0),
+            cumulative: false,
+        })
+        .to_vec();
+    let TypedOutputKind::Difference { left, right } = &mut plan.outputs[0].kind else {
+        unreachable!()
+    };
+    left.kind = TypedFloatReadoutKind::Ewma;
+    right.kind = TypedFloatReadoutKind::Ewma;
+    assert_parity(&plan, &input(16_384, 64, true));
+    assert_parity(&plan, &input(30_000, 3000, false));
+    // Large batches keep the general scheduler even with an odd key count.
+    assert_parity(&plan, &input(64_000, 63, false));
+    let batch = input(30_000, 3000, false);
+    assert!(matches!(
+        plan.entity_parallel_fallback(&batch, false),
+        Some(RollingWork::ParallelFallbackSmallBatch)
+    ));
+    assert!(!plan.supports_entity_parallel(&batch.slice(0, 12_000)));
+    for rows in [21_000, 29_999] {
+        let state = RollingKernelState::default();
+        let prepared = plan
+            .prepare_ordered_stream_inputs(&state, &batch.slice(0, rows), "r", None)
+            .unwrap();
+        assert!(prepared.scratch_plan().is_none());
+    }
+    plan.groups[1] = TypedGroupPlan::Ewma {
+        input_index: 1,
+        alpha: 0.5,
+        cumulative: false,
+    };
+    assert!(!plan.supports_entity_parallel(&batch));
+}
