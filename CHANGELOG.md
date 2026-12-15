@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-15 — Reuse a verified Utf8 key cycle when
+  [ordered rolling input](docs/table-engine/runtime-envelope.md#execution-paths)
+  reaches its watermark with the original key array.
+  See the [paired measurements](.codex/artifacts/analysis/rolling-cycle-proof-20261215/README.md).
+
 - 2026-12-15 — Skip redundant counter updates when
   [rolling mean workers](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   replace finite samples between rebuilds.

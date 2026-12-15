@@ -1,0 +1,152 @@
+--- a/measure.py
++++ b/measure.py
+@@ -1,4 +1,4 @@
+-"""Replay the fixed rolling comparison on two installed builds."""
++"""Replay the fixed rolling comparison with two installed builds."""
+
+ from __future__ import annotations
+
+@@ -23,10 +23,10 @@
+ from scripts.benchmark_suite.report import ROUNDS, SAMPLES
+
+ CASES = (
+-    ("sma20", 1),
+-    ("sma20", 2),
+     ("sma20", 4),
++    ("sma20", 2),
+     ("sma20/cpu-2", 2),
++    ("sma20", 1),
+     ("sma20/small", 4),
+ )
+ OUT = Path(os.environ["ROLLING_OUT"])
+@@ -112,7 +112,8 @@
+     cpus = [20, 22] if name.endswith("/cpu-2") else [20, 22, 24, 26]
+     if sorted(os.sched_getaffinity(0)) != cpus:
+         raise ValueError("worker CPU affinity differs from plan")
+-    size = 10_000 if name.endswith("/small") else 1_000_000
++    batch_rows = 9_984 if name.endswith("/small") else 524_288
++    size = 2 * batch_rows
+     name = name.split("/")[0]
+     backend = "calc-flow-stream" + ("-1t" if threads == 1 else "")
+     case = next(
+@@ -128,11 +129,27 @@
+     ready = es._measure_ready_clock
+     extra = {}
+
++    async def feed(sources, streams, sink, pending):
++        if pending is not streams or len(pending["input"]) != 4:
++            raise ValueError("expected exactly two data and watermark pairs")
++        source = sources["input"]
++        first, wm1, second, wm2 = pending["input"]
++        await source.push(first)
++        await source.push(wm1)
++        await sink.wait_for_rows(batch_rows)
++        extra["first_done_ns"] = time.perf_counter_ns()
++        if sink.rows != batch_rows:
++            raise ValueError("first output differs")
++        await source.push(second)
++        await source.push(wm2)
++
+     async def timed(bindings, **kw):
+         result = await ready(bindings, phase_clock=PhaseClock, **kw)
+         cpu = result[2]["cpu_evidence"]
+         validate_cpu_evidence(cpu, threads=len(cpus), budget=float(len(cpus)))
+         extra.update(
++            started_ns=result[2]["processing_started_ns"],
++            ended_ns=result[2]["processing_ended_ns"],
+             cpu_seconds=cpu["process_cpu_seconds"],
+             clock_wall=cpu["wall_seconds"],
+             digest=fingerprint(result[0]),
+@@ -142,9 +159,21 @@
+
+     with ExitStack() as stack:
+         stack.enter_context(patch.object(es, "_measure_ready_clock", timed))
++        stack.enter_context(patch.object(es, "_push_processing_events", feed))
+         path = stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))
+         harness = EngineCase(case, Path(path))
+         stack.callback(harness.close)
++        data = harness.data
++        if data.entities != 64:
++            raise ValueError("unexpected cycle")
++        events = es.stream_events(
++            data.table.combine_chunks(), data.entities, batch_rows=batch_rows
++        )
++        for event in (events[0], events[2]):
++            batches = event.batch.to_pyarrow().to_batches()
++            if len(batches) != 1 or batches[0].num_rows != batch_rows:
++                raise ValueError("expected one complete record batch per data event")
++        harness.streams = {"input": events}
+         initial = resident_kib(lib, "fixture")
+         for line in sys.stdin:
+             if line.strip() == "stop":
+@@ -212,15 +241,19 @@
+                     line = proc.stdout.readline()
+                     if not line:
+                         raise RuntimeError(log.read_text())
++                    with (OUT / "journal.jsonl").open("a") as journal:
++                        journal.write(line)
+                     sample = json.loads(line)
+                     hit = sample["rolling_lanes"] > 0
+                     expected = threads > 1 and not name.endswith("/small")
+                     if (sample["rolling_lanes"], sample["parallel_rows"]) != (
+-                        (threads, 999_936) if expected else (0, 0)
++                        (threads * 2, 1_048_448) if expected else (0, 0)
+                     ):
+                         raise ValueError(
+                             f"unexpected numeric work {name} {threads} {arm} {sample}"
+                         )
++                    if sample["batches"] != 2:
++                        raise ValueError("wrong number of deliveries")
+                     key = (sample["digest"], sample["rows"], sample["batches"])
+                     if reference is None:
+                         reference = key
+--- a/recovery.py
++++ b/recovery.py
+@@ -27,8 +27,8 @@
+         family="engines",
+         backend="calc-flow-stream",
+         scenario="sma20",
+-        rows=524_288,
+-        batch_rows=262_144,
++        rows=1_048_576,
++        batch_rows=524_288,
+         checkpoint_interval_millis=100,
+     )
+     with tempfile.TemporaryDirectory(dir=os.environ["ROLLING_OUT"]) as root:
+@@ -50,7 +50,7 @@
+                 )
+             if (
+                 evidence["recovery"] != "verified"
+-                or evidence["rows_before_checkpoint"] != 262_144
++                or evidence["rows_before_checkpoint"] != 524_288
+             ):
+                 raise ValueError(evidence)
+             if [m[0] for m in metrics] != ["cancelled", "completed"]:
+--- a/summarize.py
++++ b/summarize.py
+@@ -82,8 +82,11 @@
+             int(v["rolling_lanes"]),
+             int(v["parallel_rows"]),
+             int(v["parallel_hit"]),
+-        ) != ((int(v["threads"]), 999_936, 1) if expected else (0, 0, 0)):
++        ) != ((int(v["threads"]) * 2, 1_048_448, 1) if expected else (0, 0, 0)):
+             raise ValueError("unexpected dispatch")
++        size = 19_968 if v["case"].endswith("/small") else 1_048_576
++        if int(v["rows"]) != size or int(v["batches"]) != 2:
++            raise ValueError("unexpected delivery")
+         if not 0 < float(v["cpu_seconds"]) <= budget * float(v["clock_wall"]):
+             raise ValueError("unexpected resource usage")
+
+@@ -102,10 +105,10 @@
+ if __name__ == "__main__":
+     results = list(summarize(Path(sys.argv[1])))
+     if [(r["case"], r["threads"]) for r in results] != [
+-        ("sma20", "1"),
+-        ("sma20", "2"),
+         ("sma20", "4"),
++        ("sma20", "2"),
+         ("sma20/cpu-2", "2"),
++        ("sma20", "1"),
+         ("sma20/small", "4"),
+     ]:
+         raise ValueError("incomplete comparison")

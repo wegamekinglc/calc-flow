@@ -1038,6 +1038,14 @@ fails, the usual row comparison still checks the sequence and identifies
 the first violation. Comparisons across batch boundaries continue to use
 encoded identities.
 
+The asynchronous runner keeps the most recent verified period with a weak
+reference to the immutable key array. When the ordered batch becomes final,
+the StateTable router can reuse the period for that exact array. It still
+checks that the first cycle contains distinct keys. A different array,
+including a slice or concatenation, goes through normal routing checks.
+A retry or checkpoint restore discards the proof. It adds no key buffers
+to retained state and does not change checkpoint formats.
+
 Whenever the only entity column is a non-null Utf8 column, whatever the
 time and sequence types, entity routing assigns
 batch-local IDs from the string values and row-encodes each distinct entity
@@ -1082,7 +1090,7 @@ durable history and state layout.
 A checkpoint-enabled runner can use its managed CPU pool for one Float64
 Rows mean on a StateTable. The finalized input must form complete repetitions
 of a cycle of distinct, non-null Utf8 keys in a single partition column. The
-router verifies both string bytes and offsets for the whole batch. A cycle
+router requires verified string bytes and offsets for the whole batch. A cycle
 contains at most 128 keys. Each key must have at least 64 times as many input
 rows as retained window slots to bound the cost of copying ring pages.
 

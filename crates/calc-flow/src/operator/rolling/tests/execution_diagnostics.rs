@@ -427,8 +427,6 @@ async fn observed_watermark(
 
 #[tokio::test]
 async fn ordered_mean_checks_the_utf8_cycle_once_per_complete_batch() {
-    use crate::operator::rolling::kernel::UTF8_LAG_CHECKS;
-
     let rows = ["", "a", "ab", "é"]
         .into_iter()
         .cycle()
@@ -443,52 +441,82 @@ async fn ordered_mean_checks_the_utf8_cycle_once_per_complete_batch() {
         (4096, &[511, 1023][..], 3),
         (2048, &[1023][..], 3),
     ] {
-        let spec = kernel_spec(json!([aggregate_output("mean", "price", "mean", 20)]));
-        let mut operator = RollingOperator::new("rolling", input.schema(), spec).unwrap();
-        let expected = reference_output(&operator, &input);
-        let job = crate::StreamJobContext::new(
-            7,
-            TEST_FINGERPRINT,
-            JsonMap::new(),
-            None,
-            crate::CancellationToken::new(),
-        );
-        let store = RollingMetricsStore::default();
-        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
-        UTF8_LAG_CHECKS.set(0);
-        for start in (0..input.num_rows()).step_by(batch_rows) {
-            let batch = input.slice(start, batch_rows);
-            observed_data(&mut operator, &job, &store, &mut output, batch)
-                .await
-                .unwrap();
-        }
-        assert_eq!(UTF8_LAG_CHECKS.get(), input.num_rows() / batch_rows);
-        for &time in watermarks {
-            observed_watermark(&mut operator, &job, &store, &mut output, time)
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            UTF8_LAG_CHECKS.get(),
-            scans,
-            "rows {batch_rows}, watermarks {watermarks:?}"
-        );
-        let records = output
-            .drain("output")
-            .into_iter()
-            .flat_map(|message| {
-                message
-                    .as_data()
-                    .unwrap()
-                    .table_payload()
-                    .unwrap()
-                    .batches()
-                    .to_vec()
-            })
+        let batches = (0..input.num_rows())
+            .step_by(batch_rows)
+            .map(|start| input.slice(start, batch_rows))
             .collect::<Vec<_>>();
-        assert_eq!(
-            concat_batches(&expected.schema(), &records).unwrap(),
-            expected
-        );
+        check_ordered_cycles(batches, watermarks, scans).await;
     }
+}
+
+#[tokio::test]
+async fn queued_key_cycles_are_not_interchangeable_at_the_same_length() {
+    let batch = |keys: &[&str], start: i64| {
+        let width = i64::try_from(keys.len()).unwrap();
+        let rows = keys
+            .iter()
+            .copied()
+            .cycle()
+            .zip(0..2048)
+            .map(|(key, i)| (start + i64::from(i) / width, key, 0, Some(f64::from(i))))
+            .collect::<Vec<_>>();
+        float64_fast_record(&rows)
+    };
+    // The second array is still live when the first watermark closes the first.
+    // Neither batch may use a proof that belongs to the other array.
+    let batches = vec![batch(&["a", "b", "c", "d"], 0), batch(&["a", "b"], 512)];
+    check_ordered_cycles(batches, &[511, 1535], 4).await;
+}
+
+async fn check_ordered_cycles(batches: Vec<RecordBatch>, watermarks: &[i64], scans: usize) {
+    use crate::operator::rolling::kernel::UTF8_LAG_CHECKS;
+    let input = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let received = batches.len();
+    let spec = kernel_spec(json!([aggregate_output("mean", "price", "mean", 20)]));
+    let mut operator = RollingOperator::new("rolling", input.schema(), spec).unwrap();
+    let expected = reference_output(&operator, &input);
+    let job = crate::StreamJobContext::new(
+        7,
+        TEST_FINGERPRINT,
+        JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let store = RollingMetricsStore::default();
+    let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+    UTF8_LAG_CHECKS.set(0);
+    for batch in batches {
+        observed_data(&mut operator, &job, &store, &mut output, batch)
+            .await
+            .unwrap();
+    }
+    assert_eq!(UTF8_LAG_CHECKS.get(), received);
+    for &time in watermarks {
+        observed_watermark(&mut operator, &job, &store, &mut output, time)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        UTF8_LAG_CHECKS.get(),
+        scans,
+        "batches {received}, watermarks {watermarks:?}"
+    );
+    assert_cached_rolling_charge(&operator);
+    let records = output
+        .drain("output")
+        .into_iter()
+        .flat_map(|message| {
+            message
+                .as_data()
+                .unwrap()
+                .table_payload()
+                .unwrap()
+                .batches()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        concat_batches(&expected.schema(), &records).unwrap(),
+        expected
+    );
 }
