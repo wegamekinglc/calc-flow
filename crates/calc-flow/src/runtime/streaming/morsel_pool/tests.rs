@@ -701,3 +701,63 @@ fn queued_cancellation_contains_input_destructor_panics() {
     first.join().unwrap();
     pool.close_and_join().unwrap();
 }
+
+#[test]
+fn grouped_submission_keeps_ticket_order_and_refunds_each_lane() {
+    let mut pool = MorselPool::new("grouped", config(2)).unwrap();
+    let client = pool.client();
+    let mut lanes = std::collections::VecDeque::from([3, 7]);
+    let tickets = client
+        .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+        .unwrap()
+        .expect("both requests fit");
+    assert!(lanes.is_empty());
+    let outputs: Vec<_> = tickets
+        .into_iter()
+        .map(|ticket| ticket.join().unwrap())
+        .collect();
+    assert_eq!(outputs, [3, 7]);
+    pool.close_and_join().unwrap();
+    assert_eq!(client.usage(), MorselUsage::default());
+}
+
+#[test]
+fn grouped_admission_never_consumes_a_prefix_when_the_group_does_not_fit() {
+    for limits in [
+        MorselPoolConfig {
+            max_morsels: 1,
+            ..config(2)
+        },
+        MorselPoolConfig {
+            max_rows: 9,
+            ..config(2)
+        },
+        MorselPoolConfig {
+            max_bytes: 15,
+            ..config(2)
+        },
+    ] {
+        let mut pool = MorselPool::new("partial", limits).unwrap();
+        let client = pool.client();
+        let mut lanes = std::collections::VecDeque::from([3, 7]);
+        assert!(
+            client
+                .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(lanes, [3, 7]);
+        assert_eq!(client.usage(), MorselUsage::default());
+        for lane in lanes {
+            assert_eq!(
+                client
+                    .submit(lane, cost(lane, 8), |v, _| Ok(v))
+                    .unwrap()
+                    .join()
+                    .unwrap(),
+                lane
+            );
+        }
+        pool.close_and_join().unwrap();
+    }
+}
