@@ -71,15 +71,7 @@ impl PendingSlab<'_> {
         let task_id = context.task_id()?;
         let owner = context.job().morsel_owner()?;
         let lanes = self.lane_count(window, context)?;
-        let width = self.routing.keys.len();
-        let state_bytes = NumericLane::scratch_bytes(width, window, plan.groups.len())?;
-        let column = output_bytes(self.rows, width, lanes)?.checked_add(
-            (lanes + 1) * size_of::<Column>() + size_of::<Vec<f64>>() + size_of::<ArrayRef>(),
-        )?;
-        let bytes = column
-            .checked_mul(plan.outputs.len())?
-            .checked_add(state_bytes)?
-            .checked_add(lanes * (size_of::<Lane>() + size_of::<NumericLane>()))?;
+        let bytes = self.scratch_bytes(plan, window, lanes)?;
         let reservation = owner.reserve_numeric(self.rows, bytes)?;
         Some(Schedule {
             owner,
@@ -87,6 +79,23 @@ impl PendingSlab<'_> {
             lanes,
             reservation,
         })
+    }
+
+    fn scratch_bytes(
+        &self,
+        plan: &RollingKernelPlan,
+        window: usize,
+        lanes: usize,
+    ) -> Option<usize> {
+        let width = self.routing.keys.len();
+        let state_bytes = NumericLane::scratch_bytes(width, window, plan.groups.len())?;
+        let column = output_bytes(self.rows, width, lanes)?.checked_add(
+            (lanes + 1) * size_of::<Column>() + size_of::<Vec<f64>>() + size_of::<ArrayRef>(),
+        )?;
+        column
+            .checked_mul(plan.outputs.len())?
+            .checked_add(state_bytes)?
+            .checked_add(lanes * (size_of::<Lane>() + size_of::<NumericLane>()))
     }
 }
 
@@ -309,12 +318,19 @@ fn append_numeric(columns: &mut [Column], stats: &[NumericAccumulator]) -> Resul
 // The operator reserves both the private and final values before dispatch.
 // Include the separately rounded validity maps, even for dense input.
 fn output_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
-    let mask = |n: usize| n.div_ceil(8).checked_next_multiple_of(64);
-    let per_lane = rows.checked_sub(first)?.checked_div(lanes)?;
     rows.checked_mul(2 * size_of::<f64>())?
-        .checked_add(mask(first)?)?
-        .checked_add(lanes.checked_mul(mask(per_lane)?)?)?
-        .checked_add(mask(rows)?)
+        .checked_add(mask_bytes(first)?)?
+        .checked_add(lane_mask_bytes(rows, first, lanes)?)?
+        .checked_add(mask_bytes(rows)?)
+}
+
+fn mask_bytes(rows: usize) -> Option<usize> {
+    rows.div_ceil(8).checked_next_multiple_of(64)
+}
+
+fn lane_mask_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
+    let per_lane = rows.checked_sub(first)?.checked_div(lanes)?;
+    lanes.checked_mul(mask_bytes(per_lane)?)
 }
 
 fn interleave(
@@ -403,5 +419,8 @@ mod tests {
             + lanes * mask(lane_rows)
             + mask(rows);
         assert_eq!(output_bytes(rows, width, lanes), Some(expected));
+        assert_eq!(output_bytes(rows, width, 0), None);
+        assert_eq!(output_bytes(width, rows, lanes), None);
+        assert_eq!(output_bytes(usize::MAX, width, lanes), None);
     }
 }

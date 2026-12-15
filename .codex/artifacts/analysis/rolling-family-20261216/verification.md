@@ -6,6 +6,15 @@ A 为主干 44c650229ad2ed6834a369812ce98b5d4071211e。复用从 8e3876bbd21600c
 
 构建和测试单独记录在[结果页](README.md)。构建与 Clippy 同时进行。正式样本另有编译负载检查。
 
+## 评审后变动
+
+性能样本固定对应 f2872836。评审时按两条复杂度意见拆分了临时内存计费函数，增加零任务数、首批宽度超过总行数和整数溢出断言。窗口更新、工作线程派发条件、结果合并和状态保存均未再改动。对两个版本中的输出字节计算函数做独立比对，17 个行数边界、131 个首周期宽度取值和 6 个任务数取值的 13,362 次结果均一致。未对重构另做计时。
+
+```bash
+cargo test --locked --offline -p calc-flow --lib --features benchmark-internals -- \
+    kernel::slab::periodic:: kernel::slab::tests::mean_lanes::
+```
+
 ## 复用测试脚本
 
 在含本报告的仓库根目录使用已装 benchmark 依赖的 Python 运行。把原有 [Rolling 配对脚本](../rolling-slab-lanes-20261214/measure.py) 和[统计脚本](../rolling-slab-lanes-20261214/summarize.py) 复制到临时目录，用[补丁](harness.patch)替换夹具、线程数和派发校验。配对顺序、计时、指纹和资源验证沿用原实现。对照检查发现收集端已写入全部结果时，后台的批数指标仍可能少一批。正式采样前已将批次数改为收集端实际写入的 Arrow 表数。仍然核对预定批数、总行数、顺序和完整输出。
