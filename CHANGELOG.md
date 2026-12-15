@@ -11,7 +11,8 @@ measurements. Use the current guides for supported behavior.
 
 - 2026-12-16 — Extend [periodic rolling execution](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   to floating-point sums, variances, standard deviations and multiple
-  windows over a shared column. Preserve keyed page capacity when copying
+  windows over a shared column. See the [paired performance report](.codex/artifacts/analysis/rolling-family-20261216/README.md).
+  Preserve keyed page capacity when copying
   frozen state so subsequent growth keeps the size recorded for checkpoint
   recovery.
 
