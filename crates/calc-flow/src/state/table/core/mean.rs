@@ -243,6 +243,33 @@ mod tests {
     use crate::state::EntityKey;
 
     #[test]
+    fn long_mean_cycles_only_write_the_boundary_windows() {
+        use super::super::RING_WRITES;
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("mean", 20);
+        table.set_numeric_dispersion(column, 0, false);
+        table.begin().unwrap();
+        let order = [b"a", b"b"].map(|key| {
+            table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        let values = Float64Array::from_iter_values((0..2602).map(f64::from));
+        let (_, mut lanes) = table
+            .split_mean_cycle(&order, &values, false, 20, 2)
+            .unwrap();
+        RING_WRITES.set(0);
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            let output = lane.evaluate(|_| Ok(())).unwrap();
+            let expected = (1..1301).map(|tick| {
+                (tick >= 19).then(|| f64::from(2 * tick + i32::try_from(index).unwrap() - 19))
+            });
+            assert_eq!(output, expected.collect::<Float64Array>());
+        }
+        assert_eq!(RING_WRITES.get(), 2 * (19 + 20));
+    }
+
+    #[test]
     fn finite_mean_lanes_skip_generic_updates_between_rebuilds() {
         use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
         let mut table = StateTable::with_checkpointing(true);
