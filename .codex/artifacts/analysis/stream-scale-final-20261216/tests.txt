@@ -1,0 +1,118 @@
+Integration tests before adapting lane counts
+
+running 2 tests
+test runtime::streaming::morsel_pool::tests::split_mean_group_fits_two_tasks_per_worker ... FAILED
+test operator::rolling::kernel::slab::mean::tests::mean_merge_keeps_the_reserved_allocation_and_every_row ... FAILED
+
+failures:
+
+---- runtime::streaming::morsel_pool::tests::split_mean_group_fits_two_tasks_per_worker stdout ----
+
+thread 'runtime::streaming::morsel_pool::tests::split_mean_group_fits_two_tasks_per_worker' panicked at crates/calc-flow/src/runtime/streaming/morsel_pool/tests.rs:896:14:
+the full split fits
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- operator::rolling::kernel::slab::mean::tests::mean_merge_keeps_the_reserved_allocation_and_every_row stdout ----
+
+thread 'operator::rolling::kernel::slab::mean::tests::mean_merge_keeps_the_reserved_allocation_and_every_row' panicked at crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs:320:14:
+internal error: entered unreachable code: mean dispatch uses two or four lanes
+
+
+failures:
+    operator::rolling::kernel::slab::mean::tests::mean_merge_keeps_the_reserved_allocation_and_every_row
+    runtime::streaming::morsel_pool::tests::split_mean_group_fits_two_tasks_per_worker
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 3635 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p calc-flow --lib`
+
+Focused Rust checks on 5b3b8ba1
+
+running 80 tests
+test operator::rolling::kernel::tests::direct_stream_order_proof_does_not_encode_every_row ... ok
+test operator::rolling::kernel::tests::periodic_offsets_check_every_block_position_and_tail ... ok
+test operator::rolling::kernel::tests::direct_stream_order_proof_matches_row_encoding_at_boundaries ... ok
+test operator::rolling::kernel::tests::redundant_stream_order_preserves_encoded_cross_batch_bounds ... ok
+test operator::rolling::kernel::tests::test_repeated_utf8_routing_handles_small_and_nullable_input ... ok
+test operator::rolling::kernel::tests::signed_stream_order_proof_matches_row_encoding_at_boundaries ... ok
+test operator::rolling::kernel::tests::periodic_stream_order_skips_per_row_comparisons_on_sliced_input ... ok
+test operator::rolling::kernel::tests::test_repeated_utf8_routing_matches_encoded_routing_with_bounded_row_visits ... ok
+test operator::rolling::kernel::tests::redundant_stream_order_columns_do_not_encode_every_row ... ok
+test operator::rolling::kernel::tests::signed_stream_order_proof_does_not_encode_every_row ... ok
+test operator::rolling::kernel::tests::periodic_stream_order_rejects_bad_cycles_before_scanning_key_bytes ... ok
+test operator::rolling::ordered_stream::tests::test_duration_tail_counts_every_transition_before_the_retained_suffix ... ok
+test runtime::streaming::morsel_pool::tests::async_ticket_join_does_not_block_the_caller ... ok
+test operator::rolling::tests::ordered_rolling_history_budget_failure_restores_records_for_retry ... ok
+test operator::rolling::tests::ordered_rolling_budget_failure_restores_partially_closed_record ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_observe_incremental_history_and_serial_calls ... ok
+test runtime::streaming::morsel_pool::tests::closed_pool_rejects_inline_execution ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_general_replacement_history ... ok
+test runtime::streaming::morsel_pool::tests::async_admission_waits_for_capacity_without_blocking ... ok
+test operator::rolling::kernel::tests::test_repeated_utf8_routing_rejects_inexact_cycles ... ok
+test operator::rolling::kernel::tests::periodic_stream_order_preserves_first_violation_and_ties ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_preserve_general_prepared_prefix_on_later_entity_error ... ok
+test operator::rolling::ordered_stream::tests::routed_entity_tails_reject_inconsistent_routing ... ok
+test runtime::streaming::morsel_pool::tests::direct_cancellation_wakes_blocked_admission ... ok
+test runtime::streaming::morsel_pool::tests::admission_accounting_uses_checked_arithmetic ... ok
+test runtime::streaming::morsel_pool::tests::nested_large_execute_is_rejected_without_waiting ... ok
+test runtime::streaming::morsel_pool::tests::nested_ticket_join_is_rejected_without_waiting ... ok
+test runtime::streaming::morsel_pool::tests::ordinary_failure_cancels_siblings_and_refunds_reservations ... ok
+test runtime::streaming::morsel_pool::tests::panic_becomes_task_failure_cancels_siblings_and_refunds_reservations ... ok
+test runtime::streaming::morsel_pool::tests::grouped_submission_keeps_ticket_order_and_refunds_each_lane ... ok
+test operator::rolling::tests::ordered_duration::test_pending_window_records_validate_finality_once_across_watermarks ... ok
+test runtime::streaming::morsel_pool::tests::pool_cancellation_signals_running_lease_and_teardown_joins ... ok
+test runtime::streaming::morsel_pool::tests::queued_cancellation_contains_input_destructor_panics ... ok
+test runtime::streaming::morsel_pool::tests::grouped_admission_never_consumes_a_prefix_when_the_group_does_not_fit ... ok
+test runtime::streaming::morsel_pool::tests::grouped_submission_preserves_busy_limits_and_rejects_cancellation ... ok
+test runtime::streaming::morsel_pool::tests::returning_worker_gives_a_waiter_one_chance_then_takes_the_head ... ok
+test runtime::streaming::morsel_pool::tests::abandoned_running_ticket_is_settled_and_refunded_by_teardown ... ok
+test runtime::streaming::morsel_pool::tests::individual_row_and_byte_bounds_are_rejected_before_queueing ... ok
+test runtime::streaming::morsel_pool::tests::settled_ticket_can_join_after_pool_drop ... ok
+test runtime::streaming::morsel_pool::tests::small_execute_runs_inline_without_pool_admission ... ok
+test runtime::streaming::morsel_pool::tests::queued_ticket_cancellation_settles_without_running_work ... ok
+test runtime::streaming::morsel_pool::tests::nested_execution_is_rejected_across_pools ... ok
+test runtime::streaming::morsel_pool::tests::grouped_peer_takes_head_while_returning_worker_rechecks_fifo ... ok
+test state::table::core::mean::tests::dense_mean_input_uses_the_arrow_slice_and_nan_policy ... ok
+test runtime::streaming::morsel_pool::tests::returning_worker_rechecks_cancellation_after_yielding ... ok
+test runtime::streaming::morsel_pool::tests::wide_pool_leaves_group_for_individual_wakeups ... ok
+test state::table::core::mean::tests::finite_mean_lanes_skip_generic_updates_between_rebuilds ... ok
+test state::table::core::mean::tests::mean_output_reservation_covers_first_lane_and_final_buffers ... ok
+test state::table::core::mean::tests::long_mean_cycles_only_write_the_boundary_windows ... ok
+test state::table::core::mean::tests::mean_install_records_one_undo_per_page_even_after_wraparound ... ok
+test runtime::streaming::morsel_pool::tests::workers_claim_immediately_without_a_spare_waiter ... ok
+test runtime::streaming::morsel_pool::tests::split_mean_group_fits_two_tasks_per_worker ... ok
+test operator::rolling::ordered_stream::tests::routed_entity_tails_match_the_forward_walk ... ok
+test state::table::core::mean::tests::sliced_mean_lanes_preserve_nulls_and_nan_policy ... ok
+test operator::rolling::ordered_stream::tests::abandoned_error_cleanup_retains_consumed_and_pending_failures ... ok
+test runtime::streaming::morsel_pool::tests::byte_admission_waits_for_capacity ... ok
+test runtime::streaming::morsel_pool::tests::count_admission_waits_for_capacity ... ok
+test runtime::streaming::morsel_pool::tests::row_admission_waits_for_capacity ... ok
+test operator::rolling::kernel::slab::mean::tests::mean_merge_keeps_the_reserved_allocation_and_every_row ... ok
+test state::table::page_tests::mean_worker_uses_reserved_output_storage ... ok
+test operator::rolling::ordered_stream::tests::abandoned_partial_join_retains_consumed_lane_failure ... ok
+test state::table::core::mean::tests::input_history_matches_scalar_means_and_next_batch_state ... ok
+test operator::rolling::ordered_stream::tests::merge_retains_unselected_lane_failures_as_secondary ... ok
+test operator::rolling::kernel::tests::signed_stream_order_proof_matches_row_encoding ... ok
+test operator::rolling::ordered_stream::tests::abandoned_morsel_panic_is_secondary_and_settles_actual_work_once ... ok
+test operator::rolling::tests::execution_diagnostics::queued_key_cycles_are_not_interchangeable_at_the_same_length ... ok
+test operator::rolling::ordered_stream::tests::abandoned_partial_join_only_drains_unobserved_failures ... ok
+test operator::rolling::tests::execution_diagnostics::ordered_mean_checks_the_utf8_cycle_once_per_complete_batch ... ok
+test runtime::streaming::morsel_pool::tests::cancellation_synchronizes_with_admission_entering_its_wait ... ok
+test operator::rolling::kernel::tests::direct_stream_order_proof_matches_row_encoding ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::mean_validity_follows_the_last_null_across_unequal_lanes ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::dropping_pending_mean_restores_the_first_tick_and_drains_workers ... ok
+test runtime::streaming::runner::entity_work_tests::checkpointed_single_mean_dispatches_at_the_finalized_batch_boundary ... ok
+test runtime::streaming::runner::entity_work_tests::lifecycle_tests::checkpoint_tests::native_rolling_checkpoint_restores_pending_rows_at_the_next_watermark ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::insufficient_mean_scratch_keeps_serial_state_and_output ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::busy_owner_and_checkpoint_free_jobs_keep_mean_serial ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_small_batch_from_actual_parallel ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::mean_merge_batches_full_ticks ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::finer_mean_tasks_keep_serial_output_and_respect_the_pool_and_scratch_limits ... ok
+
+test result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 3557 filtered out; finished in 3.93s
+
+Python checks on 5b3b8ba1
+
+.....                                                                    [100%]
+5 passed in 4.55s

@@ -1,0 +1,102 @@
+{
+  "base-2T": {
+    "checked": {
+      "passed": true,
+      "rows": 1048576,
+      "finite_rows": 1047360,
+      "max_abs_error": 2.842170943040401e-14
+    },
+    "digest": "bf1c425a05e01f4a735e255eca646091244a96650bd3b42173cd8a45eacdaa95",
+    "metrics": [
+      [
+        "cancelled",
+        2,
+        524224
+      ],
+      [
+        "completed",
+        2,
+        524224
+      ]
+    ],
+    "cut": [
+      2
+    ],
+    "resumed": 2
+  },
+  "candidate-2T": {
+    "checked": {
+      "passed": true,
+      "rows": 1048576,
+      "finite_rows": 1047360,
+      "max_abs_error": 2.842170943040401e-14
+    },
+    "digest": "bf1c425a05e01f4a735e255eca646091244a96650bd3b42173cd8a45eacdaa95",
+    "metrics": [
+      [
+        "cancelled",
+        4,
+        524224
+      ],
+      [
+        "completed",
+        4,
+        524224
+      ]
+    ],
+    "cut": [
+      2
+    ],
+    "resumed": 2
+  },
+  "base-4T": {
+    "checked": {
+      "passed": true,
+      "rows": 1048576,
+      "finite_rows": 1047360,
+      "max_abs_error": 2.842170943040401e-14
+    },
+    "digest": "bf1c425a05e01f4a735e255eca646091244a96650bd3b42173cd8a45eacdaa95",
+    "metrics": [
+      [
+        "cancelled",
+        4,
+        524224
+      ],
+      [
+        "completed",
+        4,
+        524224
+      ]
+    ],
+    "cut": [
+      2
+    ],
+    "resumed": 2
+  },
+  "candidate-4T": {
+    "checked": {
+      "passed": true,
+      "rows": 1048576,
+      "finite_rows": 1047360,
+      "max_abs_error": 2.842170943040401e-14
+    },
+    "digest": "bf1c425a05e01f4a735e255eca646091244a96650bd3b42173cd8a45eacdaa95",
+    "metrics": [
+      [
+        "cancelled",
+        8,
+        524224
+      ],
+      [
+        "completed",
+        8,
+        524224
+      ]
+    ],
+    "cut": [
+      2
+    ],
+    "resumed": 2
+  }
+}
