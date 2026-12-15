@@ -1,0 +1,144 @@
+diff --git a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+index 0de3a495..0dedf7f8 100644
+--- a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
++++ b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+@@ -60,6 +60,7 @@ pub(crate) struct MorselUsage {
+ }
+
+ struct PoolState {
++    waiting: usize,
+     queue: VecDeque<Box<dyn Job>>,
+     usage: MorselUsage,
+     closed: bool,
+@@ -442,6 +443,7 @@ impl MorselPool {
+             name: name.to_owned(),
+             config,
+             state: Mutex::new(PoolState {
++                waiting: 0,
+                 queue: VecDeque::new(),
+                 usage: MorselUsage::default(),
+                 closed: false,
+@@ -667,8 +669,23 @@ impl Inner {
+         Ok(())
+     }
+
+-    fn next_job(&self) -> Option<Box<dyn Job>> {
++    fn prefer_waiter(&self, state: &PoolState) -> bool {
++        self.config.workers == 4
++            && !state.queue.is_empty()
++            && state.waiting >= state.queue.len()
++            && !state.closed
++            && !self.cancelled.load(Ordering::Acquire)
++    }
++
++    fn next_job(&self, completed: bool, yield_once: impl FnOnce()) -> Option<Box<dyn Job>> {
+         let mut state = lock(&self.state);
++        // Give a notified peer one opportunity to take the head. The queue
++        // stays available and cancellation is checked again after relocking.
++        if completed && self.prefer_waiter(&state) {
++            drop(state);
++            yield_once();
++            state = lock(&self.state);
++        }
+         loop {
+             if self.cancelled.load(Ordering::Acquire) {
+                 if let Some(job) = state.queue.pop_front() {
+@@ -685,10 +702,12 @@ impl Inner {
+             if state.closed {
+                 return None;
+             }
++            state.waiting += 1;
+             state = self
+                 .ready
+                 .wait(state)
+                 .unwrap_or_else(|error| panic!("morsel queue lock poisoned: {error}"));
++            state.waiting -= 1;
+         }
+     }
+
+@@ -736,9 +755,11 @@ impl Inner {
+     reason = "the spawned worker owns its pool Arc for its full lifetime"
+ )]
+ fn worker_loop(inner: Arc<Inner>) {
+-    while let Some(job) = inner.next_job() {
++    let mut completed = false;
++    while let Some(job) = inner.next_job(completed, thread::yield_now) {
+         CURRENT_POOL.with(|current| current.set(inner.id));
+         job.execute(&inner);
++        completed = true;
+         CURRENT_POOL.with(|current| current.set(0));
+     }
+     CURRENT_POOL.with(|current| current.set(0));
+diff --git a/crates/calc-flow/src/runtime/streaming/morsel_pool/tests.rs b/crates/calc-flow/src/runtime/streaming/morsel_pool/tests.rs
+index 4bc45613..0f92dea6 100644
+--- a/crates/calc-flow/src/runtime/streaming/morsel_pool/tests.rs
++++ b/crates/calc-flow/src/runtime/streaming/morsel_pool/tests.rs
+@@ -701,3 +701,68 @@ fn queued_cancellation_contains_input_destructor_panics() {
+     first.join().unwrap();
+     pool.close_and_join().unwrap();
+ }
++
++// No live workers. Drive the queue deterministically, including the instant
++// between releasing the mutex for a waiting peer and checking the queue again.
++fn stalled_queue(workers: usize, waiting: usize) -> MorselPool {
++    let mut pool = MorselPool::new("handoff", config(workers)).unwrap();
++    pool.close_and_join().unwrap();
++    pool.closed = false;
++    pool.inner.cancelled.store(false, Ordering::Release);
++    let mut state = super::lock(&pool.inner.state);
++    state.closed = false;
++    state.waiting = waiting;
++    drop(state);
++    pool
++}
++
++#[test]
++fn returning_worker_gives_a_waiter_one_chance_then_takes_the_head() {
++    let pool = stalled_queue(4, 1);
++    let ticket = pool.client().submit(7, cost(1, 8), |v, _| Ok(v)).unwrap();
++    let mut yielded = false;
++    let job = pool
++        .inner
++        .next_job(true, || {
++            assert!(pool.inner.state.try_lock().is_ok());
++            yielded = true;
++        })
++        .unwrap();
++    assert!(yielded);
++    assert_eq!(job.id(), ticket.id);
++    job.execute(&pool.inner);
++    assert_eq!(ticket.join().unwrap(), 7);
++    assert_eq!(pool.usage(), MorselUsage::default());
++}
++
++#[test]
++fn returning_worker_rechecks_cancellation_after_yielding() {
++    let pool = stalled_queue(4, 1);
++    let ticket = pool.client().submit(7, cost(1, 8), |v, _| Ok(v)).unwrap();
++    let job = pool.inner.next_job(true, || pool.cancellation().cancel());
++    assert!(job.is_none());
++    assert_cancelled(ticket.join());
++    assert_eq!(pool.usage(), MorselUsage::default());
++}
++
++#[test]
++fn workers_claim_immediately_without_a_spare_waiter() {
++    for (workers, waiting, completed, queued) in [
++        (4, 1, false, 1),
++        (4, 0, true, 1),
++        (2, 1, true, 1),
++        (4, 1, true, 2),
++    ] {
++        let pool = stalled_queue(workers, waiting);
++        let tickets: Vec<_> = (0..queued)
++            .map(|i| pool.client().submit(i, cost(1, 8), |v, _| Ok(v)).unwrap())
++            .collect();
++        let job = pool
++            .inner
++            .next_job(completed, || panic!("unnecessary yield"))
++            .unwrap();
++        assert_eq!(job.id(), tickets[0].id);
++        job.execute(&pool.inner);
++        assert_eq!(tickets.into_iter().next().unwrap().join().unwrap(), 0);
++    }
++}

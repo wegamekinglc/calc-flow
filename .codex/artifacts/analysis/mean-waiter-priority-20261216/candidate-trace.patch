@@ -1,0 +1,58 @@
+--- a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
++++ b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+@@ -254,7 +254,10 @@
+             run_id: pool.name.clone(),
+         };
+         lease.check()?;
+-        operation(input, &lease)
++        crate::benchmark_internals::history::mark("start", self.ticket.id);
++        let result = operation(input, &lease);
++        crate::benchmark_internals::history::mark("end", self.ticket.id);
++        result
+     }
+ }
+
+@@ -665,6 +668,7 @@
+             });
+         }
+         state.queue.push_back(Box::new(work));
++        crate::benchmark_internals::history::mark("queued", state.queue.back().unwrap().id());
+         self.ready.notify_one();
+         Ok(())
+     }
+@@ -682,6 +686,7 @@
+         // Give a notified peer one opportunity to take the head. The queue
+         // stays available and cancellation is checked again after relocking.
+         if completed && self.prefer_waiter(&state) {
++            crate::benchmark_internals::history::mark("offer", state.queue.front().unwrap().id());
+             drop(state);
+             yield_once();
+             state = lock(&self.state);
+@@ -697,16 +702,19 @@
+                 return None;
+             }
+             if let Some(job) = state.queue.pop_front() {
++                crate::benchmark_internals::history::mark("dequeued", job.id());
+                 return Some(job);
+             }
+             if state.closed {
+                 return None;
+             }
++            crate::benchmark_internals::history::mark("waiting", 0);
+             state.waiting += 1;
+             state = self
+                 .ready
+                 .wait(state)
+                 .unwrap_or_else(|error| panic!("morsel queue lock poisoned: {error}"));
++            crate::benchmark_internals::history::mark("awake", 0);
+             state.waiting -= 1;
+         }
+     }
+@@ -755,6 +763,7 @@
+     reason = "the spawned worker owns its pool Arc for its full lifetime"
+ )]
+ fn worker_loop(inner: Arc<Inner>) {
++    crate::benchmark_internals::history::mark("online", 0);
+     let mut completed = false;
+     while let Some(job) = inner.next_job(completed, thread::yield_now) {
+         CURRENT_POOL.with(|current| current.set(inner.id));

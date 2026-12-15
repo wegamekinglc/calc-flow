@@ -1,0 +1,49 @@
+--- a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
++++ b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+@@ -253,7 +253,10 @@
+             run_id: pool.name.clone(),
+         };
+         lease.check()?;
+-        operation(input, &lease)
++        crate::benchmark_internals::history::mark("start", self.ticket.id);
++        let result = operation(input, &lease);
++        crate::benchmark_internals::history::mark("end", self.ticket.id);
++        result
+     }
+ }
+
+@@ -663,6 +666,7 @@
+             });
+         }
+         state.queue.push_back(Box::new(work));
++        crate::benchmark_internals::history::mark("queued", state.queue.back().unwrap().id());
+         self.ready.notify_one();
+         Ok(())
+     }
+@@ -680,15 +684,18 @@
+                 return None;
+             }
+             if let Some(job) = state.queue.pop_front() {
++                crate::benchmark_internals::history::mark("dequeued", job.id());
+                 return Some(job);
+             }
+             if state.closed {
+                 return None;
+             }
++            crate::benchmark_internals::history::mark("waiting", 0);
+             state = self
+                 .ready
+                 .wait(state)
+                 .unwrap_or_else(|error| panic!("morsel queue lock poisoned: {error}"));
++            crate::benchmark_internals::history::mark("awake", 0);
+         }
+     }
+
+@@ -736,6 +743,7 @@
+     reason = "the spawned worker owns its pool Arc for its full lifetime"
+ )]
+ fn worker_loop(inner: Arc<Inner>) {
++    crate::benchmark_internals::history::mark("online", 0);
+     while let Some(job) = inner.next_job() {
+         CURRENT_POOL.with(|current| current.set(inner.id));
+         job.execute(&inner);
