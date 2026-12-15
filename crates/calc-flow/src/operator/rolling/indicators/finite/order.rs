@@ -6,17 +6,28 @@ use crate::operator::rolling::{BufferedRow, Result, operator_error};
 pub(super) fn sort(rows: &mut [BufferedRow], node: &str, check: Check<'_>) -> Result<()> {
     check()?;
     let mut ordered = true;
+    let mut first_duplicate = None;
     for (position, pair) in rows.windows(2).enumerate() {
         if pair[0].identity > pair[1].identity {
             ordered = false;
             break;
+        }
+        if pair[0].identity == pair[1].identity && first_duplicate.is_none() {
+            first_duplicate = Some(pair[0].identity.event_time);
         }
         if position.is_multiple_of(4_096) {
             check()?;
         }
     }
     if ordered {
-        return duplicates(rows, node, check);
+        if let Some(event_time) = first_duplicate {
+            return Err(operator_error(
+                node,
+                &format!("duplicate row identity at event_time_micros={event_time}"),
+            ));
+        }
+        check()?;
+        return Ok(());
     }
     for root in (0..rows.len() / 2).rev() {
         sift(rows, root, rows.len(), check)?;
