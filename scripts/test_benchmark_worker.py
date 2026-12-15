@@ -69,6 +69,17 @@ class BenchmarkWorkerTests(unittest.TestCase):
         )
         active.close.assert_called_once_with()
 
+    def test_sample_records_worker_peak_rss_when_correctness_is_present(self):
+        active = self.factory.return_value
+        active.sample.return_value = {
+            "seconds": 1.0,
+            "correctness": {"passed": True},
+        }
+        response, prepared = dispatch({"operation": "sample"}, active, self.root)
+        self.assertIs(prepared, active)
+        self.assertEqual(response["seconds"], 1.0)
+        self.assertGreater(response["process_peak_rss_bytes"], 0)
+
     def test_report_operator_uses_the_same_worker_lifecycle(self):
         adapter = ModuleType("benchmarks.report_operator_measure")
         adapter.ReportOperatorCase = Mock()

@@ -922,6 +922,27 @@ class BenchmarkSuiteTests(unittest.TestCase):
             ):
                 comparison(measured_case(candidate=[candidate] * 2))
 
+    def test_report_exposes_worker_peak_rss(self):
+        report = render_report(
+            [
+                measured_case(
+                    evidence=[
+                        {
+                            "samples": {
+                                "baseline": [{"process_peak_rss_bytes": 128 << 20}],
+                                "candidate": [{"process_peak_rss_bytes": 256 << 20}],
+                            }
+                        }
+                    ]
+                )
+            ],
+            [],
+        )
+        self.assertIn("Base peak RSS MiB", report)
+        self.assertIn("Head peak RSS MiB", report)
+        self.assertIn("128.00", report)
+        self.assertIn("256.00", report)
+
     def test_report_exposes_batch_rows_and_worker_environment(self):
         report = render_report([measured_case(batch_rows=64_000)], [])
         self.assertIn("N=100, B=64,000", report)
