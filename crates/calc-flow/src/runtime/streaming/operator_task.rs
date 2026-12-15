@@ -1568,7 +1568,7 @@ async fn receive_ready(
     let active_count = ingresses
         .iter()
         .filter(|(name, ingress)| is_active(name, ingress))
-        .take(4)
+        .take(5)
         .count();
     match active_count {
         1 => {
@@ -1638,6 +1638,50 @@ async fn receive_ready(
                 result = ingress_c.recv() => {
                     let message = result?;
                     Ok((ingress_key(name_c, ingress_c), message))
+                }
+            };
+        }
+        4 => {
+            let mut active = ingresses
+                .iter_mut()
+                .filter(|(name, ingress)| is_active(name, ingress));
+            let (name_a, ingress_a) = active.next().expect("first active ingress");
+            let (name_b, ingress_b) = active.next().expect("second active ingress");
+            let (name_c, ingress_c) = active.next().expect("third active ingress");
+            let (name_d, ingress_d) = active.next().expect("fourth active ingress");
+            let mut entries = [
+                (name_a.as_str(), ingress_a),
+                (name_b.as_str(), ingress_b),
+                (name_c.as_str(), ingress_c),
+                (name_d.as_str(), ingress_d),
+            ];
+            let start = last_ingress
+                .and_then(|last| entries.iter().position(|(name, _)| *name > last))
+                .unwrap_or(0);
+            entries.rotate_left(start);
+            let [
+                (name_a, ingress_a),
+                (name_b, ingress_b),
+                (name_c, ingress_c),
+                (name_d, ingress_d),
+            ] = entries;
+            return tokio::select! {
+                biased;
+                result = ingress_a.recv() => {
+                    let message = result?;
+                    Ok((ingress_key(name_a, ingress_a), message))
+                }
+                result = ingress_b.recv() => {
+                    let message = result?;
+                    Ok((ingress_key(name_b, ingress_b), message))
+                }
+                result = ingress_c.recv() => {
+                    let message = result?;
+                    Ok((ingress_key(name_c, ingress_c), message))
+                }
+                result = ingress_d.recv() => {
+                    let message = result?;
+                    Ok((ingress_key(name_d, ingress_d), message))
                 }
             };
         }
@@ -4516,6 +4560,53 @@ pub(super) mod tests {
                 ))
                 .unwrap();
             assert_eq!(fourth.0.as_ref(), "a");
+        });
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+    }
+
+    #[test]
+    fn four_active_ingresses_ready_receive_is_zero_alloc_and_rotates() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (mut a_tx, a_rx) = crate::edge_channel("a", EdgeBudget::default()).unwrap();
+        let (mut b_tx, b_rx) = crate::edge_channel("b", EdgeBudget::default()).unwrap();
+        let (mut c_tx, c_rx) = crate::edge_channel("c", EdgeBudget::default()).unwrap();
+        let (mut d_tx, d_rx) = crate::edge_channel("d", EdgeBudget::default()).unwrap();
+        for sequence in 0..2 {
+            runtime
+                .block_on(a_tx.send(StreamMessage::data(batch("A", sequence))))
+                .unwrap();
+            runtime
+                .block_on(b_tx.send(StreamMessage::data(batch("B", sequence))))
+                .unwrap();
+            runtime
+                .block_on(c_tx.send(StreamMessage::data(batch("C", sequence))))
+                .unwrap();
+            runtime
+                .block_on(d_tx.send(StreamMessage::data(batch("D", sequence))))
+                .unwrap();
+        }
+        let mut ingresses = BTreeMap::from([
+            ("a".into(), OperatorIngress::new("a", "a".into(), a_rx)),
+            ("b".into(), OperatorIngress::new("b", "b".into(), b_rx)),
+            ("c".into(), OperatorIngress::new("c", "c".into(), c_rx)),
+            ("d".into(), OperatorIngress::new("d", "d".into(), d_rx)),
+        ]);
+        let alignment = super::OperatorBarrierAlignment::default();
+        let measured = allocation_counter::measure(|| {
+            let mut last: Option<Arc<str>> = None;
+            for expected in ["a", "b", "c", "d", "a"] {
+                let selected = runtime
+                    .block_on(super::receive_ready(
+                        &mut ingresses,
+                        &alignment,
+                        last.as_deref(),
+                    ))
+                    .unwrap();
+                assert_eq!(selected.0.as_ref(), expected);
+                last = Some(Arc::clone(&selected.0));
+            }
         });
         assert_eq!(measured.count_total, 0, "{measured:?}");
     }
