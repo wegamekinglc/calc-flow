@@ -186,6 +186,7 @@ impl RollingOperator {
             .owned_mut()?
             .ordered
             .restore_front(records, last_identity);
+        self.ordered_cycle = None;
         if self.state.deferred_history {
             self.state.owned_mut()?.charge = original_charge;
             return Err(error);
@@ -224,7 +225,7 @@ impl RollingOperator {
         record: &RecordBatch,
         watermark: Option<EventTime>,
         observer: Option<&RollingMetricsRecorder>,
-    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    ) -> Result<Option<super::kernel::StreamOrder>> {
         let validation = observer.map(|recorder| recorder.stage(RollingStage::InputValidation));
         let on_time = self.wholly_on_time(record, watermark)?;
         if !on_time {
@@ -248,16 +249,17 @@ impl RollingOperator {
             return Ok(false);
         }
         let mut last = self.state.ordered.last_identity.clone();
+        let mut cycle = None;
         let mut prepared = Vec::new();
         for record in table
             .batches()
             .iter()
             .filter(|record| record.num_rows() != 0)
         {
-            let Some((first, end)) = self.buffered_order_bounds(record, watermark, observer)?
-            else {
+            let Some(order) = self.buffered_order_bounds(record, watermark, observer)? else {
                 return Ok(false);
             };
+            let (first, end) = order.bounds;
             if self.state.ordered.is_retry_record(record) {
                 // A rejected emission restores its records for retry. Reoffering
                 // one of those exact records is idempotent; it is not new state.
@@ -269,6 +271,7 @@ impl RollingOperator {
             {
                 return Ok(false);
             }
+            cycle = order.cycle;
             prepared.push(record.clone());
             last = Some(end.into_boxed_slice());
         }
@@ -279,9 +282,11 @@ impl RollingOperator {
         };
         let next_charge = self.state.charge.checked_add(incoming, &self.name)?;
         self.check_state_budget(next_charge, &self.name)?;
-        self.state.owned_mut()?.ordered.records.extend(prepared);
-        self.state.owned_mut()?.ordered.last_identity = last;
-        self.state.owned_mut()?.charge = next_charge;
+        let state = self.state.owned_mut()?;
+        state.ordered.records.extend(prepared);
+        self.ordered_cycle = cycle;
+        state.ordered.last_identity = last;
+        state.charge = next_charge;
         Ok(true)
     }
 
@@ -303,6 +308,7 @@ impl RollingOperator {
         self.check_state_budget(next_charge, &self.name)?;
         self.state.owned_mut()?.buffer.extend(materialized);
         self.state.owned_mut()?.ordered.clear();
+        self.ordered_cycle = None;
         self.state.owned_mut()?.charge = next_charge;
         Ok(())
     }
@@ -494,8 +500,11 @@ impl RollingOperator {
     ) -> Result<StreamKernelUpdate> {
         let observer = context.rolling_metrics();
         let node_id = context.operator_id();
+        let cycle = self.ordered_cycle.take();
         if let Some((plan, state)) = self.slab_state()? {
-            return plan.prepare_managed_slab(state, input, context).await;
+            return plan
+                .prepare_managed_slab(state, input, context, cycle.as_ref())
+                .await;
         }
         if let Some(update) = self.prepare_ordered_update_in_place(
             input,
@@ -987,6 +996,8 @@ impl NumericMorselMetrics {
 }
 
 pub(super) trait OrderedMorsel: Send + 'static {
+    const GROUP_SUBMISSION: bool = false;
+
     type Output: Send + 'static;
 
     fn row_count(&self) -> usize;
@@ -1129,6 +1140,14 @@ impl<Q: OrderedMorsel> NumericMorselGroup<Q> {
             observed: false,
             reservation,
         }
+    }
+
+    fn track(&mut self, ticket: MorselTicket<NumericLaneExit<Q::Output>>) {
+        #[cfg(test)]
+        self.owner.record_launch();
+        self.metrics.launched();
+        self.cancellations.push_back(ticket.clone());
+        self.tickets.push_back(ticket);
     }
 
     fn cancel(&self) {
@@ -1284,6 +1303,17 @@ pub(super) async fn run_ordered_morsels<Q: OrderedMorsel>(
         #[cfg(test)]
         &owner.hooks(),
     );
+    if Q::GROUP_SUBMISSION
+        && let Some(tickets) = client.try_submit_group(
+            &mut group.pending,
+            |input| input.cost,
+            |input, lease| Ok(input.execute(lease)),
+        )?
+    {
+        for ticket in tickets {
+            group.track(ticket);
+        }
+    }
     while let Some(input) = group.pending.pop_front() {
         #[cfg(test)]
         assert!(
@@ -1295,13 +1325,7 @@ pub(super) async fn run_ordered_morsels<Q: OrderedMorsel>(
             .submit_async(input, cost, |input, lease| Ok(input.execute(lease)))
             .await
         {
-            Ok(ticket) => {
-                #[cfg(test)]
-                owner.record_launch();
-                group.metrics.launched();
-                group.cancellations.push_back(ticket.clone());
-                group.tickets.push_back(ticket);
-            }
+            Ok(ticket) => group.track(ticket),
             Err(error) => {
                 group.cancel();
                 let _ = group.join().await;

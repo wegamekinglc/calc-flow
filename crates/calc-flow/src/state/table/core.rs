@@ -26,6 +26,7 @@ const PAGE_DESCRIPTOR_BYTES: usize = 64;
 #[cfg(test)]
 thread_local! {
     static NUMERIC_INPUT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RING_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NUMERIC_WINDOW_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RECURRENT_PAGE_BORROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -185,6 +186,8 @@ impl Ring {
     }
 
     fn write_numeric(&mut self, index: usize, value: Option<f64>) -> NumericRingUpdate {
+        #[cfg(test)]
+        RING_WRITES.set(RING_WRITES.get() + 1);
         let previous_head = self.head;
         let previous_len = self.len;
         let previous = std::mem::replace(&mut self.slots[index], RingValue::Float64(value));

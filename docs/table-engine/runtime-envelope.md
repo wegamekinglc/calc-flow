@@ -1081,18 +1081,32 @@ durable history and state layout.
 
 A checkpoint-enabled runner can use its managed CPU pool for one Float64
 Rows mean on a StateTable. The finalized input must form complete repetitions
-of a cycle of distinct, non-null Utf8 keys in a single partition column. The
-router verifies both string bytes and offsets for the whole batch. A cycle
-contains at most 128 keys. Each key must have at least 64 times as many input
-rows as retained window slots to bound the cost of copying ring pages.
+of a cycle of distinct, non-null Utf8 keys in a single partition column.
+The ordering check validates the string bytes and offsets. Routing may reuse
+that proof only for the same immutable key array. Otherwise it verifies
+repetition again. The router still checks the distinct keys in the first
+cycle. A cycle contains at most 128 keys. Each key must have at least 64
+times as many input rows as retained window slots.
 
-The runner selects four lanes when at least four Tokio workers and four job
+The runner selects four workers when at least four Tokio workers and four job
 CPU workers are available, the batch has at least 524,288 rows, and the cycle
-divides evenly into four parts. Otherwise it can select two lanes with two
-workers of each kind, at least 262,144 rows, and an even cycle length. A busy
-numeric group, insufficient scratch allowance, incomplete cycle or unsupported
-shape leaves the update on the serial path. Synchronous sessions retain their
-caller-thread execution.
+divides evenly into four parts. Otherwise it can select two workers with two
+workers of each kind, at least 262,144 rows, and an even cycle length. Each
+worker accounts for one lane by default. The runner can double the number of
+lanes when the pool size matches the selected width, the batch has at least
+524,288 rows, the cycle divides evenly into the new lanes with at least eight
+keys per lane, and the extra scratch fits. A busy numeric group, insufficient
+scratch for the original width, incomplete cycle or unsupported shape leaves
+the update on the serial path. Synchronous sessions retain their caller-thread
+execution.
+
+For up to four pool workers, the operator attempts to admit the whole group
+of lanes together and wake the pool once. If the group does not fit, it
+submits each lane separately. In a four-worker pool, a worker returning for
+more work can yield once when there are enough waiting workers to take every
+queued task. It releases the queue lock first and checks cancellation again
+afterwards. The pool still serves the queue in order. The metric
+`numeric_lanes_started` counts tasks. A worker may execute several tasks.
 
 The first cycle runs on the operator to make touched pages writable and record
 transaction metadata. After scratch admission the operator reserves the
@@ -1100,12 +1114,15 @@ final value buffer and each lane's value buffer and validity bitmap before
 dispatch. Each lane processes subsequent cycles in arrival order on private
 copies of its keys' pages. It clears validity bits for missing means and
 records the last null position. The operator interleaves values in input
-order, copies validity through the last cycle containing any null and marks
-the remaining rows valid in bulk.
+order. It copies full cycles for power-of-two strides up to 64 keys per lane
+and appends individual slices for other strides. It copies validity through
+the last cycle containing any null and marks the remaining rows valid in bulk.
 
 A lane reads Float64 values directly when its input slice has no nulls.
 Nullable input keeps the Arrow validity check. Both paths apply the same
-NaN policy.
+NaN policy. After the first full window, a lane reads outgoing values
+and rebuild history from the same immutable input batch. It writes the
+final window back into its private ring in the original slot order.
 
 Between scheduled rebuilds, a lane can replace a finite value with another
 finite value using the same compensated sum operation. Both counts stay

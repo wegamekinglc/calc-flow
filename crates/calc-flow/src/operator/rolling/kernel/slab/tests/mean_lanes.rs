@@ -46,6 +46,64 @@ fn job(owner: &JobMorselOwner) -> StreamJobContext {
     .with_morsel_owner(owner.clone())
 }
 
+fn wide_fixture(rows: i32, width: usize) -> (RollingKernelPlan, RecordBatch) {
+    let (plan, batch) = fixture(rows);
+    let keys = (0..width)
+        .map(|key| format!("k{key:03}"))
+        .collect::<Vec<_>>();
+    let mut columns = batch.columns().to_vec();
+    columns[1] = Arc::new(StringArray::from_iter_values(
+        keys.iter().cycle().take(batch.num_rows()),
+    ));
+    (plan, RecordBatch::try_new(batch.schema(), columns).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mean_merge_batches_full_ticks() {
+    use super::super::mean::LANE_APPENDS;
+
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 4, Arc::clone(&launches));
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut started = 0;
+    for (workers, width, rows) in [(2, 64, 262_144), (4, 64, 524_288), (4, 24, 524_304)] {
+        let (plan, batch) = wide_fixture(rows, width);
+        owner.set_worker_limit_for_test(workers);
+        let mut serial = RollingKernelState::default();
+        let mut managed = RollingKernelState::default();
+        let mut reference = plan
+            .prepare_slab_ordered_stream(&mut serial, &batch, "r", None)
+            .unwrap();
+        let expected = reference.take_columns();
+        reference.commit(&mut serial);
+        LANE_APPENDS.set(0);
+        let mut update = plan
+            .prepare_managed_slab(&mut managed, &batch, &context, None)
+            .await
+            .unwrap();
+        started += if width == 64 && workers == 4 {
+            8
+        } else {
+            u64::try_from(workers).unwrap()
+        };
+        assert_eq!(launches.load(Ordering::SeqCst), started);
+        assert_eq!(update.take_columns()[0].to_data(), expected[0].to_data());
+        update.commit(&mut managed);
+        assert_eq!(
+            managed.canonical_state_for_test(),
+            serial.canonical_state_for_test()
+        );
+        let appends = if width == 24 {
+            (batch.num_rows() / width - 1) * workers
+        } else {
+            0
+        };
+        assert_eq!(LANE_APPENDS.get(), appends);
+    }
+    owner.close_and_drain().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
     let (plan, batch) = fixture(524_288);
@@ -56,6 +114,7 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
     let mut serial = RollingKernelState::default();
     let mut managed = RollingKernelState::default();
     let mut expected_launches = 0;
+    let mut expected_groups = 0;
     for (cpus, rows, lanes) in [
         (2, 262_144, 2),
         (1, 262_144, 0),
@@ -79,10 +138,12 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
         });
         for retry in [false, true] {
             let mut update = plan
-                .prepare_managed_slab(&mut managed, &slice, &context)
+                .prepare_managed_slab(&mut managed, &slice, &context, None)
                 .await
                 .unwrap();
             expected_launches += lanes;
+            expected_groups += usize::from(lanes > 0);
+            assert_eq!(owner.client().unwrap().submitted_groups(), expected_groups);
             assert_eq!(launches.load(Ordering::SeqCst), expected_launches);
             let columns = update.take_columns();
             let actual = columns[0].as_any().downcast_ref::<Float64Array>().unwrap();
@@ -131,9 +192,13 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
+    check_pending_drop(fixture(262_144), 2).await;
+    check_pending_drop(wide_fixture(524_288, 64), 4).await;
+}
+
+async fn check_pending_drop((plan, batch): (RollingKernelPlan, RecordBatch), tasks: u64) {
     use crate::runtime::streaming::morsel_pool::MorselTestHooks;
     use futures::FutureExt;
-    let (plan, batch) = fixture(262_144);
     let launches = Arc::new(AtomicU64::default());
     let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
     owner.set_worker_limit_for_test(2);
@@ -157,7 +222,7 @@ async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
         // now_or_never drops the pending future before the gate opens.
         let held = gate.lock();
         let result = plan
-            .prepare_managed_slab(&mut state, &batch, &context)
+            .prepare_managed_slab(&mut state, &batch, &context, None)
             .now_or_never();
         drop(held);
         assert!(result.is_none());
@@ -166,7 +231,7 @@ async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
         assert!(owner.reserve_numeric(1, 1).is_some());
         assert_eq!(state.canonical_state_for_test(), before);
     }
-    assert_eq!(launches.load(Ordering::SeqCst), 4);
+    assert_eq!(launches.load(Ordering::SeqCst), 2 * tasks);
     owner.close_and_drain().await.unwrap();
     assert_eq!(owner.active_bytes(), 0);
 }
@@ -183,7 +248,7 @@ async fn insufficient_mean_scratch_keeps_serial_state_and_output() {
     let mut managed = RollingKernelState::default();
     let mut serial = RollingKernelState::default();
     let mut fallback = plan
-        .prepare_managed_slab(&mut managed, &batch, &context)
+        .prepare_managed_slab(&mut managed, &batch, &context, None)
         .await
         .unwrap();
     let mut reference = plan
@@ -215,7 +280,7 @@ async fn busy_owner_and_checkpoint_free_jobs_keep_mean_serial() {
         let context =
             StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
         let held = checkpointing.then(|| owner.reserve_numeric(1, 1).unwrap());
-        plan.prepare_managed_slab(&mut state, &batch, &context)
+        plan.prepare_managed_slab(&mut state, &batch, &context, None)
             .await
             .unwrap()
             .commit(&mut state);
@@ -247,7 +312,7 @@ async fn mean_validity_follows_the_last_null_across_unequal_lanes() {
         let input = RecordBatch::try_new(batch.schema(), columns).unwrap();
         let mut state = RollingKernelState::default();
         let mut update = plan
-            .prepare_managed_slab(&mut state, &input, &context)
+            .prepare_managed_slab(&mut state, &input, &context, None)
             .await
             .unwrap();
         let output = update.take_columns();
@@ -259,4 +324,56 @@ async fn mean_validity_follows_the_last_null_across_unequal_lanes() {
     }
     assert_eq!(launches.load(Ordering::SeqCst), 6);
     owner.close_and_drain().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finer_mean_tasks_keep_serial_output_and_respect_the_pool_and_scratch_limits() {
+    use crate::state::MeanLane;
+
+    let (plan, batch) = wide_fixture(524_288, 64);
+    let original_bytes = MeanLane::scratch_bytes(batch.num_rows(), 64, 20, 4).unwrap();
+    for (pool, limit, tasks) in [
+        (4, None, 8),
+        (2, None, 4),
+        (8, None, 4),
+        (4, Some(original_bytes), 4),
+    ] {
+        let launches = Arc::new(AtomicU64::default());
+        let mut owner = JobMorselOwner::new(7, pool, Arc::clone(&launches));
+        owner.set_worker_limit_for_test(pool);
+        if let Some(bytes) = limit {
+            owner.cap_bytes_before_start(bytes);
+        }
+        let job = job(&owner);
+        let context =
+            StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+        let mut serial = RollingKernelState::default();
+        let mut managed = RollingKernelState::default();
+        for i in 1..=2 {
+            let mut reference = plan
+                .prepare_slab_ordered_stream(&mut serial, &batch, "r", None)
+                .unwrap();
+            let mut update = plan
+                .prepare_managed_slab(&mut managed, &batch, &context, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                tasks * i,
+                "pool {pool}, limit {limit:?}"
+            );
+            assert_eq!(
+                update.take_columns()[0].to_data(),
+                reference.take_columns()[0].to_data()
+            );
+            update.commit(&mut managed);
+            reference.commit(&mut serial);
+            assert_eq!(
+                managed.canonical_state_for_test(),
+                serial.canonical_state_for_test()
+            );
+        }
+        owner.close_and_drain().await.unwrap();
+        assert_eq!(owner.active_bytes(), 0);
+    }
 }

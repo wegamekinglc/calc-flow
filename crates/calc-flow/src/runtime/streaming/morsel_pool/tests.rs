@@ -701,3 +701,235 @@ fn queued_cancellation_contains_input_destructor_panics() {
     first.join().unwrap();
     pool.close_and_join().unwrap();
 }
+
+#[test]
+fn grouped_submission_keeps_ticket_order_and_refunds_each_lane() {
+    let mut pool = MorselPool::new("grouped", config(2)).unwrap();
+    let client = pool.client();
+    let mut lanes = std::collections::VecDeque::from([3, 7]);
+    let tickets = client
+        .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+        .unwrap()
+        .expect("both requests fit");
+    assert!(lanes.is_empty());
+    let outputs: Vec<_> = tickets
+        .into_iter()
+        .map(|ticket| ticket.join().unwrap())
+        .collect();
+    assert_eq!(outputs, [3, 7]);
+    pool.close_and_join().unwrap();
+    assert_eq!(client.usage(), MorselUsage::default());
+}
+
+#[test]
+fn grouped_admission_never_consumes_a_prefix_when_the_group_does_not_fit() {
+    for limits in [
+        MorselPoolConfig {
+            max_morsels: 1,
+            ..config(2)
+        },
+        MorselPoolConfig {
+            max_rows: 9,
+            ..config(2)
+        },
+        MorselPoolConfig {
+            max_bytes: 15,
+            ..config(2)
+        },
+    ] {
+        let mut pool = MorselPool::new("partial", limits).unwrap();
+        let client = pool.client();
+        let mut lanes = std::collections::VecDeque::from([3, 7]);
+        assert!(
+            client
+                .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(lanes, [3, 7]);
+        assert_eq!(client.usage(), MorselUsage::default());
+        for lane in lanes {
+            assert_eq!(
+                client
+                    .submit(lane, cost(lane, 8), |v, _| Ok(v))
+                    .unwrap()
+                    .join()
+                    .unwrap(),
+                lane
+            );
+        }
+        pool.close_and_join().unwrap();
+    }
+}
+
+#[test]
+fn grouped_submission_preserves_busy_limits_and_rejects_cancellation() {
+    let mut pool = MorselPool::new("busy", config(2)).unwrap();
+    let client = pool.client();
+    let (release, wait) = mpsc::channel();
+    let active = client
+        .submit((), cost(1_020, 8), move |(), _| {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        })
+        .unwrap();
+    let before = client.usage();
+    let mut lanes = std::collections::VecDeque::from([3, 7]);
+    assert!(
+        client
+            .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(client.usage(), before);
+    assert_eq!(lanes, [3, 7]);
+    release.send(()).unwrap();
+    active.join().unwrap();
+    pool.cancellation().cancel();
+    assert_cancelled(client.try_submit_group(
+        &mut lanes,
+        |&rows| cost(rows, 8),
+        |rows, _| Ok(rows),
+    ));
+    assert_eq!(lanes, [3, 7]);
+    pool.close_and_join().unwrap();
+    assert_eq!(client.usage(), MorselUsage::default());
+}
+
+#[test]
+fn wide_pool_leaves_group_for_individual_wakeups() {
+    let mut pool = MorselPool::new("wide", config(5)).unwrap();
+    let client = pool.client();
+    let mut lanes = std::collections::VecDeque::from([3, 7]);
+    assert!(
+        client
+            .try_submit_group(&mut lanes, |&rows| cost(rows, 8), |rows, _| Ok(rows))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(lanes, [3, 7]);
+    pool.close_and_join().unwrap();
+}
+
+// No live workers. Drive the queue deterministically, including the instant
+// between releasing the mutex for a waiting peer and checking the queue again.
+fn stalled_queue(workers: usize, waiting: usize) -> MorselPool {
+    let mut pool = MorselPool::new("handoff", config(workers)).unwrap();
+    pool.close_and_join().unwrap();
+    pool.closed = false;
+    pool.inner.cancelled.store(false, Ordering::Release);
+    let mut state = super::lock(&pool.inner.state);
+    state.closed = false;
+    state.waiting = waiting;
+    drop(state);
+    pool
+}
+
+#[test]
+fn returning_worker_gives_a_waiter_one_chance_then_takes_the_head() {
+    let pool = stalled_queue(4, 1);
+    let ticket = pool.client().submit(7, cost(1, 8), |v, _| Ok(v)).unwrap();
+    let mut yielded = false;
+    let job = pool
+        .inner
+        .next_job(true, || {
+            assert!(pool.inner.state.try_lock().is_ok());
+            yielded = true;
+        })
+        .unwrap();
+    assert!(yielded);
+    assert_eq!(job.id(), ticket.id);
+    job.execute(&pool.inner);
+    assert_eq!(ticket.join().unwrap(), 7);
+    assert_eq!(pool.usage(), MorselUsage::default());
+}
+
+#[test]
+fn returning_worker_rechecks_cancellation_after_yielding() {
+    let pool = stalled_queue(4, 1);
+    let ticket = pool.client().submit(7, cost(1, 8), |v, _| Ok(v)).unwrap();
+    let job = pool.inner.next_job(true, || pool.cancellation().cancel());
+    assert!(job.is_none());
+    assert_cancelled(ticket.join());
+    assert_eq!(pool.usage(), MorselUsage::default());
+}
+
+#[test]
+fn workers_claim_immediately_without_a_spare_waiter() {
+    for (workers, waiting, completed, queued) in [
+        (4, 1, false, 1),
+        (4, 0, true, 1),
+        (2, 1, true, 1),
+        (4, 1, true, 2),
+    ] {
+        let pool = stalled_queue(workers, waiting);
+        let tickets: Vec<_> = (0..queued)
+            .map(|i| pool.client().submit(i, cost(1, 8), |v, _| Ok(v)).unwrap())
+            .collect();
+        let job = pool
+            .inner
+            .next_job(completed, || panic!("unnecessary yield"))
+            .unwrap();
+        assert_eq!(job.id(), tickets[0].id);
+        job.execute(&pool.inner);
+        assert_eq!(tickets.into_iter().next().unwrap().join().unwrap(), 0);
+    }
+}
+
+#[test]
+fn split_mean_group_fits_two_tasks_per_worker() {
+    for workers in [2, 4] {
+        let count = 2 * workers;
+        let mut pool = MorselPool::new(
+            "split-group",
+            MorselPoolConfig {
+                max_morsels: count,
+                ..config(workers)
+            },
+        )
+        .unwrap();
+        let client = pool.client();
+        let mut lanes = (0..count).collect();
+        let tickets = client
+            .try_submit_group(&mut lanes, |_| cost(1, 8), |row, _| Ok(row))
+            .unwrap()
+            .expect("the full split fits");
+        assert!(lanes.is_empty());
+        assert_eq!(tickets.len(), count);
+        for (i, ticket) in tickets.into_iter().enumerate() {
+            assert_eq!(ticket.join().unwrap(), i);
+        }
+        pool.close_and_join().unwrap();
+        assert_eq!(client.usage(), MorselUsage::default());
+    }
+}
+
+#[test]
+fn grouped_peer_takes_head_while_returning_worker_rechecks_fifo() {
+    let pool = stalled_queue(4, 2);
+    let mut lanes = std::collections::VecDeque::from([3, 7]);
+    let tickets = pool
+        .client()
+        .try_submit_group(&mut lanes, |_| cost(1, 8), |row, _| Ok(row))
+        .unwrap()
+        .unwrap();
+    let second = pool
+        .inner
+        .next_job(true, || {
+            let first = pool
+                .inner
+                .next_job(false, || panic!("first claim must not yield"))
+                .unwrap();
+            assert_eq!(first.id(), tickets[0].id);
+            first.execute(&pool.inner);
+        })
+        .unwrap();
+    assert_eq!(second.id(), tickets[1].id);
+    second.execute(&pool.inner);
+    let received: Vec<_> = tickets
+        .into_iter()
+        .map(|ticket| ticket.join().unwrap())
+        .collect();
+    assert_eq!(received, [3, 7]);
+    assert_eq!(pool.usage(), MorselUsage::default());
+}

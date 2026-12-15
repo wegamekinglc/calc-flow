@@ -37,6 +37,7 @@ impl RollingOperator {
         )?;
         let charge = self.legacy_restore_charge(&mut restored)?;
         self.state = StateOwner::new(legacy_state(restored, metadata, next_late, charge), false);
+        self.ordered_cycle = None;
         self.paged_checkpoint.handles = handles;
         Ok(())
     }
@@ -98,13 +99,14 @@ impl RollingOperator {
         }
         let mut last = None;
         for record in pending {
-            let Some((first, end)) =
+            let Some(order) =
                 self.buffered_order_bounds(record, metadata.last_input_watermark, None)?
             else {
                 return Err(checkpoint_mismatch(
                     "Rolling pending page violates finality or ordering",
                 ));
             };
+            let (first, end) = order.bounds;
             if last.as_ref().is_some_and(|previous| previous >= &first) {
                 return Err(checkpoint_mismatch(
                     "Rolling pending pages are out of order",
