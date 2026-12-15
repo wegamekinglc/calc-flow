@@ -64,7 +64,7 @@ pub(crate) enum PostgresUrlSslMode {
     VerifyFull,
 }
 
-/// Parses the libpq-style `sslmode` accepted by PostgreSQL connection URLs.
+/// Parses the libpq-style `sslmode` accepted by `PostgreSQL` connection URLs.
 ///
 /// `verify-ca` and `verify-full` are supported by Calc Flow even though
 /// `tokio-postgres` does not parse those spellings directly. The ordinary SQL

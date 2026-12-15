@@ -41,11 +41,7 @@ def _benchmark_packages() -> dict[str, str]:
     return {name: locked[name] for name in names}
 
 
-def validate_package_versions(
-    environment: dict, expected_packages: dict[str, str] | None
-) -> None:
-    if expected_packages is None:
-        return
+def _observed_packages(environment: dict) -> dict[str, object]:
     observed = {
         name.lower(): version
         for name, version in environment.get("packages", {}).items()
@@ -53,11 +49,25 @@ def validate_package_versions(
     for name in ("numpy", "pyarrow"):
         if name in environment:
             observed[name] = environment[name]
-    mismatches = [
+    return observed
+
+
+def _package_mismatches(
+    observed: dict[str, object], expected_packages: dict[str, str]
+) -> list[str]:
+    return [
         f"{name}={observed[name]} (expected {version})"
         for name, version in expected_packages.items()
         if name in observed and observed[name] != version
     ]
+
+
+def validate_package_versions(
+    environment: dict, expected_packages: dict[str, str] | None
+) -> None:
+    if expected_packages is None:
+        return
+    mismatches = _package_mismatches(_observed_packages(environment), expected_packages)
     if mismatches:
         raise ValueError(
             "worker package versions differ from the benchmark lock: "
