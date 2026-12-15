@@ -1086,13 +1086,22 @@ router verifies both string bytes and offsets for the whole batch. A cycle
 contains at most 128 keys. Each key must have at least 64 times as many input
 rows as retained window slots to bound the cost of copying ring pages.
 
-The runner selects four lanes when at least four Tokio workers and four job
-CPU workers are available, the batch has at least 524,288 rows, and the cycle
-divides evenly into four parts. Otherwise it can select two lanes with two
-workers of each kind, at least 262,144 rows, and an even cycle length. A busy
-numeric group, insufficient scratch allowance, incomplete cycle or unsupported
-shape leaves the update on the serial path. Synchronous sessions retain their
-caller-thread execution.
+The runner can use four workers when at least four Tokio workers and four
+job CPU workers are available, the batch has at least 524,288 rows and the
+cycle divides evenly into four parts. Otherwise it can use two workers with
+at least two of each kind, at least 262,144 rows and an even cycle length.
+A busy numeric group, insufficient scratch allowance, incomplete cycle or
+unsupported shape leaves the update on the serial path. Synchronous sessions
+retain their caller-thread execution.
+
+The default lane count equals the selected worker count. The runner can
+queue twice as many lanes when the job CPU pool has exactly the selected
+worker count and the batch contains at least 524,288 rows. The cycle must
+split evenly into those lanes with at least eight keys each. A worker that
+finishes early can take another lane. If the additional scratch space would
+exceed the job limit, the runner keeps the original lane count. The metric
+`numeric_lanes_started` counts dispatched lanes, so it can exceed the
+worker count.
 
 The first cycle runs on the operator to make touched pages writable and record
 transaction metadata. After scratch admission the operator reserves the
