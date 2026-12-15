@@ -307,15 +307,17 @@ mod tests {
             let (mut reference, column, ids) = setup();
             for ticks in [window * 64 + 3, window * 64] {
                 let rows = ticks * 2;
-                let values = Float64Array::from_iter((0..=rows).map(|row| match row % 173 {
-                    1 => None,
-                    8 => Some(f64::NAN),
-                    20 => Some(f64::INFINITY),
-                    34 => Some(f64::NEG_INFINITY),
-                    50 => Some(-0.0),
-                    _ => Some(f64::from(u32::try_from(row).unwrap()) / 7.0),
-                }))
-                .slice(1, rows);
+                let values = (0..=rows)
+                    .map(|row| match row % 173 {
+                        1 => None,
+                        8 => Some(f64::NAN),
+                        20 => Some(f64::INFINITY),
+                        34 => Some(f64::NEG_INFINITY),
+                        50 => Some(-0.0),
+                        _ => Some(f64::from(u32::try_from(row).unwrap()) / 7.0),
+                    })
+                    .collect::<Float64Array>()
+                    .slice(1, rows);
                 let (first, mut lanes) = table
                     .split_mean_cycle(&order, &values, nan_as_value, 1, 2)
                     .unwrap();
