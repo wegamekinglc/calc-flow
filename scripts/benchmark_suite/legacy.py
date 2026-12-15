@@ -203,13 +203,12 @@ def _latest_descriptor(name: str, available: list[dict]) -> dict:
 def _is_new_coverage(family: str, name: str, blocks: dict) -> bool:
     """A benchmark the candidate added has no baseline to pair against."""
 
+    # The release inventory already declares these scale-qualified pytest nodes.
+    # Even two populated blocks can both omit a required case.
+    if name in ORACLE_CASES.get(family, ()):
+        return False
     candidate_blocks = blocks["candidate"]
     baseline_blocks = blocks["baseline"]
-    # Empty pytest blocks are failed collections, not proof of a new case.
-    if name in ORACLE_CASES.get(family, ()) and (
-        len(baseline_blocks) != 2 or not all(baseline_blocks)
-    ):
-        return False
     return all(name in block for block in candidate_blocks) and not any(
         name in block for block in baseline_blocks
     )

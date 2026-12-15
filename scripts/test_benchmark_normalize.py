@@ -11,6 +11,8 @@ from scripts.benchmark_suite.normalize import (
     pytest_rows,
     read_json,
 )
+from scripts.benchmark_suite.pytest_sources import ORACLE_HASHES
+from scripts.benchmark_suite.report import build_report
 from scripts.toolkit import fingerprint_json, sha256_file
 
 
@@ -39,6 +41,48 @@ def _oracle_block(name, descriptor, source, **helpers):
 
 
 class BenchmarkNormalizeTests(unittest.TestCase):
+    def test_missing_known_node_in_two_populated_blocks_is_not_new_coverage(self):
+        shard = {"id": "python-overhead", "family": "python", "scale": "overhead"}
+        path = "benchmarks/test_array_kernel.py"
+        hashes = ORACLE_HASHES[path]
+
+        def case(scenario, side):
+            name = f"{path}::test_backend_kernel[overhead-{scenario}-numpy]"
+            descriptor = {
+                "scenario": scenario,
+                "scale": "overhead",
+                "backend": "numpy",
+                "scope": "backend_kernel",
+                "input_rows": 1000,
+                "output_rows": 1 if scenario == "array_mean" else 1000,
+            }
+            return _oracle_block(
+                name,
+                descriptor,
+                hashes["source"][side],
+                benchmark_array_support_sha256=hashes["array_support"][side],
+            )
+
+        base = case("array_elementwise", 0)
+        head = {
+            **case("array_elementwise", 1),
+            **case("array_mean", 1),
+            **case("array_new", 1),
+        }
+        rows = combine_blocks(
+            shard, {"baseline": [base, base], "candidate": [head, head]}
+        )
+        cases = {row["metadata"]["scenario"]: row for row in rows}
+        self.assertEqual(cases["array_elementwise"]["comparison"], "suite-blocks")
+        self.assertEqual(cases["array_new"]["result"]["verdict"], "new-coverage")
+        missing = cases["array_mean"]
+        self.assertEqual(missing["status"], "error")
+        self.assertIn("missing", missing["error"])
+        self.assertNotIn("result", missing)
+        errors = build_report(rows, []).evidence_errors
+        self.assertEqual(len(errors), 1)
+        self.assertIn(missing["id"], errors[0])
+
     def test_reviewed_oracle_requires_exact_nodes_and_four_source_pairs(self):
         name = (
             "benchmarks/test_array_kernel.py::test_backend_kernel"

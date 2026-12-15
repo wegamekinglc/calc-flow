@@ -189,13 +189,7 @@ def record_benchmark(
     )
 
 
-def _stream_operator_rows(
-    workload: Mapping[str, object], descriptor: Mapping[str, object]
-) -> dict[str, int]:
-    """Check the complete-tick fixture before sealing its total row counts."""
-    rows = workload.get("rows_per_input")
-    if type(rows) is not int or rows <= 0:
-        raise ValueError("invalid stream rows_per_input")
+def _expected_stream_rows(workload: Mapping[str, object], rows: int) -> dict[str, int]:
     scenario = workload.get("scenario")
     inputs = outputs = rows
     if scenario in ("stream_join", "stream_asof_join"):
@@ -214,7 +208,17 @@ def _stream_operator_rows(
         "cross_section",
     ):
         raise ValueError(f"unknown stream operator scenario: {scenario}")
-    counts = {"input_rows": inputs, "output_rows": outputs}
+    return {"input_rows": inputs, "output_rows": outputs}
+
+
+def _stream_operator_rows(
+    workload: Mapping[str, object], descriptor: Mapping[str, object]
+) -> dict[str, int]:
+    """Check the complete-tick fixture before sealing its total row counts."""
+    rows = workload.get("rows_per_input")
+    if type(rows) is not int or rows <= 0:
+        raise ValueError("invalid stream rows_per_input")
+    counts = _expected_stream_rows(workload, rows)
     for key, expected in counts.items():
         for value in (descriptor.get(key), workload.get(key, expected)):
             if type(value) is not int or value != expected:
