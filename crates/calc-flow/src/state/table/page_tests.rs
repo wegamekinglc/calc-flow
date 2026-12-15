@@ -293,6 +293,29 @@ fn freeze_captures_only_dirty_pages_and_restore_starts_clean() {
 }
 
 #[test]
+fn frozen_keyed_page_retains_its_capacity_and_restores_after_growth() {
+    let mut table = StateTable::with_checkpointing(true);
+    let column = table.add_keyed_column("counter", ValueKind::UInt64);
+    for key in 0..31_u8 {
+        entity(&mut table, &[key]);
+    }
+    let cut = table.freeze(1).unwrap();
+    let next = entity(&mut table, &[31]);
+    table.begin().unwrap();
+    table.set_u64(column, next, 42).unwrap();
+    table.commit().unwrap();
+    table.abort_freeze(1).unwrap();
+    drop(cut);
+    let bytes = crate::state::encode_layout7(&table).unwrap();
+    let mut restored = StateTable::new();
+    restored.add_keyed_column("counter", ValueKind::UInt64);
+    let snapshot = crate::state::decode_layout7(&restored, &bytes).unwrap();
+    restored.restore(snapshot).unwrap();
+    assert_eq!(restored.logical_bytes(), table.logical_bytes());
+    assert_eq!(restored.u64(column, next).unwrap(), 42);
+}
+
+#[test]
 fn rollback_restores_keyed_page_capacity_after_growth() {
     for checkpointing in [false, true] {
         let mut table = StateTable::with_checkpointing(checkpointing);
@@ -326,33 +349,6 @@ fn rollback_restores_keyed_page_capacity_after_growth() {
             "checkpointing={checkpointing}"
         );
     }
-}
-
-#[test]
-fn mean_worker_uses_reserved_output_storage() {
-    use datafusion::arrow::array::{Array, Float64Array};
-
-    let mut table = StateTable::with_checkpointing(true);
-    table.add_numeric_rows_column("mean", 20);
-    let order = [b"a", b"b", b"c", b"d"].map(|key| entity(&mut table, key));
-    let values = Float64Array::from(vec![2.0; 262_144]);
-    table.begin().unwrap();
-    let (_, mut lanes) = table
-        .split_mean_cycle(&order, &values, false, 20, 2)
-        .unwrap();
-    let mut result = None;
-    let allocation = allocation_counter::measure(|| {
-        result = Some(lanes[0].evaluate(|_| Ok(())).unwrap());
-    });
-    let result = result.unwrap();
-    assert_eq!(result.len(), lanes[0].row_count());
-    assert_eq!(result.null_count(), 36);
-    assert_eq!(result.value(36).to_bits(), 2.0_f64.to_bits());
-    // Allow small Arrow metadata, but neither the 1 MiB value buffer nor
-    // the 16 KiB validity bitmap should be allocated by the worker.
-    eprintln!("mean worker {allocation:?}");
-    assert!(allocation.bytes_total < 4096, "{allocation:?}");
-    table.rollback().unwrap();
 }
 
 #[test]

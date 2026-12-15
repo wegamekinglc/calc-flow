@@ -1,0 +1,56 @@
+[
+  {
+    "case": "ma20",
+    "arm": "base",
+    "rows": 524288,
+    "lanes_per_batch": 2,
+    "epoch": 2,
+    "digest": "0aae488799b205041e73e93ce75f6b3f049eadf368a270bde055e7debbec6cbe",
+    "max_error": 0.0
+  },
+  {
+    "case": "multi",
+    "arm": "base",
+    "rows": 524288,
+    "lanes_per_batch": 0,
+    "epoch": 2,
+    "digest": "5cb7ed9fd19f7d3b988ada33916d22c05cb76b3a0aa09613f2c788e86ca68244",
+    "max_error": 7.105427357601002e-15
+  },
+  {
+    "case": "3000-stocks",
+    "arm": "base",
+    "rows": 60000,
+    "lanes_per_batch": 0,
+    "epoch": 2,
+    "digest": "a9399619addcfdf5ee8734b284a64df6d3b4b559faeb7e01cb2ee8306df5d334",
+    "max_error": 8.526512829121202e-14
+  },
+  {
+    "case": "ma20",
+    "arm": "candidate",
+    "rows": 524288,
+    "lanes_per_batch": 2,
+    "epoch": 2,
+    "digest": "0aae488799b205041e73e93ce75f6b3f049eadf368a270bde055e7debbec6cbe",
+    "max_error": 0.0
+  },
+  {
+    "case": "multi",
+    "arm": "candidate",
+    "rows": 524288,
+    "lanes_per_batch": 2,
+    "epoch": 2,
+    "digest": "5cb7ed9fd19f7d3b988ada33916d22c05cb76b3a0aa09613f2c788e86ca68244",
+    "max_error": 7.105427357601002e-15
+  },
+  {
+    "case": "3000-stocks",
+    "arm": "candidate",
+    "rows": 60000,
+    "lanes_per_batch": 0,
+    "epoch": 2,
+    "digest": "a9399619addcfdf5ee8734b284a64df6d3b4b559faeb7e01cb2ee8306df5d334",
+    "max_error": 8.526512829121202e-14
+  }
+]

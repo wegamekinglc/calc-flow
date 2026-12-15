@@ -1,7 +1,7 @@
 //! State-table ownership for typed rolling stream transitions.
 
 mod indicator;
-mod mean;
+mod periodic;
 
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
@@ -308,7 +308,10 @@ impl SlabBuilder {
                 }
                 _ => Err(internal_error("rolling slab output kind mismatch")),
             },
-            Self::Float(builder) => Self::append_float(builder, accumulator, output),
+            Self::Float(builder) => {
+                builder.append_option(Self::float_value(accumulator, output)?);
+                Ok(())
+            }
             Self::Derived(_) => Err(internal_error("rolling slab output kind mismatch")),
         }
     }
@@ -321,31 +324,21 @@ impl SlabBuilder {
         }
     }
 
-    fn append_float(
-        builder: &mut Float64Builder,
+    fn float_value(
         accumulator: &NumericAccumulator,
         output: &TypedOutputPlan,
-    ) -> Result<()> {
-        match output.kind {
-            TypedOutputKind::Statistic(Statistic::Sum) => {
-                builder.append_value(accumulator.sum());
+    ) -> Result<Option<f64>> {
+        let value = match output.kind {
+            TypedOutputKind::Statistic(Statistic::Sum) => accumulator.sum(),
+            TypedOutputKind::Statistic(Statistic::Mean) if accumulator.valid_count == 0 => {
+                return Ok(None);
             }
-            TypedOutputKind::Statistic(Statistic::Mean) => {
-                if accumulator.valid_count > 0 {
-                    builder.append_value(accumulator.mean());
-                } else {
-                    builder.append_null();
-                }
-            }
-            TypedOutputKind::Statistic(Statistic::Variance) => {
-                builder.append_value(accumulator.variance(output.ddof));
-            }
-            TypedOutputKind::Statistic(Statistic::Stddev) => {
-                builder.append_value(accumulator.stddev(output.ddof));
-            }
+            TypedOutputKind::Statistic(Statistic::Mean) => accumulator.mean(),
+            TypedOutputKind::Statistic(Statistic::Variance) => accumulator.variance(output.ddof),
+            TypedOutputKind::Statistic(Statistic::Stddev) => accumulator.stddev(output.ddof),
             _ => return Err(internal_error("rolling slab output kind mismatch")),
-        }
-        Ok(())
+        };
+        Ok(Some(value))
     }
 
     fn finish(self) -> Result<ArrayRef> {

@@ -260,3 +260,154 @@ async fn mean_validity_follows_the_last_null_across_unequal_lanes() {
     assert_eq!(launches.load(Ordering::SeqCst), 6);
     owner.close_and_drain().await.unwrap();
 }
+
+async fn assert_family_lanes(plan: &RollingKernelPlan, batch: &RecordBatch, lanes: u64) {
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 4, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(4);
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut serial = RollingKernelState::default();
+    let mut managed = RollingKernelState::default();
+    for state in [&mut serial, &mut managed] {
+        plan.prepare_slab_ordered_stream(state, &batch.slice(0, 31), "r", None)
+            .unwrap()
+            .commit(state);
+    }
+    let mut reference = plan
+        .prepare_slab_ordered_stream(&mut serial, batch, "r", None)
+        .unwrap();
+    let expected = reference.take_columns();
+    reference.commit(&mut serial);
+    let before = managed.canonical_state_for_test();
+    let slab = managed.slab.as_mut().unwrap();
+    slab.enable_checkpointing();
+    let cut = slab.freeze(1).unwrap();
+    for attempt in 1..=2 {
+        let mut update = plan
+            .prepare_managed_slab(&mut managed, batch, &context)
+            .await
+            .unwrap();
+        assert_eq!(launches.load(Ordering::SeqCst), attempt * lanes);
+        let actual = update.take_columns();
+        assert_eq!(actual.len(), expected.len());
+        for (left, right) in actual.iter().zip(&expected) {
+            let bits = |array: &datafusion::arrow::array::ArrayRef| {
+                array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.map(f64::to_bits))
+                    .collect::<Vec<_>>()
+            };
+            assert!(bits(left) == bits(right));
+        }
+        if attempt == 1 {
+            update.rollback(&mut managed);
+            assert_eq!(managed.canonical_state_for_test(), before);
+        } else {
+            update.commit(&mut managed);
+        }
+    }
+    managed.slab.as_mut().unwrap().abort_freeze(1).unwrap();
+    drop(cut);
+    let after = RollingKernelPlan::encode_slab_state(&managed).unwrap();
+    let reference = RollingKernelPlan::encode_slab_state(&serial).unwrap();
+    assert!(after == reference, "encoded rolling states differ");
+    let mut restored = plan
+        .decode_slab_state(&after, RollingKernelPlan::slab_last_identity(&managed))
+        .unwrap();
+    // Decoding may normalize the ring head. Compare the next logical readouts.
+    let tail = batch.slice(0, 128);
+    let mut expected = plan
+        .prepare_slab_ordered_stream(&mut serial, &tail, "r", None)
+        .unwrap();
+    let mut actual = plan
+        .prepare_slab_ordered_stream(&mut restored, &tail, "r", None)
+        .unwrap();
+    for (left, right) in expected.take_columns().iter().zip(actual.take_columns()) {
+        assert_eq!(left.to_data(), right.to_data());
+    }
+    expected.commit(&mut serial);
+    actual.commit(&mut restored);
+    owner.close_and_drain().await.unwrap();
+    assert_eq!(owner.active_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_family_numeric_readouts_match_serial_pages() {
+    use super::{Statistic, TypedOutputKind};
+    let (mut plan, batch) = fixture(262_144);
+    for kind in [Statistic::Sum, Statistic::Variance, Statistic::Stddev] {
+        plan.groups[0] = TypedGroupPlan::Numeric {
+            input_index: 2,
+            frame: TypedFrame::Rows(20),
+            dispersion: kind != Statistic::Sum,
+        };
+        plan.outputs[0].kind = TypedOutputKind::Statistic(kind);
+        plan.outputs[0].ddof = 1;
+        assert_family_lanes(&plan, &batch, 2).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_family_shared_windows_keep_output_order() {
+    use super::{Statistic, TypedOutputKind, TypedOutputPlan};
+    let (mut plan, batch) = fixture(524_288);
+    plan.groups = [5, 20, 60]
+        .map(|window| TypedGroupPlan::Numeric {
+            input_index: 2,
+            frame: TypedFrame::Rows(window),
+            dispersion: window == 20,
+        })
+        .to_vec();
+    let output = plan.outputs[0];
+    plan.outputs = [(0, 5), (1, 20), (2, 60), (1, 2)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (group, min_periods))| TypedOutputPlan {
+            group,
+            min_periods,
+            kind: TypedOutputKind::Statistic(if index == 3 {
+                Statistic::Stddev
+            } else {
+                Statistic::Mean
+            }),
+            ddof: 1,
+            ..output
+        })
+        .collect();
+    assert_family_lanes(&plan, &batch, 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn macd_components_keep_serial_dispatch_and_restore_across_frozen_growth() {
+    use super::{TypedOutputKind, TypedOutputPlan};
+    let (mut plan, mut batch) = fixture(30_000);
+    plan.groups = vec![TypedGroupPlan::Macd {
+        input_index: 2,
+        options: crate::array::indicators::MacdOptions::default(),
+    }];
+    let output = plan.outputs[0];
+    plan.outputs = [2, 0, 1]
+        .map(|component| TypedOutputPlan {
+            kind: TypedOutputKind::Macd(component),
+            ..output
+        })
+        .to_vec();
+    let mut columns = batch.columns().to_vec();
+    let keys = (0..3000)
+        .map(|index| format!("s{index}"))
+        .collect::<Vec<_>>();
+    columns[1] = Arc::new(StringArray::from_iter_values(
+        keys.iter().cycle().take(30_000),
+    ));
+    batch = RecordBatch::try_new(batch.schema(), columns.clone()).unwrap();
+    assert_family_lanes(&plan, &batch, 0).await;
+    columns[1] = Arc::new(StringArray::from_iter_values(
+        keys.iter().cycle().take(29_999).chain(keys.iter().take(1)),
+    ));
+    let skew = RecordBatch::try_new(batch.schema(), columns).unwrap();
+    assert_family_lanes(&plan, &skew, 0).await;
+}

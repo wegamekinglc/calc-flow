@@ -1,0 +1,143 @@
+--- a/measure.py
++++ b/measure.py
+@@ -4,0 +5 @@
++import asyncio
+@@ -18 +19,3 @@
+-from scripts.benchmark_suite.catalog import engine_cases, worker_thread_count
++from cases import CASES as FAMILIES
++from cases import validate, verify_dispatch, workload
++
+@@ -25,7 +28 @@
+-CASES = (
+-    ("sma20", 1),
+-    ("sma20", 2),
+-    ("sma20", 4),
+-    ("sma20/cpu-2", 2),
+-    ("sma20/small", 4),
+-)
++CASES = tuple((name, data[0]) for name, data in FAMILIES.items())
+@@ -72 +68,0 @@
+-        batches=sum(o["delivered_batches"] for o in status["sinks"].values()),
+@@ -79 +75 @@
+-    from benchmarks.engine_comparison import EngineCase
++    from calc_flow import Runtime
+@@ -84 +80 @@
+-    cpus = [20, 22] if name.endswith("/cpu-2") else [20, 22, 24, 26]
++    cpus = [20, 22] if threads == 2 else [20, 22, 24, 26]
+@@ -87,11 +83,3 @@
+-    size = 10_000 if name.endswith("/small") else 1_000_000
+-    name = name.split("/")[0]
+-    backend = "calc-flow-stream" + ("-1t" if threads == 1 else "")
+-    case = next(
+-        c for c in engine_cases(size) if c["id"] == f"engines/{size}/{backend}/{name}"
+-    )
+-    # The catalog has only 1T and 4T fixtures. At 2T reuse the ordinary
+-    # 4T inputs and set Tokio's process environment before Python starts.
+-    catalog_threads = 4 if threads == 2 else threads
+-    if worker_thread_count(case) != catalog_threads or threads != int(
+-        os.environ["TOKIO_WORKER_THREADS"]
++    if (
++        threads != int(os.environ["TOKIO_WORKER_THREADS"])
++        or threads != FAMILIES[name][0]
+@@ -99 +87,2 @@
+-        raise ValueError("wrong thread count")
++        raise ValueError("wrong worker count")
++    program, events, expected = workload(name)
+@@ -103,2 +92,2 @@
+-    async def timed(bindings, **kw):
+-        result = await ready(bindings, phase_clock=PhaseClock, **kw)
++    async def timed(bindings, **kwargs):
++        result = await ready(bindings, phase_clock=PhaseClock, **kwargs)
+@@ -106 +95,4 @@
+-        validate_cpu_evidence(cpu, threads=len(cpus), budget=float(len(cpus)))
++        validate_cpu_evidence(cpu, threads=threads, budget=float(threads))
++        status = bindings.job.status()
++        if len(status["rolling_metrics"]) != 1:
++            raise ValueError("expected one Rolling state owner")
+@@ -111 +103,2 @@
+-            **observe(bindings.job.status()),
++            batches=len(bindings.sink.tables),
++            **observe(status),
+@@ -115,5 +108 @@
+-    with ExitStack() as stack:
+-        stack.enter_context(patch.object(es, "_measure_ready_clock", timed))
+-        path = stack.enter_context(tempfile.TemporaryDirectory(dir=OUT))
+-        harness = EngineCase(case, Path(path))
+-        stack.callback(harness.close)
++    with patch.object(es, "_measure_ready_clock", timed):
+@@ -122 +111 @@
+-                break
++                return
+@@ -124,6 +113,15 @@
+-            sample = harness.sample()
+-            if not sample["correctness"]["passed"]:
+-                raise ValueError(sample["correctness"])
+-            record = dict(
+-                seconds=sample["seconds"],
+-                **sample["correctness"],
++            with tempfile.TemporaryDirectory(dir=OUT) as root:
++                table, seconds = asyncio.run(
++                    es.run_stream(
++                        program.compile_stream(Runtime()),
++                        {"input": events},
++                        Path(root),
++                        FAMILIES[name][1],
++                    )
++                )
++            err = validate(table, expected)
++            row = dict(
++                seconds=seconds,
++                rows=table.num_rows,
++                max_abs_error=err,
++                passed=True,
+@@ -133,2 +131,2 @@
+-            print(json.dumps(record, allow_nan=False), flush=True)
+-        harness.finish()
++            del table
++            print(json.dumps(row, allow_nan=False), flush=True)
+@@ -162 +160 @@
+-                if name.endswith("/cpu-2"):
++                if threads == 2:
+@@ -186,11 +184 @@
+-                    expected = (
+-                        arm == "candidate"
+-                        and threads > 1
+-                        and not name.endswith("/small")
+-                    )
+-                    if (sample["rolling_lanes"], sample["parallel_rows"]) != (
+-                        (threads, 999_936) if expected else (0, 0)
+-                    ):
+-                        raise ValueError(
+-                            f"unexpected numeric work {name} {threads} {arm} {sample}"
+-                        )
++                    verify_dispatch(name, arm, sample)
+--- a/summarize.py
++++ b/summarize.py
+@@ -9,0 +10,2 @@
++from cases import CASES, verify_dispatch
++
+@@ -66 +68 @@
+-    budget = 2 if data[0]["case"] == "sma20/cpu-2" else 4
++    budget = CASES[data[0]["case"]][0]
+@@ -80,11 +82,3 @@
+-        expected = (
+-            v["arm"] == "candidate"
+-            and v["threads"] != "1"
+-            and not v["case"].endswith("/small")
+-        )
+-        if (
+-            int(v["rolling_lanes"]),
+-            int(v["parallel_rows"]),
+-            int(v["parallel_hit"]),
+-        ) != ((int(v["threads"]), 999_936, 1) if expected else (0, 0, 0)):
+-            raise ValueError("unexpected dispatch")
++        verify_dispatch(v["case"], v["arm"], v)
++        if int(v["parallel_hit"]) != int(int(v["rolling_lanes"]) > 0):
++            raise ValueError("unexpected parallel hit")
+@@ -109,5 +103 @@
+-        ("sma20", "1"),
+-        ("sma20", "2"),
+-        ("sma20", "4"),
+-        ("sma20/cpu-2", "2"),
+-        ("sma20/small", "4"),
++        (name, str(config[0])) for name, config in CASES.items()
