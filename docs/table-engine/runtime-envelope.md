@@ -1097,8 +1097,14 @@ caller-thread execution.
 The first cycle runs on the operator to make touched pages writable and record
 transaction metadata. After scratch admission the operator reserves the
 final value buffer and each lane's value buffer and validity bitmap before
-dispatch. Each lane processes subsequent cycles in arrival order on private
-copies of its keys' pages. It clears validity bits for missing means and
+dispatch. When the job pool has at most four workers and can admit every
+lane immediately, the operator queues all lanes in order and wakes the pool
+once after unlocking. If the combined row, byte or task charge would exceed
+a limit, no part of the group is reserved. Each lane then follows normal
+asynchronous admission. Larger pools also retain individual submission.
+
+Each lane processes subsequent cycles in arrival order on private copies of
+its keys' pages. It clears validity bits for missing means and
 records the last null position. The operator interleaves values in input
 order, copies validity through the last cycle containing any null and marks
 the remaining rows valid in bulk.

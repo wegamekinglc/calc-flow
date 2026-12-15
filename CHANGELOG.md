@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-15 — Test grouped admission and a single wakeup for
+  [periodic rolling means](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
+  on small worker pools. The [two-batch comparison](.codex/artifacts/analysis/mean-group-wakeup-20261215/README.md)
+  did not establish an end-to-end speedup.
+
 - 2026-12-15 — Skip redundant counter updates when
   [rolling mean workers](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   replace finite samples between rebuilds.
