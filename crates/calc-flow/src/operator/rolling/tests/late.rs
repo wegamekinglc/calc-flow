@@ -200,41 +200,39 @@ async fn test_native_late_rolling_mixed_envelope_matches_drop_and_retains_late_o
     assert_eq!(side.state.metrics, drop.state.metrics);
     assert_eq!(side.state.metrics.late_rows, 3);
     let late = drain_records(&mut side_output, "late");
-    let values = late
-        .iter()
-        .map(|record| {
-            record
-                .column(0)
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .unwrap()
-                .value(0)
-        })
-        .collect::<Vec<_>>();
-    let indices = late
-        .iter()
-        .map(|record| {
-            record
-                .column_by_name("_cf_late_row_index")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap()
-                .value(0)
-        })
-        .collect::<Vec<_>>();
-    let closing = late
-        .iter()
-        .map(|record| {
-            record
-                .column_by_name("_cf_late_closing_time_micros")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0)
-        })
-        .collect::<Vec<_>>();
+    let mut values = Vec::new();
+    let mut indices = Vec::new();
+    let mut closing = Vec::new();
+    for record in &late {
+        for row in 0..record.num_rows() {
+            values.push(
+                record
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .value(row),
+            );
+            indices.push(
+                record
+                    .column_by_name("_cf_late_row_index")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .value(row),
+            );
+            closing.push(
+                record
+                    .column_by_name("_cf_late_closing_time_micros")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(row),
+            );
+        }
+    }
     assert_eq!(values, vec![8, 8, 7]);
     assert_eq!(indices, vec![1, 2, 4]);
     assert_eq!(closing, vec![10, 10, 9]);

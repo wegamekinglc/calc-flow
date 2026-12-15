@@ -210,29 +210,29 @@ async fn test_native_late_cross_section_exact_and_bucket_boundaries_match_drop()
         assert_eq!(side.state.metrics.late_rows, 3);
         assert!(side_output.drain("output").is_empty());
         let records = drain_records(&mut side_output, "late");
-        let events = records
-            .iter()
-            .map(|record| {
-                record
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .unwrap()
-                    .value(0)
-            })
-            .collect::<Vec<_>>();
-        let actual_closing = records
-            .iter()
-            .map(|record| {
-                record
-                    .column_by_name("_cf_late_closing_time_micros")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0)
-            })
-            .collect::<Vec<_>>();
+        let mut events = Vec::new();
+        let mut actual_closing = Vec::new();
+        for record in &records {
+            for row in 0..record.num_rows() {
+                events.push(
+                    record
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .unwrap()
+                        .value(row),
+                );
+                actual_closing.push(
+                    record
+                        .column_by_name("_cf_late_closing_time_micros")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(row),
+                );
+            }
+        }
         assert_eq!(events, vec![late, late, older]);
         assert_eq!(actual_closing, closing);
         let groups = std::mem::take(&mut side.state.groups);
