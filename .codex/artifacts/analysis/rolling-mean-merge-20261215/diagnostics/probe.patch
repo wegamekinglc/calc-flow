@@ -1,0 +1,243 @@
+diff --git a/crates/calc-flow/Cargo.toml b/crates/calc-flow/Cargo.toml
+index 9273d531..a55e4254 100644
+--- a/crates/calc-flow/Cargo.toml
++++ b/crates/calc-flow/Cargo.toml
+@@ -14,7 +14,7 @@ publish = ["crates-io"]
+ exclude = ["tests/**"]
+
+ [target.'cfg(target_os = "linux")'.dependencies]
+-nix = { version = "=0.27.1", default-features = false, features = ["time"], optional = true }
++nix = { version = "=0.27.1", default-features = false, features = ["time", "resource"], optional = true }
+
+ [features]
+ benchmark-internals = ["dep:nix"]
+diff --git a/crates/calc-flow/src/benchmark_internals/mean_probe.rs b/crates/calc-flow/src/benchmark_internals/mean_probe.rs
+new file mode 100644
+index 00000000..b0c79991
+--- /dev/null
++++ b/crates/calc-flow/src/benchmark_internals/mean_probe.rs
+@@ -0,0 +1,70 @@
++//! The harness runs one job at a time in each child process.
++use std::{
++    sync::atomic::{AtomicBool, Ordering},
++    thread::ThreadId,
++};
++
++use nix::{
++    sys::resource::{UsageWho, getrusage},
++    time::{ClockId, clock_gettime},
++};
++use parking_lot::Mutex;
++
++static TOUCH: AtomicBool = AtomicBool::new(false);
++type Point = (&'static str, u64, i64, i64, i64, i64, i64, i64, ThreadId);
++static EVENTS: Mutex<Vec<Point>> = Mutex::new(Vec::new());
++
++fn now(clock: ClockId) -> i64 {
++    let t = clock_gettime(clock).unwrap();
++    t.tv_sec() * 1_000_000_000 + t.tv_nsec()
++}
++
++/// Called by Python before the sample clock starts.
++pub fn reset(touch: bool) {
++    let mut records = EVENTS.lock();
++    records.clear();
++    records.reserve(64);
++    TOUCH.store(touch, Ordering::Relaxed);
++}
++
++pub(crate) fn mark(tag: &'static str, id: u64) {
++    let wall = now(ClockId::CLOCK_MONOTONIC);
++    let cpu = now(ClockId::CLOCK_THREAD_CPUTIME_ID);
++    let r = getrusage(UsageWho::RUSAGE_THREAD).unwrap();
++    let mut records = EVENTS.lock();
++    assert!(records.len() < 64);
++    records.push((
++        tag,
++        id,
++        wall,
++        cpu,
++        r.minor_page_faults(),
++        r.major_page_faults(),
++        r.involuntary_context_switches(),
++        r.voluntary_context_switches(),
++        std::thread::current().id(),
++    ));
++}
++
++pub(crate) fn touch(output: &mut [f64]) {
++    if TOUCH.load(Ordering::Relaxed) {
++        assert_eq!(output.len(), 1_000_000);
++        for slot in output.iter_mut().step_by(4096 / size_of::<f64>()) {
++            *slot = -1.0;
++        }
++        *output.last_mut().unwrap() = -1.0;
++        std::hint::black_box(output);
++    }
++}
++
++/// Format the events after the ready-to-output clock stops.
++pub fn read() -> String {
++    let rows: Vec<_> = EVENTS
++        .lock()
++        .iter()
++        .map(|&(tag, id, t, c, f, m, i, v, thread)| {
++            (tag, id, t, c, f, m, i, v, format!("{thread:?}"))
++        })
++        .collect();
++    serde_json::to_string(&rows).unwrap()
++}
+diff --git a/crates/calc-flow/src/benchmark_internals.rs b/crates/calc-flow/src/benchmark_internals.rs
+index f3b06fad..f9b94dd1 100644
+--- a/crates/calc-flow/src/benchmark_internals.rs
++++ b/crates/calc-flow/src/benchmark_internals.rs
+@@ -1,5 +1,7 @@
+ //! Opt-in, data-only fixtures for native performance acceptance.
+
++/// Per-sample probes for the isolated Linux mean replay.
++pub mod mean_probe;
+ mod dispatch_trace;
+ pub use dispatch_trace::DispatchTraceOwner;
+ mod join_cpu_trace;
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs b/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
+index d7616a89..3661f750 100644
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab/mean.rs
+@@ -1,5 +1,6 @@
+ //! Parallel mean for complete, proven repeated UTF-8 cycles.
+
++use crate::benchmark_internals::mean_probe::{mark, touch};
+ use datafusion::arrow::{
+     array::{Array, BooleanBufferBuilder},
+     buffer::NullBuffer,
+@@ -108,6 +109,7 @@ impl Schedule<'_> {
+     ) -> Result<Float64Array> {
+         let observer = context.rolling_metrics();
+         let numeric_stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
++        mark("split", 0);
+         let (first, requests) =
+             table.split_mean_cycle(resolved, values, nan_as_value, self.minimum, self.lanes)?;
+         if let Some(recorder) = observer {
+@@ -115,7 +117,11 @@ impl Schedule<'_> {
+         }
+         // Reserve the final buffer alongside the lane buffers, before a
+         // suspension can move the operator to a different allocator arena.
+-        let output = reserve_values(values.len(), first.len() / self.lanes);
++        mark("reserve", 0);
++        let mut output = reserve_values(values.len(), first.len() / self.lanes);
++        mark("allocated", 0);
++        touch(&mut output);
++        mark("dispatch", 0);
+         let mut exits = run_ordered_morsels(
+             self.owner,
+             requests,
+@@ -125,6 +131,7 @@ impl Schedule<'_> {
+             format!("operator:{}", context.operator_id()),
+         )
+         .await?;
++        mark("resumed", 0);
+         drop(numeric_stage);
+         let _stage = observer.map(|recorder| recorder.stage(RollingStage::ArrowOutput));
+         let mut results =
+@@ -134,6 +141,7 @@ impl Schedule<'_> {
+         for (lane, _) in results {
+             lane.install(table);
+         }
++        mark("installed", 0);
+         Ok(output)
+     }
+ }
+@@ -250,6 +258,7 @@ fn interleave(
+     mut values: Vec<f64>,
+ ) -> Float64Array {
+     let stride = first.len() / results.len();
++    mark("merge", 0);
+     if values.is_empty() {
+         values.extend_from_slice(first.values());
+         append_lanes(&mut values, results, stride);
+@@ -267,6 +276,7 @@ fn interleave(
+             _ => unreachable!("only fixed-width outputs are initialized"),
+         }
+     }
++    mark("merged", 0);
+     let nulls = interleave_validity(first, results, stride, values.len());
+     Float64Array::new(values.into(), nulls)
+ }
+diff --git a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+index 0de3a495..0f04e97f 100644
+--- a/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
++++ b/crates/calc-flow/src/runtime/streaming/morsel_pool/mod.rs
+@@ -253,7 +253,10 @@ where
+             run_id: pool.name.clone(),
+         };
+         lease.check()?;
+-        operation(input, &lease)
++        crate::benchmark_internals::mean_probe::mark("start", self.ticket.id);
++        let result = operation(input, &lease);
++        crate::benchmark_internals::mean_probe::mark("end", self.ticket.id);
++        result
+     }
+ }
+
+@@ -663,6 +666,7 @@ impl Inner {
+             });
+         }
+         state.queue.push_back(Box::new(work));
++        crate::benchmark_internals::mean_probe::mark("queued", state.queue.back().unwrap().id());
+         self.ready.notify_one();
+         Ok(())
+     }
+@@ -680,6 +684,7 @@ impl Inner {
+                 return None;
+             }
+             if let Some(job) = state.queue.pop_front() {
++                crate::benchmark_internals::mean_probe::mark("dequeued", job.id());
+                 return Some(job);
+             }
+             if state.closed {
+diff --git a/crates/calc-flow/src/state/table/core/mean.rs b/crates/calc-flow/src/state/table/core/mean.rs
+index 5b1e5ed7..d85fb0de 100644
+--- a/crates/calc-flow/src/state/table/core/mean.rs
++++ b/crates/calc-flow/src/state/table/core/mean.rs
+@@ -219,7 +219,13 @@ impl StateTable {
+                 let mut valid = BooleanBufferBuilder::new(lane_rows);
+                 valid.append_n(lane_rows, true);
+                 MeanLane {
+-                    output: Vec::with_capacity(lane_rows),
++                    output: {
++                        let id = u64::try_from(lane).unwrap();
++                        crate::benchmark_internals::mean_probe::mark("private", id);
++                        let values = Vec::with_capacity(lane_rows);
++                        crate::benchmark_internals::mean_probe::mark("reserved", id);
++                        values
++                    },
+                     valid,
+                     last_null_end: 0,
+                     pages: local,
+diff --git a/crates/calc-flow-python/src/lib.rs b/crates/calc-flow-python/src/lib.rs
+index 28fb348d..bbb45347 100644
+--- a/crates/calc-flow-python/src/lib.rs
++++ b/crates/calc-flow-python/src/lib.rs
+@@ -30,10 +30,22 @@ fn version() -> &'static str {
+     calc_flow::VERSION
+ }
+
++#[pyfunction]
++fn _mean_probe_reset(touch: bool) {
++    calc_flow::benchmark_internals::mean_probe::reset(touch);
++}
++
++#[pyfunction]
++fn _mean_probe_read() -> String {
++    calc_flow::benchmark_internals::mean_probe::read()
++}
++
+ #[pymodule(gil_used = true)]
+ #[pyo3(name = "_native")]
+ fn calc_flow_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
+     module.add_function(wrap_pyfunction!(version, module)?)?;
++    module.add_function(wrap_pyfunction!(_mean_probe_reset, module)?)?;
++    module.add_function(wrap_pyfunction!(_mean_probe_read, module)?)?;
+     register_types(module)?;
+     register_runtime(module)
+ }

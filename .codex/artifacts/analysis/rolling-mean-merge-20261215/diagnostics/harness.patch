@@ -1,0 +1,51 @@
+--- a/measure.py
++++ b/measure.py
+@@ -23,11 +23,9 @@
+ from scripts.benchmark_suite.report import ROUNDS, SAMPLES
+
+ CASES = (
+-    ("sma20", 1),
+     ("sma20", 2),
+     ("sma20", 4),
+     ("sma20/cpu-2", 2),
+-    ("sma20/small", 4),
+ )
+ OUT = Path(os.environ["ROLLING_OUT"])
+ ARMS = ("base", "candidate")
+@@ -106,6 +104,7 @@
+     import calc_flow._native as native
+     from benchmarks.engine_comparison import EngineCase
+
++    assert os.sysconf("SC_PAGE_SIZE") == 4096
+     lib = Path(os.environ[arm.upper() + "_SITE"]) / "calc_flow/_native.so"
+     if Path(native.__file__).resolve() != lib.resolve():
+         raise ValueError("wrong installation")
+@@ -150,11 +149,14 @@
+             if line.strip() == "stop":
+                 break
+             extra.clear()
++            native._mean_probe_reset(arm == "candidate")
+             sample = harness.sample()
++            trace = native._mean_probe_read()
+             if not sample["correctness"]["passed"]:
+                 raise ValueError(sample["correctness"])
+             record = dict(
+                 seconds=sample["seconds"],
++                trace=trace,
+                 **sample["correctness"],
+                 **extra,
+                 **initial,
+--- a/summarize.py
++++ b/summarize.py
+@@ -102,11 +102,9 @@
+ if __name__ == "__main__":
+     results = list(summarize(Path(sys.argv[1])))
+     if [(r["case"], r["threads"]) for r in results] != [
+-        ("sma20", "1"),
+         ("sma20", "2"),
+         ("sma20", "4"),
+         ("sma20/cpu-2", "2"),
+-        ("sma20/small", "4"),
+     ]:
+         raise ValueError("incomplete comparison")
+     output = csv.DictWriter(sys.stdout, results[0], lineterminator="\n")
