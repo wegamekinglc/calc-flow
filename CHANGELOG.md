@@ -9,6 +9,10 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-15 — Let [parallel rolling means](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
+  write aligned groups of values directly in output order.
+  See the [paired measurements](.codex/artifacts/analysis/rolling-mean-output-20261215/README.md).
+
 - 2026-12-15 — Skip redundant counter updates when
   [rolling mean workers](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   replace finite samples between rebuilds.

@@ -1095,13 +1095,19 @@ shape leaves the update on the serial path. Synchronous sessions retain their
 caller-thread execution.
 
 The first cycle runs on the operator to make touched pages writable and record
-transaction metadata. After scratch admission the operator reserves the
-final value buffer and each lane's value buffer and validity bitmap before
-dispatch. Each lane processes subsequent cycles in arrival order on private
-copies of its keys' pages. It clears validity bits for missing means and
-records the last null position. The operator interleaves values in input
-order, copies validity through the last cycle containing any null and marks
-the remaining rows valid in bulk.
+transaction metadata. Each lane processes subsequent cycles in arrival order
+on private copies of its keys' pages. If each lane owns a multiple of eight
+keys per cycle, it writes the Float64 bits into its own row positions in a
+shared buffer. The first row is aligned to 64 bytes to separate adjacent
+lanes. The operator drains the workers and must regain exclusive ownership
+before converting the values to Arrow. Other widths use private lane buffers
+and a final interleaving pass.
+
+Scratch admission covers value storage, alignment padding, the validity
+bitmaps and a separate final value buffer even if conversion reuses storage.
+Each lane clears bits for missing means and records its last null position.
+The operator copies validity through the last cycle containing any null
+and marks the remaining rows valid in bulk.
 
 A lane reads Float64 values directly when its input slice has no nulls.
 Nullable input keeps the Arrow validity check. Both paths apply the same
