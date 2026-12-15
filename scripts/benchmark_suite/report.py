@@ -233,6 +233,8 @@ def _result_row(case: dict, result: dict | None) -> list[object]:
     scope = case["scope"]
     if "dependency_migration" in case.get("metadata", {}):
         scope += " (cross-dependency release)"
+    if case.get("execution") == "sql":
+        scope += " (SQL-backed)"
     prefix = [case["id"], dimensions, scope]
     if result is None:
         return [
@@ -468,7 +470,9 @@ def _result_tables(
                 "Calc Flow SQL executes a compiled plan whose per-plan query-template "
                 "cache is warmed before sampling; raw DataFusion creates a fresh "
                 "`SessionContext` and plans each sample. Effective Calc Flow "
-                "partitions can be lower than the requested 4T. Finance-Python engine "
+                "partitions can be lower than the requested 4T. The Calc Flow stream "
+                "`filter` case executes a row-local SQL predicate because the "
+                "expression language lacks modulo. Finance-Python engine "
                 "samples include frame copy/masking with GC disabled; the "
                 "report-operator Finance table times only `transform`. See "
                 "docs/benchmark-suite.md for pinned versions, batch sizes, and "

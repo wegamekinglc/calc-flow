@@ -1285,6 +1285,16 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertIn("excludes runner startup", report)
         self.assertNotIn("includes runner startup/drain", report)
 
+    def test_native_stream_filter_is_labeled_sql_backed(self):
+        case = next(
+            case
+            for case in engine_cases(100)
+            if case["backend"] == "calc-flow-stream" and case["scenario"] == "filter"
+        )
+        self.assertEqual(case["execution"], "sql")
+        report = render_report([measured_case(**case)], [])
+        self.assertIn("(SQL-backed)", report)
+
     def test_cross_library_table_reports_measured_native_stream_join(self):
         report = render_report(
             [measured_case(**case) for case in engine_cases(100)], []
