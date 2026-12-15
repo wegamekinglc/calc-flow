@@ -1,5 +1,9 @@
 //! Parallel mean for complete, proven repeated UTF-8 cycles.
 
+mod output;
+
+use output::MeanOutput;
+
 use datafusion::arrow::{
     array::{Array, BooleanBufferBuilder},
     buffer::NullBuffer,
@@ -86,6 +90,8 @@ impl PendingSlab<'_> {
         let lanes = self.lane_count(context, window)?;
         let bytes =
             MeanLane::scratch_bytes(self.rows, self.routing.entity_ids.len(), window, lanes)?;
+        let bytes =
+            bytes.checked_add(MeanOutput::overhead(self.routing.entity_ids.len(), lanes))?;
         let reservation = owner.reserve_numeric(self.rows, bytes)?;
         Some(Schedule {
             owner,
@@ -113,9 +119,14 @@ impl Schedule<'_> {
         if let Some(recorder) = observer {
             recorder.add(RollingWork::NumericRows, first.len());
         }
-        // Reserve the final buffer alongside the lane buffers, before a
-        // suspension can move the operator to a different allocator arena.
-        let output = Vec::with_capacity(values.len());
+        let output = MeanOutput::new(values.len(), first.len(), self.lanes);
+        let requests = requests
+            .into_iter()
+            .map(|lane| MeanTask {
+                output: output.for_lane(lane.row_count()),
+                lane,
+            })
+            .collect();
         let mut exits = run_ordered_morsels(
             self.owner,
             requests,
@@ -130,7 +141,9 @@ impl Schedule<'_> {
         let mut results =
             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
         let results = results.as_mut_slice();
-        let output = interleave(&first, results, output);
+        let values = output.finish(&first, results)?;
+        let nulls = interleave_validity(&first, results, first.len() / results.len(), values.len());
+        let output = Float64Array::new(values, nulls);
         for (lane, _) in results {
             lane.install(table);
         }
@@ -194,11 +207,16 @@ impl RollingKernelPlan {
     }
 }
 
-impl OrderedMorsel for MeanLane {
-    type Output = (Self, Float64Array);
+struct MeanTask {
+    lane: MeanLane,
+    output: MeanOutput,
+}
+
+impl OrderedMorsel for MeanTask {
+    type Output = (MeanLane, Vec<f64>);
 
     fn row_count(&self) -> usize {
-        self.row_count()
+        self.lane.row_count()
     }
 
     fn run(
@@ -206,20 +224,23 @@ impl OrderedMorsel for MeanLane {
         lease: &MorselLease,
         progress: &mut LaneProgress,
     ) -> std::result::Result<Self::Output, NumericLaneStop> {
-        let result = self.evaluate(|row| {
-            if progress.work.numeric_rows.is_multiple_of(1024) {
-                lease.check()?;
-            }
-            progress.active_site = Some(NumericSite {
-                row: u32::try_from(row).expect("admitted morsel rows fit u32"),
-                phase: NumericPhase::Transition,
-                ordinal: 0,
-            });
-            progress.work.numeric_rows += 1;
-            Ok(())
-        });
-        let output = match result {
-            Ok(output) => output,
+        let result = self.lane.evaluate_into(
+            |row| {
+                if progress.work.numeric_rows.is_multiple_of(1024) {
+                    lease.check()?;
+                }
+                progress.active_site = Some(NumericSite {
+                    row: u32::try_from(row).expect("admitted morsel rows fit u32"),
+                    phase: NumericPhase::Transition,
+                    ordinal: 0,
+                });
+                progress.work.numeric_rows += 1;
+                Ok(())
+            },
+            |row, value| self.output.write(row, value),
+        );
+        match result {
+            Ok(()) => {}
             Err(CalcFlowError::Cancelled { .. }) => return Err(NumericLaneStop::Cancelled),
             Err(error) => {
                 return Err(NumericLaneStop::Ordinary(TaggedNumericError {
@@ -229,34 +250,15 @@ impl OrderedMorsel for MeanLane {
             }
         };
         progress.active_site = None;
-        Ok((self, output))
+        Ok((self.lane, self.output.into_local()))
     }
-}
-
-// Each lane owns the same contiguous range of keys in every tick.
-fn interleave(
-    first: &Float64Array,
-    results: &[(MeanLane, Float64Array)],
-    mut values: Vec<f64>,
-) -> Float64Array {
-    let stride = first.len() / results.len();
-    values.extend_from_slice(first.values());
-    for start in (0..results[0].1.len()).step_by(stride) {
-        for (_, lane) in results {
-            #[cfg(test)]
-            COPIED_MEAN_VALUES.set(COPIED_MEAN_VALUES.get() + stride);
-            values.extend_from_slice(&lane.values()[start..start + stride]);
-        }
-    }
-    let nulls = interleave_validity(first, results, stride, values.len());
-    Float64Array::new(values.into(), nulls)
 }
 
 // Copy complete ticks through the last null in any lane. A cold start can
 // have a short warmup followed by millions of valid means.
 fn interleave_validity(
     first: &Float64Array,
-    results: &[(MeanLane, Float64Array)],
+    results: &[(MeanLane, Vec<f64>)],
     stride: usize,
     rows: usize,
 ) -> Option<NullBuffer> {
@@ -269,18 +271,15 @@ fn interleave_validity(
         return None;
     }
     let mut valid = BooleanBufferBuilder::new(rows);
-    let mut append = |array: &Float64Array, start, count| {
-        if let Some(mask) = array.nulls() {
-            let offset = mask.offset() + start;
-            valid.append_packed_range(offset..offset + count, mask.validity());
-        } else {
-            valid.append_n(count, true);
-        }
-    };
-    append(first, 0, first.len());
+    if let Some(mask) = first.nulls() {
+        let offset = mask.offset();
+        valid.append_packed_range(offset..offset + first.len(), mask.validity());
+    } else {
+        valid.append_n(first.len(), true);
+    }
     for start in (0..end).step_by(stride) {
-        for (_, lane) in results {
-            append(lane, start, stride);
+        for (lane, _) in results {
+            valid.append_packed_range(start..start + stride, lane.validity());
         }
     }
     valid.append_n(rows - valid.len(), true);

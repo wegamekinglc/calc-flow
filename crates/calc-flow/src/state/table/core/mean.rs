@@ -1,9 +1,6 @@
 //! Independent copies of first-touched pages for a verified repeated entity cycle.
 
-use datafusion::arrow::{
-    array::{Array, BooleanBufferBuilder, Float64Builder},
-    buffer::NullBuffer,
-};
+use datafusion::arrow::array::{Array, BooleanBufferBuilder, Float64Builder};
 
 use super::{
     Arc, EntityId, Float64Array, KeyGroupId, NumericAccumulator, Result, RingPage, RingValue,
@@ -19,7 +16,6 @@ pub(crate) struct MeanLane {
     width: usize,
     nan_as_value: bool,
     minimum: u64,
-    output: Vec<f64>,
     valid: BooleanBufferBuilder,
     last_null_end: usize,
 }
@@ -90,10 +86,16 @@ impl MeanLane {
         self.last_null_end
     }
 
-    pub(crate) fn evaluate(
+    pub(crate) fn validity(&self) -> &[u8] {
+        self.valid.as_slice()
+    }
+
+    pub(crate) fn evaluate_into(
         &mut self,
         mut visit: impl FnMut(usize) -> Result<()>,
-    ) -> Result<Float64Array> {
+        mut emit: impl FnMut(usize, f64),
+    ) -> Result<()> {
+        let mut index = 0;
         let value_at = mean_input(&self.values, self.nan_as_value);
         for tick in (self.width..self.values.len()).step_by(self.width) {
             for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
@@ -112,20 +114,16 @@ impl MeanLane {
                     )?;
                 }
                 let stats = page.numeric.as_deref().expect("numeric group");
-                if let Some(value) = mean(&stats[0], self.minimum) {
-                    self.output.push(value);
-                } else {
-                    self.valid.set_bit(self.output.len(), false);
-                    self.output.push(0.0);
-                    self.last_null_end = self.output.len();
-                }
+                let result = mean(&stats[0], self.minimum).unwrap_or_else(|| {
+                    self.valid.set_bit(index, false);
+                    self.last_null_end = index + 1;
+                    0.0
+                });
+                emit(row, result);
+                index += 1;
             }
         }
-        let nulls = (self.last_null_end != 0).then(|| NullBuffer::new(self.valid.finish()));
-        Ok(Float64Array::new(
-            std::mem::take(&mut self.output).into(),
-            nulls,
-        ))
+        Ok(())
     }
 
     pub(crate) fn install(&mut self, table: &mut StateTable) {
@@ -219,7 +217,6 @@ impl StateTable {
                 let mut valid = BooleanBufferBuilder::new(lane_rows);
                 valid.append_n(lane_rows, true);
                 MeanLane {
-                    output: Vec::with_capacity(lane_rows),
                     valid,
                     last_null_end: 0,
                     pages: local,
@@ -242,6 +239,17 @@ mod tests {
     use super::{Float64Array, MeanLane, StateTable};
     use crate::state::EntityKey;
 
+    fn evaluate(lane: &mut MeanLane) -> Float64Array {
+        let mut output = Vec::new();
+        lane.evaluate_into(|_| Ok(()), |_, value| output.push(value))
+            .unwrap();
+        output
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| lane.valid.get_bit(index).then_some(value))
+            .collect()
+    }
+
     #[test]
     fn finite_mean_lanes_skip_generic_updates_between_rebuilds() {
         use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
@@ -261,7 +269,7 @@ mod tests {
         NUMERIC_INPUT_READS.set(0);
         NUMERIC_WINDOW_UPDATES.set(0);
         for (index, lane) in lanes.iter_mut().enumerate() {
-            let output = lane.evaluate(|_| Ok(())).unwrap();
+            let output = evaluate(lane);
             // The mean of 20 consecutive values two apart trails by 19.
             let expected = (1..256).map(|tick| {
                 (tick >= 19).then(|| f64::from(2 * tick + i32::try_from(index).unwrap() - 19))
@@ -311,8 +319,8 @@ mod tests {
             let (_, mut lanes) = table
                 .split_mean_cycle(&order, &values, nan_as_value, 1, 2)
                 .unwrap();
-            let a = lanes[0].evaluate(|_| Ok(())).unwrap();
-            let b = lanes[1].evaluate(|_| Ok(())).unwrap();
+            let a = evaluate(&mut lanes[0]);
+            let b = evaluate(&mut lanes[1]);
             if nan_as_value {
                 assert!(a.iter().all(|value| value.is_some_and(f64::is_nan)));
             } else {
@@ -344,7 +352,7 @@ mod tests {
             .unwrap();
         let before = table.transaction.as_ref().unwrap().undo.len();
         for lane in &mut lanes {
-            lane.evaluate(|_| Ok(())).unwrap();
+            lane.evaluate_into(|_| Ok(()), |_, _| {}).unwrap();
             lane.install(&mut table);
         }
         let installed = table.transaction.as_ref().unwrap().undo.len() - before;

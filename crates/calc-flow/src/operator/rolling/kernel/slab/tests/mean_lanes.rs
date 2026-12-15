@@ -187,7 +187,7 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
 async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
     use crate::runtime::streaming::morsel_pool::MorselTestHooks;
     use futures::FutureExt;
-    let (plan, batch) = fixture(262_144);
+    let (plan, batch) = wide_fixture(262_144, 16);
     let launches = Arc::new(AtomicU64::default());
     let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
     owner.set_worker_limit_for_test(2);
