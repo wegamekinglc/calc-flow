@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, mem::size_of, sync::Arc};
 
 use datafusion::arrow::{
     array::{ArrayRef, Int64Array, StringArray, UInt64Array},
+    compute::concat_batches,
     datatypes::SchemaRef,
     record_batch::RecordBatch,
 };
@@ -32,15 +33,6 @@ struct LateRow {
     event_time: i64,
     closing_time: i64,
     bytes: usize,
-}
-
-struct DiagnosticArrays {
-    node: ArrayRef,
-    input_port: ArrayRef,
-    watermark: ArrayRef,
-    reason: ArrayRef,
-    source: ArrayRef,
-    sequence: ArrayRef,
 }
 
 /// Stages one input envelope's late rows and bounded diagnostic chunks ahead
@@ -145,8 +137,7 @@ impl<'a> LateOutputPlan<'a> {
             let bytes = self.prepare_row(&self.rows[index])?;
             if index == 0 {
                 // Validate Arrow construction once; every later row has the same schema.
-                let diagnostics = self.diagnostic_arrays()?;
-                self.record(&self.rows[0], &diagnostics)?;
+                self.record_chunk(&self.rows[..1])?;
             }
             self.rows[index].bytes = bytes;
         }
@@ -225,39 +216,41 @@ impl<'a> LateOutputPlan<'a> {
         end
     }
 
-    fn diagnostic_arrays(&self) -> Result<DiagnosticArrays> {
-        let string = |value: &str| Arc::new(StringArray::from(vec![value])) as ArrayRef;
-        let int = |value: i64| Arc::new(Int64Array::from(vec![value])) as ArrayRef;
-        let uint = |value: u64| Arc::new(UInt64Array::from(vec![value])) as ArrayRef;
-        Ok(DiagnosticArrays {
-            node: string(self.node),
-            input_port: string(DIAGNOSTIC_INPUT_PORT),
-            watermark: int(self.watermark),
-            reason: string(DIAGNOSTIC_REASON),
-            source: string(self.input.metadata().source()),
-            sequence: uint(self.input.metadata().sequence()),
-        })
-    }
-
-    fn record(&self, row: &LateRow, diagnostics: &DiagnosticArrays) -> Result<RecordBatch> {
+    fn record_chunk(&self, rows: &[LateRow]) -> Result<RecordBatch> {
         let table = self.input.table_payload()?;
-        let input = table.batches()[row.record].slice(row.row, 1);
-        let int = |value: i64| Arc::new(Int64Array::from(vec![value])) as ArrayRef;
-        let uint = |value: u64| Arc::new(UInt64Array::from(vec![value])) as ArrayRef;
-        let columns = [
-            Arc::clone(&diagnostics.node),
-            Arc::clone(&diagnostics.input_port),
-            int(row.event_time),
-            int(row.closing_time),
-            Arc::clone(&diagnostics.watermark),
-            Arc::clone(&diagnostics.reason),
-            Arc::clone(&diagnostics.source),
-            Arc::clone(&diagnostics.sequence),
-            uint(row.index),
+        let input = if let [row] = rows {
+            table.batches()[row.record].slice(row.row, 1)
+        } else {
+            let inputs = rows
+                .iter()
+                .map(|row| table.batches()[row.record].slice(row.row, 1))
+                .collect::<Vec<_>>();
+            concat_batches(table.schema(), &inputs).map_err(|error| CalcFlowError::Internal {
+                message: error.to_string(),
+            })?
+        };
+        let count = rows.len();
+        let string = |value: &str| {
+            Arc::new(StringArray::from_iter_values(
+                std::iter::repeat(value).take(count),
+            )) as ArrayRef
+        };
+        let int = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+        let uint = |values: Vec<u64>| Arc::new(UInt64Array::from(values)) as ArrayRef;
+        let diagnostics = [
+            string(self.node),
+            string(DIAGNOSTIC_INPUT_PORT),
+            int(rows.iter().map(|row| row.event_time).collect()),
+            int(rows.iter().map(|row| row.closing_time).collect()),
+            int(vec![self.watermark; count]),
+            string(DIAGNOSTIC_REASON),
+            string(self.input.metadata().source()),
+            uint(vec![self.input.metadata().sequence(); count]),
+            uint(rows.iter().map(|row| row.index).collect()),
         ];
         RecordBatch::try_new(
             Arc::clone(&self.schema),
-            input.columns().iter().cloned().chain(columns).collect(),
+            input.columns().iter().cloned().chain(diagnostics).collect(),
         )
         .map_err(|error| CalcFlowError::Internal {
             message: error.to_string(),
@@ -268,19 +261,15 @@ impl<'a> LateOutputPlan<'a> {
 impl PreparedLateOutput<'_> {
     pub(crate) async fn emit(self, output: &mut dyn StreamCollector) -> Result<u64> {
         let Self(plan, next) = self;
-        let diagnostics = plan.diagnostic_arrays()?;
         let mut start = 0;
         let mut sequence = plan.first_sequence;
         while start < plan.rows.len() {
             let end = plan.chunk_end(start);
-            let records = plan.rows[start..end]
-                .iter()
-                .map(|row| plan.record(row, &diagnostics))
-                .collect::<Result<Vec<_>>>()?;
+            let record = plan.record_chunk(&plan.rows[start..end])?;
             let metadata =
                 BatchMetadata::new(format!("{}.late", plan.node), sequence, BTreeMap::new())?;
             output
-                .emit("late", Batch::table(records, metadata)?)
+                .emit("late", Batch::table(vec![record], metadata)?)
                 .await?;
             start = end;
             sequence += 1;

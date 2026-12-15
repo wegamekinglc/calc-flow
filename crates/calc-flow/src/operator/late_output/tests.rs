@@ -67,19 +67,24 @@ async fn test_late_plan_preserves_raw_rows_diagnostics_and_envelope_order() {
     assert_eq!(batches[0].metadata().sequence(), 7);
     assert!(batches[0].metadata().attributes().is_empty());
     let rows = batches[0].table_payload().unwrap().batches();
-    for (record, (value, event, closing, index)) in rows.iter().zip([
+    let mut row_positions = Vec::new();
+    for record in rows {
+        assert_eq!(record.num_columns(), 10);
+        assert_eq!(record.schema().metadata().get("owner").unwrap(), "upstream");
+        row_positions.extend((0..record.num_rows()).map(|row| (record, row)));
+    }
+    assert_eq!(row_positions.len(), 3);
+    for ((record, row), (value, event, closing, index)) in row_positions.into_iter().zip([
         (Some("newer"), 10, 15, 0),
         (None, 9, 14, 2),
         (Some("older"), 8, 13, 3),
     ]) {
-        assert_eq!(record.num_columns(), 10);
-        assert_eq!(record.schema().metadata().get("owner").unwrap(), "upstream");
         let values = record
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
-        assert_eq!(values.iter().next().unwrap(), value);
+        assert_eq!(values.iter().nth(row).unwrap(), value);
         for (column, expected) in [(1, "roll"), (2, "input"), (6, "late_row"), (7, "source")] {
             assert_eq!(
                 record
@@ -87,7 +92,7 @@ async fn test_late_plan_preserves_raw_rows_diagnostics_and_envelope_order() {
                     .as_any()
                     .downcast_ref::<StringArray>()
                     .unwrap()
-                    .value(0),
+                    .value(row),
                 expected
             );
         }
@@ -98,7 +103,7 @@ async fn test_late_plan_preserves_raw_rows_diagnostics_and_envelope_order() {
                     .as_any()
                     .downcast_ref::<Int64Array>()
                     .unwrap()
-                    .value(0),
+                    .value(row),
                 expected
             );
         }
@@ -109,7 +114,7 @@ async fn test_late_plan_preserves_raw_rows_diagnostics_and_envelope_order() {
                     .as_any()
                     .downcast_ref::<UInt64Array>()
                     .unwrap()
-                    .value(0),
+                    .value(row),
                 expected
             );
         }
@@ -138,6 +143,7 @@ fn collector(batch: &Batch) -> EdgeCollector {
 async fn test_late_plan_budget_chunks_exact_arrow_charges_with_nulls() {
     let batch = input(&[&[Some("0123456789"), None], &[Some("0123456789")]]);
     // One non-null row costs 113 bytes; the null row costs 104 (including bitmap).
+    // The combined two-row Arrow record charges 197 bytes after shared offsets.
     let budget = EdgeBudget::new(3, 217).unwrap();
     let mut plan = LateOutputPlan::new(
         &batch,
@@ -162,7 +168,7 @@ async fn test_late_plan_budget_chunks_exact_arrow_charges_with_nulls() {
         .map(|message| message.as_data().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(batches.len(), 2);
-    assert_eq!(batches[0].estimated_bytes().unwrap(), 217);
+    assert_eq!(batches[0].estimated_bytes().unwrap(), 197);
     assert_eq!(batches[1].estimated_bytes().unwrap(), 113);
     assert_eq!(batches[1].metadata().sequence(), 8);
 }
