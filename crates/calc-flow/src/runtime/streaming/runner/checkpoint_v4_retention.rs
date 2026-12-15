@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::HashSet,
     path::{Path, PathBuf},
 };
 
@@ -27,7 +27,7 @@ fn retain_sync(root: &Path, retained_epochs: usize) -> Result<usize> {
     let manifests = manifest_files(root)?;
     let mut epochs = manifests;
     epochs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    let mut referenced = BTreeSet::new();
+    let mut referenced = HashSet::new();
     let mut store = V4Store::new(root.join("lineage"));
     let retained = retained_epochs.min(epochs.len());
     for (_, path) in &epochs[..retained] {
@@ -81,7 +81,7 @@ fn manifest_files(root: &Path) -> Result<Vec<(u64, PathBuf)>> {
 fn collect_references(
     store: &mut V4Store,
     manifest: &V4Manifest,
-    referenced: &mut BTreeSet<String>,
+    referenced: &mut HashSet<String>,
 ) -> Result<()> {
     for source in manifest.sources.values() {
         if let Some(history) = &source.history {
@@ -120,10 +120,11 @@ fn collect_references(
     Ok(())
 }
 
-fn remove_unreferenced(root: &Path, referenced: &BTreeSet<String>) -> Result<usize> {
+fn remove_unreferenced(root: &Path, referenced: &HashSet<String>) -> Result<usize> {
     let epochs = root.join("lineage/epochs");
     let mut directories = vec![epochs.clone()];
     let mut visited = Vec::new();
+    let mut kept = HashSet::new();
     let mut removed = 0;
     while let Some(directory) = directories.pop() {
         let entries = match std::fs::read_dir(&directory) {
@@ -132,11 +133,12 @@ fn remove_unreferenced(root: &Path, referenced: &BTreeSet<String>) -> Result<usi
             Err(error) => return Err(io_error(&directory, error)),
         };
         visited.push(directory.clone());
+        let mut retained_entry = false;
         for entry in entries {
-            let path = entry.map_err(|error| io_error(&directory, error))?.path();
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
-            if metadata.is_dir() {
+            let entry = entry.map_err(|error| io_error(&directory, error))?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|error| io_error(&path, error))?;
+            if file_type.is_dir() {
                 directories.push(path);
             } else {
                 let relative = path
@@ -144,14 +146,25 @@ fn remove_unreferenced(root: &Path, referenced: &BTreeSet<String>) -> Result<usi
                     .map_err(|_| mismatch("v4 object escapes its lineage root"))?
                     .to_string_lossy()
                     .replace('\\', "/");
-                if !referenced.contains(&relative) {
+                if referenced.contains(&relative) {
+                    retained_entry = true;
+                } else {
                     std::fs::remove_file(&path).map_err(|error| io_error(&path, error))?;
                     removed += 1;
                 }
             }
         }
+        if retained_entry {
+            kept.insert(directory);
+        }
     }
     for directory in visited.into_iter().rev() {
+        if kept.contains(&directory) {
+            if let Some(parent) = directory.parent() {
+                kept.insert(parent.to_path_buf());
+            }
+            continue;
+        }
         match std::fs::remove_dir(&directory) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
