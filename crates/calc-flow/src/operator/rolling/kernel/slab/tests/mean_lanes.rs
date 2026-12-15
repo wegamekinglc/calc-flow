@@ -131,24 +131,9 @@ async fn managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_pending_mean_restores_the_first_tick_and_drains_workers() {
-    let (plan, batch) = fixture(262_144);
-    assert_drop_restores(&plan, &batch).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_pending_macd_restores_transitions_and_drains_workers() {
-    let (mut plan, batch) = fixture(16_384);
-    plan.groups = vec![TypedGroupPlan::Macd {
-        input_index: 2,
-        options: crate::array::indicators::MacdOptions::default(),
-    }];
-    plan.outputs[0].kind = super::TypedOutputKind::Macd(0);
-    assert_drop_restores(&plan, &batch).await;
-}
-
-async fn assert_drop_restores(plan: &RollingKernelPlan, batch: &RecordBatch) {
     use crate::runtime::streaming::morsel_pool::MorselTestHooks;
     use futures::FutureExt;
+    let (plan, batch) = fixture(262_144);
     let launches = Arc::new(AtomicU64::default());
     let owner = JobMorselOwner::new(7, 2, Arc::clone(&launches));
     owner.set_worker_limit_for_test(2);
@@ -172,7 +157,7 @@ async fn assert_drop_restores(plan: &RollingKernelPlan, batch: &RecordBatch) {
         // now_or_never drops the pending future before the gate opens.
         let held = gate.lock();
         let result = plan
-            .prepare_managed_slab(&mut state, batch, &context)
+            .prepare_managed_slab(&mut state, &batch, &context)
             .now_or_never();
         drop(held);
         assert!(result.is_none());
@@ -397,7 +382,7 @@ async fn periodic_family_shared_windows_keep_output_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn periodic_family_macd_preserves_all_components_and_falls_back_on_skew() {
+async fn macd_components_keep_serial_dispatch_and_restore_across_frozen_growth() {
     use super::{TypedOutputKind, TypedOutputPlan};
     let (mut plan, mut batch) = fixture(30_000);
     plan.groups = vec![TypedGroupPlan::Macd {
@@ -419,7 +404,7 @@ async fn periodic_family_macd_preserves_all_components_and_falls_back_on_skew() 
         keys.iter().cycle().take(30_000),
     ));
     batch = RecordBatch::try_new(batch.schema(), columns.clone()).unwrap();
-    assert_family_lanes(&plan, &batch, 2).await;
+    assert_family_lanes(&plan, &batch, 0).await;
     columns[1] = Arc::new(StringArray::from_iter_values(
         keys.iter().cycle().take(29_999).chain(keys.iter().take(1)),
     ));

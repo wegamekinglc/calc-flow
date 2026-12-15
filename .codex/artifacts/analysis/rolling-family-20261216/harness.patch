@@ -132,7 +132,7 @@
 -        ) != ((int(v["threads"]), 999_936, 1) if expected else (0, 0, 0)):
 -            raise ValueError("unexpected dispatch")
 +        verify_dispatch(v["case"], v["arm"], v)
-+        if int(v["parallel_hit"]) != int(v["arm"] == "candidate"):
++        if int(v["parallel_hit"]) != int(int(v["rolling_lanes"]) > 0):
 +            raise ValueError("unexpected parallel hit")
 @@ -109,5 +103 @@
 -        ("sma20", "1"),

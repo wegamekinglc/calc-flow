@@ -676,7 +676,7 @@ fn write_atr(
     write_fields(table, entity, base, &values)
 }
 
-pub(super) fn read_macd(table: &StateTable, entity: EntityId, base: usize) -> Result<MacdKernel> {
+fn read_macd(table: &StateTable, entity: EntityId, base: usize) -> Result<MacdKernel> {
     Ok(MacdKernel {
         positions: table.u64(base, entity)?,
         fast_count: table.u64(base + 1, entity)?,
@@ -688,7 +688,7 @@ pub(super) fn read_macd(table: &StateTable, entity: EntityId, base: usize) -> Re
     })
 }
 
-pub(super) fn write_macd(
+fn write_macd(
     table: &mut StateTable,
     entity: EntityId,
     base: usize,

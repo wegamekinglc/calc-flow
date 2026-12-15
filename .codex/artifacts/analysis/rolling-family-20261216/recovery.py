@@ -52,7 +52,7 @@ async def restore(arm, name, batch_rows, entities):
         statuses = [job.status() for job in jobs]
         if [s["state"] for s in statuses] != ["cancelled", "completed"]:
             raise ValueError("expected cancellation followed by recovery")
-        lanes = 2 if arm == "candidate" or name == "ma20" else 0
+        lanes = 2 if name == "ma20" or (arm == "candidate" and name == "multi") else 0
         work = batch_rows if name == "3000-stocks" else batch_rows - entities
         for status in statuses:
             [rolling] = status["rolling_metrics"].values()

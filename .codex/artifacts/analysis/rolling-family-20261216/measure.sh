@@ -19,7 +19,7 @@ until [ "$quiet" -ge 5 ]; do
     active=$(build_count)
     echo "preflight $(date -Is) compilers $active"
     if [ "$active" -gt 0 ]; then quiet=0;else quiet=$((quiet+1));fi
-    if [ "$SECONDS" -gt 490 ]; then echo "no isolated window";exit 3;fi
+    if [ "$SECONDS" -gt 385 ]; then echo "no isolated window";exit 3;fi
     if [ "$quiet" -lt 5 ];then sleep 4;fi
 done
 echo 'local_time,active_compilers,cpu_pressure' > "$ROLLING_OUT/load.csv"

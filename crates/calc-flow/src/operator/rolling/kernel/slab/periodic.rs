@@ -1,7 +1,7 @@
 //! Owned work for complete cycles of distinct entities in managed rolling jobs.
 
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BooleanBufferBuilder},
+    array::{ArrayRef, BooleanBufferBuilder},
     buffer::NullBuffer,
     datatypes::{DataType, Schema},
 };
@@ -9,12 +9,10 @@ use datafusion::arrow::{
 use super::{
     Arc, EntityId, Float64Array, NumericAccumulator, OutputStorage, PendingSlab, RecordBatch,
     Result, RollingKernelPlan, RollingKernelState, RollingStage, RollingWork, SlabBuilder,
-    StateTable, StreamKernelUpdate, TypedGroupInput, TypedGroupPlan, TypedOutputKind,
-    TypedOutputPlan, indicator, internal_error,
+    StateTable, StreamKernelUpdate, TypedGroupInput, TypedOutputKind, TypedOutputPlan, indicator,
 };
 use crate::{
     CalcFlowError,
-    array::indicators::{MacdKernel, MacdOptions, MacdParameters},
     operator::{
         StreamOperatorContext,
         rolling::{
@@ -32,22 +30,15 @@ use crate::{
     state::NumericLane,
 };
 
-#[derive(Clone, Copy)]
-enum Cycle {
-    Numeric { window: usize },
-    Macd(MacdOptions),
-}
-
 struct Schedule<'a> {
     owner: &'a JobMorselOwner,
     task_id: TaskId,
     lanes: usize,
-    cycle: Cycle,
     reservation: Arc<NumericReservation>,
 }
 
 impl PendingSlab<'_> {
-    fn lane_count(&self, cycle: Cycle, context: &StreamOperatorContext<'_>) -> Option<usize> {
+    fn lane_count(&self, window: usize, context: &StreamOperatorContext<'_>) -> Option<usize> {
         let width = self.routing.keys.len();
         if width < 2 || !self.rows.is_multiple_of(width) {
             return None;
@@ -58,9 +49,6 @@ impl PendingSlab<'_> {
             .num_workers()
             .min(context.job().morsel_worker_count());
         let ids = self.routing.entity_ids.as_slice();
-        let Cycle::Numeric { window } = cycle else {
-            return super::super::entity_parallel::recurrence_lanes(ids, width, workers);
-        };
         // Only a proven, distinct cycle elides per-row IDs.
         if ids.len() != width || window > self.rows / width / 64 {
             return None;
@@ -76,61 +64,45 @@ impl PendingSlab<'_> {
         plan: &RollingKernelPlan,
         context: &'a StreamOperatorContext<'_>,
     ) -> Option<Schedule<'a>> {
-        if !context.job().checkpointing() {
+        if !context.job().checkpointing() || !plan.periodic_numeric() {
             return None;
         }
-        let cycle = plan.periodic_cycle()?;
+        let window = plan.paged_max_window();
         let task_id = context.task_id()?;
         let owner = context.job().morsel_owner()?;
-        let lanes = self.lane_count(cycle, context)?;
+        let lanes = self.lane_count(window, context)?;
         let width = self.routing.keys.len();
-        let (first, state_bytes) = match cycle {
-            Cycle::Numeric { window } => (
-                width,
-                NumericLane::scratch_bytes(width, window, plan.groups.len())?,
-            ),
-            Cycle::Macd(_) => (0, width.checked_mul(size_of::<MacdKernel>())?),
-        };
-        let column = output_bytes(self.rows, first, lanes)?.checked_add(
+        let state_bytes = NumericLane::scratch_bytes(width, window, plan.groups.len())?;
+        let column = output_bytes(self.rows, width, lanes)?.checked_add(
             (lanes + 1) * size_of::<Column>() + size_of::<Vec<f64>>() + size_of::<ArrayRef>(),
         )?;
         let bytes = column
             .checked_mul(plan.outputs.len())?
             .checked_add(state_bytes)?
-            .checked_add(lanes * (size_of::<Lane>() + size_of::<Work>()))?;
+            .checked_add(lanes * (size_of::<Lane>() + size_of::<NumericLane>()))?;
         let reservation = owner.reserve_numeric(self.rows, bytes)?;
         Some(Schedule {
             owner,
             task_id,
             lanes,
-            cycle,
             reservation,
         })
     }
 }
 
 impl RollingKernelPlan {
-    fn periodic_cycle(&self) -> Option<Cycle> {
-        if !self.supports_slab()
-            || self
+    fn periodic_numeric(&self) -> bool {
+        indicator::numeric_only(&self.groups)
+            && self.supports_slab()
+            && self
                 .outputs
                 .iter()
-                .any(|o| o.storage != OutputStorage::Float64)
-        {
-            return None;
-        }
-        match self.groups.as_slice() {
-            [TypedGroupPlan::Macd { options, .. }] => Some(Cycle::Macd(*options)),
-            groups if indicator::numeric_only(groups) => Some(Cycle::Numeric {
-                window: self.paged_max_window(),
-            }),
-            _ => None,
-        }
+                .all(|o| o.storage == OutputStorage::Float64)
     }
 
     pub(in crate::operator::rolling) fn supports_periodic_lanes(&self, schema: &Schema) -> bool {
         matches!(self.partition_columns.as_slice(), [key] if schema.field(*key).data_type() == &DataType::Utf8)
-            && (self.periodic_cycle().is_some() || self.is_ewma_difference())
+            && self.periodic_numeric()
     }
 
     pub(in crate::operator::rolling) async fn prepare_managed_slab(
@@ -161,54 +133,6 @@ impl RollingKernelPlan {
 }
 
 impl Schedule<'_> {
-    fn split(
-        &self,
-        table: &mut StateTable,
-        resolved: &[EntityId],
-        values: &Float64Array,
-        plan: &RollingKernelPlan,
-    ) -> Result<(Vec<Column>, Vec<Lane>)> {
-        let width = resolved.len();
-        let stride = width / self.lanes;
-        let mut first = Vec::new();
-        let mut requests = Vec::with_capacity(self.lanes);
-        let mut enqueue = |work: Work| {
-            requests.push(Lane {
-                columns: columns(plan, work.row_count()),
-                work,
-            });
-        };
-        match self.cycle {
-            Cycle::Numeric { .. } => {
-                first = columns(plan, width);
-                let pages = table.split_numeric_cycle(
-                    resolved,
-                    values,
-                    plan.nan_as_value,
-                    self.lanes,
-                    |stats| append_numeric(&mut first, stats),
-                )?;
-                for page in pages {
-                    enqueue(Work::Numeric(page));
-                }
-            }
-            Cycle::Macd(options) => {
-                let parameters = MacdParameters::new(options);
-                for (lane, chunk) in resolved.chunks_exact(stride).enumerate() {
-                    let states = load_macd_states(table, chunk)?;
-                    enqueue(Work::Macd(MacdLane {
-                        states,
-                        parameters,
-                        values: values.clone(),
-                        width,
-                        start: lane * stride,
-                    }));
-                }
-            }
-        }
-        Ok((first, requests))
-    }
-
     async fn execute(
         self,
         table: &mut StateTable,
@@ -219,12 +143,24 @@ impl Schedule<'_> {
     ) -> Result<Vec<ArrayRef>> {
         let observer = context.rolling_metrics();
         let numeric_stage = observer.map(|r| r.stage(RollingStage::NumericUpdate));
-        let (first, requests) = self.split(table, resolved, values, plan)?;
-        if let Some(recorder) = observer
-            && !first.is_empty()
-        {
+        let mut first = columns(plan, resolved.len());
+        let pages = table.split_numeric_cycle(
+            resolved,
+            values,
+            plan.nan_as_value,
+            self.lanes,
+            |stats| append_numeric(&mut first, stats),
+        )?;
+        if let Some(recorder) = observer {
             recorder.add(RollingWork::NumericRows, resolved.len());
         }
+        let requests = pages
+            .into_iter()
+            .map(|work| Lane {
+                columns: columns(plan, work.row_count()),
+                work,
+            })
+            .collect::<Vec<_>>();
         let buffers = plan
             .outputs
             .iter()
@@ -248,86 +184,18 @@ impl Schedule<'_> {
         let outputs = buffers
             .into_iter()
             .enumerate()
-            .map(|(index, values)| interleave(first.get(index), results, index, stride, values))
+            .map(|(index, values)| interleave(&first[index], results, index, stride, values))
             .collect();
         for lane in results {
-            lane.work.install(table, resolved)?;
+            lane.work.install(table);
         }
         Ok(outputs)
     }
 }
 
 struct Lane {
-    work: Work,
+    work: NumericLane,
     columns: Vec<Column>,
-}
-
-enum Work {
-    Numeric(NumericLane),
-    Macd(MacdLane),
-}
-
-impl Work {
-    fn row_count(&self) -> usize {
-        match self {
-            Self::Numeric(work) => work.row_count(),
-            Self::Macd(work) => work.values.len() / work.width * work.states.len(),
-        }
-    }
-
-    fn install(&mut self, table: &mut StateTable, resolved: &[EntityId]) -> Result<()> {
-        match self {
-            Self::Numeric(work) => work.install(table),
-            Self::Macd(work) => {
-                for (offset, &kernel) in work.states.iter().enumerate() {
-                    indicator::write_macd(table, resolved[work.start + offset], 1, kernel)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-// A fallible collect can round capacity above the reserved number of entities.
-// Column zero counts transitions. The sole MACD group starts at column one.
-fn load_macd_states(table: &StateTable, entities: &[EntityId]) -> Result<Vec<MacdKernel>> {
-    let mut states = Vec::with_capacity(entities.len());
-    for &entity in entities {
-        states.push(indicator::read_macd(table, entity, 1)?);
-    }
-    Ok(states)
-}
-
-struct MacdLane {
-    states: Vec<MacdKernel>,
-    parameters: MacdParameters,
-    values: Float64Array,
-    width: usize,
-    start: usize,
-}
-
-impl MacdLane {
-    fn evaluate(
-        &mut self,
-        mut visit: impl FnMut(usize) -> Result<()>,
-        columns: &mut [Column],
-    ) -> Result<()> {
-        for tick in (0..self.values.len()).step_by(self.width) {
-            for (offset, state) in self.states.iter_mut().enumerate() {
-                let row = tick + self.start + offset;
-                visit(row)?;
-                let price = self.values.is_valid(row).then(|| self.values.value(row));
-                let components = state.push(price, &self.parameters)?;
-                for column in &mut *columns {
-                    let TypedOutputKind::Macd(index) = column.plan.kind else {
-                        return Err(internal_error("MACD lane output mismatch"));
-                    };
-                    column.append(components[index]);
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 impl OrderedMorsel for Lane {
@@ -354,10 +222,7 @@ impl OrderedMorsel for Lane {
             progress.work.numeric_rows += 1;
             Ok(())
         };
-        let result = match &mut self.work {
-            Work::Numeric(work) => evaluate_numeric(work, visit, &mut self.columns),
-            Work::Macd(work) => work.evaluate(visit, &mut self.columns),
-        };
+        let result = evaluate_numeric(&mut self.work, visit, &mut self.columns);
         match result {
             Ok(()) => progress.active_site = None,
             Err(CalcFlowError::Cancelled { .. }) => return Err(NumericLaneStop::Cancelled),
@@ -453,7 +318,7 @@ fn output_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
 }
 
 fn interleave(
-    first: Option<&Column>,
+    first: &Column,
     results: &[Lane],
     index: usize,
     stride: usize,
@@ -461,13 +326,11 @@ fn interleave(
 ) -> ArrayRef {
     let lanes = results.iter().map(|lane| &lane.columns[index]);
     let end = lanes.clone().map(|c| c.last_null_end).max().unwrap_or(0);
-    let mut validity = (end > 0 || first.is_some_and(|c| c.last_null_end > 0))
-        .then(|| BooleanBufferBuilder::new(values.capacity()));
-    if let Some(first) = first {
-        values.extend_from_slice(&first.values);
-        if let Some(mask) = &mut validity {
-            mask.append_packed_range(0..first.values.len(), first.valid.as_slice());
-        }
+    let mut validity =
+        (end > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(values.capacity()));
+    values.extend_from_slice(&first.values);
+    if let Some(mask) = &mut validity {
+        mask.append_packed_range(0..first.values.len(), first.valid.as_slice());
     }
     // A contiguous range of keys belongs to the same lane on every tick.
     for start in (0..results[0].columns[index].values.len()).step_by(stride) {
@@ -490,25 +353,6 @@ fn interleave(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wide_macd_load_stays_within_the_reserved_states() {
-        let mut table = StateTable::new();
-        for _ in 0..8 {
-            table.add_keyed_column("macd", crate::state::ValueKind::UInt64);
-        }
-        table.begin().unwrap();
-        let entities = (0..1500_u32)
-            .map(|key| {
-                table
-                    .resolve_or_append(crate::state::EntityKey::new(key.to_be_bytes().to_vec()))
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        let states = load_macd_states(&table, &entities).unwrap();
-        assert_eq!(states.capacity(), entities.len());
-        table.rollback().unwrap();
-    }
 
     #[test]
     fn mean_worker_uses_reserved_output_storage() {

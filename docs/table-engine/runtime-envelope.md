@@ -1108,36 +1108,14 @@ compensated sum operation. This requires at least two finite samples and
 no other valid values. Missing or non-finite operands, non-finite sums
 and dispersion updates use the full window transition.
 
-### Periodic MACD
-
-Moving average convergence divergence (MACD) has two representations.
-The periodic route checks all entity IDs against the first complete cycle.
-This check also handles cycles longer than 128 keys. Each batch needs at
-least eight cycles and 8,192 rows per lane. For example, ten complete
-ticks for 3,000 keys can use two lanes. Every lane processes the first
-cycle as well as subsequent cycles.
-
-- `ts.macd` compiles to a difference between two exponentially weighted
-  moving averages (EWMAs). When both use the same input, the runner can
-  assign their existing typed states to workers through the general entity
-  scheduler. The periodic route admits checkpointed batches with fewer
-  than 64,000 rows. Larger batches keep the general scheduling rules below.
-  Both updates retain their individual minimum sample counts.
-  The operator keeps its original history and checkpoint representation.
-- `ts.macd_components` uses a single native group for any combination of
-  line, signal and histogram. Its workers use the serial kernel for the
-  fast, slow and signal transitions and preserve the warm-up counts.
-
-For the numeric windows and native component group, scratch admission
-accounts for private state, lane outputs and final output buffers,
-including each column's validity bitmap. The operator reserves value
-buffers before dispatch and interleaves results
-in input order. It installs updated pages or MACD states only after every
-lane succeeds. Each replaced ring page has one undo record. Dropping the
-callback discards private results and rolls back operator-side changes.
-Delivery and checkpoint formats are unchanged. All transitions count
-toward `numeric_rows`. Only worker transitions count toward
-`numeric_parallel_rows`.
+Scratch admission covers private state, lane outputs and final output
+buffers, including each column's validity bitmap. The operator reserves
+value buffers before dispatch and interleaves results in input order.
+It installs updated pages only after every lane succeeds. Each replaced
+ring page has one undo record. Dropping the callback discards private
+results and rolls back operator-side changes. Delivery and checkpoint
+formats are unchanged. All transitions count toward `numeric_rows`.
+Only worker transitions count toward `numeric_parallel_rows`.
 
 ### General entity scheduling
 
@@ -1147,13 +1125,11 @@ Float64. This includes Rows, Duration and mixed windows, multiple groups and
 readouts under the single compensated numeric contract. The workers preserve
 the plan's numeric contract and NaN policy. Scan groups and Count, integer or
 Float32 outputs use the serial path. Cold and restored state can use lanes after
-reconstruction from the authoritative history. Except for the smaller
-paired EWMA batches described above, a finalized batch needs at least
-64,000 rows and two touched entities. Its lane count is the minimum of
-available CPU capacity, the batch's 16,000-row work units and touched
-entities. Fewer than two lanes use the serial path. Routing uses incoming
-transitions, groups, readouts and retained work to estimate lane balance.
-No lane may own more than 5/8 of that estimate.
+reconstruction from the authoritative history. A finalized batch has at least
+64,000 rows and two touched entities. The lane count is the minimum of available
+CPU capacity, the batch's 16,000-row work units and touched entities; fewer than
+two lanes use the serial path. Routing uses incoming transitions, groups, readouts and retained
+work to estimate lane balance; no lane may own more than 5/8 of that estimate.
 This estimate is a scheduling heuristic, not a work quota. Unsupported shapes,
 small or skewed batches and unavailable admission use the original serial loop.
 Preparing a serial fallback does not repeat entity resolution or state copying.
