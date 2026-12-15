@@ -197,6 +197,8 @@ impl SyncRollingOperator {
             .inner
             .try_buffer_ordered(batch.table_payload()?, watermark, observer)?
         {
+            // Only the asynchronous router consumes the weak key reference.
+            self.inner.ordered_cycle = None;
             return self.install_identity(context);
         }
         self.accept_data(batch, context)

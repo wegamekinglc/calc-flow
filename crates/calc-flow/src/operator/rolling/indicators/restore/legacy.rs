@@ -37,6 +37,7 @@ impl RollingOperator {
         )?;
         let charge = self.legacy_restore_charge(&mut restored)?;
         self.state = StateOwner::new(legacy_state(restored, metadata, next_late, charge), false);
+        self.ordered_cycle = None;
         self.paged_checkpoint.handles = handles;
         Ok(())
     }
