@@ -95,7 +95,23 @@ impl MeanLane {
         mut visit: impl FnMut(usize) -> Result<()>,
     ) -> Result<Float64Array> {
         let value_at = mean_input(&self.values, self.nan_as_value);
-        for tick in (self.width..self.values.len()).step_by(self.width) {
+        let ticks = self.values.len() / self.width;
+        let use_input = self.window <= ticks / 64;
+        let prefix = if use_input {
+            self.window * self.width
+        } else {
+            self.values.len()
+        };
+        let mut emit = |stats: &NumericAccumulator| {
+            if let Some(value) = mean(stats, self.minimum) {
+                self.output.push(value);
+            } else {
+                self.valid.set_bit(self.output.len(), false);
+                self.output.push(0.0);
+                self.last_null_end = self.output.len();
+            }
+        };
+        for tick in (self.width..prefix).step_by(self.width) {
             for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
                 let row = tick + self.start + offset;
                 visit(row)?;
@@ -112,12 +128,42 @@ impl MeanLane {
                     )?;
                 }
                 let stats = page.numeric.as_deref().expect("numeric group");
-                if let Some(value) = mean(&stats[0], self.minimum) {
-                    self.output.push(value);
-                } else {
-                    self.valid.set_bit(self.output.len(), false);
-                    self.output.push(0.0);
-                    self.last_null_end = self.output.len();
+                emit(&stats[0]);
+            }
+        }
+        if use_input {
+            // Every eviction and periodic rebuild now lies inside the input.
+            // Preserve the original visit order for cancellation and errors.
+            let final_window = self.values.len() - prefix;
+            let skipped = (ticks - 2 * self.window) % self.window;
+            for tick in (prefix..self.values.len()).step_by(self.width) {
+                for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+                    let row = tick + self.start + offset;
+                    visit(row)?;
+                    let stats = &mut page.numeric.as_mut().expect("numeric group")[0];
+                    let old = value_at(row - prefix);
+                    let new = value_at(row);
+                    if !stats.try_mean_pair(old, new, self.window) {
+                        let history =
+                            (1..=self.window).map(|i| value_at(row - prefix + i * self.width));
+                        stats
+                            .rows(old, new)
+                            .and_then(|()| stats.finish_rows(self.window, history))
+                            .map_err(|error| {
+                                internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                            })?;
+                    }
+                    emit(stats);
+                    // Each ring filled in the first window. Advance past
+                    // overwritten ticks once, then save the last window
+                    // inside the same cancellation-checked visits.
+                    if tick >= final_window {
+                        let ring = &mut page.ring;
+                        if tick == final_window {
+                            ring.head = ring.position(skipped);
+                        }
+                        ring.write_numeric(ring.head, new);
+                    }
                 }
             }
         }
@@ -243,6 +289,63 @@ mod tests {
     use crate::state::EntityKey;
 
     #[test]
+    fn input_history_matches_scalar_means_and_next_batch_state() {
+        for (window, nan_as_value) in [(1, true), (7, false), (65, true)] {
+            let setup = || {
+                let mut table = StateTable::with_checkpointing(true);
+                let column = table.add_numeric_rows_column("mean", window);
+                table.set_numeric_dispersion(column, 0, false);
+                table.begin().unwrap();
+                let order = [b"a", b"b"].map(|key| {
+                    table
+                        .resolve_or_append(EntityKey::new(key.to_vec()))
+                        .unwrap()
+                });
+                (table, column, order)
+            };
+            let (mut table, _, order) = setup();
+            let (mut reference, column, ids) = setup();
+            for ticks in [window * 64 + 3, window * 64] {
+                let rows = ticks * 2;
+                let values = Float64Array::from_iter((0..=rows).map(|row| match row % 173 {
+                    1 => None,
+                    8 => Some(f64::NAN),
+                    20 => Some(f64::INFINITY),
+                    34 => Some(f64::NEG_INFINITY),
+                    50 => Some(-0.0),
+                    _ => Some(f64::from(u32::try_from(row).unwrap()) / 7.0),
+                }))
+                .slice(1, rows);
+                let (first, mut lanes) = table
+                    .split_mean_cycle(&order, &values, nan_as_value, 1, 2)
+                    .unwrap();
+                for (i, lane) in lanes.iter_mut().enumerate() {
+                    let output = lane.evaluate(|_| Ok(())).unwrap();
+                    lane.install(&mut table);
+                    for (tick, value) in std::iter::once(first.iter().nth(i).unwrap())
+                        .chain(output.iter())
+                        .enumerate()
+                    {
+                        let input =
+                            StateTable::numeric_input_value(&values, tick * 2 + i, nan_as_value);
+                        reference.push_numeric_rows(column, ids[i], input).unwrap();
+                        let expected = reference.numeric_mean(column, ids[i]).unwrap();
+                        assert_eq!(value.map(f64::to_bits), expected.map(f64::to_bits));
+                    }
+                }
+                table.commit().unwrap();
+                reference.commit().unwrap();
+                assert_eq!(
+                    table.canonical_state_for_test(),
+                    reference.canonical_state_for_test()
+                );
+                table.begin().unwrap();
+                reference.begin().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn long_mean_cycles_only_write_the_boundary_windows() {
         use super::super::RING_WRITES;
         let mut table = StateTable::with_checkpointing(true);
@@ -260,7 +363,15 @@ mod tests {
             .unwrap();
         RING_WRITES.set(0);
         for (index, lane) in lanes.iter_mut().enumerate() {
-            let output = lane.evaluate(|_| Ok(())).unwrap();
+            let before = RING_WRITES.get();
+            let output = lane
+                .evaluate(|row| {
+                    if row / 2 == 1300 {
+                        assert_eq!(RING_WRITES.get() - before, 19 + 19);
+                    }
+                    Ok(())
+                })
+                .unwrap();
             let expected = (1..1301).map(|tick| {
                 (tick >= 19).then(|| f64::from(2 * tick + i32::try_from(index).unwrap() - 19))
             });
