@@ -94,6 +94,18 @@ fn float_extrema_skip_per_row_dispatch() {
     assert_eq!(visits, [0; 4]);
 }
 
+fn sample_with_ties(row: i32) -> Option<f64> {
+    match row % 113 {
+        0..=20 => Some(-0.0),
+        21..=54 => Some(0.0),
+        55..=64 => Some(f64::INFINITY),
+        65..=71 => Some(f64::NEG_INFINITY),
+        72..=94 => None,
+        95..=111 => Some(f64::NAN),
+        _ => Some(1.0),
+    }
+}
+
 #[test]
 fn float_extrema_match_generic_across_slices_and_ties() {
     let ids = [0, 1, 1, 0, 1]
@@ -101,17 +113,7 @@ fn float_extrema_match_generic_across_slices_and_ties() {
         .cycle()
         .take(257)
         .collect::<Vec<_>>();
-    let samples = (0..515)
-        .map(|row| match row % 113 {
-            0..=20 => Some(-0.0),
-            21..=54 => Some(0.0),
-            55..=64 => Some(f64::INFINITY),
-            65..=71 => Some(f64::NEG_INFINITY),
-            72..=94 => None,
-            95..=111 => Some(f64::NAN),
-            _ => Some(1.0),
-        })
-        .collect::<Float64Array>();
+    let samples = (0..515).map(sample_with_ties).collect::<Float64Array>();
     for (descending, age) in [(false, false), (true, false), (false, true), (true, true)] {
         let plan = extrema_plan(descending, age);
         let mut fast = (0..3)

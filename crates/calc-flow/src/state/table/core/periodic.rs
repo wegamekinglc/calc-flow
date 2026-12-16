@@ -134,6 +134,12 @@ fn finish_dense_cycle(
     Ok(())
 }
 
+fn dense_input(values: &Float64Array, rows: usize, window: usize, width: usize) -> Option<&[f64]> {
+    let data = &values.values()[..rows];
+    (rows / width / 2 >= window && values.null_count() == 0 && data.iter().all(|v| v.is_finite()))
+        .then_some(data)
+}
+
 pub(super) fn write_single_window(
     transaction: &mut Transaction,
     pages: &mut [Option<Page<RingPage>>],
@@ -151,18 +157,19 @@ pub(super) fn write_single_window(
         .map(|(slot, page)| SingleWindow::borrow(transaction, slot, page))
         .collect::<Vec<_>>();
     let value_at = numeric_input(values, nan_as_value);
-    let data = &values.values()[..row_count];
-    let dense = row_count / width / 2 >= window
-        && values.null_count() == 0
-        && data.iter().all(|v| v.is_finite());
-    let limit = if dense { width * window } else { row_count };
+    let dense = dense_input(values, row_count, window, width);
+    let limit = if dense.is_some() {
+        width * window
+    } else {
+        row_count
+    };
     for start in (width..limit).step_by(width) {
         for (row, state) in (start..limit).zip(&mut windows) {
             state.push(window, value_at(row))?;
             emit(row, std::slice::from_ref(state.accumulator))?;
         }
     }
-    if dense {
+    if let Some(data) = dense {
         return finish_dense_cycle(&mut windows, window, data, emit);
     }
     Ok(())

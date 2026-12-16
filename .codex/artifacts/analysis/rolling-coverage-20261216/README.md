@@ -134,7 +134,7 @@ CPU 为进程用时中位数，使用核数为 CPU 与墙钟用时比的中位�
 ## 验证与记录
 
 - [定向测试](tests.txt)与[复现步骤](verification.md)覆盖极值并列、正负零、NaN、无穷、缺失、跨批边界、部分末尾周期、溢出顺序、冻结页回滚、重试和恢复。与逐行参考比较累加器位模式、持久化环形槽位、容量计费和后续结果。
-- [单线程输出](control.jsonl)分别与两版及主干的输出核对。两线程下在第一批后取得非终止检查点，再取消任务并恢复，[首版](initial/recovery.jsonl)和[第二版](recovery.jsonl)各十项逐一比对了批数、行数、输出指纹和派发。恢复耗时未计入性能结论。
+- [单线程输出](control.jsonl)分别与两版及主干的输出核对。两线程下在第一批后取得非终止检查点，再取消任务并恢复，[首版](initial/recovery.jsonl)和[第二版](recovery.jsonl)各十项逐一比对了行数、输出指纹、数值误差和派发。恢复耗时未计入性能结论。
 - 复用 #975 的原始主干构建。发布版构建 2 分 53 秒，首版 2 分 54 秒，第二版 3 分 30 秒。详见[内存分解](memory.md)和[内存原始记录](rss.csv)。各版本均使用相同方式复制扩展并校验摘要。
 - [主干至第二版的样本](main/samples.csv)、[汇总](main/summary.csv)、[执行日志](main/measurement.txt)和[负载](main/load.csv)。
 - [发布版至主干的样本](release-main/samples.csv)、[汇总](release-main/summary.csv)、[执行日志](release-main/measurement.txt)和[负载](release-main/load.csv)。

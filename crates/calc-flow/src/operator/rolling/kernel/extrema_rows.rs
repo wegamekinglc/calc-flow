@@ -1,11 +1,12 @@
 //! Single Float64 Rows extrema, preserving each queue's tie and expiry rules.
 
 use super::{
-    Arc, Array, DerivedBuilder, ExtremaValue, Float64Array, FloatRowsExtrema, OutputStorage,
-    Result, RollingKernelPlan, RollingMetricsRecorder, RollingWork, ScanKind, Statistic,
-    TimedExtremaSample, TypedEntityState, TypedExtremaState, TypedFrame, TypedGroupInput,
-    TypedGroupPlan, TypedOutputKind, TypedRowInputs, TypedWindowState, append_float_extrema,
-    internal_error, operator_error, valid_float64, visit_single_rows,
+    Arc, Array, DerivedBuilder, ExtremaValue, Float64Array, Float64Builder, FloatRowsExtrema,
+    OutputStorage, Result, RollingKernelPlan, RollingMetricsRecorder, RollingWork, ScanKind,
+    Statistic, TimedExtremaSample, TypedEntityState, TypedExtremaState, TypedFrame,
+    TypedGroupInput, TypedGroupPlan, TypedOutputKind, TypedRowInputs, TypedWindowState,
+    UInt64Builder, append_float_extrema, internal_error, operator_error, valid_float64,
+    visit_single_rows,
 };
 
 #[cfg(test)]
@@ -32,7 +33,13 @@ pub(super) fn try_fill(
     if output.group != 0 || states.len() > inputs.entity_ids.len() / 2 {
         return Ok(false);
     }
-    let minimum = output.min_periods;
+    let rows = Rows {
+        inputs,
+        values,
+        minimum: output.min_periods,
+        node,
+        observer,
+    };
     match (group, output.kind, builder) {
         (
             TypedGroupPlan::Extrema {
@@ -42,34 +49,7 @@ pub(super) fn try_fill(
             },
             TypedOutputKind::Statistic(Statistic::Min | Statistic::Max),
             DerivedBuilder::Float(builder, OutputStorage::Float64),
-        ) => {
-            if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, *window, false) {
-                let start = builder.values_slice().len();
-                builder.append_value_n(0.0, values.len());
-                let out = &mut builder.values_slice_mut()[start..];
-                return cycle.visit(states, observer, |id, group| {
-                    let TypedWindowState::Extrema(state) = group else {
-                        unreachable!()
-                    };
-                    cycle.value_column(id, state, out, node)
-                });
-            }
-            visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
-                #[cfg(test)]
-                ROW_VISITS.set(ROW_VISITS.get() + 1);
-                let TypedWindowState::Extrema(state) = group else {
-                    return Err(internal_error("typed Float64 extrema state mismatch"));
-                };
-                let sample = valid_float64(values, row, false).map(ExtremaValue::Float);
-                state.update(inputs.event_times.value(row), sample, node)?;
-                if state.valid_count < minimum {
-                    builder.append_null();
-                    Ok(())
-                } else {
-                    append_float_extrema(builder, state)
-                }
-            })?;
-        }
+        ) => rows.fill_values(*window, states, builder),
         (
             TypedGroupPlan::Scan {
                 kind: ScanKind::Argmax | ScanKind::Argmin,
@@ -79,42 +59,108 @@ pub(super) fn try_fill(
             },
             TypedOutputKind::Scan(ScanKind::Argmax | ScanKind::Argmin),
             DerivedBuilder::Count(builder),
-        ) => {
-            if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, *window, true) {
-                let start = builder.values_slice().len();
-                builder.append_value_n(0, values.len());
-                let out = &mut builder.values_slice_mut()[start..];
-                return cycle.visit(states, observer, |id, group| {
-                    let TypedWindowState::FloatRowsExtrema(state) = group else {
-                        unreachable!()
-                    };
-                    cycle.age_column(id, state, out);
-                    Ok(())
-                });
-            }
-            visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
-                #[cfg(test)]
-                ROW_VISITS.set(ROW_VISITS.get() + 1);
-                let TypedWindowState::FloatRowsExtrema(state) = group else {
-                    return Err(internal_error("typed Float64 arg extrema state mismatch"));
-                };
-                let position = state
-                    .position
-                    .checked_add(1)
-                    .ok_or_else(|| operator_error(node, "typed rolling scan ordinal overflowed"))?;
-                state.advance(position, valid_float64(values, row, false));
-                let age = if state.valid_count() < minimum {
-                    None
-                } else {
-                    state.age()
-                };
-                builder.append_option(age);
-                Ok(())
-            })?;
-        }
-        _ => return Ok(false),
+        ) => rows.fill_ages(*window, states, builder),
+        _ => Ok(false),
     }
-    Ok(true)
+}
+
+struct Rows<'a> {
+    inputs: TypedRowInputs<'a>,
+    values: &'a Float64Array,
+    minimum: u64,
+    node: &'a str,
+    observer: Option<&'a RollingMetricsRecorder>,
+}
+
+impl Rows<'_> {
+    fn fill_values(
+        self,
+        window: usize,
+        states: &mut [Arc<TypedEntityState>],
+        builder: &mut Float64Builder,
+    ) -> Result<bool> {
+        let Self {
+            inputs,
+            values,
+            minimum,
+            node,
+            observer,
+        } = self;
+        if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, window, false) {
+            let start = builder.values_slice().len();
+            builder.append_value_n(0.0, values.len());
+            let out = &mut builder.values_slice_mut()[start..];
+            return cycle.visit(states, observer, |id, group| {
+                let TypedWindowState::Extrema(state) = group else {
+                    unreachable!()
+                };
+                cycle.value_column(id, state, out, node)
+            });
+        }
+        visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
+            #[cfg(test)]
+            ROW_VISITS.set(ROW_VISITS.get() + 1);
+            let TypedWindowState::Extrema(state) = group else {
+                return Err(internal_error("typed Float64 extrema state mismatch"));
+            };
+            let sample = valid_float64(values, row, false).map(ExtremaValue::Float);
+            state.update(inputs.event_times.value(row), sample, node)?;
+            if state.valid_count < minimum {
+                builder.append_null();
+                Ok(())
+            } else {
+                append_float_extrema(builder, state)
+            }
+        })?;
+        Ok(true)
+    }
+
+    fn fill_ages(
+        self,
+        window: usize,
+        states: &mut [Arc<TypedEntityState>],
+        builder: &mut UInt64Builder,
+    ) -> Result<bool> {
+        let Self {
+            inputs,
+            values,
+            minimum,
+            node,
+            observer,
+        } = self;
+        if let Some(cycle) = Cycle::prove(inputs, values, minimum, states, window, true) {
+            let start = builder.values_slice().len();
+            builder.append_value_n(0, values.len());
+            let out = &mut builder.values_slice_mut()[start..];
+            return cycle.visit(states, observer, |id, group| {
+                let TypedWindowState::FloatRowsExtrema(state) = group else {
+                    unreachable!()
+                };
+                cycle.age_column(id, state, out);
+                Ok(())
+            });
+        }
+        visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
+            #[cfg(test)]
+            ROW_VISITS.set(ROW_VISITS.get() + 1);
+            let TypedWindowState::FloatRowsExtrema(state) = group else {
+                return Err(internal_error("typed Float64 arg extrema state mismatch"));
+            };
+            let position = state
+                .position
+                .checked_add(1)
+                .ok_or_else(|| operator_error(node, "typed rolling scan ordinal overflowed"))?;
+            state.advance(position, valid_float64(values, row, false));
+            let age = if state.valid_count() < minimum {
+                None
+            } else {
+                state.age()
+            };
+            builder.append_option(age);
+            Ok(())
+        })?;
+        Ok(true)
+    }
 }
 
 struct Cycle<'a> {
@@ -136,12 +182,7 @@ impl<'a> Cycle<'a> {
     ) -> Option<Self> {
         let width = states.len();
         let ids = inputs.entity_ids;
-        if minimum > 1
-            || window == 0
-            || values.len() != ids.len()
-            || values.null_count() != 0
-            || !complete_cycles(ids, width, window)
-        {
+        if minimum > 1 || window == 0 || !complete_cycles(ids, width, window, values) {
             return None;
         }
         let ticks = u64::try_from(ids.len() / width).ok()?;
@@ -231,8 +272,10 @@ impl<'a> Cycle<'a> {
     }
 }
 
-fn complete_cycles(ids: &[usize], width: usize, window: usize) -> bool {
-    (1..=super::REPEATED_UTF8_MAX_PERIOD).contains(&width)
+fn complete_cycles(ids: &[usize], width: usize, window: usize, values: &Float64Array) -> bool {
+    values.len() == ids.len()
+        && values.null_count() == 0
+        && (1..=super::REPEATED_UTF8_MAX_PERIOD).contains(&width)
         && ids.len().is_multiple_of(width)
         && ids.len() / width > window
         && ids[..width].iter().copied().eq(0..width)
@@ -249,15 +292,17 @@ fn ready(entity: &TypedEntityState, window: usize, ticks: u64, age: bool) -> boo
                 && state.missing.is_empty()
                 && state.position.checked_add(ticks).is_some()
         }
-        (false, [TypedWindowState::Extrema(state)]) => {
-            matches!(state.frame, TypedFrame::Rows(n) if n == window)
-                && state.next_ordinal.checked_add(ticks).is_some()
-                && state.valid_count.checked_add(ticks).is_some()
-                && usize::try_from(state.valid_count) == Ok(state.values.len())
-                && state.candidates.iter().all(|(ordinal, value)| {
-                    *ordinal < state.next_ordinal && matches!(value, ExtremaValue::Float(_))
-                })
-        }
+        (false, [TypedWindowState::Extrema(state)]) => value_queue_ready(state, window, ticks),
         _ => false,
     }
+}
+
+fn value_queue_ready(state: &TypedExtremaState, window: usize, ticks: u64) -> bool {
+    matches!(state.frame, TypedFrame::Rows(n) if n == window)
+        && state.next_ordinal.checked_add(ticks).is_some()
+        && state.valid_count.checked_add(ticks).is_some()
+        && usize::try_from(state.valid_count) == Ok(state.values.len())
+        && state.candidates.iter().all(|(ordinal, value)| {
+            *ordinal < state.next_ordinal && matches!(value, ExtremaValue::Float(_))
+        })
 }
