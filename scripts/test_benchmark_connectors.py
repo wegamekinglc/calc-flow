@@ -88,24 +88,20 @@ class ConnectorInstallerTests(unittest.TestCase):
         script = (ASSETS / "install-scheduled-tools.sh").read_text(encoding="utf-8")
         setup, _ = script.split("\ninstall_archive kafka ", 1)
         setup += "\nsleep() { :; }\n"
-        setup += 'install_archive kafka "$3" "$4" KAFKA_HOME kafka-test'
+        setup += 'install_archive kafka "$URL" "$SHA" KAFKA_HOME kafka-test\n'
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
                 result = subprocess.run(  # nosec B603  # local installer and fixture
-                    [
-                        "/bin/bash",
-                        "-c",
-                        setup,
-                        "installer",
-                        "tools",
-                        "env",
-                        f"http://127.0.0.1:{server.server_port}/kafka.tgz",
-                        checksum,
-                    ],
+                    ["/bin/bash", "-s", "--", "tools", "env"],
+                    input=setup,
                     cwd=root,
-                    env={"PATH": "/usr/bin:/bin"},
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "URL": f"http://127.0.0.1:{server.server_port}/kafka.tgz",
+                        "SHA": checksum,
+                    },
                     capture_output=True,
                     text=True,
                     timeout=15,
