@@ -1102,11 +1102,21 @@ record transaction metadata. Each lane works on private copies of its
 keys' pages. Multiple windows share a ring with separate accumulators and
 each output retains its own minimum sample count and degrees of freedom.
 Dense Float64 slices skip the Arrow validity check. The NaN policy is
-unchanged. Between scheduled rebuilds, a single window with only the sum
-family enabled may replace one finite value with another using the same
-compensated sum operation. This requires at least two finite samples and
-no other valid values. Missing or non-finite operands, non-finite sums
-and dispersion updates use the full window transition.
+unchanged. Between scheduled rebuilds, a single window with the sum
+family enabled may replace one finite value with another. This requires
+at least two finite samples and no other valid values. Both compensated
+sums and any enabled dispersion state use the same arithmetic as the full
+transition, keeping the sample counts fixed. Missing or non-finite
+operands, non-finite intermediate state and loss of dispersion fall back
+to the full transition and its rebuild checks.
+
+The serial numeric path also reads dense slices directly after the
+first cycle. For consecutive state rows with one window of at least
+eight slots, the operator can save one undo copy of each page after
+that cycle. This requires enough remaining complete cycles to overwrite
+every slot. A partial final cycle still emits rows in input order.
+Rollback restores the saved pages before undoing the first cycle.
+Shorter runs and shared windows keep per-slot undo records.
 
 Scratch admission covers private state, lane outputs and final output
 buffers, including each column's validity bitmap. The operator reserves

@@ -9,6 +9,13 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-16 — Reduce undo bookkeeping in
+  [serial rolling windows](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
+  when repeated entity cycles overwrite every slot. Reuse finite sample
+  counts for rolling variance and standard deviation on both serial and
+  parallel updates.
+  See the [paired results](.codex/artifacts/analysis/rolling-dispersion-20261216/README.md).
+
 - 2026-12-16 — Extend [periodic rolling execution](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   to floating-point sums, variances, standard deviations and multiple
   windows over a shared column. See the [paired performance report](.codex/artifacts/analysis/rolling-family-20261216/README.md).

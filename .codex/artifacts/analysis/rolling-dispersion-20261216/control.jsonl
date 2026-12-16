@@ -1,0 +1,5 @@
+{"case": "variance20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "3eef87926f8cf92813863034a85b2dd79ab5c609d22a7b5179b2ea27e76d3069"}
+{"case": "variance20-2", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "3eef87926f8cf92813863034a85b2dd79ab5c609d22a7b5179b2ea27e76d3069"}
+{"case": "stddev20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 7.105427357601002e-15, "digest": "698e3472217e47241639e515ffd1176ad9191af6daae070fa198433ff880c5e2"}
+{"case": "ma20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0.0, "digest": "ef41fe3f6c75767ee300afc5838a42f0870ef93d1135be2da985668a5ddc321d"}
+{"case": "variance20-large", "threads": 1, "rows": 262144, "batches": 1, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "f81919fba259bd337b4747df1fc28d56c1fc0ea73b67f436b22aed8e80a3eb5e"}
