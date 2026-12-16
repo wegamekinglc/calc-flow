@@ -11,7 +11,7 @@ measurements. Use the current guides for supported behavior.
 
 - 2026-12-16 — Reduce repeated writes for [single rolling windows](docs/table-engine/runtime-envelope.md#serial-updates-for-repeated-keys)
   and process dense Float64 min, max, argmin and argmax by entity.
-  See the [paired variance, count and extrema results](.codex/artifacts/analysis/rolling-coverage-20261216/README.md)
+  See the [paired variance, count and extrema results](.codex/artifacts/analysis/rolling-coverage-20261216/final/README.md)
   and [memory measurements for #975](.codex/artifacts/analysis/rolling-coverage-20261216/memory.md).
 
 - 2026-12-16 — Specialize signed rolling sums and optional counts for

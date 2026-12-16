@@ -20,7 +20,7 @@ patch -d "$harness" -p1 < "$family/harness.patch"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 POLARS_MAX_THREADS=4
 export JAX_PLATFORMS=cpu
 export PYTHONPATH="$report:$harness:$PWD${PYTHONPATH:+:$PYTHONPATH}"
-for name in main initial/main release-main release-new initial/release-new; do
+for name in main initial/main release-main release-new initial/release-new final/main final/release-new; do
     result="$report/$name"
     release=0
     if [[ "$name" == *release-* ]]; then release=1; fi
@@ -38,7 +38,7 @@ from scripts.benchmark_suite.report import _paired_verdict, paired_round
 
 root = Path(sys.argv[1])
 control = {x["case"]: x for x in map(json.loads, (root / "control.jsonl").read_text().splitlines())}
-for name in ["main", "release-main", "release-new", "initial/main", "initial/release-new"]:
+for name in ["main", "release-main", "release-new", "initial/main", "initial/release-new", "final/main", "final/release-new"]:
     with (root / name / "samples.csv").open() as f:
         for case, group in groupby(csv.DictReader(f), key=lambda x: x["case"]):
             data = list(group)
@@ -51,7 +51,7 @@ for name in ["main", "release-main", "release-new", "initial/main", "initial/rel
             ]
             print(name, case, medians, intervals, _paired_verdict(intervals))
 
-for name in ["recovery.jsonl", "initial/recovery.jsonl"]:
+for name in ["recovery.jsonl", "initial/recovery.jsonl", "final/recovery.jsonl"]:
     data = list(map(json.loads, (root / name).read_text().splitlines()))
     fields = ("case", "rows", "lanes_per_batch", "digest", "max_error")
     base, candidate = [
@@ -85,14 +85,14 @@ build_rolling_extension() {
 }
 build_rolling_extension "$work/release" e407f74fb936afa341a5737b931a22090e313d32
 build_rolling_extension "$BASE_SITE" 4a0104a6221a2e1b9211e045dc009c493f0cd32e
-build_rolling_extension "$CANDIDATE_SITE" f8b984a61fa0311bd7318c69ed80439fe07d425b
+build_rolling_extension "$CANDIDATE_SITE" 99ac529a8a4aa0ea091e3a61b31c4508e94d1924
 ```
 
-两次测量使用独立复制的扩展。首版用 816e0979f8d214775a81547b70ecade4907c0591 替换上面的候选。实际 A 为同树的 #975 扩展。构建目录和工具链等会影响二进制摘要。
+三次测量使用独立复制的扩展。复现首版、第二版时分别用 816e0979f8d214775a81547b70ecade4907c0591、f8b984a61fa0311bd7318c69ed80439fe07d425b 替换上面的最终候选。实际 A 为同树的 #975 扩展。构建目录和工具链等会影响二进制摘要。
 
 ## 定向验证
 
-[首版红灯记录](red.txt)和[第二版红灯记录](red2.txt)分别记录修改前的通用分派次数和可以避免的历史写入、逐行访问。[通过记录](tests.txt)包含定向测试和 Clippy。离线缓存不全的环境可去掉 Cargo 的离线参数。
+[首版红灯记录](red.txt)和[第二版红灯记录](red2.txt)分别记录修改前的通用分派次数和可以避免的历史写入、逐行访问。[通过记录](tests.txt)包含定向测试和 Clippy。[最终修订](final/tests.txt)沿用同样的命令。离线缓存不全的环境可去掉 Cargo 的离线参数。
 
 ```bash
 cargo test -p calc-flow --locked --offline --lib --features benchmark-internals -- \
@@ -135,7 +135,7 @@ diff -u "$work/base.jsonl" "$work/candidate.jsonl"
 
 ## 计时
 
-复用[配对入口](../rolling-family-20261216/measure.sh)。机器需要 Linux 和四个可用的独立物理核心 20、22、24、26。预检连续五次无编译，再每两秒检查一次。复现首版时将循环清单写成 `main release-main release-new`。首版已执行共用的 release-main 对照，第二版仅需 main 和 release-new。
+复用[配对入口](../rolling-family-20261216/measure.sh)。机器需要 Linux 和四个可用的独立物理核心 20、22、24、26。预检连续五次无编译，再每两秒检查一次。复现首版时将循环清单写成 `main release-main release-new`。首版已执行共用的 release-main 对照，第二版及最终修订仅需 main 和 release-new。前两版本的两种超时分别为 260 秒和 110 秒。
 
 ```bash
 mkdir "$work/arms"
@@ -146,10 +146,10 @@ export BASE_SITE="$work/arms/main" CANDIDATE_SITE="$work/arms/new"
 for comparison in main release-new;do
     export ROLLING_OUT="$work/run/$comparison"
     mkdir -p "$ROLLING_OUT"
-    seconds=260
+    seconds=180
     if [ "$comparison" != main ];then
         export ROLLING_COMPARE_RELEASE=1 BASE_SITE="$work/arms/release" CANDIDATE_SITE="$work/arms/${comparison#release-}"
-        seconds=110
+        seconds=70
     fi
     timeout -k 10 "$seconds" bash "$family/measure.sh" >"$ROLLING_OUT/measurement.txt" 2>&1 || { tail -26 "$ROLLING_OUT/measurement.txt";exit 1; }
     tail -14 "$ROLLING_OUT/measurement.txt"
@@ -199,9 +199,9 @@ PY
 done
 ```
 
-## 本次候选的内存分解
+## 第二版及最终候选的内存分解
 
-复用计时副本和 #975 的双线程 `all_true20` 工作负载。仅采集内存，不重复计时判定。
+在各自的工作目录中复用计时副本和 #975 的双线程 `all_true20` 工作负载。仅采集内存，不重复计时判定。
 
 ```bash
 export BASE_SITE="$work/arms/main" CANDIDATE_SITE="$work/arms/new"
