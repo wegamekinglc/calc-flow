@@ -53,6 +53,8 @@ use crate::{
 mod cumulative;
 mod decay;
 mod duration;
+#[cfg(test)]
+mod extrema_rows_tests;
 mod in_place;
 mod mean;
 mod numeric_rows;
@@ -82,6 +84,7 @@ const REPEATED_UTF8_MAX_PERIOD: usize = 128;
 
 #[cfg(test)]
 thread_local! {
+    static GENERIC_ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXACT_ROW_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GENERIC_F64_BUILDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSTALLATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2200,6 +2203,8 @@ fn fill_typed_rows_impl<const HAS_DECAY: bool>(
     let mut processed = 0;
     let result = (|| {
         for (row_index, &entity_id) in inputs.entity_ids.iter().enumerate() {
+            #[cfg(test)]
+            GENERIC_ROW_VISITS.set(GENERIC_ROW_VISITS.get() + 1);
             let entity = typed_entity_for_row(states, entity_id, observer);
             entity.transition_count = entity.transition_count.checked_add(1).ok_or_else(|| {
                 operator_error(node_id, "rolling entity transition count overflowed")

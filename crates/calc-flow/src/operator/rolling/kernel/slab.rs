@@ -106,6 +106,11 @@ fn batch_ewma_seed(
         .then(|| TypedEwmaState::new(*alpha, *cumulative))
 }
 
+#[cfg(test)]
+thread_local! {
+    static GENERIC_SLAB_READOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 enum SlabBuilder {
     Float(Float64Builder),
     Count(UInt64Builder),
@@ -682,6 +687,8 @@ impl RollingKernelPlan {
         outputs: &[TypedOutputPlan],
         accumulators: &[NumericAccumulator],
     ) -> Result<()> {
+        #[cfg(test)]
+        GENERIC_SLAB_READOUTS.set(GENERIC_SLAB_READOUTS.get() + 1);
         for (builder, output) in builders.iter_mut().zip(outputs) {
             builder.append(accumulators, output)?;
         }
@@ -1050,6 +1057,52 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn single_count_and_variance_ticks_skip_generic_readout() {
+        let batch = input(
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[
+                Some(3.0),
+                Some(5.0),
+                None,
+                Some(9.0),
+                Some(f64::NAN),
+                Some(4.0),
+                Some(8.0),
+            ],
+        );
+        let visits = [Statistic::Count, Statistic::Variance].map(|statistic| {
+            let mut plan = plan();
+            plan.outputs
+                .retain(|output| output.kind == TypedOutputKind::Statistic(statistic));
+            plan.outputs[0].min_periods = 2;
+            let variance = matches!(statistic, Statistic::Variance);
+            plan.outputs[0].ddof = u8::from(variance);
+            plan.groups[0] = TypedGroupPlan::Numeric {
+                input_index: 2,
+                frame: TypedFrame::Rows(2),
+                dispersion: variance,
+            };
+            let mut state = RollingKernelState::default();
+            super::GENERIC_SLAB_READOUTS.set(0);
+            let mut update = plan
+                .prepare_slab_ordered_stream(&mut state, &batch, "r", None)
+                .unwrap();
+            let actual = update.take_columns();
+            let expected = if variance {
+                Float64Array::from(vec![None, Some(2.0), None, None, None, None, Some(8.0)])
+                    .to_data()
+            } else {
+                UInt64Array::from(vec![None, Some(2), None, None, None, None, Some(2)]).to_data()
+            };
+            assert_eq!(actual[0].to_data(), expected);
+            update.rollback(&mut state);
+            assert!(state.slab.is_none());
+            super::GENERIC_SLAB_READOUTS.get()
+        });
+        assert_eq!(visits, [0, 0]);
     }
 
     #[test]

@@ -204,6 +204,39 @@ mod tests {
     use crate::state::EntityKey;
 
     #[test]
+    fn repeated_single_window_avoids_per_row_dispatch() {
+        use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("variance", 20);
+        table.begin().unwrap();
+        let order = [b"a", b"b"].map(|key| {
+            table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        let values = Float64Array::from_iter_values((-1..201).map(f64::from)).slice(1, 201);
+        NUMERIC_WINDOW_UPDATES.set(0);
+        NUMERIC_INPUT_READS.set(0);
+        let mut seen = 0;
+        let used = table
+            .write_numeric_repeated_tick(column, &order, 201, &values, false, |row, stats| {
+                assert_eq!(row, seen);
+                assert_eq!(stats[0].valid_count, (row / 2 + 1).min(20) as u64);
+                if row >= 38 {
+                    assert_eq!(stats[0].variance(0).to_bits(), 133.0_f64.to_bits());
+                }
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(used);
+        assert_eq!(seen, 201);
+        table.rollback().unwrap();
+        // Only the initial tick needs general input and multi-window dispatch.
+        assert_eq!([NUMERIC_INPUT_READS.get(), NUMERIC_WINDOW_UPDATES.get()], [2; 2]);
+    }
+
+    #[test]
     fn finite_mean_lanes_skip_generic_updates_between_rebuilds() {
         use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
         let mut table = StateTable::with_checkpointing(true);
