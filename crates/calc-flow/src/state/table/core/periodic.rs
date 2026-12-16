@@ -1,8 +1,8 @@
-//! Independent copies of first-touched pages for a verified repeated entity cycle.
+//! Numeric updates over a verified repeated entity cycle.
 
 use super::{
     Arc, Array, EntityId, Float64Array, KeyGroupId, NumericAccumulator, Result, RingPage,
-    RingValue, StateTable, Undo, internal,
+    RingValue, StateTable, Transaction, Undo, internal,
 };
 
 pub(crate) struct NumericLane {
@@ -17,7 +17,10 @@ pub(crate) struct NumericLane {
 }
 
 // Keep the validity check outside the row loop on dense Arrow slices.
-fn numeric_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) -> Option<f64> + '_ {
+pub(super) fn numeric_input(
+    values: &Float64Array,
+    nan_as_value: bool,
+) -> impl Fn(usize) -> Option<f64> + '_ {
     let dense = (values.null_count() == 0).then(|| values.values());
     move |row| {
         if let Some(data) = dense {
@@ -27,6 +30,74 @@ fn numeric_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) ->
             StateTable::numeric_input_value(values, row, nan_as_value)
         }
     }
+}
+
+impl RingPage {
+    // Each slot in this ring will be overwritten. Save the post-first-tick
+    // page once, so reverse replay can then undo earlier writes normally.
+    fn journal_rotation(&mut self, transaction: &mut Transaction, slot: u32) {
+        if self
+            .slot_stamps
+            .iter()
+            .all(|&stamp| stamp == transaction.id)
+        {
+            return;
+        }
+        transaction.undo.push(Undo::RingPage {
+            group: KeyGroupId(0),
+            slot,
+            value: Arc::new(self.clone()),
+        });
+        self.slot_stamps.fill(transaction.id);
+    }
+
+    // A lane owns its copy. A serial rotation has already saved its page.
+    #[inline]
+    fn advance_numeric(
+        &mut self,
+        windows: &[usize],
+        max_window: usize,
+        value: Option<f64>,
+    ) -> Result<&[NumericAccumulator]> {
+        let update = self.ring.write_numeric(self.ring.next_write_index(), value);
+        let numeric = self.numeric.as_mut().expect("numeric group");
+        let fast =
+            matches!(windows, [window] if numeric[0].try_mean_pair(update.evicted, value, *window));
+        if !fast {
+            StateTable::update_numeric_windows(self, windows, max_window, update, value)?;
+        }
+        Ok(self.numeric.as_deref().expect("numeric group"))
+    }
+}
+
+pub(super) fn write_rotations(
+    transaction: &mut Transaction,
+    pages: &mut [(u32, &mut RingPage)],
+    window: usize,
+    row_count: usize,
+    value_at: impl Fn(usize) -> Option<f64>,
+    mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+) -> Result<()> {
+    for (slot, page) in pages.iter_mut() {
+        page.journal_rotation(transaction, *slot);
+    }
+    visit_recurrent(pages, row_count, |row, _, page| {
+        emit(row, page.advance_numeric(&[window], window, value_at(row))?)
+    })
+}
+
+pub(super) fn visit_recurrent(
+    pages: &mut [(u32, &mut RingPage)],
+    row_count: usize,
+    mut append: impl FnMut(usize, u32, &mut RingPage) -> Result<()>,
+) -> Result<()> {
+    let width = pages.len();
+    for start in (width..row_count).step_by(width) {
+        for (row, (slot, page)) in (start..row_count).zip(pages.iter_mut()) {
+            append(row, *slot, page)?;
+        }
+    }
+    Ok(())
 }
 
 impl NumericLane {
@@ -60,27 +131,7 @@ impl NumericLane {
             for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
                 let row = tick + self.start + offset;
                 visit(row)?;
-                let value = value_at(row);
-                let update = page.ring.write_numeric(page.ring.next_write_index(), value);
-                let fast = if let [window] = self.windows.as_ref() {
-                    page.numeric.as_mut().expect("numeric group")[0].try_mean_pair(
-                        update.evicted,
-                        value,
-                        *window,
-                    )
-                } else {
-                    false
-                };
-                if !fast {
-                    StateTable::update_numeric_windows(
-                        page,
-                        &self.windows,
-                        self.max_window,
-                        update,
-                        value,
-                    )?;
-                }
-                emit(page.numeric.as_deref().expect("numeric group"))?;
+                emit(page.advance_numeric(&self.windows, self.max_window, value_at(row))?)?;
             }
         }
         Ok(())
@@ -271,6 +322,106 @@ mod tests {
         let reads = super::super::NUMERIC_INPUT_READS.get();
         table.rollback().unwrap();
         assert_eq!(reads, order.len());
+    }
+
+    #[test]
+    fn full_rotation_requires_eight_slots_and_an_entire_turn_after_first_touch() {
+        for (window, ticks, expected_pages) in [(7, 8, 0), (8, 8, 0), (8, 9, 1)] {
+            let mut table = StateTable::with_checkpointing(false);
+            let column = table.add_numeric_rows_column("variance", window);
+            table.begin().unwrap();
+            let id = table
+                .resolve_or_append(EntityKey::new(b"a".to_vec()))
+                .unwrap();
+            table.push_numeric_rows(column, id, Some(7.0)).unwrap();
+            table.commit().unwrap();
+            let before = table.canonical_state_for_test();
+            let values = Float64Array::from(vec![3.0; ticks]);
+            table.begin().unwrap();
+            table.push_numeric_rows(column, id, Some(5.0)).unwrap();
+            let applied = table
+                .write_numeric_repeated_tick(column, &[id], ticks, &values, false, |_, _| Ok(()))
+                .unwrap();
+            assert!(applied);
+            table.push_numeric_rows(column, id, Some(11.0)).unwrap();
+            let pages = table
+                .transaction
+                .as_ref()
+                .unwrap()
+                .undo
+                .iter()
+                .filter(|u| matches!(u, super::Undo::RingPage { .. }))
+                .count();
+            assert_eq!(pages, expected_pages);
+            table.rollback().unwrap();
+            assert_eq!(table.canonical_state_for_test(), before);
+        }
+    }
+
+    fn rotation_sample(row: usize) -> Option<f64> {
+        match row % 97 {
+            0 => None,
+            1 => Some(f64::NAN),
+            2 => Some(f64::INFINITY),
+            3 => Some(f64::NEG_INFINITY),
+            4 => Some(-0.0),
+            _ => Some(1.0e12 + f64::from(u32::try_from(row % 13).unwrap()) / 8.0),
+        }
+    }
+
+    #[test]
+    fn full_rotation_failure_after_wrap_restores_frozen_page_for_retry() {
+        for nan_as_value in [false, true] {
+            let (mut table, order) = full_rotation_fixture();
+            let mut scalar = table.clone();
+            let cut = table.freeze(1).unwrap();
+            let before = table.canonical_state_for_test();
+            let values = (0..406)
+                .map(rotation_sample)
+                .collect::<Float64Array>()
+                .slice(1, 405);
+            table.begin().unwrap();
+            let error = table
+                .write_numeric_repeated_tick(0, &order, 405, &values, nan_as_value, |row, _| {
+                    if row == 404 {
+                        return Err(super::internal("reject tail"));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("reject tail"));
+            table.rollback().unwrap();
+            assert_eq!(table.canonical_state_for_test(), before);
+            scalar.begin().unwrap();
+            table.begin().unwrap();
+            let mut next = 0;
+            let applied = table
+                .write_numeric_repeated_tick(0, &order, 405, &values, nan_as_value, |row, stats| {
+                    assert_eq!(row, next);
+                    next += 1;
+                    let id = order[row % order.len()];
+                    let sample = rotation_sample(row + 1).filter(|v| nan_as_value || !v.is_nan());
+                    scalar.push_numeric_rows(0, id, sample)?;
+                    let expected = &scalar.numeric_accumulators(0, id)?[0];
+                    assert_eq!(stats[0].valid_count, expected.valid_count);
+                    if expected.valid_count > 1 {
+                        assert_eq!(
+                            stats[0].variance(1).to_bits(),
+                            expected.variance(1).to_bits()
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(applied);
+            assert_eq!(next, 405);
+            table.commit().unwrap();
+            scalar.commit().unwrap();
+            for id in order {
+                assert_eq!(cut.ring_history(0, id).unwrap(), vec![Some(-1.0)]);
+            }
+            table.settle_freeze(1, cut.complete()).unwrap();
+        }
     }
 
     #[test]

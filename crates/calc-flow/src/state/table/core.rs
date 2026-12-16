@@ -2193,6 +2193,23 @@ impl StateTable {
         Ok(())
     }
 
+    fn reuse_numeric_pages(order: &[EntityId], row_count: usize) -> bool {
+        // Borrow a contiguous run only if at least two more complete ticks reuse it.
+        (row_count - order.len()) / 2 >= order.len()
+            && order
+                .windows(2)
+                .all(|pair| pair[0].row.checked_add(1) == Some(pair[1].row))
+    }
+
+    fn journal_full_rotation(schema: &RingColumn, window: usize, ticks: usize) -> bool {
+        // The first tick uses the normal slot journal. For tiny rings its
+        // remaining slot entries are cheaper than cloning an entire page.
+        window >= 8
+            && ticks > window
+            && schema.numeric_windows == [window]
+            && u32::try_from(window).is_ok()
+    }
+
     fn write_numeric_recurrent_ticks(
         &mut self,
         column: usize,
@@ -2212,8 +2229,9 @@ impl StateTable {
             .get_mut(&KeyGroupId(0))
             .expect("full-tick group was validated");
         let max_window = Self::numeric_max_window(schema)?;
+        let value_at = periodic::numeric_input(values, nan_as_value);
         let mut append = |row, slot, page: &mut RingPage| {
-            let value = Self::numeric_input_value(values, row, nan_as_value);
+            let value = value_at(row);
             let accumulators = Self::push_numeric_recurrent_page(
                 transaction,
                 page,
@@ -2226,27 +2244,27 @@ impl StateTable {
             emit(row, accumulators)
         };
         let pages = &mut partition.rings[column];
-        // Borrow a contiguous run only if at least two more complete ticks reuse it.
-        if (row_count - order.len()) / 2 >= order.len()
-            && order
-                .windows(2)
-                .all(|pair| pair[0].row.checked_add(1) == Some(pair[1].row))
-        {
+        if Self::reuse_numeric_pages(order, row_count) {
             let start = order[0].row as usize;
             let mut touched = pages[start..start + order.len()]
                 .iter_mut()
                 .map(Self::borrow_numeric_page)
                 .collect::<Vec<_>>();
-            for start in (order.len()..row_count).step_by(order.len()) {
-                for (row, (slot, page)) in (start..row_count).zip(touched.iter_mut()) {
-                    append(row, *slot, page)?;
-                }
+            if Self::journal_full_rotation(schema, max_window, row_count / order.len()) {
+                return periodic::write_rotations(
+                    transaction,
+                    &mut touched,
+                    max_window,
+                    row_count,
+                    value_at,
+                    emit,
+                );
             }
-        } else {
-            for (row, entity) in (order.len()..row_count).zip(order.iter().cycle()) {
-                let (slot, page) = Self::borrow_numeric_page(&mut pages[entity.row as usize]);
-                append(row, slot, page)?;
-            }
+            return periodic::visit_recurrent(&mut touched, row_count, append);
+        }
+        for (row, entity) in (order.len()..row_count).zip(order.iter().cycle()) {
+            let (slot, page) = Self::borrow_numeric_page(&mut pages[entity.row as usize]);
+            append(row, slot, page)?;
         }
         Ok(())
     }

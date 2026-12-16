@@ -748,6 +748,11 @@ impl RollingKernelPlan {
                     Ok(())
                 })
             }
+            ([builder], [output]) => {
+                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+                    builder.append(accumulators, output)
+                })
+            }
             (builders, outputs) => {
                 self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
                     Self::append_slab_outputs(builders, outputs, accumulators)
