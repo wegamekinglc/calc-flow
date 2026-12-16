@@ -9,6 +9,13 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-17 — Prepare version `2026.12.17` of `calc-flow`,
+  `calc-flow-python` and `calc-flow-python-v3`. This release extends
+  parallel execution to more rolling windows, preserves ordering metadata
+  in batch calculations and restores projected rolling history with
+  non-nullable columns. Python now handles negation of negative literals
+  and keeps stream jobs usable after cancelling a wait for completion.
+
 - 2026-12-16 — Reduce repeated writes for [single rolling windows](docs/table-engine/runtime-envelope.md#serial-updates-for-repeated-keys)
   and process dense Float64 min, max, argmin and argmax by entity.
   See the [paired variance, count and extrema results](.codex/artifacts/analysis/rolling-coverage-20261216/final/README.md)
