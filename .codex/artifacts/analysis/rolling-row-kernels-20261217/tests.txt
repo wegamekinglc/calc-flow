@@ -1,0 +1,81 @@
+cargo test -p calc-flow --locked --offline --lib --features benchmark-internals
+running 57 tests
+test accumulate::tests::dispersion_overflow_rebuild_does_not_change_mean_bits_or_clamp_nan ... ok
+test accumulate::tests::compensated_rows_are_identical_across_batch_splits ... ok
+test accumulate::tests::finite_mean_pairs_match_scalar_state_across_rebuilds_and_fallbacks ... ok
+test accumulate::tests::near_overflow_sum_is_compensated_and_mean_divides_only_at_readout ... ok
+test accumulate::tests::overflow_and_mixed_infinities_follow_the_classification_contract ... ok
+test accumulate::tests::pair_readouts_preserve_nan_and_constant_null_classification ... ok
+test accumulate::tests::family_rebuild_uses_the_newest_shift_and_constant_windows_read_zero ... ok
+test accumulate::tests::sum_family_pairs_entering_and_leaving_operands ... ok
+test accumulate::tests::test_ordinary_numeric_finishes_do_not_read_history ... ok
+test accumulate::tests::two_sum_retains_the_low_operand_without_rewriting_the_high_sum ... ok
+test accumulate::tests::test_restored_duration_rebuild_uses_all_retained_slots_for_its_next_cadence ... ok
+test operator::rolling::kernel::extrema_rows_tests::dense_extrema_keep_row_order_for_competing_counter_failures ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_equal_batch_counts_include_each_logical_duration_in_lane_work ... ok
+test operator::rolling::kernel::extrema_rows_tests::float_extrema_match_generic_across_slices_and_ties ... ok
+test operator::rolling::kernel::extrema_rows_tests::extrema_fall_back_for_partial_cycles_and_missing_history ... ok
+test operator::rolling::kernel::extrema_rows_tests::dense_extrema_process_a_complete_column_per_entity ... ok
+test operator::rolling::kernel::pair_rows_tests::pair_rows_keep_transition_overflow_errors ... ok
+test operator::rolling::kernel::extrema_rows_tests::float_extrema_preserve_ordinal_overflow_errors ... ok
+test operator::rolling::kernel::extrema_rows_tests::float_extrema_skip_per_row_dispatch ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_preserves_first_error_in_row_order ... ok
+test operator::rolling::kernel::pair_rows_tests::pair_rows_preserve_full_minimum_across_partial_and_complete_cycles ... ok
+test operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch ... ok
+test operator::rolling::kernel::rank_rows_tests::integer_rank_stays_exact_above_float_precision ... ok
+test operator::rolling::kernel::tests::stream_update_copies_only_touched_entities_until_commit ... ok
+test operator::rolling::kernel::tests::cloned_batch_state_copies_only_touched_entities ... ok
+test operator::rolling::tests::typed_rank_quantile_match_general_with_ties_and_invalid_rows ... ok
+test operator::rolling::tests::ordered_rolling_budget_failure_restores_partially_closed_record ... ok
+test operator::rolling::tests::ordered_rolling_history_budget_failure_restores_records_for_retry ... ok
+test operator::rolling::tests::incremental_history::incremental_history_budget_rejection_preserves_history_and_retries ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_keeps_unprepared_decay_and_non_f64_output_serial ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks ... ok
+test operator::rolling::tests::typed_numeric_scans_preserve_exact_integer_ordering ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_preserve_general_prepared_prefix_on_later_entity_error ... ok
+test operator::rolling::kernel::tests::batch_update_preserves_untouched_resident_entities ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_cycles_match_generic_after_missing_and_uneven_history ... ok
+test operator::rolling::kernel::pair_rows_tests::pair_rows_match_generic_across_rebuilds_missing_samples_and_slices ... ok
+test operator::rolling::tests::incremental_history::incremental_history_rejected_emission_keeps_history_for_manual_retry ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_window_bounds_and_minimums_after_partial_history_replay ... ok
+test operator::rolling::tests::incremental_history::incremental_history_retention_handles_negative_time_bounds ... ok
+test operator::rolling::tests::incremental_history::incremental_history_reuses_retained_payload_across_mixed_frames ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_observe_incremental_history_and_serial_calls ... ok
+test operator::rolling::tests::incremental_history::incremental_history_expires_exact_lower_bound_after_deque_wrap ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_general_replacement_history ... ok
+test operator::rolling::tests::rolling_history_budget_failure_restores_rows_for_retry ... ok
+test operator::rolling::tests::rolling_scan_retains_history_across_checkpoint ... ok
+test operator::rolling::tests::incremental_history::incremental_history_reclaims_deque_capacity_after_time_jump ... ok
+test operator::rolling::tests::incremental_history::incremental_history_matches_batch_and_checkpoint_across_mixed_boundaries ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_rejects_incomplete_row_coverage_before_moving_state ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_skew_uses_existing_duration_work ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_accounts_for_many_output_descriptors ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_exact_f64_readout_and_earliest_group_error ... ok
+test runtime::streaming::runner::entity_work_tests::lifecycle_tests::checkpoint_tests::native_rolling_checkpoint_restores_pending_rows_at_the_next_watermark ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_shared_duration_lanes_match_serial_state_and_all_output_bits ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_executes_arbitrary_groups_and_f64_readouts ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_work_invariant_lanes_reuse_const_core_and_direct_float_writer ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_shared_rows_preserve_rebuilds_and_nan_policy ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_small_batch_from_actual_parallel ... ok
+
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 3593 filtered out; finished in 1.99s
+
+Focused recheck after separating dense history and cycle eligibility
+running 5 tests
+test operator::rolling::kernel::rank_rows_tests::rank_preserves_first_error_in_row_order ... ok
+test operator::rolling::kernel::rank_rows_tests::integer_rank_stays_exact_above_float_precision ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_cycles_match_generic_after_missing_and_uneven_history ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_window_bounds_and_minimums_after_partial_history_replay ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.01s
+
+cargo fmt --all --check passed
+cargo clippy --locked --offline -p calc-flow --lib --profile test --features benchmark-internals -- -D warnings
+    Finished `test` profile [unoptimized] target(s) in 7m 59s
+
+Focused Python tests against the candidate release extension
+2026-12-17T02:16:00+08:00
+.................                                                        [100%]
+17 passed in 26.16s
+2026-12-17T02:16:28+08:00

@@ -162,3 +162,60 @@ PY
 timeout -k 5 230 bash "$PREV/measure.sh" > "$ROLLING_OUT/measurement.txt" 2>&1
 cat "$ROLLING_OUT/summary.csv"
 ```
+
+## 内存分解
+
+按[前次内存诊断](../rolling-coverage-20261216/rss.py)采集每个进程的映射。以下代码在前述会话中执行。结果位于 target 下本次实验目录的 mem/rss.csv。Linux 内核的高水位和映射统计来自不同接口。
+
+```bash
+export A root TOKIO_WORKER_THREADS=2
+timeout -k 3 45 bash <<'MEMORY'
+set -eo pipefail
+export TOKIO_WORKER_THREADS=2
+mkdir "$U/mem"
+sed 's/all_true20-2/correlation20-2/' "$root/rolling-coverage-20261216/rss.py" > "$U/mem/rss.py"
+for i in 1 2 3 4; do
+    if (( i % 2 )); then arms='base candidate'; else arms='candidate base'; fi
+    for arm in $arms; do
+        site="${arm^^}_SITE"
+        PYTHONPATH="${!site}:$PYTHONPATH" taskset -c 20,22 python3 -P "$U/mem/rss.py" \
+            "$arm" "$i" "$U/mem/$i-$arm.csv" > "$U/mem/$i-$arm.jsonl"
+    done
+done
+python3 -P - "$U/mem" "$A/control.jsonl" <<'PY'
+import csv
+import json
+import statistics
+import sys
+from pathlib import Path
+from cases import verify_dispatch
+
+path = Path(sys.argv[1])
+case = "correlation20-2"
+ref = next(x for x in map(json.loads, Path(sys.argv[2]).read_text().splitlines()) if x["case"] == case)
+stages = ["imports", "fixture", "warmup", "end"]
+rows = []
+for i in range(1, 5):
+    for arm in ["base", "candidate"]:
+        requests = path / f"{i}-{arm}.jsonl"
+        samples = list(map(json.loads, requests.read_text().splitlines()))
+        assert len(samples) == 11
+        for x in samples:
+            verify_dispatch(case, arm, x)
+            assert x["passed"] and x["digest"] == ref["digest"]
+        with (path / f"{i}-{arm}.csv").open() as stream:
+            records = list(csv.DictReader(stream))
+            assert [r["stage"] for r in records] == stages
+            rows.extend(records)
+with (path / "rss.csv").open("w") as stream:
+    writer = csv.DictWriter(stream, rows[0].keys(), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+for stage in stages:
+    for arm in ["base", "candidate"]:
+        data = [r for r in rows if r["stage"] == stage and r["arm"] == arm]
+        print(stage, arm, {k: round(statistics.median(int(r[k]) for r in data) / 1024, 3)
+                           for k in data[0] if k not in ("stage", "arm", "pair")})
+PY
+MEMORY
+```
