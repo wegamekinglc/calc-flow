@@ -164,3 +164,40 @@ fn float_extrema_preserve_ordinal_overflow_errors() {
         assert_eq!(original.transition_count, 0);
     }
 }
+
+#[test]
+fn dense_extrema_process_a_complete_column_per_entity() {
+    use super::extrema_rows::ROW_VISITS;
+    let ids = (0..400).map(|row| row % 4).collect::<Vec<_>>();
+    let values = (0..801).map(|row| match row % 106 {
+        0..=25 => -0.0,
+        26..=47 => 0.0,
+        48 => f64::INFINITY,
+        49 => f64::NEG_INFINITY,
+        _ => f64::from(row % 19),
+    });
+    let values = Float64Array::from_iter_values(values);
+    let visits =
+        [(false, false), (true, false), (false, true), (true, true)].map(|(descending, age)| {
+            let mut plan = extrema_plan(descending, age);
+            plan.outputs[0].min_periods = 1;
+            let mut fast = (0..4)
+                .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 1)))
+                .collect::<Vec<_>>();
+            let mut generic = fast.clone();
+            ROW_VISITS.set(0);
+            for start in [1, 401] {
+                let input = values.slice(start, ids.len());
+                let expected = run(&plan, input.clone(), &ids, &mut generic, true).unwrap();
+                let actual = run(&plan, input, &ids, &mut fast, false).unwrap();
+                assert_eq!(actual.to_data(), expected.to_data());
+                for (a, b) in fast.iter().zip(&generic) {
+                    assert_eq!(a.transition_count, b.transition_count);
+                    assert_eq!(a.estimated_bytes(), b.estimated_bytes());
+                    assert_eq!(format!("{:?}", a.groups), format!("{:?}", b.groups));
+                }
+            }
+            ROW_VISITS.get()
+        });
+    assert_eq!(visits, [0; 4]);
+}

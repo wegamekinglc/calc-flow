@@ -7,6 +7,11 @@ use super::{
     internal_error, operator_error, valid_float64, visit_single_rows,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn try_fill(
     plan: &RollingKernelPlan,
     inputs: TypedRowInputs<'_>,
@@ -37,6 +42,8 @@ pub(super) fn try_fill(
             TypedOutputKind::Statistic(Statistic::Min | Statistic::Max),
             DerivedBuilder::Float(builder, OutputStorage::Float64),
         ) => visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
+            #[cfg(test)]
+            ROW_VISITS.set(ROW_VISITS.get() + 1);
             let TypedWindowState::Extrema(state) = group else {
                 return Err(internal_error("typed Float64 extrema state mismatch"));
             };
@@ -58,6 +65,8 @@ pub(super) fn try_fill(
             TypedOutputKind::Scan(ScanKind::Argmax | ScanKind::Argmin),
             DerivedBuilder::Count(builder),
         ) => visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
+            #[cfg(test)]
+            ROW_VISITS.set(ROW_VISITS.get() + 1);
             let TypedWindowState::FloatRowsExtrema(state) = group else {
                 return Err(internal_error("typed Float64 arg extrema state mismatch"));
             };

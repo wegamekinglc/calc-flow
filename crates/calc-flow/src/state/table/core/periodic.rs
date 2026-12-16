@@ -32,6 +32,11 @@ pub(super) fn numeric_input(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLOT_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One window per entity, borrowed once after the first tick has made
 /// every page writable. The output callback still observes input order.
 struct SingleWindow<'a> {
@@ -63,6 +68,8 @@ impl<'a> SingleWindow<'a> {
 
     #[inline]
     fn push(&mut self, window: usize, entering: Option<f64>) -> Result<()> {
+        #[cfg(test)]
+        SLOT_WRITES.set(SLOT_WRITES.get() + 1);
         let leaving = self
             .ring
             .write_numeric(self.ring.next_write_index(), entering)
@@ -292,6 +299,7 @@ mod tests {
         let values = Float64Array::from_iter_values((-1..201).map(f64::from)).slice(1, 201);
         NUMERIC_WINDOW_UPDATES.set(0);
         NUMERIC_INPUT_READS.set(0);
+        super::SLOT_WRITES.set(0);
         let mut seen = 0;
         let used = table
             .write_numeric_repeated_tick(column, &order, 201, &values, false, |row, stats| {
@@ -306,6 +314,13 @@ mod tests {
             .unwrap();
         assert!(used);
         assert_eq!(seen, 201);
+        for (offset, id) in order.into_iter().enumerate() {
+            let last = 200 - offset;
+            let expected = (0..20).rev().map(|i| Some(f64::from(u32::try_from(last - i * 2).unwrap()))).collect::<Vec<_>>();
+            assert_eq!(table.f64_history(column, id).unwrap(), expected);
+        }
+        // The batch provides all outgoing values after the first window.
+        assert_eq!(super::SLOT_WRITES.get(), 2 * (19 + 20));
         table.rollback().unwrap();
         // Only the initial tick needs general input and multi-window dispatch.
         assert_eq!(
