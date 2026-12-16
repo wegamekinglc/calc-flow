@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-16 — Specialize signed rolling sums and optional counts for
+  [indicator windows](docs/table-engine/runtime-envelope.md#execution-paths).
+  Restore projected rolling history when omitted columns are non-nullable.
+  See the [paired results and recovery checks](.codex/artifacts/analysis/rolling-boolean-20261216/README.md).
+
 - 2026-12-16 — Extend [periodic rolling execution](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
   to floating-point sums, variances, standard deviations and multiple
   windows over a shared column. See the [paired performance report](.codex/artifacts/analysis/rolling-family-20261216/README.md).

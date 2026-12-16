@@ -1,0 +1,3 @@
+{"case": "all_true20", "arm": "candidate", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "4170f8b7655efcc8bb899123206318096604ef29ace121112d65ce081dd7220c", "max_error": 0}
+{"case": "any_true20", "arm": "candidate", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "63a619b56976bcd72d0b3c6873e40ab41a00ac8128733f925b99af7576384e75", "max_error": 0}
+{"case": "count_positive20", "arm": "candidate", "rows": 12800, "lanes_per_batch": 0, "epoch": 1, "digest": "a5deefc1d69aa4a5e058eef4ea2eabc5649edf758277c8e588e3aa326998598b", "max_error": 0}
