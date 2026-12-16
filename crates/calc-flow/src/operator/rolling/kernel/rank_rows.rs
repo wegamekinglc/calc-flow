@@ -47,31 +47,7 @@ pub(super) fn try_fill(
     let Some(cycle) = Cycle::prove(inputs, states, *kind, *window, values) else {
         return Ok(false);
     };
-    let width = cycle.width;
-    match (kind, builder) {
-        (ScanKind::Rank, DerivedBuilder::Count(builder)) => {
-            let start = builder.values_slice().len();
-            builder.append_value_n(0, values.len());
-            let out = &mut builder.values_slice_mut()[start..];
-            cycle.fill(states, observer, |row, rank, _| out[row] = u64::from(rank))?;
-        }
-        (ScanKind::Quantile, DerivedBuilder::Float(builder, OutputStorage::Float64)) => {
-            let start = builder.values_slice().len();
-            // Only the first tick of a cold entity can have no denominator.
-            for entity in states.iter() {
-                builder.append_option((typed_valid_count(&entity.groups[0]) != 0).then_some(0.0));
-            }
-            builder.append_value_n(0.0, values.len() - width);
-            let out = &mut builder.values_slice_mut()[start..];
-            cycle.fill(states, observer, |row, rank, count| {
-                if count > 1 {
-                    out[row] = f64::from(rank) / f64::from(count - 1);
-                }
-            })?;
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
+    cycle.write_output(*kind, states, builder, observer)
 }
 
 fn ready(entity: &TypedEntityState, kind: ScanKind, window: usize, ticks: u64) -> bool {
@@ -131,6 +107,40 @@ impl<'a> Cycle<'a> {
             values: values.values(),
             times: inputs.event_times.values(),
         })
+    }
+
+    fn write_output(
+        &self,
+        kind: ScanKind,
+        states: &mut [Arc<TypedEntityState>],
+        builder: &mut DerivedBuilder,
+        observer: Option<&RollingMetricsRecorder>,
+    ) -> Result<bool> {
+        let result = match (kind, builder) {
+            (ScanKind::Rank, DerivedBuilder::Count(builder)) => {
+                let start = builder.values_slice().len();
+                builder.append_value_n(0, self.values.len());
+                let out = &mut builder.values_slice_mut()[start..];
+                self.fill(states, observer, |row, rank, _| out[row] = u64::from(rank))
+            }
+            (ScanKind::Quantile, DerivedBuilder::Float(builder, OutputStorage::Float64)) => {
+                let start = builder.values_slice().len();
+                // Only the first tick of a cold entity can have no denominator.
+                for entity in states.iter() {
+                    builder
+                        .append_option((typed_valid_count(&entity.groups[0]) != 0).then_some(0.0));
+                }
+                builder.append_value_n(0.0, self.values.len() - self.width);
+                let out = &mut builder.values_slice_mut()[start..];
+                self.fill(states, observer, |row, rank, count| {
+                    if count > 1 {
+                        out[row] = f64::from(rank) / f64::from(count - 1);
+                    }
+                })
+            }
+            _ => return Ok(false),
+        };
+        result.map(|()| true)
     }
 
     fn fill(

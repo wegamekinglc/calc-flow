@@ -1,10 +1,11 @@
 //! One pairwise Rows window with a single covariance or correlation readout.
 
 use super::{
-    Arc, Array, DerivedBuilder, Float64Array, OutputStorage, PairAccumulator, Result,
-    RollingKernelPlan, RollingMetricsRecorder, TypedEntityState, TypedFrame, TypedGroupInput,
-    TypedGroupPlan, TypedOutputKind, TypedRowInputs, TypedWindowState, append_pair,
-    complete_cycles, internal_error, valid_float64_pair, visit_single_rows,
+    Arc, Array, DerivedBuilder, Float64Array, Float64Builder, OutputStorage, PairAccumulator,
+    Result, RollingKernelPlan, RollingMetricsRecorder, TypedEntityState, TypedFrame,
+    TypedGroupInput, TypedGroupPlan, TypedOutputKind, TypedOutputPlan, TypedRowInputs,
+    TypedWindowState, append_pair, complete_cycles, internal_error, valid_float64_pair,
+    visit_single_rows,
 };
 
 pub(super) fn try_fill(
@@ -44,20 +45,51 @@ pub(super) fn try_fill(
         return Ok(false);
     }
 
-    let cycle = Cycle::prove(inputs, states, left, right, *window);
+    let rows = PairRows {
+        left,
+        right,
+        times: inputs.event_times.values(),
+        node,
+        cycle: Cycle::prove(inputs, states, left, right, *window),
+    };
     visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
+        rows.append(group, row, output, builder)
+    })?;
+    if let Some(cycle) = rows.cycle {
+        cycle.retain_history(states, rows.times);
+    }
+    Ok(true)
+}
+
+struct PairRows<'a> {
+    left: &'a Float64Array,
+    right: &'a Float64Array,
+    times: &'a [i64],
+    node: &'a str,
+    cycle: Option<Cycle<'a>>,
+}
+
+impl PairRows<'_> {
+    #[inline]
+    fn append(
+        &self,
+        group: &mut TypedWindowState,
+        row: usize,
+        output: &TypedOutputPlan,
+        builder: &mut Float64Builder,
+    ) -> Result<()> {
         let TypedWindowState::Pair(state) = group else {
             return Err(internal_error("typed rolling pair state mismatch"));
         };
-        if let Some(cycle) = &cycle
+        if let Some(cycle) = &self.cycle
             && row >= cycle.span
         {
             cycle.replace(&mut state.accumulator, row)?;
         } else {
             state.update(
-                inputs.event_times.value(row),
-                valid_float64_pair(left, right, row),
-                node,
+                self.times[row],
+                valid_float64_pair(self.left, self.right, row),
+                self.node,
             )?;
         }
         if state.accumulator.valid_count < output.min_periods {
@@ -66,11 +98,7 @@ pub(super) fn try_fill(
         } else {
             append_pair(builder, &state.accumulator, output)
         }
-    })?;
-    if let Some(cycle) = cycle {
-        cycle.retain_history(states, inputs.event_times.values());
     }
-    Ok(true)
 }
 
 struct Cycle<'a> {

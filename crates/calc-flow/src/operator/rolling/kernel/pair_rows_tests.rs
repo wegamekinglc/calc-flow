@@ -105,6 +105,18 @@ fn compare_batch(
     }
 }
 
+fn missing_pairs() -> Float64Array {
+    (0..301)
+        .map(|i| match i % 59 {
+            1 => Some(f64::NAN),
+            2 => Some(f64::INFINITY),
+            3 => Some(f64::NEG_INFINITY),
+            4..=11 => None,
+            _ => Some(f64::from(i)),
+        })
+        .collect()
+}
+
 #[test]
 fn pair_rows_match_generic_across_rebuilds_missing_samples_and_slices() {
     let dense = (0..300).map(|i| i % 3).collect::<Vec<_>>();
@@ -121,15 +133,7 @@ fn pair_rows_match_generic_across_rebuilds_missing_samples_and_slices() {
             f64::from(i % 23) / 3.0
         }
     }));
-    let missing = (0..301)
-        .map(|i| match i % 59 {
-            1 => Some(f64::NAN),
-            2 => Some(f64::INFINITY),
-            3 => Some(f64::NEG_INFINITY),
-            4..=11 => None,
-            _ => Some(f64::from(i)),
-        })
-        .collect::<Float64Array>();
+    let missing = missing_pairs();
     for kind in [TypedOutputKind::Covariance, TypedOutputKind::Correlation] {
         for ddof in [0, 1] {
             let mut plan = pair_plan(kind);
