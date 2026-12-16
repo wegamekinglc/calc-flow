@@ -56,6 +56,7 @@ mod duration;
 mod in_place;
 mod mean;
 mod numeric_rows;
+mod signed_rows;
 #[cfg(test)]
 mod signed_rows_tests;
 mod slab;
@@ -2180,6 +2181,8 @@ fn fill_typed_rows(
 ) -> Result<()> {
     if plan.decay_pool.is_some() {
         fill_typed_rows_impl::<true>(plan, inputs, states, builders, node_id, observer)
+    } else if signed_rows::try_fill(plan, inputs, states, builders, node_id, observer)? {
+        Ok(())
     } else {
         fill_typed_rows_impl::<false>(plan, inputs, states, builders, node_id, observer)
     }

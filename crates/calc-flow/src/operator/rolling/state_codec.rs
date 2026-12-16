@@ -1213,7 +1213,12 @@ pub(super) fn reconstruct_typed_state(
     let reconstructed = if bootstrap.is_empty() {
         RollingKernelState::default()
     } else {
-        let input = build_input_record(&bootstrap, Arc::clone(input_schema), node_id)?;
+        let schema = if compiled.state_layout_version >= ROLLING_COLUMNAR_STATE_LAYOUT_VERSION {
+            Arc::new(state_v3::history_schema(input_schema, compiled))
+        } else {
+            Arc::clone(input_schema)
+        };
+        let input = build_input_record(&bootstrap, schema, node_id)?;
         compiled
             .kernel_plan
             .rebuild_history(&input, node_id)?

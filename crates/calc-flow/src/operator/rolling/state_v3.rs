@@ -270,6 +270,26 @@ fn entity_dictionary(
         .collect()
 }
 
+/// Retained history omits unused input fields. The decoder restores
+/// partition values from the entity dictionary before the typed replay.
+pub(super) fn history_schema(schema: &Schema, compiled: &CompiledRollingSpec) -> Schema {
+    let mut retained = history_projection(compiled);
+    retained.extend(compiled.partition_columns.iter().map(|column| column.index));
+    let fields = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            if retained.contains(&index) || field.is_nullable() {
+                Arc::clone(field)
+            } else {
+                Arc::new(field.as_ref().clone().with_nullable(true))
+            }
+        })
+        .collect::<Vec<_>>();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
 fn history_projection(compiled: &CompiledRollingSpec) -> BTreeSet<usize> {
     match super::state_codec::project_restore_columns(projection_columns(compiled), &mut || {
         Ok::<_, std::convert::Infallible>(())
@@ -1417,6 +1437,24 @@ mod tests {
             "frame": {"kind": "rows", "size": 2},
             "min_periods": 1
         }))
+    }
+
+    #[test]
+    fn replay_schema_relaxes_only_omitted_history_fields() {
+        let mut schema = input_schema();
+        schema.fields = schema
+            .fields()
+            .iter()
+            .map(|field| Arc::new(field.as_ref().clone().with_nullable(false)))
+            .collect();
+        schema.metadata.insert("origin", "feed");
+        let replay = history_schema(&schema, &mean_compiled());
+        assert_eq!(replay.metadata(), schema.metadata());
+        for index in 0..4 {
+            assert_eq!(replay.field(index), schema.field(index));
+        }
+        assert!(replay.field(4).is_nullable());
+        assert!(!schema.field(4).is_nullable());
     }
 
     fn ewma_compiled() -> CompiledRollingSpec {
