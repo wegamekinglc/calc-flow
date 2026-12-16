@@ -1,0 +1,61 @@
+running 50 tests
+test operator::rolling::kernel::signed_rows_tests::signed_sum_checks_integer_readout_and_transition_overflow ... ok
+test accumulate::tests::finite_mean_pairs_match_scalar_state_across_rebuilds_and_fallbacks ... ok
+test operator::rolling::kernel::signed_rows_tests::flag_sum_and_count_skip_generic_transitions_after_warmup ... ok
+test operator::rolling::kernel::tests::cloned_batch_state_copies_only_touched_entities ... ok
+test operator::rolling::kernel::tests::batch_update_preserves_untouched_resident_entities ... ok
+test operator::rolling::state_codec::rebuild_control::tests::test_checked_projection_visits_filtered_columns_without_allocating_them ... ok
+test operator::rolling::kernel::signed_rows_tests::signed_sum_matches_generic_across_slices_and_minimums ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_equal_batch_counts_include_each_logical_duration_in_lane_work ... ok
+test operator::rolling::state_v3::tests::replay_schema_relaxes_only_omitted_history_fields ... ok
+test operator::rolling::state_v3::tests::ewma_rows_validate_shape_group_order_and_uniqueness ... ok
+test operator::rolling::kernel::tests::stream_update_copies_only_touched_entities_until_commit ... ok
+test operator::rolling::state_v3::tests::buffer_rows_validate_payload_partition_and_canonical_identity ... ok
+test operator::rolling::state_v3::tests::entity_dictionary_is_fail_closed_and_layout_aware ... ok
+test operator::rolling::state_v3::tests::row_decoder_rejects_null_keys_unknown_kind_and_partial_ewma_payload ... ok
+test operator::rolling::state_v3::tests::test_cumulative_rows_require_complete_unique_group_summaries ... ok
+test operator::rolling::state_v3::tests::history_rows_validate_projection_identity_order_and_position ... ok
+test operator::rolling::tests::incremental_history::incremental_history_reuses_retained_payload_across_mixed_frames ... ok
+test operator::rolling::tests::ordered_rolling_history_budget_failure_restores_records_for_retry ... ok
+test operator::rolling::tests::incremental_history::incremental_history_budget_rejection_preserves_history_and_retries ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_general_replacement_history ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_observe_incremental_history_and_serial_calls ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_preserve_general_prepared_prefix_on_later_entity_error ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_keeps_unprepared_decay_and_non_f64_output_serial ... ok
+test operator::rolling::tests::ordered_cumulative_mean_restores_seeds_for_the_correct_entity ... ok
+test operator::rolling::tests::incremental_history::incremental_history_retention_handles_negative_time_bounds ... ok
+test operator::rolling::tests::incremental_history::incremental_history_rejected_emission_keeps_history_for_manual_retry ... ok
+test operator::rolling::state_v3::tests::test_controlled_layout_five_decoder_binds_expected_metadata_and_cancels ... ok
+test operator::rolling::tests::typed_exponential_means_resume_from_columnar_checkpoints ... ok
+test operator::rolling::tests::ordered_rolling_budget_failure_restores_partially_closed_record ... ok
+test operator::rolling::tests::incremental_history::incremental_history_expires_exact_lower_bound_after_deque_wrap ... ok
+test operator::rolling::tests::rolling_history_budget_failure_restores_rows_for_retry ... ok
+test operator::rolling::tests::typed_lag_restore_preserves_period_history ... ok
+test operator::rolling::tests::incremental_history::incremental_history_reclaims_deque_capacity_after_time_jump ... ok
+test operator::rolling::tests::columnar_history_compacts_input_and_survives_checkpoint_or_fallback ... ok
+test operator::rolling::tests::rolling_scan_retains_history_across_checkpoint ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_rejects_incomplete_row_coverage_before_moving_state ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_skew_uses_existing_duration_work ... ok
+test operator::rolling::tests::incremental_history::incremental_history_matches_batch_and_checkpoint_across_mixed_boundaries ... ok
+test operator::rolling::tests::capability_parallel::test_work_invariant_parallel_preparation_qualifies_each_entity_once ... ok
+test operator::rolling::tests::capability_parallel::test_capability_parallel_cold_rows37_matches_serial_output_and_state ... ok
+test operator::rolling::tests::capability_parallel::test_capability_parallel_two_entities_execute_nonempty_lanes ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_accounts_for_many_output_descriptors ... ok
+test runtime::streaming::runner::entity_work_tests::lifecycle_tests::checkpoint_tests::native_rolling_checkpoint_restores_pending_rows_at_the_next_watermark ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_shared_duration_lanes_match_serial_state_and_all_output_bits ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_exact_f64_readout_and_earliest_group_error ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_executes_arbitrary_groups_and_f64_readouts ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_work_invariant_lanes_reuse_const_core_and_direct_float_writer ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_small_batch_from_actual_parallel ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_shared_rows_preserve_rebuilds_and_nan_policy ... ok
+test operator::rolling::tests::capability_parallel::test_capability_parallel_two_input_four_readouts_match_exact_ap_oracle ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 3579 filtered out; finished in 1.15s
+
+2026-12-16T12:08:17+08:00
+..............................................                           [100%]
+46 passed in 12.76s
+2026-12-16T12:08:30+08:00
+
+cargo clippy --locked --offline -p calc-flow --lib --profile test --features benchmark-internals -- -D warnings
+    Finished `test` profile [unoptimized] target(s) in 2m 27s

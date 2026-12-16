@@ -1052,8 +1052,16 @@ before hashing a key. Only touched entities prepare transactional kernel state;
 the shared compensated numeric accumulator is retained even for mean-only
 outputs. Plans whose one or two
 row-window numeric groups feed only one or two Float64 mean or
-mean-difference outputs run a fixed-arity loop over that same state; other
-shapes use the generic typed kernel. Retained-history tails reuse each
+mean-difference outputs run a fixed-arity loop over that same state.
+A single signed integer Rows sum, optionally paired with a count of the
+same input and window, also has a dedicated serial loop when the batch
+contains at least twice as many rows as routed entities. This includes the
+integer indicators used by `all_true`, `any_true` and `count_positive`.
+For a full window the loop checks the exact sum before and after eviction.
+When both samples are present it can reuse the compensated mean update
+without changing the valid count. Warmup, missing samples and scheduled
+rebuilds use the full transition. Each output keeps its own minimum count.
+Retained-history tails reuse each
 entity's routed rows and walk back from the batch end only until its retention
 requirements are met. Mixed windows retain the union of the row suffix and
 the duration interval with an open lower bound, using widened timestamp
@@ -1194,6 +1202,11 @@ Restoring a row snapshot with retained state keeps the indicator worker and
 its recurrence state for subsequent batches and checkpoints. With no emitted
 rows and no state segments, the operator can still use the typed table. A
 layout 7 snapshot resumes on that table, including rows waiting for a watermark.
+
+When rebuilding typed windows from projected columnar history, the
+temporary replay schema permits null placeholders for omitted columns.
+Partition keys, ordering columns and retained inputs keep their declared
+nullability. Live input validation and the persisted schema are unchanged.
 
 Retained history keeps Scalar and Arrow blocks in event order. A shared
 descriptor-cost policy chooses the representation for Rows, Duration, and

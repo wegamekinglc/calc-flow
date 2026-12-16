@@ -56,6 +56,9 @@ mod duration;
 mod in_place;
 mod mean;
 mod numeric_rows;
+mod signed_rows;
+#[cfg(test)]
+mod signed_rows_tests;
 mod slab;
 use cumulative::TypedCumulativeState;
 mod sorted;
@@ -79,6 +82,7 @@ const REPEATED_UTF8_MAX_PERIOD: usize = 128;
 
 #[cfg(test)]
 thread_local! {
+    static EXACT_ROW_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GENERIC_F64_BUILDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSTALLATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTITY_SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2177,6 +2181,8 @@ fn fill_typed_rows(
 ) -> Result<()> {
     if plan.decay_pool.is_some() {
         fill_typed_rows_impl::<true>(plan, inputs, states, builders, node_id, observer)
+    } else if signed_rows::try_fill(plan, inputs, states, builders, node_id, observer)? {
+        Ok(())
     } else {
         fill_typed_rows_impl::<false>(plan, inputs, states, builders, node_id, observer)
     }
@@ -4542,6 +4548,8 @@ impl ExactNumericState {
     }
 
     fn update(&mut self, event_time: i64, value: Option<ExactValue>, node_id: &str) -> Result<()> {
+        #[cfg(test)]
+        EXACT_ROW_UPDATES.set(EXACT_ROW_UPDATES.get() + 1);
         if let Some(value) = value {
             add_exact_sum(&mut self.accumulator, value, node_id)?;
         }

@@ -139,6 +139,55 @@ def test_durable_session_checkpoint_restore(tmp_path) -> None:
         assert restored.checkpoint() == 2
 
 
+@pytest.mark.parametrize(
+    ("statistic", "expected"),
+    [
+        (ts.all_true, [False, True, None, True]),
+        (ts.any_true, [True, True, None, True]),
+        (ts.count_positive, [1, 1, None, 1]),
+    ],
+)
+def test_session_restores_indicator_with_unretained_required_column(
+    tmp_path, statistic, expected
+) -> None:
+    schema = SCHEMA.append(pa.field("unused", pa.uint64(), nullable=False))
+    source = table_input(
+        "quotes",
+        schema=schema,
+        entity_by=["symbol"],
+        event_time="ts",
+        sequence_by=["seq"],
+    )
+    result = source.select("seq", value=statistic(source["x"], window=rows(2)))
+    table = pa.table(
+        {
+            "ts": [_at(i) for i in range(6)],
+            "seq": list(range(6)),
+            "symbol": ["a"] * 6,
+            "x": [1.0, 0.0, 2.0, None, float("nan"), 3.0],
+            "unused": [42] * 6,
+        },
+        schema=schema,
+    )
+    options = {
+        "config": cf.StreamRuntimeConfig(checkpointing=True),
+        "watermarks": cf.SourceProvidedWatermarks(),
+    }
+    path = tmp_path / "managed"
+    with result.session(
+        **options, checkpoints=cf.ManagedCheckpointRuntime(path)
+    ) as session:
+        session.push(table.slice(0, 2), watermark=_at(1))
+        assert session.checkpoint() == 1
+    with result.session(
+        **options, checkpoints=cf.ManagedCheckpointRuntime(path), restore=True
+    ) as restored:
+        output = restored.push(table.slice(2), watermark=_at(5))
+        assert output["seq"].to_pylist() == [2, 3, 4, 5]
+        assert output["value"].to_pylist() == expected
+        assert restored.checkpoint() == 2
+
+
 def test_session_rejects_invalid_checkpoint_controls(tmp_path) -> None:
     with pytest.raises(TypeError, match="session.checkpoints"):
         _signals().session(
