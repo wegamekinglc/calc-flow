@@ -59,6 +59,12 @@ mod extrema_rows_tests;
 mod in_place;
 mod mean;
 mod numeric_rows;
+mod pair_rows;
+#[cfg(test)]
+mod pair_rows_tests;
+mod rank_rows;
+#[cfg(test)]
+mod rank_rows_tests;
 mod signed_rows;
 #[cfg(test)]
 mod signed_rows_tests;
@@ -2187,11 +2193,25 @@ fn fill_typed_rows(
         fill_typed_rows_impl::<true>(plan, inputs, states, builders, node_id, observer)
     } else if signed_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
         || extrema_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
+        || pair_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
+        || rank_rows::try_fill(plan, inputs, states, builders, observer)?
     {
         Ok(())
     } else {
         fill_typed_rows_impl::<false>(plan, inputs, states, builders, node_id, observer)
     }
+}
+
+// A full extra tick guarantees that the retained window and its last
+// eviction are both in this batch, in entity id order.
+fn complete_cycles(ids: &[usize], width: usize, window: usize, values: &Float64Array) -> bool {
+    values.len() == ids.len()
+        && values.null_count() == 0
+        && (1..=REPEATED_UTF8_MAX_PERIOD).contains(&width)
+        && ids.len().is_multiple_of(width)
+        && ids.len() / width > window
+        && ids[..width].iter().copied().eq(0..width)
+        && ids[width..] == ids[..ids.len() - width]
 }
 
 fn visit_single_rows(

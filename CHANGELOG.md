@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-17 — Reuse sorted values for short rolling ranks and quantiles
+  and read leaving pairs from the input for eligible covariance and
+  correlation [Rows windows](docs/table-engine/runtime-envelope.md#execution-paths).
+  See the [paired results and recovery checks](.codex/artifacts/analysis/rolling-row-kernels-20261217/README.md).
+
 - 2026-12-16 — Reduce repeated writes for [single rolling windows](docs/table-engine/runtime-envelope.md#serial-updates-for-repeated-keys)
   and process dense Float64 min, max, argmin and argmax by entity.
   See the [paired variance, count and extrema results](.codex/artifacts/analysis/rolling-coverage-20261216/final/README.md)

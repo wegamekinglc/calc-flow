@@ -1,0 +1,26 @@
+---- operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch stdout ----
+
+thread 'operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch' (980347) panicked at crates/calc-flow/src/operator/rolling/kernel/pair_rows_tests.rs:73:5:
+assertion `left == right` failed
+  left: [512, 512]
+ right: [0, 0]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Rank and quantile after matching starting queue capacities
+running 1 test
+test operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks ... FAILED
+
+failures:
+
+---- operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks stdout ----
+
+thread 'operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks' (984481) panicked at crates/calc-flow/src/operator/rolling/kernel/rank_rows_tests.rs:92:5:
+assertion `left == right` failed
+  left: [800, 800]
+ right: [0, 0]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3646 filtered out; finished in 0.00s
