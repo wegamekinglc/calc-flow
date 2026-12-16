@@ -438,7 +438,11 @@ def _sql_operator(name: str, node: Node, /) -> str | None:
     if name in _BINARY_SQL:
         return f"({_sql(node.args[0])} {_BINARY_SQL[name]} {_sql(node.args[1])})"
     if name == "neg":
-        return f"(-{_sql(node.args[0])})"
+        operand = _sql(node.args[0])
+        if operand.startswith("-"):
+            # Adjacent minus signs start a SQL line comment.
+            operand = f"({operand})"
+        return f"(-{operand})"
     if name == "not":
         return f"(NOT {_sql(node.args[0])})"
     return None
