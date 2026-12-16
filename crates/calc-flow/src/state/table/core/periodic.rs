@@ -61,8 +61,7 @@ impl RingPage {
     ) -> Result<&[NumericAccumulator]> {
         let update = self.ring.write_numeric(self.ring.next_write_index(), value);
         let numeric = self.numeric.as_mut().expect("numeric group");
-        let fast =
-            matches!(windows, [window] if numeric[0].try_mean_pair(update.evicted, value, *window));
+        let fast = matches!(windows, [window] if numeric[0].try_finite_pair(update.evicted, value, *window));
         if !fast {
             StateTable::update_numeric_windows(self, windows, max_window, update, value)?;
         }

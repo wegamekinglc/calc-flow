@@ -1,7 +1,7 @@
 //! Shared compensated arithmetic for rolling windows.
 //!
 //! Families own only floating-point sums. Window containers retain sample
-//! validity and history. A successful [`NumericAccumulator::try_mean_pair`]
+//! validity and history. A successful [`NumericAccumulator::try_finite_pair`]
 //! completes the row, including the rebuild counter update. For all other
 //! transitions, call [`NumericAccumulator::finish_rows`] or
 //! [`NumericAccumulator::finish_duration`] once after each finalized row.
@@ -187,6 +187,7 @@ impl DispersionFamily {
         self.squares.add(-(offset * offset));
     }
 
+    #[inline]
     pub(crate) fn pair(&mut self, entering: f64, leaving: f64) {
         if !self.enabled {
             return;
@@ -219,6 +220,7 @@ impl DispersionFamily {
         clippy::cast_precision_loss,
         reason = "rolling dispersion reads Float64 by contract"
     )]
+    #[inline]
     pub(crate) fn moment(&self, count: u64) -> f64 {
         let offsets = self.offsets.read();
         let squares = self.squares.read();
@@ -466,20 +468,19 @@ impl NumericAccumulator {
     }
 
     #[inline]
-    fn can_replace_finite_mean(&self) -> bool {
+    fn can_replace_finite_pair(&self) -> bool {
         // A disabled dispersion family normally has zero squares. Preserve
         // full rebuild checks for any other restored representation.
-        self.sum.enabled
-            && !self.dispersion.enabled
-            && self.dispersion.squares.read() == 0.0
-            && self.finite_count > 1
+        self.finite_count > 1
             && self.finite_count == self.valid_count
+            && self.sum.enabled
+            && (self.dispersion.enabled || self.dispersion.squares.read() == 0.0)
     }
 
     /// A finite replacement preserves both counts. Leave the accumulator
     /// untouched if the caller must run the full transition and rebuild.
     #[inline]
-    pub(crate) fn try_mean_pair(
+    pub(crate) fn try_finite_pair(
         &mut self,
         leaving: Option<f64>,
         entering: Option<f64>,
@@ -493,15 +494,30 @@ impl NumericAccumulator {
         };
         if !old.is_finite()
             || !new.is_finite()
-            || !self.can_replace_finite_mean()
+            || !self.can_replace_finite_pair()
             || u64::from(next) >= Self::rows_cadence(window)
         {
             return false;
         }
+        self.replace_families(new, old, next)
+    }
+
+    // Stage both compensated families before committing either. A rejected
+    // replacement must leave exactly the original state for rows + finish.
+    #[inline]
+    fn replace_families(&mut self, new: f64, old: f64, next: u32) -> bool {
         let mut sum = self.sum;
         sum.pair(new, old);
         if sum.is_non_finite() {
             return false;
+        }
+        if self.dispersion.enabled {
+            let mut dispersion = self.dispersion;
+            dispersion.pair(new, old);
+            if dispersion.is_non_finite() || dispersion.loses_dispersion(self.finite_count) {
+                return false;
+            }
+            self.dispersion = dispersion;
         }
         self.sum = sum;
         self.since_rebuild = next;
@@ -659,6 +675,7 @@ impl NumericAccumulator {
         clippy::cast_precision_loss,
         reason = "rolling variance reads Float64 by contract"
     )]
+    #[inline]
     pub(crate) fn variance(&self, ddof: u8) -> f64 {
         if self.nan_count > 0 || self.pos_inf > 0 || self.neg_inf > 0 {
             return f64::NAN;
@@ -666,6 +683,7 @@ impl NumericAccumulator {
         self.dispersion.moment(self.valid_count) / (self.valid_count - u64::from(ddof)) as f64
     }
 
+    #[inline]
     pub(crate) fn stddev(&self, ddof: u8) -> f64 {
         self.variance(ddof).sqrt()
     }
@@ -915,7 +933,7 @@ mod tests {
                     None
                 };
                 advance(&mut scalar, &mut history, window, value);
-                if !lane.try_mean_pair(leaving, value, window) {
+                if !lane.try_finite_pair(leaving, value, window) {
                     lane.rows(leaving, value).unwrap();
                     lane.finish_rows(window, history.iter().copied()).unwrap();
                 }
@@ -973,7 +991,7 @@ mod tests {
                 };
                 advance(&mut scalar, &mut history, window, value);
                 let before = fast;
-                if fast.try_mean_pair(leaving, value, window) {
+                if fast.try_finite_pair(leaving, value, window) {
                     hits += 1;
                     assert_ne!(scalar.since_rebuild, 0);
                 } else {
@@ -995,7 +1013,7 @@ mod tests {
             advance(&mut scalar, &mut history, 3, Some(x));
         }
         let before = scalar;
-        assert!(!scalar.try_mean_pair(Some(1.0e16), Some(3.0), 3));
+        assert!(!scalar.try_finite_pair(Some(1.0e16), Some(3.0), 3));
         assert_pair_state(scalar, before);
         advance(&mut scalar, &mut history, 3, Some(3.0));
         assert_eq!(scalar.variance(1).to_bits(), 1.0_f64.to_bits());

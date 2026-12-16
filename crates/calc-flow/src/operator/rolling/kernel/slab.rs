@@ -711,6 +711,22 @@ impl RollingKernelPlan {
         }
     }
 
+    // Bind a single readout once per batch. Keep the per-row minimum and
+    // missing-group checks identical to the multi-output builder.
+    fn single_float_tick(
+        builder: &mut Float64Builder,
+        minimum: u64,
+        read: impl Fn(&NumericAccumulator) -> f64,
+    ) -> impl FnMut(usize, &[NumericAccumulator]) -> Result<()> {
+        move |_, stats| {
+            let accumulator = stats
+                .first()
+                .ok_or_else(|| internal_error("rolling slab output group is absent"))?;
+            builder.append_option((accumulator.valid_count >= minimum).then(|| read(accumulator)));
+            Ok(())
+        }
+    }
+
     fn write_numeric_slab_ticks(
         &self,
         table: &mut StateTable,
@@ -725,39 +741,46 @@ impl RollingKernelPlan {
         let Some(TypedGroupInput::Single(values)) = inputs.first() else {
             return Err(internal_error("rolling numeric slab input mismatch"));
         };
-        match (builders, self.outputs.as_slice()) {
-            (
-                [SlabBuilder::Float(builder)],
-                [
-                    TypedOutputPlan {
-                        group: 0,
-                        kind: TypedOutputKind::Statistic(Statistic::Mean),
-                        min_periods,
-                        ..
-                    },
-                ],
-            ) => {
-                let minimum = (*min_periods).max(1);
-                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
-                    let accumulator = accumulators
-                        .first()
-                        .ok_or_else(|| internal_error("rolling slab output group is absent"))?;
-                    builder.append_option(
-                        (accumulator.valid_count >= minimum).then(|| accumulator.mean()),
-                    );
-                    Ok(())
-                })
-            }
-            ([builder], [output]) => {
-                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
-                    builder.append(accumulators, output)
-                })
-            }
-            (builders, outputs) => {
-                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
-                    Self::append_slab_outputs(builders, outputs, accumulators)
-                })
-            }
+        let ([SlabBuilder::Float(builder)], [output]) = (&mut *builders, self.outputs.as_slice())
+        else {
+            return self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+                Self::append_slab_outputs(builders, &self.outputs, accumulators)
+            });
+        };
+        let minimum = output.min_periods;
+        let ddof = output.ddof;
+        match (output.group, output.kind) {
+            (0, TypedOutputKind::Statistic(Statistic::Mean)) => self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_float_tick(builder, minimum.max(1), NumericAccumulator::mean),
+            ),
+            (0, TypedOutputKind::Statistic(Statistic::Sum)) => self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_float_tick(builder, minimum, NumericAccumulator::sum),
+            ),
+            (0, TypedOutputKind::Statistic(Statistic::Variance)) => self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_float_tick(builder, minimum, |stats| stats.variance(ddof)),
+            ),
+            (0, TypedOutputKind::Statistic(Statistic::Stddev)) => self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_float_tick(builder, minimum, |stats| stats.stddev(ddof)),
+            ),
+            _ => self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+                Self::append_slab_outputs(builders, &self.outputs, accumulators)
+            }),
         }
     }
 
