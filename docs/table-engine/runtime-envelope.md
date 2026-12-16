@@ -1061,6 +1061,18 @@ For a full window the loop checks the exact sum before and after eviction.
 When both samples are present it can reuse the compensated mean update
 without changing the valid count. Warmup, missing samples and scheduled
 rebuilds use the full transition. Each output keeps its own minimum count.
+
+A single Float64 Rows minimum, maximum, argmin or argmax uses the same
+per-batch borrowing rule as signed sums. The original queues determine
+expiry and tie handling. Argmin and argmax report the age of the selected
+sample. A complete cycle of up to 128 entities with more than one
+window of rows per entity can run one entity at a time, writing results
+to their original positions. This requires a minimum sample count of at
+most one, no missing values in the retained queues or input, and enough
+counter capacity for the whole batch. When a counter could overflow, the
+row loop preserves the original order of errors. Other column types and
+mixed outputs keep their existing kernels.
+
 Retained-history tails reuse each
 entity's routed rows and walk back from the batch end only until its retention
 requirements are met. Mixed windows retain the union of the row suffix and
@@ -1084,6 +1096,28 @@ The row budget counts each physical sample once. The byte budget includes the
 queue capacity and all cursors. Lane scheduling includes the length of each
 logical window. Checkpoint-enabled and restored plans use their existing
 durable history and state layout.
+
+### Serial updates for repeated keys
+
+For a proven cycle of distinct entities in consecutive state rows, a
+single numeric Rows window with at least eight slots can save one page
+per entity when the batch covers the whole window after its first cycle.
+The first cycle prepares writable pages and records the usual undo
+entries. Subsequent cycles access the ring and its accumulator directly.
+Rollback restores the saved page before undoing earlier writes. Shorter
+batches, smaller windows and multiple windows keep per-slot undo entries.
+
+For batches containing only finite values and at least two complete
+windows per entity, the first full window establishes the running state.
+Each later row reads the leaving sample from the input slice. Rebuilds
+visit that slice oldest first. Only the final window needs to be copied
+back, with the same ring head and any partial cycle accounted for.
+
+A finite replacement with multiple retained finite samples preserves both
+counts. The serial loop updates compensated sums and moments in place and
+keeps the same checks for lost precision, non-finite values and scheduled
+rebuilds. Single count and variance outputs bind their output builder
+before the loop. Parallel eligibility and worker thresholds are unchanged.
 
 ### Periodic rolling means
 
