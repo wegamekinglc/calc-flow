@@ -930,6 +930,77 @@ mod tests {
         }
     }
 
+    fn assert_pair_state(actual: NumericAccumulator, expected: NumericAccumulator) {
+        let a = actual.layout7();
+        let b = expected.layout7();
+        assert_eq!(a.valid_count, b.valid_count);
+        assert_eq!(a.finite_count, b.finite_count);
+        assert_eq!(a.nan_count, b.nan_count);
+        assert_eq!(a.pos_inf, b.pos_inf);
+        assert_eq!(a.neg_inf, b.neg_inf);
+        assert_eq!(a.sum_enabled, b.sum_enabled);
+        assert_eq!(a.dispersion_enabled, b.dispersion_enabled);
+        assert_eq!(a.since_rebuild, b.since_rebuild);
+        assert_eq!(a.n_prev, b.n_prev);
+        assert_eq!(a.shift.map(f64::to_bits), b.shift.map(f64::to_bits));
+        let parts = |state: super::NumericAccumulatorLayout7| {
+            [
+                state.sum_value,
+                state.sum_error,
+                state.offsets_value,
+                state.offsets_error,
+                state.squares_value,
+                state.squares_error,
+            ]
+            .map(f64::to_bits)
+        };
+        assert_eq!(parts(a), parts(b));
+    }
+
+    #[test]
+    fn finite_dispersion_pairs_match_scalar_state_through_rebuilds() {
+        for window in [1, 3, 20, 65] {
+            let mut scalar = NumericAccumulator::default();
+            let mut fast = scalar;
+            let mut history = Vec::new();
+            let mut hits = 0;
+            for i in 0..512 {
+                let value = mean_pair_sample(i);
+                let leaving = if history.len() == window {
+                    history[0]
+                } else {
+                    None
+                };
+                advance(&mut scalar, &mut history, window, value);
+                let before = fast;
+                if fast.try_mean_pair(leaving, value, window) {
+                    hits += 1;
+                    assert_ne!(scalar.since_rebuild, 0);
+                } else {
+                    assert_pair_state(fast, before);
+                    fast.rows(leaving, value).unwrap();
+                    fast.finish_rows(window, history.iter().copied()).unwrap();
+                }
+                assert_pair_state(fast, scalar);
+            }
+            assert_eq!(hits > 0, window > 1);
+        }
+    }
+
+    #[test]
+    fn finite_dispersion_pair_defers_loss_of_precision_to_refold() {
+        let mut scalar = NumericAccumulator::default();
+        let mut history = Vec::new();
+        for x in [1.0e16, 1.0, 2.0] {
+            advance(&mut scalar, &mut history, 3, Some(x));
+        }
+        let before = scalar;
+        assert!(!scalar.try_mean_pair(Some(1.0e16), Some(3.0), 3));
+        assert_pair_state(scalar, before);
+        advance(&mut scalar, &mut history, 3, Some(3.0));
+        assert_eq!(scalar.variance(1).to_bits(), 1.0_f64.to_bits());
+    }
+
     fn mean_bits(samples: &[Option<f64>], chunks: &[usize]) -> Vec<u64> {
         let mut accumulator = NumericAccumulator::default();
         let mut history = Vec::new();

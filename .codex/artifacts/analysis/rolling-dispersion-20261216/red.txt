@@ -28,3 +28,28 @@ failures:
     state::table::core::periodic::tests::full_rotation_journals_once_per_entity_across_repeated_calls
 
 test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 3625 filtered out; finished in 0.00s
+
+fc71de89 plus the finite dispersion tests
+
+rustc --test --edition 2024 crates/calc-flow/src/accumulate/mod.rs -o target/arithmetic-red
+target/arithmetic-red finite_dispersion
+
+running 2 tests
+test tests::finite_dispersion_pair_defers_loss_of_precision_to_refold ... ok
+test tests::finite_dispersion_pairs_match_scalar_state_through_rebuilds ... FAILED
+
+failures:
+
+---- tests::finite_dispersion_pairs_match_scalar_state_through_rebuilds stdout ----
+
+thread 'tests::finite_dispersion_pairs_match_scalar_state_through_rebuilds' (515416) panicked at crates/calc-flow/src/accumulate/mod.rs:986:13:
+assertion `left == right` failed
+  left: false
+ right: true
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::finite_dispersion_pairs_match_scalar_state_through_rebuilds
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s
