@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pyarrow as pa
 import pytest
 
@@ -10,6 +12,16 @@ def test_compute_quickstart():
     data = pa.table({"a": [1, 3], "b": [2, 4]})
     result = cf.compute(data, lambda t: t.select(total=t["a"] + t["b"]))
     assert result.to_pydict() == {"total": [3, 7]}
+
+
+@pytest.mark.parametrize(("value", "expected"), [(-2, 2), (-2.5, 2.5), (-0.0, 0.0)])
+def test_compute_negates_negative_literals(value, expected):
+    data = pa.table({"v": [1, 2]})
+    result = cf.compute(data, lambda t: t.select(y=-cf.lit(value)))
+    schema = pa.schema([pa.field("y", pa.scalar(expected).type, nullable=False)])
+    assert result.equals(pa.table({"y": [expected, expected]}, schema=schema))
+    if expected == 0.0:
+        assert all(math.copysign(1.0, y) == 1.0 for y in result["y"].to_pylist())
 
 
 @pytest.mark.parametrize("entry", [cf.compute, cf.compute_async])
