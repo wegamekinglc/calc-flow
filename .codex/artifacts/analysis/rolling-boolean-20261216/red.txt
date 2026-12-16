@@ -21,3 +21,23 @@ failed on the first resumed batch. The public session exposed the input error.
 6400 count_positive20 push1 ExecutionError("node result__cf_rolling failed: typed rolling stream input batch is invalid: Invalid argument error: Column 'x' is declared as non-nullable but contains null values")
 6400 sum20 ok
 6400 count20 ok
+
+cargo test --locked --offline -p calc-flow --lib --features benchmark-internals -- kernel::signed_rows_tests::
+running 1 test
+test operator::rolling::kernel::signed_rows_tests::flag_sum_and_count_skip_generic_transitions_after_warmup ... FAILED
+
+failures:
+
+---- operator::rolling::kernel::signed_rows_tests::flag_sum_and_count_skip_generic_transitions_after_warmup stdout ----
+
+thread 'operator::rolling::kernel::signed_rows_tests::flag_sum_and_count_skip_generic_transitions_after_warmup' (621718) panicked at crates/calc-flow/src/operator/rolling/kernel/signed_rows_tests.rs:68:5:
+assertion `left == right` failed
+  left: [512, 512]
+ right: [48, 48]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    operator::rolling::kernel::signed_rows_tests::flag_sum_and_count_skip_generic_transitions_after_warmup
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3625 filtered out; finished in 0.00s
