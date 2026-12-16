@@ -1150,6 +1150,13 @@ compensated sum operation. This requires at least two finite samples and
 no other valid values. Missing or non-finite operands, non-finite sums
 and dispersion updates use the full window transition.
 
+For a single window with one variance output, each worker selects the
+minimum sample count and degrees of freedom before processing its rows.
+It uses the same ring update and compensated moments as the serial
+single-window loop, including scheduled rebuilds and checks for lost
+precision. The per-row progress and cancellation checks stay in place.
+Mixed outputs continue to select each statistic from its window.
+
 Scratch admission covers private state, lane outputs and final output
 buffers, including each column's validity bitmap. The operator reserves
 value buffers before dispatch and interleaves results in input order.

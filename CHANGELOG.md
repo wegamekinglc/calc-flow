@@ -25,6 +25,8 @@ measurements. Use the current guides for supported behavior.
   Preserve keyed page capacity when copying
   frozen state so subsequent growth keeps the size recorded for checkpoint
   recovery.
+  The 2026-12-17 [single-window variance follow-up](.codex/artifacts/analysis/rolling-parallel-variance-20261217/README.md)
+  selects the output calculation once per worker.
 
 - 2026-12-15 — Skip redundant counter updates when
   [rolling mean workers](docs/table-engine/runtime-envelope.md#periodic-rolling-means)
