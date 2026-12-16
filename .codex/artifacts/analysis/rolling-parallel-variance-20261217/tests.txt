@@ -1,0 +1,93 @@
+cargo test -p calc-flow --locked --offline --lib --features benchmark-internals
+running 79 tests
+test accumulate::tests::compensated_rows_are_identical_across_batch_splits ... ok
+test accumulate::tests::dispersion_overflow_rebuild_does_not_change_mean_bits_or_clamp_nan ... ok
+test accumulate::tests::family_rebuild_uses_the_newest_shift_and_constant_windows_read_zero ... ok
+test accumulate::tests::finite_mean_pairs_match_scalar_state_across_rebuilds_and_fallbacks ... ok
+test accumulate::tests::pair_readouts_preserve_nan_and_constant_null_classification ... ok
+test accumulate::tests::overflow_and_mixed_infinities_follow_the_classification_contract ... ok
+test accumulate::tests::near_overflow_sum_is_compensated_and_mean_divides_only_at_readout ... ok
+test accumulate::tests::sum_family_pairs_entering_and_leaving_operands ... ok
+test accumulate::tests::test_ordinary_numeric_finishes_do_not_read_history ... ok
+test accumulate::tests::test_restored_duration_rebuild_uses_all_retained_slots_for_its_next_cadence ... ok
+test accumulate::tests::two_sum_retains_the_low_operand_without_rewriting_the_high_sum ... ok
+test operator::rolling::kernel::slab::periodic::tests::mean_output_reservation_covers_first_lane_and_final_buffers ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_equal_batch_counts_include_each_logical_duration_in_lane_work ... ok
+test operator::rolling::kernel::slab::tests::average_scratch_admission_includes_live_entity_ids ... ok
+test operator::rolling::kernel::slab::periodic::tests::parallel_variance_binds_readout_once ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_keeps_unprepared_decay_and_non_f64_output_serial ... ok
+test operator::rolling::kernel::slab::tests::kernel_slab_commit_and_rollback_preserve_aggregates_and_history ... ok
+test operator::rolling::kernel::slab::tests::cumulative_mean_overflow_mid_batch_preserves_committed_state ... ok
+test operator::rolling::kernel::slab::tests::cumulative_mean_allocations_scale_with_entities_and_validate_each_readout ... ok
+test operator::rolling::kernel::slab::tests::narrow_window_rebuild_uses_only_its_own_history ... ok
+test operator::rolling::kernel::slab::tests::single_count_and_variance_ticks_skip_generic_readout ... ok
+test operator::rolling::ordered_stream::tests::routed_entity_tails_reject_inconsistent_routing ... ok
+test operator::rolling::kernel::slab::tests::slab_encodes_each_distinct_utf8_key_once_on_cold_and_warm_batches ... ok
+test operator::rolling::kernel::slab::tests::restored_slab_resolves_a_new_uniform_key_before_continuing_the_original ... ok
+test operator::rolling::kernel::slab::tests::multi_window_slab_shares_history_and_restores_every_accumulator ... ok
+test operator::rolling::ordered_stream::tests::test_duration_tail_counts_every_transition_before_the_retained_suffix ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_rejects_incomplete_row_coverage_before_moving_state ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_general_replacement_history ... ok
+test operator::rolling::kernel::slab::tests::sparse_slab_update_retains_only_touched_entity_statistics ... ok
+test operator::rolling::kernel::slab::tests::repeated_numeric_tick_matches_dense_slices_after_restore_and_retry ... ok
+test operator::rolling::kernel::slab::tests::partial_numeric_tick_uses_the_same_allocation_path_as_complete_ticks ... ok
+test operator::rolling::ordered_stream::tests::routed_entity_tails_match_the_forward_walk ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_observe_incremental_history_and_serial_calls ... ok
+test operator::rolling::tests::incremental_history::incremental_history_budget_rejection_preserves_history_and_retries ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_preserve_general_prepared_prefix_on_later_entity_error ... ok
+test operator::rolling::tests::incremental_history::incremental_history_expires_exact_lower_bound_after_deque_wrap ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_skew_uses_existing_duration_work ... ok
+test operator::rolling::tests::incremental_history::incremental_history_reuses_retained_payload_across_mixed_frames ... ok
+test operator::rolling::tests::incremental_history::incremental_history_reclaims_deque_capacity_after_time_jump ... ok
+test operator::rolling::tests::incremental_history::incremental_history_rejected_emission_keeps_history_for_manual_retry ... ok
+test operator::rolling::tests::incremental_history::incremental_history_retention_handles_negative_time_bounds ... ok
+test state::table::core::periodic::rotation_tests::full_rotation_journals_once_per_entity_across_repeated_calls ... ok
+test operator::rolling::kernel::slab::tests::test_numeric_slab_reuses_local_entity_indices_for_repeated_ticks ... ok
+test state::table::core::periodic::rotation_tests::full_rotation_failure_after_wrap_restores_frozen_page_for_retry ... ok
+test state::table::core::periodic::rotation_tests::full_rotation_requires_eight_slots_and_an_entire_turn_after_first_touch ... ok
+test operator::rolling::kernel::slab::periodic::tests::mean_worker_uses_reserved_output_storage ... ok
+test state::table::core::periodic::tests::mean_install_records_one_undo_per_page_even_after_wraparound ... ok
+test state::table::core::periodic::tests::repeated_single_window_avoids_per_row_dispatch ... ok
+test state::table::core::periodic::tests::sliced_mean_lanes_preserve_nulls_and_nan_policy ... ok
+test state::table::core::periodic::tests::dense_numeric_input_uses_the_arrow_slice_and_nan_policy ... ok
+test state::table::core::periodic::tests::finite_mean_lanes_skip_generic_updates_between_rebuilds ... ok
+test state::table::core::periodic::rotation_tests::dense_slice_rebuilds_and_retained_heads_match_scalar_across_partial_ticks ... ok
+test operator::rolling::tests::incremental_history::incremental_history_matches_batch_and_checkpoint_across_mixed_boundaries ... ok
+test operator::rolling::tests::capability_parallel::test_work_invariant_parallel_preparation_qualifies_each_entity_once ... ok
+test operator::rolling::ordered_stream::tests::merge_retains_unselected_lane_failures_as_secondary ... ok
+test operator::rolling::ordered_stream::tests::abandoned_partial_join_retains_consumed_lane_failure ... ok
+test operator::rolling::ordered_stream::tests::abandoned_error_cleanup_retains_consumed_and_pending_failures ... ok
+test operator::rolling::ordered_stream::tests::abandoned_partial_join_only_drains_unobserved_failures ... ok
+test operator::rolling::tests::capability_parallel::test_capability_parallel_cold_rows37_matches_serial_output_and_state ... ok
+test operator::rolling::tests::capability_parallel::test_capability_parallel_two_entities_execute_nonempty_lanes ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::dropping_pending_mean_restores_the_first_tick_and_drains_workers ... ok
+test operator::rolling::ordered_stream::tests::abandoned_morsel_panic_is_secondary_and_settles_actual_work_once ... ok
+test operator::rolling::kernel::slab::tests::warm_slab_routes_uniform_utf8_without_encoding_every_row ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_accounts_for_many_output_descriptors ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::mean_validity_follows_the_last_null_across_unequal_lanes ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::busy_owner_and_checkpoint_free_jobs_keep_mean_serial ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_exact_f64_readout_and_earliest_group_error ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_shared_duration_lanes_match_serial_state_and_all_output_bits ... ok
+test runtime::streaming::runner::entity_work_tests::lifecycle_tests::checkpoint_tests::native_rolling_checkpoint_restores_pending_rows_at_the_next_watermark ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::insufficient_mean_scratch_keeps_serial_state_and_output ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_executes_arbitrary_groups_and_f64_readouts ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_work_invariant_lanes_reuse_const_core_and_direct_float_writer ... ok
+test operator::rolling::tests::execution_diagnostics::test_execution_diagnostics_distinguish_small_batch_from_actual_parallel ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::periodic_family_numeric_readouts_match_serial_pages ... ok
+test operator::rolling::kernel::entity_parallel_tests::capabilities::test_capability_parallel_shared_rows_preserve_rebuilds_and_nan_policy ... ok
+test operator::rolling::tests::capability_parallel::test_capability_parallel_two_input_four_readouts_match_exact_ap_oracle ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::managed_mean_is_bit_exact_across_freeze_rollback_restore_and_retry ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::periodic_family_shared_windows_keep_output_order ... ok
+test operator::rolling::kernel::slab::tests::mean_lanes::macd_components_keep_serial_dispatch_and_restore_across_frozen_growth ... ok
+
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 3563 filtered out; finished in 3.20s
+
+cargo fmt --all --check passed
+cargo clippy --locked --offline -p calc-flow --lib --profile test --features benchmark-internals -- -D warnings
+    Finished `test` profile [unoptimized] target(s) in 16m 28s
+
+Focused Python tests against the candidate release extension
+2026-12-17T02:08:36+08:00
+...................                                                      [100%]
+19 passed in 22.32s
+2026-12-17T02:08:59+08:00

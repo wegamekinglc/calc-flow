@@ -1154,7 +1154,8 @@ For a single window with one variance output, each worker selects the
 minimum sample count and degrees of freedom before processing its rows.
 It uses the same ring update and compensated moments as the serial
 single-window loop, including scheduled rebuilds and checks for lost
-precision. The per-row progress and cancellation checks stay in place.
+precision. Each worker records progress per row and checks for cancellation
+before its first row and every 1,024 rows thereafter.
 Mixed outputs continue to select each statistic from its window.
 
 Scratch admission covers private state, lane outputs and final output

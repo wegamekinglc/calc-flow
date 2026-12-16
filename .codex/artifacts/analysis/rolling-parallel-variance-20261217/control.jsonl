@@ -1,0 +1,5 @@
+{"case": "variance20-1", "threads": 1, "rows": 524288, "batches": 1, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "6f2495352a04877f0a9a582f1e9e24585792d2325e27fa98fb3f5ecd76adf9fc"}
+{"case": "variance20-2", "threads": 1, "rows": 524288, "batches": 1, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "6f2495352a04877f0a9a582f1e9e24585792d2325e27fa98fb3f5ecd76adf9fc"}
+{"case": "variance20-4", "threads": 1, "rows": 524288, "batches": 1, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "6f2495352a04877f0a9a582f1e9e24585792d2325e27fa98fb3f5ecd76adf9fc"}
+{"case": "variance20-risk", "threads": 1, "rows": 262144, "batches": 1, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "f81919fba259bd337b4747df1fc28d56c1fc0ea73b67f436b22aed8e80a3eb5e"}
+{"case": "ma20-2", "threads": 1, "rows": 262144, "batches": 1, "lanes": 0, "max_error": 0.0, "digest": "5d8141beb7f8bda5b99a223ebfa0e5d8c02307e29fe33d02b7857cb505e3f28e"}

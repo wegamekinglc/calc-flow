@@ -1,0 +1,6 @@
+{"case": "variance20-2", "arm": "base", "rows": 1048576, "lanes_per_batch": 2, "epoch": 2, "digest": "63ae764c6ef78423464e77d860c55e9b0d0c95ac15e7293feae05ad52552e358", "max_error": 4.547473508864641e-13}
+{"case": "variance20-risk", "arm": "base", "rows": 524288, "lanes_per_batch": 2, "epoch": 2, "digest": "6f2495352a04877f0a9a582f1e9e24585792d2325e27fa98fb3f5ecd76adf9fc", "max_error": 4.547473508864641e-13}
+{"case": "ma20-2", "arm": "base", "rows": 524288, "lanes_per_batch": 2, "epoch": 2, "digest": "0aae488799b205041e73e93ce75f6b3f049eadf368a270bde055e7debbec6cbe", "max_error": 0.0}
+{"case": "variance20-2", "arm": "candidate", "rows": 1048576, "lanes_per_batch": 2, "epoch": 2, "digest": "63ae764c6ef78423464e77d860c55e9b0d0c95ac15e7293feae05ad52552e358", "max_error": 4.547473508864641e-13}
+{"case": "variance20-risk", "arm": "candidate", "rows": 524288, "lanes_per_batch": 2, "epoch": 2, "digest": "6f2495352a04877f0a9a582f1e9e24585792d2325e27fa98fb3f5ecd76adf9fc", "max_error": 4.547473508864641e-13}
+{"case": "ma20-2", "arm": "candidate", "rows": 524288, "lanes_per_batch": 2, "epoch": 2, "digest": "0aae488799b205041e73e93ce75f6b3f049eadf368a270bde055e7debbec6cbe", "max_error": 0.0}
