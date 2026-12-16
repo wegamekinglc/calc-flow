@@ -1,0 +1,11 @@
+{"case": "variance20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "3eef87926f8cf92813863034a85b2dd79ab5c609d22a7b5179b2ea27e76d3069"}
+{"case": "variance20-2", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "3eef87926f8cf92813863034a85b2dd79ab5c609d22a7b5179b2ea27e76d3069"}
+{"case": "variance20-large", "threads": 1, "rows": 262144, "batches": 1, "lanes": 0, "max_error": 4.547473508864641e-13, "digest": "f81919fba259bd337b4747df1fc28d56c1fc0ea73b67f436b22aed8e80a3eb5e"}
+{"case": "stddev20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 7.105427357601002e-15, "digest": "698e3472217e47241639e515ffd1176ad9191af6daae070fa198433ff880c5e2"}
+{"case": "ma20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0.0, "digest": "ef41fe3f6c75767ee300afc5838a42f0870ef93d1135be2da985668a5ddc321d"}
+{"case": "min20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0.0, "digest": "46ae1df099040ae4017e0aa977b4bcbe925bc8cfaa44b1a051a07564fbaa8d79"}
+{"case": "max20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0.0, "digest": "8be387a72b343614c342bd692517160b9b5a8f23774aad1fb96046d52039c5d3"}
+{"case": "argmin20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0, "digest": "89eb3c6e8e922edc1ed5a4b4caf0bea186d14107a4bf3b84064ae51b35ef6833"}
+{"case": "argmax20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0, "digest": "9c76198752a45254aebfc5b7659cbed128cfff4748737996120b195a50c5fad0"}
+{"case": "count20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0, "digest": "f6780a1936e81e77fd8be3cd0a45b560e514c7414f575fa1af27b4eab2501832"}
+{"case": "all_true20", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0, "digest": "947d71bdf47e5f864114089760eab39af31137c54dea46511bcd5790b5510d20"}
