@@ -1,0 +1,8 @@
+{"case": "correlation20-1", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 4.440892098500626e-16, "digest": "645283543ba2ca1685cd039137420fc78cc38e946475e9791011a1952d39bfd8"}
+{"case": "correlation20-2", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 4.440892098500626e-16, "digest": "645283543ba2ca1685cd039137420fc78cc38e946475e9791011a1952d39bfd8"}
+{"case": "correlation20-4", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 4.440892098500626e-16, "digest": "645283543ba2ca1685cd039137420fc78cc38e946475e9791011a1952d39bfd8"}
+{"case": "covariance20-4", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 1.4210854715202004e-13, "digest": "48881f36221ed92d29608d7b79dee7f3729c0cbaa5e454d357421fe5e1b50067"}
+{"case": "rank20-1", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0, "digest": "75005ba2eef95c1180e6b390f9640ec0c39d53e5c2636e009975a168770fc260"}
+{"case": "rank20-2", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0, "digest": "75005ba2eef95c1180e6b390f9640ec0c39d53e5c2636e009975a168770fc260"}
+{"case": "rank20-4", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0, "digest": "75005ba2eef95c1180e6b390f9640ec0c39d53e5c2636e009975a168770fc260"}
+{"case": "quantile20-4", "threads": 1, "rows": 64000, "batches": 10, "lanes": 0, "max_error": 0.0, "digest": "08dbb655ca265b3b7c9ceee9ebaf68528448b98c1a99463223c25afc01cb58b2"}

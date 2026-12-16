@@ -2,6 +2,8 @@
 
 在仓库根目录，使用 Linux x86-64、Rust 1.95.0、CPython 3.13.18 以及仓库 benchmark 依赖。脚本要求 Bash 和可用的 CPU 20、22、24、26。以下代码块在同一会话内执行。所有实验产物写入 target。工作区不需要切换分支。
 
+默认复现[评审修订版](review/README.md)。复查[首版记录](README.md)时，使用 [872dffe1 对应的命令与源码](https://github.com/wegamekinglc/calc-flow/blob/872dffe1990a0da0f2b7bb365eeb5e8e8d01d7e4/.codex/artifacts/analysis/rolling-row-kernels-20261217/verification.md)。两次运行的样本分开统计。
+
 ## 复算 CSV
 
 [采样程序](../rolling-slab-lanes-20261214/measure.py)和[汇总程序](../rolling-slab-lanes-20261214/summarize.py)使用[上轮补丁](../rolling-family-20261216/harness.patch)和[POC 计时补丁](https://github.com/wegamekinglc/calc-flow/blob/9eef1bdc106f607e302dcf0def72758f7935fbf0/.codex/artifacts/analysis/stream-poc-20261217/threads.patch)。单线程限一个核，沿用仓库对串行进程 CPU 的 2.0 上限。增加对数值阶段与 Arrow 输出计时的采集，使用同一份 [POC 输入与参考](https://github.com/wegamekinglc/calc-flow/blob/9eef1bdc106f607e302dcf0def72758f7935fbf0/.codex/artifacts/analysis/stream-poc-20261217/cases.py)，只筛选下面的场景。
@@ -15,7 +17,7 @@ fi
 mkdir -p target
 U=$(mktemp -d "$PWD/target/replay.XXXXXX")
 export U
-A="$PWD/.codex/artifacts/analysis/rolling-row-kernels-20261217"
+A="$PWD/.codex/artifacts/analysis/rolling-row-kernels-20261217/review"
 poc_path=.codex/artifacts/analysis/stream-poc-20261217
 root="$PWD/.codex/artifacts/analysis"
 export PREV="$root/rolling-family-20261216"
@@ -106,19 +108,13 @@ export BASE_SITE="$U/arms/base" CANDIDATE_SITE="$U/arms/candidate"
 
 ## 正确性
 
-[先行失败记录](red.txt)摘自 [POC 测试](https://github.com/wegamekinglc/calc-flow/blob/9eef1bdc106f607e302dcf0def72758f7935fbf0/.codex/artifacts/analysis/stream-poc-20261217/red.txt)。此后主干的 Rust 源码未变。以下为本分支的定向命令。
+[先行失败记录](red.txt)摘自 [POC 测试](https://github.com/wegamekinglc/calc-flow/blob/9eef1bdc106f607e302dcf0def72758f7935fbf0/.codex/artifacts/analysis/stream-poc-20261217/red.txt)。本轮重构保留已有的对照断言，针对变更的两个模块执行 9 个 Rust 测试。
 
 ```bash
 (
     cd "$U/candidate-src"
     cargo test -p calc-flow --locked --lib --features benchmark-internals -- \
-    typed_rank_quantile_match_general_with_ties_and_invalid_rows typed_numeric_scans_preserve_exact_integer_ordering \
-    kernel::pair_rows_tests:: kernel::rank_rows_tests:: kernel::extrema_rows_tests:: \
-    accumulate::tests:: kernel::tests::batch_update_preserves kernel::tests::cloned_batch \
-    kernel::tests::stream_update_copies kernel::entity_parallel_tests::capabilities:: \
-    rolling::tests::execution_diagnostics:: rolling::tests::incremental_history:: \
-    ordered_rolling_history_budget_failure_restores ordered_rolling_budget_failure_restores \
-    rolling_history_budget_failure_restores native_rolling_checkpoint_restores rolling_scan_retains_history
+        kernel::pair_rows_tests:: kernel::rank_rows_tests::
     cargo fmt --all --check
     cargo clippy --locked -p calc-flow --lib --profile test --features benchmark-internals -- -D warnings
 )

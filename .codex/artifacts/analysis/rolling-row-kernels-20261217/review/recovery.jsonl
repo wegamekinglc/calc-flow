@@ -1,0 +1,8 @@
+{"case": "correlation20-2", "arm": "base", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "abc4a7302bdf7e589977c76d75bece3bee6f498f075a2662375b41330f66bf9e", "max_error": 3.3306690738754696e-16}
+{"case": "covariance20-4", "arm": "base", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "c24f37ae9e0e4013963a0c22c88d91c84256f5788cf1d1e4281c63948099e12f", "max_error": 1.1368683772161603e-13}
+{"case": "rank20-2", "arm": "base", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "007bf86f351c70445d040820ebaf0f4cb9b8a68f1875d1a85b0cd7ea8c0a2c6b", "max_error": 0}
+{"case": "quantile20-4", "arm": "base", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "5a530b34bd78ee810ecee4885f9531a5fbe0b858b52e2e4b292536c08dbf4480", "max_error": 0.0}
+{"case": "correlation20-2", "arm": "candidate", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "abc4a7302bdf7e589977c76d75bece3bee6f498f075a2662375b41330f66bf9e", "max_error": 3.3306690738754696e-16}
+{"case": "covariance20-4", "arm": "candidate", "rows": 12800, "lanes_per_batch": 0, "epoch": 2, "digest": "c24f37ae9e0e4013963a0c22c88d91c84256f5788cf1d1e4281c63948099e12f", "max_error": 1.1368683772161603e-13}
+{"case": "rank20-2", "arm": "candidate", "rows": 12800, "lanes_per_batch": 0, "epoch": 1, "digest": "007bf86f351c70445d040820ebaf0f4cb9b8a68f1875d1a85b0cd7ea8c0a2c6b", "max_error": 0}
+{"case": "quantile20-4", "arm": "candidate", "rows": 12800, "lanes_per_batch": 0, "epoch": 1, "digest": "5a530b34bd78ee810ecee4885f9531a5fbe0b858b52e2e4b292536c08dbf4480", "max_error": 0.0}
