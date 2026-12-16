@@ -11,6 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION = "2026.12.13"
 
 
+class ReleasePreparationTests(unittest.TestCase):
+    def test_linux_v3_build_preserves_symbols_and_runner_owned_output(self) -> None:
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        job = workflow.split("  v3-wheels:\n", 1)[1].split("  sdist:\n", 1)[0]
+        preparation = job.split("uses: PyO3/maturin-action@", 1)[0]
+        self.assertIn("mkdir v3-source/dist", preparation)
+        self.assertIn("strip = false", preparation)
+        self.assertIn("v3-source/pyproject.toml", preparation)
+
+
 class ReleaseSnapshotTests(unittest.TestCase):
     def git(self, *args: str) -> str:
         return git_output(self.root, *args)

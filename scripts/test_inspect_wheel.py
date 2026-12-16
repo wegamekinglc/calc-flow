@@ -20,10 +20,10 @@ class InspectWheelTests(unittest.TestCase):
             return b"Apache License\nVersion 2.0, January 2004\n"
         return b"fixture"
 
-    def _wheel_with(self, *names: str) -> Path:
+    def _wheel_with(self, *names: str, distribution: str = "calc_flow_python") -> Path:
         directory = Path(tempfile.mkdtemp())
         self.addCleanup(rmtree, directory)
-        wheel = directory / "calc_flow_python-2.0.0-cp313-abi3-linux_x86_64.whl"
+        wheel = directory / f"{distribution}-2.0.0-cp313-abi3-linux_x86_64.whl"
         with ZipFile(wheel, "w") as archive:
             for name in names:
                 archive.writestr(name, self._fixture_bytes(name))
@@ -62,6 +62,32 @@ class InspectWheelTests(unittest.TestCase):
         )
 
         self.assertEqual(inspect_wheel(wheel), 4)
+
+    def test_v3_wheel_requires_its_own_metadata_and_license(self) -> None:
+        v3 = self._wheel_with(
+            "calc_flow/__init__.py",
+            "calc_flow/_native.abi3.so",
+            "calc_flow_python_v3-2.0.0.dist-info/METADATA",
+            "calc_flow_python_v3-2.0.0.dist-info/licenses/LICENSE",
+            distribution="calc_flow_python_v3",
+        )
+        self.assertEqual(inspect_wheel(v3), 4)
+        with ZipFile(v3, "a") as archive:
+            archive.writestr("calc_flow_python-2.0.0.dist-info/METADATA", b"fixture")
+        with self.assertRaisesRegex(ValueError, "unexpected wheel entry"):
+            inspect_wheel(v3)
+
+    def test_v3_wheel_rejects_portable_or_wrong_version_license(self) -> None:
+        for metadata in ("calc_flow_python-2.0.0", "calc_flow_python_v3-2.0.1"):
+            with self.subTest(metadata=metadata):
+                v3 = self._wheel_with(
+                    "calc_flow/__init__.py",
+                    "calc_flow/_native.abi3.so",
+                    f"{metadata}.dist-info/licenses/LICENSE",
+                    distribution="calc_flow_python_v3",
+                )
+                with self.assertRaisesRegex(ValueError, "missing Apache-2.0 license"):
+                    inspect_wheel(v3)
 
     def test_requires_core_wheel_license(self) -> None:
         wheel = self._wheel_with(
