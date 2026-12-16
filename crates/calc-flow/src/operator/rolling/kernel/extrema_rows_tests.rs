@@ -135,3 +135,32 @@ fn float_extrema_match_generic_across_slices_and_ties() {
         assert_eq!(original[0].transition_count, 0);
     }
 }
+
+#[test]
+fn float_extrema_preserve_ordinal_overflow_errors() {
+    for age in [false, true] {
+        let plan = extrema_plan(true, age);
+        let mut entity = TypedEntityState::new(&plan.groups, 2);
+        match &mut entity.groups[0] {
+            super::TypedWindowState::Extrema(state) => state.next_ordinal = u64::MAX,
+            super::TypedWindowState::FloatRowsExtrema(state) => state.position = u64::MAX,
+            _ => unreachable!(),
+        }
+        let original = Arc::new(entity);
+        let errors = [true, false].map(|generic| {
+            let values = Float64Array::from(vec![1.0, 2.0]);
+            run(
+                &plan,
+                values,
+                &[0, 0],
+                &mut [Arc::clone(&original)],
+                generic,
+            )
+            .unwrap_err()
+            .to_string()
+        });
+        assert!(errors[0].contains("ordinal overflowed"));
+        assert_eq!(errors[1], errors[0]);
+        assert_eq!(original.transition_count, 0);
+    }
+}

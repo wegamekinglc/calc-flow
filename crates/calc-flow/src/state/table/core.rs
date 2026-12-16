@@ -2193,6 +2193,22 @@ impl StateTable {
         Ok(())
     }
 
+    fn reuse_numeric_pages(order: &[EntityId], row_count: usize) -> bool {
+        // Borrow contiguous pages only when two more complete ticks reuse them.
+        (row_count - order.len()) / 2 >= order.len()
+            && order
+                .windows(2)
+                .all(|pair| pair[0].row.checked_add(1) == Some(pair[1].row))
+    }
+
+    fn single_window_rotation(schema: &RingColumn, window: usize, ticks: usize) -> bool {
+        // For tiny or partially overwritten rings the slot journal is cheaper.
+        window >= 8
+            && ticks > window
+            && schema.numeric_windows == [window]
+            && u32::try_from(window).is_ok()
+    }
+
     fn write_numeric_recurrent_ticks(
         &mut self,
         column: usize,
@@ -2212,6 +2228,19 @@ impl StateTable {
             .get_mut(&KeyGroupId(0))
             .expect("full-tick group was validated");
         let max_window = Self::numeric_max_window(schema)?;
+        let pages = &mut partition.rings[column];
+        let contiguous = Self::reuse_numeric_pages(order, row_count);
+        let start = order[0].row as usize;
+        if contiguous && Self::single_window_rotation(schema, max_window, row_count / order.len()) {
+            return periodic::write_single_window(
+                transaction,
+                &mut pages[start..start + order.len()],
+                max_window,
+                row_count,
+                periodic::numeric_input(values, nan_as_value),
+                emit,
+            );
+        }
         let mut append = |row, slot, page: &mut RingPage| {
             let value = Self::numeric_input_value(values, row, nan_as_value);
             let accumulators = Self::push_numeric_recurrent_page(
@@ -2225,14 +2254,7 @@ impl StateTable {
             )?;
             emit(row, accumulators)
         };
-        let pages = &mut partition.rings[column];
-        // Borrow a contiguous run only if at least two more complete ticks reuse it.
-        if (row_count - order.len()) / 2 >= order.len()
-            && order
-                .windows(2)
-                .all(|pair| pair[0].row.checked_add(1) == Some(pair[1].row))
-        {
-            let start = order[0].row as usize;
+        if contiguous {
             let mut touched = pages[start..start + order.len()]
                 .iter_mut()
                 .map(Self::borrow_numeric_page)

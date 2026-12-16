@@ -5,7 +5,10 @@ mod periodic;
 
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
-use datafusion::arrow::array::{ArrayRef, Float64Array, Float64Builder, UInt64Builder};
+use datafusion::arrow::array::{
+    ArrayRef, Float64Array, Float64Builder, PrimitiveBuilder, UInt64Builder,
+};
+use datafusion::arrow::datatypes::ArrowPrimitiveType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 
@@ -718,6 +721,20 @@ impl RollingKernelPlan {
         }
     }
 
+    fn single_readout<T: ArrowPrimitiveType>(
+        builder: &mut PrimitiveBuilder<T>,
+        minimum: u64,
+        read: impl Fn(&NumericAccumulator) -> T::Native,
+    ) -> impl FnMut(usize, &[NumericAccumulator]) -> Result<()> {
+        move |_, accumulators| {
+            let accumulator = accumulators
+                .first()
+                .ok_or_else(|| internal_error("rolling slab output group is absent"))?;
+            builder.append_option((accumulator.valid_count >= minimum).then(|| read(accumulator)));
+            Ok(())
+        }
+    }
+
     fn write_numeric_slab_ticks(
         &self,
         table: &mut StateTable,
@@ -732,32 +749,44 @@ impl RollingKernelPlan {
         let Some(TypedGroupInput::Single(values)) = inputs.first() else {
             return Err(internal_error("rolling numeric slab input mismatch"));
         };
-        match (builders, self.outputs.as_slice()) {
+        let single = match self.outputs.as_slice() {
+            [output] if output.group == 0 => Some((output.kind, output.min_periods, output.ddof)),
+            _ => None,
+        };
+        match (builders, single) {
             (
                 [SlabBuilder::Float(builder)],
-                [
-                    TypedOutputPlan {
-                        group: 0,
-                        kind: TypedOutputKind::Statistic(Statistic::Mean),
-                        min_periods,
-                        ..
-                    },
-                ],
-            ) => {
-                let minimum = (*min_periods).max(1);
+                Some((TypedOutputKind::Statistic(Statistic::Mean), minimum, _)),
+            ) => self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_readout(builder, minimum.max(1), NumericAccumulator::mean),
+            ),
+            (
+                [SlabBuilder::Count(builder)],
+                Some((TypedOutputKind::Statistic(Statistic::Count), minimum, _)),
+            ) => self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_readout(builder, minimum, |stats| stats.valid_count),
+            ),
+            (
+                [SlabBuilder::Float(builder)],
+                Some((TypedOutputKind::Statistic(Statistic::Variance), minimum, ddof)),
+            ) => self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_readout(builder, minimum, |stats| stats.variance(ddof)),
+            ),
+            (builders, _) => {
                 self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
-                    let accumulator = accumulators
-                        .first()
-                        .ok_or_else(|| internal_error("rolling slab output group is absent"))?;
-                    builder.append_option(
-                        (accumulator.valid_count >= minimum).then(|| accumulator.mean()),
-                    );
-                    Ok(())
-                })
-            }
-            (builders, outputs) => {
-                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
-                    Self::append_slab_outputs(builders, outputs, accumulators)
+                    Self::append_slab_outputs(builders, &self.outputs, accumulators)
                 })
             }
         }

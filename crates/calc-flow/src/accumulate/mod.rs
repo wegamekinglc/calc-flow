@@ -508,6 +508,30 @@ impl NumericAccumulator {
         true
     }
 
+    /// A finite replacement changes neither counter. Update the moments
+    /// in place and run the same cadence and precision checks as scalar rows.
+    #[inline]
+    pub(crate) fn advance_periodic(
+        &mut self,
+        leaving: Option<f64>,
+        entering: Option<f64>,
+        window: usize,
+        history: impl Iterator<Item = Option<f64>> + Clone,
+    ) -> Result<(), ArithmeticError> {
+        if let (Some(old), Some(new)) = (leaving, entering)
+            && old.is_finite()
+            && new.is_finite()
+            && self.finite_count > 1
+            && self.valid_count > 0
+        {
+            self.sum.pair(new, old);
+            self.dispersion.pair(new, old);
+        } else {
+            self.rows(leaving, entering)?;
+        }
+        self.finish_rows(window, history)
+    }
+
     /// Applies one Rows-frame transition, pairing finite leave/enter operands
     /// whenever the post-eviction group still has a finite shift.
     pub(crate) fn rows(

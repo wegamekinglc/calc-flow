@@ -1,8 +1,8 @@
 //! Independent copies of first-touched pages for a verified repeated entity cycle.
 
 use super::{
-    Arc, Array, EntityId, Float64Array, KeyGroupId, NumericAccumulator, Result, RingPage,
-    RingValue, StateTable, Undo, internal,
+    Arc, Array, EntityId, Float64Array, KeyGroupId, NumericAccumulator, NumericHistory, Page,
+    Result, Ring, RingPage, RingValue, StateTable, Transaction, Undo, internal,
 };
 
 pub(crate) struct NumericLane {
@@ -17,7 +17,10 @@ pub(crate) struct NumericLane {
 }
 
 // Keep the validity check outside the row loop on dense Arrow slices.
-fn numeric_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) -> Option<f64> + '_ {
+pub(super) fn numeric_input(
+    values: &Float64Array,
+    nan_as_value: bool,
+) -> impl Fn(usize) -> Option<f64> + '_ {
     let dense = (values.null_count() == 0).then(|| values.values());
     move |row| {
         if let Some(data) = dense {
@@ -27,6 +30,75 @@ fn numeric_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) ->
             StateTable::numeric_input_value(values, row, nan_as_value)
         }
     }
+}
+
+/// One window per entity, borrowed once after the first tick has made
+/// every page writable. The output callback still observes input order.
+struct SingleWindow<'a> {
+    ring: &'a mut Ring,
+    accumulator: &'a mut NumericAccumulator,
+}
+
+impl<'a> SingleWindow<'a> {
+    fn borrow(transaction: &mut Transaction, slot: u32, page: &'a mut RingPage) -> Self {
+        // Every slot will be overwritten. Undo restores this snapshot
+        // before unwinding the first tick (and any earlier writes).
+        if !page
+            .slot_stamps
+            .iter()
+            .all(|&stamp| stamp == transaction.id)
+        {
+            transaction.undo.push(Undo::RingPage {
+                group: KeyGroupId(0),
+                slot,
+                value: Arc::new(page.clone()),
+            });
+            page.slot_stamps.fill(transaction.id);
+        }
+        Self {
+            ring: &mut page.ring,
+            accumulator: &mut page.numeric.as_mut().expect("numeric group")[0],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, window: usize, entering: Option<f64>) -> Result<()> {
+        let leaving = self
+            .ring
+            .write_numeric(self.ring.next_write_index(), entering)
+            .evicted;
+        let history = NumericHistory {
+            ring: self.ring,
+            offset: 0,
+        };
+        self.accumulator
+            .advance_periodic(leaving, entering, window, history)
+            .map_err(|error| internal(&format!("rolling numeric arithmetic failed: {error:?}")))
+    }
+}
+
+pub(super) fn write_single_window(
+    transaction: &mut Transaction,
+    pages: &mut [Option<Page<RingPage>>],
+    window: usize,
+    row_count: usize,
+    value_at: impl Fn(usize) -> Option<f64>,
+    mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+) -> Result<()> {
+    let width = pages.len();
+    transaction.undo.reserve(width);
+    let mut windows = pages
+        .iter_mut()
+        .map(StateTable::borrow_numeric_page)
+        .map(|(slot, page)| SingleWindow::borrow(transaction, slot, page))
+        .collect::<Vec<_>>();
+    for start in (width..row_count).step_by(width) {
+        for (row, state) in (start..row_count).zip(&mut windows) {
+            state.push(window, value_at(row))?;
+            emit(row, std::slice::from_ref(state.accumulator))?;
+        }
+    }
+    Ok(())
 }
 
 impl NumericLane {
@@ -185,6 +257,9 @@ impl StateTable {
 }
 
 #[cfg(test)]
+mod rotation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{Float64Array, NumericLane, StateTable};
 
@@ -233,7 +308,10 @@ mod tests {
         assert_eq!(seen, 201);
         table.rollback().unwrap();
         // Only the initial tick needs general input and multi-window dispatch.
-        assert_eq!([NUMERIC_INPUT_READS.get(), NUMERIC_WINDOW_UPDATES.get()], [2; 2]);
+        assert_eq!(
+            [NUMERIC_INPUT_READS.get(), NUMERIC_WINDOW_UPDATES.get()],
+            [2; 2]
+        );
     }
 
     #[test]
