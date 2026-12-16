@@ -5,10 +5,27 @@ tools=$(realpath -m -- "$1")
 env_file=$2
 mkdir -p "$tools"
 
+download_archive() {
+    local url=$1 archive=$2 delay
+    # curl --retry discards partial downloads. Resume only this install's bytes.
+    rm -f -- "$archive" || return 1
+    for delay in 0 1 2 4; do
+        sleep "$delay"
+        if curl --fail --silent --show-error --location --max-time 300 \
+            --continue-at - --output "$archive" "$url"; then
+            return 0
+        elif (( $? == 33 )); then
+            # The server ignored the range. Retry with a full request.
+            rm -f -- "$archive" || return 1
+        fi
+    done
+    return 1
+}
+
 install_archive() {
     local name=$1 url=$2 sha=$3 variable=$4 relative=$5
     local archive="$tools/$name.tgz" destination="$tools/$name"
-    if ! curl --fail --silent --show-error --location --retry 3 --max-time 300         "$url" -o "$archive" ||
+    if ! download_archive "$url" "$archive" ||
         ! printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status ||
         ! mkdir -p "$destination" ||
         ! tar -xzf "$archive" -C "$destination" ||

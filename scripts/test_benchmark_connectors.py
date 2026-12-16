@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
+import subprocess  # nosec B404  # Linux installer and loopback fixture
+import sys
+import tarfile
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from scripts.benchmark_suite.catalog import CONTRACT, get_shard, shard_cases
-from scripts.benchmark_suite.connector_catalog import CONNECTOR_MATRIX, ENGINES
+from scripts.benchmark_suite.connector_catalog import ASSETS, CONNECTOR_MATRIX, ENGINES
 from scripts.benchmark_suite.connectors import measure_connectors, verified_seconds
 from scripts.benchmark_suite.provenance import harness_sha256
 from scripts.benchmark_suite.report import build_report
@@ -41,6 +48,93 @@ def kafka_sample() -> dict:
             "drain_seconds": 2.0,
         },
     }
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux connector installer")
+class ConnectorInstallerTests(unittest.TestCase):
+    def _install(self, *, bad_checksum=False, always_partial=False, ranges=True):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "tools").mkdir()
+        (root / "tools/kafka.tgz").write_bytes(b"stale")
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            archive.addfile(tarfile.TarInfo("kafka-test/bin/kafka-topics.sh"))
+        payload = output.getvalue()
+        checksum = "0" * 64 if bad_checksum else hashlib.sha256(payload).hexdigest()
+        chunk = 1 if always_partial else (len(payload) + 1) // 2
+        offsets = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                start = int(self.headers.get("Range", "bytes=0-")[6:-1])
+                offsets.append(start)
+                if not ranges:
+                    start = 0
+                self.send_response(206 if start else 200)
+                if start:
+                    self.send_header(
+                        "Content-Range",
+                        f"bytes {start}-{len(payload) - 1}/{len(payload)}",
+                    )
+                self.send_header("Content-Length", str(len(payload) - start))
+                self.end_headers()
+                end = start + chunk if always_partial or len(offsets) == 1 else None
+                self.wfile.write(payload[start:end])
+
+            def log_message(self, *args):
+                pass
+
+        # Run the installer functions with just the loopback Kafka fixture.
+        script = (ASSETS / "install-scheduled-tools.sh").read_text(encoding="utf-8")
+        setup, _ = script.split("\ninstall_archive kafka ", 1)
+        setup += "\nsleep() { :; }\n"
+        setup += 'install_archive kafka "$URL" "$SHA" KAFKA_HOME kafka-test\n'
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                result = subprocess.run(  # nosec B603  # local installer and fixture
+                    ["/bin/bash", "-s", "--", "tools", "env"],
+                    input=setup,
+                    cwd=root,
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "URL": f"http://127.0.0.1:{server.server_port}/kafka.tgz",
+                        "SHA": checksum,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return root, offsets, chunk
+
+    def test_interrupted_kafka_download_resumes_before_verified_extraction(self):
+        root, offsets, chunk = self._install()
+        self.assertEqual(offsets, [0, chunk])
+        home = root / "tools/kafka/kafka-test"
+        self.assertTrue((home / "bin/kafka-topics.sh").is_file())
+        self.assertEqual((root / "env").read_text(), f"KAFKA_HOME={home}\n")
+
+    def test_invalid_resumed_archive_is_not_extracted(self):
+        root, offsets, chunk = self._install(bad_checksum=True)
+        self.assertEqual(offsets, [0, chunk])
+        self.assertFalse((root / "tools/kafka").exists())
+        self.assertFalse((root / "env").exists())
+
+    def test_incomplete_download_stops_after_four_attempts(self):
+        root, offsets, _ = self._install(always_partial=True)
+        self.assertEqual(offsets, [0, 1, 2, 3])
+        self.assertFalse((root / "tools/kafka").exists())
+        self.assertFalse((root / "env").exists())
+
+    def test_ignored_range_restarts_the_download(self):
+        root, offsets, chunk = self._install(ranges=False)
+        self.assertEqual(offsets, [0, chunk, 0])
+        self.assertIn("KAFKA_HOME=", (root / "env").read_text())
 
 
 class ConnectorBenchmarks(unittest.TestCase):
