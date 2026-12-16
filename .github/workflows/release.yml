@@ -180,6 +180,14 @@ jobs:
           python-version: "3.13"
       - name: Prepare isolated v3 source
         run: python scripts/prepare_v3_source.py --output v3-source
+      - name: Prepare Linux v3 output and preserve symbols for vector inspection
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The runner needs to write additional wheel tags after the container exits.
+          mkdir v3-source/dist
+          sed -i 's/^strip = true$/strip = false/' v3-source/pyproject.toml
+          grep -qx 'strip = false' v3-source/pyproject.toml
       - name: Build modern v3 abi3 wheel
         if: matrix.python_tag == 'cp313'
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
