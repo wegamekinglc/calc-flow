@@ -210,10 +210,13 @@ fn extrema_fall_back_for_partial_cycles_and_missing_history() {
     for age in [false, true] {
         let mut plan = extrema_plan(true, age);
         plan.outputs[0].min_periods = 1;
-        let mut fast = (0..2)
-            .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 20)))
-            .collect::<Vec<_>>();
-        let mut generic = fast.clone();
+        // A clone of an empty deque loses its spare capacity. Give both paths
+        // independent preallocated queues so they start with equal charges.
+        let [mut fast, mut generic] = std::array::from_fn(|_| {
+            (0..2)
+                .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 20)))
+                .collect::<Vec<_>>()
+        });
         let missing = (0..80)
             .map(|i| (i != 79).then(|| f64::from(i)))
             .collect::<Float64Array>();
