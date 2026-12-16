@@ -53,6 +53,9 @@ use crate::{
 mod cumulative;
 mod decay;
 mod duration;
+mod extrema_rows;
+#[cfg(test)]
+mod extrema_rows_tests;
 mod in_place;
 mod mean;
 mod numeric_rows;
@@ -82,6 +85,7 @@ const REPEATED_UTF8_MAX_PERIOD: usize = 128;
 
 #[cfg(test)]
 thread_local! {
+    static GENERIC_ROW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXACT_ROW_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static GENERIC_F64_BUILDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSTALLATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2181,11 +2185,40 @@ fn fill_typed_rows(
 ) -> Result<()> {
     if plan.decay_pool.is_some() {
         fill_typed_rows_impl::<true>(plan, inputs, states, builders, node_id, observer)
-    } else if signed_rows::try_fill(plan, inputs, states, builders, node_id, observer)? {
+    } else if signed_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
+        || extrema_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
+    {
         Ok(())
     } else {
         fill_typed_rows_impl::<false>(plan, inputs, states, builders, node_id, observer)
     }
+}
+
+fn visit_single_rows(
+    states: &mut [Arc<TypedEntityState>],
+    ids: &[usize],
+    node: &str,
+    observer: Option<&RollingMetricsRecorder>,
+    mut update: impl FnMut(&mut TypedWindowState, usize) -> Result<()>,
+) -> Result<()> {
+    let mut entities = mean::touched_entities(states, ids, None, observer);
+    let mut processed = 0;
+    let result = ids.iter().enumerate().try_for_each(|(row, &id)| {
+        let entity = entities[id].as_deref_mut().expect("touched entity");
+        entity.transition_count = entity
+            .transition_count
+            .checked_add(1)
+            .ok_or_else(|| operator_error(node, "rolling entity transition count overflowed"))?;
+        processed += 1;
+        let [group] = entity.groups.as_mut() else {
+            return Err(internal_error("single rolling window state mismatch"));
+        };
+        update(group, row)
+    });
+    if let Some(recorder) = observer {
+        recorder.add(RollingWork::NumericRows, processed);
+    }
+    result
 }
 
 fn fill_typed_rows_impl<const HAS_DECAY: bool>(
@@ -2200,6 +2233,8 @@ fn fill_typed_rows_impl<const HAS_DECAY: bool>(
     let mut processed = 0;
     let result = (|| {
         for (row_index, &entity_id) in inputs.entity_ids.iter().enumerate() {
+            #[cfg(test)]
+            GENERIC_ROW_VISITS.set(GENERIC_ROW_VISITS.get() + 1);
             let entity = typed_entity_for_row(states, entity_id, observer);
             entity.transition_count = entity.transition_count.checked_add(1).ok_or_else(|| {
                 operator_error(node_id, "rolling entity transition count overflowed")

@@ -1,0 +1,4 @@
+local_time,active_compilers,cpu_pressure
+2026-12-16T15:42:30+08:00,0,some avg10=0.06 avg60=0.09 avg300=0.02 total=189533611
+2026-12-16T15:42:32+08:00,0,some avg10=0.05 avg60=0.08 avg300=0.02 total=189541085
+2026-12-16T15:42:34+08:00,0,some avg10=0.04 avg60=0.08 avg300=0.02 total=189548279

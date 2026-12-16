@@ -1,0 +1,12 @@
+2026-12-16T15:29:22+08:00
+4469dc94786b5ef3b37cfc5713b95ef18b03a037c42cec99d4c6a36b7e1e2b0c
+a5f0e186e5b8cd9e5857629dc06ffffa46337a3375048ef9b53e2cb38b9ce402
+preflight 2026-12-16T15:29:23+08:00 compilers 0
+preflight 2026-12-16T15:29:27+08:00 compilers 0
+preflight 2026-12-16T15:29:31+08:00 compilers 0
+preflight 2026-12-16T15:29:35+08:00 compilers 0
+preflight 2026-12-16T15:29:39+08:00 compilers 0
+variance20 4 44 4.14
+case,threads,verdict,change_pct,speedup,base_p50_ms,base_p95_ms,base_cpu_ms
+variance20,4,no-confirmed-regression,-12.393134972514863,1.1414630573600224,4.691081,5.22786655,8.502247500000001
+2026-12-16T15:29:45+08:00

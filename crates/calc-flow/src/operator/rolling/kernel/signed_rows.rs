@@ -3,10 +3,10 @@
 
 use super::{
     Arc, Array, DerivedBuilder, ExactNumericState, ExactValue, Int64Array, Int64Builder,
-    OutputStorage, Result, RollingKernelPlan, RollingMetricsRecorder, RollingWork, Statistic,
-    SumState, TypedEntityState, TypedFrame, TypedGroupInput, TypedGroupPlan, TypedOutputKind,
+    OutputStorage, Result, RollingKernelPlan, RollingMetricsRecorder, Statistic, SumState,
+    TypedEntityState, TypedFrame, TypedGroupInput, TypedGroupPlan, TypedOutputKind,
     TypedOutputPlan, TypedRowInputs, TypedWindowState, UInt64Builder, append_signed_sum,
-    exact_as_f64, internal_error, mean, operator_error,
+    exact_as_f64, internal_error, visit_single_rows,
 };
 
 struct Outputs<'a> {
@@ -156,27 +156,13 @@ pub(super) fn try_fill(
     let Some(mut outputs) = Outputs::bind(&plan.outputs, builders) else {
         return Ok(false);
     };
-    let mut entities = mean::touched_entities(states, inputs.entity_ids, None, observer);
     let value = signed_input(values);
-    let mut processed = 0;
-    let result = inputs
-        .entity_ids
-        .iter()
-        .enumerate()
-        .try_for_each(|(row, &id)| {
-            let entity = entities[id].as_deref_mut().expect("touched signed entity");
-            entity.transition_count = entity.transition_count.checked_add(1).ok_or_else(|| {
-                operator_error(node, "rolling entity transition count overflowed")
-            })?;
-            processed += 1;
-            let [TypedWindowState::Exact(state)] = entity.groups.as_mut() else {
-                return Err(internal_error("typed signed window state mismatch"));
-            };
-            state.push_signed(window, inputs.event_times.value(row), value(row), node)?;
-            outputs.append(state, node)
-        });
-    if let Some(recorder) = observer {
-        recorder.add(RollingWork::NumericRows, processed);
-    }
-    result.map(|()| true)
+    visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
+        let TypedWindowState::Exact(state) = group else {
+            return Err(internal_error("typed signed window state mismatch"));
+        };
+        state.push_signed(window, inputs.event_times.value(row), value(row), node)?;
+        outputs.append(state, node)
+    })?;
+    Ok(true)
 }

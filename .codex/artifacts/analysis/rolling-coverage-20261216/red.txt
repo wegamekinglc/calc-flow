@@ -1,0 +1,48 @@
+cargo test -p calc-flow --locked --offline --lib --features benchmark-internals -- kernel::extrema_rows_tests:: single_count_and_variance_ticks_skip_generic_readout repeated_single_window_avoids_per_row_dispatch
+running 4 tests
+test operator::rolling::kernel::extrema_rows_tests::float_extrema_match_generic_across_slices_and_ties ... FAILED
+test state::table::core::periodic::tests::repeated_single_window_avoids_per_row_dispatch ... FAILED
+test operator::rolling::kernel::extrema_rows_tests::float_extrema_skip_per_row_dispatch ... FAILED
+test operator::rolling::kernel::slab::tests::single_count_and_variance_ticks_skip_generic_readout ... FAILED
+
+failures:
+
+---- operator::rolling::kernel::extrema_rows_tests::float_extrema_match_generic_across_slices_and_ties stdout ----
+
+thread 'operator::rolling::kernel::extrema_rows_tests::float_extrema_match_generic_across_slices_and_ties' (639582) panicked at crates/calc-flow/src/operator/rolling/kernel/extrema_rows_tests.rs:128:13:
+assertion `left == right` failed
+  left: 257
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- state::table::core::periodic::tests::repeated_single_window_avoids_per_row_dispatch stdout ----
+
+thread 'state::table::core::periodic::tests::repeated_single_window_avoids_per_row_dispatch' (639585) panicked at crates/calc-flow/src/state/table/core/periodic.rs:236:9:
+assertion `left == right` failed
+  left: [201, 201]
+ right: [2, 2]
+
+---- operator::rolling::kernel::extrema_rows_tests::float_extrema_skip_per_row_dispatch stdout ----
+
+thread 'operator::rolling::kernel::extrema_rows_tests::float_extrema_skip_per_row_dispatch' (639583) panicked at crates/calc-flow/src/operator/rolling/kernel/extrema_rows_tests.rs:94:5:
+assertion `left == right` failed
+  left: [512, 512, 512, 512]
+ right: [0, 0, 0, 0]
+
+---- operator::rolling::kernel::slab::tests::single_count_and_variance_ticks_skip_generic_readout stdout ----
+
+thread 'operator::rolling::kernel::slab::tests::single_count_and_variance_ticks_skip_generic_readout' (639584) panicked at crates/calc-flow/src/operator/rolling/kernel/slab.rs:1105:9:
+assertion `left == right` failed
+  left: [7, 7]
+ right: [0, 0]
+
+
+failures:
+    operator::rolling::kernel::extrema_rows_tests::float_extrema_match_generic_across_slices_and_ties
+    operator::rolling::kernel::extrema_rows_tests::float_extrema_skip_per_row_dispatch
+    operator::rolling::kernel::slab::tests::single_count_and_variance_ticks_skip_generic_readout
+    state::table::core::periodic::tests::repeated_single_window_avoids_per_row_dispatch
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 3629 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p calc-flow --lib`

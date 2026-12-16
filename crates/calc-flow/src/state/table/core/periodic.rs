@@ -1,8 +1,8 @@
 //! Independent copies of first-touched pages for a verified repeated entity cycle.
 
 use super::{
-    Arc, Array, EntityId, Float64Array, KeyGroupId, NumericAccumulator, Result, RingPage,
-    RingValue, StateTable, Undo, internal,
+    Arc, Array, EntityId, Float64Array, KeyGroupId, NumericAccumulator, NumericHistory, Page,
+    Result, Ring, RingPage, RingValue, StateTable, Transaction, Undo, internal,
 };
 
 pub(crate) struct NumericLane {
@@ -27,6 +27,152 @@ fn numeric_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) ->
             StateTable::numeric_input_value(values, row, nan_as_value)
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SLOT_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One window per entity, borrowed once after the first tick has made
+/// every page writable. The output callback still observes input order.
+struct SingleWindow<'a> {
+    ring: &'a mut Ring,
+    accumulator: &'a mut NumericAccumulator,
+}
+
+impl<'a> SingleWindow<'a> {
+    fn borrow(transaction: &mut Transaction, slot: u32, page: &'a mut RingPage) -> Self {
+        // Every slot will be overwritten. Undo restores this snapshot
+        // before unwinding the first tick (and any earlier writes).
+        if !page
+            .slot_stamps
+            .iter()
+            .all(|&stamp| stamp == transaction.id)
+        {
+            transaction.undo.push(Undo::RingPage {
+                group: KeyGroupId(0),
+                slot,
+                value: Arc::new(page.clone()),
+            });
+            page.slot_stamps.fill(transaction.id);
+        }
+        Self {
+            ring: &mut page.ring,
+            accumulator: &mut page.numeric.as_mut().expect("numeric group")[0],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, window: usize, entering: Option<f64>) -> Result<()> {
+        #[cfg(test)]
+        SLOT_WRITES.set(SLOT_WRITES.get() + 1);
+        let leaving = self
+            .ring
+            .write_numeric(self.ring.next_write_index(), entering)
+            .evicted;
+        let history = NumericHistory {
+            ring: self.ring,
+            offset: 0,
+        };
+        self.accumulator
+            .advance_periodic(leaving, entering, window, history)
+            .map_err(|error| internal(&format!("rolling numeric arithmetic failed: {error:?}")))
+    }
+    // The first window has already filled the ring. Skip all overwritten
+    // rotations, keeping the same physical head for subsequent checkpoints.
+    fn install_tail(&mut self, values: &[f64], width: usize, entity: usize) {
+        let window = self.ring.capacity();
+        let count = values.len() / width + usize::from(entity < values.len() % width);
+        let head = self.ring.position(count % window);
+        self.ring.head = head;
+        let start = entity + (count - window) * width;
+        let (before, after) = self.ring.slots.split_at_mut(head);
+        for (slot, &value) in after
+            .iter_mut()
+            .chain(before)
+            .zip(values[start..].iter().step_by(width))
+        {
+            #[cfg(test)]
+            SLOT_WRITES.set(SLOT_WRITES.get() + 1);
+            *slot = RingValue::Float64(Some(value));
+        }
+    }
+}
+
+// Once an entire finite window is in this batch, its evictions and any
+// compensated rebuilds can read the Arrow slice directly. No intermediate
+// ring state is observable between callbacks, which see only accumulators.
+fn finish_dense_cycle(
+    windows: &mut [SingleWindow<'_>],
+    window: usize,
+    values: &[f64],
+    mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+) -> Result<()> {
+    let width = windows.len();
+    let stride = window * width;
+    for start in (stride..values.len()).step_by(width) {
+        for (row, state) in (start..values.len()).zip(windows.iter_mut()) {
+            let evicted = row - stride;
+            let history = values[evicted + width..=row]
+                .iter()
+                .step_by(width)
+                .copied()
+                .map(Some);
+            state
+                .accumulator
+                .advance_periodic(Some(values[evicted]), Some(values[row]), window, history)
+                .map_err(|error| {
+                    internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                })?;
+            emit(row, std::slice::from_ref(state.accumulator))?;
+        }
+    }
+    for (entity, state) in windows.iter_mut().enumerate() {
+        state.install_tail(values, width, entity);
+    }
+    Ok(())
+}
+
+fn dense_input(values: &Float64Array, rows: usize, window: usize, width: usize) -> Option<&[f64]> {
+    let data = &values.values()[..rows];
+    (rows / width / 2 >= window && values.null_count() == 0 && data.iter().all(|v| v.is_finite()))
+        .then_some(data)
+}
+
+pub(super) fn write_single_window(
+    transaction: &mut Transaction,
+    pages: &mut [Option<Page<RingPage>>],
+    window: usize,
+    row_count: usize,
+    values: &Float64Array,
+    nan_as_value: bool,
+    mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+) -> Result<()> {
+    let width = pages.len();
+    transaction.undo.reserve(width);
+    let mut windows = pages
+        .iter_mut()
+        .map(StateTable::borrow_numeric_page)
+        .map(|(slot, page)| SingleWindow::borrow(transaction, slot, page))
+        .collect::<Vec<_>>();
+    let value_at = numeric_input(values, nan_as_value);
+    let dense = dense_input(values, row_count, window, width);
+    let limit = if dense.is_some() {
+        width * window
+    } else {
+        row_count
+    };
+    for start in (width..limit).step_by(width) {
+        for (row, state) in (start..limit).zip(&mut windows) {
+            state.push(window, value_at(row))?;
+            emit(row, std::slice::from_ref(state.accumulator))?;
+        }
+    }
+    if let Some(data) = dense {
+        return finish_dense_cycle(&mut windows, window, data, emit);
+    }
+    Ok(())
 }
 
 impl NumericLane {
@@ -185,6 +331,9 @@ impl StateTable {
 }
 
 #[cfg(test)]
+mod rotation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{Float64Array, NumericLane, StateTable};
 
@@ -202,6 +351,53 @@ mod tests {
     }
 
     use crate::state::EntityKey;
+
+    #[test]
+    fn repeated_single_window_avoids_per_row_dispatch() {
+        use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("variance", 20);
+        table.begin().unwrap();
+        let order = [b"a", b"b"].map(|key| {
+            table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        let values = Float64Array::from_iter_values((-1..201).map(f64::from)).slice(1, 201);
+        NUMERIC_WINDOW_UPDATES.set(0);
+        NUMERIC_INPUT_READS.set(0);
+        super::SLOT_WRITES.set(0);
+        let mut seen = 0;
+        let used = table
+            .write_numeric_repeated_tick(column, &order, 201, &values, false, |row, stats| {
+                assert_eq!(row, seen);
+                assert_eq!(stats[0].valid_count, (row / 2 + 1).min(20) as u64);
+                if row >= 38 {
+                    assert_eq!(stats[0].variance(0).to_bits(), 133.0_f64.to_bits());
+                }
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(used);
+        assert_eq!(seen, 201);
+        for (offset, id) in order.into_iter().enumerate() {
+            let last = 200 - offset;
+            let expected = (0..20)
+                .rev()
+                .map(|i| Some(f64::from(u32::try_from(last - i * 2).unwrap())))
+                .collect::<Vec<_>>();
+            assert_eq!(table.f64_history(column, id).unwrap(), expected);
+        }
+        // The batch provides all outgoing values after the first window.
+        assert_eq!(super::SLOT_WRITES.get(), 2 * (19 + 20));
+        table.rollback().unwrap();
+        // Only the initial tick needs general input and multi-window dispatch.
+        assert_eq!(
+            [NUMERIC_INPUT_READS.get(), NUMERIC_WINDOW_UPDATES.get()],
+            [2; 2]
+        );
+    }
 
     #[test]
     fn finite_mean_lanes_skip_generic_updates_between_rebuilds() {
