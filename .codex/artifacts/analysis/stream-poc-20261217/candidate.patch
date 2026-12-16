@@ -1,0 +1,992 @@
+diff --git a/crates/calc-flow/src/operator/rolling/kernel.rs b/crates/calc-flow/src/operator/rolling/kernel.rs
+index a9b2de38..079efcb1 100644
+--- a/crates/calc-flow/src/operator/rolling/kernel.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel.rs
+@@ -59,6 +59,12 @@ mod extrema_rows_tests;
+ mod in_place;
+ mod mean;
+ mod numeric_rows;
++mod pair_rows;
++#[cfg(test)]
++mod pair_rows_tests;
++mod rank_rows;
++#[cfg(test)]
++mod rank_rows_tests;
+ mod signed_rows;
+ #[cfg(test)]
+ mod signed_rows_tests;
+@@ -2187,6 +2193,8 @@ fn fill_typed_rows(
+         fill_typed_rows_impl::<true>(plan, inputs, states, builders, node_id, observer)
+     } else if signed_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
+         || extrema_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
++        || pair_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
++        || rank_rows::try_fill(plan, inputs, states, builders, node_id, observer)?
+     {
+         Ok(())
+     } else {
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/extrema_rows.rs b/crates/calc-flow/src/operator/rolling/kernel/extrema_rows.rs
+index 0a2df08b..6fa1efdc 100644
+--- a/crates/calc-flow/src/operator/rolling/kernel/extrema_rows.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/extrema_rows.rs
+@@ -272,7 +272,12 @@ impl<'a> Cycle<'a> {
+     }
+ }
+
+-fn complete_cycles(ids: &[usize], width: usize, window: usize, values: &Float64Array) -> bool {
++pub(super) fn complete_cycles(
++    ids: &[usize],
++    width: usize,
++    window: usize,
++    values: &Float64Array,
++) -> bool {
+     values.len() == ids.len()
+         && values.null_count() == 0
+         && (1..=super::REPEATED_UTF8_MAX_PERIOD).contains(&width)
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/pair_rows.rs b/crates/calc-flow/src/operator/rolling/kernel/pair_rows.rs
+new file mode 100644
+index 00000000..38137ed0
+--- /dev/null
++++ b/crates/calc-flow/src/operator/rolling/kernel/pair_rows.rs
+@@ -0,0 +1,151 @@
++//! One pairwise Rows window with a single covariance or correlation readout.
++
++use super::{
++    Arc, Array, DerivedBuilder, Float64Array, OutputStorage, PairAccumulator, Result,
++    RollingKernelPlan, RollingMetricsRecorder, TypedEntityState, TypedFrame, TypedGroupInput,
++    TypedGroupPlan, TypedOutputKind, TypedRowInputs, TypedWindowState, append_pair, extrema_rows,
++    internal_error, valid_float64_pair, visit_single_rows,
++};
++
++pub(super) fn try_fill(
++    plan: &RollingKernelPlan,
++    inputs: TypedRowInputs<'_>,
++    states: &mut [Arc<TypedEntityState>],
++    builders: &mut [DerivedBuilder],
++    node: &str,
++    observer: Option<&RollingMetricsRecorder>,
++) -> Result<bool> {
++    let (
++        [
++            TypedGroupPlan::Pair {
++                frame: TypedFrame::Rows(window),
++                ..
++            },
++        ],
++        [output],
++        [TypedGroupInput::Pair(left, right)],
++        [DerivedBuilder::Float(builder, OutputStorage::Float64)],
++    ) = (
++        plan.groups.as_slice(),
++        plan.outputs.as_slice(),
++        inputs.columns,
++        builders,
++    )
++    else {
++        return Ok(false);
++    };
++    if output.group != 0
++        || !matches!(
++            output.kind,
++            TypedOutputKind::Covariance | TypedOutputKind::Correlation
++        )
++        || states.len() > inputs.entity_ids.len() / 2
++    {
++        return Ok(false);
++    }
++
++    let cycle = Cycle::prove(inputs, states, left, right, *window);
++    visit_single_rows(states, inputs.entity_ids, node, observer, |group, row| {
++        let TypedWindowState::Pair(state) = group else {
++            return Err(internal_error("typed rolling pair state mismatch"));
++        };
++        if let Some(cycle) = &cycle
++            && row >= cycle.span
++        {
++            cycle.replace(&mut state.accumulator, row)?;
++        } else {
++            state.update(
++                inputs.event_times.value(row),
++                valid_float64_pair(left, right, row),
++                node,
++            )?;
++        }
++        if state.accumulator.valid_count < output.min_periods {
++            builder.append_null();
++            Ok(())
++        } else {
++            append_pair(builder, &state.accumulator, output)
++        }
++    })?;
++    if let Some(cycle) = cycle {
++        cycle.retain_history(states, inputs.event_times.values());
++    }
++    Ok(true)
++}
++
++struct Cycle<'a> {
++    left: &'a [f64],
++    right: &'a [f64],
++    width: usize,
++    window: usize,
++    span: usize,
++}
++
++impl<'a> Cycle<'a> {
++    fn prove(
++        inputs: TypedRowInputs<'_>,
++        states: &[Arc<TypedEntityState>],
++        left: &'a Float64Array,
++        right: &'a Float64Array,
++        window: usize,
++    ) -> Option<Self> {
++        let width = states.len();
++        if window < 2
++            || !extrema_rows::complete_cycles(inputs.entity_ids, width, window, left)
++            || right.len() != left.len()
++            || right.null_count() != 0
++        {
++            return None;
++        }
++        let ticks = u64::try_from(left.len() / width).ok()?;
++        if states
++            .iter()
++            .any(|entity| entity.transition_count.checked_add(ticks).is_none())
++            || !left
++                .values()
++                .iter()
++                .chain(right.values().iter())
++                .all(|x| x.is_finite())
++        {
++            return None;
++        }
++        Some(Self {
++            left: left.values(),
++            right: right.values(),
++            width,
++            window,
++            span: width * window,
++        })
++    }
++
++    #[inline]
++    fn sample(&self, row: usize) -> (f64, f64) {
++        (self.left[row], self.right[row])
++    }
++
++    // After one full window every leaving pair is finite and still in this input.
++    #[inline]
++    fn replace(&self, accumulator: &mut PairAccumulator, row: usize) -> Result<()> {
++        let leaving = row - self.span;
++        accumulator
++            .family
++            .pair(self.sample(row), self.sample(leaving));
++        let history = (1..=self.window).map(|i| Some(self.sample(leaving + i * self.width)));
++        accumulator.finish_rows(self.window, history)
++    }
++
++    fn retain_history(&self, states: &mut [Arc<TypedEntityState>], times: &[i64]) {
++        // Keep the push-before-expire capacity charged by the ordinary queue.
++        let start = self.left.len() - self.span - self.width;
++        for (id, entity) in states.iter_mut().enumerate() {
++            let TypedWindowState::Pair(state) = &mut Arc::make_mut(entity).groups[0] else {
++                unreachable!("all pair states were visited");
++            };
++            state.samples.values.clear();
++            for row in (start + id..self.left.len()).step_by(self.width) {
++                state.samples.push(times[row], Some(self.sample(row)));
++            }
++            state.samples.values.pop_front();
++        }
++    }
++}
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/pair_rows_tests.rs b/crates/calc-flow/src/operator/rolling/kernel/pair_rows_tests.rs
+new file mode 100644
+index 00000000..8f300f2c
+--- /dev/null
++++ b/crates/calc-flow/src/operator/rolling/kernel/pair_rows_tests.rs
+@@ -0,0 +1,203 @@
++use super::{
++    Arc, ArrayRef, DerivedBuilder, Float64Array, GENERIC_ROW_VISITS, OutputStorage,
++    RollingKernelPlan, TimestampMicrosecondArray, TypedEntityState, TypedFrame, TypedGroupInput,
++    TypedGroupPlan, TypedOutputKind, TypedOutputPlan, TypedRowInputs, fill_typed_rows,
++    fill_typed_rows_impl, tests,
++};
++
++fn pair_plan(kind: TypedOutputKind) -> RollingKernelPlan {
++    tests::plan(
++        vec![TypedGroupPlan::Pair {
++            left_index: 3,
++            right_index: 4,
++            frame: TypedFrame::Rows(20),
++        }],
++        vec![TypedOutputPlan {
++            group: 0,
++            kind,
++            storage: OutputStorage::Float64,
++            min_periods: 3,
++            ddof: 1,
++        }],
++    )
++}
++
++fn run(
++    plan: &RollingKernelPlan,
++    left: Float64Array,
++    right: Float64Array,
++    ids: &[usize],
++    states: &mut [Arc<TypedEntityState>],
++    generic: bool,
++) -> super::Result<ArrayRef> {
++    let times = TimestampMicrosecondArray::from_iter_values(0..i64::try_from(ids.len()).unwrap());
++    let inputs = TypedRowInputs {
++        entity_ids: ids,
++        event_times: &times,
++        columns: &[TypedGroupInput::Pair(left, right)],
++    };
++    let mut builders = [DerivedBuilder::new(plan.outputs[0], ids.len())];
++    let fill = if generic {
++        fill_typed_rows_impl::<false>
++    } else {
++        fill_typed_rows
++    };
++    fill(plan, inputs, states, &mut builders, "pair", None)?;
++    let [builder] = builders;
++    builder.finish()
++}
++
++#[test]
++fn pair_rows_skip_generic_dispatch() {
++    let ids = (0..512).map(|i| i % 2).collect::<Vec<_>>();
++    let left = Float64Array::from_iter_values((0..512).map(f64::from));
++    let right = Float64Array::from_iter_values((0..512).map(|i| f64::from(2 * i + 1)));
++    let visits = [TypedOutputKind::Correlation, TypedOutputKind::Covariance].map(|kind| {
++        let plan = pair_plan(kind);
++        let mut states = (0..2)
++            .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 256)))
++            .collect::<Vec<_>>();
++        GENERIC_ROW_VISITS.set(0);
++        let result = run(&plan, left.clone(), right.clone(), &ids, &mut states, false).unwrap();
++        assert_eq!(result.len(), 512);
++        assert_eq!(result.null_count(), 4);
++        let values = result.as_any().downcast_ref::<Float64Array>().unwrap();
++        let expected = if kind == TypedOutputKind::Correlation {
++            1.0
++        } else {
++            8.0
++        };
++        assert!((values.value(4) - expected).abs() < 1.0e-14);
++        GENERIC_ROW_VISITS.get()
++    });
++    assert_eq!(visits, [0; 2]);
++}
++
++fn compare_batch(
++    plan: &RollingKernelPlan,
++    left: Float64Array,
++    right: Float64Array,
++    ids: &[usize],
++    fast: &mut [Arc<TypedEntityState>],
++    generic: &mut [Arc<TypedEntityState>],
++) {
++    let expected = run(plan, left.clone(), right.clone(), ids, generic, true).unwrap();
++    let actual = run(plan, left, right, ids, fast, false).unwrap();
++    assert_eq!(actual.to_data(), expected.to_data());
++    for (observed, reference) in fast.iter().zip(generic.iter()) {
++        assert_eq!(observed.transition_count, reference.transition_count);
++        assert_eq!(observed.estimated_bytes(), reference.estimated_bytes());
++        let (super::TypedWindowState::Pair(a), super::TypedWindowState::Pair(b)) =
++            (&observed.groups[0], &reference.groups[0])
++        else {
++            unreachable!()
++        };
++        assert_eq!(a.accumulator.since_rebuild, b.accumulator.since_rebuild);
++        assert_eq!(a.accumulator.n_prev, b.accumulator.n_prev);
++        assert_eq!(a.accumulator.valid_count, b.accumulator.valid_count);
++        assert_eq!(a.accumulator.finite_count, b.accumulator.finite_count);
++        assert_eq!(a.samples.len(), b.samples.len());
++        for (x, y) in a.samples.values.iter().zip(&b.samples.values) {
++            assert_eq!(x.event_time, y.event_time);
++            assert_eq!(x.value, y.value);
++        }
++    }
++}
++
++#[test]
++fn pair_rows_match_generic_across_rebuilds_missing_samples_and_slices() {
++    let dense = (0..300).map(|i| i % 3).collect::<Vec<_>>();
++    let irregular = [0, 2, 0, 1]
++        .into_iter()
++        .cycle()
++        .take(301)
++        .collect::<Vec<_>>();
++    let left = Float64Array::from_iter_values((0..601).map(|i| 1.0e12 + f64::from(i % 17) / 7.0));
++    let right = Float64Array::from_iter_values((0..601).map(|i| {
++        if (64..=145).contains(&i) {
++            -0.0
++        } else {
++            f64::from(i % 23) / 3.0
++        }
++    }));
++    let missing = (0..301)
++        .map(|i| match i % 59 {
++            1 => Some(f64::NAN),
++            2 => Some(f64::INFINITY),
++            3 => Some(f64::NEG_INFINITY),
++            4..=11 => None,
++            _ => Some(f64::from(i)),
++        })
++        .collect::<Float64Array>();
++    for kind in [TypedOutputKind::Covariance, TypedOutputKind::Correlation] {
++        for ddof in [0, 1] {
++            let mut plan = pair_plan(kind);
++            plan.outputs[0].min_periods = 1;
++            plan.outputs[0].ddof = ddof;
++            let mut fast = (0..3)
++                .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 1)))
++                .collect::<Vec<_>>();
++            let original = fast.clone();
++            let mut generic = fast.clone();
++            for start in [1, 301] {
++                compare_batch(
++                    &plan,
++                    left.slice(start, 300),
++                    right.slice(start, 300),
++                    &dense,
++                    &mut fast,
++                    &mut generic,
++                );
++            }
++            compare_batch(
++                &plan,
++                missing.clone(),
++                right.slice(0, 301),
++                &irregular,
++                &mut fast,
++                &mut generic,
++            );
++            compare_batch(
++                &plan,
++                left.slice(1, 300),
++                right.slice(1, 300),
++                &dense,
++                &mut fast,
++                &mut generic,
++            );
++            compare_batch(
++                &plan,
++                left.slice(0, 300),
++                missing.slice(1, 300),
++                &dense,
++                &mut fast,
++                &mut generic,
++            );
++            assert!(original.iter().all(|state| state.transition_count == 0));
++        }
++    }
++}
++
++#[test]
++fn pair_rows_keep_transition_overflow_errors() {
++    let plan = pair_plan(TypedOutputKind::Covariance);
++    let mut state = TypedEntityState::new(&plan.groups, 100);
++    state.transition_count = u64::MAX - 72;
++    let original = Arc::new(state);
++    let errors = [false, true].map(|generic| {
++        let values = Float64Array::from_iter_values((0..100).map(f64::from));
++        run(
++            &plan,
++            values.clone(),
++            values,
++            &[0; 100],
++            &mut [Arc::clone(&original)],
++            generic,
++        )
++        .unwrap_err()
++        .to_string()
++    });
++    assert!(errors[0].contains("rolling entity transition count overflowed"));
++    assert_eq!(errors[0], errors[1]);
++    assert_eq!(original.transition_count, u64::MAX - 72);
++}
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/rank_rows.rs b/crates/calc-flow/src/operator/rolling/kernel/rank_rows.rs
+new file mode 100644
+index 00000000..41e4aa57
+--- /dev/null
++++ b/crates/calc-flow/src/operator/rolling/kernel/rank_rows.rs
+@@ -0,0 +1,199 @@
++//! Rank the latest value in a short Rows window using a batch-local sorted slice.
++
++use super::{
++    Arc, DerivedBuilder, OutputStorage, Result, RollingKernelPlan, RollingMetricsRecorder,
++    RollingWork, ScanKind, TypedEntityState, TypedFrame, TypedGroupInput, TypedGroupPlan,
++    TypedOutputKind, TypedRowInputs, TypedScanSample, TypedScanState, TypedScanValue,
++    TypedWindowState, extrema_rows::complete_cycles, internal_error, typed_valid_count,
++};
++
++const MAX_WINDOW: usize = 64;
++
++pub(super) fn try_fill(
++    plan: &RollingKernelPlan,
++    inputs: TypedRowInputs<'_>,
++    states: &mut [Arc<TypedEntityState>],
++    builders: &mut [DerivedBuilder],
++    _node: &str,
++    observer: Option<&RollingMetricsRecorder>,
++) -> Result<bool> {
++    let (
++        [
++            TypedGroupPlan::Scan {
++                kind,
++                window,
++                storage: OutputStorage::Float64,
++                ..
++            },
++        ],
++        [output],
++        [TypedGroupInput::Single(values)],
++        [builder],
++    ) = (
++        plan.groups.as_slice(),
++        plan.outputs.as_slice(),
++        inputs.columns,
++        builders,
++    )
++    else {
++        return Ok(false);
++    };
++    let width = states.len();
++    if !matches!(kind, ScanKind::Rank | ScanKind::Quantile)
++        || output.kind != TypedOutputKind::Scan(*kind)
++        || output.group != 0
++        || output.min_periods > 1
++        || !(2..=MAX_WINDOW).contains(window)
++        || !complete_cycles(inputs.entity_ids, width, *window, values)
++    {
++        return Ok(false);
++    }
++    let ticks = u64::try_from(values.len() / width).expect("array length fits u64");
++    if !states
++        .iter()
++        .all(|entity| ready(entity, *kind, *window, ticks))
++        || values.values().iter().any(|x| x.is_nan())
++    {
++        return Ok(false);
++    }
++    let cycle = Cycle {
++        window: *window,
++        width,
++        ticks,
++        values: values.values(),
++        times: inputs.event_times.values(),
++    };
++    match (kind, builder) {
++        (ScanKind::Rank, DerivedBuilder::Count(builder)) => {
++            let start = builder.values_slice().len();
++            builder.append_value_n(0, values.len());
++            let out = &mut builder.values_slice_mut()[start..];
++            cycle.fill(states, observer, |row, rank, _| out[row] = u64::from(rank))?;
++        }
++        (ScanKind::Quantile, DerivedBuilder::Float(builder, OutputStorage::Float64)) => {
++            let start = builder.values_slice().len();
++            // Only the first tick of a cold entity can have no denominator.
++            for entity in states.iter() {
++                builder.append_option((typed_valid_count(&entity.groups[0]) != 0).then_some(0.0));
++            }
++            builder.append_value_n(0.0, values.len() - width);
++            let out = &mut builder.values_slice_mut()[start..];
++            cycle.fill(states, observer, |row, rank, count| {
++                if count > 1 {
++                    out[row] = f64::from(rank) / f64::from(count - 1);
++                }
++            })?;
++        }
++        _ => return Ok(false),
++    }
++    Ok(true)
++}
++
++fn ready(entity: &TypedEntityState, kind: ScanKind, window: usize, ticks: u64) -> bool {
++    let [TypedWindowState::Scan(state)] = &*entity.groups else {
++        return false;
++    };
++    state.kind == kind
++        && matches!(state.frame, TypedFrame::Rows(n) if n == window)
++        && entity.transition_count.checked_add(ticks).is_some()
++        && state.next_ordinal.checked_add(ticks).is_some()
++        && state.recent.len() <= window
++        && usize::try_from(state.valid_count) == Ok(state.recent.len())
++        && state
++            .recent
++            .iter()
++            .all(|sample| matches!(sample.value,Some(TypedScanValue::Float(v)) if !v.is_nan()))
++}
++
++struct Cycle<'a> {
++    width: usize,
++    window: usize,
++    ticks: u64,
++    values: &'a [f64],
++    times: &'a [i64],
++}
++
++impl Cycle<'_> {
++    fn fill(
++        &self,
++        states: &mut [Arc<TypedEntityState>],
++        observer: Option<&RollingMetricsRecorder>,
++        mut put: impl FnMut(usize, u32, u32),
++    ) -> Result<()> {
++        let mut copied = 0;
++        for (id, entity) in states.iter_mut().enumerate() {
++            copied += usize::from(Arc::strong_count(entity) > 1);
++            let entity = Arc::make_mut(entity);
++            entity.transition_count += self.ticks;
++            let TypedWindowState::Scan(state) = &mut entity.groups[0] else {
++                return Err(internal_error("typed rolling rank state mismatch"));
++            };
++            self.column(id, state, &mut put);
++        }
++        if let Some(recorder) = observer {
++            recorder.add(RollingWork::CopiedEntities, copied);
++            recorder.add(RollingWork::NumericRows, self.values.len());
++        }
++        Ok(())
++    }
++
++    fn column(&self, id: usize, state: &mut TypedScanState, put: &mut impl FnMut(usize, u32, u32)) {
++        let mut sorted = [0.0; MAX_WINDOW];
++        let mut count = state.recent.len();
++        for (slot, sample) in sorted.iter_mut().zip(&state.recent) {
++            *slot = sample_value(sample);
++        }
++        sorted[..count].sort_unstable_by(f64::total_cmp);
++        let mut leaving = state
++            .recent
++            .iter()
++            .map(sample_value)
++            .chain(self.values[id..].iter().step_by(self.width).copied());
++        let mut rank = 0;
++        for row in (id..self.values.len()).step_by(self.width) {
++            let old = (count == self.window).then(|| leaving.next().expect("full rank window"));
++            rank = insert(&mut sorted, count, old, self.values[row]);
++            count = (count + 1).min(self.window);
++            put(row, rank, u32::try_from(count).expect("short rank window"));
++        }
++        let size = u32::try_from(self.window).expect("short rank window");
++        state.latest_count = Some(u64::from(rank));
++        state.latest_float = Some(f64::from(rank) / f64::from(size - 1));
++        state.valid_count = u64::from(size);
++        state.next_ordinal += self.ticks;
++        // Rebuild the retained suffix with the same push-before-expire capacity.
++        state.recent.clear();
++        let first = self.values.len() - (self.window + 1) * self.width + id;
++        let ordinals = state.next_ordinal - (state.valid_count + 1)..state.next_ordinal;
++        for (ordinal, row) in ordinals.zip((first..self.values.len()).step_by(self.width)) {
++            state.recent.push_back(TypedScanSample {
++                ordinal,
++                event_time: self.times[row],
++                value: Some(TypedScanValue::Float(self.values[row])),
++            });
++        }
++        state.recent.pop_front();
++    }
++}
++
++fn sample_value(sample: &TypedScanSample) -> f64 {
++    let Some(TypedScanValue::Float(value)) = sample.value else {
++        unreachable!("rank window was checked before the first write");
++    };
++    value
++}
++
++// Strict lower bounds tie equal values, including positive and negative zero.
++fn insert(sorted: &mut [f64; MAX_WINDOW], count: usize, old: Option<f64>, value: f64) -> u32 {
++    let active = &sorted[..count];
++    let removed = old.map_or(count, |old| active.partition_point(|&x| x < old));
++    let mut rank = active.partition_point(|&x| x < value);
++    if removed < rank {
++        sorted.copy_within(removed + 1..rank, removed);
++        rank -= 1;
++    } else {
++        sorted.copy_within(rank..removed, rank + 1);
++    }
++    sorted[rank] = value;
++    u32::try_from(rank).expect("short rank window")
++}
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/rank_rows_tests.rs b/crates/calc-flow/src/operator/rolling/kernel/rank_rows_tests.rs
+new file mode 100644
+index 00000000..5493f6f1
+--- /dev/null
++++ b/crates/calc-flow/src/operator/rolling/kernel/rank_rows_tests.rs
+@@ -0,0 +1,155 @@
++use super::{
++    Arc, ArrayRef, DerivedBuilder, Float64Array, GENERIC_ROW_VISITS, OutputStorage,
++    RollingKernelPlan, ScanKind, TimestampMicrosecondArray, TypedEntityState, TypedGroupInput,
++    TypedGroupPlan, TypedOutputKind, TypedOutputPlan, TypedRowInputs, fill_typed_rows,
++    fill_typed_rows_impl, tests,
++};
++
++fn rank_plan(kind: ScanKind) -> RollingKernelPlan {
++    tests::plan(
++        vec![TypedGroupPlan::Scan {
++            input_index: 3,
++            kind,
++            window: 20,
++            storage: OutputStorage::Float64,
++        }],
++        vec![TypedOutputPlan {
++            group: 0,
++            kind: TypedOutputKind::Scan(kind),
++            storage: if kind == ScanKind::Rank {
++                OutputStorage::Count
++            } else {
++                OutputStorage::Float64
++            },
++            min_periods: 1,
++            ddof: 0,
++        }],
++    )
++}
++
++fn run(
++    plan: &RollingKernelPlan,
++    values: Float64Array,
++    ids: &[usize],
++    states: &mut [Arc<TypedEntityState>],
++    generic: bool,
++) -> super::Result<ArrayRef> {
++    let times = TimestampMicrosecondArray::from_iter_values(0..i64::try_from(ids.len()).unwrap());
++    let inputs = TypedRowInputs {
++        entity_ids: ids,
++        event_times: &times,
++        columns: &[TypedGroupInput::Single(values)],
++    };
++    let mut builders = [DerivedBuilder::new(plan.outputs[0], ids.len())];
++    let fill = if generic {
++        fill_typed_rows_impl::<false>
++    } else {
++        fill_typed_rows
++    };
++    fill(plan, inputs, states, &mut builders, "rank", None)?;
++    let [builder] = builders;
++    builder.finish()
++}
++
++#[test]
++fn rank_and_quantile_reuse_sorted_windows_across_ticks() {
++    let ids = (0..400).map(|i| i % 4).collect::<Vec<_>>();
++    let values = Float64Array::from_iter_values((0..801).map(|i| match i % 37 {
++        0 | 1 => f64::NEG_INFINITY,
++        3 => f64::INFINITY,
++        4..=12 => -0.0,
++        13..=19 => 0.0,
++        _ => f64::from(i % 17) - 8.0,
++    }));
++    let visits = [ScanKind::Rank, ScanKind::Quantile].map(|kind| {
++        let plan = rank_plan(kind);
++        let states = || {
++            (0..4)
++                .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 1)))
++                .collect::<Vec<_>>()
++        };
++        let mut generic = states();
++        let mut fast = states();
++        let mut total = 0;
++        for offset in [1, 401] {
++            let input = values.slice(offset, ids.len());
++            let expected = run(&plan, input.clone(), &ids, &mut generic, true).unwrap();
++            GENERIC_ROW_VISITS.set(0);
++            let actual = run(&plan, input, &ids, &mut fast, false).unwrap();
++            total += GENERIC_ROW_VISITS.get();
++            assert_eq!(actual.to_data(), expected.to_data());
++            for (current, reference) in fast.iter().zip(&generic) {
++                assert_eq!(current.transition_count, reference.transition_count);
++                assert_eq!(current.estimated_bytes(), reference.estimated_bytes());
++                assert_eq!(
++                    format!("{:?}", current.groups),
++                    format!("{:?}", reference.groups)
++                );
++            }
++        }
++        total
++    });
++    assert_eq!(visits, [0, 0]);
++}
++#[test]
++fn rank_cycles_match_generic_after_missing_and_uneven_history() {
++    let ids = (0..80).map(|i| i % 2).collect::<Vec<_>>();
++    let dense = Float64Array::from_iter_values((0..80).map(f64::from));
++    for kind in [ScanKind::Rank, ScanKind::Quantile] {
++        let plan = rank_plan(kind);
++        let mut fast = (0..2)
++            .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 20)))
++            .collect::<Vec<_>>();
++        let mut generic = fast.clone();
++        let frozen = fast.clone();
++        let gaps = (0..80)
++            .map(|row| match row {
++                78 => None,
++                79 => Some(f64::NAN),
++                _ => Some(f64::from(row % 5)),
++            })
++            .collect::<Float64Array>();
++        for (input, visits) in [
++            (dense.slice(0, 1), 1),
++            (dense.clone(), 0),
++            (gaps, 80),
++            (dense.clone(), 80),
++            (dense.clone(), 0),
++            (dense.slice(0, 79), 79),
++        ] {
++            let ids = &ids[..input.len()];
++            let expected = run(&plan, input.clone(), ids, &mut generic, true).unwrap();
++            GENERIC_ROW_VISITS.set(0);
++            let actual = run(&plan, input, ids, &mut fast, false).unwrap();
++            assert_eq!(actual.to_data(), expected.to_data());
++            assert_eq!(GENERIC_ROW_VISITS.get(), visits);
++            for (current, reference) in fast.iter().zip(&generic) {
++                assert_eq!(current.estimated_bytes(), reference.estimated_bytes());
++                assert_eq!(current.transition_count, reference.transition_count);
++            }
++        }
++        assert!(frozen.iter().all(|state| state.transition_count == 0));
++    }
++}
++
++#[test]
++fn rank_preserves_first_error_in_row_order() {
++    let ids = (0..80).map(|row| row % 2).collect::<Vec<_>>();
++    let plan = rank_plan(ScanKind::Rank);
++    let mut first = TypedEntityState::new(&plan.groups, 20);
++    let mut second = first.clone();
++    let super::TypedWindowState::Scan(state) = &mut first.groups[0] else {
++        unreachable!()
++    };
++    state.next_ordinal = u64::MAX - 1;
++    second.transition_count = u64::MAX;
++    let mut states = [Arc::new(first), Arc::new(second)];
++    let values = Float64Array::from_iter_values((0..80).map(f64::from));
++    let error = run(&plan, values, &ids, &mut states, false).unwrap_err();
++    assert!(
++        error
++            .to_string()
++            .contains("rolling entity transition count overflowed")
++    );
++    assert_eq!(states[0].transition_count, 1);
++}
+diff --git a/crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs b/crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs
+index e78c3fd9..3dcb89f5 100644
+--- a/crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs
++++ b/crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs
+@@ -170,11 +170,9 @@ impl Schedule<'_> {
+                 work,
+             })
+             .collect::<Vec<_>>();
+-        let buffers = plan
+-            .outputs
+-            .iter()
+-            .map(|_| Vec::with_capacity(values.len()))
+-            .collect::<Vec<_>>();
++        // Keep the one-output allocation timing. For multiple outputs,
++        // materialize only one final buffer alongside the remaining lanes.
++        let mut single = (plan.outputs.len() == 1).then(|| Vec::with_capacity(values.len()));
+         let mut exits = run_ordered_morsels(
+             self.owner,
+             requests,
+@@ -190,10 +188,15 @@ impl Schedule<'_> {
+             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
+         let results = results.as_mut_slice();
+         let stride = resolved.len() / self.lanes;
+-        let outputs = buffers
+-            .into_iter()
++        let outputs = first
++            .iter()
+             .enumerate()
+-            .map(|(index, values)| interleave(&first[index], results, index, stride, values))
++            .map(|(index, column)| {
++                let buffer = single
++                    .take()
++                    .unwrap_or_else(|| Vec::with_capacity(values.len()));
++                interleave(column, results, index, stride, buffer)
++            })
+             .collect();
+         for lane in results {
+             lane.work.install(table);
+@@ -262,6 +265,17 @@ fn evaluate_numeric(
+             Ok(())
+         });
+     }
++    if let [column] = columns
++        && let TypedOutputKind::Statistic(super::Statistic::Variance) = column.plan.kind
++        && column.plan.group == 0
++        && work.single_numeric_window()
++    {
++        let minimum = column.plan.min_periods;
++        let ddof = column.plan.ddof;
++        return work.evaluate_variance(visit, |state| {
++            column.append((state.valid_count >= minimum).then(|| state.variance(ddof)));
++        });
++    }
+     work.evaluate(visit, |stats| append_numeric(columns, stats))
+ }
+
+@@ -302,7 +316,14 @@ fn columns(plan: &RollingKernelPlan, rows: usize) -> Vec<Column> {
+         .collect()
+ }
+
++#[cfg(test)]
++thread_local! {
++    static GENERIC_READOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
+ fn append_numeric(columns: &mut [Column], stats: &[NumericAccumulator]) -> Result<()> {
++    #[cfg(test)]
++    GENERIC_READOUTS.set(GENERIC_READOUTS.get() + 1);
+     for column in columns {
+         let accumulator = &stats[column.plan.group];
+         let value = if accumulator.valid_count < column.plan.min_periods {
+@@ -335,7 +356,7 @@ fn lane_mask_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
+
+ fn interleave(
+     first: &Column,
+-    results: &[Lane],
++    results: &mut [Lane],
+     index: usize,
+     stride: usize,
+     mut values: Vec<f64>,
+@@ -359,6 +380,10 @@ fn interleave(
+             }
+         }
+     }
++    // Later columns and the pending state install need no copied values.
++    for lane in results {
++        lane.columns[index].values = Vec::new();
++    }
+     let nulls = validity.map(|mut mask| {
+         mask.append_n(values.len() - mask.len(), true);
+         NullBuffer::new(mask.finish())
+@@ -423,4 +448,85 @@ mod tests {
+         assert_eq!(output_bytes(width, rows, lanes), None);
+         assert_eq!(output_bytes(usize::MAX, width, lanes), None);
+     }
++    fn sample_lanes() -> (StateTable, Vec<Column>, Vec<Lane>) {
++        let mut table = StateTable::with_checkpointing(true);
++        table.add_numeric_rows_column("x", 2);
++        table.begin().unwrap();
++        let order = [b"a", b"b", b"c", b"d"].map(|key| {
++            table
++                .resolve_or_append(crate::state::EntityKey::new(key.to_vec()))
++                .unwrap()
++        });
++        let plan = [
++            super::super::Statistic::Variance,
++            super::super::Statistic::Mean,
++        ]
++        .map(|stat| TypedOutputPlan {
++            group: 0,
++            kind: TypedOutputKind::Statistic(stat),
++            storage: OutputStorage::Float64,
++            min_periods: 2,
++            ddof: 0,
++        });
++        let make = |rows: usize| {
++            plan.map(|p| Column::new(p, rows))
++                .into_iter()
++                .collect::<Vec<_>>()
++        };
++        let mut first = make(order.len());
++        let data = Float64Array::from_iter_values((0..32).map(f64::from));
++        let lanes = table
++            .split_numeric_cycle(&order, &data, false, 2, |stats| {
++                append_numeric(&mut first, stats)
++            })
++            .unwrap()
++            .into_iter()
++            .map(|work| Lane {
++                columns: make(work.row_count()),
++                work,
++            })
++            .collect();
++        (table, first, lanes)
++    }
++
++    #[test]
++    fn parallel_variance_binds_readout_once() {
++        let (mut table, _, mut lanes) = sample_lanes();
++        GENERIC_READOUTS.set(0);
++        for lane in &mut lanes {
++            evaluate_numeric(&mut lane.work, |_| Ok(()), &mut lane.columns[..1]).unwrap();
++            assert_eq!(lane.columns[0].values, vec![4.0; 14]);
++        }
++        table.rollback().unwrap();
++        assert_eq!(GENERIC_READOUTS.get(), 0);
++    }
++
++    #[test]
++    fn parallel_outputs_release_copied_columns() {
++        use datafusion::arrow::array::Array;
++        let (mut table, first, mut lanes) = sample_lanes();
++        for lane in &mut lanes {
++            evaluate_numeric(&mut lane.work, |_| Ok(()), &mut lane.columns).unwrap();
++        }
++        for (index, column) in first.iter().enumerate() {
++            let array = interleave(column, &mut lanes, index, 2, Vec::with_capacity(32));
++            let values = array.as_any().downcast_ref::<Float64Array>().unwrap();
++            assert_eq!(values.len(), 32);
++            assert_eq!(values.null_count(), 4);
++            for row in 4..32 {
++                let expected = if index == 0 {
++                    4.0
++                } else {
++                    f64::from(u32::try_from(row).unwrap()) - 2.0
++                };
++                assert_eq!(values.value(row).to_bits(), expected.to_bits());
++            }
++            assert!(
++                lanes
++                    .iter()
++                    .all(|lane| lane.columns[index].values.capacity() == 0)
++            );
++        }
++        table.rollback().unwrap();
++    }
+ }
+diff --git a/crates/calc-flow/src/state/table/core/periodic.rs b/crates/calc-flow/src/state/table/core/periodic.rs
+index fd452fef..68f2e75c 100644
+--- a/crates/calc-flow/src/state/table/core/periodic.rs
++++ b/crates/calc-flow/src/state/table/core/periodic.rs
+@@ -196,6 +196,34 @@ impl NumericLane {
+         (self.values.len() / self.width - 1) * self.pages.len()
+     }
+
++    pub(crate) fn single_numeric_window(&self) -> bool {
++        self.windows.as_ref() == [self.max_window]
++    }
++
++    // The first tick has already detached each private ring page. One
++    // accumulator per page can use the same scalar transition as serial Rows.
++    pub(crate) fn evaluate_variance(
++        &mut self,
++        mut visit: impl FnMut(usize) -> Result<()>,
++        mut emit: impl FnMut(&NumericAccumulator),
++    ) -> Result<()> {
++        debug_assert!(self.single_numeric_window());
++        let value_at = numeric_input(&self.values, self.nan_as_value);
++        for tick in (self.width..self.values.len()).step_by(self.width) {
++            for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
++                let row = tick + self.start + offset;
++                visit(row)?;
++                let mut state = SingleWindow {
++                    ring: &mut page.ring,
++                    accumulator: &mut page.numeric.as_mut().expect("numeric group")[0],
++                };
++                state.push(self.max_window, value_at(row))?;
++                emit(state.accumulator);
++            }
++        }
++        Ok(())
++    }
++
+     pub(crate) fn evaluate(
+         &mut self,
+         mut visit: impl FnMut(usize) -> Result<()>,

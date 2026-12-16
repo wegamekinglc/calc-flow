@@ -1,0 +1,64 @@
+Baseline with dispatch instrumentation
+running 4 tests
+test operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch ... FAILED
+test operator::rolling::kernel::slab::periodic::tests::parallel_variance_binds_readout_once ... FAILED
+test operator::rolling::kernel::slab::periodic::tests::parallel_outputs_release_copied_columns ... FAILED
+test operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks ... FAILED
+
+failures:
+
+---- operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch stdout ----
+
+thread 'operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch' (980347) panicked at crates/calc-flow/src/operator/rolling/kernel/pair_rows_tests.rs:73:5:
+assertion `left == right` failed
+  left: [512, 512]
+ right: [0, 0]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- operator::rolling::kernel::slab::periodic::tests::parallel_variance_binds_readout_once stdout ----
+
+thread 'operator::rolling::kernel::slab::periodic::tests::parallel_variance_binds_readout_once' (980350) panicked at crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs:483:9:
+assertion `left == right` failed
+  left: 28
+ right: 0
+
+---- operator::rolling::kernel::slab::periodic::tests::parallel_outputs_release_copied_columns stdout ----
+
+thread 'operator::rolling::kernel::slab::periodic::tests::parallel_outputs_release_copied_columns' (980349) panicked at crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs:502:13:
+assertion failed: lanes.iter().all(|lane| lane.columns[index].values.capacity() == 0)
+
+---- operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks stdout ----
+
+thread 'operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks' (980348) panicked at crates/calc-flow/src/operator/rolling/kernel/rank_rows_tests.rs:81:17:
+assertion `left == right` failed
+  left: 1272
+ right: 1248
+
+
+failures:
+    operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch
+    operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks
+    operator::rolling::kernel::slab::periodic::tests::parallel_outputs_release_copied_columns
+    operator::rolling::kernel::slab::periodic::tests::parallel_variance_binds_readout_once
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 3641 filtered out; finished in 0.00s
+
+Rank and quantile after matching starting queue capacities
+running 1 test
+test operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks ... FAILED
+
+failures:
+
+---- operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks stdout ----
+
+thread 'operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks' (984481) panicked at crates/calc-flow/src/operator/rolling/kernel/rank_rows_tests.rs:92:5:
+assertion `left == right` failed
+  left: [800, 800]
+ right: [0, 0]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3646 filtered out; finished in 0.00s

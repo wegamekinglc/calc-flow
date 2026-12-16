@@ -1,0 +1,7 @@
+Stock installer with repeated interruptions (expected failure)
+resume offsets [0, 0, 0, 0] published False
+Candidate (resume, ignored range, invalid SHA, intact download)
+resume offsets [0, 4096, 8192] published True
+ignore offsets [0, 4096, 0] published True
+checksum offsets [0] published False
+ordinary offsets [0] published True

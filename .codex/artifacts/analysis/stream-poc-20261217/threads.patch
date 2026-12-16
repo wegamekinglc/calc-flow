@@ -1,0 +1,52 @@
+--- a/measure.py
++++ b/measure.py
+@@ -66,6 +66,8 @@
+         blocked_us=sum(e["blocked_duration_micros"] for e in status["edges"].values()),
+         rolling_lanes=numeric.get("numeric_lanes_started", 0),
+         parallel_rows=numeric.get("numeric_parallel_rows", 0),
++        numeric_ns=numeric["numeric_update_duration_ns"],
++        arrow_ns=numeric["arrow_output_duration_ns"],
+     )
+
+
+@@ -77,7 +79,7 @@
+     lib = Path(os.environ[arm.upper() + "_SITE"]) / "calc_flow/_native.so"
+     if Path(native.__file__).resolve() != lib.resolve():
+         raise ValueError("wrong installation")
+-    cpus = [20, 22] if threads == 2 else [20, 22, 24, 26]
++    cpus = [20, 22, 24, 26][:threads]
+     if sorted(os.sched_getaffinity(0)) != cpus:
+         raise ValueError("worker CPU affinity differs from plan")
+     if (
+@@ -92,7 +94,7 @@
+     async def timed(bindings, **kwargs):
+         result = await ready(bindings, phase_clock=PhaseClock, **kwargs)
+         cpu = result[2]["cpu_evidence"]
+-        validate_cpu_evidence(cpu, threads=threads, budget=float(threads))
++        validate_cpu_evidence(cpu, threads=threads, budget=float(max(2, threads)))
+         status = bindings.job.status()
+         if len(status["rolling_metrics"]) != 1:
+             raise ValueError("expected one Rolling state owner")
+@@ -157,8 +159,9 @@
+                     + os.environ["PYTHONPATH"],
+                 )
+                 command = [sys.executable, "-P", __file__, arm, name, str(threads)]
+-                if threads == 2:
+-                    command = ["taskset", "-c", "20,22", *command]
++                if threads < 4:
++                    affinity = "20" if threads == 1 else "20,22"
++                    command = ["taskset", "-c", affinity, *command]
+                 proc = subprocess.Popen(
+                     command,
+                     env=env,
+--- a/summarize.py
++++ b/summarize.py
+@@ -65,7 +65,7 @@
+     actual = [
+         (int(v["round"]), int(v["pair"]), int(v["position"]), v["arm"]) for v in data
+     ]
+-    budget = CASES[data[0]["case"]][0]
++    budget = max(2, CASES[data[0]["case"]][0])
+     expected = []
+     for rnd in range(ROUNDS):
+         for i in range(SAMPLES + 1):

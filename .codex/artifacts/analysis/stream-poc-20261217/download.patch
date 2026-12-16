@@ -1,0 +1,35 @@
+--- a/benchmarks/connectors/install-scheduled-tools.sh
++++ b/benchmarks/connectors/install-scheduled-tools.sh
+@@ -5,10 +5,31 @@
+ env_file=$2
+ mkdir -p "$tools"
+
++download_archive() {
++    local url=$1 archive=$2 attempt status
++    : > "$archive"
++    for attempt in 1 2 3 4; do
++        if curl --fail --silent --show-error --location --continue-at - --max-time 300 \
++            "$url" -o "$archive"; then
++            return 0
++        else
++            status=$?
++        fi
++        # A server without range support needs a full request next time.
++        if [[ $status == 33 ]]; then
++            : > "$archive"
++        fi
++        if [[ $attempt -lt 4 ]]; then
++            sleep "$attempt"
++        fi
++    done
++    return 1
++}
++
+ install_archive() {
+     local name=$1 url=$2 sha=$3 variable=$4 relative=$5
+     local archive="$tools/$name.tgz" destination="$tools/$name"
+-    if ! curl --fail --silent --show-error --location --retry 3 --max-time 300         "$url" -o "$archive" ||
++    if ! download_archive "$url" "$archive" ||
+         ! printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status ||
+         ! mkdir -p "$destination" ||
+         ! tar -xzf "$archive" -C "$destination" ||
