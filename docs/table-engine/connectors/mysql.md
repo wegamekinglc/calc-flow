@@ -86,19 +86,30 @@ project = {
     "graph": {
         "name": "batch-orders",
         "nodes": [
-            {"id": "orders", "operator": {"kind": "expression", "select": ["id", "price"]}}
+            {
+                "id": "orders",
+                "operator": {"kind": "expression", "select": ["id", "price"]},
+            }
         ],
     },
-    "sources": [{
-        "binding": "input",
-        "connector": {"provider": "calc-flow-connectors", "name": "mysql", "version": "1.0.0"},
-        "options": {"table": "calc_flow_example_orders", "tls": False},
-        "secrets": {"url": {"resolver": "environment", "key": "CALC_FLOW_MYSQL_URL"}},
-        "schema": [
-            {"name": "id", "data_type": "int64", "nullable": False},
-            {"name": "price", "data_type": "float64", "nullable": False},
-        ],
-    }],
+    "sources": [
+        {
+            "binding": "input",
+            "connector": {
+                "provider": "calc-flow-connectors",
+                "name": "mysql",
+                "version": "1.0.0",
+            },
+            "options": {"table": "calc_flow_example_orders", "tls": False},
+            "secrets": {
+                "url": {"resolver": "environment", "key": "CALC_FLOW_MYSQL_URL"}
+            },
+            "schema": [
+                {"name": "id", "data_type": "int64", "nullable": False},
+                {"name": "price", "data_type": "float64", "nullable": False},
+            ],
+        }
+    ],
 }
 plan = cf.Runtime().compile_batch_connector_project(json.dumps(project))
 orders = plan.collect()["output"]
