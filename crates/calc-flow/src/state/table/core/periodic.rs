@@ -17,10 +17,7 @@ pub(crate) struct NumericLane {
 }
 
 // Keep the validity check outside the row loop on dense Arrow slices.
-pub(super) fn numeric_input(
-    values: &Float64Array,
-    nan_as_value: bool,
-) -> impl Fn(usize) -> Option<f64> + '_ {
+fn numeric_input(values: &Float64Array, nan_as_value: bool) -> impl Fn(usize) -> Option<f64> + '_ {
     let dense = (values.null_count() == 0).then(|| values.values());
     move |row| {
         if let Some(data) = dense {
@@ -82,6 +79,59 @@ impl<'a> SingleWindow<'a> {
             .advance_periodic(leaving, entering, window, history)
             .map_err(|error| internal(&format!("rolling numeric arithmetic failed: {error:?}")))
     }
+    // The first window has already filled the ring. Skip all overwritten
+    // rotations, keeping the same physical head for subsequent checkpoints.
+    fn install_tail(&mut self, values: &[f64], width: usize, entity: usize) {
+        let window = self.ring.capacity();
+        let count = values.len() / width + usize::from(entity < values.len() % width);
+        let head = self.ring.position(count % window);
+        self.ring.head = head;
+        let start = entity + (count - window) * width;
+        let (before, after) = self.ring.slots.split_at_mut(head);
+        for (slot, &value) in after
+            .iter_mut()
+            .chain(before)
+            .zip(values[start..].iter().step_by(width))
+        {
+            #[cfg(test)]
+            SLOT_WRITES.set(SLOT_WRITES.get() + 1);
+            *slot = RingValue::Float64(Some(value));
+        }
+    }
+}
+
+// Once an entire finite window is in this batch, its evictions and any
+// compensated rebuilds can read the Arrow slice directly. No intermediate
+// ring state is observable between callbacks, which see only accumulators.
+fn finish_dense_cycle(
+    windows: &mut [SingleWindow<'_>],
+    window: usize,
+    values: &[f64],
+    mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+) -> Result<()> {
+    let width = windows.len();
+    let stride = window * width;
+    for start in (stride..values.len()).step_by(width) {
+        for (row, state) in (start..values.len()).zip(windows.iter_mut()) {
+            let evicted = row - stride;
+            let history = values[evicted + width..=row]
+                .iter()
+                .step_by(width)
+                .copied()
+                .map(Some);
+            state
+                .accumulator
+                .advance_periodic(Some(values[evicted]), Some(values[row]), window, history)
+                .map_err(|error| {
+                    internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                })?;
+            emit(row, std::slice::from_ref(state.accumulator))?;
+        }
+    }
+    for (entity, state) in windows.iter_mut().enumerate() {
+        state.install_tail(values, width, entity);
+    }
+    Ok(())
 }
 
 pub(super) fn write_single_window(
@@ -89,7 +139,8 @@ pub(super) fn write_single_window(
     pages: &mut [Option<Page<RingPage>>],
     window: usize,
     row_count: usize,
-    value_at: impl Fn(usize) -> Option<f64>,
+    values: &Float64Array,
+    nan_as_value: bool,
     mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
 ) -> Result<()> {
     let width = pages.len();
@@ -99,11 +150,20 @@ pub(super) fn write_single_window(
         .map(StateTable::borrow_numeric_page)
         .map(|(slot, page)| SingleWindow::borrow(transaction, slot, page))
         .collect::<Vec<_>>();
-    for start in (width..row_count).step_by(width) {
-        for (row, state) in (start..row_count).zip(&mut windows) {
+    let value_at = numeric_input(values, nan_as_value);
+    let data = &values.values()[..row_count];
+    let dense = row_count / width / 2 >= window
+        && values.null_count() == 0
+        && data.iter().all(|v| v.is_finite());
+    let limit = if dense { width * window } else { row_count };
+    for start in (width..limit).step_by(width) {
+        for (row, state) in (start..limit).zip(&mut windows) {
             state.push(window, value_at(row))?;
             emit(row, std::slice::from_ref(state.accumulator))?;
         }
+    }
+    if dense {
+        return finish_dense_cycle(&mut windows, window, data, emit);
     }
     Ok(())
 }
@@ -316,7 +376,10 @@ mod tests {
         assert_eq!(seen, 201);
         for (offset, id) in order.into_iter().enumerate() {
             let last = 200 - offset;
-            let expected = (0..20).rev().map(|i| Some(f64::from(u32::try_from(last - i * 2).unwrap()))).collect::<Vec<_>>();
+            let expected = (0..20)
+                .rev()
+                .map(|i| Some(f64::from(u32::try_from(last - i * 2).unwrap())))
+                .collect::<Vec<_>>();
             assert_eq!(table.f64_history(column, id).unwrap(), expected);
         }
         // The batch provides all outgoing values after the first window.

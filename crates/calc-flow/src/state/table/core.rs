@@ -2237,7 +2237,8 @@ impl StateTable {
                 &mut pages[start..start + order.len()],
                 max_window,
                 row_count,
-                periodic::numeric_input(values, nan_as_value),
+                values,
+                nan_as_value,
                 emit,
             );
         }

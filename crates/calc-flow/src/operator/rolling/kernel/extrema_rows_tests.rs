@@ -201,3 +201,66 @@ fn dense_extrema_process_a_complete_column_per_entity() {
         });
     assert_eq!(visits, [0; 4]);
 }
+
+#[test]
+fn extrema_fall_back_for_partial_cycles_and_missing_history() {
+    use super::extrema_rows::ROW_VISITS;
+    let ids = (0..80).map(|row| row % 2).collect::<Vec<_>>();
+    let dense = Float64Array::from_iter_values((0..80).map(f64::from));
+    for age in [false, true] {
+        let mut plan = extrema_plan(true, age);
+        plan.outputs[0].min_periods = 1;
+        let mut fast = (0..2)
+            .map(|_| Arc::new(TypedEntityState::new(&plan.groups, 20)))
+            .collect::<Vec<_>>();
+        let mut generic = fast.clone();
+        let missing = (0..80)
+            .map(|i| (i != 79).then(|| f64::from(i)))
+            .collect::<Float64Array>();
+        let nan = (0..80).map(|i| if i == 78 { f64::NAN } else { f64::from(i) });
+        for (input, visits) in [
+            (dense.slice(0, 79), 79),
+            (missing, 80),
+            (dense.clone(), 80),
+            (Float64Array::from_iter_values(nan), 80),
+            (dense.clone(), 80),
+            (dense.clone(), 0),
+        ] {
+            let ids = &ids[..input.len()];
+            let expected = run(&plan, input.clone(), ids, &mut generic, true).unwrap();
+            ROW_VISITS.set(0);
+            let actual = run(&plan, input, ids, &mut fast, false).unwrap();
+            assert_eq!(actual.to_data(), expected.to_data());
+            assert_eq!(ROW_VISITS.get(), visits);
+            for (a, b) in fast.iter().zip(&generic) {
+                assert_eq!(a.estimated_bytes(), b.estimated_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_extrema_keep_row_order_for_competing_counter_failures() {
+    let ids = (0..80).map(|row| row % 2).collect::<Vec<_>>();
+    let input = Float64Array::from_iter_values((0..80).map(f64::from));
+    for age in [false, true] {
+        let mut plan = extrema_plan(false, age);
+        plan.outputs[0].min_periods = 1;
+        let mut first = TypedEntityState::new(&plan.groups, 20);
+        let mut second = first.clone();
+        match &mut first.groups[0] {
+            super::TypedWindowState::Extrema(state) => state.next_ordinal = u64::MAX - 1,
+            super::TypedWindowState::FloatRowsExtrema(state) => state.position = u64::MAX - 1,
+            _ => unreachable!(),
+        }
+        second.transition_count = u64::MAX;
+        let mut states = [Arc::new(first), Arc::new(second)];
+        let error = run(&plan, input.clone(), &ids, &mut states, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("rolling entity transition count overflowed")
+        );
+        assert_eq!(states[0].transition_count, 1);
+    }
+}

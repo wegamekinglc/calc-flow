@@ -181,3 +181,69 @@ fn assert_pair_state(actual: NumericAccumulator, expected: NumericAccumulator) {
     };
     assert_eq!(parts(a), parts(b));
 }
+
+#[test]
+fn dense_slice_rebuilds_and_retained_heads_match_scalar_across_partial_ticks() {
+    for dispersion in [false, true] {
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("dense", 17);
+        table.set_numeric_dispersion(column, 0, dispersion);
+        table.begin().unwrap();
+        let order = [b"a", b"b", b"c"].map(|key| {
+            table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        table.push_numeric_rows(column, order[0], None).unwrap();
+        table
+            .push_numeric_rows(column, order[1], Some(-3.0))
+            .unwrap();
+        table.commit().unwrap();
+        let mut reference = table.clone();
+        let input = Float64Array::from_iter_values((0..404).map(|i| {
+            if i % 93 == 0 {
+                1.0e18
+            } else {
+                1.0e12 + f64::from(i % 17) / 16.0
+            }
+        }))
+        .slice(2, 402);
+        for count in [102, 103, 104, 401] {
+            let before = table.canonical_state_for_test();
+            table.begin().unwrap();
+            table
+                .write_numeric_repeated_tick(column, &order, count, &input, false, |row, _| {
+                    if row == count - 1 {
+                        return Err(super::internal("reject output"));
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            table.rollback().unwrap();
+            assert_eq!(table.canonical_state_for_test(), before);
+            table.begin().unwrap();
+            reference.begin().unwrap();
+            let ok = table
+                .write_numeric_repeated_tick(column, &order, count, &input, false, |row, stats| {
+                    let id = order[row % order.len()];
+                    reference.push_numeric_rows(column, id, Some(input.value(row)))?;
+                    assert_pair_state(stats[0], reference.numeric_accumulators(column, id)?[0]);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(ok);
+            table.commit().unwrap();
+            reference.commit().unwrap();
+            for id in order {
+                assert_eq!(
+                    table.f64_history(column, id).unwrap(),
+                    reference.f64_history(column, id).unwrap()
+                );
+            }
+            assert_eq!(
+                table.canonical_state_for_test(),
+                reference.canonical_state_for_test()
+            );
+        }
+    }
+}
