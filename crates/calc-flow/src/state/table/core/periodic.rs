@@ -203,6 +203,76 @@ mod tests {
 
     use crate::state::EntityKey;
 
+    fn full_rotation_fixture() -> (StateTable, [super::EntityId; 2]) {
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("variance", 20);
+        table.begin().unwrap();
+        let order = [b"a", b"b"].map(|key| {
+            let id = table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap();
+            table.push_numeric_rows(column, id, Some(-1.0)).unwrap();
+            id
+        });
+        table.commit().unwrap();
+        (table, order)
+    }
+
+    #[test]
+    fn full_rotation_journals_once_per_entity_across_repeated_calls() {
+        let (mut table, order) = full_rotation_fixture();
+        let before = table.canonical_state_for_test();
+        let values = Float64Array::from_iter_values((-1..202).map(f64::from)).slice(1, 201);
+        table.begin().unwrap();
+        for _ in 0..2 {
+            assert!(
+                table
+                    .write_numeric_repeated_tick(
+                        0,
+                        &order,
+                        values.len(),
+                        &values,
+                        false,
+                        |row, stats| {
+                            if row >= 38 {
+                                assert_eq!(stats[0].variance(0).to_bits(), 133.0_f64.to_bits());
+                            }
+                            Ok(())
+                        }
+                    )
+                    .unwrap()
+            );
+        }
+        let undo = &table.transaction.as_ref().unwrap().undo;
+        let pages = undo
+            .iter()
+            .filter(|u| matches!(u, super::Undo::RingPage { .. }))
+            .count();
+        let slots = undo
+            .iter()
+            .filter(|u| matches!(u, super::Undo::RingSlot { .. }))
+            .count();
+        table.rollback().unwrap();
+        assert_eq!(table.canonical_state_for_test(), before);
+        assert_eq!((pages, slots), (order.len(), order.len()));
+    }
+
+    #[test]
+    fn full_rotation_dense_slice_skips_per_row_validity_checks() {
+        let (mut table, order) = full_rotation_fixture();
+        let values = Float64Array::from_iter_values((-1..202).map(f64::from)).slice(1, 201);
+        table.begin().unwrap();
+        super::super::NUMERIC_INPUT_READS.set(0);
+        assert!(
+            table
+                .write_numeric_repeated_tick(0, &order, values.len(), &values, false, |_, _| Ok(()))
+                .unwrap()
+        );
+        let reads = super::super::NUMERIC_INPUT_READS.get();
+        table.rollback().unwrap();
+        assert_eq!(reads, order.len());
+    }
+
     #[test]
     fn finite_mean_lanes_skip_generic_updates_between_rebuilds() {
         use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};

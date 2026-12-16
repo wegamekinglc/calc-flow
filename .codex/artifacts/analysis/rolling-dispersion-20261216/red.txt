@@ -1,0 +1,30 @@
+847f6f2dfc5671222fa1adcac8793aa0537f0bc1 plus the first two full_rotation tests
+
+cargo test --locked --offline -p calc-flow --lib --features benchmark-internals -- core::periodic::tests::full_rotation
+running 2 tests
+test state::table::core::periodic::tests::full_rotation_dense_slice_skips_per_row_validity_checks ... FAILED
+test state::table::core::periodic::tests::full_rotation_journals_once_per_entity_across_repeated_calls ... FAILED
+
+failures:
+
+---- state::table::core::periodic::tests::full_rotation_dense_slice_skips_per_row_validity_checks stdout ----
+
+thread 'state::table::core::periodic::tests::full_rotation_dense_slice_skips_per_row_validity_checks' (508180) panicked at crates/calc-flow/src/state/table/core/periodic.rs:273:9:
+assertion `left == right` failed
+  left: 201
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- state::table::core::periodic::tests::full_rotation_journals_once_per_entity_across_repeated_calls stdout ----
+
+thread 'state::table::core::periodic::tests::full_rotation_journals_once_per_entity_across_repeated_calls' (508181) panicked at crates/calc-flow/src/state/table/core/periodic.rs:257:9:
+assertion `left == right` failed
+  left: (0, 40)
+ right: (2, 2)
+
+
+failures:
+    state::table::core::periodic::tests::full_rotation_dense_slice_skips_per_row_validity_checks
+    state::table::core::periodic::tests::full_rotation_journals_once_per_entity_across_repeated_calls
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 3625 filtered out; finished in 0.00s
