@@ -1073,6 +1073,25 @@ counter capacity for the whole batch. When a counter could overflow, the
 row loop preserves the original order of errors. Other column types and
 mixed outputs keep their existing kernels.
 
+A single Float64 Rows rank or quantile can use a temporary sorted array
+per entity for windows of 2 through 64 rows. The batch must repeat all
+entity IDs in order across complete cycles of up to 128 entities and
+contain more than one window per entity. This path requires a minimum
+sample count of at most one, sufficient counter capacity and no nulls or
+NaNs in either the input or the retained samples. Rank counts values
+strictly below the current sample, treating both signs of zero as equal.
+Quantile divides this count by the valid sample count minus one and
+returns null when only one sample is available. The sorted array is
+discarded after the batch. The original queue retains the ordered history.
+
+A single Rows covariance or correlation over two Float64 inputs can
+borrow each touched entity once when there are at least twice as many
+rows as resident entities. For complete cycles as above, finite input
+pairs and a window of at least two rows, the accumulator can read outgoing
+pairs directly from the batch after the first full window. Rebuilds follow
+the original order. Other inputs retain the per-row queue updates.
+Neither specialization starts additional workers.
+
 Retained-history tails reuse each
 entity's routed rows and walk back from the batch end only until its retention
 requirements are met. Mixed windows retain the union of the row suffix and

@@ -1,0 +1,23 @@
+cargo test -p calc-flow --locked --offline --lib --features benchmark-internals -- kernel::pair_rows_tests:: kernel::rank_rows_tests::
+running 9 tests
+test operator::rolling::kernel::pair_rows_tests::pair_rows_keep_transition_overflow_errors ... ok
+test operator::rolling::kernel::rank_rows_tests::integer_rank_stays_exact_above_float_precision ... ok
+test operator::rolling::kernel::pair_rows_tests::pair_rows_skip_generic_dispatch ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_preserves_first_error_in_row_order ... ok
+test operator::rolling::kernel::pair_rows_tests::pair_rows_preserve_full_minimum_across_partial_and_complete_cycles ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_and_quantile_reuse_sorted_windows_across_ticks ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_cycles_match_generic_after_missing_and_uneven_history ... ok
+test operator::rolling::kernel::rank_rows_tests::rank_window_bounds_and_minimums_after_partial_history_replay ... ok
+test operator::rolling::kernel::pair_rows_tests::pair_rows_match_generic_across_rebuilds_missing_samples_and_slices ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 3641 filtered out; finished in 0.01s
+
+cargo fmt --all --check passed
+cargo clippy -p calc-flow --locked --offline --lib --profile test --features benchmark-internals -- -D warnings
+    Finished `test` profile [unoptimized] target(s) in 3m 04s
+
+Python release extension, selected tests listed in ../verification.md
+2026-12-17T02:46:22+08:00
+.................                                                        [100%]
+17 passed in 18.02s
+2026-12-17T02:46:41+08:00

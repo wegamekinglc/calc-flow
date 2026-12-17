@@ -1,7 +1,7 @@
 //! Single Float64 Rows extrema, preserving each queue's tie and expiry rules.
 
 use super::{
-    Arc, Array, DerivedBuilder, ExtremaValue, Float64Array, Float64Builder, FloatRowsExtrema,
+    Arc, DerivedBuilder, ExtremaValue, Float64Array, Float64Builder, FloatRowsExtrema,
     OutputStorage, Result, RollingKernelPlan, RollingMetricsRecorder, RollingWork, ScanKind,
     Statistic, TimedExtremaSample, TypedEntityState, TypedExtremaState, TypedFrame,
     TypedGroupInput, TypedGroupPlan, TypedOutputKind, TypedRowInputs, TypedWindowState,
@@ -182,7 +182,7 @@ impl<'a> Cycle<'a> {
     ) -> Option<Self> {
         let width = states.len();
         let ids = inputs.entity_ids;
-        if minimum > 1 || window == 0 || !complete_cycles(ids, width, window, values) {
+        if minimum > 1 || window == 0 || !super::complete_cycles(ids, width, window, values) {
             return None;
         }
         let ticks = u64::try_from(ids.len() / width).ok()?;
@@ -270,16 +270,6 @@ impl<'a> Cycle<'a> {
             out[row] = state.age().expect("dense sample leaves a candidate");
         }
     }
-}
-
-fn complete_cycles(ids: &[usize], width: usize, window: usize, values: &Float64Array) -> bool {
-    values.len() == ids.len()
-        && values.null_count() == 0
-        && (1..=super::REPEATED_UTF8_MAX_PERIOD).contains(&width)
-        && ids.len().is_multiple_of(width)
-        && ids.len() / width > window
-        && ids[..width].iter().copied().eq(0..width)
-        && ids[width..] == ids[..ids.len() - width]
 }
 
 fn ready(entity: &TypedEntityState, window: usize, ticks: u64, age: bool) -> bool {
