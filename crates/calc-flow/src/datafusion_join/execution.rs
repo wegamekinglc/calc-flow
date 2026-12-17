@@ -232,7 +232,6 @@ pub(super) fn take_asof_output_rows() -> usize {
 #[derive(Clone, Copy, Debug)]
 struct AsofEntry {
     time: i64,
-    sequence: Option<u64>,
     row: usize,
 }
 
@@ -292,18 +291,26 @@ fn build_asof_latest(
         let Some(time) = right_times.get(row) else {
             continue;
         };
-        let sequence = (!right_sequences.is_null(row)).then(|| right_sequences.value(row));
-        asof_entries(&mut latest, right_keys.value(row)).push(AsofEntry {
-            time,
-            sequence,
-            row,
-        });
+        asof_entries(&mut latest, right_keys.value(row)).push(AsofEntry { time, row });
     }
+    // Sequence is needed only to choose a winner at equal timestamps.
+    // NULLS FIRST, descending sequence, then the earliest original row.
+    let priority = |row| {
+        let sequence =
+            (!right_sequences.is_null(row)).then(|| std::cmp::Reverse(right_sequences.value(row)));
+        (sequence, row)
+    };
     for entries in latest.values_mut() {
-        entries.sort_unstable_by_key(|entry| {
-            (entry.time, entry.sequence.map(std::cmp::Reverse), entry.row)
+        entries.sort_unstable_by_key(|entry| entry.time);
+        entries.dedup_by(|other, winner| {
+            if other.time != winner.time {
+                return false;
+            }
+            if priority(other.row) < priority(winner.row) {
+                winner.row = other.row;
+            }
+            true
         });
-        entries.dedup_by_key(|entry| entry.time);
     }
     Ok(latest)
 }

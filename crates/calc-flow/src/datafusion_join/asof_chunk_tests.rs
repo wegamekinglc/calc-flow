@@ -151,3 +151,37 @@ fn multi_batch_asof_skips_null_probes_and_copies_sliced_output() {
     }
     assert!(state.next_batch().unwrap().is_none());
 }
+
+#[test]
+fn multi_batch_asof_index_does_not_retain_sequence_copies() {
+    const ROWS: usize = 16_384;
+    let left = batch(&[(2, 0, "S", None)]);
+    let rows = (0..ROWS)
+        .map(|i| {
+            (
+                i64::try_from(i).unwrap(),
+                u64::try_from(i).unwrap(),
+                "S",
+                Some(1.0),
+            )
+        })
+        .collect::<Vec<_>>();
+    let right = batch(&rows);
+    let spec = spec(
+        NativeInput::new(&left).unwrap(),
+        NativeInput::new(&right).unwrap(),
+    );
+    let schema = output_schema(&spec);
+    let mut state = None;
+    let allocation = allocation_counter::measure(|| {
+        state = Some(AsofState::new(&spec, schema, 64).unwrap());
+    });
+    // The retained right price and (time, row) pairs need 24 bytes per
+    // input row on 64-bit platforms. Allow another eight for bookkeeping.
+    assert!(
+        allocation.bytes_current <= i64::try_from(32 * ROWS).unwrap(),
+        "{allocation:?}"
+    );
+    let output = state.unwrap().next_batch().unwrap().unwrap();
+    assert_eq!(output.column(1).as_ref(), &Float64Array::from(vec![1.0]));
+}
