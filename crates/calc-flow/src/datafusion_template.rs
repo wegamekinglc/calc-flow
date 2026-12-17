@@ -234,6 +234,10 @@ impl StreamTopK {
     }
 }
 
+fn direct_topk_scan(input: &dyn ExecutionPlan) -> bool {
+    memory_scan(input).is_some_and(|scan| scan.partitions().len() == 1 && scan.fetch().is_none())
+}
+
 fn stream_topk<'a>(
     candidate: &TemplateCandidate<'a>,
 ) -> Option<(&'a Arc<dyn ExecutionPlan>, StreamTopK)> {
@@ -241,12 +245,10 @@ fn stream_topk<'a>(
         return None;
     }
     let sort = candidate.physical.downcast_ref::<SortExec>()?;
-    let spec = StreamTopK::from_sort(sort)?;
-    let scan = memory_scan(sort.input().as_ref())?;
-    if scan.partitions().len() != 1 || scan.fetch().is_some() {
+    if !direct_topk_scan(sort.input().as_ref()) {
         return None;
     }
-    Some((sort.input(), spec))
+    Some((sort.input(), StreamTopK::from_sort(sort)?))
 }
 
 fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
