@@ -1,6 +1,6 @@
 # 12 个截面算子的批处理与流式性能
 
-2026-12-18 · [优化前分析](../README.md) · [前次千万行与顺序专项](../implementation/README.md) · [本轮计划](plan.md) · [统计明细](summary.csv)
+2026-12-18 · [优化前分析](../README.md) · [前次千万行与顺序专项](../implementation/README.md) · [本轮计划](plan.md) · [统计明细](summary.csv) · [流式均值与去均值诊断](../mean-stream/README.md)
 
 **12 项批处理全部确认改善，p50 下降 25.84% 至 72.51%。** 流式执行有 4 项确认改善，分别是 top、bottom、top_quantile 和 winsorize。rank 和 bottom_quantile 未确认回退，另外 6 项不确定。没有场景达到确认回退的门槛。流式 mean 和 demean 的端到端 p50 分别上升 8.48% 和 4.33%，值得优先排查。
 

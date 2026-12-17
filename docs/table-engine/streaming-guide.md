@@ -2128,6 +2128,28 @@ at time ties. Stream admission also requires zero allowed lateness and a late
 policy of `error` or `drop`. Watermarks still close groups, and pending groups
 remain subject to the configured state budget.
 
+When one consumer needs both the mean and the deviation from that mean,
+select them together using the same input column and group. For example,
+suppose `quotes` declares `event_time` as its event time, `symbol` as its
+entity key and `sequence` as its sequence key. For a Float64 column `x`,
+the following projection shares one cross-section node and emits both
+values in each output batch.
+
+```python
+from calc_flow import cs, exact_time
+
+group = exact_time(quotes["event_time"])
+result = quotes.select(
+    "sequence",
+    mean=cs.mean(quotes["x"], group=group),
+    demean=cs.demean(quotes["x"], group=group),
+)
+```
+
+This preserves the input watermark cadence and avoids a second stream job.
+It assumes the consumer can accept both columns together. Each output batch
+also carries the `sequence` column from the input.
+
 Rolling, cross-section and window nodes default to the JSON counter range,
 9,007,199,254,740,991 rows and logical bytes, without a smaller implicit state
 budget. Rust callers can set a finite `StateBudget` on the operator before

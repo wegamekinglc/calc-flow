@@ -1,0 +1,317 @@
+diff --git a/crates/calc-flow-python/src/continuous.rs b/crates/calc-flow-python/src/continuous.rs
+index 1e9ba145..abf5efff 100644
+--- a/crates/calc-flow-python/src/continuous.rs
++++ b/crates/calc-flow-python/src/continuous.rs
+@@ -500,11 +500,25 @@ async fn call_connector(
+     awaits: &Arc<PythonAwaitRegistry>,
+     context: &Arc<Mutex<Option<Arc<PythonAsyncContext>>>>,
+ ) -> calc_flow::Result<Py<PyAny>> {
+-    let context = context
++    let context = connector_context(context, callback_name)?;
++    call_python_in_context(
++        callback,
++        callback_name,
++        awaits,
++        &context,
++        std::convert::identity,
++    )
++    .await
++}
++
++fn connector_context(
++    context: &Mutex<Option<Arc<PythonAsyncContext>>>,
++    callback_name: &str,
++) -> calc_flow::Result<Arc<PythonAsyncContext>> {
++    context
+         .lock()
+         .clone()
+-        .ok_or_else(|| connector_error(callback_name, "Python event loop is unavailable"))?;
+-    call_python_in_context(callback, callback_name, awaits, &context).await
++        .ok_or_else(|| connector_error(callback_name, "Python event loop is unavailable"))
+ }
+
+ impl PythonContinuousSource {
+@@ -584,7 +598,10 @@ impl calc_flow::StreamSource for PythonContinuousSource {
+     }
+
+     async fn next(&mut self) -> calc_flow::Result<Option<calc_flow::SourceEvent>> {
+-        let value = call_connector(
++        // Decode each event while its callback still owns the GIL. The
++        // source pump can consume the native event without another attach.
++        let context = connector_context(&self.context, "source.next")?;
++        call_python_in_context(
+             |py| {
+                 self.binding
+                     .object()
+@@ -595,10 +612,10 @@ impl calc_flow::StreamSource for PythonContinuousSource {
+             },
+             "source.next",
+             &self.awaits,
+-            &self.context,
++            &context,
++            |value| decode_source_event(&value),
+         )
+-        .await?;
+-        decode_source_event(&value)
++        .await?
+     }
+
+     async fn close(&mut self) -> calc_flow::Result<()> {
+diff --git a/crates/calc-flow-python/src/runtime.rs b/crates/calc-flow-python/src/runtime.rs
+index 2c3025a4..d809e57d 100644
+--- a/crates/calc-flow-python/src/runtime.rs
++++ b/crates/calc-flow-python/src/runtime.rs
+@@ -197,8 +197,21 @@ impl PythonAwaitState {
+     }
+ }
+
++type PythonAwaitSender = Box<dyn FnOnce(PyResult<Py<PyAny>>) + Send>;
++
++fn completion_sender<T: Send + 'static>(
++    sender: tokio::sync::oneshot::Sender<PyResult<T>>,
++    decode: fn(Py<PyAny>) -> T,
++) -> PythonAwaitSender {
++    Box::new(move |result| {
++        if !sender.is_closed() {
++            let _ = sender.send(result.map(decode));
++        }
++    })
++}
++
+ struct PythonAwaitCompletion {
+-    sender: Mutex<Option<tokio::sync::oneshot::Sender<PyResult<Py<PyAny>>>>>,
++    sender: Mutex<Option<PythonAwaitSender>>,
+     lease: Mutex<Option<PythonAwaitLease>>,
+     trace: Option<Arc<CallbackTrace>>,
+ }
+@@ -207,13 +220,13 @@ impl PythonAwaitCompletion {
+     fn send(&self, result: PyResult<Py<PyAny>>) {
+         let sender = self.sender.lock().take();
+         let lease = self.lease.lock().take();
+-        drop(lease);
+         if let Some(sender) = sender {
+             if let Some(trace) = &self.trace {
+                 trace.completed();
+             }
+-            let _ = sender.send(result);
++            sender(result);
+         }
++        drop(lease);
+     }
+ }
+
+@@ -454,7 +467,7 @@ impl Drop for PythonAwaitCancelGuard {
+     }
+ }
+
+-type PythonAwaitReceiver = tokio::sync::oneshot::Receiver<PyResult<Py<PyAny>>>;
++type PythonAwaitReceiver<T = Py<PyAny>> = tokio::sync::oneshot::Receiver<PyResult<T>>;
+
+ fn is_python_awaitable(
+     py: Python<'_>,
+@@ -484,19 +497,20 @@ fn python_async_context(
+     ))
+ }
+
+-fn schedule_python_await(
++fn schedule_python_await<T: Send + 'static>(
+     py: Python<'_>,
+     value: Py<PyAny>,
+     awaits: &Arc<PythonAwaitRegistry>,
+     context: &PythonAsyncContext,
+     trace: Option<&Arc<CallbackTrace>>,
+     is_coroutine: bool,
+-) -> PyResult<(PythonAwaitReceiver, PythonAwaitCancelGuard)> {
++    decode: fn(Py<PyAny>) -> T,
++) -> PyResult<(PythonAwaitReceiver<T>, PythonAwaitCancelGuard)> {
+     let (event_loop, python_context) = python_async_context(py, context)?;
+     let state = Arc::new(PythonAwaitState::new(event_loop.clone_ref(py)));
+     let (sender, receiver) = tokio::sync::oneshot::channel();
+     let completion = Arc::new(PythonAwaitCompletion {
+-        sender: Mutex::new(Some(sender)),
++        sender: Mutex::new(Some(completion_sender(sender, decode))),
+         lease: Mutex::new(Some(awaits.retain())),
+         trace: trace.cloned(),
+     });
+@@ -525,10 +539,10 @@ fn schedule_python_await(
+     Ok((receiver, cancellation))
+ }
+
+-async fn await_python_result(
+-    receiver: PythonAwaitReceiver,
++async fn await_python_result<T>(
++    receiver: PythonAwaitReceiver<T>,
+     cancellation: &mut PythonAwaitCancelGuard,
+-) -> PyResult<Py<PyAny>> {
++) -> PyResult<T> {
+     if let Ok(result) = receiver.await {
+         return result;
+     }
+@@ -538,17 +552,18 @@ async fn await_python_result(
+     ))
+ }
+
+-enum PreparedPythonCall {
+-    Ready(Py<PyAny>),
+-    Pending(PythonAwaitReceiver, PythonAwaitCancelGuard),
++enum PreparedPythonCall<T> {
++    Ready(T),
++    Pending(PythonAwaitReceiver<T>, PythonAwaitCancelGuard),
+ }
+
+-pub(crate) async fn call_python_in_context(
++pub(crate) async fn call_python_in_context<T: Send + 'static>(
+     callback: impl FnOnce(Python<'_>) -> calc_flow::Result<Py<PyAny>> + Send,
+     callback_name: &str,
+     awaits: &Arc<PythonAwaitRegistry>,
+     context: &PythonAsyncContext,
+-) -> calc_flow::Result<Py<PyAny>> {
++    decode: fn(Py<PyAny>) -> T,
++) -> calc_flow::Result<T> {
+     let mut probe = CallbackProbe::new(awaits.profile.get(), callback_name);
+     let prepared = Python::attach(|py| {
+         if let Some(trace) = &probe.trace {
+@@ -566,7 +581,7 @@ pub(crate) async fn call_python_in_context(
+             && !is_python_awaitable(py, &value, context)
+                 .map_err(|error| provider_error(callback_name, error))?
+         {
+-            return Ok(PreparedPythonCall::Ready(value));
++            return Ok(PreparedPythonCall::Ready(decode(value)));
+         }
+         let (receiver, cancellation) = schedule_python_await(
+             py,
+@@ -575,6 +590,7 @@ pub(crate) async fn call_python_in_context(
+             context,
+             probe.trace.as_ref(),
+             is_coroutine,
++            decode,
+         )
+         .map_err(|error| provider_error(callback_name, error))?;
+         Ok(PreparedPythonCall::Pending(receiver, cancellation))
+@@ -582,11 +598,11 @@ pub(crate) async fn call_python_in_context(
+     finish_python_call(prepared, &mut probe, callback_name).await
+ }
+
+-async fn finish_python_call(
+-    prepared: calc_flow::Result<PreparedPythonCall>,
++async fn finish_python_call<T>(
++    prepared: calc_flow::Result<PreparedPythonCall<T>>,
+     probe: &mut CallbackProbe,
+     callback_name: &str,
+-) -> calc_flow::Result<Py<PyAny>> {
++) -> calc_flow::Result<T> {
+     match prepared {
+         Ok(PreparedPythonCall::Ready(value)) => {
+             probe.finish("ready");
+@@ -864,7 +880,7 @@ asyncio.run(exercise())
+                 context: None,
+                 state: Some(Arc::new(PythonAwaitState::new(event_loop.clone().unbind()))),
+                 completion: Arc::new(PythonAwaitCompletion {
+-                    sender: Mutex::new(Some(sender)),
++                    sender: Mutex::new(Some(completion_sender(sender, std::convert::identity))),
+                     lease: Mutex::new(None),
+                     trace: None,
+                 }),
+@@ -1047,7 +1063,7 @@ asyncio.run(exercise())
+                 context: None,
+                 state: Some(Arc::new(PythonAwaitState::new(event_loop.clone().unbind()))),
+                 completion: Arc::new(PythonAwaitCompletion {
+-                    sender: Mutex::new(Some(sender)),
++                    sender: Mutex::new(Some(completion_sender(sender, std::convert::identity))),
+                     lease: Mutex::new(None),
+                     trace: None,
+                 }),
+@@ -1062,7 +1078,7 @@ asyncio.run(exercise())
+     fn completion() -> Arc<PythonAwaitCompletion> {
+         let (sender, _receiver) = tokio::sync::oneshot::channel();
+         Arc::new(PythonAwaitCompletion {
+-            sender: Mutex::new(Some(sender)),
++            sender: Mutex::new(Some(completion_sender(sender, std::convert::identity))),
+             lease: Mutex::new(None),
+             trace: None,
+         })
+@@ -1079,8 +1095,15 @@ asyncio.run(exercise())
+                 .bind(py)
+                 .get_type()
+                 .is(context.coroutine_type.object().bind(py));
+-            let (_receiver, mut cancellation) =
+-                schedule_python_await(py, value, &awaits, &context, None, is_coroutine)?;
++            let (_receiver, mut cancellation) = schedule_python_await(
++                py,
++                value,
++                &awaits,
++                &context,
++                None,
++                is_coroutine,
++                std::convert::identity,
++            )?;
+             cancellation.disarm();
+         }
+         Ok(())
+@@ -1265,7 +1288,7 @@ asyncio.run(exercise())
+         let mut cancellation = PythonAwaitCancelGuard::new(Arc::clone(&state));
+         let runtime = tokio::runtime::Runtime::new().unwrap();
+         let error = runtime
+-            .block_on(await_python_result(receiver, &mut cancellation))
++            .block_on(await_python_result::<Py<PyAny>>(receiver, &mut cancellation))
+             .unwrap_err();
+
+         assert!(state.cancel_requested.load(Ordering::Acquire));
+diff --git a/crates/calc-flow-python/src/runtime/dispatch.rs b/crates/calc-flow-python/src/runtime/dispatch.rs
+index 7c58ebe9..2c3f36ab 100644
+--- a/crates/calc-flow-python/src/runtime/dispatch.rs
++++ b/crates/calc-flow-python/src/runtime/dispatch.rs
+@@ -136,7 +136,10 @@ proxy = LoopProxy()
+                 context: None,
+                 state: Some(Arc::new(PythonAwaitState::new(event_loop.clone().unbind()))),
+                 completion: Arc::new(PythonAwaitCompletion {
+-                    sender: Mutex::new(Some(sender)),
++                    sender: Mutex::new(Some(crate::runtime::completion_sender(
++                        sender,
++                        std::convert::identity,
++                    ))),
+                     lease: Mutex::new(Some(registry.retain())),
+                     trace: None,
+                 }),
+diff --git a/python/tests/test_stream_results.py b/python/tests/test_stream_results.py
+index 02a3a0a0..6a6d5636 100644
+--- a/python/tests/test_stream_results.py
++++ b/python/tests/test_stream_results.py
+@@ -1410,6 +1410,37 @@ def _watermark(microseconds: int) -> cf.Watermark:
+     )
+
+
++def test_source_event_decode_uses_the_callback_thread(monkeypatch) -> None:
++    original = cf.SourceBinding._native_next
++    decoded = []
++
++    class Stamp:
++        def __index__(self):
++            decoded.append(threading.get_ident())
++            return 1
++
++    async def next_event(binding):
++        event = await original(binding)
++        if event is not None and event[0] == "watermark":
++            return ("watermark", Stamp())
++        return event
++
++    monkeypatch.setattr(cf.SourceBinding, "_native_next", next_event)
++
++    async def run() -> None:
++        source = _temporal_source()
++        group = cf.exact_time(source["ts"])
++        output = source.select(mean=cf.cs.mean(source["price"], group=group))
++        feed = _Feed([_temporal_rows([1]), _watermark(1)])
++        async with output.stream(
++            feed, watermarks=cf.SourceProvidedWatermarks()
++        ) as results:
++            assert [t["mean"].to_pylist() async for t in results] == [[0.0]]
++        assert decoded == [threading.get_ident()]
++
++    asyncio.run(run())
++
++
+ def test_stream_manual_watermarks_preserve_cursors_and_close_paused_source(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
