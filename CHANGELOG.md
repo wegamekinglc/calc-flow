@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-18 — Verify repeated entity order once per record and share
+  statistics and sorted indices across [cross-section outputs](docs/table-engine/runtime-envelope.md#columnar-cross-section-execution).
+  Keep UInt64 regression predictors on the columnar path and stop scanning
+  groups after the first open group when closing times are representable.
+  See the [validation results](.codex/artifacts/analysis/cross-section-20261218/implementation/README.md).
+
 - 2026-12-17 — Reuse verified key cycles across [tumbling window sums](docs/table-engine/runtime-envelope.md#window-state-and-storage),
   reduce checkpoint bookkeeping on large partial closes and merge eligible
   sharded sums directly into ordered output chunks.

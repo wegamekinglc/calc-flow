@@ -1,22 +1,25 @@
 use std::{cmp::Ordering, ops::Range, sync::Arc};
 
-use datafusion::{
-    arrow::{
-        array::{
-            Array, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, StringArray,
-            TimestampMicrosecondArray, UInt64Array,
-        },
-        compute::{concat_batches, take_record_batch},
-        datatypes::{DataType, Schema, SchemaRef},
-        record_batch::RecordBatch,
+use datafusion::arrow::{
+    array::{
+        Array, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, StringArray,
+        TimestampMicrosecondArray, UInt64Array,
     },
-    common::ScalarValue,
+    compute::{concat_batches, take_record_batch},
+    datatypes::{DataType, Schema, SchemaRef},
+    record_batch::RecordBatch,
 };
 
+use crate::operator::periodic_utf8::{proves_periodic_order, repeated_utf8_period};
+
 use super::{
-    CompiledCrossSectionSpec, CompiledEvaluation, EventTime, PreparedCrossSectionColumn, Result,
-    StatisticAccumulator, compute_group_outputs, operator_error, regression_residual_pairs,
+    CompiledCrossSectionSpec, CompiledEvaluation, EventTime, GroupColumn, Preparation,
+    PreparedCrossSectionColumn, Result, Sample, StatisticAccumulator, ValueOrder,
+    compute_group_outputs, operator_error, regression_residual_pairs,
 };
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn supports_payload(schema: &Schema) -> bool {
     // Only flat scalar columns have a bounded future row representation
@@ -54,6 +57,11 @@ struct Keys<'a> {
     sequences: &'a UInt64Array,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Keys<'a> {
     fn read(record: &'a RecordBatch, compiled: &CompiledCrossSectionSpec) -> Self {
         Self {
@@ -84,6 +92,8 @@ impl<'a> Keys<'a> {
     }
 
     fn entity(&self, index: usize) -> Option<&'a str> {
+        #[cfg(test)]
+        ENTITY_READS.set(ENTITY_READS.get() + 1);
         self.entities
             .is_valid(index)
             .then(|| self.entities.value(index))
@@ -92,11 +102,15 @@ impl<'a> Keys<'a> {
     fn is_canonical(&self, watermark: Option<EventTime>) -> bool {
         let times = self.times.values();
         let sequences = self.sequences.values();
-        !times.is_empty()
-            && self.times.null_count() == 0
-            && self.sequences.null_count() == 0
-            && watermark.is_none_or(|value| times[0] > value.as_micros())
-            && times.windows(2).enumerate().all(|(left, pair)| {
+        if times.is_empty()
+            || self.times.null_count() != 0
+            || self.sequences.null_count() != 0
+            || watermark.is_some_and(|value| times[0] <= value.as_micros())
+        {
+            return false;
+        }
+        proves_periodic_order(times, self.entities)
+            || times.windows(2).enumerate().all(|(left, pair)| {
                 let right = left + 1;
                 match pair[0].cmp(&pair[1]) {
                     Ordering::Less => true,
@@ -195,8 +209,43 @@ fn reorder_time_ordered_records(
     }
 }
 
+// The caller proved nondecreasing times. Equal endpoints and a new time
+// at each wrap prove one complete timestamp per cycle. Unique keys make
+// the permutation independent of the sequence column.
+fn repeated_permutation(keys: &Keys<'_>) -> Option<UInt64Array> {
+    let period = repeated_utf8_period(keys.entities)?;
+    let times = keys.times.values();
+    if period < 2 || !times.len().is_multiple_of(period) {
+        return None;
+    }
+    let mut previous = None;
+    for group in times.chunks_exact(period) {
+        if group[0] != group[period - 1] || previous == Some(group[0]) {
+            return None;
+        }
+        previous = Some(group[0]);
+    }
+
+    let mut order = (0..period).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&row| keys.entities.value(row));
+    if order
+        .windows(2)
+        .any(|pair| keys.entities.value(pair[0]) == keys.entities.value(pair[1]))
+    {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(times.len());
+    for start in (0..times.len()).step_by(period) {
+        indices.extend(order.iter().map(|&row| (start + row) as u64));
+    }
+    Some(UInt64Array::from(indices))
+}
+
 fn reorder_ties(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> Option<RecordBatch> {
     let keys = Keys::read(record, compiled);
+    if let Some(indices) = repeated_permutation(&keys) {
+        return take_record_batch(record, &indices).ok();
+    }
     let indexed_tie = |&index: &u64| {
         keys.tie_at(usize::try_from(index).expect("permutation contains original row indices"))
     };
@@ -427,6 +476,68 @@ fn grouped_means(
     means.finish()
 }
 
+fn prepare_float_column(
+    column: &Float64Array,
+    rows: Range<usize>,
+    needs: Preparation,
+) -> PreparedCrossSectionColumn {
+    let values = &column.values()[rows.clone()];
+    let samples = values
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| {
+            if column.is_null(rows.start + i) {
+                Sample::Null
+            } else if value.is_nan() {
+                Sample::Nan(value)
+            } else {
+                Sample::Valid(value)
+            }
+        })
+        .collect::<Vec<_>>();
+    let order = if needs.order {
+        ValueOrder::new(&samples, |a, b| values[a].total_cmp(&values[b]))
+    } else {
+        ValueOrder::default()
+    };
+    PreparedCrossSectionColumn::new(samples, order, needs)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "regression operands use the same Float64 conversion as classify_sample"
+)]
+fn residual_column(
+    input: &RecordBatch,
+    rows: Range<usize>,
+    dependent: usize,
+    independent: usize,
+    min_samples: u64,
+) -> Vec<Option<f64>> {
+    let y = float_column(input, dependent).slice(rows.start, rows.len());
+    let x = input.column(independent);
+    let pairs = if let Some(sequence) = x.as_any().downcast_ref::<UInt64Array>() {
+        sequence
+            .slice(rows.start, rows.len())
+            .iter()
+            .zip(&y)
+            .map(|(x, y)| {
+                x.zip(y)
+                    .filter(|(_, y)| !y.is_nan())
+                    .map(|(x, y)| (x as f64, y))
+            })
+            .collect()
+    } else {
+        float_column(input, independent)
+            .slice(rows.start, rows.len())
+            .iter()
+            .zip(&y)
+            .map(|(x, y)| x.zip(y).filter(|(x, y)| !x.is_nan() && !y.is_nan()))
+            .collect()
+    };
+    regression_residual_pairs(pairs, min_samples)
+}
+
 fn grouped_columns(
     input: &RecordBatch,
     ranges: impl Iterator<Item = Range<usize>>,
@@ -435,26 +546,24 @@ fn grouped_columns(
     let mut builders = compiled
         .outputs
         .iter()
-        .map(|output| OutputBuilder::new(&output.data_type, input.num_rows()))
+        .map(|output| {
+            if matches!(output.evaluation, CompiledEvaluation::MeanFill { .. })
+                && input.column(output.input_index).null_count() == 0
+            {
+                OutputBuilder::Original(Arc::clone(input.column(output.input_index)))
+            } else {
+                OutputBuilder::new(&output.data_type, input.num_rows())
+            }
+        })
         .collect::<Vec<_>>();
     for group in ranges {
-        let operand = |index| float_column(input, index).slice(group.start, group.len());
         let columns = compute_group_outputs(
             compiled,
-            |index, ordered| {
-                let values = operand(index).iter().map(ScalarValue::Float64).collect();
-                PreparedCrossSectionColumn::from_values(values, ordered)
-            },
+            |index, needs| prepare_float_column(float_column(input, index), group.clone(), needs),
             |dependent, independent, min_samples| {
-                let x = operand(independent);
-                let y = operand(dependent);
-                let pairs = x
-                    .iter()
-                    .zip(&y)
-                    .map(|(x, y)| x.zip(y).filter(|(x, y)| !x.is_nan() && !y.is_nan()))
-                    .collect();
-                regression_residual_pairs(pairs, min_samples)
+                residual_column(input, group.clone(), dependent, independent, min_samples)
             },
+            |ordinal| matches!(builders[ordinal], OutputBuilder::Original(_)),
         );
         for (builder, column) in builders.iter_mut().zip(columns) {
             builder.append(column);
@@ -464,6 +573,7 @@ fn grouped_columns(
 }
 
 enum OutputBuilder {
+    Original(ArrayRef),
     Float(Float64Builder),
     Boolean(BooleanBuilder),
 }
@@ -477,21 +587,22 @@ impl OutputBuilder {
         }
     }
 
-    fn append(&mut self, values: Vec<ScalarValue>) {
-        match self {
-            Self::Float(builder) => builder.extend(values.into_iter().map(|value| match value {
-                ScalarValue::Float64(value) => value,
-                _ => unreachable!("Float64 cross-section output has a different scalar type"),
-            })),
-            Self::Boolean(builder) => builder.extend(values.into_iter().map(|value| match value {
-                ScalarValue::Boolean(value) => value,
-                _ => unreachable!("Boolean cross-section output has a different scalar type"),
-            })),
+    fn append(&mut self, values: GroupColumn) {
+        match (self, values) {
+            (Self::Float(builder), GroupColumn::Float(values)) => builder.extend(values),
+            (Self::Boolean(builder), GroupColumn::Boolean(values)) => builder.extend(values),
+            (Self::Float(builder), GroupColumn::Mean(Some(mean), n)) => {
+                builder.append_value_n(mean, n);
+            }
+            (Self::Float(builder), GroupColumn::Mean(None, n)) => builder.append_nulls(n),
+            (Self::Original(_), GroupColumn::Original) => {}
+            _ => unreachable!("compiled output and builder must have the same type"),
         }
     }
 
     fn finish(self) -> ArrayRef {
         match self {
+            Self::Original(column) => column,
             Self::Float(mut builder) => Arc::new(builder.finish()),
             Self::Boolean(mut builder) => Arc::new(builder.finish()),
         }

@@ -21,6 +21,7 @@ mod keyed;
 mod keyed_tests;
 pub(crate) mod late_output;
 mod output_chunk;
+mod periodic_utf8;
 mod retained_columns;
 pub(crate) mod rolling;
 pub(crate) mod rolling_metrics;

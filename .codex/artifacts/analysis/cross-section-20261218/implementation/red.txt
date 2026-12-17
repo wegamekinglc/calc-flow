@@ -1,0 +1,45 @@
+   Compiling calc-flow v2026.12.17 (./crates/calc-flow)
+    Finished `test` profile [unoptimized] target(s) in 4m 52s
+     Running unittests src/lib.rs (target/debug/deps/calc_flow-b9f9725826d1e736)
+
+running 4 tests
+test operator::cross_section::tests::optimized::shared_float_outputs_avoid_scalar_preparation ... FAILED
+test operator::cross_section::tests::optimized::regression_on_sequence_keeps_shared_outputs_columnar ... FAILED
+test operator::cross_section::tests::optimized::repeated_disorder_sorts_only_one_distinct_entity_cycle ... FAILED
+test operator::cross_section::tests::frontier::closing_one_group_checks_only_the_prefix_and_tail ... FAILED
+
+failures:
+
+---- operator::cross_section::tests::optimized::shared_float_outputs_avoid_scalar_preparation stdout ----
+
+thread 'operator::cross_section::tests::optimized::shared_float_outputs_avoid_scalar_preparation' (1623944) panicked at crates/calc-flow/src/operator/cross_section/tests/optimized.rs:39:5:
+assertion `left == right` failed
+  left: 2
+ right: 0
+
+---- operator::cross_section::tests::optimized::regression_on_sequence_keeps_shared_outputs_columnar stdout ----
+
+thread 'operator::cross_section::tests::optimized::regression_on_sequence_keeps_shared_outputs_columnar' (1623942) panicked at crates/calc-flow/src/operator/cross_section/tests/optimized.rs:56:5:
+assertion failed: op.state.pending_columnar.is_some()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- operator::cross_section::tests::optimized::repeated_disorder_sorts_only_one_distinct_entity_cycle stdout ----
+
+thread 'operator::cross_section::tests::optimized::repeated_disorder_sorts_only_one_distinct_entity_cycle' (1623943) panicked at crates/calc-flow/src/operator/cross_section/tests/optimized.rs:23:5:
+scalar entity reads = 9218
+
+---- operator::cross_section::tests::frontier::closing_one_group_checks_only_the_prefix_and_tail stdout ----
+
+thread 'operator::cross_section::tests::frontier::closing_one_group_checks_only_the_prefix_and_tail' (1623941) panicked at crates/calc-flow/src/operator/cross_section/tests/frontier.rs:149:5:
+finality probes = 256
+
+
+failures:
+    operator::cross_section::tests::frontier::closing_one_group_checks_only_the_prefix_and_tail
+    operator::cross_section::tests::optimized::regression_on_sequence_keeps_shared_outputs_columnar
+    operator::cross_section::tests::optimized::repeated_disorder_sorts_only_one_distinct_entity_cycle
+    operator::cross_section::tests::optimized::shared_float_outputs_avoid_scalar_preparation
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 3660 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p calc-flow --lib`

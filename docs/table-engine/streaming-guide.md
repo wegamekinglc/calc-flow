@@ -2119,11 +2119,12 @@ lanes, retaining each entity's arithmetic order. Small, unsupported or severely
 skewed inputs keep their serial paths. Window and cumulative SQL aggregates
 retain their ordered state updates and compensated accumulators.
 
-Finite and streaming cross-section operators can process groups column-wise
-for exact timestamp grouping without partitions. This path requires supported
-Arrow payload columns, `Float64` operands, one `Utf8` entity column, one
-`UInt64` sequence column, and input ordered strictly by time, entity, and
-sequence. Stream admission also requires zero allowed lateness and a late
+For exact timestamps, [columnar cross-section execution](runtime-envelope.md#columnar-cross-section-execution)
+supports flat Arrow payloads, `Float64` measures, one `Utf8` entity and one
+`UInt64` sequence. Regression also accepts a `UInt64` predictor. Finite input
+must follow time, entity and sequence order and can have one `Utf8` partition
+key. Unpartitioned streams with nondecreasing event times can reorder rows
+at time ties. Stream admission also requires zero allowed lateness and a late
 policy of `error` or `drop`. Watermarks still close groups, and pending groups
 remain subject to the configured state budget.
 

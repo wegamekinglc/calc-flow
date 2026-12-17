@@ -725,6 +725,51 @@ def test_cross_section_regression_residual_uses_pairwise_valid_rows() -> None:
     )
 
 
+def test_cross_section_residual_uses_the_nullable_uint64_predictor() -> None:
+    base = 1 << 54
+    table = pa.table(
+        {
+            "ts": [1_000_000] * 4,
+            "symbol": ["A", "B", "C", "D"],
+            "seq": [1, 2, 3, 8],
+            "predictor": [base, None, base + 8, base + 16],
+            "price": [1.0, 100.0, 4.0, 1.0],
+        },
+        schema=pa.schema(
+            (
+                pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+                pa.field("symbol", pa.string(), nullable=False),
+                pa.field("seq", pa.uint64(), nullable=False),
+                pa.field("predictor", pa.uint64()),
+                pa.field("price", pa.float64()),
+            )
+        ),
+    )
+    quotes = table_input(
+        "quotes",
+        schema=table.schema,
+        entity_by=("symbol",),
+        event_time="ts",
+        sequence_by=("seq",),
+    )
+    group = exact_time(quotes["ts"])
+    signals = quotes.select(
+        "seq", residual=cs.residual(quotes["price"], quotes["predictor"], group=group)
+    )
+    program = Program(
+        "nullable-predictor",
+        mode="batch",
+        inputs=(quotes,),
+        outputs=(("signals", signals),),
+    )
+    # The three paired points give a horizontal line at 2. The sequence
+    # numbers are unevenly spaced and would produce a different fit.
+    for source in (table, table.take([3, 1, 0, 2])):
+        result = _execute(program, source)
+        assert result["seq"].to_pylist() == [1, 2, 3, 8]
+        _assert_optional_floats(result["residual"].to_pylist(), [-1.0, None, 2.0, -1.0])
+
+
 def test_cross_section_regression_residual_centers_large_predictors() -> None:
     quotes = _ordered_quotes()
     program = Program(
