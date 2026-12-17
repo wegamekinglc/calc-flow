@@ -1858,25 +1858,31 @@ mod tests {
         BTreeMap::from([("input".into(), input)])
     }
 
-    #[tokio::test]
-    async fn stream_topk_rebuilds_the_sort_for_each_input() {
+    async fn check_stream_topk(query: &str) {
         use datafusion::physical_plan::sorts::sort::SortExec;
 
         let config = DataFusionConfig::default();
         let runtime = DataFusionRuntime::new(config)
             .unwrap()
             .for_stream_operator();
-        let query = "SELECT a FROM input ORDER BY a NULLS FIRST LIMIT 2";
         let mut previous = None;
         for values in [
             vec![Some(1), Some(2), Some(0)],
             vec![Some(40), Some(50), Some(60)],
             vec![None, Some(7), Some(5)],
+            vec![Some(-1), Some(1), Some(2), Some(3)],
+            vec![Some(45), None, Some(43), Some(41)],
+            vec![None, Some(-9)],
             vec![],
+            vec![Some(8), Some(0), Some(4)],
         ] {
-            let record =
-                RecordBatch::try_from_iter(vec![("a", Arc::new(Int32Array::from(values)) as _)])
-                    .unwrap();
+            // Keep the schema constant when later inputs contain nulls.
+            let record = RecordBatch::try_from_iter_with_nullable([(
+                "a",
+                Arc::new(Int32Array::from(values)) as _,
+                true,
+            )])
+            .unwrap();
             let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
             let tables = BTreeMap::from([("input".into(), input)]);
             let actual = runtime.sql(query, &tables, None).await.unwrap();
@@ -1887,6 +1893,7 @@ mod tests {
                 expected.table_payload().unwrap().batches()
             );
             assert_eq!(oracle.templates.len(), 0);
+            assert_eq!(runtime.templates.len(), 1);
             assert!(runtime.metrics().is_empty());
             assert_eq!(runtime.templates.retained_rows(), 0);
             let template = runtime
@@ -1904,41 +1911,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_topk_rebuilds_the_sort_for_each_input() {
+        check_stream_topk("SELECT a FROM input ORDER BY a NULLS FIRST LIMIT 2").await;
+    }
+
+    #[tokio::test]
     async fn stream_filtered_topk_keeps_only_the_static_predicate() {
-        let config = DataFusionConfig::default();
-        let runtime = DataFusionRuntime::new(config)
-            .unwrap()
-            .for_stream_operator();
-        let query = "SELECT a FROM input WHERE a >= 0 ORDER BY a NULLS FIRST LIMIT 2";
-        for values in [
-            vec![Some(-1), Some(1), Some(2), Some(3)],
-            vec![Some(45), None, Some(43), Some(41)],
-            vec![None, Some(-9)],
-            vec![],
-            vec![Some(8), Some(0), Some(4)],
-        ] {
-            let record =
-                RecordBatch::try_from_iter(vec![("a", Arc::new(Int32Array::from(values)) as _)])
-                    .unwrap();
-            let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
-            let tables = BTreeMap::from([("input".into(), input)]);
-            let actual = runtime.sql(query, &tables, None).await.unwrap();
-            let oracle = DataFusionRuntime::new(config).unwrap();
-            let expected = oracle.sql(query, &tables, None).await.unwrap();
-            assert_eq!(
-                actual.table_payload().unwrap().batches(),
-                expected.table_payload().unwrap().batches()
-            );
-            assert_eq!(
-                runtime.templates.len(),
-                1,
-                "{}",
-                oracle.metrics()[0].physical_plan
-            );
-            assert_eq!(runtime.templates.retained_rows(), 0);
-            let template = runtime.templates.find(query, &tables, 1).unwrap();
-            assert!(template.compiled_expression().is_none());
-        }
+        check_stream_topk("SELECT a FROM input WHERE a >= 0 ORDER BY a NULLS FIRST LIMIT 2").await;
     }
 
     #[tokio::test]
