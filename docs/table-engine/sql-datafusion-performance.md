@@ -271,8 +271,10 @@ to streams or graphs with downstream nodes.
   it indexes the projected right input and probes the original left
   batches in sequence. The right index keeps a timestamp and row position
   per winner. Equal timestamps use the original sequence column to select
-  the winner. Output chunks may span several left batches. This avoids concatenating the entire left input while preserving the
-  existing chunk size and result limits.
+  the winner. Output chunks may span several left batches. Fixed-width
+  primitive left outputs are assembled one chunk at a time. For other
+  output types, the executor still combines the left output column before
+  taking rows to preserve its Arrow layout and result byte accounting.
 - `CalcFlowOrderedAvgExec` handles a sequence column and one built-in
   `AVG(Float64)` with `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
   It requires one Utf8 partition key and a strictly increasing global

@@ -40,6 +40,48 @@ fn multi_batch_asof_initialization_does_not_copy_left_columns() {
 }
 
 #[test]
+fn multi_batch_asof_preserves_string_result_budget() {
+    use crate::datafusion::bounded_sql_batch_size;
+    use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
+
+    // Null slots may span bytes in otherwise valid Arrow string buffers.
+    let mut values = vec![b'a'; 4096];
+    values.push(b'x');
+    let labels = StringArray::new(
+        OffsetBuffer::new(vec![0, 4096, 4097].into()),
+        values.into(),
+        Some(NullBuffer::from(vec![false, true])),
+    );
+    let rows = batch(&[(1, 0, "S", None), (2, 1, "S", None)]);
+    let source = crate::datafusion::datafusion_join::tests::combined(&rows);
+    let input = RecordBatch::try_from_iter([
+        ("time", source.column(0).clone()),
+        ("label", Arc::new(labels) as ArrayRef),
+        ("key", source.column(2).clone()),
+    ])
+    .unwrap();
+    let left = NativeInput {
+        schema: input.schema(),
+        batches: vec![input.slice(0, 1), input.slice(1, 1)].into(),
+    };
+    let right = batch(&[(1, 1, "S", Some(1.0)), (2, 2, "S", Some(2.0))]);
+    let spec = spec(left, NativeInput::new(&right).unwrap());
+    let mut state = AsofState::new(&spec, output_schema(&spec), 2).unwrap();
+    let output = state.next_batch().unwrap().unwrap();
+    let labels = output.column(0).as_string::<i32>();
+    assert_eq!(labels, &StringArray::from(vec![None, Some("x")]));
+    bounded_sql_batch_size(0, 0, &output, 2, 32).unwrap();
+    assert_eq!(labels.value_data(), b"x");
+
+    let mut split = AsofState::new(&spec, output_schema(&spec), 1).unwrap();
+    let first = split.next_batch().unwrap().unwrap();
+    let second = split.next_batch().unwrap().unwrap();
+    assert!(first.column(0).is_null(0));
+    assert_eq!(second.column(0).as_string::<i32>().value(0), "x");
+    assert!(split.next_batch().unwrap().is_none());
+}
+
+#[test]
 fn multi_batch_asof_preserves_chunk_boundaries_and_left_order() {
     let left = batch(&[
         (2, 0, "S", None),

@@ -238,12 +238,37 @@ struct AsofEntry {
 type AsofEntries = Vec<AsofEntry>;
 type AsofMap = hashbrown::HashMap<String, AsofEntries, RandomState>;
 
+enum AsofLeftOutput {
+    Primitive(usize),
+    Projected(ArrayRef),
+}
+
+impl AsofLeftOutput {
+    fn new(spec: &AsofSpec) -> DataFusionResult<Self> {
+        let column = spec.left_output;
+        let data_type = spec.left.schema.field(column).data_type();
+        if data_type.primitive_width().is_some() {
+            return Ok(Self::Primitive(column));
+        }
+        // Preserve the original concat-then-take layout and byte accounting
+        // for variable-width values, dictionaries, views and nested arrays.
+        let (projected, _) = project_columns(&spec.left, &[column])?;
+        Ok(Self::Projected(Arc::clone(projected.column(0))))
+    }
+}
+
+fn take_range(output: &ArrayRef, start: usize, count: usize) -> DataFusionResult<ArrayRef> {
+    // A bare slice could keep a much larger input alive in the result.
+    let indices = UInt64Array::from_iter_values(start as u64..(start + count) as u64);
+    take(output, &indices, None).map_err(arrow)
+}
+
 struct AsofState {
     schema: SchemaRef,
     left: Arc<[RecordBatch]>,
     left_key: usize,
     left_time: usize,
-    left_output: usize,
+    left_output: AsofLeftOutput,
     right_output: ArrayRef,
     latest: AsofMap,
     batch: usize,
@@ -317,6 +342,7 @@ fn build_asof_latest(
 
 impl AsofState {
     fn new(spec: &AsofSpec, schema: SchemaRef, batch_size: usize) -> DataFusionResult<Self> {
+        let left_output = AsofLeftOutput::new(spec)?;
         let (right, right_columns) = project_columns(
             &spec.right,
             &[
@@ -333,7 +359,7 @@ impl AsofState {
             left: Arc::clone(&spec.left.batches),
             left_key: spec.left_key,
             left_time: spec.left_time,
-            left_output: spec.left_output,
+            left_output,
             right_output: Arc::clone(right.column(right_columns[3])),
             latest,
             batch: 0,
@@ -359,51 +385,66 @@ impl AsofState {
         Ok(Some(output))
     }
 
+    /// Called only while the chunk still needs rows from the remaining input.
+    fn next_piece(&mut self, needed: usize) -> (usize, usize, usize) {
+        while self.position == self.left[self.batch].num_rows() {
+            self.batch += 1;
+            self.position = 0;
+        }
+        let start = self.position;
+        let count = needed.min(self.left[self.batch].num_rows() - start);
+        self.position += count;
+        (self.batch, start, count)
+    }
+
+    fn match_rows(
+        &self,
+        input: &RecordBatch,
+        rows: std::ops::Range<usize>,
+        matches: &mut UInt64Builder,
+    ) -> DataFusionResult<()> {
+        let keys = input
+            .column(self.left_key)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| DataFusionError::Internal("native ASOF key must be Utf8".into()))?;
+        let times = timestamps(input.column(self.left_time))?;
+        for row in rows {
+            let index = if keys.is_null(row) {
+                None
+            } else {
+                times.get(row).and_then(|time| {
+                    let entries = self.latest.get(keys.value(row))?;
+                    let index = entries
+                        .binary_search_by_key(&time, |entry| entry.time)
+                        .ok()?;
+                    u64::try_from(entries[index].row).ok()
+                })
+            };
+            matches.append_option(index);
+        }
+        Ok(())
+    }
+
     /// Consume exactly one output chunk, even across empty or sliced inputs.
-    /// Only the requested output column needs copying across input boundaries.
     fn probe(&mut self, rows: usize, matches: &mut UInt64Builder) -> DataFusionResult<ArrayRef> {
         let mut needed = rows;
         let mut parts = Vec::new();
         while needed > 0 {
-            let input = &self.left[self.batch];
-            let start = self.position;
-            let count = needed.min(input.num_rows() - start);
-            self.position += count;
-            if self.position == input.num_rows() {
-                self.batch += 1;
-                self.position = 0;
+            let (batch, start, count) = self.next_piece(needed);
+            let input = &self.left[batch];
+            self.match_rows(input, start..start + count, matches)?;
+            if let AsofLeftOutput::Primitive(column) = self.left_output {
+                let output = input.column(column);
+                if count == rows {
+                    return take_range(output, start, count);
+                }
+                parts.push(output.slice(start, count));
             }
-            if count == 0 {
-                continue;
-            }
-            let keys = input
-                .column(self.left_key)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| DataFusionError::Internal("native ASOF key must be Utf8".into()))?;
-            let times = timestamps(input.column(self.left_time))?;
-            for row in start..start + count {
-                let index = if keys.is_null(row) {
-                    None
-                } else {
-                    times.get(row).and_then(|time| {
-                        let entries = self.latest.get(keys.value(row))?;
-                        let index = entries
-                            .binary_search_by_key(&time, |entry| entry.time)
-                            .ok()?;
-                        u64::try_from(entries[index].row).ok()
-                    })
-                };
-                matches.append_option(index);
-            }
-            let output = input.column(self.left_output);
-            if count == rows {
-                // A bare slice could keep a much larger input alive in the result.
-                let indices = UInt64Array::from_iter_values(start as u64..(start + count) as u64);
-                return take(output, &indices, None).map_err(arrow);
-            }
-            parts.push(output.slice(start, count));
             needed -= count;
+        }
+        if let AsofLeftOutput::Projected(output) = &self.left_output {
+            return take_range(output, output.len() - self.remaining, rows);
         }
         let arrays = parts.iter().map(AsRef::as_ref).collect::<Vec<_>>();
         concat(&arrays).map_err(arrow)
