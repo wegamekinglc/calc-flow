@@ -46,6 +46,9 @@ impl SqlOperator {
 RUST
 mkdir -p "$source_dir/bin"
 cp "$probe_dir/probe.rs" "$source_dir/bin/stream_memory_probe.rs"
+# Extracted commit timestamps can be older than another revision's rlib.
+# Require Cargo to compile this library even with a shared dependency cache.
+touch "$source_dir/lib.rs"
 date -Is
 cargo build --locked --offline --release -p calc-flow --features benchmark-internals --bin stream_memory_probe
 grep -qF "$dir/crates/calc-flow/src/lib.rs" "$CARGO_TARGET_DIR/release/stream_memory_probe.d"

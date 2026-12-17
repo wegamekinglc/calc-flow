@@ -241,7 +241,7 @@ pub struct DataFusionRuntime {
     query_lock: AsyncMutex<()>,
     #[cfg(test)]
     query_lock: Arc<AsyncMutex<()>>,
-    retain_query_metrics: bool,
+    stream_operator: bool,
     metrics: Mutex<Vec<DataFusionQueryMetric>>,
     next_query: AtomicU64,
     #[cfg(test)]
@@ -301,8 +301,8 @@ impl DataFusionRuntime {
     /// Private stream runtimes can outlive arbitrarily many input batches.
     /// Keep the configured policy intact for state compatibility checks.
     #[must_use]
-    pub(crate) fn without_query_history(mut self) -> Self {
-        self.retain_query_metrics = false;
+    pub(crate) fn for_stream_operator(mut self) -> Self {
+        self.stream_operator = true;
         self
     }
 
@@ -362,7 +362,7 @@ impl DataFusionRuntime {
             query_lock: AsyncMutex::new(()),
             #[cfg(test)]
             query_lock: Arc::new(AsyncMutex::new(())),
-            retain_query_metrics: true,
+            stream_operator: false,
             metrics: Mutex::new(Vec::new()),
             next_query: AtomicU64::new(1),
             #[cfg(test)]
@@ -802,7 +802,7 @@ impl DataFusionRuntime {
         let execution_ns = stream_open_ns.saturating_add(collected.collect_ns);
         let batch_envelope_start = Instant::now();
         let output = Batch::table(collected.batches, merged_metadata(tables))?;
-        if !self.retain_query_metrics {
+        if self.stream_operator {
             // Tests distinguish generic SQL fallback from compiled evaluation.
             #[cfg(test)]
             self.next_query.fetch_add(1, Ordering::Relaxed);
@@ -939,7 +939,7 @@ impl DataFusionRuntime {
     ) -> Result<PlannedQuery<'a>> {
         let (registrations, input_adapter_ns, table_register_ns) =
             register_tables(context, tables, node_id, self.input_partitions)?;
-        let diagnostics = self.retain_query_metrics && self.config.collect_diagnostics;
+        let diagnostics = !self.stream_operator && self.config.collect_diagnostics;
         let logical_planning_start = Instant::now();
         let dataframe = plan_statement(context, query)
             .await
@@ -982,6 +982,7 @@ impl DataFusionRuntime {
             && let Some(templates) = templates
         {
             templates.capture(&TemplateCandidate {
+                allow_stream_topk: self.stream_operator && self.selected_udfs.is_empty(),
                 query: query.text(),
                 tables,
                 partitions,
@@ -1818,6 +1819,66 @@ mod tests {
                 .unwrap();
         let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
         BTreeMap::from([("input".into(), input)])
+    }
+
+    #[tokio::test]
+    async fn stream_topk_rebuilds_the_sort_for_each_input() {
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let config = DataFusionConfig::default();
+        let runtime = DataFusionRuntime::new(config)
+            .unwrap()
+            .for_stream_operator();
+        let query = "SELECT a FROM input ORDER BY a NULLS FIRST LIMIT 2";
+        let mut previous = None;
+        for values in [
+            vec![Some(1), Some(2), Some(0)],
+            vec![Some(40), Some(50), Some(60)],
+            vec![None, Some(7), Some(5)],
+            vec![],
+        ] {
+            let record =
+                RecordBatch::try_from_iter(vec![("a", Arc::new(Int32Array::from(values)) as _)])
+                    .unwrap();
+            let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+            let tables = BTreeMap::from([("input".into(), input)]);
+            let actual = runtime.sql(query, &tables, None).await.unwrap();
+            let oracle = DataFusionRuntime::new(config).unwrap();
+            let expected = oracle.sql(query, &tables, None).await.unwrap();
+            assert_eq!(
+                actual.table_payload().unwrap().batches(),
+                expected.table_payload().unwrap().batches()
+            );
+            assert_eq!(oracle.templates.len(), 0);
+            assert!(runtime.metrics().is_empty());
+            assert_eq!(runtime.templates.retained_rows(), 0);
+            let template = runtime
+                .templates
+                .find(query, &tables, 1)
+                .expect("stream top-k template");
+            assert!(template.compiled_expression().is_none());
+            let plan = template.bind(&tables).unwrap();
+            assert_eq!(plan.downcast_ref::<SortExec>().unwrap().fetch(), Some(2));
+            let filter = plan.dynamic_expressions_produced().pop().unwrap();
+            if let Some(prior) = previous.replace(Arc::clone(&filter)) {
+                assert!(!Arc::ptr_eq(&prior, &filter));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_topk_keeps_complex_plans_out_of_the_cache() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default())
+            .unwrap()
+            .for_stream_operator();
+        let input = one_row_input();
+        for query in [
+            "SELECT a FROM input WHERE a >= 0 ORDER BY a LIMIT 2",
+            "SELECT a, COUNT(*) FROM input GROUP BY a ORDER BY a LIMIT 2",
+        ] {
+            runtime.sql(query, &input, None).await.unwrap();
+            assert_eq!(runtime.templates.len(), 0);
+        }
     }
 
     #[tokio::test]

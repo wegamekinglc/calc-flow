@@ -17,7 +17,7 @@ from scripts.benchmark_suite.statistics import paired_round
 from scripts.toolkit import linear_percentile
 
 ARMS = ("base", "candidate")
-CASES = {"on": 8192, "off": 8192, "fallback": 16384}
+CASES = {"on": 8192, "off": 8192, "fallback": 16384, "active": 4096, "filtered": 4096}
 CPU = 20
 
 

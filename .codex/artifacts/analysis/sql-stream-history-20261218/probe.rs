@@ -54,27 +54,42 @@ fn job() -> StreamJobContext {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let case = std::env::args().nth(1).unwrap();
-    if case == "fallback" {
-        let op = SqlOperator::new(
-            "snapshot",
-            "SELECT value FROM p ORDER BY value NULLS FIRST LIMIT 5",
-            vec!["p".into()],
-            vec![],
-        )
-        .unwrap();
-        run(op, SqlOperator::probe_bytes).await;
+    if matches!(case.as_str(), "fallback" | "active" | "filtered") {
+        let query = if case == "filtered" {
+            "SELECT value FROM p WHERE value >= 0 ORDER BY value NULLS FIRST LIMIT 5"
+        } else {
+            "SELECT value FROM p ORDER BY value NULLS FIRST LIMIT 5"
+        };
+        let op = SqlOperator::new("snapshot", query, vec!["p".into()], vec![]).unwrap();
+        run(op, SqlOperator::probe_bytes, case == "active").await;
     } else {
         let mut op = operator();
         op.probe_config(case == "on");
-        run(op, SnapshotSqlOperator::probe_bytes).await;
+        run(op, SnapshotSqlOperator::probe_bytes, false).await;
     }
 }
 
-async fn run<T: StreamOperator>(mut op: T, bytes: fn(&mut T) -> (usize, usize, usize)) {
+async fn run<T: StreamOperator>(
+    mut op: T,
+    bytes: fn(&mut T) -> (usize, usize, usize),
+    active: bool,
+) {
     let job = job();
     let context = StreamOperatorContext::new(&job, "snapshot", None);
     let mut out = EdgeCollector::new(op.output_ports().to_vec());
-    let inputs: Vec<_> = (0..257).map(|v| batch(&[v])).collect();
+    let inputs: Vec<_> = (0..257)
+        .map(|v| {
+            if active {
+                let first = v * 100;
+                let values = (first..first + 32).rev().collect::<Vec<_>>();
+                let expected = (first..first + 5).collect::<Vec<_>>();
+                (batch(&values), batch(&expected))
+            } else {
+                let input = batch(&[v]);
+                (input.clone(), input)
+            }
+        })
+        .collect();
     let mut index = 0;
     let mut commands = io::stdin().lock().lines();
     while let Some(line) = commands.next() {
@@ -94,7 +109,7 @@ async fn run<T: StreamOperator>(mut op: T, bytes: fn(&mut T) -> (usize, usize, u
         let start = Instant::now();
         let mut first = 0;
         for i in 0..count {
-            let input = &inputs[index % inputs.len()];
+            let (input, expected) = &inputs[index % inputs.len()];
             op.process_data("p", input.clone(), &context, &mut out)
                 .await
                 .unwrap();
@@ -106,7 +121,7 @@ async fn run<T: StreamOperator>(mut op: T, bytes: fn(&mut T) -> (usize, usize, u
             let result = messages[0].as_data().unwrap();
             assert_eq!(
                 result.table_payload().unwrap().batches(),
-                input.table_payload().unwrap().batches()
+                expected.table_payload().unwrap().batches()
             );
             assert_eq!(result.metadata(), input.metadata());
             index += 1;

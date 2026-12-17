@@ -25,6 +25,7 @@ use datafusion::{
     },
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{Expr, LogicalPlan, Volatility},
+    physical_expr::{LexOrdering, expressions::Column},
     physical_plan::{
         ExecutionPlan,
         aggregates::AggregateExec,
@@ -58,6 +59,7 @@ pub(crate) struct QueryTemplate {
     /// traversal order.
     scans: Vec<(String, usize)>,
     plan: Arc<dyn ExecutionPlan>,
+    stream_topk: Option<StreamTopK>,
     pub(crate) logical_plan: String,
     pub(crate) physical_plan_text: String,
     compiled: OnceLock<Option<Arc<CompiledExpression>>>,
@@ -66,7 +68,7 @@ pub(crate) struct QueryTemplate {
 impl QueryTemplate {
     /// Compiled row-local steps for a single-table template, when eligible.
     pub(crate) fn compiled_expression(&self) -> Option<Arc<CompiledExpression>> {
-        if self.inputs.len() != 1 {
+        if self.inputs.len() != 1 || self.stream_topk.is_some() {
             return None;
         }
         self.compiled
@@ -80,7 +82,7 @@ impl QueryTemplate {
         tables: &BTreeMap<String, Batch>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let mut scans = self.scans.iter();
-        Arc::clone(&self.plan)
+        let bound = Arc::clone(&self.plan)
             .transform_up(|node| {
                 if memory_scan(node.as_ref()).is_none() {
                     return Ok(Transformed::no(node));
@@ -98,8 +100,15 @@ impl QueryTemplate {
                         ))
                     })?;
                 rebind_scan(node, table.batches(), scan.1)
-            })
-            .map(|transformed| transformed.data)
+            })?
+            .data;
+        if let Some(sort) = &self.stream_topk {
+            // The cutoff, metrics and execution state belong to this input only.
+            return Ok(Arc::new(
+                SortExec::new(sort.order.clone(), bound).with_fetch(Some(sort.fetch)),
+            ));
+        }
+        Ok(bound)
     }
 
     fn matches(&self, query: &str, tables: &BTreeMap<String, Batch>, partitions: usize) -> bool {
@@ -121,6 +130,7 @@ impl QueryTemplate {
 
 /// Planned query parts from which a template may be captured.
 pub(crate) struct TemplateCandidate<'a> {
+    pub(crate) allow_stream_topk: bool,
     pub(crate) query: &'a str,
     pub(crate) tables: &'a BTreeMap<String, Batch>,
     pub(crate) partitions: usize,
@@ -199,6 +209,41 @@ impl QueryTemplates {
     }
 }
 
+/// Only immutable column ordering and the limit survive between batches.
+/// A fetched sort itself owns mutable pruning bounds and cannot be rebound.
+struct StreamTopK {
+    order: LexOrdering,
+    fetch: usize,
+}
+
+fn stream_topk<'a>(
+    candidate: &TemplateCandidate<'a>,
+) -> Option<(&'a Arc<dyn ExecutionPlan>, StreamTopK)> {
+    if !candidate.allow_stream_topk || candidate.partitions != 1 || candidate.tables.len() != 1 {
+        return None;
+    }
+    let sort = candidate.physical.downcast_ref::<SortExec>()?;
+    let fetch = sort.fetch()?;
+    let scan = memory_scan(sort.input().as_ref())?;
+    if sort.preserve_partitioning()
+        || scan.partitions().len() != 1
+        || scan.fetch().is_some()
+        || !sort
+            .expr()
+            .iter()
+            .all(|key| key.expr.downcast_ref::<Column>().is_some())
+    {
+        return None;
+    }
+    Some((
+        sort.input(),
+        StreamTopK {
+            order: sort.expr().clone(),
+            fetch,
+        },
+    ))
+}
+
 fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
     let inputs = candidate
         .tables
@@ -208,14 +253,17 @@ fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
             Some((alias.clone(), schema))
         })
         .collect::<Option<Vec<_>>>()?;
-    let eligible =
-        only_immutable_functions(candidate.logical) && reusable_tree(candidate.physical.as_ref());
+    let (source, stream_topk) = match stream_topk(candidate) {
+        Some((input, sort)) => (input, Some(sort)),
+        None => (candidate.physical, None),
+    };
+    let eligible = only_immutable_functions(candidate.logical) && reusable_tree(source.as_ref());
     if !eligible {
         return None;
     }
-    let scans = scan_bindings(candidate.physical, candidate.tables)?;
+    let scans = scan_bindings(source, candidate.tables)?;
     // Empty scans keep the cached tree from retaining the first input rows.
-    let plan = Arc::clone(candidate.physical)
+    let plan = Arc::clone(source)
         .transform_up(|node| {
             let partitions =
                 memory_scan(node.as_ref()).map_or(1, |scan| scan.partitions().len().max(1));
@@ -229,6 +277,7 @@ fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
         partitions: candidate.partitions,
         scans,
         plan,
+        stream_topk,
         logical_plan: candidate.logical_plan.to_owned(),
         physical_plan_text: candidate.physical_plan_text.to_owned(),
         compiled: OnceLock::new(),

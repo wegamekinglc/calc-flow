@@ -49,3 +49,27 @@ bash "$d/build.sh" base 2b866aad59430f3b83a4e34130f070042d40e1ae
 bash "$d/build.sh" candidate HEAD
 PYTHONPATH=. python "$d/measure.py" > target/stream-sql.jsonl
 ```
+
+## Revision after the fallback regression
+
+The initial implementation at `fa1e0e75` failed the ordinary ordered SQL
+case. The paired intervals were +11.95% to +15.87% and +9.04% to +15.56%.
+[These samples](rejected.jsonl) stay separate. The initial probe and plan
+are available at [that revision](https://github.com/wegamekinglc/calc-flow/tree/fa1e0e75774e25e77837f49ab698eea4a70d7f76/.codex/artifacts/analysis/sql-stream-history-20261218).
+
+For the new implementation, repeat all three original cases and their
+sample counts against the same frozen main. The third case now tests
+rebuilding a direct bounded sort from immutable column ordering and a
+fresh scan. Also exercise two controls for that change.
+
+4. Each of 4,096 updates sorts 32 rows with a changing value range and
+   returns the lowest five. This exercises an active limit and verifies
+   that stale bounds cannot discard a later input.
+5. Each of 4,096 updates filters one row before a bounded sort. This guards
+   ordinary fallback when the sort input requires more than a direct scan.
+
+Use the same two rounds of ten pairs plus warmup, CPU, build configuration
+and acceptance rules. Total measurement budget is 600 seconds including
+both new controls. Reuse the baseline library with the revised probe.
+Estimate one minute to relink it and five to twelve minutes for the new
+release build. Retain all samples and stop on any invalid result.

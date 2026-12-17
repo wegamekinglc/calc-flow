@@ -12,9 +12,16 @@ expression steps as stream expressions after its first execution. Later calls
 with the same query, input alias and exact schema avoid rebinding and scheduling
 a new physical plan. Filter state is fresh for each call. Selected UDFs,
 non-immutable functions, aggregates, sorts, limits and unsupported plan shapes
-retain their existing execution paths. This reuse does not change configured
+stay outside compiled row-local evaluation. This reuse does not change configured
 DataFusion partition policy or aggregate reduction order. Stream callback
 metrics cover both paths.
+
+For single-partition stream SQL with one alias and no selected UDFs, a
+bounded sort on plain columns directly over an unordered in-memory scan
+can reuse its empty scan, ordering and limit. Each batch gets a new
+DataFusion sort and a fresh dynamic filter. The previous batch's cutoff
+cannot exclude later values. More complex bounded sorts keep replanning.
+Batch and snapshot SQL retain their existing planning rules.
 
 Batch expression nodes with a proven column-only projection and an exact input
 schema can reuse the Arrow arrays. This covers projection nodes around symbolic
