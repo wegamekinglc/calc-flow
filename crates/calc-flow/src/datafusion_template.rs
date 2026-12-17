@@ -216,6 +216,24 @@ struct StreamTopK {
     fetch: usize,
 }
 
+impl StreamTopK {
+    fn from_sort(sort: &SortExec) -> Option<Self> {
+        let fetch = sort.fetch()?;
+        if sort.preserve_partitioning()
+            || !sort
+                .expr()
+                .iter()
+                .all(|key| key.expr.downcast_ref::<Column>().is_some())
+        {
+            return None;
+        }
+        Some(Self {
+            order: sort.expr().clone(),
+            fetch,
+        })
+    }
+}
+
 fn stream_topk<'a>(
     candidate: &TemplateCandidate<'a>,
 ) -> Option<(&'a Arc<dyn ExecutionPlan>, StreamTopK)> {
@@ -223,25 +241,12 @@ fn stream_topk<'a>(
         return None;
     }
     let sort = candidate.physical.downcast_ref::<SortExec>()?;
-    let fetch = sort.fetch()?;
+    let spec = StreamTopK::from_sort(sort)?;
     let scan = memory_scan(sort.input().as_ref())?;
-    if sort.preserve_partitioning()
-        || scan.partitions().len() != 1
-        || scan.fetch().is_some()
-        || !sort
-            .expr()
-            .iter()
-            .all(|key| key.expr.downcast_ref::<Column>().is_some())
-    {
+    if scan.partitions().len() != 1 || scan.fetch().is_some() {
         return None;
     }
-    Some((
-        sort.input(),
-        StreamTopK {
-            order: sort.expr().clone(),
-            fetch,
-        },
-    ))
+    Some((sort.input(), spec))
 }
 
 fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
