@@ -1307,8 +1307,9 @@ partition count match a plan made only of data-independent operators over
 in-memory scans; joins plan every call. Compiled evaluation checks
 cancellation/deadlines at record boundaries
 and before emission, yielding between multiple input record batches.
-Runner callback metrics cover both execution paths. Private stream
-runtimes skip per-query history, including diagnostic plan text.
+Runner callback metrics cover both execution paths. The long-lived
+runtimes used by SQL, snapshot SQL and expression stream operators skip
+per-query history, including diagnostic plan text.
 Snapshot SQL plans each replacement against the current relations and
 keeps no reusable query templates.
 

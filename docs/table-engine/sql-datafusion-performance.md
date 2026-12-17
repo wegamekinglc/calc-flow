@@ -118,9 +118,9 @@ into extra table partitions does not add parallelism for this workload.
 Batch `RunResult.datafusion_metrics` and a directly constructed
 `DataFusionRuntime` keep the history of successful DataFusion queries.
 The `collect_diagnostics` setting controls the detail in those records.
-Private runtimes owned by stream operators skip query history, plan text
-and recursive physical metrics for both settings. Use runner callback
-metrics to observe stream execution.
+The long-lived runtimes used by SQL, snapshot SQL and expression stream
+operators skip query history, plan text and recursive physical metrics
+for both settings. Use runner callback metrics to observe stream execution.
 
 Each `DataFusionQueryMetric` records configured, requested and effective
 partitions; the host capacity; decision inputs and reason; input and output row

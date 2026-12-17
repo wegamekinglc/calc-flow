@@ -9,9 +9,9 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
-- 2026-12-18 — Stop accumulating query history in private stream runtimes
-  and avoid caching unused snapshot SQL plans. [Batch and standalone query
-  metrics](docs/table-engine/sql-datafusion-performance.md#telemetry) retain
+- 2026-12-18 — Stop accumulating query history in long-lived stream SQL
+  and expression runtimes and avoid caching unused snapshot SQL plans.
+  [Batch and standalone query metrics](docs/table-engine/sql-datafusion-performance.md#telemetry) retain
   their existing detail and ordering.
 
 - 2026-12-17 — Reuse verified key cycles across [tumbling window sums](docs/table-engine/runtime-envelope.md#window-state-and-storage),

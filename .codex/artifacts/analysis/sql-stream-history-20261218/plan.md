@@ -14,8 +14,9 @@ sampling and teardown. Stop on invalid results or timeout.
 2. Repeat the same workload with diagnostics disabled to isolate retention
    even without plan strings.
 3. Execute 16,384 ordinary one-row stream SQL updates per sample with
-   ORDER BY and LIMIT, default diagnostics. This exercises the noncompiled
-   fallback, where ordinary template reuse must survive.
+   ORDER BY and LIMIT, default diagnostics. This exercises ordinary SQL
+   fallback with replanning on every call. A fetch limit excludes template
+   reuse. Separate tests check compiled execution and reusable templates.
 
 Use one Tokio caller thread pinned to CPU 20, 257 cyclic one-row inputs,
 an immediate draining collector and no checkpointing. Compare every returned

@@ -285,10 +285,11 @@ for queue sizing, input microbatches and execution limits.
   rewrites and diagnostics. The configured partition count is subject to
   work-size caps. SQL state transitions and stream task scheduling have
   separate controls.
-- Query telemetry breaks out planning, execution, output rows and repartition
-  or sort work. A native direct projection contributes node timing.
-  DataFusion query metrics record actual DataFusion execution. Enable
-  diagnostics when examining physical plan or rewrite details.
+- Batch and standalone DataFusion query metrics break out planning,
+  execution, output rows and repartition or sort work. A native direct
+  projection contributes node timing. Enable diagnostics to examine
+  physical plan or rewrite details. Stream SQL uses runner callback
+  metrics and skips per-query history.
 
 [Configuration and telemetry](sql-datafusion-performance.md#configuration) ·
 [Rolling rewrite proof and fallback](sql-datafusion-performance.md#rolling-rewrite-boundary)
