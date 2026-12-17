@@ -1,0 +1,169 @@
+2026-12-18T00:59:19+08:00
+   Compiling calc-flow v2026.12.17 (./crates/calc-flow)
+    Finished `test` profile [unoptimized] target(s) in 5m 15s
+     Running unittests src/lib.rs (target/debug/deps/calc_flow-b9f9725826d1e736)
+
+running 64 tests
+test operator::cross_section::columnar::tests::canonical_cycles_skip_scalar_tie_checks_on_sliced_input ... ok
+test operator::cross_section::tests::declaration_validation_reports_each_stable_field ... ok
+test operator::cross_section::tests::columnar_bound_covers_nullable_flat_payloads ... ok
+test operator::cross_section::tests::complete_sorted_mean_group_uses_columnar_input ... ok
+test operator::cross_section::tests::columnar_mean_respects_open_state_budget_before_buffering ... ok
+test operator::cross_section::tests::columnar_mean_duplicate_batch_keeps_pending_state ... ok
+test operator::cross_section::tests::columnar_mean_accepts_split_arrow_batches ... ok
+test operator::cross_section::tests::columnar_mean_admission_covers_checkpoint_materialization_of_wide_rows ... ok
+test operator::cross_section::tests::cached_bucket_base_matches_the_uncached_division ... ok
+test operator::cross_section::tests::columnar_bound_over_budget_uses_exact_row_admission ... ok
+test operator::cross_section::tests::closing_groups_survive_a_failed_watermark_emit ... ok
+test operator::cross_section::tests::failed_watermark_emit_restores_budget_charge ... ok
+test operator::cross_section::tests::columnar_mean_preserves_null_nan_and_infinity_policy ... ok
+test operator::cross_section::tests::group_coordinates_reject_unrepresentable_ranges ... ok
+test operator::cross_section::tests::key_values_cover_every_scalar_and_total_order_variant ... ok
+test operator::cross_section::tests::columnar_mean_checkpoint_materializes_pending_batch ... ok
+test operator::cross_section::columnar::tests::changed_cycles_keep_timestamp_entity_and_sequence_order ... ok
+test operator::cross_section::tests::grouped_rank_preserves_canonical_input_buffers ... ok
+test operator::cross_section::tests::frontier::overflowing_last_group_rejects_watermarks_without_removing_any_rows ... ok
+test operator::cross_section::tests::columnar_mean_partial_watermark_restores_open_group ... ok
+test operator::cross_section::tests::late::side_output_checks_open_state_budget_before_emitting_late_rows ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_aborted_emit_poison_is_retained ... ok
+test operator::cross_section::tests::late_metrics_and_chunking_cover_failure_boundaries ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_invalid_time_and_key_are_never_diagnostics ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_emit_failure_preserves_state_and_forbids_live_retry ... ok
+test operator::cross_section::tests::industry_reordering_preserves_nulls_and_rejects_cross_group_duplicates ... ok
+test operator::cross_section::tests::metadata_accessors_and_empty_group_record_are_observable ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_empty_no_watermark_and_independent_sequences ... ok
+test operator::cross_section::tests::open_groups_survive_a_failed_end_emit ... ok
+test operator::cross_section::tests::order_and_statistic_helpers_cover_edge_semantics ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_rejects_bucket_overflow_and_cross_group_duplicates ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_schema_cancellation_and_metric_sink_fail_before_emit ... ok
+test operator::cross_section::tests::optimized::shared_float_outputs_avoid_scalar_preparation ... ok
+test operator::cross_section::tests::optimized::ordered_float_outputs_keep_signed_zero_and_null_placement ... ok
+test operator::cross_section::tests::output_validation_reports_each_stable_field ... ok
+test operator::cross_section::tests::schema_compilation_rejects_unsupported_columns ... ok
+test operator::cross_section::tests::segment_schema_metadata_rejects_mismatch_and_missing_identity ... ok
+test operator::cross_section::tests::snapshot_segments_revalidate_presence_length_and_checksum ... ok
+test operator::cross_section::tests::optimized::regression_on_sequence_keeps_shared_outputs_columnar ... ok
+test operator::cross_section::tests::snapshot_metadata_rejects_each_identity_and_inventory_mismatch ... ok
+test operator::cross_section::tests::test_columnar_rank_batch_reuses_canonical_input_columns ... ok
+test operator::cross_section::tests::type_tables_cover_every_supported_key_and_numeric_class ... ok
+test operator::periodic_utf8::tests::periodic_offsets_check_every_block_position_and_tail ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_preflight_errors_leave_the_whole_envelope_uninstalled ... ok
+test operator::cross_section::tests::late::test_native_late_cross_section_exact_and_bucket_boundaries_match_drop ... ok
+test operator::cross_section::tests::test_side_output_direct_execution_completes_both_ports ... ok
+test operator::cross_section::tests::streaming_mean_reorders_the_shared_group_only_after_validating_duplicates ... ok
+test operator::cross_section::tests::optimized::repeated_disorder_sorts_only_one_distinct_entity_cycle ... ok
+test operator::cross_section::tests::test_columnar_rank_stream_retains_the_open_group_across_sorted_envelopes ... ok
+test operator::cross_section::tests::timestamp_regression_uses_general_grouping ... ok
+test operator::rolling::kernel::tests::direct_stream_order_proof_matches_row_encoding_at_boundaries ... ok
+test operator::rolling::kernel::tests::test_repeated_utf8_routing_handles_small_and_nullable_input ... ok
+test operator::cross_section::tests::late::test_late_preflight_cross_section_does_not_copy_oversize_late_payload ... ok
+test operator::rolling::kernel::tests::direct_stream_order_proof_does_not_encode_every_row ... ok
+test operator::rolling::kernel::tests::test_repeated_utf8_routing_matches_encoded_routing_with_bounded_row_visits ... ok
+test operator::cross_section::tests::optimized::changed_entity_cycles_fall_back_to_checked_tie_order ... ok
+test operator::cross_section::tests::streaming_mean_reorders_ties_across_arrow_batches ... ok
+test operator::cross_section::tests::frontier::closing_one_group_checks_only_the_prefix_and_tail ... ok
+test operator::rolling::kernel::tests::test_repeated_utf8_routing_rejects_inexact_cycles ... ok
+test operator::rolling::kernel::tests::periodic_stream_order_skips_per_row_comparisons_on_sliced_input ... ok
+test operator::rolling::kernel::tests::periodic_stream_order_rejects_bad_cycles_before_scanning_key_bytes ... ok
+test operator::rolling::kernel::tests::periodic_stream_order_preserves_first_violation_and_ties ... ok
+test operator::rolling::kernel::tests::direct_stream_order_proof_matches_row_encoding ... ok
+test operator::cross_section::tests::frontier::nonclosing_watermarks_probe_only_the_frontier_endpoints ... ok
+
+test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 3602 filtered out; finished in 0.39s
+
+   Compiling calc-flow v2026.12.17 (./crates/calc-flow)
+    Finished `test` profile [unoptimized] target(s) in 1m 56s
+     Running tests/cross_section_acceptance.rs (target/debug/deps/cross_section_acceptance-b393b6890e47ef3b)
+
+running 2 tests
+test matrix_reference_values_match_the_frozen_semantics ... ok
+test matrix_results_are_identical_across_segmentations_interleavings_and_lifecycles ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/cross_section_batch.rs (target/debug/deps/cross_section_batch-f430f63269fbcec2)
+
+running 31 tests
+test batch_infinities_stay_numeric_and_undefined_results_are_nan ... ok
+test batch_grouped_feature_min_samples_gates_selection_and_fill ... ok
+test batch_duplicate_row_identity_fails_before_output ... ok
+test batch_one_infinity_sign_classifies_the_mean ... ok
+test batch_empty_input_emits_an_empty_schema_correct_batch ... ok
+test batch_grouped_features_share_fixed_bucket_boundaries ... ok
+test batch_demean_and_population_zscore_use_valid_samples_only ... ok
+test batch_fixed_buckets_floor_divide_and_close_on_bucket_end ... ok
+test batch_duplicate_identity_across_partition_groups_fails ... ok
+test batch_output_schema_appends_declared_outputs ... ok
+test batch_descending_direction_reverses_the_order ... ok
+test batch_grouped_features_share_partition_order_and_missing_value_rules ... ok
+test batch_integer_order_statistics_preserve_values_above_f64_precision ... ok
+test batch_ranks_ties_and_nulls_with_canonical_row_order ... ok
+test batch_nan_rows_are_excluded_and_produce_nan ... ok
+test batch_winsorize_maps_undefined_infinite_quantiles_to_nan ... ok
+test grouped_feature_arguments_fail_closed ... ok
+test ordering_fields_reject_invalid_declarations ... ok
+test output_colliding_with_an_input_field_is_rejected ... ok
+test int64_measured_columns_are_supported ... ok
+test batch_winsorize_and_mean_fill_preserve_float32 ... ok
+test batch_winsorize_uses_type_seven_quantiles_per_partition ... ok
+test non_numeric_input_column_is_rejected ... ok
+test unknown_and_missing_spec_fields_are_rejected ... ok
+test ordering_only_fields_on_statistics_are_rejected_by_the_strict_shape ... ok
+test batch_rank_tie_min_and_max_use_class_extremes ... ok
+test batch_winsorize_min_samples_nulls_valid_rows_but_preserves_nan ... ok
+test zero_bucket_width_is_rejected ... ok
+test validate_returns_the_derived_output_schema ... ok
+test batch_sample_ddof_and_min_samples_gate_results ... ok
+test batch_null_placement_first_and_last_form_one_tied_class ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/cross_section_state.rs (target/debug/deps/cross_section_state-be847f14fbb47f4f)
+
+running 12 tests
+test an_empty_state_checkpoint_carries_no_segments ... ok
+test test_late_restored_sequence_overflow_rejects_envelope_without_output_or_state_change ... ok
+test empty_snapshot_restores_a_fresh_operator ... ok
+test test_late_snapshot_rejects_corruption_without_installing_state ... ok
+test restored_state_rejects_a_different_pipeline_identity ... ok
+test test_late_snapshot_extension_restores_sequence_and_reset ... ok
+test checkpoint_epochs_must_advance_strictly ... ok
+test restore_rejects_state_over_runtime_budget_without_changing_live_rows ... ok
+test restore_rejects_state_from_a_different_configuration ... ok
+test restore_rejects_a_corrupted_segment ... ok
+test half_built_group_checkpoint_recovery_matches_uninterrupted_execution ... ok
+test terminal_flush_after_restore_releases_state_for_a_duplicate_identity ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cross_section_stream.rs (target/debug/deps/cross_section_stream-7939eec4d85a7631)
+
+running 15 tests
+test duplicate_identity_within_one_envelope_fails_transactionally ... ok
+test duplicate_identity_across_partition_groups_fails_transactionally ... ok
+test bucketed_groups_close_on_bucket_end ... ok
+test open_state_row_limit_rejects_an_envelope_without_changing_groups ... ok
+test closing_a_group_releases_its_state_budget ... ok
+test end_of_input_flushes_every_open_group_once_in_canonical_order ... ok
+test allowed_lateness_defers_group_closing ... ok
+test unknown_ingress_is_rejected ... ok
+test state_budget_rejects_invalid_limits_and_legacy_spec_keeps_its_shape ... ok
+test drop_policy_drops_only_the_late_rows_and_records_metrics ... ok
+test group_split_across_batches_emits_once_at_the_closing_watermark ... ok
+test open_state_byte_limit_rejects_one_wide_row ... ok
+test late_error_policy_rejects_the_envelope_transactionally ... ok
+test watermarks_must_advance_strictly ... ok
+test groups_close_independently_and_stream_in_finality_order ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+2026-12-18T01:06:31+08:00
+.................................................                        [100%]
+49 passed, 22 deselected in 0.84s
+canonical 3072 batch and stream passed
+reorder 3072 batch and stream passed
+partition 3072 batch and stream passed
+bucket 3072 batch and stream passed
+Batch and stream hashes, boundaries, and small batch matched.
+    Checking calc-flow v2026.12.17 (./crates/calc-flow)
+    Finished `test` profile [unoptimized] target(s) in 3m 34s

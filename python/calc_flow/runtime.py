@@ -490,6 +490,38 @@ class SourceBinding:
             DisabledWatermarks() if watermark_policy is None else watermark_policy,
         )
 
+    @classmethod
+    def from_complete_ticks(
+        cls,
+        data: TableData,
+        *,
+        event_time: str,
+        budget: EdgeBudget | None = None,
+    ) -> SourceBinding:
+        """Pack a materialized table into batches of complete timestamps.
+
+        The event time must be a non-null, nondecreasing microsecond timestamp.
+        The native source coalesces Arrow chunks within the row and byte limits
+        and emits a watermark at the last timestamp of every batch. A timestamp
+        that cannot fit alone is rejected. No durable replay is provided.
+        """
+        from calc_flow.compute import _arrow_table
+
+        if not isinstance(event_time, str) or not event_time:
+            raise ValueError("source.complete_ticks.event_time: expected column name")
+        limits = EdgeBudget() if budget is None else budget
+        if not isinstance(limits, EdgeBudget):
+            raise TypeError("source.complete_ticks.budget: expected EdgeBudget")
+        batch = (
+            data
+            if isinstance(data, _native.Batch)
+            else _native.Batch.from_pyarrow(_arrow_table(data, "source.complete_ticks"))
+        )
+        source = _native._ArrowSource._complete_ticks(
+            batch, limits.max_rows, limits.max_bytes, event_time
+        )
+        return cls(source, watermark_policy=SourceProvidedWatermarks())
+
     def _native_capabilities(self) -> dict[str, object]:
         value = self.source.capabilities()
         if not isinstance(value, SourceCapabilities):

@@ -426,7 +426,7 @@ cutoffs, late-data errors, and multi-source progress.
 the same native source to an explicit `StreamingRunner`. `budget` defaults to
 `EdgeBudget()` and must fit the runner's edge budget. Its default watermark
 policy is `DisabledWatermarks`; select `BoundedOutOfOrderness` explicitly for
-event-time progress. Materialized input cannot provide native watermarks.
+event-time progress. This factory cannot provide native watermarks.
 The explicit factory preserves the imported Arrow schema and table `Batch`
 metadata; expression streams normalize schema metadata as ordinary iterables do.
 Each runner has an independent cursor; the reusable binding retains its imported
@@ -436,6 +436,24 @@ edge byte limits do not bound input storage or process RSS. Neither this cursor
 nor opt-in temporary convenience checkpoints provide persistent replay or
 exactly-once delivery.
 Readers and arbitrary Arrow stream providers are not accepted by this factory.
+
+`SourceBinding.from_complete_ticks(data, *, event_time, budget=None)` accepts
+one materialized Arrow table, record batch or table `Batch`. It validates the
+whole input at binding construction. The named microsecond timestamps must
+be non-null and nondecreasing. Each batch ends at a timestamp boundary and
+is followed by an inclusive source watermark at that timestamp. The source
+can group rows across Arrow chunks. A timestamp that exceeds either budget
+alone raises `ValueError`. Empty records produce no events. The binding owns
+its watermark policy, retains the imported buffers and an immutable list of
+cuts, and has no durable replay. Snapshot SQL requires whole relations and
+rejects this binding.
+
+`Runtime.single_worker()` creates a runtime with separate registrations and
+caches. All such runtimes share one process-local Tokio worker for native
+execution, including the stream driver. `runtime.worker_threads` reports the
+worker count of that runtime's Tokio executor. Python callbacks still run on
+their event loop. Default runtimes and process CPU affinity are unchanged.
+See [cross-section execution choices](streaming-guide.md#cross-section-execution-choices).
 
 `StreamResults` supports async context management, async iteration, idempotent
 `aclose()`, and a `job` property available after successful entry. A context
@@ -514,11 +532,11 @@ have no combined order. A call can emit no rows until progress closes them.
 
 Construction, including `restore=True`, compiles and rejects a running event
 loop with `RuntimeError`. A session admits one dynamic table input feeding
-rolling `cf.ts` features, row-local expressions such as `with_columns`,
-`select`, and `filter`, and `union_all`. Static parameters and native array
+rolling `cf.ts` and cross-section `cf.cs` features, row-local expressions such
+as `with_columns`, `select`, and `filter`, and `union_all`. Static parameters and native array
 inputs to these table declarations raise `ValueError` before compilation.
 Native admission rejects other
-node kinds, including SQL, snapshot SQL, cross-section, window, join, ASOF,
+node kinds, including SQL, snapshot SQL, window, join, ASOF,
 DISTINCT, ordering, and external-provider nodes, and outputs that request
 ExactlyOnce delivery, with `ConfigError`; use `stream` or `StreamingRunner`
 for those graphs. For ordered floating vectors, use the public

@@ -27,8 +27,9 @@ A table session accepts Arrow batches and returns the rows emitted by each
 `push`, `advance`, or `finish`. An empty result can mean data is still open
 at the current watermark. `finish` ends the input and flushes the graph.
 `close` releases state and discards open rows. The admitted table graph
-supports rolling features, row-local expressions, and union. SQL, joins and
-event-time window aggregates use the async stream or runner path. Sessions
+supports rolling and cross-section features, row-local expressions, and
+union. SQL, joins and event-time window aggregates use the async stream
+or runner path. Sessions
 support explicit capture with managed storage. The caller owns the input
 position and resumes by providing later batches. [Session API](python-api.md#stream-sessions)
 
@@ -88,8 +89,8 @@ state instance, and a sink task owns each graph output. An operator task
 initializes its own DataFusion runtime when SQL or expression work requires
 one. Fan-out shares immutable Arrow payload buffers, and each output edge
 applies its capacity independently. A slow sink can backpressure upstream.
-An admitted single-source chain of Rolling, Expression, or native array
-sequence nodes can drain inline in the source task when running without
+An admitted single-source chain of Rolling, CrossSection, Expression, or
+native array sequence nodes can drain inline in the source task when running without
 checkpointing or restore. It still uses logical task identities and bounded
 sink delivery. [Task and state contracts](runtime-envelope.md#operator-tasks-and-barrier-alignment)
 

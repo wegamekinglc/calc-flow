@@ -66,9 +66,10 @@ tasks. By default it keeps state in memory. Pass
 `options=cf.RunOptions(checkpoint_directory=path)` for durable v4 checkpoints.
 Set `restore=True` in the options to resume the highest complete session epoch,
 then supply later input batches. A session admits one dynamic input feeding
-rolling, row-local expression, and union stages. Use a stream instead for async sources, several
-dynamic inputs, other operators, status observation, or bounded queue
-backpressure, and an explicit runner for connector and sink delivery contracts.
+rolling, cross-section, row-local expression, and union stages. Use a stream
+for async sources, several dynamic inputs, other operators, status observation
+or bounded queue backpressure. Use an explicit runner for connector and sink
+delivery contracts.
 Start with the [synchronous session example](../../examples/37_stream_session.py).
 See [stream sessions](python-api.md#stream-sessions) and
 [session watermarks](#session-watermarks).
@@ -797,8 +798,10 @@ are rejected there. See [snapshot SQL](#complete-replacement-snapshot-sql).
 
 Default event-time ordering checks and generated watermarks match iterable
 inputs. An explicit bounded-disorder or disabled policy replaces those checks.
-Materialized sources cannot emit source-provided watermarks. Reader and generic
-C stream providers require separate lifecycle handling and are not accepted.
+These ordinary materialized inputs cannot emit source-provided watermarks.
+For complete timestamps see [the dedicated binding](#cross-section-execution-choices).
+Reader and generic C stream providers require separate lifecycle handling and
+are not accepted.
 
 For explicit runners use `cf.SourceBinding.from_arrow(data, budget=...,
 watermark_policy=...)`. Its default is disabled watermarks, and the supplied
@@ -2119,13 +2122,91 @@ lanes, retaining each entity's arithmetic order. Small, unsupported or severely
 skewed inputs keep their serial paths. Window and cumulative SQL aggregates
 retain their ordered state updates and compensated accumulators.
 
-Finite and streaming cross-section operators can process groups column-wise
-for exact timestamp grouping without partitions. This path requires supported
-Arrow payload columns, `Float64` operands, one `Utf8` entity column, one
-`UInt64` sequence column, and input ordered strictly by time, entity, and
-sequence. Stream admission also requires zero allowed lateness and a late
-policy of `error` or `drop`. Watermarks still close groups, and pending groups
-remain subject to the configured state budget.
+For exact timestamps, [columnar cross-section execution](runtime-envelope.md#columnar-cross-section-execution)
+supports flat Arrow payloads, `Float64` measures, one `Utf8` entity and one
+`UInt64` sequence. Regression also accepts a `UInt64` predictor. Finite input
+can have one `Utf8` partition key. Both finite input and unpartitioned streams
+with nondecreasing event times can reorder rows at time ties. The columnar
+stream path also requires zero allowed lateness and a late policy of `error`
+or `drop`. Watermarks still close groups, and pending groups remain subject to
+the configured state budget.
+
+### Cross-section execution choices
+
+When one consumer needs both the mean and the deviation from that mean,
+select them together using the same input column and group. For example,
+suppose `quotes` declares `event_time` as its event time, `symbol` as its
+entity key and `sequence` as its sequence key. For a Float64 column `x`,
+the following projection shares one cross-section node and emits both
+values in each output batch.
+
+```python
+from calc_flow import cs, exact_time
+
+group = exact_time(quotes["event_time"])
+result = quotes.select(
+    "sequence",
+    mean=cs.mean(quotes["x"], group=group),
+    demean=cs.demean(quotes["x"], group=group),
+)
+```
+
+This preserves the input watermark cadence and avoids a second stream job.
+It assumes the consumer can accept both columns together. Each output batch
+also carries the `sequence` column from the input. Other compatible `cs`
+outputs can share this projection, including ranks and quantile masks.
+
+When the caller already has each batch, use a synchronous session. Supply
+an explicit watermark only when the input is complete through that time.
+For example, `parts` can yield pairs of Arrow tables and UTC datetimes.
+
+```python
+from calc_flow import SourceProvidedWatermarks
+
+with result.session(watermarks=SourceProvidedWatermarks()) as session:
+    tables = [session.push(part, watermark=end) for part, end in parts]
+    tables.append(session.finish())
+```
+
+The same session also accepts partial time groups. Omit the watermark on a
+partial push and use `advance(end)` when the group is complete. The default
+ordered policy keeps the latest timestamp open. Session calls run on the
+calling thread and can block an event loop for the duration of a push.
+
+For an asynchronous replay of a fully materialized `history` matching
+`quotes`, pack complete timestamps across Arrow chunks. This example
+limits each batch to 32,000 rows and 64 MiB. The source emits a watermark
+at the last timestamp in each batch, including the last batch.
+
+```python
+import calc_flow as cf
+
+runtime = cf.Runtime.single_worker()
+budget = cf.EdgeBudget(max_rows=32_000, max_bytes=64 << 20)
+source = cf.SourceBinding.from_complete_ticks(
+    history, event_time="event_time", budget=budget
+)
+
+
+async def replay_ticks():
+    async with result.stream(source, runtime=runtime) as results:
+        return [table async for table in results]
+```
+
+This factory validates non-null, nondecreasing microsecond timestamps and
+checks that each timestamp fits the budget. It changes message, cursor and
+watermark boundaries. Use the original source for live data, replayable
+cursors or required intermediate progress. Packing larger batches can delay
+the first result. A higher edge budget alone leaves original chunks intact.
+
+All `Runtime.single_worker()` instances share one Tokio worker. This option
+can reduce scheduling overhead for a small stream, while unrelated default
+runtimes keep their normal scheduling. Python callbacks stay on their event
+loop. Processor affinity is a separate deployment choice. For a dedicated
+Linux process, `taskset -c 20 python stream_job.py` selects logical CPU 20
+when available. The library never changes process affinity.
+
+### State limits
 
 Rolling, cross-section and window nodes default to the JSON counter range,
 9,007,199,254,740,991 rows and logical bytes, without a smaller implicit state

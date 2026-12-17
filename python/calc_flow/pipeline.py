@@ -176,6 +176,21 @@ class Runtime:
         default_factory=dict, repr=False, compare=False
     )
 
+    @classmethod
+    def single_worker(cls) -> Runtime:
+        """Build a runtime on the shared single-worker executor for small streams.
+
+        All runtimes created by this method share one process-local Tokio
+        worker. Registrations and caches remain separate. Default runtimes,
+        process affinity and the caller's event loop are unchanged.
+        """
+        return cls(_inner=_native.Runtime._single_worker())
+
+    @property
+    def worker_threads(self) -> int:
+        """Number of Tokio workers in this runtime, excluding blocking tasks."""
+        return self._inner._worker_threads()
+
     def _cached_symbolic_compile(
         self, key: object, factory: Callable[[], object], /
     ) -> object:

@@ -1,0 +1,68 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+______________ test_source_event_decode_uses_the_callback_thread _______________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x757df828c180>
+
+    def test_source_event_decode_uses_the_callback_thread(monkeypatch) -> None:
+        original = cf.SourceBinding._native_next
+        decoded = []
+
+        class Stamp:
+            def __index__(self):
+                decoded.append(threading.get_ident())
+                return 1
+
+        async def next_event(binding):
+            event = await original(binding)
+            if event is not None and event[0] == "watermark":
+                return ("watermark", Stamp())
+            return event
+
+        monkeypatch.setattr(cf.SourceBinding, "_native_next", next_event)
+
+        async def run() -> None:
+            source = _temporal_source()
+            group = cf.exact_time(source["ts"])
+            output = source.select(mean=cf.cs.mean(source["price"], group=group))
+            feed = _Feed([_temporal_rows([1]), _watermark(1)])
+            async with output.stream(
+                feed, watermarks=cf.SourceProvidedWatermarks()
+            ) as results:
+                assert [t["mean"].to_pylist() async for t in results] == [[0.0]]
+            assert decoded == [threading.get_ident()]
+
+>       asyncio.run(run())
+
+python/tests/test_stream_results.py:1441:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+../../../../.local/share/uv/python/cpython-3.13.18-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:196: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+../../../../.local/share/uv/python/cpython-3.13.18-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py:119: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../.local/share/uv/python/cpython-3.13.18-linux-x86_64-gnu/lib/python3.13/asyncio/base_events.py:726: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    async def run() -> None:
+        source = _temporal_source()
+        group = cf.exact_time(source["ts"])
+        output = source.select(mean=cf.cs.mean(source["price"], group=group))
+        feed = _Feed([_temporal_rows([1]), _watermark(1)])
+        async with output.stream(
+            feed, watermarks=cf.SourceProvidedWatermarks()
+        ) as results:
+            assert [t["mean"].to_pylist() async for t in results] == [[0.0]]
+>       assert decoded == [threading.get_ident()]
+E       assert [129179404089024] == [129183913219904]
+E
+E         At index 0 diff: 129179404089024 != 129183913219904
+E         Use -v to get more diff
+
+python/tests/test_stream_results.py:1439: AssertionError
+=========================== short test summary info ============================
+FAILED python/tests/test_stream_results.py::test_source_event_decode_uses_the_callback_thread
+1 failed, 74 deselected in 0.74s

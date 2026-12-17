@@ -148,3 +148,11 @@ def test_scheduled_report_rejects_unknown_backend(tmp_path):
             },
             tmp_path,
         )
+
+
+def test_winsorize_has_independent_type_seven_reference():
+    from benchmarks.report_operator_oracles import oracle
+
+    x = np.array([0.0, 10.0, 20.0, 30.0, 5.0, 5.0, 5.0, 5.0])
+    actual = oracle("cs_winsorize", {"x": x, "y": x, "fill": x}, 4)
+    np.testing.assert_allclose(actual, [1.5, 10.0, 20.0, 28.5, 5.0, 5.0, 5.0, 5.0])

@@ -74,7 +74,7 @@ pub struct StreamSessionOptions {
 /// bounded by the operators' own output chunking.
 ///
 /// Construction admits one dynamic input (no static inputs) feeding `Rolling`,
-/// `Expression`, `Union` and native array-sequence nodes, with
+/// `CrossSection`, `Expression`, `Union` and native array-sequence nodes, with
 /// no exactly-once output. Other graphs return
 /// [`CalcFlowError::InvalidArgument`] naming the field and should use
 /// [`StreamingRunner`](crate::StreamingRunner).
@@ -954,8 +954,8 @@ fn admit_plan(plan: &StreamExecutionPlan) -> Result<()> {
     Ok(())
 }
 
-/// Admits `Rolling`, `Expression`, `Union` and native array-sequence nodes;
-/// every other kind stays on `StreamingRunner`.
+/// Admits rolling, cross-section, expression, union and native array-sequence nodes.
+/// Other kinds stay on `StreamingRunner`.
 fn admit_nodes(nodes: &[RuntimeStreamNode]) -> Result<()> {
     nodes
         .iter()
@@ -978,6 +978,7 @@ fn node_rejection(operator: &CompiledStreamOperator) -> Option<String> {
         | CompiledStreamOperator::SyncExpression(_)
         | CompiledStreamOperator::SyncRolling(_)
         | CompiledStreamOperator::Rolling(_)
+        | CompiledStreamOperator::CrossSection(_)
         | CompiledStreamOperator::Union(_) => return None,
         CompiledStreamOperator::SnapshotSql(operator) if operator.is_aligned() => {
             "aligned_snapshot_sql (requires direct replayable sources)"
@@ -987,7 +988,6 @@ fn node_rejection(operator: &CompiledStreamOperator) -> Option<String> {
         | CompiledStreamOperator::BoundedOrder(_)
         | CompiledStreamOperator::Distinct(_) => relational_kind(operator),
         CompiledStreamOperator::Window(_)
-        | CompiledStreamOperator::CrossSection(_)
         | CompiledStreamOperator::StreamJoin(_)
         | CompiledStreamOperator::StreamAsofJoin(_) => keyed_kind(operator),
         CompiledStreamOperator::External(_) => "external",
@@ -1012,7 +1012,6 @@ fn relational_kind(operator: &CompiledStreamOperator) -> &'static str {
 fn keyed_kind(operator: &CompiledStreamOperator) -> &'static str {
     match operator {
         CompiledStreamOperator::Window(_) => "window",
-        CompiledStreamOperator::CrossSection(_) => "cross-section",
         CompiledStreamOperator::StreamJoin(_) => "join",
         _ => "ASOF join",
     }

@@ -133,3 +133,19 @@ async fn overflowing_last_group_rejects_watermarks_without_removing_any_rows() {
         }
     }
 }
+
+#[tokio::test]
+async fn closing_one_group_checks_only_the_prefix_and_tail() {
+    let mut operator =
+        CrossSectionOperator::new("features", Arc::new(input_schema()), valid_spec()).unwrap();
+    let job = mean_job();
+    let context = StreamOperatorContext::new(&job, "features", None);
+    let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+    feed_frontier_record(&mut operator, (100..356).collect(), &context, &mut output).await;
+    GROUP_FINALITY_PROBES.set(0);
+    let closed = operator.take_closing_groups(100, "features").unwrap();
+    let probes = GROUP_FINALITY_PROBES.replace(0);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(operator.state.groups.len(), 255);
+    assert!(probes <= 3, "finality probes = {probes}");
+}

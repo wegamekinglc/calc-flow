@@ -36,11 +36,11 @@ from in-process computation. Report the transport, durable checkpoint
 policy and observation point alongside each result.
 
 The [report operator shard](../docs/benchmark-suite.md#report-operator-comparisons)
-measures 60 individual operators at 64,000 rows across 178 cells. Each case
+measures 61 individual operators at 64,000 rows across 180 cells. Each case
 measures native compiled Batch and ready Streaming. Finance-Python contributes
-58 references, and the inventory marks `rsi20` and `cs_demean` unsupported in
-that backend. Compare revisions within a timing scope and use cross-engine
-medians to describe the selected workload.
+58 references. The inventory marks `rsi20`, `cs_demean` and `cs_winsorize`
+unsupported in that backend. Compare revisions within a timing scope and use
+cross-engine medians to describe the selected workload.
 
 Calc Flow SQL and native streaming each report 1T and 4T configurations.
 Raw DataFusion uses 4T. All other multi-thread engine, warm and diagnostic workers

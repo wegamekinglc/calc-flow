@@ -116,6 +116,7 @@ pub(crate) struct PyContinuousStreamingRunner {
 }
 
 struct RunnerStartState {
+    driver: Option<tokio::runtime::Handle>,
     runner: Mutex<Option<calc_flow::StreamingRunner>>,
     roots: Mutex<Vec<Arc<PythonRoot>>>,
     awaits: Arc<PythonAwaitRegistry>,
@@ -801,6 +802,7 @@ impl PyContinuousStreamingRunner {
     pub(crate) fn from_inner(inner: calc_flow::StreamingRunner) -> Self {
         Self {
             inner: Arc::new(RunnerStartState {
+                driver: None,
                 runner: Mutex::new(Some(inner)),
                 roots: Mutex::new(Vec::new()),
                 awaits: Arc::new(PythonAwaitRegistry::new()),
@@ -1502,6 +1504,7 @@ impl PyContinuousStreamingRunner {
         let ownership = Arc::new(ConnectorOwnership::new());
         let (sources, sinks, mut roots) =
             build_runner_bindings(&plan, sources, sinks, &awaits, &context, &ownership)?;
+        let driver = plan.driver.clone();
         let (plan, plan_owner) = plan.take()?;
         #[cfg(feature = "benchmark-internals")]
         let (plan, sources, sinks) =
@@ -1518,6 +1521,7 @@ impl PyContinuousStreamingRunner {
         )?;
         Ok(Self {
             inner: Arc::new(RunnerStartState {
+                driver,
                 runner: Mutex::new(Some(runner)),
                 roots: Mutex::new(roots),
                 awaits,
@@ -1682,7 +1686,12 @@ impl PyStreamingStartAwaitable {
         let observer = observer_result_future(
             py,
             retain_start_ownership(&self.inner.ownership, async move {
-                let (start, cleanup) = runner.start_with_cleanup();
+                // Construction spawns the lifecycle driver. Its child tasks
+                // inherit this executor. Python observers keep their own loop.
+                let (start, cleanup) = {
+                    let _entered = state.driver.as_ref().map(tokio::runtime::Handle::enter);
+                    runner.start_with_cleanup()
+                };
                 *state.cleanup.lock().await = Some(Box::pin(cleanup));
                 let job = Arc::new(start.await.map_err(streaming_py_err)?);
                 if !state.handoff.offer(&job)? {
@@ -4198,7 +4207,11 @@ binding = Binding()
 
             let plan = Py::new(
                 py,
-                PyStreamExecutionPlan::new(test_stream_plan("python-native-connectors"), py.None()),
+                PyStreamExecutionPlan::new(
+                    test_stream_plan("python-native-connectors"),
+                    py.None(),
+                    None,
+                ),
             )
             .unwrap();
             let checkpoints = Py::new(

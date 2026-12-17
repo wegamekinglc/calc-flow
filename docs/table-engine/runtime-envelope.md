@@ -519,10 +519,10 @@ simultaneous failures still retain their stable task-ID ordering.
 
 ## Operator tasks and barrier alignment
 
-For an admitted single-source chain of Rolling, Expression, or native array
-sequence nodes without checkpoints or restore, the source task drives an inline
-pipeline over session edges after each input event. Logical task reservations
-identify morsel workers and failure origins, and sink emission provides
+For an admitted single-source chain of Rolling, CrossSection, Expression, or
+native array sequence nodes without checkpoints or restore, the source task drives an
+inline pipeline over session edges after each input event. Logical task
+reservations identify morsel workers and failure origins, and sink emission provides
 backpressure through a bounded edge. Pipeline completion releases the reservations.
 
 A managed checkpoint job can use one operator driver for two to eight prepared
@@ -860,8 +860,9 @@ differ from the runner path; everything else follows the per-operator code
 described above.
 
 **Admission.** Construction admits one dynamic source binding and plans with
-Rolling, Expression, Union, and native array-sequence nodes. This includes
-rolling RSI, ATR and MACD and rolling late side outputs. Static inputs and
+Rolling, CrossSection, Expression, Union, and native array-sequence nodes.
+This includes rolling RSI, ATR and MACD, plus late side outputs from rolling
+and cross-section stages. Static inputs and
 ExactlyOnce outputs are outside the admitted set. Python table sessions accept
 and emit Arrow tables. A [native array session](../array-engine/python-api.md#native-array-sessions)
 accepts one floating vector per push and returns an aligned Float64 vector.
@@ -1366,14 +1367,43 @@ paired driver is subsequently aborted.
 
 ### Columnar cross-section execution
 
-For unpartitioned exact-time groups, `CrossSectionOperator` can evaluate
-strictly ordered Arrow records directly. Admission requires a non-null UTC
-microsecond event time, one Utf8 entity key, one non-null `UInt64` sequence
-key, Float64 measure inputs, and supported flat Arrow payload columns.
-Regression residuals require Float64 for both inputs. The order proof covers
-event time, entity, and sequence across record boundaries. A single qualifying
-record shares its Arrow buffers. Multiple qualifying records are validated in
-order before concatenation.
+For exact timestamps, `CrossSectionOperator` can process Arrow columns
+directly. It requires a non-null UTC microsecond event time, one Utf8 entity
+key, one non-null UInt64 sequence key, Float64 measures and supported flat
+Arrow payloads. A regression predictor may be Float64 or UInt64. Regression
+converts the predictor to Float64 for arithmetic only. Identity and ordering
+checks retain the original sequence values.
+
+Batch execution checks order by time, entity and sequence within and across
+records. With nondecreasing time it can reorder ties before grouping. One
+qualifying record can share its Arrow buffers. Multiple records are checked
+before concatenation. Batch execution also supports a
+single Utf8 partition key, ordering rows by partition within each timestamp
+while preserving identity order inside each partition.
+
+When a strictly increasing sequence of non-null Utf8 entities repeats, the
+operator checks the bytes and relative offsets across the record, including
+a partial final cycle. Time must never decrease and must advance strictly
+at each cycle boundary. Otherwise the operator checks the full ordering key
+at time ties.
+
+Columnar streaming accepts unpartitioned input with nondecreasing time.
+Both modes can reorder rows within a timestamp by entity and sequence. When
+every timestamp contains the same sequence of distinct non-null entities,
+the operator can reuse one
+permutation after verifying the complete record and timestamp boundaries.
+Other inputs retain per-group sorting and duplicate checks.
+
+For each measure, the operator prepares only the statistics or ordering needed
+by the requested outputs. Ranking, percentile and selection share sorted
+indices and tie boundaries. A strictly increasing group without nulls or
+NaNs uses row positions directly, including for winsorization endpoints.
+For a measure with no order statistics, mean, demean, z-score and mean fill
+share a direct scan of the Arrow slice and write to typed output builders.
+Only z-score needs the sum of squared deviations on this path. Mean fill
+can reuse an input column with no nulls.
+A single unpartitioned mean uses a dedicated accumulator and broadcasts
+the result to all rows in the group.
 
 Streaming admits `error` and `drop` late-row policies with zero allowed lateness
 and input strictly beyond the current watermark. It keeps pending Arrow rows
@@ -1385,8 +1415,11 @@ can emit pending Arrow rows directly. Checkpoint capture materializes pending
 rows in the existing cross-section Arrow IPC layout.
 
 Inputs outside columnar admission use the general grouped path, including
-fixed buckets, partition keys, and late side output. Both paths share group
-finality, canonical output order, and late-row and duplicate identity semantics.
+fixed buckets, partitioned streams and late side output. Watermarks stop at
+the first open group when the last closing time is representable. Otherwise
+the operator checks closing times in order to report the first overflow.
+Both paths share group finality, canonical output order, late-row handling
+and duplicate identity checks.
 See [cross-section groups](architecture.md#cross-section-groups).
 
 ## Progress and replay

@@ -133,6 +133,7 @@ struct RuntimeSnapshot {
 
 #[pyclass(name = "Runtime", frozen, module = "calc_flow._native")]
 pub(crate) struct PyRuntime {
+    stream_driver: Option<tokio::runtime::Handle>,
     state: RwLock<Option<RuntimeState>>,
 }
 
@@ -148,6 +149,7 @@ impl PyRuntime {
         )
         .expect("built-in connector registration is internally consistent");
         Self {
+            stream_driver: None,
             state: RwLock::new(Some(RuntimeState {
                 providers: Arc::new(calc_flow::ProviderRegistry::default()),
                 connectors: connector_registry.snapshot(),
@@ -331,6 +333,30 @@ impl PyRuntime {
         let tokio = tokio::runtime::Runtime::new()
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(Self::from_tokio(Arc::new(tokio)))
+    }
+
+    #[staticmethod]
+    fn _single_worker(py: Python<'_>) -> PyResult<Self> {
+        // Keep the executor alive for asynchronous teardown even when the last
+        // Python job is abandoned. Only opted-in plans use this worker.
+        static WORKER: pyo3::sync::PyOnceLock<Arc<tokio::runtime::Runtime>> =
+            pyo3::sync::PyOnceLock::new();
+        let tokio = WORKER.get_or_try_init(py, || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("cf-stream")
+                .enable_all()
+                .build()
+                .map(Arc::new)
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        })?;
+        let mut runtime = Self::from_tokio(Arc::clone(tokio));
+        runtime.stream_driver = Some(tokio.handle().clone());
+        Ok(runtime)
+    }
+
+    fn _worker_threads(&self) -> PyResult<usize> {
+        Ok(self.clone_tokio()?.metrics().num_workers())
     }
 
     #[pyo3(name = "_register_native_array")]
@@ -775,8 +801,9 @@ impl PyRuntime {
                 )
             })
             .map_err(crate::error::to_py_err)?;
+        let driver = slf.stream_driver.clone();
         let owner = slf.into_pyobject(py)?.into_any().unbind();
-        Ok(PyStreamExecutionPlan::new(plan, owner))
+        Ok(PyStreamExecutionPlan::new(plan, owner, driver))
     }
 
     fn _compile_stream_connector_results(
@@ -796,8 +823,9 @@ impl PyRuntime {
                 )
             })
             .map_err(crate::error::to_py_err)?;
+        let driver = slf.stream_driver.clone();
         let owner = slf.into_pyobject(py)?.into_any().unbind();
-        Ok(PyStreamExecutionPlan::new(plan, owner))
+        Ok(PyStreamExecutionPlan::new(plan, owner, driver))
     }
 
     fn _compile_stream_graph_project(
@@ -821,8 +849,9 @@ impl PyRuntime {
                 )
             })
             .map_err(crate::error::to_py_err)?;
+        let driver = slf.stream_driver.clone();
         let owner = slf.into_pyobject(py)?.into_any().unbind();
-        Ok(PyStreamExecutionPlan::new(plan, owner))
+        Ok(PyStreamExecutionPlan::new(plan, owner, driver))
     }
 
     #[pyo3(name = "_infer_expression_schema", signature = (select, filter, input_schema))]

@@ -285,6 +285,35 @@ mod tests {
     }
 
     #[test]
+    fn cross_section_admits_inline_execution_without_checkpointing() {
+        let spec = serde_json::from_value(serde_json::json!({
+            "configuration_version": 1, "state_layout_version": 1,
+            "event_time": "ts", "entity_by": ["symbol"], "sequence_by": ["sequence"],
+            "partition_by": [], "grouping": {"kind": "exact_time"},
+            "outputs": [{"kind": "mean", "primitive_version": 1, "input": "price", "output": "avg", "min_samples": 1}],
+            "allowed_lateness_micros": 0, "late_policy": {"kind": "error", "scope": "envelope"},
+            "value_policy": "nan_exclude_preserve_v1"
+        })).unwrap();
+        let cs = crate::CrossSectionOperator::new("features", input_schema(), spec).unwrap();
+        let parts = PipelineBuilder::new("inline-cs")
+            .unwrap()
+            .add_node("features", cs)
+            .unwrap()
+            .compile_stream(
+                &UdfRegistry::new().snapshot(),
+                &StreamRequirements::default(),
+            )
+            .unwrap()
+            .into_runtime_parts(EdgeBudget::default())
+            .unwrap();
+        assert!(super::super::inline_admission(
+            &parts,
+            &BTreeMap::new(),
+            None
+        ));
+    }
+
+    #[test]
     fn exact_rolling_projection_pair_is_eligible() {
         let parts = plan().into_runtime_parts(EdgeBudget::default()).unwrap();
         assert_eq!(
