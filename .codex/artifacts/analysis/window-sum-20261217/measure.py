@@ -156,50 +156,58 @@ def finish(proc):
         raise RuntimeError("worker failed")
 
 
+def start_workers(stack, name, threads, rnd, order):
+    children = {}
+    for arm in order:
+        log = OUT / f"{name}-{threads}-{rnd}-{arm}.log"
+        env = dict(
+            os.environ,
+            TOKIO_WORKER_THREADS=str(threads),
+            PYTHONPATH=os.environ[arm.upper() + "_SITE"]
+            + os.pathsep
+            + os.environ["PYTHONPATH"],
+        )
+        command = [sys.executable, "-P", __file__, arm, name, str(threads)]
+        if threads < 4:
+            affinity = "20" if threads == 1 else "20,22"
+            command = ["taskset", "-c", affinity, *command]
+        proc = subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            stderr=stack.enter_context(log.open("x")),
+        )
+        stack.callback(finish, proc)
+        children[arm] = proc, log
+    for proc, log in children.values():
+        if proc.stdout.readline().strip() != "ready":
+            raise RuntimeError(log.read_text())
+    return children
+
+
+def read_sample(proc, log):
+    proc.stdin.write("sample\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError(log.read_text())
+    return json.loads(line)
+
+
 def run_case(name, threads):
     rows = []
     reference = None
     for rnd in range(ROUNDS):
         with ExitStack() as stack:
-            children = {}
             order = ARMS if rnd == 0 else ARMS[::-1]
-            for arm in order:
-                log = OUT / f"{name}-{threads}-{rnd}-{arm}.log"
-                env = dict(
-                    os.environ,
-                    TOKIO_WORKER_THREADS=str(threads),
-                    PYTHONPATH=os.environ[arm.upper() + "_SITE"]
-                    + os.pathsep
-                    + os.environ["PYTHONPATH"],
-                )
-                command = [sys.executable, "-P", __file__, arm, name, str(threads)]
-                if threads < 4:
-                    affinity = "20" if threads == 1 else "20,22"
-                    command = ["taskset", "-c", affinity, *command]
-                proc = subprocess.Popen(
-                    command,
-                    env=env,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    text=True,
-                    stderr=stack.enter_context(log.open("x")),
-                )
-                stack.callback(finish, proc)
-                children[arm] = proc, log
-            for proc, log in children.values():
-                if proc.stdout.readline().strip() != "ready":
-                    raise RuntimeError(log.read_text())
+            children = start_workers(stack, name, threads, rnd, order)
             for pair in range(SAMPLES + 1):
                 for position, arm in enumerate(
                     order if pair == 0 or pair % 2 else order[::-1]
                 ):
-                    proc, log = children[arm]
-                    proc.stdin.write("sample\n")
-                    proc.stdin.flush()
-                    line = proc.stdout.readline()
-                    if not line:
-                        raise RuntimeError(log.read_text())
-                    sample = json.loads(line)
+                    sample = read_sample(*children[arm])
                     key = (sample["digest"], sample["rows"], sample["batch_rows"])
                     if reference is None:
                         reference = key

@@ -30,26 +30,31 @@ fn add_cycles(
     Ok(())
 }
 
-/// The tile layout already rules out null keys and short records. Compare
-/// bytes and relative offsets in full tiles, and check the suffix by value.
+/// Infer a possible cycle from the first full tile and check any short
+/// suffix by value. The tile layout guarantees non-null keys and two tiles.
+fn cycle_width(keys: &StringArray) -> Option<usize> {
+    let width = (1..=TILE).find(|&i| keys.value(i) == keys.value(0))?;
+    if !TILE.is_multiple_of(width) || !keys.len().is_multiple_of(width) {
+        return None;
+    }
+    let complete = keys.len() / TILE * TILE;
+    (width..TILE)
+        .chain(complete..keys.len())
+        .all(|i| keys.value(i) == keys.value(i % width))
+        .then_some(width)
+}
+
+/// Verify both the bytes and relative offsets of every remaining full tile.
 fn period(
     keys: &StringArray,
     times: &[i64],
     layout: &Utf8Tiles<'_>,
     context: &WindowInputContext<'_>,
 ) -> Result<Option<usize>> {
-    let Some(width) = (1..=TILE).find(|&i| keys.value(i) == keys.value(0)) else {
+    let Some(width) = cycle_width(keys) else {
         return Ok(None);
     };
     let complete = keys.len() / TILE * TILE;
-    if !TILE.is_multiple_of(width)
-        || !keys.len().is_multiple_of(width)
-        || !(width..TILE)
-            .chain(complete..keys.len())
-            .all(|i| keys.value(i) == keys.value(i % width))
-    {
-        return Ok(None);
-    }
     for start in (TILE..complete).step_by(TILE) {
         context.check_cancelled()?;
         if !layout.matches(start) {
@@ -75,6 +80,11 @@ struct Group {
     key: Arc<[u8]>,
     values: Arc<[Option<ScalarValue>]>,
     bytes: u64,
+}
+
+struct SumRun {
+    window: (EventTime, EventTime),
+    rows: usize,
 }
 
 impl WindowAggregateOperator {
@@ -184,6 +194,44 @@ impl WindowAggregateOperator {
         true
     }
 
+    /// Sorted microsecond timestamps make the first open window a
+    /// contiguous prefix. Late rows return to the ordinary resolver.
+    fn next_sum_run(
+        &self,
+        columns: &RecordColumns<'_>,
+        pos: usize,
+        width: usize,
+        context: &WindowInputContext<'_>,
+        scratch: &mut BatchScratch<'_>,
+    ) -> Result<Option<SumRun>> {
+        let id = context.operator_id();
+        let times = columns.event_time.values;
+        let geometry = self.compiled.geometry;
+        context.check_cancelled()?;
+        let first = columns
+            .event_time
+            .normalize(times[pos], id, &self.spec.event_time_column)?;
+        let latest = latest_window_start(first, geometry, &mut scratch.assignment_cache);
+        plan_assignments(
+            &mut scratch.assignment_plan,
+            latest,
+            geometry,
+            context.input_watermark(),
+            id,
+        )?;
+        let &[(start, end)] = scratch.assignment_plan.open.as_slice() else {
+            return Ok(None);
+        };
+        let count = times[pos..].partition_point(|&time| time < end.as_micros());
+        if count == 0 || !count.is_multiple_of(width) {
+            return Ok(None);
+        }
+        Ok(Some(SumRun {
+            window: (start, end),
+            rows: count,
+        }))
+    }
+
     fn sum_runs(
         &self,
         columns: &RecordColumns<'_>,
@@ -193,42 +241,22 @@ impl WindowAggregateOperator {
         context: &WindowInputContext<'_>,
     ) -> Result<Option<InputBatchUpdate>> {
         let width = groups.len();
-        let id = context.operator_id();
-        let times = columns.event_time.values;
-        let geometry = self.compiled.geometry;
         let mut sums = vec![CompensatedSum::new(0.0); width];
         let mut created = Vec::new();
         let mut pos = 0;
-        while pos < times.len() {
-            context.check_cancelled()?;
-            let first =
-                columns
-                    .event_time
-                    .normalize(times[pos], id, &self.spec.event_time_column)?;
-            let latest = latest_window_start(first, geometry, &mut scratch.assignment_cache);
-            plan_assignments(
-                &mut scratch.assignment_plan,
-                latest,
-                geometry,
-                context.input_watermark(),
-                id,
-            )?;
-            let &[(start, end)] = scratch.assignment_plan.open.as_slice() else {
+        while pos < prices.len() {
+            let Some(run) = self.next_sum_run(columns, pos, width, context, &mut scratch)? else {
                 return Ok(None);
             };
-            let count = times[pos..].partition_point(|&time| time < end.as_micros());
-            if count == 0 || !count.is_multiple_of(width) {
-                return Ok(None);
-            }
             let offset = scratch.entries.len();
-            if !self.seed_sums((start, end), groups, &mut scratch, &mut sums, &mut created) {
+            if !self.seed_sums(run.window, groups, &mut scratch, &mut sums, &mut created) {
                 return Ok(None);
             }
-            add_cycles(&mut sums, &prices[pos..pos + count], context)?;
+            add_cycles(&mut sums, &prices[pos..pos + run.rows], context)?;
             for ((_, row), group) in scratch.entries[offset..].iter_mut().zip(groups) {
                 row.aggregates = vec![AccumulatorValue::FloatSum(Some(sums[group.slot]))];
             }
-            pos += count;
+            pos += run.rows;
         }
         debug_assert!(scratch.entries.windows(2).all(|w| w[0].0 < w[1].0));
         Ok(Some(InputBatchUpdate {
