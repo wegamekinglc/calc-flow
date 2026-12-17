@@ -313,6 +313,10 @@ def _ordered_event_time(
 
 @final
 class _ArrowSource:
+    @staticmethod
+    def _complete_ticks(
+        batch: Batch, max_rows: int, max_bytes: int, event_time: str
+    ) -> _ArrowSource: ...
     def __init__(
         self,
         batch: Batch,
@@ -420,6 +424,9 @@ class Batch:
 
 class Runtime:
     def __init__(self) -> None: ...
+    @staticmethod
+    def _single_worker() -> Runtime: ...
+    def _worker_threads(self) -> int: ...
     def _register_native_array(self) -> None:
         """Atomically register four lifecycle entries for three native identities."""
         ...

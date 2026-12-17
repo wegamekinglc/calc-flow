@@ -141,7 +141,7 @@ no run has restored them for 24 hours since. Preview a cleanup with
 |------------------|-----------------------------------------------------|-----------------------------------------------------------|
 | Python           | Overhead 1k, small 10k, standard 100k, nightly 1M   | All collected non-lifecycle pytest benchmarks             |
 | Engines          | 10, 100, 1k, 10k, 100k, 1M, 10M rows                | 115 through 10k, 131 at 100k and 1M, 106 at 10M           |
-| Report operators | 64k rows, 64 entities, 100 ticks per stream chunk   | 60 Batch, 60 Streaming, 58 Finance-Python                 |
+| Report operators | 64k rows, 64 entities, 100 ticks per stream chunk   | 61 Batch, 61 Streaming, 58 Finance-Python                 |
 | Cross-section    | 1,280,000 rows, 64 entities, one data event         | Exact-time mean with canonical and disordered ties        |
 | Warm streaming   | 10, 100, 1k, 10k, 100k, 1M, 10M history, append 64  | SMA(20), SMA(5) minus SMA(20)                             |
 | Warm append      | History 1M, append 1, 4, 16, 64, 640, 6,400, 64,000 | Both indicators, with append 64 shared with depth tests   |
@@ -160,7 +160,7 @@ paired declarations cover native and SQL projection, cumulative average, and
 cross-section mean. The Rust `stream_union` target measures native Union
 forwarding.
 
-There are 828 engine cases including configured stream variants, 178 report
+There are 828 engine cases including configured stream variants, 180 report
 operator cases, two cross-section order cases and 26 warm cases, in addition
 to dynamically discovered cases.
 Warm cases use one entity to support one-row appends.
@@ -506,8 +506,8 @@ TA-Lib calls remain sequential per-series operations.
 
 ## Report operator comparisons
 
-The scheduled `report-operators-64000` shard covers all 60 individual operator
-expressions at 64,000 rows. It has 178 measured cells across native compiled
+The scheduled `report-operators-64000` shard covers all 61 individual operator
+expressions at 64,000 rows. It has 180 measured cells across native compiled
 Batch, native ready Streaming and the isolated Finance-Python 0.9.10 worker.
 The consolidated Markdown and raw shard artifacts include the full inventory.
 For paired native revisions, baseline admission checks the declared operator,
@@ -523,11 +523,11 @@ workloads from the Alpha-Mind report for local comparisons.
 
 | Workload      | Rows        | Entities | Ticks per stream chunk | Cases                     |
 |---------------|------------:|---------:|-----------------------:|--------------------------:|
-| `64k`         | 64,000      | 64       | 100                    | 60                        |
-| `762k`        | 762,048     | 64       | 100                    | 60                        |
-| `3000-stocks` | 762,000     | 3,000    | 10                     | 11 cross-section cases    |
+| `64k`         | 64,000      | 64       | 100                    | 61                        |
+| `762k`        | 762,048     | 64       | 100                    | 61                        |
+| `3000-stocks` | 762,000     | 3,000    | 10                     | 12 cross-section cases    |
 
-Each full operator set has 26 time-series, 11 cross-section and 23 row-local
+Each full operator set has 26 time-series, 12 cross-section and 23 row-local
 or arithmetic cases. The stream source sends explicit watermarks after each
 complete timestamp chunk and finalizes the last group before timing ends.
 Every engine is checked against an independent NumPy or scalar oracle in
@@ -536,8 +536,10 @@ Arrow value type before numerical normalization. The oracles cover partial
 rolling windows and missing values where the case uses them. Scheduled
 collection and artifact validation require the prepared row count on every
 sample and verify the Finance-Python worker identity. Finance-Python has 58
-supported cases in the full set. `rsi20` and `cs_demean` record their Finance
-status as unsupported, and
+supported cases in the full set. `rsi20`, `cs_demean` and `cs_winsorize` have no
+matching reference in this comparison. The native winsorization case uses
+Type 7 linear quantiles at 5% and 95%, independently checked with NumPy.
+
 `cs_percentile` rescales Finance ranks to the same endpoint convention.
 The generator uses deterministic synthetic inputs with the report's workload
 sizes. Use the JSON from a single run for its cross-engine ratios.

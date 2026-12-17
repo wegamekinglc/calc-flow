@@ -519,10 +519,10 @@ simultaneous failures still retain their stable task-ID ordering.
 
 ## Operator tasks and barrier alignment
 
-For an admitted single-source chain of Rolling, Expression, or native array
-sequence nodes without checkpoints or restore, the source task drives an inline
-pipeline over session edges after each input event. Logical task reservations
-identify morsel workers and failure origins, and sink emission provides
+For an admitted single-source chain of Rolling, CrossSection, Expression, or
+native array sequence nodes without checkpoints or restore, the source task drives an
+inline pipeline over session edges after each input event. Logical task
+reservations identify morsel workers and failure origins, and sink emission provides
 backpressure through a bounded edge. Pipeline completion releases the reservations.
 
 A managed checkpoint job can use one operator driver for two to eight prepared
@@ -860,8 +860,9 @@ differ from the runner path; everything else follows the per-operator code
 described above.
 
 **Admission.** Construction admits one dynamic source binding and plans with
-Rolling, Expression, Union, and native array-sequence nodes. This includes
-rolling RSI, ATR and MACD and rolling late side outputs. Static inputs and
+Rolling, CrossSection, Expression, Union, and native array-sequence nodes.
+This includes rolling RSI, ATR and MACD, plus late side outputs from rolling
+and cross-section stages. Static inputs and
 ExactlyOnce outputs are outside the admitted set. Python table sessions accept
 and emit Arrow tables. A [native array session](../array-engine/python-api.md#native-array-sessions)
 accepts one floating vector per push and returns an aligned Float64 vector.
@@ -1365,9 +1366,10 @@ Arrow payloads. A regression predictor may be Float64 or UInt64. Regression
 converts the predictor to Float64 for arithmetic only. Identity and ordering
 checks retain the original sequence values.
 
-Batch execution checks strict order by time, entity and sequence within and
-across records. One qualifying record can share its Arrow buffers. Multiple
-records are checked before concatenation. Batch execution also supports a
+Batch execution checks order by time, entity and sequence within and across
+records. With nondecreasing time it can reorder ties before grouping. One
+qualifying record can share its Arrow buffers. Multiple records are checked
+before concatenation. Batch execution also supports a
 single Utf8 partition key, ordering rows by partition within each timestamp
 while preserving identity order inside each partition.
 
@@ -1377,16 +1379,21 @@ a partial final cycle. Time must never decrease and must advance strictly
 at each cycle boundary. Otherwise the operator checks the full ordering key
 at time ties.
 
-Streaming accepts unpartitioned input with nondecreasing time. It can reorder
-rows within a timestamp by entity and sequence. When every timestamp contains
-the same sequence of distinct non-null entities, the operator can reuse one
+Columnar streaming accepts unpartitioned input with nondecreasing time.
+Both modes can reorder rows within a timestamp by entity and sequence. When
+every timestamp contains the same sequence of distinct non-null entities,
+the operator can reuse one
 permutation after verifying the complete record and timestamp boundaries.
 Other inputs retain per-group sorting and duplicate checks.
 
 For each measure, the operator prepares only the statistics or ordering needed
 by the requested outputs. Ranking, percentile and selection share sorted
-indices and tie boundaries. Winsorization reads the quantile endpoints from
-the same indices. Mean fill can reuse an input column with no nulls.
+indices and tie boundaries. A strictly increasing group without nulls or
+NaNs uses row positions directly, including for winsorization endpoints.
+For a measure with no order statistics, mean, demean, z-score and mean fill
+share a direct scan of the Arrow slice and write to typed output builders.
+Only z-score needs the sum of squared deviations on this path. Mean fill
+can reuse an input column with no nulls.
 A single unpartitioned mean uses a dedicated accumulator and broadcasts
 the result to all rows in the group.
 

@@ -86,7 +86,7 @@ suite=.codex/artifacts/analysis/cross-section-20261218/operators
 PYTHONPATH="$PWD:$PWD/$suite:$PWD/$suite/.." python -P "$suite/summarize_all.py" "$suite/samples.csv"
 ```
 
-如需复现实验，在同配置的 Linux 环境中使用[配对脚本](measure_all.sh)。CS_MAIN 和 CS_CANDIDATE 分别指向包含 calc_flow/_native.so 的两个已验证安装目录，CS_RESULTS 指向 target 下尚未创建的目录，三者均为绝对路径。脚本固定原生模块摘要，以保证此次记录的版本可追溯。复用[前次的配对顺序与进程管理](../implementation/measure.py)，[测量程序](measure_all.py)沿用 ReportOperatorCase，在夹具构造阶段增加缩尾的声明和参考值。仓库的定时基准目录及门禁未变。
+如需复现实验，请使用 `f45dbed6` 的工作树和当时的 11 项截面目录。后续版本已将第 12 项缩尾纳入正式目录。在同配置的 Linux 环境中使用[配对脚本](measure_all.sh)。CS_MAIN 和 CS_CANDIDATE 分别指向包含 calc_flow/_native.so 的两个已验证安装目录，CS_RESULTS 指向 target 下尚未创建的目录，三者均为绝对路径。脚本固定原生模块摘要，以保证此次记录的版本可追溯。复用[前次的配对顺序与进程管理](../implementation/measure.py)，[测量程序](measure_all.py)沿用 ReportOperatorCase，在夹具构造阶段增加缩尾的声明和参考值。仓库的定时基准目录及门禁未变。
 
 ```bash
 suite=.codex/artifacts/analysis/cross-section-20261218/operators

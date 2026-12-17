@@ -61,6 +61,7 @@ CROSS_SECTION = (
     "cs_zscore",
     "cs_residual",
     "cs_mean_fill",
+    "cs_winsorize",
 )
 ROW = (
     "last",
@@ -91,6 +92,7 @@ OPERATORS = TIME_SERIES + CROSS_SECTION + ROW
 REPORT_INDICATOR_PREFIX = "report-operator/"
 NO_FINANCE_EQUIVALENT = {
     "rsi20": "Wilder smoothing and warm-up differ from Finance-Python RSI",
+    "cs_winsorize": "no matching Finance-Python Type 7 winsorization reference",
     "cs_demean": "no Finance-Python equivalent for the report’s demean contract",
 }
 

@@ -4135,6 +4135,7 @@ fn inline_admission(
                         | crate::pipeline::CompiledStreamOperator::SyncExpression(_)
                         | crate::pipeline::CompiledStreamOperator::Rolling(_)
                         | crate::pipeline::CompiledStreamOperator::SyncRolling(_)
+                        | crate::pipeline::CompiledStreamOperator::CrossSection(_)
                         | crate::pipeline::CompiledStreamOperator::NativeSequence(_)
                         | crate::pipeline::CompiledStreamOperator::SyncArraySequence(_)
                 )

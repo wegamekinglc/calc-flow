@@ -10,10 +10,21 @@ pub(super) struct ValueOrder {
     indices: Vec<usize>,
     classes: Vec<Range<usize>>,
     nulls: usize,
+    valid: usize,
 }
 
 impl ValueOrder {
     pub(super) fn new(samples: &[Sample], compare: impl Fn(usize, usize) -> Ordering) -> Self {
+        // A dense strict order already gives each row its own rank. Retain
+        // neither an identity permutation nor one range per singleton.
+        if samples.iter().enumerate().all(|(i, sample)| {
+            matches!(sample, Sample::Valid(_)) && (i == 0 || compare(i - 1, i).is_lt())
+        }) {
+            return Self {
+                valid: samples.len(),
+                ..Self::default()
+            };
+        }
         let mut indices = Vec::with_capacity(samples.len());
         let mut nulls = 0;
         for (index, sample) in samples.iter().enumerate() {
@@ -31,14 +42,35 @@ impl ValueOrder {
             start += class.len();
         }
         Self {
+            valid: indices.len(),
             indices,
             classes,
             nulls,
         }
     }
 
-    pub(super) fn indices(&self) -> &[usize] {
-        &self.indices
+    pub(super) fn len(&self) -> usize {
+        self.valid
+    }
+
+    pub(super) fn row(&self, index: usize) -> usize {
+        if self.indices.is_empty() {
+            index
+        } else {
+            self.indices[index]
+        }
+    }
+
+    fn visit(&self, mut class: impl FnMut(Range<usize>, &[usize])) {
+        if self.indices.is_empty() {
+            for row in 0..self.valid {
+                class(row..row + 1, std::slice::from_ref(&row));
+            }
+        } else {
+            for range in &self.classes {
+                class(range.clone(), &self.indices[range.clone()]);
+            }
+        }
     }
 
     pub(super) fn ranks(
@@ -50,7 +82,7 @@ impl ValueOrder {
         minimum: u64,
         percentile: bool,
     ) -> Vec<Option<f64>> {
-        let valid = self.indices.len();
+        let valid = self.valid;
         let leading = if placement == NullPlacement::First {
             self.nulls
         } else {
@@ -71,13 +103,13 @@ impl ValueOrder {
             NullPlacement::Last => value(valid..ordered),
         };
         let mut result = vec![None; samples.len()];
-        for class in &self.classes {
-            let positions = directed(class, valid, direction == SortDirection::Descending);
+        self.visit(|class, rows| {
+            let positions = directed(&class, valid, direction == SortDirection::Descending);
             let statistic = value(positions.start + leading..positions.end + leading);
-            for &row in &self.indices[class.clone()] {
+            for &row in rows {
                 result[row] = statistic;
             }
-        }
+        });
         if valid != samples.len() {
             for (row, sample) in samples.iter().enumerate() {
                 match sample {
@@ -121,7 +153,7 @@ impl ValueOrder {
     ) -> Vec<Option<bool>> {
         self.mask(rows, minimum, top, |positions| {
             let average = rank(positions.clone(), RankTieMethod::Average);
-            if average / self.indices.len() as f64 <= fraction {
+            if average / self.valid as f64 <= fraction {
                 positions.len()
             } else {
                 0
@@ -137,15 +169,15 @@ impl ValueOrder {
         selected: impl Fn(Range<usize>) -> usize,
     ) -> Vec<Option<bool>> {
         let mut mask = vec![None; rows];
-        if (self.indices.len() as u64) < minimum {
+        if (self.valid as u64) < minimum {
             return mask;
         }
-        for class in &self.classes {
-            let count = selected(directed(class, self.indices.len(), top));
-            for (ordinal, &row) in self.indices[class.clone()].iter().enumerate() {
+        self.visit(|class, members| {
+            let count = selected(directed(&class, self.valid, top));
+            for (ordinal, &row) in members.iter().enumerate() {
                 mask[row] = Some(ordinal < count);
             }
-        }
+        });
         mask
     }
 }
@@ -165,5 +197,22 @@ fn rank(positions: Range<usize>, method: RankTieMethod) -> f64 {
         RankTieMethod::Average => first.midpoint(last),
         RankTieMethod::Min => first,
         RankTieMethod::Max => last,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strictly_increasing_values_need_no_permutation_or_tie_storage() {
+        let samples = [Sample::Valid(-0.0), Sample::Valid(0.0), Sample::Valid(2.0)];
+        let order = ValueOrder::new(&samples, |a, b| a.cmp(&b));
+        assert_eq!(
+            order.selection(3, 1, false, 1, true),
+            [Some(false), Some(false), Some(true)]
+        );
+        assert_eq!(order.indices.capacity(), 0);
+        assert_eq!(order.classes.capacity(), 0);
     }
 }

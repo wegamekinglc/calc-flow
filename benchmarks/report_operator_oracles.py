@@ -166,6 +166,11 @@ def _cross_section(name: str, data: dict[str, np.ndarray], entities: int) -> np.
             where=variance != 0,
         )
         return center - slope * predictor
+    if name == "cs_winsorize":
+        lower, upper = np.quantile(
+            x, [0.05, 0.95], axis=1, keepdims=True, method="linear"
+        )
+        return np.clip(x, lower, upper)
     if name == "cs_mean_fill":
         count = (~np.isnan(fill)).sum(axis=1, keepdims=True)
         valid_mean = np.divide(

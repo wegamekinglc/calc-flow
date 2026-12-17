@@ -935,3 +935,125 @@ def test_schema_cache_export_does_not_deadlock_on_gc_reentrancy() -> None:
             session.close()
     finally:
         pa.unregister_extension_type(ext_name)
+
+
+def _cross_features():
+    quotes = _quotes()
+    group = cf.exact_time(quotes["ts"])
+    x = quotes["x"]
+    return quotes.select(
+        "seq",
+        mean=cf.cs.mean(x, group=group),
+        demean=cf.cs.demean(x, group=group),
+        zscore=cf.cs.zscore(x, group=group),
+        filled=cf.cs.mean_fill(x, group=group),
+        rank=cf.cs.rank(x, group=group),
+        percentile=cf.cs.percentile(x, group=group),
+        top=cf.cs.top(x, group=group, count=1),
+        bottom=cf.cs.bottom(x, group=group, count=1),
+        upper=cf.cs.top_quantile(x, group=group, fraction=0.5),
+        lower=cf.cs.bottom_quantile(x, group=group, fraction=0.5),
+        winsorized=cf.cs.winsorize(x, group=group, lower=0.1, upper=0.9),
+        residual=cf.cs.residual(x, quotes["seq"], group=group),
+    )
+
+
+def test_cross_section_session_restores_shared_group_before_watermark(tmp_path):
+    expr = _cross_features()
+    data = _rows((0, "b", 2, 3.0), (0, "a", 1, 1.0), (1, "a", 3, 6.0))
+    expected = expr.collect({"quotes": data})
+    path = tmp_path / "cs"
+    policy = cf.SourceProvidedWatermarks()
+    with expr.session(
+        watermarks=policy, checkpoints=cf.ManagedCheckpointRuntime(path)
+    ) as session:
+        assert session.push(data.slice(0, 1)).num_rows == 0
+        assert session.checkpoint() == 1
+    with expr.session(
+        watermarks=policy, checkpoints=cf.ManagedCheckpointRuntime(path), restore=True
+    ) as session:
+        assert session.push(data.slice(1)).num_rows == 0
+        first = session.advance(_at(0))
+        assert first["seq"].to_pylist() == [1, 2]
+        assert first["demean"].to_pylist() == [-1.0, 1.0]
+        assert session.checkpoint() == 2
+        assert pa.concat_tables([first, session.finish()]).equals(expected)
+
+
+def test_cross_section_session_preserves_open_tick_with_generated_watermarks():
+    expr = _cross_features()
+    data = _rows((0, "a", 1, 1.0), (0, "b", 2, 3.0), (1, "a", 3, 6.0))
+    with expr.session() as session:
+        assert session.push(data.slice(0, 1)).num_rows == 0
+        first = session.push(data.slice(1))
+        assert first["mean"].to_pylist() == [2.0, 2.0]
+        assert session.finish()["seq"].to_pylist() == [3]
+
+
+def test_single_worker_runtime_does_not_change_process_defaults(monkeypatch):
+    monkeypatch.setenv("TOKIO_WORKER_THREADS", "2")
+    import os
+
+    runtime = cf.Runtime.single_worker()
+    assert runtime.worker_threads == 1
+    assert cf.Runtime().worker_threads == 2
+    assert os.environ["TOKIO_WORKER_THREADS"] == "2"
+
+
+def test_complete_ticks_pack_arrow_chunks_and_emit_exact_watermarks():
+    expr = _cross_features()
+    data = _rows(
+        (0, "b", 2, 3.0),
+        (0, "a", 1, 1.0),
+        (1, "a", 3, 6.0),
+        (2, "a", 4, 7.0),
+        (2, "b", 5, 9.0),
+    )
+    chunked = pa.concat_tables([data.slice(i, 1) for i in range(data.num_rows)])
+    source = cf.SourceBinding.from_complete_ticks(
+        chunked, event_time="ts", budget=cf.EdgeBudget(max_rows=4, max_bytes=4096)
+    )
+    runtime = cf.Runtime.single_worker()
+
+    async def read():
+        async with expr.stream({"quotes": source}, runtime=runtime) as stream:
+            return [part async for part in stream]
+
+    for _ in range(2):
+        parts = asyncio.run(read())
+        assert [part.num_rows for part in parts] == [3, 2]
+        assert pa.concat_tables(parts).equals(expr.collect({"quotes": data}))
+    assert chunked["ts"].num_chunks == 5
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (_rows((1, "a", 1, 1.0), (0, "b", 2, 3.0)), "nondecreasing"),
+        (_rows((1, "a", 1, 1.0), (1, "b", 2, 3.0)), "budget"),
+    ],
+)
+def test_complete_ticks_reject_invalid_order_or_oversized_group(data, message):
+    with pytest.raises(ValueError, match=message):
+        cf.SourceBinding.from_complete_ticks(
+            data, event_time="ts", budget=cf.EdgeBudget(max_rows=1, max_bytes=4096)
+        )
+
+
+def test_cross_section_session_routes_late_rows_after_watermark():
+    q = _quotes()
+    pair = cf.with_late_output(
+        q.with_columns(avg=cf.cs.mean(q["x"], group=cf.exact_time(q["ts"])))
+    )
+    program = cf.Program(
+        "cs_late", mode="stream", outputs={"normal": pair.output, "late": pair.late}
+    )
+    with program.session(watermarks=cf.SourceProvidedWatermarks()) as session:
+        session.advance(_at(0))
+        output = session.push(
+            {"quotes": _rows((0, "a", 1, 1.0), (1, "a", 2, 3.0))},
+            watermark=_at(1),
+        )
+        assert output["normal"]["avg"].to_pylist() == [3.0]
+        assert output["late"]["seq"].to_pylist() == [1]
+        assert output["late"]["_cf_late_row_index"].to_pylist() == [0]

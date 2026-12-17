@@ -71,15 +71,31 @@ def infer_document_schemas(
     """Plan expression schemas through declared native state boundaries."""
     graph = document["graph"]
     nodes = {node["id"]: node for node in graph["nodes"]}
-    parents: dict[str, dict[str, str]] = {name: {} for name in nodes}
+    parents: dict[str, dict[str, tuple[str, str]]] = {name: {} for name in nodes}
     for edge in graph["edges"]:
-        parents[edge["target_node"]][edge["target_port"]] = edge["source_node"]
+        parents[edge["target_node"]][edge["target_port"]] = (
+            edge["source_node"],
+            edge["source_port"],
+        )
     schemas: dict[str, pa.Schema] = {}
     order = TopologicalSorter(
-        {name: set(inputs.values()) for name, inputs in parents.items()}
+        {
+            name: {parent for parent, _ in inputs.values()}
+            for name, inputs in parents.items()
+        }
     )
     for name in order.static_order():
-        inputs = {port: schemas[parent] for port, parent in parents[name].items()}
+        inputs = {}
+        for port, (parent, source_port) in parents[name].items():
+            if source_port == "output":
+                inputs[port] = schemas[parent]
+            else:
+                # Late diagnostics have a different schema from the shared
+                # operator's feature output, including on empty session calls.
+                schema = _port_schema(nodes[parent]["output_ports"], source_port)
+                if schema is None:
+                    raise RuntimeError(f"missing schema for {parent}.{source_port}")
+                inputs[port] = schema
         declared = None if declared_outputs is None else declared_outputs.get(name)
         schemas[name] = _node_schema(nodes[name], runtime, inputs, declared)
     return schemas

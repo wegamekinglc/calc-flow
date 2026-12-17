@@ -9,6 +9,13 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-18 — Run all cross-section outputs in caller-driven sessions and
+  inline eligible single-source streams. Share Arrow scans for mean,
+  demean, z-score and mean fill. Reuse ordered rows for ranking, selection
+  and winsorization. Add opt-in `Runtime.single_worker()` and
+  `SourceBinding.from_complete_ticks` for [small streams and Arrow replay](docs/table-engine/streaming-guide.md#cross-section-execution-choices).
+  Include winsorization in the native operator comparison.
+
 - 2026-12-18 — Verify repeated entity order once per record and share
   statistics and sorted indices across [cross-section outputs](docs/table-engine/runtime-envelope.md#columnar-cross-section-execution).
   Keep UInt64 regression predictors on the columnar path and stop scanning

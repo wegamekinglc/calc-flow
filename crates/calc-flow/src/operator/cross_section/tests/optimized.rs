@@ -22,7 +22,8 @@ fn repeated_disorder_sorts_only_one_distinct_entity_cycle() {
     .unwrap();
     let op = mean_operator();
     columnar::ENTITY_READS.set(0);
-    let actual = columnar::stream_record(std::slice::from_ref(&input), &op.compiled, None).unwrap();
+    let actual =
+        columnar::ordered_record(std::slice::from_ref(&input), &op.compiled, None).unwrap();
     let expected = UInt64Array::from_iter_values(
         (0..512).flat_map(|group| [1, 3, 0, 2].map(|offset| group * 4 + offset)),
     );
@@ -120,7 +121,7 @@ fn changed_entity_cycles_fall_back_to_checked_tie_order() {
     split[3] = 1;
     // An equal entity in adjacent cycles must be ordered by sequence too.
     let boundary = record(cycle.clone(), split, (0..1024).rev().collect());
-    let result = columnar::stream_record(&[boundary], &op.compiled, None).unwrap();
+    let result = columnar::ordered_record(&[boundary], &op.compiled, None).unwrap();
     let sequence = result
         .column(3)
         .as_any()
@@ -134,14 +135,14 @@ fn changed_entity_cycles_fall_back_to_checked_tie_order() {
     let mut changed = cycle;
     changed[513] = "z";
     let duplicate = record(changed, times.clone(), vec![0; rows]);
-    assert!(columnar::stream_record(&[duplicate], &op.compiled, None).is_none());
+    assert!(columnar::ordered_record(&[duplicate], &op.compiled, None).is_none());
     let repeated_entity = ["b", "a", "b", "z"]
         .into_iter()
         .cycle()
         .take(rows)
         .collect::<Vec<_>>();
     let input = record(repeated_entity, times, (0..1024).rev().collect());
-    let output = columnar::stream_record(&[input], &op.compiled, None).unwrap();
+    let output = columnar::ordered_record(&[input], &op.compiled, None).unwrap();
     let sequence = output
         .column(3)
         .as_any()
@@ -199,4 +200,82 @@ fn ordered_float_outputs_keep_signed_zero_and_null_placement() {
         record.column(7).as_ref(),
         &datafusion::arrow::array::BooleanArray::from(vec![Some(true), None, Some(false), None])
     );
+}
+
+#[test]
+fn ordered_batch_reuses_stream_tie_reordering_across_record_boundaries() {
+    let record = mean_input_record();
+    let batch = Batch::table(
+        vec![record.slice(1, 1), record.slice(0, 1), record.slice(2, 2)],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    for op in [
+        mean_operator(),
+        CrossSectionOperator::new("features", record.schema(), valid_spec()).unwrap(),
+    ] {
+        let run =
+            crate::RunContext::new(BTreeMap::new(), None, crate::CancellationToken::new()).unwrap();
+        SCALAR_PREPARATIONS.set(0);
+        let actual = op
+            .batch_record(
+                &BTreeMap::from([("input".into(), batch.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .unwrap();
+        assert_eq!(actual.column(3), record.column(3));
+        assert_eq!(SCALAR_PREPARATIONS.get(), 0);
+    }
+}
+
+#[test]
+fn shared_moments_use_arrow_slices_without_materializing_samples() {
+    let mut spec = valid_mean_spec();
+    spec.outputs.extend([
+        CrossSectionOutputSpec::Demean {
+            primitive_version: 1,
+            input: "value".into(),
+            output: "demean".into(),
+            min_samples: 1,
+        },
+        CrossSectionOutputSpec::Zscore {
+            primitive_version: 1,
+            input: "value".into(),
+            output: "z".into(),
+            min_samples: 1,
+            ddof: 1,
+        },
+        CrossSectionOutputSpec::MeanFill {
+            primitive_version: 1,
+            input: "value".into(),
+            output: "filled".into(),
+            min_samples: 1,
+        },
+    ]);
+    let original = mean_input_record();
+    let mut columns = original.columns().to_vec();
+    columns[4] = Arc::new(
+        Float64Array::from(vec![Some(42.), Some(1.), Some(3.), None, Some(5.)]).slice(1, 4),
+    );
+    let record = RecordBatch::try_new(original.schema(), columns).unwrap();
+    let op = CrossSectionOperator::new("features", record.schema(), spec).unwrap();
+    columnar::FLOAT_PREPARATIONS.set(0);
+    let actual =
+        columnar::build_record(&record, &op.compiled, op.output_schema(), "features").unwrap();
+    let z = 1. / 2_f64.sqrt();
+    for (ordinal, values) in [
+        vec![Some(2.), Some(2.), Some(5.), Some(5.)],
+        vec![Some(-1.), Some(1.), None, Some(0.)],
+        vec![Some(-z), Some(z), None, None],
+        vec![Some(1.), Some(3.), Some(5.), Some(5.)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            actual.column(5 + ordinal).as_ref(),
+            &Float64Array::from(values)
+        );
+    }
+    assert_eq!(columnar::FLOAT_PREPARATIONS.get(), 0);
 }

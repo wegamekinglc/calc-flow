@@ -628,7 +628,7 @@ impl CrossSectionOperator {
         context.run.check_cancelled()?;
         let table = input.table_payload()?;
         if self.supports_columnar_input()
-            && let Some(record) = columnar::canonical_record(table.batches(), &self.compiled, None)
+            && let Some(record) = columnar::ordered_record(table.batches(), &self.compiled, None)
         {
             return columnar::build_record(
                 &record,
@@ -640,7 +640,7 @@ impl CrossSectionOperator {
         if let [partition] = self.compiled.partition_columns.as_slice()
             && self.supports_flat_input()
             && table.schema().field(partition.index).data_type() == &DataType::Utf8
-            && let Some(record) = columnar::canonical_record(table.batches(), &self.compiled, None)
+            && let Some(record) = columnar::ordered_record(table.batches(), &self.compiled, None)
         {
             return columnar::build_partitioned(
                 record,
@@ -919,7 +919,7 @@ impl CrossSectionOperator {
             return Ok(false);
         }
         self.validate_stream_data(ingress, batch, context)?;
-        let Some(incoming) = columnar::stream_record(
+        let Some(incoming) = columnar::ordered_record(
             batch.table_payload()?.batches(),
             &self.compiled,
             context.input_watermark(),
@@ -2547,7 +2547,6 @@ struct Preparation {
 }
 
 enum GroupColumn {
-    Original,
     Float(Vec<Option<f64>>),
     Boolean(Vec<Option<bool>>),
     Mean(Option<f64>, usize),
@@ -2560,7 +2559,6 @@ impl GroupColumn {
         rows: &BTreeMap<RowIdentity, BufferedRow>,
     ) -> Vec<ScalarValue> {
         match self {
-            Self::Original => unreachable!("only columnar outputs reuse source arrays"),
             Self::Mean(value, len) => vec![ScalarValue::Float64(value); len],
             Self::Boolean(values) => values.into_iter().map(ScalarValue::Boolean).collect(),
             Self::Float(values) if output.data_type == DataType::Float32 => {
@@ -2616,7 +2614,6 @@ fn compute_group(
                 .collect();
             regression_residual_pairs(pairs, min_samples)
         },
-        |_| false,
     )
     .into_iter()
     .zip(&compiled.outputs)
@@ -2628,15 +2625,10 @@ fn compute_group_outputs(
     compiled: &CompiledCrossSectionSpec,
     prepare: impl Fn(usize, Preparation) -> PreparedCrossSectionColumn,
     residual: impl Fn(usize, usize, u64) -> Vec<Option<f64>>,
-    reuse: impl Fn(usize) -> bool,
 ) -> Vec<GroupColumn> {
     let mut columns = Vec::with_capacity(compiled.outputs.len());
     let mut prepared = BTreeMap::new();
-    for (ordinal, output) in compiled.outputs.iter().enumerate() {
-        if reuse(ordinal) {
-            columns.push(GroupColumn::Original);
-            continue;
-        }
+    for output in &compiled.outputs {
         if let CompiledEvaluation::Residual { min_samples } = output.evaluation {
             let independent_index = output
                 .independent_index
@@ -2987,8 +2979,8 @@ fn winsorize_column(
     lower_probability: f64,
     upper_probability: f64,
 ) -> Vec<Option<f64>> {
-    let indices = prepared.order.indices();
-    let value = |i: usize| match prepared.samples[indices[i]] {
+    let indices = &prepared.order;
+    let value = |i: usize| match prepared.samples[indices.row(i)] {
         Sample::Valid(v) => v,
         _ => unreachable!("only valid samples are sorted"),
     };
@@ -3074,7 +3066,7 @@ impl StatisticAccumulator {
         clippy::cast_precision_loss,
         reason = "the frozen statistic output type is float64"
     )]
-    fn add(&mut self, value: f64) {
+    fn add<const VARIANCE: bool>(&mut self, value: f64) {
         self.count += 1;
         if value.is_infinite() {
             if value > 0.0 {
@@ -3086,7 +3078,9 @@ impl StatisticAccumulator {
         let count = self.count as f64;
         let delta = value - self.mean;
         self.mean += delta / count;
-        self.m2 += delta * (value - self.mean);
+        if VARIANCE {
+            self.m2 += delta * (value - self.mean);
+        }
     }
 
     /// Classifies the sample mean from the infinity counts: both signs is
@@ -3117,7 +3111,7 @@ fn accumulate_statistics(samples: &[Sample]) -> StatisticAccumulator {
     let mut accumulator = StatisticAccumulator::default();
     for sample in samples {
         if let Sample::Valid(value) = sample {
-            accumulator.add(*value);
+            accumulator.add::<true>(*value);
         }
     }
     accumulator
@@ -3136,10 +3130,6 @@ fn statistic_column(
 
 /// Compute the group constants once. Null and NaN rows keep their own
 /// classification even when the group fails the minimum or divisor gate.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "the frozen z-score output type is float64"
-)]
 fn statistic_column_with_accumulator(
     samples: &[Sample],
     accumulator: StatisticAccumulator,
@@ -3147,6 +3137,27 @@ fn statistic_column_with_accumulator(
     ddof: u8,
     zscore: bool,
 ) -> Vec<Option<f64>> {
+    let transform = statistic_transform(accumulator, min_samples, ddof, zscore);
+    samples
+        .iter()
+        .map(|sample| match *sample {
+            Sample::Null => None,
+            Sample::Nan(_) => Some(f64::NAN),
+            Sample::Valid(value) => transform(value),
+        })
+        .collect()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the frozen z-score output type is float64"
+)]
+fn statistic_transform(
+    accumulator: StatisticAccumulator,
+    min_samples: u64,
+    ddof: u8,
+    zscore: bool,
+) -> impl Fn(f64) -> Option<f64> {
     let mean = accumulator.classified_mean();
     let divisor = accumulator.count.saturating_sub(u64::from(ddof));
     let stddev = if zscore && divisor > 0 {
@@ -3154,18 +3165,19 @@ fn statistic_column_with_accumulator(
     } else {
         0.0
     };
-    samples
-        .iter()
-        .map(|sample| match *sample {
-            Sample::Null => None,
-            Sample::Nan(_) => Some(f64::NAN),
-            Sample::Valid(_) if accumulator.count < min_samples => None,
-            Sample::Valid(value) if !zscore => Some(value - mean),
-            Sample::Valid(_) if stddev == 0.0 => None,
-            Sample::Valid(_) if stddev.is_nan() => Some(f64::NAN),
-            Sample::Valid(value) => Some((value - mean) / stddev),
-        })
-        .collect()
+    move |value| {
+        if accumulator.count < min_samples {
+            None
+        } else if !zscore {
+            Some(value - mean)
+        } else if stddev == 0.0 {
+            None
+        } else if stddev.is_nan() {
+            Some(f64::NAN)
+        } else {
+            Some((value - mean) / stddev)
+        }
+    }
 }
 
 fn validate_versions(spec: &CrossSectionSpec) -> Result<()> {

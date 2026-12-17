@@ -814,3 +814,74 @@ def test_failed_materialized_stream_start_releases_foreign_buffer_owner(
     asyncio.run(run())
     gc.collect()
     assert reference() is None
+
+
+def test_complete_ticks_limits_bytes_and_skips_empty_records() -> None:
+    data = pa.table({"ts": pa.array([-3, -3, 0, 1, 1], type=pa.timestamp("us", "UTC"))})
+    expr = cf.table_input("q", schema=data.schema, event_time="ts")
+    parts = [data.slice(0, 1), data.slice(1, 0), data.slice(1)]
+    binding = cf.SourceBinding.from_complete_ticks(
+        pa.concat_tables(parts), event_time="ts", budget=cf.EdgeBudget(20, 16)
+    )
+
+    async def read(value):
+        async with expr.stream(value) as stream:
+            return [batch async for batch in stream]
+
+    batches = asyncio.run(read(binding))
+    assert [batch.num_rows for batch in batches] == [2, 1, 2]
+    assert pa.concat_tables(batches).equals(data)
+    with pytest.raises(ValueError, match="budget"):
+        cf.SourceBinding.from_complete_ticks(
+            data, event_time="ts", budget=cf.EdgeBudget(20, 15)
+        )
+    empty = cf.SourceBinding.from_complete_ticks(data.slice(0, 0), event_time="ts")
+    assert asyncio.run(read(empty)) == []
+
+
+@pytest.mark.parametrize(
+    ("column", "field", "message"),
+    [
+        (pa.array([0, None], type=pa.timestamp("us")), "ts", "non-null"),
+        (pa.array([0, 1], type=pa.timestamp("ns")), "ts", "microsecond"),
+        (pa.array([0, 1]), "missing", "missing column"),
+        (pa.array([0, 1]), "ts", "microsecond"),
+        (pa.array([0, 1]), "", "expected column name"),
+    ],
+)
+def test_complete_ticks_validate_event_time_before_start(column, field, message):
+    with pytest.raises(ValueError, match=message):
+        cf.SourceBinding.from_complete_ticks(pa.table({"ts": column}), event_time=field)
+
+
+def test_single_worker_stream_driver_is_shared_only_by_opted_in_plans(monkeypatch):
+    import threading
+
+    calls = []
+    original = cf.SourceBinding._native_next
+
+    def observe_worker(binding):
+        # Coroutine construction runs on the driver. Awaiting it runs on Python.
+        calls.append(threading.get_ident())
+        return original(binding)
+
+    monkeypatch.setattr(cf.SourceBinding, "_native_next", observe_worker)
+    data = pa.table({"value": [1]})
+    expr = cf.table_input("events", schema=data.schema)
+
+    async def feed():
+        yield data
+
+    async def run(runtime):
+        calls.clear()
+        async with expr.stream(feed(), runtime=runtime) as stream:
+            assert [batch async for batch in stream] == [data]
+        return set(calls)
+
+    async def check():
+        worker = await run(cf.Runtime.single_worker())
+        assert len(worker) == 1
+        assert worker == await run(cf.Runtime.single_worker())
+        assert worker.isdisjoint(await run(cf.Runtime()))
+
+    asyncio.run(check())

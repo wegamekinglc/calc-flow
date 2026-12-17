@@ -143,6 +143,7 @@ def _program(table: pa.Table, name: str):
         "cs_percentile": lambda: cs.percentile(x, group=group),
         "cs_zscore": lambda: cs.zscore(x, group=group),
         "cs_residual": lambda: cs.residual(x, y, group=group),
+        "cs_winsorize": lambda: cs.winsorize(x, group=group, lower=0.05, upper=0.95),
         "cs_mean_fill": lambda: cs.mean_fill(source["fill"], group=group),
         "last": lambda: ts.last(x),
         "add": lambda: x + y,
