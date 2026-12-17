@@ -1302,14 +1302,22 @@ filtering. Evaluation uses the planned output schema and SQL visible-slice
 collection limits. The cache holds at most eight templates and no input rows;
 filter buffers belong to each call. Selected UDFs, non-immutable functions,
 non-row-local plans, limits, ordered scans and unsupported templates retain the
-SQL path. SQL fallback calls bind the same input-free physical-plan templates
-as explicit batch plans when the query, aliases, exact schemas and effective
-partition count match a plan made only of data-independent operators over
-in-memory scans; joins plan every call. Compiled evaluation checks
+SQL path. SQL fallback can bind input-free templates when the query,
+aliases, exact schemas and effective partition count match a plan made
+only of data-independent operators over in-memory scans. Joins plan
+every call. For an [eligible bounded stream sort](sql-datafusion-performance.md),
+each call builds a fresh sort over the new input. Compiled evaluation checks
 cancellation/deadlines at record boundaries
-and before emission, yielding between multiple input record batches. Private
-stream SQL-query metrics describe only SQL fallback calls. Runner callback
-metrics cover both execution paths.
+and before emission, yielding between multiple input record batches.
+Runner callback metrics cover both execution paths. The long-lived
+runtimes used by SQL, snapshot SQL and expression stream operators skip
+per-query history, including diagnostic plan text. Direct
+`BatchOperator::process` calls on SQL and expression operators share that
+private runtime. Compiled batch plans use a separate run-scoped runtime.
+Single-partition snapshot SQL with one alias and no selected UDFs can
+reuse a bare, unordered memory scan without a fetch limit. Only the
+empty scan survives. Each replacement supplies its own batches and pays
+the current output limits. Other snapshot queries plan each replacement.
 
 The Python connector bridge dispatches ready callbacks through one
 job-scoped wakeup, yielding after at most 64 requests. Native coroutines may
