@@ -1,6 +1,6 @@
 # 12 个截面算子的性能分析与优化建议
 
-2026-12-18 · Calc Flow 原生 `cs.*` · [对比明细](comparisons.csv) · [配对原始耗时](pairs.csv) · [组合校验](verify.py) · [后续实现与实测](implementation/README.md)
+2026-12-18 · Calc Flow 原生 `cs.*` · [对比明细](comparisons.csv) · [配对原始耗时](pairs.csv) · [组合校验](verify.py) · [后续实现与实测](implementation/README.md) · [12 个算子批流配对](operators/README.md)
 
 **建议先验证 `cs.mean` 的修复，再分别优化实体重排和数值排序。** 12 月 17 日早晚两次定时运行中，只有晚间 1000 万行单线程流式均值确认回退，耗时增加 8.15%。同一轮 6.4 万行的 11 个单算子、22 项批流对比均未达到回退门槛。优先级依据是已有故障、可消除的重复工作和影响范围。以下耗时均来自改动前的 CI，不能当作新实现的提速预测。
 

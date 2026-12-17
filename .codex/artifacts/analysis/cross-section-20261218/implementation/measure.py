@@ -174,10 +174,10 @@ def finish(proc):
         raise RuntimeError("worker failed")
 
 
-def start_workers(stack, name, threads, rnd, order):
+def start_workers(stack, name, threads, rnd, order, root, script):
     children = {}
     for arm in order:
-        log = OUT / f"{name}-{threads}-{rnd}-{arm}.log"
+        log = root / f"{name}-{threads}-{rnd}-{arm}.log"
         env = dict(
             os.environ,
             TOKIO_WORKER_THREADS=str(threads),
@@ -185,7 +185,7 @@ def start_workers(stack, name, threads, rnd, order):
             + os.pathsep
             + os.environ["PYTHONPATH"],
         )
-        command = [sys.executable, "-P", __file__, arm, name, str(threads)]
+        command = [sys.executable, "-P", script, arm, name, str(threads)]
         if threads == 1:
             command = ["taskset", "-c", "20", *command]
         proc = subprocess.Popen(
@@ -213,13 +213,13 @@ def read_sample(proc, log):
     return json.loads(line)
 
 
-def run_case(name, threads):
+def run_case(name, threads, root, script=__file__):
     rows = []
     reference = None
     for rnd in range(ROUNDS):
         with ExitStack() as stack:
             order = ARMS if rnd == 0 else ARMS[::-1]
-            children = start_workers(stack, name, threads, rnd, order)
+            children = start_workers(stack, name, threads, rnd, order, root, script)
             for pair in range(SAMPLES + 1):
                 for position, arm in enumerate(
                     order if pair == 0 or pair % 2 else order[::-1]
@@ -250,7 +250,7 @@ def run(name):
     threads = 1 if name in {"main", "release"} else 4
     start = time.monotonic()
     with (OUT / "samples.csv").open("x", newline="") as f:
-        rows = run_case(name, threads)
+        rows = run_case(name, threads, OUT)
         writer = csv.DictWriter(f, rows[0], lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
