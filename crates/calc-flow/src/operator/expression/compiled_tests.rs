@@ -46,7 +46,7 @@ pub(super) async fn repeated_stream_batches_skip_plan_rebinding() {
         }
         let runtime = operator.stream_state.runtime.as_ref().unwrap();
         assert_eq!(
-            runtime.metrics().len(),
+            runtime.completed_queries(),
             1,
             "only the first stream batch should need a SQL execution plan"
         );
@@ -227,8 +227,7 @@ async fn chunks_and_schema_changes() {
                 .runtime
                 .as_ref()
                 .unwrap()
-                .metrics()
-                .len(),
+                .completed_queries(),
             3
         );
         assert!(!operator.clone().stream_runtime_initialized());
@@ -272,8 +271,7 @@ async fn constants_preserve_zero_column_input_rows() {
             .runtime
             .as_ref()
             .unwrap()
-            .metrics()
-            .len(),
+            .completed_queries(),
         1
     );
 }
@@ -282,6 +280,9 @@ async fn predicate_column_is_removed_after_filtering() {
     let job = job(CancellationToken::new());
     let mut operator = operator(&["upper(symbol) AS ticker"], Some(r#""Price" > 15"#));
     let mut reference = operator.clone();
+    // Opt into a recording runtime only for this physical-plan assertion.
+    operator.stream_state.runtime =
+        Some(DataFusionRuntime::new(DataFusionConfig::default()).unwrap());
     for shift in [20.0, 0.0, 40.0] {
         compare(&mut operator, &mut reference, shifted_input(shift), &job).await;
     }
@@ -331,8 +332,7 @@ async fn retained_input_buffers_are_released() {
             .runtime
             .as_ref()
             .unwrap()
-            .metrics()
-            .len(),
+            .completed_queries(),
         1
     );
 }
@@ -384,8 +384,7 @@ async fn evaluation_errors_leave_the_cache_usable() {
             .runtime
             .as_ref()
             .unwrap()
-            .metrics()
-            .len(),
+            .completed_queries(),
         1
     );
 }
@@ -404,8 +403,7 @@ async fn unsupported_queries_keep_sql_execution() {
                 .runtime
                 .as_ref()
                 .unwrap()
-                .metrics()
-                .len(),
+                .completed_queries(),
             2
         );
     }
@@ -425,8 +423,7 @@ async fn unsupported_queries_keep_sql_execution() {
             .runtime
             .as_ref()
             .unwrap()
-            .metrics()
-            .len(),
+            .completed_queries(),
         2
     );
 }
@@ -467,8 +464,7 @@ async fn selected_udfs_keep_sql_execution() {
                 .runtime
                 .as_ref()
                 .unwrap()
-                .metrics()
-                .len(),
+                .completed_queries(),
             2
         );
     }
@@ -503,8 +499,7 @@ async fn cancellation_and_abandonment_release_call_state() {
                 .runtime
                 .as_ref()
                 .unwrap()
-                .metrics()
-                .len(),
+                .completed_queries(),
             1
         );
     }

@@ -466,3 +466,42 @@ async fn aligned_snapshot_bounds_pending_versions_rows_and_bytes() {
     assert_eq!(operator.state_pool_for_test().reserved(), 0);
     assert!(sink.drain("output").is_empty());
 }
+
+#[tokio::test]
+async fn snapshot_replacements_do_not_retain_query_history() {
+    let job = job();
+    let context = StreamOperatorContext::new(&job, "snapshot", None);
+    for collect_diagnostics in [false, true] {
+        let mut operator = operator();
+        operator.set_stream_resources(
+            DataFusionConfig {
+                collect_diagnostics,
+                ..DataFusionConfig::default()
+            },
+            UdfRegistrySnapshot::default(),
+            Vec::new(),
+        );
+        let mut collector = EdgeCollector::new(operator.output_ports().to_vec());
+        for value in 0..8 {
+            let input = batch(&[value]);
+            operator
+                .process_data("p", input.clone(), &context, &mut collector)
+                .await
+                .unwrap();
+            let messages = collector.drain("output");
+            assert_eq!(messages.len(), 1);
+            let output = messages[0].as_data().unwrap();
+            assert_eq!(
+                output.table_payload().unwrap().batches(),
+                input.table_payload().unwrap().batches()
+            );
+        }
+        let runtime = operator.runtime.runtime().unwrap();
+        assert_eq!(runtime.completed_queries(), 8);
+        assert!(runtime.metrics().is_empty());
+        assert_eq!(
+            runtime.compact_runtime_config().collect_diagnostics,
+            collect_diagnostics
+        );
+    }
+}

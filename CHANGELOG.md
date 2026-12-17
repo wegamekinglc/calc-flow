@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-18 — Stop accumulating query history in long-lived stream SQL
+  and expression runtimes. Reuse eligible empty snapshot scans and
+  rebuild simple bounded stream sorts with fresh pruning bounds.
+  [Batch and standalone query metrics](docs/table-engine/sql-datafusion-performance.md#telemetry) retain
+  their existing detail and ordering.
+
 - 2026-12-17 — Reuse verified key cycles across [tumbling window sums](docs/table-engine/runtime-envelope.md#window-state-and-storage),
   reduce checkpoint bookkeeping on large partial closes and merge eligible
   sharded sums directly into ordered output chunks.

@@ -34,7 +34,9 @@ use crate::{
     datafusion_interval::TimestampIntervalArithmetic,
     datafusion_predicate::UInt64ModuloPredicate,
     datafusion_rolling::{CalcFlowQueryPlanner, RollingRewriteAudit, RollingRewriteAuditSnapshot},
-    datafusion_template::{CompiledExpression, QueryTemplate, QueryTemplates, TemplateCandidate},
+    datafusion_template::{
+        CompiledExpression, QueryTemplate, QueryTemplates, TemplateCandidate, direct_scan,
+    },
     expression::{ValidatedQuery, parse_select_query, sql_projection},
     validate_selected_udfs,
 };
@@ -241,6 +243,7 @@ pub struct DataFusionRuntime {
     query_lock: AsyncMutex<()>,
     #[cfg(test)]
     query_lock: Arc<AsyncMutex<()>>,
+    stream_operator: bool,
     metrics: Mutex<Vec<DataFusionQueryMetric>>,
     next_query: AtomicU64,
     #[cfg(test)]
@@ -297,6 +300,19 @@ impl DataFusionRuntime {
         Self::new_with_pool(config, Arc::new(UnboundedMemoryPool::default()), started)
     }
 
+    /// Private stream runtimes can outlive arbitrarily many input batches.
+    /// Keep the configured policy intact for state compatibility checks.
+    #[must_use]
+    pub(crate) fn for_stream_operator(mut self) -> Self {
+        self.stream_operator = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completed_queries(&self) -> u64 {
+        self.next_query.load(Ordering::Relaxed) - 1
+    }
+
     /// Reuses only immutable preparation owned by this compiled batch graph.
     /// Each invocation still creates its own session, pool, metrics and tasks.
     pub(crate) fn with_batch_templates(
@@ -348,6 +364,7 @@ impl DataFusionRuntime {
             query_lock: AsyncMutex::new(()),
             #[cfg(test)]
             query_lock: Arc::new(AsyncMutex::new(())),
+            stream_operator: false,
             metrics: Mutex::new(Vec::new()),
             next_query: AtomicU64::new(1),
             #[cfg(test)]
@@ -760,15 +777,8 @@ impl DataFusionRuntime {
         let session_state_create_ns =
             u64::from(!context_preexisting) * nanos(session_state_create_start.elapsed());
         let planned = if snapshot_budget.is_some() {
-            let (registrations, input_adapter_ns, table_register_ns) =
-                register_tables(context, tables, node_id, self.input_partitions)?;
-            let planned = self.plan_query(context, query, tables, node_id).await?;
-            PlannedQuery {
-                input_adapter_ns,
-                table_register_ns,
-                _registrations: Some(registrations),
-                ..planned
-            }
+            self.prepare_snapshot(context, query, tables, node_id)
+                .await?
         } else {
             self.prepare_query(context, query, tables, node_id).await?
         };
@@ -792,6 +802,12 @@ impl DataFusionRuntime {
         let execution_ns = stream_open_ns.saturating_add(collected.collect_ns);
         let batch_envelope_start = Instant::now();
         let output = Batch::table(collected.batches, merged_metadata(tables))?;
+        if self.stream_operator {
+            // Tests distinguish generic SQL fallback from compiled evaluation.
+            #[cfg(test)]
+            self.next_query.fetch_add(1, Ordering::Relaxed);
+            return Ok(output);
+        }
         let batch_envelope_ns = nanos(batch_envelope_start.elapsed());
         let output_rows = output.num_rows();
         let (plan_statistics, metrics_traversal_ns) =
@@ -907,15 +923,47 @@ impl DataFusionRuntime {
         {
             return bind_template(context, &template, tables, node_id);
         }
-        let (registrations, input_adapter_ns, table_register_ns) =
-            register_tables(context, tables, node_id, self.input_partitions)?;
-        let planned = self.plan_query(context, query, tables, node_id).await?;
-        Ok(PlannedQuery {
-            input_adapter_ns,
-            table_register_ns,
-            _registrations: Some(registrations),
-            ..planned
-        })
+        self.plan_query(context, query, tables, node_id, false)
+            .await
+    }
+
+    fn allow_snapshot_scan(&self, tables: &BTreeMap<String, Batch>) -> bool {
+        self.stream_operator
+            && self.selected_udfs.is_empty()
+            && self.input_partitions == 1
+            && self.active_partitions() == Some(1)
+            && tables.len() == 1
+    }
+
+    fn can_capture_template(
+        &self,
+        snapshot: bool,
+        tables: &BTreeMap<String, Batch>,
+        plan: &dyn datafusion::physical_plan::ExecutionPlan,
+    ) -> bool {
+        if snapshot {
+            self.allow_snapshot_scan(tables) && direct_scan(plan)
+        } else {
+            self.input_partitions == 1
+        }
+    }
+
+    /// Rebind only a bare scan. Collection still enforces the current
+    /// snapshot's edge limits even when its schema matches an earlier input.
+    async fn prepare_snapshot<'a>(
+        &self,
+        context: &'a SessionContext,
+        query: &ValidatedQuery,
+        tables: &BTreeMap<String, Batch>,
+        node_id: Option<&str>,
+    ) -> Result<PlannedQuery<'a>> {
+        if self.allow_snapshot_scan(tables)
+            && let Some(template) = self.templates.find(query.text(), tables, 1)
+            && template.is_direct_scan()
+        {
+            return bind_template(context, &template, tables, node_id);
+        }
+        self.plan_query(context, query, tables, node_id, true).await
     }
 
     /// Plans one query, timing the logical and physical phases exactly as
@@ -926,8 +974,11 @@ impl DataFusionRuntime {
         query: &ValidatedQuery,
         tables: &BTreeMap<String, Batch>,
         node_id: Option<&str>,
+        snapshot: bool,
     ) -> Result<PlannedQuery<'a>> {
-        let diagnostics = self.config.collect_diagnostics;
+        let (registrations, input_adapter_ns, table_register_ns) =
+            register_tables(context, tables, node_id, self.input_partitions)?;
+        let diagnostics = !self.stream_operator && self.config.collect_diagnostics;
         let logical_planning_start = Instant::now();
         let dataframe = plan_statement(context, query)
             .await
@@ -966,8 +1017,9 @@ impl DataFusionRuntime {
         let rolling_audit = native_audit.unwrap_or_else(|| self.rolling_rewrite_audit.snapshot());
         let audit_ns = nanos(audit_start.elapsed());
         let physical_planning_ns = nanos(physical_planning_start.elapsed());
-        if self.input_partitions == 1 {
+        if self.can_capture_template(snapshot, tables, physical_plan.as_ref()) {
             self.templates.capture(&TemplateCandidate {
+                allow_stream_topk: self.stream_operator && self.selected_udfs.is_empty(),
                 query: query.text(),
                 tables,
                 partitions,
@@ -989,9 +1041,9 @@ impl DataFusionRuntime {
             physical_planning_count: 1,
             rolling_audit,
             audit_ns,
-            input_adapter_ns: 0,
-            table_register_ns: 0,
-            _registrations: None,
+            input_adapter_ns,
+            table_register_ns,
+            _registrations: Some(registrations),
         })
     }
 
@@ -1797,6 +1849,189 @@ fn is_identifier(value: &str) -> bool {
 mod tests {
     use super::*;
     use crate::UdfRegistry;
+
+    fn one_row_input() -> BTreeMap<String, Batch> {
+        let record =
+            RecordBatch::try_from_iter(vec![("a", Arc::new(Int32Array::from(vec![1])) as _)])
+                .unwrap();
+        let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        BTreeMap::from([("input".into(), input)])
+    }
+
+    async fn check_stream_topk(query: &str) {
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let config = DataFusionConfig::default();
+        let runtime = DataFusionRuntime::new(config)
+            .unwrap()
+            .for_stream_operator();
+        let mut previous = None;
+        for values in [
+            vec![Some(1), Some(2), Some(0)],
+            vec![Some(40), Some(50), Some(60)],
+            vec![None, Some(7), Some(5)],
+            vec![Some(-1), Some(1), Some(2), Some(3)],
+            vec![Some(45), None, Some(43), Some(41)],
+            vec![None, Some(-9)],
+            vec![],
+            vec![Some(8), Some(0), Some(4)],
+        ] {
+            // Keep the schema constant when later inputs contain nulls.
+            let record = RecordBatch::try_from_iter_with_nullable([(
+                "a",
+                Arc::new(Int32Array::from(values)) as _,
+                true,
+            )])
+            .unwrap();
+            let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+            let tables = BTreeMap::from([("input".into(), input)]);
+            let actual = runtime.sql(query, &tables, None).await.unwrap();
+            let oracle = DataFusionRuntime::new(config).unwrap();
+            let expected = oracle.sql(query, &tables, None).await.unwrap();
+            assert_eq!(
+                actual.table_payload().unwrap().batches(),
+                expected.table_payload().unwrap().batches()
+            );
+            assert_eq!(oracle.templates.len(), 0);
+            assert_eq!(runtime.templates.len(), 1);
+            assert!(runtime.metrics().is_empty());
+            assert_eq!(runtime.templates.retained_rows(), 0);
+            let template = runtime
+                .templates
+                .find(query, &tables, 1)
+                .expect("stream top-k template");
+            assert!(template.compiled_expression().is_none());
+            let plan = template.bind(&tables).unwrap();
+            assert_eq!(plan.downcast_ref::<SortExec>().unwrap().fetch(), Some(2));
+            let filter = plan.dynamic_expressions_produced().pop().unwrap();
+            if let Some(prior) = previous.replace(Arc::clone(&filter)) {
+                assert!(!Arc::ptr_eq(&prior, &filter));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_topk_rebuilds_the_sort_for_each_input() {
+        check_stream_topk("SELECT a FROM input ORDER BY a NULLS FIRST LIMIT 2").await;
+    }
+
+    #[tokio::test]
+    async fn stream_filtered_topk_keeps_only_the_static_predicate() {
+        check_stream_topk("SELECT a FROM input WHERE a >= 0 ORDER BY a NULLS FIRST LIMIT 2").await;
+    }
+
+    #[tokio::test]
+    async fn stream_topk_keeps_complex_plans_out_of_the_cache() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default())
+            .unwrap()
+            .for_stream_operator();
+        let input = one_row_input();
+        for query in [
+            "SELECT a FROM input WHERE a % 3 = 1 ORDER BY a LIMIT 2",
+            "SELECT a, COUNT(*) FROM input GROUP BY a ORDER BY a LIMIT 2",
+        ] {
+            runtime.sql(query, &input, None).await.unwrap();
+            assert_eq!(runtime.templates.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_snapshot_scan_rebinds_current_rows_under_current_budget() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default())
+            .unwrap()
+            .for_stream_operator();
+        let query = parse_select_query("SELECT * FROM input").unwrap();
+        let tables = one_row_input();
+        let budget = crate::EdgeBudget::new(2, 8).unwrap();
+        runtime
+            .snapshot_sql(&query, &tables, "snapshot", budget)
+            .await
+            .unwrap();
+        let template = runtime
+            .templates
+            .find(query.text(), &tables, 1)
+            .expect("an empty scan for the next replacement");
+        assert_eq!(runtime.templates.retained_rows(), 0);
+
+        let record =
+            RecordBatch::try_from_iter(vec![("a", Arc::new(Int32Array::from(vec![42, 43])) as _)])
+                .unwrap();
+        let next = Batch::table(vec![record.clone()], BatchMetadata::default()).unwrap();
+        let tables = BTreeMap::from([("input".into(), next)]);
+        for limit in [(1, 8), (2, 7)] {
+            let tight = crate::EdgeBudget::new(limit.0, limit.1).unwrap();
+            let error = runtime
+                .snapshot_sql(&query, &tables, "snapshot", tight)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("result exceeds"));
+        }
+        let output = runtime
+            .snapshot_sql(&query, &tables, "snapshot", budget)
+            .await
+            .unwrap();
+        assert_eq!(output.table_payload().unwrap().batches(), &[record]);
+        assert_eq!(runtime.templates.len(), 1);
+        assert_eq!(runtime.templates.retained_rows(), 0);
+        let reused = runtime.templates.find(query.text(), &tables, 1).unwrap();
+        assert!(Arc::ptr_eq(&template, &reused));
+        assert!(runtime.metrics().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_snapshot_does_not_cache_filters_or_sorts() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default())
+            .unwrap()
+            .for_stream_operator();
+        let tables = one_row_input();
+        for sql in [
+            "SELECT a FROM input WHERE a >= 0",
+            "SELECT a FROM input ORDER BY a LIMIT 1",
+        ] {
+            let query = parse_select_query(sql).unwrap();
+            runtime
+                .snapshot_sql(&query, &tables, "snapshot", crate::EdgeBudget::default())
+                .await
+                .unwrap();
+            assert_eq!(runtime.templates.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_queries_skip_unused_templates() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        let tables = one_row_input();
+        let query = parse_select_query("SELECT * FROM input").unwrap();
+        runtime
+            .snapshot_sql(&query, &tables, "snapshot", crate::EdgeBudget::default())
+            .await
+            .unwrap();
+        assert_eq!(runtime.templates.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn standalone_queries_keep_history_without_plan_diagnostics() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig {
+            collect_diagnostics: false,
+            ..DataFusionConfig::default()
+        })
+        .unwrap();
+        let tables = one_row_input();
+        for _ in 0..3 {
+            runtime
+                .sql("SELECT * FROM input", &tables, None)
+                .await
+                .unwrap();
+        }
+        let metrics = runtime.metrics();
+        assert_eq!(metrics.len(), 3);
+        for (metric, id) in metrics.iter().zip(1..) {
+            assert_eq!(metric.query_id, id);
+            assert!(!metric.diagnostics_collected);
+            assert!(metric.logical_plan.is_empty());
+            assert!(metric.physical_plan.is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn ordered_sql_reuses_shared_query_templates() {

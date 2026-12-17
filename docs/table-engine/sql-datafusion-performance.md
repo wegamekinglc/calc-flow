@@ -12,10 +12,21 @@ expression steps as stream expressions after its first execution. Later calls
 with the same query, input alias and exact schema avoid rebinding and scheduling
 a new physical plan. Filter state is fresh for each call. Selected UDFs,
 non-immutable functions, aggregates, sorts, limits and unsupported plan shapes
-retain their existing execution paths. This reuse does not change configured
-DataFusion partition policy or aggregate reduction order; stream callback
-metrics cover both paths, while private SQL query metrics describe SQL fallback
-executions.
+stay outside compiled row-local evaluation. This reuse does not change configured
+DataFusion partition policy or aggregate reduction order. Stream callback
+metrics cover both paths.
+
+For single-partition stream SQL with one alias and no selected UDFs, a
+bounded sort on plain columns over an unordered in-memory scan can reuse
+the empty scan, ordering and limit. A single filter comparing a column
+with a literal can also be rebound between that scan and the sort.
+Each batch gets a new DataFusion sort and a fresh dynamic filter.
+The previous batch's cutoff cannot exclude later values. More complex
+bounded sorts keep replanning.
+Direct `BatchOperator::process` calls on a reused `SqlOperator` or
+`ExpressionOperator` also use the operator's private runtime. Compiled
+batch graphs, directly constructed `DataFusionRuntime` instances and
+snapshot SQL retain their existing planning rules for bounded sorts.
 
 Batch expression nodes with a proven column-only projection and an exact input
 schema can reuse the Arrow arrays. This covers projection nodes around symbolic
@@ -115,6 +126,13 @@ The effective partition decision described above (fixed mode or the opted-in
 into extra table partitions does not add parallelism for this workload.
 
 ## Telemetry
+
+Batch `RunResult.datafusion_metrics` and a directly constructed
+`DataFusionRuntime` keep the history of successful DataFusion queries.
+The `collect_diagnostics` setting controls the detail in those records.
+The long-lived runtimes used by SQL, snapshot SQL and expression stream
+operators skip query history, plan text and recursive physical metrics
+for both settings. Use runner callback metrics to observe stream execution.
 
 Each `DataFusionQueryMetric` records configured, requested and effective
 partitions; the host capacity; decision inputs and reason; input and output row
