@@ -1306,9 +1306,11 @@ as explicit batch plans when the query, aliases, exact schemas and effective
 partition count match a plan made only of data-independent operators over
 in-memory scans; joins plan every call. Compiled evaluation checks
 cancellation/deadlines at record boundaries
-and before emission, yielding between multiple input record batches. Private
-stream SQL-query metrics describe only SQL fallback calls. Runner callback
-metrics cover both execution paths.
+and before emission, yielding between multiple input record batches.
+Runner callback metrics cover both execution paths. Private stream
+runtimes skip per-query history, including diagnostic plan text.
+Snapshot SQL plans each replacement against the current relations and
+keeps no reusable query templates.
 
 The Python connector bridge dispatches ready callbacks through one
 job-scoped wakeup, yielding after at most 64 requests. Native coroutines may

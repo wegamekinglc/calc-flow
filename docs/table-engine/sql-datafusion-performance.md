@@ -13,9 +13,8 @@ with the same query, input alias and exact schema avoid rebinding and scheduling
 a new physical plan. Filter state is fresh for each call. Selected UDFs,
 non-immutable functions, aggregates, sorts, limits and unsupported plan shapes
 retain their existing execution paths. This reuse does not change configured
-DataFusion partition policy or aggregate reduction order; stream callback
-metrics cover both paths, while private SQL query metrics describe SQL fallback
-executions.
+DataFusion partition policy or aggregate reduction order. Stream callback
+metrics cover both paths.
 
 Batch expression nodes with a proven column-only projection and an exact input
 schema can reuse the Arrow arrays. This covers projection nodes around symbolic
@@ -115,6 +114,13 @@ The effective partition decision described above (fixed mode or the opted-in
 into extra table partitions does not add parallelism for this workload.
 
 ## Telemetry
+
+Batch `RunResult.datafusion_metrics` and a directly constructed
+`DataFusionRuntime` keep the history of successful DataFusion queries.
+The `collect_diagnostics` setting controls the detail in those records.
+Private runtimes owned by stream operators skip query history, plan text
+and recursive physical metrics for both settings. Use runner callback
+metrics to observe stream execution.
 
 Each `DataFusionQueryMetric` records configured, requested and effective
 partitions; the host capacity; decision inputs and reason; input and output row

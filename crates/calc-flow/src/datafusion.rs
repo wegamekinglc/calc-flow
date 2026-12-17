@@ -241,6 +241,7 @@ pub struct DataFusionRuntime {
     query_lock: AsyncMutex<()>,
     #[cfg(test)]
     query_lock: Arc<AsyncMutex<()>>,
+    retain_query_metrics: bool,
     metrics: Mutex<Vec<DataFusionQueryMetric>>,
     next_query: AtomicU64,
     #[cfg(test)]
@@ -297,6 +298,19 @@ impl DataFusionRuntime {
         Self::new_with_pool(config, Arc::new(UnboundedMemoryPool::default()), started)
     }
 
+    /// Private stream runtimes can outlive arbitrarily many input batches.
+    /// Keep the configured policy intact for state compatibility checks.
+    #[must_use]
+    pub(crate) fn without_query_history(mut self) -> Self {
+        self.retain_query_metrics = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completed_queries(&self) -> u64 {
+        self.next_query.load(Ordering::Relaxed) - 1
+    }
+
     /// Reuses only immutable preparation owned by this compiled batch graph.
     /// Each invocation still creates its own session, pool, metrics and tasks.
     pub(crate) fn with_batch_templates(
@@ -348,6 +362,7 @@ impl DataFusionRuntime {
             query_lock: AsyncMutex::new(()),
             #[cfg(test)]
             query_lock: Arc::new(AsyncMutex::new(())),
+            retain_query_metrics: true,
             metrics: Mutex::new(Vec::new()),
             next_query: AtomicU64::new(1),
             #[cfg(test)]
@@ -760,15 +775,10 @@ impl DataFusionRuntime {
         let session_state_create_ns =
             u64::from(!context_preexisting) * nanos(session_state_create_start.elapsed());
         let planned = if snapshot_budget.is_some() {
-            let (registrations, input_adapter_ns, table_register_ns) =
-                register_tables(context, tables, node_id, self.input_partitions)?;
-            let planned = self.plan_query(context, query, tables, node_id).await?;
-            PlannedQuery {
-                input_adapter_ns,
-                table_register_ns,
-                _registrations: Some(registrations),
-                ..planned
-            }
+            // Replacements always plan against the current relations. They
+            // never look up templates, so skip capturing them as well.
+            self.plan_query(context, query, tables, node_id, None)
+                .await?
         } else {
             self.prepare_query(context, query, tables, node_id).await?
         };
@@ -792,6 +802,12 @@ impl DataFusionRuntime {
         let execution_ns = stream_open_ns.saturating_add(collected.collect_ns);
         let batch_envelope_start = Instant::now();
         let output = Batch::table(collected.batches, merged_metadata(tables))?;
+        if !self.retain_query_metrics {
+            // Tests distinguish generic SQL fallback from compiled evaluation.
+            #[cfg(test)]
+            self.next_query.fetch_add(1, Ordering::Relaxed);
+            return Ok(output);
+        }
         let batch_envelope_ns = nanos(batch_envelope_start.elapsed());
         let output_rows = output.num_rows();
         let (plan_statistics, metrics_traversal_ns) =
@@ -907,15 +923,8 @@ impl DataFusionRuntime {
         {
             return bind_template(context, &template, tables, node_id);
         }
-        let (registrations, input_adapter_ns, table_register_ns) =
-            register_tables(context, tables, node_id, self.input_partitions)?;
-        let planned = self.plan_query(context, query, tables, node_id).await?;
-        Ok(PlannedQuery {
-            input_adapter_ns,
-            table_register_ns,
-            _registrations: Some(registrations),
-            ..planned
-        })
+        self.plan_query(context, query, tables, node_id, Some(&self.templates))
+            .await
     }
 
     /// Plans one query, timing the logical and physical phases exactly as
@@ -926,8 +935,11 @@ impl DataFusionRuntime {
         query: &ValidatedQuery,
         tables: &BTreeMap<String, Batch>,
         node_id: Option<&str>,
+        templates: Option<&QueryTemplates>,
     ) -> Result<PlannedQuery<'a>> {
-        let diagnostics = self.config.collect_diagnostics;
+        let (registrations, input_adapter_ns, table_register_ns) =
+            register_tables(context, tables, node_id, self.input_partitions)?;
+        let diagnostics = self.retain_query_metrics && self.config.collect_diagnostics;
         let logical_planning_start = Instant::now();
         let dataframe = plan_statement(context, query)
             .await
@@ -966,8 +978,10 @@ impl DataFusionRuntime {
         let rolling_audit = native_audit.unwrap_or_else(|| self.rolling_rewrite_audit.snapshot());
         let audit_ns = nanos(audit_start.elapsed());
         let physical_planning_ns = nanos(physical_planning_start.elapsed());
-        if self.input_partitions == 1 {
-            self.templates.capture(&TemplateCandidate {
+        if self.input_partitions == 1
+            && let Some(templates) = templates
+        {
+            templates.capture(&TemplateCandidate {
                 query: query.text(),
                 tables,
                 partitions,
@@ -989,9 +1003,9 @@ impl DataFusionRuntime {
             physical_planning_count: 1,
             rolling_audit,
             audit_ns,
-            input_adapter_ns: 0,
-            table_register_ns: 0,
-            _registrations: None,
+            input_adapter_ns,
+            table_register_ns,
+            _registrations: Some(registrations),
         })
     }
 
@@ -1797,6 +1811,50 @@ fn is_identifier(value: &str) -> bool {
 mod tests {
     use super::*;
     use crate::UdfRegistry;
+
+    fn one_row_input() -> BTreeMap<String, Batch> {
+        let record =
+            RecordBatch::try_from_iter(vec![("a", Arc::new(Int32Array::from(vec![1])) as _)])
+                .unwrap();
+        let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        BTreeMap::from([("input".into(), input)])
+    }
+
+    #[tokio::test]
+    async fn snapshot_queries_skip_unused_templates() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        let tables = one_row_input();
+        let query = parse_select_query("SELECT * FROM input").unwrap();
+        runtime
+            .snapshot_sql(&query, &tables, "snapshot", crate::EdgeBudget::default())
+            .await
+            .unwrap();
+        assert_eq!(runtime.templates.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn standalone_queries_keep_history_without_plan_diagnostics() {
+        let runtime = DataFusionRuntime::new(DataFusionConfig {
+            collect_diagnostics: false,
+            ..DataFusionConfig::default()
+        })
+        .unwrap();
+        let tables = one_row_input();
+        for _ in 0..3 {
+            runtime
+                .sql("SELECT * FROM input", &tables, None)
+                .await
+                .unwrap();
+        }
+        let metrics = runtime.metrics();
+        assert_eq!(metrics.len(), 3);
+        for (metric, id) in metrics.iter().zip(1..) {
+            assert_eq!(metric.query_id, id);
+            assert!(!metric.diagnostics_collected);
+            assert!(metric.logical_plan.is_empty());
+            assert!(metric.physical_plan.is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn ordered_sql_reuses_shared_query_templates() {

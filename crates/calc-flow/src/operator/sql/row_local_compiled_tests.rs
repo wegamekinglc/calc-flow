@@ -113,8 +113,7 @@ async fn stream_cpu_sql_reuses_immutable_row_local_execution() {
             .runtime
             .as_ref()
             .unwrap()
-            .metrics()
-            .len(),
+            .completed_queries(),
         1,
         "repeated immutable row-local SQL must avoid binding and scheduling a fresh plan"
     );
@@ -130,16 +129,9 @@ async fn stream_cpu_sql_order_and_limit_keep_sql_execution() {
     for offset in [0, 3] {
         compare(&mut operator, &mut reference, offset, &job).await;
     }
-    assert_eq!(
-        operator
-            .stream_state
-            .runtime
-            .as_ref()
-            .unwrap()
-            .metrics()
-            .len(),
-        2
-    );
+    let runtime = operator.stream_state.runtime.as_ref().unwrap();
+    assert_eq!(runtime.completed_queries(), 2);
+    assert!(runtime.metrics().is_empty());
 }
 
 #[tokio::test]
@@ -167,8 +159,7 @@ async fn stream_cpu_sql_cancelled_hot_call_emits_nothing_and_can_retry() {
             .runtime
             .as_ref()
             .unwrap()
-            .metrics()
-            .len(),
+            .completed_queries(),
         1
     );
 }
@@ -189,8 +180,7 @@ async fn stream_cpu_sql_hot_error_preserves_error_and_cache() {
             .runtime
             .as_ref()
             .unwrap()
-            .metrics()
-            .len(),
+            .completed_queries(),
         1
     );
 }

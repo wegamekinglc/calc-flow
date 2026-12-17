@@ -1,0 +1,50 @@
+# Stream SQL history experiment
+
+Compare main `2b866aad59430f3b83a4e34130f070042d40e1ae` with the change
+to skip operator-private SQL history and unused snapshot templates on
+`fix/sql-stream-memory`. Freeze the implementation commit and release
+binary hashes before measurement. Use Rust 1.95.0, locked dependencies,
+benchmark-internals, release with LTO off and 16 codegen units. Estimate
+5–15 minutes for each build separately from the 600-second measurement
+budget covering all fixtures, preflight, worker startup, warmup, correctness,
+sampling and teardown. Stop on invalid results or timeout.
+
+1. Replace a single one-row snapshot 8,192 times per sample with diagnostics
+   enabled. This exercises plan rendering, template capture and metric storage.
+2. Repeat the same workload with diagnostics disabled to isolate retention
+   even without plan strings.
+3. Execute 16,384 ordinary one-row stream SQL updates per sample with
+   ORDER BY and LIMIT, default diagnostics. This exercises the noncompiled
+   fallback, where ordinary template reuse must survive.
+
+Use one Tokio caller thread pinned to CPU 20, 257 cyclic one-row inputs,
+an immediate draining collector and no checkpointing. Compare every returned
+batch with its input, including metadata and schema. Time processing through
+output consumption and verification. Record the first emission separately.
+Use two fresh process pairs per case with one warmup pair and ten AB/BA
+pairs per round. Reverse the starting arm in round two. Report p50, p95,
+throughput and the repository paired intervals and verdict per case. Hold
+any inconclusive result or adverse p50, p95 or throughput for investigation.
+Measure history count, vector and plan string capacities and process memory
+outside timing at warmup and after all ten samples. Capacity measurements
+exclude nested allocations other than plan text. No extra samples or retries
+to improve a verdict.
+
+## Replay
+
+Use an empty target directory in a Linux checkout with CPU 20 available.
+Run from the repository root with the locked Cargo dependencies cached and
+the project's Python benchmark dependencies installed. The build script
+extracts both revisions separately under `target/` and adds the same local
+probe to each. Its accessors configure diagnostics and inspect the private
+metric vector outside timed calls. It leaves the production crate unchanged.
+Each output line contains either provenance, one round, a case summary
+or the elapsed time. The first emission is measured from the beginning
+of each sample. The warmup includes lazy session creation.
+
+```bash
+d=.codex/artifacts/analysis/sql-stream-history-20261218
+bash "$d/build.sh" base 2b866aad59430f3b83a4e34130f070042d40e1ae
+bash "$d/build.sh" candidate HEAD
+PYTHONPATH=. python "$d/measure.py" > target/stream-sql.jsonl
+```

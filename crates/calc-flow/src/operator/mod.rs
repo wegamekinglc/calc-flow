@@ -139,7 +139,7 @@ impl StreamRuntimeState {
             });
             let mut runtime = DataFusionRuntime::new(config)?;
             runtime.register_udfs(&udfs, &selected)?;
-            self.runtime = Some(runtime);
+            self.runtime = Some(runtime.without_query_history());
         }
         Ok(self.runtime.as_ref().expect("runtime initialized above"))
     }
@@ -168,7 +168,7 @@ impl StreamRuntimeState {
         });
         let mut runtime = DataFusionRuntime::with_benchmark_pool(config, pool)?;
         runtime.register_udfs(&udfs, &selected)?;
-        self.runtime = Some(runtime);
+        self.runtime = Some(runtime.without_query_history());
         Ok(())
     }
 }
