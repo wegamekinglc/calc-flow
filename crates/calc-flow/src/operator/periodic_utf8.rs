@@ -22,15 +22,20 @@ pub(super) fn proves_periodic_order(times: &[i64], entities: &StringArray) -> bo
     {
         return false;
     }
-    let Some(period) = utf8_period_candidate(entities) else {
+    let Some(period) = ordered_period_candidate(entities) else {
         return false;
     };
-    // Reject a changed final group before scanning the whole record.
-    let last = times.len() - 1;
-    entities.value(last) == entities.value(last % period)
-        && (2..period).all(|row| entities.value(row - 1) < entities.value(row))
-        && times_follow_cycles(times, period)
-        && keys_repeat(entities, period)
+    times_follow_cycles(times, period) && keys_repeat(entities, period)
+}
+
+// The caller has checked the first pair. Reject a changed final group
+// and any remaining out-of-order keys before scanning the whole record.
+fn ordered_period_candidate(entities: &StringArray) -> Option<usize> {
+    let period = utf8_period_candidate(entities)?;
+    let last = entities.len() - 1;
+    let ordered = entities.value(last) == entities.value(last % period)
+        && (2..period).all(|row| entities.value(row - 1) < entities.value(row));
+    ordered.then_some(period)
 }
 
 fn times_follow_cycles(times: &[i64], period: usize) -> bool {

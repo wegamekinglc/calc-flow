@@ -210,21 +210,28 @@ fn reorder_time_ordered_records(
     }
 }
 
-// The caller proved nondecreasing times. Equal endpoints and a new time
-// at each wrap prove one complete timestamp per cycle. Unique keys make
-// the permutation independent of the sequence column.
-fn repeated_permutation(keys: &Keys<'_>) -> Option<UInt64Array> {
-    let period = repeated_utf8_period(keys.entities)?;
-    let times = keys.times.values();
-    if period < 2 || !times.len().is_multiple_of(period) {
-        return None;
+// Times are nondecreasing. Equal endpoints and a new time at each wrap
+// prove that each cycle spans exactly one complete timestamp.
+fn complete_time_cycles(times: &[i64], period: usize) -> bool {
+    if !times.len().is_multiple_of(period) {
+        return false;
     }
     let mut previous = None;
     for group in times.chunks_exact(period) {
         if group[0] != group[period - 1] || previous == Some(group[0]) {
-            return None;
+            return false;
         }
         previous = Some(group[0]);
+    }
+    true
+}
+
+// Unique keys make the permutation independent of the sequence column.
+fn repeated_permutation(keys: &Keys<'_>) -> Option<UInt64Array> {
+    let period = repeated_utf8_period(keys.entities)?;
+    let times = keys.times.values();
+    if period < 2 || !complete_time_cycles(times, period) {
+        return None;
     }
 
     let mut order = (0..period).collect::<Vec<_>>();

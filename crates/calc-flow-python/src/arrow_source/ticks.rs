@@ -72,6 +72,18 @@ fn times(record: &RecordBatch, index: usize) -> &[i64] {
         .values()
 }
 
+// A timestamp can span many chunks. If the next row shares the last
+// timestamp, retain only the earlier, complete groups in this slice.
+fn complete_prefix(values: &[i64], after: Option<i64>) -> Option<(usize, i64)> {
+    let &last = values.last()?;
+    let count = if after == Some(last) {
+        values.partition_point(|&time| time < last)
+    } else {
+        values.len()
+    };
+    (count > 0).then(|| (count, values[count - 1]))
+}
+
 fn next_cut(
     records: &[&RecordBatch],
     start: Position,
@@ -90,26 +102,15 @@ fn next_cut(
             Batch::table(vec![record.slice(position.row, n)], metadata.clone())?.estimated_bytes()
         };
         let length = super::fitting_prefix_rows(limit, bytes, cost)?;
-        if length == 0 {
-            break;
-        }
         let values = &times(record, index)[position.row..position.row + length];
-        let last = values[length - 1];
         let end = position.advance(record.num_rows(), length);
         let after = records.get(end.record).map(|r| times(r, index)[end.row]);
-        if after == Some(last) {
-            // A time may span many chunks. Keep the last complete cut,
-            // including one inside this chunk, until its final row fits.
-            let before = values.partition_point(|&t| t < last);
-            if before > 0 {
-                cut = Some((
-                    position.advance(record.num_rows(), before),
-                    rows + before,
-                    values[before - 1],
-                ));
-            }
-        } else {
-            cut = Some((end, rows + length, last));
+        if let Some((complete, time)) = complete_prefix(values, after) {
+            cut = Some((
+                position.advance(record.num_rows(), complete),
+                rows + complete,
+                time,
+            ));
         }
         if length < remaining || rows + length == budget.max_rows {
             break;

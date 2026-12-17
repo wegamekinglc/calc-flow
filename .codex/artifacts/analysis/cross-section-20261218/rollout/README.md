@@ -42,4 +42,4 @@ CPU 为进程 CPU 时间中位数，RSS 为各侧进程的最大峰值，包含�
 
 Rust 相关单元和集成测试 168 项通过。Python 定向检查覆盖会话、异步入口、恢复、迟到侧输出、预算和参考结果。另对 55 种切块与预算组合核对整组分批。[联合参考](../verify.py)在规范顺序、同一时间内乱序、交错分区和固定桶上均通过，批流各含 12 个输出。[差分检查](../implementation/parity.py)和上一版输出一致。未运行完整 CI 或外部 Finance-Python 工作进程。
 
-从仓库根目录复现时，将 CS_BASE 和 CS_CANDIDATE 设为[原生模块摘要匹配](run.sh)的安装根目录，将 CS_RESULTS 设为 target 下一个未创建的绝对路径。按[计划](plan.md)使用相同的 CPU 集合和构建配置。测量后仅将单核子进程的临时目录创建移到重新执行之后，以便自动清理。可用 [compare.py](compare.py) 的 summarize 函数从原始 CSV 复算各轮统计，读取时将 rows 列转为整数。
+实测构建对应提交 `32d3d90f`。后续为满足圈复杂度检查拆分了时间组切分、周期校验、重排和排名函数。复现计时请在该提交的仓库根目录运行，将 CS_BASE 和 CS_CANDIDATE 设为[原生模块摘要匹配](run.sh)的安装根目录，将 CS_RESULTS 设为 target 下一个未创建的绝对路径。按[计划](plan.md)使用相同的 CPU 集合和构建配置。测量后仅将单核子进程的临时目录创建移到重新执行之后，以便自动清理。可用 [compare.py](compare.py) 的 summarize 函数从原始 CSV 复算各轮统计，读取时将 rows 列转为整数。

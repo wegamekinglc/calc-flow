@@ -97,11 +97,6 @@ impl ValueOrder {
         let value = |positions| {
             apply_statistic(rank(positions, method), valid, minimum, ordered, percentile)
         };
-        let null_rank = match placement {
-            NullPlacement::Exclude => None,
-            NullPlacement::First => value(0..leading),
-            NullPlacement::Last => value(valid..ordered),
-        };
         let mut result = vec![None; samples.len()];
         self.visit(|class, rows| {
             let positions = directed(&class, valid, direction == SortDirection::Descending);
@@ -111,13 +106,12 @@ impl ValueOrder {
             }
         });
         if valid != samples.len() {
-            for (row, sample) in samples.iter().enumerate() {
-                match sample {
-                    Sample::Null => result[row] = null_rank,
-                    Sample::Nan(_) => result[row] = Some(f64::NAN),
-                    Sample::Valid(_) => {}
-                }
-            }
+            let null_rank = match placement {
+                NullPlacement::Exclude => None,
+                NullPlacement::First => value(0..leading),
+                NullPlacement::Last => value(valid..ordered),
+            };
+            fill_missing_ranks(&mut result, samples, null_rank);
         }
         result
     }
@@ -179,6 +173,16 @@ impl ValueOrder {
             }
         });
         mask
+    }
+}
+
+fn fill_missing_ranks(result: &mut [Option<f64>], samples: &[Sample], null_rank: Option<f64>) {
+    for (output, sample) in result.iter_mut().zip(samples) {
+        match sample {
+            Sample::Null => *output = null_rank,
+            Sample::Nan(_) => *output = Some(f64::NAN),
+            Sample::Valid(_) => {}
+        }
     }
 }
 
