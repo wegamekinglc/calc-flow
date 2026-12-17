@@ -34,6 +34,8 @@ RELEASE_FILES = {
     "examples/README.md",
     ".github/workflows/release.yml",
     ".github/workflows/release-rust.yml",
+    "scripts/inspect_wheel.py",
+    "scripts/test_inspect_wheel.py",
     "scripts/test_release_snapshot.py",
     "scripts/verify_release_snapshot.py",
 }
