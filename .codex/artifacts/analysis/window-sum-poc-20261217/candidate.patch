@@ -1,0 +1,293 @@
+diff --git a/crates/calc-flow/src/operator/window.rs b/crates/calc-flow/src/operator/window.rs
+index 955816b3..ab85bac1 100644
+--- a/crates/calc-flow/src/operator/window.rs
++++ b/crates/calc-flow/src/operator/window.rs
+@@ -44,6 +44,7 @@ use crate::runtime::streaming::morsel_pool::{
+     ManagedMorsel, MorselCost, MorselLease, execute_managed,
+ };
+
++mod dense_poc;
+ mod partitioned;
+ pub(crate) use partitioned::{PreparedWindowPartitioning, configure_window_partitioning};
+
+@@ -1312,6 +1313,9 @@ impl WindowAggregateOperator {
+         batch: &Batch,
+         context: &WindowInputContext<'_>,
+     ) -> Result<InputBatchUpdate> {
++        if let Some(result) = self.dense_sum_poc(batch, context)? {
++            return Ok(result);
++        }
+         let table = batch.table_payload()?;
+         let mut scratch = self.new_scratch();
+         scratch.column_defaults =
+@@ -1848,6 +1852,9 @@ impl WindowAggregateOperator {
+     /// created in the same epoch cancels its upsert; any other closed window
+     /// owes the next checkpoint a tombstone.
+     fn mark_closed(&mut self, removed: BTreeMap<WindowKey, AccumulatorRow>) {
++        if self.rebuild_tail_poc(removed.len()) {
++            return;
++        }
+         let marks = &mut self.state.checkpoint_marks;
+         // Every live window has a positive charge, including sharded state.
+         // Once none remain, every creation mark refers to a removed key.
+diff --git a/crates/calc-flow/src/operator/window/dense_poc.rs b/crates/calc-flow/src/operator/window/dense_poc.rs
+new file mode 100644
+index 00000000..165e6ca7
+--- /dev/null
++++ b/crates/calc-flow/src/operator/window/dense_poc.rs
+@@ -0,0 +1,255 @@
++//! Experimental switches are confined to this benchmark patch.
++use super::{
++    AccumulatorRow, AccumulatorValue, AggregateFunction, Arc, Array, Batch, CheckpointMark,
++    CompensatedSum, Float64Array, InputBatchUpdate, PreparedInputMetrics, RecordColumns, Result,
++    ScalarValue, StringArray, TypedValues, WindowAggregateOperator, WindowGeometry,
++    WindowInputContext, WindowKey, entry_bytes_of_parts, group_tile_layout, latest_window_start,
++    logical_length, partitioned::UTF8_TILE_ROWS, plan_assignments,
++};
++use std::sync::OnceLock;
++
++struct Options {
++    cycles: bool,
++    marks: bool,
++    trace: bool,
++}
++
++fn options() -> &'static Options {
++    static OPTIONS: OnceLock<Options> = OnceLock::new();
++    OPTIONS.get_or_init(|| {
++        let mode = std::env::var("CALC_FLOW_POC_WINDOW").unwrap_or_else(|_| "both".to_owned());
++        Options {
++            cycles: matches!(mode.as_str(), "both" | "cycles"),
++            marks: matches!(mode.as_str(), "both" | "marks"),
++            trace: std::env::var_os("CALC_FLOW_POC_TRACE").is_some(),
++        }
++    })
++}
++
++// Verify all Arrow offsets and bytes, including the last incomplete tile.
++// No property of the symbol names or time cadence is assumed.
++fn period(
++    keys: &StringArray,
++    layout: &super::partitioned::Utf8Tiles<'_>,
++    context: &WindowInputContext<'_>,
++) -> Result<Option<usize>> {
++    let Some(width) = (1..=128).find(|&i| keys.value(i) == keys.value(0)) else {
++        return Ok(None);
++    };
++    let complete = keys.len() / UTF8_TILE_ROWS * UTF8_TILE_ROWS;
++    if !UTF8_TILE_ROWS.is_multiple_of(width)
++        || !keys.len().is_multiple_of(width)
++        || !(width..UTF8_TILE_ROWS)
++            .chain(complete..keys.len())
++            .all(|i| keys.value(i) == keys.value(i % width))
++    {
++        return Ok(None);
++    }
++    for i in (UTF8_TILE_ROWS..complete).step_by(UTF8_TILE_ROWS) {
++        context.check_cancelled()?;
++        if !layout.matches(i) {
++            return Ok(None);
++        }
++    }
++    Ok(Some(width))
++}
++
++struct Group {
++    key: Arc<[u8]>,
++    values: Arc<[Option<ScalarValue>]>,
++    bytes: u64,
++}
++
++impl WindowAggregateOperator {
++    pub(super) fn dense_sum_poc(
++        &self,
++        batch: &Batch,
++        context: &WindowInputContext<'_>,
++    ) -> Result<Option<InputBatchUpdate>> {
++        if batch.num_rows() < 2 * UTF8_TILE_ROWS
++            || !options().cycles
++            || !matches!(self.spec.geometry, WindowGeometry::Tumbling { .. })
++            || self.spec.aggregates.len() != 1
++            || self.spec.aggregates[0].function != AggregateFunction::Sum
++        {
++            return Ok(None);
++        }
++        let [record] = batch.table_payload()?.batches() else {
++            return Ok(None);
++        };
++        context.check_cancelled()?;
++        let id = context.operator_id();
++        let columns = RecordColumns::new(record, &self.spec, &self.compiled, id)?;
++        let Some(layout) = group_tile_layout(&columns, self.compiled.geometry.overlap) else {
++            return Ok(None);
++        };
++        let TypedValues::Utf8(keys) = columns.groups[0].0.values else {
++            return Ok(None);
++        };
++        let TypedValues::Float64(prices) = columns.aggregates[0].0.values else {
++            return Ok(None);
++        };
++        let times = columns.event_time.values;
++        let geometry = self.compiled.geometry;
++        let slide = i128::from(geometry.slide_micros);
++        if prices.null_count() != 0
++            || i128::from(times[0]).div_euclid(slide)
++                == i128::from(times[times.len() - 1]).div_euclid(slide)
++            || !times.is_sorted()
++        {
++            return Ok(None);
++        }
++        let Some(width) = period(keys, &layout, context)? else {
++            return Ok(None);
++        };
++        let mut scratch = self.new_scratch();
++        let mut groups = Vec::with_capacity(width);
++        for row in 0..width {
++            if scratch.intern_group(&columns, row, id, &self.spec.group_by)? != row {
++                return Ok(None);
++            }
++            let key = Arc::clone(&scratch.group_keys[row]);
++            let values: Arc<[Option<ScalarValue>]> =
++                Arc::from([columns.groups[0].0.scalar_at(row)]);
++            let bytes = entry_bytes_of_parts(logical_length(key.len()), &values, 1, 0);
++            groups.push(Group { key, values, bytes });
++        }
++        self.sum_runs(&columns, prices, &groups, context)
++    }
++
++    fn sum_runs(
++        &self,
++        columns: &RecordColumns<'_>,
++        prices: &Float64Array,
++        groups: &[Group],
++        context: &WindowInputContext<'_>,
++    ) -> Result<Option<InputBatchUpdate>> {
++        let mut scratch = self.new_scratch();
++        let width = groups.len();
++        let id = context.operator_id();
++        let times = columns.event_time.values;
++        let geometry = self.compiled.geometry;
++        // Stable encoded order also aligns creation flags with the resulting tree.
++        let mut order = (0..width).collect::<Vec<_>>();
++        order.sort_unstable_by(|&a, &b| groups[a].key.cmp(&groups[b].key));
++        let live = &self.state.accumulators;
++        let mut sums = vec![CompensatedSum::new(0.0); width];
++        let mut rows = Vec::new();
++        let mut created = Vec::new();
++        let mut pos = 0;
++        while pos < times.len() {
++            context.check_cancelled()?;
++            let first =
++                columns
++                    .event_time
++                    .normalize(times[pos], id, &self.spec.event_time_column)?;
++            let latest = latest_window_start(first, geometry, &mut scratch.assignment_cache);
++            plan_assignments(
++                &mut scratch.assignment_plan,
++                latest,
++                geometry,
++                context.input_watermark(),
++                id,
++            )?;
++            let &[(start, end)] = scratch.assignment_plan.open.as_slice() else {
++                return Ok(None);
++            };
++            let count = times[pos..].partition_point(|&t| t < end.as_micros());
++            if count == 0 || !count.is_multiple_of(width) {
++                return Ok(None);
++            }
++            let overlap = live
++                .last_key_value()
++                .is_some_and(|(key, _)| key.start >= start);
++            let offset = rows.len();
++            for &index in &order {
++                let group = &groups[index];
++                let key = WindowKey {
++                    start,
++                    end,
++                    stable_group_key: Arc::clone(&group.key),
++                };
++                let existing = if overlap { live.get(&key) } else { None };
++                let seed = if let Some(entry) = existing {
++                    let [AccumulatorValue::FloatSum(sum)] = entry.aggregates.as_slice() else {
++                        return Ok(None);
++                    };
++                    *sum
++                } else {
++                    scratch.usage.rows = scratch.usage.rows.saturating_add(1);
++                    scratch.usage.bytes = scratch.usage.bytes.saturating_add(group.bytes);
++                    if !self
++                        .state_budget
++                        .allows(scratch.usage.rows, scratch.usage.bytes)
++                    {
++                        return Ok(None);
++                    }
++                    None
++                };
++                sums[index] = seed.unwrap_or_else(|| CompensatedSum::new(0.0));
++                created.push(existing.is_none());
++                rows.push((
++                    key,
++                    AccumulatorRow {
++                        group_values: Arc::clone(&group.values),
++                        aggregates: Vec::new(),
++                    },
++                ));
++            }
++            for tick in prices.values()[pos..pos + count].chunks_exact(width) {
++                for (sum, &value) in sums.iter_mut().zip(tick) {
++                    sum.add(value);
++                }
++            }
++            for ((_, row), &index) in rows[offset..].iter_mut().zip(&order) {
++                row.aggregates = vec![AccumulatorValue::FloatSum(Some(sums[index]))];
++            }
++            pos += count;
++        }
++        debug_assert!(rows.windows(2).all(|w| w[0].0 < w[1].0));
++        if options().trace {
++            eprintln!("cycles {} {} {}", times.len(), width, rows.len());
++        }
++        Ok(Some(InputBatchUpdate {
++            accumulators: rows.into_iter().collect(),
++            created,
++            usage: scratch.usage,
++            metrics: PreparedInputMetrics::default().into_delta(),
++        }))
++    }
++
++    // A created mark without a tombstone represents one live or just-closed
++    // key. Equal totals and no persisted changes prove that the remaining
++    // serial map alone describes the marks to retain. Shards keep their
++    // state elsewhere and never enter this path.
++    pub(super) fn rebuild_tail_poc(&mut self, removed: usize) -> bool {
++        let live = &self.state.accumulators;
++        let marks = &mut self.state.checkpoint_marks;
++        if removed < 256
++            || live.is_empty()
++            || !options().marks
++            || live.len() > removed / 8
++            || marks.len() != removed.saturating_add(live.len())
++            || marks.capacity() / 2 > marks.len()
++            || !marks
++                .values()
++                .all(|m| m.created && m.closed_group_values.is_none())
++        {
++            return false;
++        }
++        marks.clear();
++        marks.extend(live.keys().map(|key| {
++            (
++                key.clone(),
++                CheckpointMark {
++                    created: true,
++                    closed_group_values: None,
++                },
++            )
++        }));
++        if options().trace {
++            eprintln!("marks {} {}", removed, live.len());
++        }
++        true
++    }
++}

@@ -1,0 +1,150 @@
+diff --git a/crates/calc-flow/src/operator/window.rs b/crates/calc-flow/src/operator/window.rs
+index 955816b3..22b2883b 100644
+--- a/crates/calc-flow/src/operator/window.rs
++++ b/crates/calc-flow/src/operator/window.rs
+@@ -5087,6 +5087,46 @@ mod tests {
+         pub(super) static CLOSE_MARK_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+     }
+
++    #[tokio::test]
++    async fn poc_partial_same_epoch_close_keeps_only_tail_and_restores_it() {
++        let job = budget_test_job();
++        let context = StreamOperatorContext::new(&job, "window", None);
++        let mut operator = checkpoint_segment_operator();
++        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
++        let times = (0..1025).map(|n| n * 60_000_000_i64).collect::<Vec<_>>();
++        operator
++            .process_data("input", budget_test_batch(&times), &context, &mut output)
++            .await
++            .unwrap();
++        let watermark = EventTime::from_micros(times[1024]);
++        operator
++            .on_watermark(watermark, &context, &mut RejectOutput)
++            .await
++            .unwrap_err();
++        assert_eq!(operator.state.checkpoint_marks.len(), 1025);
++        CLOSE_MARK_PROBES.set(0);
++        operator
++            .on_watermark(watermark, &context, &mut output)
++            .await
++            .unwrap();
++        assert_eq!(operator.state.checkpoint_marks.len(), 1);
++        let snapshot = operator.checkpoint(crate::Epoch::INITIAL).unwrap();
++        let mut restored = checkpoint_segment_operator();
++        restored.restore(&snapshot).unwrap();
++        assert_eq!(restored.state.accumulators.len(), 1);
++        assert_eq!(
++            restored
++                .state
++                .accumulators
++                .first_key_value()
++                .unwrap()
++                .0
++                .start,
++            watermark
++        );
++        assert_eq!(CLOSE_MARK_PROBES.get(), 0);
++    }
++
+     #[tokio::test]
+     async fn complete_same_epoch_close_skips_per_key_mark_probes() {
+         let job = budget_test_job();
+diff --git a/crates/calc-flow/src/operator/window/kernel_tests.rs b/crates/calc-flow/src/operator/window/kernel_tests.rs
+index bbe4e57c..4c675bd4 100644
+--- a/crates/calc-flow/src/operator/window/kernel_tests.rs
++++ b/crates/calc-flow/src/operator/window/kernel_tests.rs
+@@ -1013,3 +1013,94 @@ fn group_slots_fall_back_at_changed_keys_times_and_late_rows() {
+         assert_columnar_matches_reference(&record.slice(1, rows - 1), spec.clone(), 2_048, 0);
+     }
+ }
++
++fn poc_input(groups: &[&str], times: Vec<i64>, values: Vec<Option<f64>>) -> Batch {
++    let record = timestamp_reuse_record(
++        Arc::new(TimestampMicrosecondArray::from(times)),
++        groups.to_vec(),
++        values,
++    );
++    Batch::table(vec![record], crate::BatchMetadata::default()).unwrap()
++}
++
++#[test]
++fn poc_dense_cycles_share_cross_window_resolution_and_preserve_order() {
++    let keys = ["zz", "a", "b", "ccc"];
++    let rows = 4 * 1030;
++    let groups = keys.into_iter().cycle().take(rows).collect::<Vec<_>>();
++    let values = (0..rows)
++        .map(|row| Some([1e16, 1., -1e16, -0.][row / 4 % 4]))
++        .collect::<Vec<_>>();
++    let first = poc_input(
++        &groups,
++        (0..rows)
++            .map(|i| i64::try_from(i / 4).unwrap() - 15)
++            .collect(),
++        values.clone(),
++    );
++    let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
++    let schema = first.table_payload().unwrap().batches()[0].schema();
++    let (mut fast, mut reference) = operator_pair(schema, spec);
++    let job = equivalence_job();
++    let context = StreamOperatorContext::new(&job, "window", None);
++    for offset in [-15, 1015] {
++        let batch = poc_input(
++            &groups,
++            (0..rows)
++                .map(|i| i64::try_from(i / 4).unwrap() + offset)
++                .collect(),
++            values.clone(),
++        );
++        let expected = reference.prepare_input_batch(&batch, &context).unwrap();
++        TIMESTAMP_CONVERSIONS.set(0);
++        let update = fast.prepare_input_batch(&batch, &context).unwrap();
++        assert_same_update(&update, &expected);
++        assert_eq!(update.created, expected.created);
++        assert!(
++            TIMESTAMP_CONVERSIONS.get() <= 110,
++            "{} timestamp conversions",
++            TIMESTAMP_CONVERSIONS.get()
++        );
++        let metrics = update.metrics;
++        fast.install_input_update(update, metrics, true, &context);
++        reference.install_input_update(expected, metrics, true, &context);
++    }
++}
++
++#[test]
++fn poc_dense_cycles_reject_mismatched_tail_late_null_and_unordered_rows() {
++    let job = equivalence_job();
++    for mode in 0..6 {
++        let rows = 4100;
++        let mut groups = ["zz", "a", "ccc", "b"]
++            .into_iter()
++            .cycle()
++            .take(rows)
++            .collect::<Vec<_>>();
++        let mut times = (0..rows)
++            .map(|i| i64::try_from(i / 4).unwrap())
++            .collect::<Vec<_>>();
++        let mut values = vec![Some(1.25); rows];
++        match mode {
++            0 => groups[rows - 2] = "other",
++            1 => groups[1025] = "different",
++            2 => times[200] = 9,
++            3 => values[300] = None,
++            4 => times[39] = 10,
++            _ => (),
++        }
++        let input = poc_input(&groups, times, values);
++        let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
++        let (fast, reference) =
++            operator_pair(input.table_payload().unwrap().batches()[0].schema(), spec);
++        let context = StreamOperatorContext::new(
++            &job,
++            "window",
++            (mode == 5).then_some(EventTime::from_micros(80)),
++        );
++        let expected = reference.prepare_input_batch(&input, &context).unwrap();
++        let update = fast.prepare_input_batch(&input, &context).unwrap();
++        assert_same_update(&update, &expected);
++        assert_eq!(update.created, expected.created);
++    }
++}

@@ -1,0 +1,26 @@
+running 3 tests
+test operator::window::kernel_tests::poc_dense_cycles_share_cross_window_resolution_and_preserve_order ... FAILED
+test operator::window::tests::poc_partial_same_epoch_close_keeps_only_tail_and_restores_it ... FAILED
+test operator::window::kernel_tests::poc_dense_cycles_reject_mismatched_tail_late_null_and_unordered_rows ... ok
+
+failures:
+
+---- operator::window::kernel_tests::poc_dense_cycles_share_cross_window_resolution_and_preserve_order stdout ----
+
+thread 'operator::window::kernel_tests::poc_dense_cycles_share_cross_window_resolution_and_preserve_order' (1276082) panicked at crates/calc-flow/src/operator/window/kernel_tests.rs:1059:9:
+1030 timestamp conversions
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- operator::window::tests::poc_partial_same_epoch_close_keeps_only_tail_and_restores_it stdout ----
+
+thread 'operator::window::tests::poc_partial_same_epoch_close_keeps_only_tail_and_restores_it' (1276083) panicked at crates/calc-flow/src/operator/window.rs:5127:9:
+assertion `left == right` failed
+  left: 1024
+ right: 0
+
+
+failures:
+    operator::window::kernel_tests::poc_dense_cycles_share_cross_window_resolution_and_preserve_order
+    operator::window::tests::poc_partial_same_epoch_close_keeps_only_tail_and_restores_it
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 3651 filtered out; finished in 0.05s
