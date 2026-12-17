@@ -4,14 +4,14 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{
-            Array, ArrayRef, Float64Array, PrimitiveArray, StringArray, UInt64Array,
+            Array, ArrayRef, Float64Array, PrimitiveArray, StringArray, UInt64Array, UInt64Builder,
             cast::AsArray,
             types::{
                 TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
                 TimestampSecondType,
             },
         },
-        compute::{concat_batches, take},
+        compute::{concat, concat_batches, take},
         datatypes::{DataType, Schema, SchemaRef, TimeUnit},
         error::ArrowError,
         record_batch::RecordBatch,
@@ -241,14 +241,15 @@ type AsofMap = hashbrown::HashMap<String, AsofEntries, RandomState>;
 
 struct AsofState {
     schema: SchemaRef,
-    left: RecordBatch,
-    right: RecordBatch,
-    left_keys: StringArray,
-    left_times: Timestamps,
-    latest: AsofMap,
+    left: Arc<[RecordBatch]>,
+    left_key: usize,
+    left_time: usize,
     left_output: usize,
-    right_output: usize,
+    right_output: ArrayRef,
+    latest: AsofMap,
+    batch: usize,
     position: usize,
+    remaining: usize,
     batch_size: usize,
 }
 
@@ -309,10 +310,6 @@ fn build_asof_latest(
 
 impl AsofState {
     fn new(spec: &AsofSpec, schema: SchemaRef, batch_size: usize) -> DataFusionResult<Self> {
-        let (left, left_columns) = project_columns(
-            &spec.left,
-            &[spec.left_key, spec.left_time, spec.left_output],
-        )?;
         let (right, right_columns) = project_columns(
             &spec.right,
             &[
@@ -324,59 +321,85 @@ impl AsofState {
         )?;
         let latest =
             build_asof_latest(&right, right_columns[0], right_columns[1], right_columns[2])?;
-        let left_keys = left
-            .column(left_columns[0])
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| DataFusionError::Internal("native ASOF key must be Utf8".into()))?
-            .clone();
-        let left_times = timestamps(left.column(left_columns[1]))?;
         Ok(Self {
             schema,
-            left,
-            right,
-            left_keys,
-            left_times,
+            left: Arc::clone(&spec.left.batches),
+            left_key: spec.left_key,
+            left_time: spec.left_time,
+            left_output: spec.left_output,
+            right_output: Arc::clone(right.column(right_columns[3])),
             latest,
-            left_output: left_columns[2],
-            right_output: right_columns[3],
+            batch: 0,
             position: 0,
+            remaining: spec.left.batches.iter().map(RecordBatch::num_rows).sum(),
             batch_size,
         })
     }
 
     fn next_batch(&mut self) -> DataFusionResult<Option<RecordBatch>> {
-        if self.position == self.left.num_rows() {
+        let rows = self.remaining.min(self.batch_size);
+        if rows == 0 {
             return Ok(None);
         }
-        let end = (self.position + self.batch_size).min(self.left.num_rows());
-        let right_indices = (self.position..end)
-            .map(|row| {
-                if self.left_keys.is_null(row) {
-                    return None;
-                }
-                let time = self.left_times.get(row)?;
-                self.latest
-                    .get(self.left_keys.value(row))
-                    .and_then(|entries| {
+        let mut matches = UInt64Builder::with_capacity(rows);
+        let left = self.probe(rows, &mut matches)?;
+        let right = take(&self.right_output, &matches.finish(), None).map_err(arrow)?;
+        let output =
+            RecordBatch::try_new(Arc::clone(&self.schema), vec![left, right]).map_err(arrow)?;
+        #[cfg(test)]
+        ASOF_OUTPUT_ROWS.with(|count| count.set(count.get() + rows));
+        self.remaining -= rows;
+        Ok(Some(output))
+    }
+
+    /// Consume exactly one output chunk, even across empty or sliced inputs.
+    /// Only the requested output column needs copying across input boundaries.
+    fn probe(&mut self, rows: usize, matches: &mut UInt64Builder) -> DataFusionResult<ArrayRef> {
+        let mut needed = rows;
+        let mut parts = Vec::new();
+        while needed > 0 {
+            let input = &self.left[self.batch];
+            let start = self.position;
+            let count = needed.min(input.num_rows() - start);
+            self.position += count;
+            if self.position == input.num_rows() {
+                self.batch += 1;
+                self.position = 0;
+            }
+            if count == 0 {
+                continue;
+            }
+            let keys = input
+                .column(self.left_key)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| DataFusionError::Internal("native ASOF key must be Utf8".into()))?;
+            let times = timestamps(input.column(self.left_time))?;
+            for row in start..start + count {
+                let index = if keys.is_null(row) {
+                    None
+                } else {
+                    times.get(row).and_then(|time| {
+                        let entries = self.latest.get(keys.value(row))?;
                         let index = entries
                             .binary_search_by_key(&time, |entry| entry.time)
                             .ok()?;
                         u64::try_from(entries[index].row).ok()
                     })
-            })
-            .collect::<Vec<_>>();
-        #[cfg(test)]
-        ASOF_OUTPUT_ROWS.with(|count| count.set(count.get() + end - self.position));
-        let left_indices = UInt64Array::from_iter_values(self.position as u64..end as u64);
-        let right_indices = UInt64Array::from_iter(right_indices);
-        let columns = vec![
-            take(self.left.column(self.left_output), &left_indices, None).map_err(arrow)?,
-            take(self.right.column(self.right_output), &right_indices, None).map_err(arrow)?,
-        ];
-        let output = RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow)?;
-        self.position = end;
-        Ok(Some(output))
+                };
+                matches.append_option(index);
+            }
+            let output = input.column(self.left_output);
+            if count == rows {
+                // A bare slice could keep a much larger input alive in the result.
+                let indices = UInt64Array::from_iter_values(start as u64..(start + count) as u64);
+                return take(output, &indices, None).map_err(arrow);
+            }
+            parts.push(output.slice(start, count));
+            needed -= count;
+        }
+        let arrays = parts.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        concat(&arrays).map_err(arrow)
     }
 }
 
@@ -906,3 +929,7 @@ impl BandState {
             .map_err(arrow)
     }
 }
+
+#[cfg(test)]
+#[path = "asof_chunk_tests.rs"]
+mod asof_chunk_tests;

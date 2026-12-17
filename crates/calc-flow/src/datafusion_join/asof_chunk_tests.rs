@@ -1,0 +1,153 @@
+use super::*;
+use crate::datafusion::datafusion_join::tests::batch;
+
+fn spec(left: NativeInput, right: NativeInput) -> AsofSpec {
+    AsofSpec {
+        left,
+        right,
+        left_key: 2,
+        right_key: 2,
+        left_time: 0,
+        right_time: 0,
+        right_sequence: 1,
+        left_output: 1,
+        right_output: 3,
+    }
+}
+
+fn output_schema(spec: &AsofSpec) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        spec.left.schema.field(spec.left_output).clone(),
+        spec.right.schema.field(spec.right_output).clone(),
+    ]))
+}
+
+#[test]
+fn multi_batch_asof_initialization_does_not_copy_left_columns() {
+    let left = batch(&vec![(1, 0, "S0", None); 16_384]);
+    let right = batch(&[(1, 1, "S0", Some(1.0))]);
+    let spec = spec(
+        NativeInput::new(&left).unwrap(),
+        NativeInput::new(&right).unwrap(),
+    );
+    let schema = output_schema(&spec);
+    let allocated = allocation_counter::measure(|| {
+        let state = AsofState::new(&spec, schema, 64).unwrap();
+        std::hint::black_box(state);
+    });
+    // Even one full timestamp column would require 128 KiB.
+    assert!(allocated.bytes_total < 64 * 1024, "{allocated:?}");
+}
+
+#[test]
+fn multi_batch_asof_preserves_chunk_boundaries_and_left_order() {
+    let left = batch(&[
+        (2, 0, "S", None),
+        (1, 1, "S", None),
+        (1, 2, "T", None),
+        (0, 3, "S", None),
+        (2, 4, "S", None),
+    ]);
+    let mut left = NativeInput::new(&left).unwrap();
+    let empty = RecordBatch::new_empty(left.schema.clone());
+    left.batches = vec![
+        empty.clone(),
+        left.batches[0].clone(),
+        empty.clone(),
+        left.batches[1].clone(),
+        empty,
+    ]
+    .into();
+    let right = batch(&[
+        (2, 1, "S", Some(2.0)),
+        (2, 1, "S", Some(3.0)),
+        (1, 1, "S", Some(1.0)),
+    ]);
+    let spec = spec(left, NativeInput::new(&right).unwrap());
+    let mut state = AsofState::new(&spec, output_schema(&spec), 3).unwrap();
+    for (ids, values) in [
+        (vec![0, 1, 2], vec![Some(2.0), Some(1.0), None]),
+        (vec![3, 4], vec![None, Some(2.0)]),
+    ] {
+        let output = state.next_batch().unwrap().unwrap();
+        assert_eq!(output.schema(), output_schema(&spec));
+        assert_eq!(output.column(0).as_ref(), &UInt64Array::from(ids));
+        assert_eq!(output.column(1).as_ref(), &Float64Array::from(values));
+    }
+    assert!(state.next_batch().unwrap().is_none());
+}
+
+#[test]
+fn multi_batch_asof_skips_null_probes_and_copies_sliced_output() {
+    use datafusion::arrow::array::TimestampMicrosecondArray;
+
+    let source = RecordBatch::try_from_iter([
+        (
+            "time",
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![
+                    Some(0),
+                    Some(2),
+                    None,
+                    Some(2),
+                    Some(1),
+                    Some(1),
+                ])
+                .with_timezone("UTC"),
+            ) as ArrayRef,
+        ),
+        (
+            "id",
+            Arc::new(UInt64Array::from(vec![
+                Some(0),
+                Some(1),
+                None,
+                Some(3),
+                Some(4),
+                Some(5),
+            ])) as ArrayRef,
+        ),
+        (
+            "symbol",
+            Arc::new(StringArray::from(vec![
+                Some("X"),
+                Some("S"),
+                Some("S"),
+                None,
+                Some("S"),
+                Some("S"),
+            ])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let left = NativeInput {
+        schema: source.schema(),
+        batches: vec![source.slice(1, 1), source.slice(2, 1), source.slice(3, 3)].into(),
+    };
+    let right = batch(&[(1, 1, "S", Some(10.0)), (2, 2, "S", Some(20.0))]);
+    let spec = spec(left, NativeInput::new(&right).unwrap());
+    let mut state = AsofState::new(&spec, output_schema(&spec), 3).unwrap();
+    let first = state.next_batch().unwrap().unwrap();
+    let last = state.next_batch().unwrap().unwrap();
+    assert_eq!(
+        first.column(0).as_ref(),
+        &UInt64Array::from(vec![Some(1), None, Some(3)])
+    );
+    assert_eq!(
+        first.column(1).as_ref(),
+        &Float64Array::from(vec![Some(20.0), None, None])
+    );
+    assert_eq!(last.column(0).as_ref(), &UInt64Array::from(vec![4, 5]));
+    assert_eq!(
+        last.column(1).as_ref(),
+        &Float64Array::from(vec![10.0, 10.0])
+    );
+    let original = source.column(1).to_data();
+    for output in [first, last] {
+        assert_ne!(
+            output.column(0).to_data().buffers()[0].data_ptr(),
+            original.buffers()[0].data_ptr()
+        );
+    }
+    assert!(state.next_batch().unwrap().is_none());
+}
