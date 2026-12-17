@@ -111,10 +111,7 @@ def prepare(spec, folder):
     return ReportOperatorCase(spec, folder)
 
 
-def worker(arm, name, threads, folder):
-    import numpy as np
-
-    import benchmarks.engine_stream as es
+def check_worker(arm, threads):
     import calc_flow._native as native
 
     site = Path(os.environ[arm.upper() + "_SITE"])
@@ -126,6 +123,14 @@ def worker(arm, name, threads, folder):
         or int(os.environ["TOKIO_WORKER_THREADS"]) != threads
     ):
         raise ValueError("unexpected worker CPU settings")
+
+
+def worker(arm, name, threads, folder):
+    import numpy as np
+
+    import benchmarks.engine_stream as es
+
+    check_worker(arm, threads)
     spec = specification(name)
     evidence = {}
     with ExitStack() as stack:

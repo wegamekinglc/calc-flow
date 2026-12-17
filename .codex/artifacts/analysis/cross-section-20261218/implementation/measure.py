@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -60,15 +60,43 @@ def observe(status):
     )
 
 
-def worker(arm, name, threads):
+def order_worker(name):
+    from benchmarks.engine_cross_section import CrossSectionOrderCase
+    from scripts.benchmark_suite.cross_section import validate_cross_section_sample
 
+    spec = dict(rows=1280000, ordering=name, family="cross-section-order")
+    with tempfile.TemporaryDirectory(dir=OUT) as root:
+        case = CrossSectionOrderCase(spec, Path(root))
+        print("ready", flush=True)
+        for line in sys.stdin:
+            if line.strip() == "stop":
+                case.close()
+                return
+            row = case.sample()
+            validate_cross_section_sample(spec, row)
+            print(
+                json.dumps(
+                    dict(
+                        seconds=row["seconds"],
+                        rows=spec["rows"],
+                        passed=True,
+                        digest=row["correctness"]["output_sha256"],
+                        batch_rows="single-input",
+                        rss_before_bytes=row["rss_before_bytes"],
+                        rss_peak_bytes=row["rss_peak_bytes"],
+                        source_batches=row["source_batches"],
+                    )
+                ),
+                flush=True,
+            )
+
+
+def worker(arm, name, threads):
     import benchmarks.engine_stream as es
     import calc_flow._native as native
     from benchmarks.engine_comparison import EngineCase
-    from benchmarks.engine_cross_section import CrossSectionOrderCase
     from benchmarks.report_operator_measure import ReportOperatorCase
     from scripts.benchmark_suite.catalog import engine_cases, report_operator_cases
-    from scripts.benchmark_suite.cross_section import validate_cross_section_sample
 
     lib = Path(os.environ[arm.upper() + "_SITE"]) / "calc_flow/_native.so"
     if Path(native.__file__).resolve() != lib.resolve():
@@ -79,32 +107,7 @@ def worker(arm, name, threads):
     if threads != int(os.environ["TOKIO_WORKER_THREADS"]) or threads not in (1, 4):
         raise ValueError("wrong worker count")
     if name in {"canonical", "disordered"}:
-        spec = dict(rows=1280000, ordering=name, family="cross-section-order")
-        with tempfile.TemporaryDirectory(dir=OUT) as root:
-            case = CrossSectionOrderCase(spec, Path(root))
-            print("ready", flush=True)
-            for line in sys.stdin:
-                if line.strip() == "stop":
-                    case.close()
-                    return
-                row = case.sample()
-                validate_cross_section_sample(spec, row)
-                print(
-                    json.dumps(
-                        dict(
-                            seconds=row["seconds"],
-                            rows=spec["rows"],
-                            passed=True,
-                            digest=row["correctness"]["output_sha256"],
-                            batch_rows="single-input",
-                            rss_before_bytes=row["rss_before_bytes"],
-                            rss_peak_bytes=row["rss_peak_bytes"],
-                            source_batches=row["source_batches"],
-                        )
-                    ),
-                    flush=True,
-                )
-        return
+        return order_worker(name)
     if name == "rank":
         spec = next(
             c
@@ -174,34 +177,37 @@ def finish(proc):
         raise RuntimeError("worker failed")
 
 
-def start_workers(stack, name, threads, rnd, order, root, script):
-    children = {}
-    for arm in order:
-        log = root / f"{name}-{threads}-{rnd}-{arm}.log"
-        env = dict(
-            os.environ,
-            TOKIO_WORKER_THREADS=str(threads),
-            PYTHONPATH=os.environ[arm.upper() + "_SITE"]
-            + os.pathsep
-            + os.environ["PYTHONPATH"],
-        )
-        command = [sys.executable, "-P", script, arm, name, str(threads)]
-        if threads == 1:
-            command = ["taskset", "-c", "20", *command]
-        proc = subprocess.Popen(
-            command,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            stderr=stack.enter_context(log.open("x")),
-        )
-        stack.callback(finish, proc)
-        children[arm] = proc, log
-    for proc, log in children.values():
-        if proc.stdout.readline().strip() != "ready":
-            raise RuntimeError(log.read_text())
-    return children
+@contextmanager
+def start_workers(name, threads, rnd, root, script):
+    order = ARMS if rnd == 0 else ARMS[::-1]
+    with ExitStack() as stack:
+        children = {}
+        for arm in order:
+            log = root / f"{name}-{threads}-{rnd}-{arm}.log"
+            env = dict(
+                os.environ,
+                TOKIO_WORKER_THREADS=str(threads),
+                PYTHONPATH=os.environ[arm.upper() + "_SITE"]
+                + os.pathsep
+                + os.environ["PYTHONPATH"],
+            )
+            command = [sys.executable, "-P", script, arm, name, str(threads)]
+            if threads == 1:
+                command = ["taskset", "-c", "20", *command]
+            proc = subprocess.Popen(
+                command,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                stderr=stack.enter_context(log.open("x")),
+            )
+            stack.callback(finish, proc)
+            children[arm] = proc, log
+        for proc, log in children.values():
+            if proc.stdout.readline().strip() != "ready":
+                raise RuntimeError(log.read_text())
+        yield order, children
 
 
 def read_sample(proc, log):
@@ -217,9 +223,7 @@ def run_case(name, threads, root, script=__file__):
     rows = []
     reference = None
     for rnd in range(ROUNDS):
-        with ExitStack() as stack:
-            order = ARMS if rnd == 0 else ARMS[::-1]
-            children = start_workers(stack, name, threads, rnd, order, root, script)
+        with start_workers(name, threads, rnd, root, script) as (order, children):
             for pair in range(SAMPLES + 1):
                 for position, arm in enumerate(
                     order if pair == 0 or pair % 2 else order[::-1]

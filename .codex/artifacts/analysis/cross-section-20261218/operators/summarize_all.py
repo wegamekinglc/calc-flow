@@ -14,8 +14,7 @@ from scripts.benchmark_suite.report import ROUNDS, SAMPLES, comparison
 from scripts.toolkit import linear_percentile
 
 
-def summarize(name, records):
-    spec = specification(name)
+def checked_rows(name, records, spec):
     rows = sorted(
         (r for r in records if r["case"] == name),
         key=lambda r: (int(r["round"]), int(r["pair"]), int(r["position"])),
@@ -41,6 +40,12 @@ def summarize(name, records):
             order = ARMS if (rnd == 0) == (pair == 0 or pair % 2 == 1) else ARMS[::-1]
             if arms != list(enumerate(order)):
                 raise ValueError(f"invalid pair order {name} {rnd} {pair}")
+    return rows
+
+
+def summarize(name, records):
+    spec = specification(name)
+    rows = checked_rows(name, records, spec)
     report = {"operator": spec["scenario"], "mode": name.split("-")[0]}
     case = dict(spec, correctness=True, comparison="interleaved")
     for arm, side in zip(ARMS, ("baseline", "candidate"), strict=True):
