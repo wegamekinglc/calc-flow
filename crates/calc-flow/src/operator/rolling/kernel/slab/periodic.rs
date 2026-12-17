@@ -262,6 +262,17 @@ fn evaluate_numeric(
             Ok(())
         });
     }
+    if let [column] = columns
+        && let TypedOutputKind::Statistic(super::Statistic::Variance) = column.plan.kind
+        && column.plan.group == 0
+        && work.single_numeric_window()
+    {
+        let minimum = column.plan.min_periods;
+        let ddof = column.plan.ddof;
+        return work.evaluate_single_window(visit, |state| {
+            column.append((state.valid_count >= minimum).then(|| state.variance(ddof)));
+        });
+    }
     work.evaluate(visit, |stats| append_numeric(columns, stats))
 }
 
@@ -302,7 +313,14 @@ fn columns(plan: &RollingKernelPlan, rows: usize) -> Vec<Column> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static GENERIC_READOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn append_numeric(columns: &mut [Column], stats: &[NumericAccumulator]) -> Result<()> {
+    #[cfg(test)]
+    GENERIC_READOUTS.set(GENERIC_READOUTS.get() + 1);
     for column in columns {
         let accumulator = &stats[column.plan.group];
         let value = if accumulator.valid_count < column.plan.min_periods {
@@ -422,5 +440,37 @@ mod tests {
         assert_eq!(output_bytes(rows, width, 0), None);
         assert_eq!(output_bytes(width, rows, lanes), None);
         assert_eq!(output_bytes(usize::MAX, width, lanes), None);
+    }
+
+    #[test]
+    fn parallel_variance_binds_readout_once() {
+        let mut table = StateTable::with_checkpointing(true);
+        table.add_numeric_rows_column("x", 2);
+        table.begin().unwrap();
+        let order = [b"a", b"b", b"c", b"d"].map(|key| {
+            table
+                .resolve_or_append(crate::state::EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        let data = Float64Array::from_iter_values((0..32).map(f64::from));
+        let mut lanes = table
+            .split_numeric_cycle(&order, &data, false, 2, |_| Ok(()))
+            .unwrap();
+        let plan = TypedOutputPlan {
+            group: 0,
+            kind: TypedOutputKind::Statistic(super::super::Statistic::Variance),
+            storage: OutputStorage::Float64,
+            min_periods: 2,
+            ddof: 0,
+        };
+        GENERIC_READOUTS.set(0);
+        for lane in &mut lanes {
+            let mut columns = [Column::new(plan, lane.row_count())];
+            evaluate_numeric(lane, |_| Ok(()), &mut columns).unwrap();
+            assert_eq!(columns[0].values, vec![4.0; 14]);
+            assert_eq!(columns[0].last_null_end, 0);
+        }
+        table.rollback().unwrap();
+        assert_eq!(GENERIC_READOUTS.get(), 0);
     }
 }

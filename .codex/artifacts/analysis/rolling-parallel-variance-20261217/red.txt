@@ -1,0 +1,4 @@
+thread 'operator::rolling::kernel::slab::periodic::tests::parallel_variance_binds_readout_once' (980350) panicked at crates/calc-flow/src/operator/rolling/kernel/slab/periodic.rs:483:9:
+assertion `left == right` failed
+  left: 28
+ right: 0

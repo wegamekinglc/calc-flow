@@ -196,6 +196,34 @@ impl NumericLane {
         (self.values.len() / self.width - 1) * self.pages.len()
     }
 
+    pub(crate) fn single_numeric_window(&self) -> bool {
+        self.windows.as_ref() == [self.max_window]
+    }
+
+    // The first tick has already detached each private ring page. One
+    // accumulator per page can use the same scalar transition as serial Rows.
+    pub(crate) fn evaluate_single_window(
+        &mut self,
+        mut visit: impl FnMut(usize) -> Result<()>,
+        mut emit: impl FnMut(&NumericAccumulator),
+    ) -> Result<()> {
+        debug_assert!(self.single_numeric_window());
+        let value_at = numeric_input(&self.values, self.nan_as_value);
+        for tick in (self.width..self.values.len()).step_by(self.width) {
+            for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+                let row = tick + self.start + offset;
+                visit(row)?;
+                let mut state = SingleWindow {
+                    ring: &mut page.ring,
+                    accumulator: &mut page.numeric.as_mut().expect("numeric group")[0],
+                };
+                state.push(self.max_window, value_at(row))?;
+                emit(state.accumulator);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn evaluate(
         &mut self,
         mut visit: impl FnMut(usize) -> Result<()>,
