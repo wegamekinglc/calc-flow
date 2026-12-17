@@ -58,6 +58,7 @@ const MAX_WINDOW_DELTA_SEGMENTS: usize = 32;
 #[path = "window/kernels.rs"]
 mod kernels;
 mod keys;
+mod periodic_sum;
 #[path = "window/recovery.rs"]
 mod recovery;
 mod sum_output;
@@ -338,9 +339,11 @@ struct CompiledWindowGeometry {
     overlap: u64,
 }
 
+type WindowMap = BTreeMap<WindowKey, AccumulatorRow>;
+
 #[derive(Default)]
 struct WindowState {
-    accumulators: BTreeMap<WindowKey, AccumulatorRow>,
+    accumulators: WindowMap,
     accumulator_bytes: u64,
     last_input_watermark: Option<EventTime>,
     next_output_sequence: u64,
@@ -355,7 +358,7 @@ struct WindowState {
     operator_id: Option<String>,
     // Checkpoint delta bookkeeping: keys are only marked while batches and
     // watermarks stream by; the net operations encode once per checkpoint.
-    checkpoint_marks: HashMap<WindowKey, CheckpointMark, ahash::RandomState>,
+    checkpoint_marks: ScratchMap<WindowKey, CheckpointMark>,
 }
 
 /// Per-key delta bookkeeping between checkpoints: `created` tracks whether
@@ -540,7 +543,7 @@ impl WindowInputContext<'_> {
 }
 
 struct InputBatchUpdate {
-    accumulators: BTreeMap<WindowKey, AccumulatorRow>,
+    accumulators: WindowMap,
     // Whether each key, in `accumulators` order, was new to live state.
     created: Vec<bool>,
     usage: WindowStateUsage,
@@ -1108,6 +1111,64 @@ fn charge_accumulator(
     })
 }
 
+fn can_rebuild_marks(
+    marks: &ScratchMap<WindowKey, CheckpointMark>,
+    closed: usize,
+    remaining: usize,
+) -> bool {
+    (remaining == 0 || (closed >= 256 && remaining <= closed / 8))
+        && marks.len() == closed.saturating_add(remaining)
+        && marks.capacity() / 2 <= marks.len()
+        && marks
+            .values()
+            .all(|m| m.created && m.closed_group_values.is_none())
+}
+
+/// Only after delivery succeeds, fold closed keys into the checkpoint delta.
+/// Each creation mark without a tombstone refers to one live or just-closed
+/// key. Equal counts across all lanes then prove there are no persisted keys
+/// to delete. Rebuild from the small surviving tail instead of probing every
+/// closed key. Skip sparse tables left over from a larger epoch.
+fn mark_closed<const N: usize>(
+    marks: &mut ScratchMap<WindowKey, CheckpointMark>,
+    removed: [WindowMap; N],
+    live: &[&WindowMap],
+) {
+    let closed = removed.iter().map(WindowMap::len).sum::<usize>();
+    let remaining = live.iter().map(|map| map.len()).sum::<usize>();
+    if can_rebuild_marks(marks, closed, remaining) {
+        marks.clear();
+        for key in live.iter().flat_map(|map| map.keys()) {
+            marks.insert(
+                key.clone(),
+                CheckpointMark {
+                    created: true,
+                    closed_group_values: None,
+                },
+            );
+        }
+        return;
+    }
+    for (key, entry) in removed.into_iter().flatten() {
+        #[cfg(test)]
+        tests::CLOSE_MARK_PROBES.with(|calls| calls.set(calls.get() + 1));
+        match marks.entry(key) {
+            Entry::Occupied(slot) if slot.get().created => {
+                slot.remove();
+            }
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().closed_group_values = Some(entry.group_values);
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(CheckpointMark {
+                    created: false,
+                    closed_group_values: Some(entry.group_values),
+                });
+            }
+        }
+    }
+}
+
 fn window_state_usage(accumulators: &BTreeMap<WindowKey, AccumulatorRow>) -> WindowStateUsage {
     WindowStateUsage {
         rows: logical_length(accumulators.len()),
@@ -1305,14 +1366,7 @@ impl WindowAggregateOperator {
         Ok(scratch.into_update())
     }
 
-    /// Columnar fast path: pass one resolves each row's slots, pass two runs
-    /// one tight loop per aggregate over the (slot, row) pairs.
-    fn prepare_input_batch_columnar(
-        &self,
-        batch: &Batch,
-        context: &WindowInputContext<'_>,
-    ) -> Result<InputBatchUpdate> {
-        let table = batch.table_payload()?;
+    fn new_columnar_scratch<'a>(&self) -> BatchScratch<'a> {
         let mut scratch = self.new_scratch();
         scratch.column_defaults =
             new_accumulator_row(&self.spec, &self.compiled, Arc::from([])).aggregates;
@@ -1322,24 +1376,59 @@ impl WindowAggregateOperator {
             .zip(&self.compiled.aggregates)
             .map(|(default, compiled)| SlotColumn::new(default, &compiled.input_type))
             .collect();
+        scratch
+    }
+
+    fn update_record_slots(
+        scratch: &mut BatchScratch<'_>,
+        columns: &RecordColumns<'_>,
+        pairs: &[(u32, u32)],
+        operator_id: &str,
+    ) -> Result<()> {
+        for (ordinal, (column, _)) in columns.aggregates.iter().enumerate() {
+            kernels::update_column(&mut scratch.columns[ordinal], column, pairs).map_err(
+                |message| {
+                    operator_error(
+                        operator_id,
+                        &format!("window.aggregates[{ordinal}] update failed: {message}"),
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Columnar fast path: pass one resolves each row's slots, pass two runs
+    /// one tight loop per aggregate over the (slot, row) pairs.
+    fn prepare_input_batch_columnar(
+        &self,
+        batch: &Batch,
+        context: &WindowInputContext<'_>,
+    ) -> Result<InputBatchUpdate> {
+        let table = batch.table_payload()?;
+        let mut scratch = self.new_columnar_scratch();
         for record in table.batches() {
             context.check_cancelled()?;
             let columns =
                 RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
+            let layout = group_tile_layout(&columns, self.compiled.geometry.overlap);
+            if table.batches().len() == 1
+                && let Some(layout) = &layout
+                && let Some(update) = self.periodic_sum(&columns, layout, context)?
+            {
+                return Ok(update);
+            }
             let mut pairs = std::mem::take(&mut scratch.pairs);
             pairs.clear();
             pairs.reserve(record.num_rows());
-            self.prepare_record_slots(&columns, context, &mut scratch, &mut pairs)?;
-            for (ordinal, (column, _)) in columns.aggregates.iter().enumerate() {
-                kernels::update_column(&mut scratch.columns[ordinal], column, &pairs).map_err(
-                    |message| {
-                        operator_error(
-                            context.operator_id(),
-                            &format!("window.aggregates[{ordinal}] update failed: {message}"),
-                        )
-                    },
-                )?;
-            }
+            self.prepare_record_slots(
+                &columns,
+                layout.as_ref(),
+                context,
+                &mut scratch,
+                &mut pairs,
+            )?;
+            Self::update_record_slots(&mut scratch, &columns, &pairs, context.operator_id())?;
             scratch.pairs = pairs;
         }
         Ok(scratch.into_update())
@@ -1348,6 +1437,7 @@ impl WindowAggregateOperator {
     fn prepare_record_slots<'a>(
         &self,
         columns: &RecordColumns<'a>,
+        layout: Option<&partitioned::Utf8Tiles<'_>>,
         context: &WindowInputContext<'_>,
         scratch: &mut BatchScratch<'a>,
         pairs: &mut Vec<(u32, u32)>,
@@ -1355,11 +1445,11 @@ impl WindowAggregateOperator {
         use partitioned::UTF8_TILE_ROWS as TILE;
 
         let rows = columns.event_time.values.len();
-        let Some(layout) = group_tile_layout(columns, self.compiled.geometry.overlap) else {
+        let Some(layout) = layout else {
             return self.prepare_slot_range(columns, 0..rows, context, scratch, pairs);
         };
         self.prepare_slot_range(columns, 0..TILE, context, scratch, pairs)?;
-        let next = repeat_group_slots(columns, &layout, &scratch.assignment_plan, pairs, context)?;
+        let next = repeat_group_slots(columns, layout, &scratch.assignment_plan, pairs, context)?;
         self.prepare_slot_range(columns, next..rows, context, scratch, pairs)
     }
 
@@ -1844,43 +1934,6 @@ impl WindowAggregateOperator {
         self.state.checkpoint_marks.clear();
     }
 
-    /// Folds emitted windows into the pending checkpoint operations: a window
-    /// created in the same epoch cancels its upsert; any other closed window
-    /// owes the next checkpoint a tombstone.
-    fn mark_closed(&mut self, removed: BTreeMap<WindowKey, AccumulatorRow>) {
-        let marks = &mut self.state.checkpoint_marks;
-        // Every live window has a positive charge, including sharded state.
-        // Once none remain, every creation mark refers to a removed key.
-        // Equal counts then prove that no persisted key needs a tombstone.
-        // Avoid scanning a sparse table retained from a larger epoch.
-        if self.state.accumulator_bytes == 0
-            && marks.len() == removed.len()
-            && marks.capacity() / 2 <= marks.len()
-            && marks.values().all(|mark| mark.created)
-        {
-            marks.clear();
-            return;
-        }
-        for (key, entry) in removed {
-            #[cfg(test)]
-            tests::CLOSE_MARK_PROBES.with(|calls| calls.set(calls.get() + 1));
-            match marks.entry(key) {
-                Entry::Occupied(slot) if slot.get().created => {
-                    slot.remove();
-                }
-                Entry::Occupied(mut slot) => {
-                    slot.get_mut().closed_group_values = Some(entry.group_values);
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert(CheckpointMark {
-                        created: false,
-                        closed_group_values: Some(entry.group_values),
-                    });
-                }
-            }
-        }
-    }
-
     /// Splits the closed prefix off the ordered state in one operation: every
     /// key with `end <= watermark` sorts before the split key because all
     /// windows share the fixed geometry (`end == start + size`).
@@ -1947,29 +2000,42 @@ impl WindowAggregateOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        let schema = self.output_ports[0]
-            .schema()
-            .expect("window output always has an exact schema");
         let id = context.operator_id();
         let budget = context.output_budget();
         if let Some(chunks) = sum_output::plan(self, closed.values(), budget) {
-            super::output_chunk::validate_output_sequence_range(
-                id,
-                self.state.next_output_sequence,
-                chunks.len(),
-            )?;
-            let mut entries = closed.iter();
-            for chunk in chunks {
-                let batch =
-                    chunk.build(&mut entries, schema, id, self.state.next_output_sequence)?;
-                output.emit("output", batch).await?;
-                self.state.next_output_sequence += 1;
-            }
-            return Ok(());
+            return self
+                .deliver_sum_chunks(chunks, closed.iter(), id, output)
+                .await;
         }
+        let schema = self.output_ports[0]
+            .schema()
+            .expect("window output always has an exact schema");
         let record = build_output_record(closed, &self.spec, &self.compiled, schema, id)?;
         let batches = chunk_output_record(&record, id, self.state.next_output_sequence, budget)?;
         self.emit_chunks(batches, output).await
+    }
+
+    async fn deliver_sum_chunks<'a>(
+        &mut self,
+        chunks: Vec<sum_output::Chunk>,
+        mut entries: impl Iterator<Item = (&'a WindowKey, &'a AccumulatorRow)> + Send,
+        id: &str,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
+        super::output_chunk::validate_output_sequence_range(
+            id,
+            self.state.next_output_sequence,
+            chunks.len(),
+        )?;
+        let schema = self.output_ports[0]
+            .schema()
+            .expect("window output always has an exact schema");
+        for chunk in chunks {
+            let batch = chunk.build(&mut entries, schema, id, self.state.next_output_sequence)?;
+            output.emit("output", batch).await?;
+            self.state.next_output_sequence += 1;
+        }
+        Ok(())
     }
 
     /// Merges an un-emitted closed prefix back into live state, restoring the
@@ -2131,7 +2197,11 @@ impl StreamOperator for WindowAggregateOperator {
         let closed = self.take_closed(watermark);
         let removed = self.emit_closed(closed, context, output).await?;
         if context.job().checkpointing() {
-            self.mark_closed(removed);
+            mark_closed(
+                &mut self.state.checkpoint_marks,
+                [removed],
+                &[&self.state.accumulators],
+            );
         }
         self.install_context_identity(context);
         self.state.last_input_watermark = Some(watermark);
@@ -2150,7 +2220,11 @@ impl StreamOperator for WindowAggregateOperator {
         let closed = std::mem::take(&mut self.state.accumulators);
         let removed = self.emit_closed(closed, context, output).await?;
         if context.job().checkpointing() {
-            self.mark_closed(removed);
+            mark_closed(
+                &mut self.state.checkpoint_marks,
+                [removed],
+                &[&self.state.accumulators],
+            );
         }
         self.install_context_identity(context);
         self.state.ended = true;
@@ -5088,6 +5162,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_same_epoch_close_keeps_only_tail_and_restores_it() {
+        let job = budget_test_job();
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut operator = checkpoint_segment_operator();
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        let times = (0..1025).map(|n| n * 60_000_000_i64).collect::<Vec<_>>();
+        operator
+            .process_data("input", budget_test_batch(&times), &context, &mut output)
+            .await
+            .unwrap();
+        let watermark = EventTime::from_micros(times[1024]);
+        operator
+            .on_watermark(watermark, &context, &mut RejectOutput)
+            .await
+            .unwrap_err();
+        assert_eq!(operator.state.checkpoint_marks.len(), 1025);
+        CLOSE_MARK_PROBES.set(0);
+        operator
+            .on_watermark(watermark, &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(operator.state.checkpoint_marks.len(), 1);
+        let snapshot = operator.checkpoint(crate::Epoch::INITIAL).unwrap();
+        let mut restored = checkpoint_segment_operator();
+        restored.restore(&snapshot).unwrap();
+        assert_eq!(restored.state.accumulators.len(), 1);
+        assert_eq!(
+            restored
+                .state
+                .accumulators
+                .first_key_value()
+                .unwrap()
+                .0
+                .start,
+            watermark
+        );
+        assert_eq!(CLOSE_MARK_PROBES.get(), 0);
+    }
+
+    #[tokio::test]
     async fn complete_same_epoch_close_skips_per_key_mark_probes() {
         let job = budget_test_job();
         let context = StreamOperatorContext::new(&job, "window", None);
@@ -5150,6 +5264,47 @@ mod tests {
         assert_eq!(restored.state.accumulators.len(), 1);
         let (key, _) = restored.state.accumulators.first_key_value().unwrap();
         assert_eq!(key.start, EventTime::from_micros(60_000_000));
+    }
+
+    #[tokio::test]
+    async fn large_partial_close_keeps_the_persisted_update_tombstone() {
+        let job = budget_test_job();
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut operator = checkpoint_segment_operator();
+        let mut output = crate::EdgeCollector::new(operator.output_ports().to_vec());
+        operator
+            .process_data("input", budget_test_batch(&[0]), &context, &mut output)
+            .await
+            .unwrap();
+        operator.checkpoint(crate::Epoch::INITIAL).unwrap();
+
+        // All live keys have marks, but the first key predates this epoch.
+        let times = (0..=256).map(|n| n * 60_000_000_i64).collect::<Vec<_>>();
+        operator
+            .process_data("input", budget_test_batch(&times), &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(operator.state.checkpoint_marks.len(), times.len());
+        let watermark = EventTime::from_micros(times[256]);
+        operator
+            .on_watermark(watermark, &context, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(operator.state.checkpoint_marks.len(), 2);
+        let snapshot = operator.checkpoint(crate::Epoch::new(2).unwrap()).unwrap();
+        let mut restored = checkpoint_segment_operator();
+        restored.restore(&snapshot).unwrap();
+        assert_eq!(restored.state.accumulators.len(), 1);
+        assert_eq!(
+            restored
+                .state
+                .accumulators
+                .first_key_value()
+                .unwrap()
+                .0
+                .start,
+            watermark
+        );
     }
 
     #[tokio::test]

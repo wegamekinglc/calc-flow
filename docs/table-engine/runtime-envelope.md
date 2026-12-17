@@ -1448,6 +1448,21 @@ as well as the supported string and temporal types. A valid group row creates
 window state even when all aggregate operands are null, so that group still
 emits count zero and null extrema. No empty window is invented.
 
+For tumbling windows with one Utf8 key and one Float64 sum, the serial
+operator can recognize a repeated sequence of distinct keys. It checks the
+key bytes and row boundaries, including the final partial block. Ordered,
+non-null microsecond timestamps must place whole key cycles in each window,
+and every sum operand must be present. Eligible records use one compensated
+accumulator per position in the cycle and continue existing sums across
+batches. Other shapes use the ordinary resolver.
+
+When [key sharding](streaming-guide.md#opt-in-to-window-key-sharding) is
+enabled, non-null grouped sums can merge the four ordered prefixes directly
+into output chunks. Preflight and delivery use the same key order as snapshot
+capture. On a large partial close, the operator can rebuild pending creation
+marks from the surviving keys if all changes are new in this epoch and no
+deletions are pending.
+
 Null event times are dropped and counted separately. A row-window assignment
 is late only when `window_end <= WM_in`; a hopping row can therefore update open
 assignments while dropping its closed assignments, with unchanged late metrics.

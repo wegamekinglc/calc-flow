@@ -7,12 +7,11 @@ use super::{
     AccumulatorRow, AggregateFunction, Array, BTreeMap, Batch, BatchScratch, CalcFlowError,
     DataType, EventTime, EventTimeColumn, InputBatchUpdate, ManagedMorsel, MorselCost, MorselLease,
     PendingEncodingKind, PreparedInputMetrics, RecordBatch, RecordColumns, Result, ScalarValue,
-    SlotColumn, StreamOperatorContext, StringArray, WindowAggregateOperator, WindowGeometry,
-    WindowInputContext, WindowKey, WindowSlot, WindowState, WindowStateUsage,
+    StreamOperatorContext, StringArray, WindowAggregateOperator, WindowGeometry,
+    WindowInputContext, WindowKey, WindowMap, WindowSlot, WindowState, WindowStateUsage,
     accumulate_late_metrics, checkpoint_mismatch, downcast_array, execute_managed, internal_error,
-    invalid_argument, kernels, latest_window_start, logical_length, merge_accumulators,
-    new_accumulator_row, operator_error, plan_assignments, record_null_event_time,
-    record_planned_late, window_entry_bytes,
+    invalid_argument, latest_window_start, logical_length, merge_accumulators, operator_error,
+    plan_assignments, record_null_event_time, record_planned_late, window_entry_bytes,
 };
 use crate::{
     Epoch, JsonMap, OperatorMetadata, OperatorStateSnapshot, Port, StreamCollector,
@@ -578,7 +577,7 @@ impl WindowKeySharding {
         let WindowShardMode::Sharded(lanes) = &mut self.mode else {
             unreachable!("forced sharding creates lanes before attempting work");
         };
-        self.serial.state.accumulators = lanes.take_closed(None);
+        self.serial.state.accumulators = join_prefixes(lanes.take_prefixes(None));
         let result = self
             .serial
             .process_data(ingress, batch, context, output)
@@ -614,6 +613,31 @@ struct PartitionedWindow {
     work: Option<Arc<[std::sync::atomic::AtomicUsize; LANES]>>,
     #[cfg(test)]
     route_probe: Option<Arc<WindowRouteProbe>>,
+}
+
+fn join_prefixes(prefixes: [WindowMap; LANES]) -> WindowMap {
+    let mut closed = WindowMap::new();
+    for mut prefix in prefixes {
+        closed.append(&mut prefix);
+    }
+    closed
+}
+
+/// Each key belongs to one lane. Output and checkpoint capture read the
+/// same canonical order without moving entries into another tree.
+fn ordered_entries(
+    maps: [&WindowMap; LANES],
+) -> impl Iterator<Item = (&WindowKey, &AccumulatorRow)> {
+    let mut lanes = maps.map(|map| map.iter().peekable());
+    std::iter::from_fn(move || {
+        let lane = lanes
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(lane, entries)| entries.peek().map(|(key, _)| (lane, *key)))
+            .min_by(|(_, left), (_, right)| left.cmp(right))?
+            .0;
+        lanes[lane].next()
+    })
 }
 
 impl PartitionedWindow {
@@ -657,17 +681,14 @@ impl PartitionedWindow {
         }
     }
 
-    fn take_closed(&mut self, watermark: Option<EventTime>) -> BTreeMap<WindowKey, AccumulatorRow> {
-        let mut closed = BTreeMap::new();
-        for lane in 0..LANES {
+    fn take_prefixes(&mut self, watermark: Option<EventTime>) -> [WindowMap; LANES] {
+        array::from_fn(|lane| {
             let replica = self.replica_mut(lane);
-            let mut prefix = match watermark {
+            match watermark {
                 Some(watermark) => replica.take_closed(watermark),
                 None => mem::take(&mut replica.state.accumulators),
-            };
-            closed.append(&mut prefix);
-        }
-        closed
+            }
+        })
     }
 
     fn take_committed_for_serial(&mut self) -> BTreeMap<WindowKey, AccumulatorRow> {
@@ -707,12 +728,49 @@ impl PartitionedWindow {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        let closed = self.take_closed(watermark);
+        let prefixes = self.take_prefixes(watermark);
+        if prefixes.iter().all(WindowMap::is_empty) {
+            return Ok(());
+        }
+        // Keep ownership in each lane until the entire delivery succeeds.
+        // The same merge drives byte preflight and Arrow materialization.
+        let entries = || ordered_entries(prefixes.each_ref());
+        if let Some(chunks) = super::sum_output::plan(
+            serial,
+            entries().map(|(_, entry)| entry),
+            context.output_budget(),
+        ) {
+            if let Err(error) = serial
+                .deliver_sum_chunks(chunks, entries(), context.operator_id(), output)
+                .await
+            {
+                for (lane, prefix) in prefixes.into_iter().enumerate() {
+                    self.replica_mut(lane).restore_closed_prefix(prefix);
+                }
+                return Err(error);
+            }
+            self.release_prefixes(serial, &prefixes);
+            if context.job().checkpointing() {
+                super::mark_closed(
+                    &mut serial.state.checkpoint_marks,
+                    prefixes,
+                    &self.live_maps(),
+                );
+            }
+            return Ok(());
+        }
+
+        // Nullable sums and budget diagnostics use the general output builder.
+        let closed = join_prefixes(prefixes);
         match serial.emit_closed(closed, context, output).await {
             Ok(removed) => {
                 self.release_closed(&removed);
                 if context.job().checkpointing() {
-                    serial.mark_closed(removed);
+                    super::mark_closed(
+                        &mut serial.state.checkpoint_marks,
+                        [removed],
+                        &self.live_maps(),
+                    );
                 }
                 Ok(())
             }
@@ -721,6 +779,30 @@ impl PartitionedWindow {
                 Err(error)
             }
         }
+    }
+
+    // Count the smaller side of each split. The prefixes still have
+    // their original lane ownership, so no closed key needs rehashing.
+    fn release_prefixes(
+        &mut self,
+        serial: &mut WindowAggregateOperator,
+        prefixes: &[WindowMap; LANES],
+    ) {
+        for (lane, prefix) in prefixes.iter().enumerate() {
+            let state = &mut self.replica_mut(lane).state;
+            state.accumulator_bytes = if state.accumulators.len() < prefix.len() {
+                super::window_state_usage(&state.accumulators).bytes
+            } else {
+                state.accumulator_bytes - super::window_state_usage(prefix).bytes
+            };
+        }
+        serial.state.accumulator_bytes = self.usage(&array::from_fn(|_| None)).bytes;
+    }
+
+    fn live_maps(&self) -> [&WindowMap; LANES] {
+        self.replicas
+            .each_ref()
+            .map(|replica| &replica.state.accumulators)
     }
 
     fn restore_reference_map(&mut self, rows: BTreeMap<WindowKey, AccumulatorRow>) {
@@ -1319,38 +1401,6 @@ impl WindowAggregateOperator {
         Ok(())
     }
 
-    fn new_columnar_scratch<'a>(&self) -> BatchScratch<'a> {
-        let mut scratch = self.new_scratch();
-        scratch.column_defaults =
-            new_accumulator_row(&self.spec, &self.compiled, Arc::from([])).aggregates;
-        scratch.columns = scratch
-            .column_defaults
-            .iter()
-            .zip(&self.compiled.aggregates)
-            .map(|(default, compiled)| SlotColumn::new(default, &compiled.input_type))
-            .collect();
-        scratch
-    }
-
-    fn update_record_slots(
-        scratch: &mut BatchScratch<'_>,
-        columns: &RecordColumns<'_>,
-        pairs: &[(u32, u32)],
-        operator_id: &str,
-    ) -> Result<()> {
-        for (ordinal, (column, _)) in columns.aggregates.iter().enumerate() {
-            kernels::update_column(&mut scratch.columns[ordinal], column, pairs).map_err(
-                |message| {
-                    operator_error(
-                        operator_id,
-                        &format!("window.aggregates[{ordinal}] update failed: {message}"),
-                    )
-                },
-            )?;
-        }
-        Ok(())
-    }
-
     // Keep sparse predecessor tracking local to sharded input.
     fn prepare_selected_row_slots<'a>(
         &self,
@@ -1845,6 +1895,102 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(operator.mode, WindowShardMode::Serial));
+    }
+
+    #[tokio::test]
+    async fn sharded_sum_merges_in_order_without_rerouting_closed_keys() {
+        use super::super::{group_tests::RejectSecond, tests::CLOSE_MARK_PROBES};
+        use std::sync::atomic::Ordering;
+
+        let (mut operator, template) = window_and_record(false);
+        let probe = Arc::new(WindowRouteProbe::default());
+        operator.request.route_probe = Some(Arc::clone(&probe));
+        let job = managed_job(16 << 20);
+        let context = StreamOperatorContext::new(&job, "window", None)
+            .with_output_budget(EdgeBudget::new(13, 240).unwrap());
+        let rows = 32 * 11;
+        let record = RecordBatch::try_new(
+            template.schema(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from_iter_values(
+                    (0..rows).map(|i| i / 32 * 10),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("entity-{}", 31 - (i % 32))),
+                )),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..rows).map(|i| f64::from(i32::try_from(i).unwrap())),
+                )),
+            ],
+        )
+        .unwrap();
+        let mut serial = operator.serial.replica();
+        let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+        for worker in [&mut operator as &mut dyn StreamOperator, &mut serial] {
+            worker
+                .process_data("input", batch(record.clone()), &context, &mut output)
+                .await
+                .unwrap();
+        }
+        let watermark = EventTime::from_micros(100);
+        let bytes = operator.serial.state.accumulator_bytes;
+        let error = operator
+            .on_watermark(watermark, &context, &mut RejectSecond::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("second chunk rejected"));
+        assert_eq!(operator.serial.state.next_output_sequence, 1);
+        assert_eq!(operator.serial.state.accumulator_bytes, bytes);
+        assert_eq!(operator.serial.state.checkpoint_marks.len(), 352);
+        let WindowShardMode::Sharded(lanes) = &operator.mode else {
+            panic!("sharded prefix must remain available for retry");
+        };
+        assert!(
+            lanes
+                .replicas
+                .iter()
+                .all(|lane| !lane.state.accumulators.is_empty())
+        );
+        assert_eq!(lanes.usage(&array::from_fn(|_| None)).bytes, bytes);
+        serial.state.next_output_sequence = 1;
+        probe.hashes.store(0, Ordering::Relaxed);
+        CLOSE_MARK_PROBES.set(0);
+        operator
+            .on_watermark(watermark, &context, &mut output)
+            .await
+            .unwrap();
+        let hashes = probe.hashes.load(Ordering::Relaxed);
+        let probes = CLOSE_MARK_PROBES.get();
+        let take = |o: &mut EdgeCollector| {
+            o.drain("output")
+                .into_iter()
+                .map(|m| m.into_data().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let actual = take(&mut output);
+        serial
+            .on_watermark(watermark, &context, &mut output)
+            .await
+            .unwrap();
+        assert_managed_output(&actual, &take(&mut output));
+        let marks = &operator.serial.state.checkpoint_marks;
+        assert_eq!(marks.len(), 32);
+        assert!(
+            serial
+                .state
+                .accumulators
+                .keys()
+                .all(|key| marks.contains_key(key))
+        );
+        assert_eq!(
+            operator.serial.state.accumulator_bytes,
+            serial.state.accumulator_bytes
+        );
+        assert_managed_output(
+            &managed_output(&mut operator, &context).await,
+            &managed_output(&mut serial, &context).await,
+        );
+        assert_eq!((hashes, probes), (0, 0));
     }
 
     #[tokio::test]

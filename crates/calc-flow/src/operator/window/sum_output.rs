@@ -4,10 +4,7 @@
 //! separately or sliced from a single record. Validate every boundary before
 //! the first send, then borrow the ordered state one chunk at a time.
 
-use std::{
-    collections::{BTreeMap, btree_map},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use datafusion::arrow::{
     array::{ArrayRef, StringBuilder, TimestampMicrosecondArray},
@@ -38,9 +35,9 @@ impl Chunk {
         self.rows * FIXED + self.string_bytes + OFFSET
     }
 
-    fn columns(
+    fn columns<'a>(
         &self,
-        entries: &mut btree_map::Iter<'_, WindowKey, AccumulatorRow>,
+        entries: &mut impl Iterator<Item = (&'a WindowKey, &'a AccumulatorRow)>,
         schema: &SchemaRef,
         operator_id: &str,
     ) -> Result<Vec<ArrayRef>> {
@@ -64,9 +61,9 @@ impl Chunk {
         ])
     }
 
-    pub(super) fn build(
+    pub(super) fn build<'a>(
         self,
-        entries: &mut btree_map::Iter<'_, WindowKey, AccumulatorRow>,
+        entries: &mut impl Iterator<Item = (&'a WindowKey, &'a AccumulatorRow)>,
         schema: &SchemaRef,
         operator_id: &str,
         sequence: u64,

@@ -1,0 +1,2 @@
+{"arm": "base", "epoch": 2, "prefix": 25920, "digest": "8a6652a0f995214211233c44bb8b8b97ae591cbc0399242818cd71fa6750f7d1", "passed": true, "rows": 5184, "finite_rows": 5184, "max_abs_error": 0.0}
+{"arm": "candidate", "epoch": 2, "prefix": 25920, "digest": "8a6652a0f995214211233c44bb8b8b97ae591cbc0399242818cd71fa6750f7d1", "passed": true, "rows": 5184, "finite_rows": 5184, "max_abs_error": 0.0}

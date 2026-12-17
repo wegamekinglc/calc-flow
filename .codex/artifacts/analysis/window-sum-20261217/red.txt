@@ -1,0 +1,54 @@
+running 4 tests
+test operator::window::kernel_tests::periodic_sum_shares_cross_window_resolution_and_preserves_order ... FAILED
+test operator::window::partitioned::tests::sharded_sum_merges_in_order_without_rerouting_closed_keys ... FAILED
+test operator::window::tests::partial_same_epoch_close_keeps_only_tail_and_restores_it ... FAILED
+test operator::window::kernel_tests::periodic_sum_falls_back_at_changed_keys_late_null_and_unordered_rows ... ok
+
+failures:
+
+---- operator::window::kernel_tests::periodic_sum_shares_cross_window_resolution_and_preserves_order stdout ----
+
+thread 'operator::window::kernel_tests::periodic_sum_shares_cross_window_resolution_and_preserves_order' (1356178) panicked at crates/calc-flow/src/operator/window/kernel_tests.rs:1059:9:
+1030 timestamp conversions
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- operator::window::partitioned::tests::sharded_sum_merges_in_order_without_rerouting_closed_keys stdout ----
+
+thread 'operator::window::partitioned::tests::sharded_sum_merges_in_order_without_rerouting_closed_keys' (1356179) panicked at crates/calc-flow/src/operator/window/partitioned.rs:1935:9:
+assertion `left == right` failed
+  left: (320, 320)
+ right: (0, 0)
+
+---- operator::window::tests::partial_same_epoch_close_keeps_only_tail_and_restores_it stdout ----
+
+thread 'operator::window::tests::partial_same_epoch_close_keeps_only_tail_and_restores_it' (1356180) panicked at crates/calc-flow/src/operator/window.rs:5127:9:
+assertion `left == right` failed
+  left: 1024
+ right: 0
+
+
+failures:
+    operator::window::kernel_tests::periodic_sum_shares_cross_window_resolution_and_preserves_order
+    operator::window::partitioned::tests::sharded_sum_merges_in_order_without_rerouting_closed_keys
+    operator::window::tests::partial_same_epoch_close_keeps_only_tail_and_restores_it
+
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 3651 filtered out; finished in 0.05s
+
+running 1 test
+test operator::window::kernel_tests::periodic_sum_one_window_skips_row_pairs_and_retains_compensation ... FAILED
+
+failures:
+
+---- operator::window::kernel_tests::periodic_sum_one_window_skips_row_pairs_and_retains_compensation stdout ----
+
+thread 'operator::window::kernel_tests::periodic_sum_one_window_skips_row_pairs_and_retains_compensation' (1356540) panicked at crates/calc-flow/src/operator/window/kernel_tests.rs:1125:5:
+assertion `left == right` failed: built repeated row pairs
+  left: 1
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    operator::window::kernel_tests::periodic_sum_one_window_skips_row_pairs_and_retains_compensation
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3655 filtered out; finished in 0.01s

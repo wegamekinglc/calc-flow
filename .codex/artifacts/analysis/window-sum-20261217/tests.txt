@@ -1,0 +1,103 @@
+cargo fmt --all --check passed
+cargo clippy --locked --offline -p calc-flow --lib --profile test --features benchmark-internals -- -D warnings
+    Finished `test` profile [unoptimized] target(s) in 2m 28s
+python scripts/verify_complexity_gates.py passed
+Ruff lint and formatting for measure.py passed
+cargo test --locked --offline -p calc-flow --lib --features benchmark-internals -- operator::window:: continuous::window_sharding_tests::
+running 85 tests
+test operator::window::group_tests::closed_sum_chunks_keep_only_their_own_timestamp_buffers ... ok
+test operator::window::group_tests::slot_cache_keeps_colliding_groups_separate ... ok
+test operator::window::group_tests::grouped_sum_chunks_match_the_reference_for_floats_unsigned_and_nulls ... ok
+test operator::window::group_tests::high_overlap_preserves_all_windows_and_map_lookups ... ok
+test operator::window::group_tests::repeated_string_groups_do_not_allocate_owned_scalars ... ok
+test operator::window::group_tests::existing_string_groups_share_values_across_batches_and_close ... ok
+test operator::window::kernel_tests::columnar_failures_report_the_row_reference_error ... ok
+test operator::window::group_tests::grouped_sum_preflights_every_chunk_before_delivery_and_retries_in_order ... ok
+test operator::window::group_tests::hopping_slot_cache_keeps_colliding_groups_separate ... ok
+test operator::window::group_tests::slot_cache_keeps_out_of_order_and_hopping_windows_separate ... ok
+test operator::window::kernel_tests::test_stream_perf_periodic_string_groups_verify_keys_after_reordering ... ok
+test operator::window::kernel_tests::string_extremes_copy_only_new_witnesses ... ok
+test operator::window::kernel_tests::opaque_count_and_temporal_extremes_preserve_generic_results ... ok
+test operator::window::kernel_tests::integer_group_prediction_checks_nulls_and_both_key_columns ... ok
+test operator::window::kernel_tests::repeated_timestamps_preserve_the_first_conversion_error ... ok
+test operator::window::kernel_tests::numeric_failures_preserve_first_aggregate_and_partial_scratch_state ... ok
+test operator::window::kernel_tests::repeated_timestamps_reuse_window_assignments_and_count_late_rows ... ok
+test operator::window::kernel_tests::numeric_updates_preserve_every_prefix_and_float_state_bits ... ok
+test operator::window::kernel_tests::ordinary_group_slots_skip_tile_processing ... ok
+test operator::window::kernel_tests::periodic_sum_replays_budget_errors_without_installing_partial_windows ... ok
+test operator::window::partitioned::tests::test_managed_window_restores_existing_opaque_cut_over_shard_workspace ... ok
+test operator::window::partitioned::tests::test_window_sharding_empty_batch_leaves_the_probe_pending ... ok
+test operator::window::kernel_tests::unchanged_string_extremes_do_not_copy_input_values ... ok
+test operator::window::key_tests::interned_composite_integer_groups_preserve_nulls_and_full_width_values ... ok
+test operator::window::partitioned::tests::selected_window_tiles_resolve_only_the_first_matching_slot_pattern ... ok
+test operator::window::kernel_tests::single_window_reuses_verified_utf8_group_slots ... ok
+test operator::window::partitioned::tests::test_window_sharding_failed_close_restores_lane_state_without_debiting_budget ... ok
+test operator::window::partitioned::tests::test_managed_window_empty_demotion_replaces_old_inventory ... ok
+test operator::window::tests::checkpoint_segment_assembly_rejects_duplicate_and_missing_retained_data ... ok
+test operator::window::partitioned::tests::test_managed_window_declines_shards_without_checkpoint_workspace ... ok
+test operator::window::kernel_tests::columnar_fast_path_matches_row_reference_bitwise ... ok
+test operator::window::key_tests::interned_integer_groups_cross_records_restore_and_continuation ... ok
+test operator::window::tests::checkpointing_window_releases_only_accepted_output ... ok
+test operator::window::tests::checkpoint_segment_bytes_round_trip_is_stable_across_decode_reencode ... ok
+test operator::window::tests::high_cardinality_window_state_exceeds_legacy_json_limit_and_restores ... ignored, M7 high-cardinality state soak; set CALC_FLOW_M7_WINDOW_STATE_SOAK=1
+test operator::window::tests::float_sum_and_average_recover_low_order_terms ... ok
+test operator::window::tests::count_and_average_counts_reject_uint64_overflow ... ok
+test operator::window::tests::failed_output_chunking_restores_the_closed_prefix ... ok
+test operator::window::tests::date32_group_encoding_uses_one_signed_big_endian_payload ... ok
+test operator::window::tests::complete_same_epoch_close_skips_per_key_mark_probes ... ok
+test operator::window::tests::one_oversized_output_row_fails_before_returning_any_chunk ... ok
+test operator::window::tests::output_chunking_preserves_rows_and_uses_consecutive_sequences ... ok
+test operator::window::tests::hopping_window_budget_rejects_mid_row_without_partial_state ... ok
+test operator::window::tests::merging_batch_accumulators_matches_per_key_insert ... ok
+test operator::window::tests::float_compensation_survives_checkpoint_segment_restore ... ok
+test operator::window::tests::cached_latest_window_start_matches_eager_assignments ... ok
+test operator::window::tests::replacement_checkpoint_without_prepared_segments_discards_old_inventory ... ok
+test operator::window::tests::test_window_encoding_requires_an_open_job_morsel_pool ... ok
+test operator::window::partitioned::tests::test_managed_window_demotion_keeps_existing_base_and_serial_delta ... ok
+test operator::window::tests::test_checkpoint_disabled_window_releases_only_accepted_output ... ok
+test operator::window::tests::rejected_prefix_close_preserves_state_identically ... ok
+test operator::window::tests::complete_close_keeps_tombstone_for_a_persisted_update ... ok
+test operator::window::tests::legacy_float_snapshot_is_rewritten_as_compensated_base ... ok
+test operator::window::partitioned::tests::sharded_sum_merges_in_order_without_rerouting_closed_keys ... ok
+test operator::window::tests::reopened_persisted_window_survives_the_next_checkpoint ... ok
+test operator::window::tests::restored_window_state_budget_applies_to_next_batch ... ok
+test operator::window::tests::partial_same_epoch_close_keeps_only_tail_and_restores_it ... ok
+test operator::window::tests::window_state_budget_releases_closed_groups_when_emitted ... ok
+test operator::window::tests::large_partial_close_keeps_the_persisted_update_tombstone ... ok
+test operator::window::tests::partial_close_preserves_new_marks_when_counts_match ... ok
+test operator::window::tests::window_state_byte_budget_rejects_one_group ... ok
+test operator::window::tests::window_state_budget_tracks_min_string_growth_without_changing_live_state ... ok
+test operator::window::tests::window_state_row_budget_rejects_whole_batch_before_installing_it ... ok
+test operator::window::kernel_tests::periodic_sum_one_window_skips_row_pairs_and_retains_compensation ... ok
+test operator::window::tests::window_state_budget_rejects_restore_without_replacing_live_state ... ok
+test operator::window::tests::window_assignment_iterator_matches_eager_assignments_at_boundaries ... ok
+test operator::window::kernel_tests::periodic_sum_shares_cross_window_resolution_and_preserves_order ... ok
+test operator::window::group_tests::repeated_tumbling_groups_reuse_accumulator_slots ... ok
+test operator::window::kernel_tests::group_slots_fall_back_at_changed_keys_times_and_late_rows ... ok
+test continuous::window_sharding_tests::test_key_sharded_window_rejects_global_budget_before_emitting_or_recording_late_rows ... ok
+test operator::window::group_tests::repeated_two_window_groups_reuse_all_accumulator_slots ... ok
+test continuous::window_sharding_tests::test_key_sharded_window_reuses_exact_repeated_utf8_tiles ... ok
+test continuous::window_sharding_tests::test_key_sharded_window_executes_disjoint_work_and_preserves_logical_messages ... ok
+test operator::window::group_tests::repeated_three_window_groups_reuse_all_accumulator_slots ... ok
+test continuous::window_sharding_tests::test_window_sharding_pilot_keeps_one_worker_serial ... ok
+test operator::window::key_tests::interned_integer_groups_encode_only_distinct_keys ... ok
+test continuous::window_sharding_tests::test_window_sharding_pilot_caps_the_pipeline_morsel_pool_at_four ... ok
+test operator::window::kernel_tests::periodic_sum_falls_back_at_changed_keys_late_null_and_unordered_rows ... ok
+test operator::window::kernel_tests::columnar_fast_path_matches_row_reference_across_types_and_keys ... ok
+test continuous::window_sharding_tests::test_window_sharding_pilot_declines_a_last_tile_mismatch_before_scanning ... ok
+test continuous::window_sharding_tests::test_window_sharding_pilot_demotes_with_live_state_and_preserves_progress ... ok
+test continuous::window_sharding_tests::test_window_sharding_pilot_keeps_initial_fragmented_data_serial ... ok
+test operator::window::partitioned::tests::repeated_window_tiles_preserve_value_order_and_account_for_late_and_null_rows ... ok
+test continuous::window_sharding_tests::test_managed_window_sharding_restores_canonical_cut ... ok
+test continuous::window_sharding_tests::test_window_sharding_pilot_rejects_batch_against_global_live_budget ... ok
+
+test result: ok. 84 passed; 0 failed; 1 ignored; 0 measured; 3573 filtered out; finished in 0.34s
+
+python3 -P -m pytest -q --override-ini='pythonpath=' \
+  python/tests/test_window_sharding_pilot.py python/tests/test_symbolic_event_window_recovery.py \
+  python/tests/test_finite_event_window.py::test_window_memberships_have_independent_negative_and_boundary_oracle \
+  python/tests/test_finite_event_window.py::test_window_sum_promotes_and_empty_has_no_global_row
+2026-12-17T21:53:25+08:00
+...................................................                      [100%]
+51 passed in 2.05s
+2026-12-17T21:53:28+08:00

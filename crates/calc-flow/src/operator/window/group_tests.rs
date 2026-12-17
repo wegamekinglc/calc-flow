@@ -396,7 +396,7 @@ async fn closed_sum_chunks_keep_only_their_own_timestamp_buffers() {
 }
 
 #[derive(Default)]
-struct RejectSecond(Option<Batch>);
+pub(super) struct RejectSecond(Option<Batch>);
 
 #[async_trait]
 impl StreamCollector for RejectSecond {

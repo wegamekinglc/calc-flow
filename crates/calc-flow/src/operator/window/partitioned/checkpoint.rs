@@ -115,22 +115,15 @@ impl CanonicalBase {
     }
 
     fn operations(&self, lease: &MorselLease) -> Result<Vec<StateOperationRow>> {
-        let mut lanes = self
+        let maps = self
             .replicas
             .each_ref()
-            .map(|replica| replica.state.accumulators.iter().peekable());
+            .map(|replica| &replica.state.accumulators);
         let mut result = Vec::with_capacity(self.rows);
-        while let Some(lane) = lanes
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(lane, entries)| entries.peek().map(|(key, _)| (lane, *key)))
-            .min_by(|(_, left), (_, right)| left.cmp(right))
-            .map(|(lane, _)| lane)
-        {
+        for (key, entry) in super::ordered_entries(maps) {
             if result.len().is_multiple_of(4096) {
                 lease.check()?;
             }
-            let (key, entry) = lanes[lane].next().expect("selected Window key exists");
             result.push(StateOperationRow {
                 key: key.clone(),
                 entry: entry.clone(),
