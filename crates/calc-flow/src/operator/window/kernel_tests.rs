@@ -1013,3 +1013,154 @@ fn group_slots_fall_back_at_changed_keys_times_and_late_rows() {
         assert_columnar_matches_reference(&record.slice(1, rows - 1), spec.clone(), 2_048, 0);
     }
 }
+
+fn periodic_input(groups: &[&str], times: Vec<i64>, values: Vec<Option<f64>>) -> Batch {
+    let record = timestamp_reuse_record(
+        Arc::new(TimestampMicrosecondArray::from(times)),
+        groups.to_vec(),
+        values,
+    );
+    Batch::table(vec![record], crate::BatchMetadata::default()).unwrap()
+}
+
+#[test]
+fn periodic_sum_shares_cross_window_resolution_and_preserves_order() {
+    let keys = ["zz", "a", "b", "ccc"];
+    let rows = 4 * 1_030;
+    let groups = keys.into_iter().cycle().take(rows).collect::<Vec<_>>();
+    let values = (0..rows)
+        .map(|row| Some([1e16, 1.0, -1e16, -0.0][row / 4 % 4]))
+        .collect::<Vec<_>>();
+    let input = |offset| {
+        periodic_input(
+            &groups,
+            (0..rows)
+                .map(|i| i64::try_from(i / 4).unwrap() + offset)
+                .collect(),
+            values.clone(),
+        )
+    };
+    let first = input(-15);
+    let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let schema = first.table_payload().unwrap().batches()[0].schema();
+    let (mut fast, mut reference) = operator_pair(schema, spec);
+    let job = equivalence_job();
+    let context = StreamOperatorContext::new(&job, "window", None);
+    for batch in [first, input(1_015)] {
+        let expected = reference.prepare_input_batch(&batch, &context).unwrap();
+        TIMESTAMP_CONVERSIONS.set(0);
+        let update = fast.prepare_input_batch(&batch, &context).unwrap();
+        assert_same_update(&update, &expected);
+        assert_eq!(update.created, expected.created);
+        assert!(
+            TIMESTAMP_CONVERSIONS.get() <= 110,
+            "{} timestamp conversions",
+            TIMESTAMP_CONVERSIONS.get()
+        );
+        let metrics = update.metrics;
+        fast.install_input_update(update, metrics, true, &context);
+        reference.install_input_update(expected, metrics, true, &context);
+    }
+}
+
+#[test]
+fn periodic_sum_falls_back_at_changed_keys_late_null_and_unordered_rows() {
+    let job = equivalence_job();
+    let rows = 4_100;
+    let groups = ["zz", "a", "ccc", "b"].repeat(rows / 4);
+    let times = (0..rows)
+        .map(|i| i64::try_from(i / 4).unwrap())
+        .collect::<Vec<_>>();
+    let values = vec![Some(1.25); rows];
+    let check = |keys: &[&str], timestamps: &[i64], prices: &[Option<f64>], watermark| {
+        let input = periodic_input(keys, timestamps.to_vec(), prices.to_vec());
+        let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+        let (fast, reference) =
+            operator_pair(input.table_payload().unwrap().batches()[0].schema(), spec);
+        let context = StreamOperatorContext::new(&job, "window", watermark);
+        let expected = reference.prepare_input_batch(&input, &context).unwrap();
+        GROUP_TILE_ATTEMPTS.set(0);
+        let update = fast.prepare_input_batch(&input, &context).unwrap();
+        assert_same_update(&update, &expected);
+        assert_eq!(update.created, expected.created);
+        assert_eq!(GROUP_TILE_ATTEMPTS.get(), 1, "ordinary resolver must run");
+    };
+    for row in [rows - 2, 1_025] {
+        let mut changed = groups.clone();
+        changed[row] = "other";
+        check(&changed, &times, &values, None);
+    }
+    // Same bytes, different UTF-8 offsets.
+    let mut offsets = groups.clone();
+    offsets[1_024..1_026].copy_from_slice(&["z", "za"]);
+    check(&offsets, &times, &values, None);
+    let duplicates = ["zz", "a", "ccc", "a"].repeat(rows / 4);
+    check(&duplicates, &times, &values, None);
+    // Out of order within and across blocks, then a partial cycle.
+    for (row, time) in [(200, 9), (4_096, 1), (39, 10)] {
+        let mut changed = times.clone();
+        changed[row] = time;
+        check(&groups, &changed, &values, None);
+    }
+    check(&groups, &times, &values, Some(EventTime::from_micros(80)));
+    let mut nullable = values;
+    nullable[300] = None;
+    check(&groups, &times, &nullable, None);
+}
+
+#[test]
+fn periodic_sum_one_window_skips_row_pairs_and_retains_compensation() {
+    let rows = 16_416;
+    let groups = ["z", "a"]
+        .into_iter()
+        .cycle()
+        .take(rows)
+        .collect::<Vec<_>>();
+    let values = (0..rows)
+        .map(|row| Some([1e16, 1.0, -1e16, -0.0][row / 2 % 4]))
+        .collect();
+    let input = periodic_input(&groups, vec![0; rows], values);
+    let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let (fast, reference) =
+        operator_pair(input.table_payload().unwrap().batches()[0].schema(), spec);
+    let job = equivalence_job();
+    let context = StreamOperatorContext::new(&job, "window", None);
+    let expected = reference.prepare_input_batch(&input, &context).unwrap();
+    GROUP_TILE_ATTEMPTS.set(0);
+    let update = fast.prepare_input_batch(&input, &context).unwrap();
+    assert_same_update(&update, &expected);
+    assert_eq!(GROUP_TILE_ATTEMPTS.get(), 0, "built repeated row pairs");
+}
+
+#[test]
+fn periodic_sum_replays_budget_errors_without_installing_partial_windows() {
+    let rows = 2_048;
+    let groups = ["a", "bb"].repeat(rows / 2);
+    let input = periodic_input(
+        &groups,
+        (0..rows).map(|i| i64::try_from(i / 2).unwrap()).collect(),
+        vec![Some(1.0); rows],
+    );
+    let spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let job = equivalence_job();
+    let context = StreamOperatorContext::new(&job, "window", None);
+    for (max_rows, bytes) in [(100, 1 << 20), (1_000, 10_000)] {
+        let (mut fast, mut reference) = operator_pair(
+            input.table_payload().unwrap().batches()[0].schema(),
+            spec.clone(),
+        );
+        let errors = [&mut fast, &mut reference].map(|operator| {
+            operator
+                .set_state_budget(StateBudget::new(max_rows, bytes).unwrap())
+                .unwrap();
+            operator
+                .prepare_input_batch(&input, &context)
+                .err()
+                .expect("budget must reject candidate")
+                .to_string()
+        });
+        assert_eq!(errors[0], errors[1]);
+        assert!(errors[0].contains("window state budget exceeded"));
+        assert!(fast.state.accumulators.is_empty());
+    }
+}
