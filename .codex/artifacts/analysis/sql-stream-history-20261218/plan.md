@@ -70,6 +70,7 @@ fresh scan. Also exercise two controls for that change.
 
 Use the same two rounds of ten pairs plus warmup, CPU, build configuration
 and acceptance rules. Total measurement budget is 600 seconds including
-both new controls. Reuse the baseline library with the revised probe.
-Estimate one minute to relink it and five to twelve minutes for the new
-release build. Retain all samples and stop on any invalid result.
+both new controls. Use the same baseline sources with the revised probe.
+Rebuild the baseline crate if the shared Cargo target contains another
+revision. The verified rebuild took 5 minutes 15 seconds. Allow five to
+twelve minutes for the new release build. Retain all samples and stop on any invalid result.

@@ -1310,7 +1310,9 @@ cancellation/deadlines at record boundaries
 and before emission, yielding between multiple input record batches.
 Runner callback metrics cover both execution paths. The long-lived
 runtimes used by SQL, snapshot SQL and expression stream operators skip
-per-query history, including diagnostic plan text.
+per-query history, including diagnostic plan text. Direct
+`BatchOperator::process` calls on SQL and expression operators share that
+private runtime. Compiled batch plans use a separate run-scoped runtime.
 Snapshot SQL plans each replacement against the current relations and
 keeps no reusable query templates.
 

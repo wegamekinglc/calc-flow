@@ -21,7 +21,10 @@ bounded sort on plain columns directly over an unordered in-memory scan
 can reuse its empty scan, ordering and limit. Each batch gets a new
 DataFusion sort and a fresh dynamic filter. The previous batch's cutoff
 cannot exclude later values. More complex bounded sorts keep replanning.
-Batch and snapshot SQL retain their existing planning rules.
+Direct `BatchOperator::process` calls on a reused `SqlOperator` or
+`ExpressionOperator` also use the operator's private runtime. Compiled
+batch graphs, directly constructed `DataFusionRuntime` instances and
+snapshot SQL retain their existing planning rules for bounded sorts.
 
 Batch expression nodes with a proven column-only projection and an exact input
 schema can reuse the Arrow arrays. This covers projection nodes around symbolic
