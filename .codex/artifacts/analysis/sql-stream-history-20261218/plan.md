@@ -74,3 +74,24 @@ both new controls. Use the same baseline sources with the revised probe.
 Rebuild the baseline crate if the shared Cargo target contains another
 revision. The verified rebuild took 5 minutes 15 seconds. Allow five to
 twelve minutes for the new release build. Retain all samples and stop on any invalid result.
+
+## Revision after the filtered sort regression
+
+Keep the [second candidate's measurements](held.jsonl) separate. On
+`60ca77ae` the filtered sort regressed by 7.34% at the median in each
+round. The snapshot case with diagnostics disabled was inconclusive.
+Replanning remained on both paths.
+
+The next candidate limits snapshot reuse to a direct, empty memory
+scan and admits a single static column comparison under a fetched
+stream sort. Neither change may reuse input rows, query metrics or a
+dynamic cutoff. Keep the collection and edge limits on every replacement.
+Test changing inputs, tighter limits, errors, nulls, empty results,
+complex predicates and fresh pruning bounds before measuring.
+
+Compare the new revision with the same `2b866aad` binary from the second
+experiment. Repeat those five cases, inputs and sample counts exactly
+once with the same CPU affinity, oracle and 600-second overall measurement
+budget. The filtered case now exercises the static predicate path.
+Allow five to twelve minutes separately for the release build. Apply
+the original per-case acceptance rules and preserve all observations.

@@ -1304,7 +1304,7 @@ non-row-local plans, limits, ordered scans and unsupported templates retain the
 SQL path. SQL fallback can bind input-free templates when the query,
 aliases, exact schemas and effective partition count match a plan made
 only of data-independent operators over in-memory scans. Joins plan
-every call. For a [direct bounded stream sort](sql-datafusion-performance.md),
+every call. For an [eligible bounded stream sort](sql-datafusion-performance.md),
 each call builds a fresh sort over the new input. Compiled evaluation checks
 cancellation/deadlines at record boundaries
 and before emission, yielding between multiple input record batches.
@@ -1313,8 +1313,10 @@ runtimes used by SQL, snapshot SQL and expression stream operators skip
 per-query history, including diagnostic plan text. Direct
 `BatchOperator::process` calls on SQL and expression operators share that
 private runtime. Compiled batch plans use a separate run-scoped runtime.
-Snapshot SQL plans each replacement against the current relations and
-keeps no reusable query templates.
+Single-partition snapshot SQL with one alias and no selected UDFs can
+reuse a bare, unordered memory scan without a fetch limit. Only the
+empty scan survives. Each replacement supplies its own batches and pays
+the current output limits. Other snapshot queries plan each replacement.
 
 The Python connector bridge dispatches ready callbacks through one
 job-scoped wakeup, yielding after at most 64 requests. Native coroutines may

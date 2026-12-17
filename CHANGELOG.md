@@ -10,7 +10,8 @@ measurements. Use the current guides for supported behavior.
 ## 2026-12
 
 - 2026-12-18 — Stop accumulating query history in long-lived stream SQL
-  and expression runtimes and avoid caching unused snapshot SQL plans.
+  and expression runtimes. Reuse eligible empty snapshot scans and
+  rebuild simple bounded stream sorts with fresh pruning bounds.
   [Batch and standalone query metrics](docs/table-engine/sql-datafusion-performance.md#telemetry) retain
   their existing detail and ordering.
 

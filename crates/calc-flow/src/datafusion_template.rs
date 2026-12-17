@@ -24,8 +24,11 @@ use datafusion::{
         source::DataSource,
     },
     error::{DataFusionError, Result as DataFusionResult},
-    logical_expr::{Expr, LogicalPlan, Volatility},
-    physical_expr::{LexOrdering, expressions::Column},
+    logical_expr::{Expr, LogicalPlan, Operator, Volatility},
+    physical_expr::{
+        LexOrdering,
+        expressions::{BinaryExpr, Column, Literal},
+    },
     physical_plan::{
         ExecutionPlan,
         aggregates::AggregateExec,
@@ -66,6 +69,10 @@ pub(crate) struct QueryTemplate {
 }
 
 impl QueryTemplate {
+    pub(crate) fn is_direct_scan(&self) -> bool {
+        self.stream_topk.is_none() && direct_scan(self.plan.as_ref())
+    }
+
     /// Compiled row-local steps for a single-table template, when eligible.
     pub(crate) fn compiled_expression(&self) -> Option<Arc<CompiledExpression>> {
         if self.inputs.len() != 1 || self.stream_topk.is_some() {
@@ -234,8 +241,32 @@ impl StreamTopK {
     }
 }
 
-fn direct_topk_scan(input: &dyn ExecutionPlan) -> bool {
+pub(crate) fn direct_scan(input: &dyn ExecutionPlan) -> bool {
     memory_scan(input).is_some_and(|scan| scan.partitions().len() == 1 && scan.fetch().is_none())
+}
+
+// A pushed dynamic filter must never survive the sort that produced it.
+// Only a plain comparison with literal and column leaves is independent
+// of the previous batch. Rebinding its scan rebuilds the FilterExec.
+fn static_topk_input(input: &dyn ExecutionPlan) -> bool {
+    let Some(filter) = input.downcast_ref::<FilterExec>() else {
+        return direct_scan(input);
+    };
+    let Some(comparison) = filter.predicate().downcast_ref::<BinaryExpr>() else {
+        return false;
+    };
+    direct_scan(filter.input().as_ref())
+        && comparison.left().downcast_ref::<Column>().is_some()
+        && comparison.right().downcast_ref::<Literal>().is_some()
+        && matches!(
+            comparison.op(),
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+        )
 }
 
 fn stream_topk<'a>(
@@ -245,7 +276,7 @@ fn stream_topk<'a>(
         return None;
     }
     let sort = candidate.physical.downcast_ref::<SortExec>()?;
-    if !direct_topk_scan(sort.input().as_ref()) {
+    if !static_topk_input(sort.input().as_ref()) {
         return None;
     }
     Some((sort.input(), StreamTopK::from_sort(sort)?))

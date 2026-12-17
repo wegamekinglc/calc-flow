@@ -17,10 +17,12 @@ DataFusion partition policy or aggregate reduction order. Stream callback
 metrics cover both paths.
 
 For single-partition stream SQL with one alias and no selected UDFs, a
-bounded sort on plain columns directly over an unordered in-memory scan
-can reuse its empty scan, ordering and limit. Each batch gets a new
-DataFusion sort and a fresh dynamic filter. The previous batch's cutoff
-cannot exclude later values. More complex bounded sorts keep replanning.
+bounded sort on plain columns over an unordered in-memory scan can reuse
+the empty scan, ordering and limit. A single filter comparing a column
+with a literal can also be rebound between that scan and the sort.
+Each batch gets a new DataFusion sort and a fresh dynamic filter.
+The previous batch's cutoff cannot exclude later values. More complex
+bounded sorts keep replanning.
 Direct `BatchOperator::process` calls on a reused `SqlOperator` or
 `ExpressionOperator` also use the operator's private runtime. Compiled
 batch graphs, directly constructed `DataFusionRuntime` instances and
