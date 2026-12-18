@@ -18,12 +18,15 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::batch::PyBatch;
 
+mod ticks;
+
 /// A reusable immutable descriptor. Each runner owns an independent native cursor.
 #[pyclass(name = "_ArrowSource", frozen, module = "calc_flow._native")]
 pub(crate) struct PyArrowSource {
     batch: Batch,
     budget: EdgeBudget,
     ordered_column: Option<String>,
+    ticks: Option<ticks::Cuts>,
 }
 
 #[pymethods]
@@ -43,7 +46,24 @@ impl PyArrowSource {
             batch,
             budget,
             ordered_column,
+            ticks: None,
         })
+    }
+
+    #[staticmethod]
+    fn _complete_ticks(
+        batch: &Bound<'_, PyBatch>,
+        max_rows: usize,
+        max_bytes: usize,
+        event_time: &str,
+    ) -> PyResult<Self> {
+        let mut source = Self::new(batch, max_rows, max_bytes, None)?;
+        let cuts = batch
+            .py()
+            .detach(|| ticks::plan(&source.batch, event_time, source.budget))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        source.ticks = Some(cuts);
+        Ok(source)
     }
 }
 
@@ -59,6 +79,8 @@ impl PyArrowSource {
             ordered_column: self.ordered_column.clone(),
             last_time: None,
             position: 0,
+            ticks: self.ticks.clone(),
+            watermark: None,
         })
     }
 }
@@ -72,6 +94,8 @@ pub(crate) struct ArrowSource {
     ordered_column: Option<String>,
     last_time: Option<i64>,
     position: u128,
+    ticks: Option<ticks::Cuts>,
+    watermark: Option<calc_flow::EventTime>,
 }
 
 fn invalid(field: &str, message: &str) -> CalcFlowError {
@@ -149,6 +173,27 @@ pub(crate) fn _ordered_event_time(
     last_ordered_time(&batch.clone_inner()?, column, previous).map_err(PyValueError::new_err)
 }
 
+// Visible Arrow slice charges are monotone for a fixed starting row.
+fn fitting_prefix_rows(
+    upper: usize,
+    budget: usize,
+    cost: impl Fn(usize) -> Result<usize>,
+) -> Result<usize> {
+    if upper == 0 || cost(upper)? <= budget {
+        return Ok(upper);
+    }
+    let (mut low, mut high) = (0, upper - 1);
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if cost(middle)? <= budget {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    Ok(low)
+}
+
 impl ArrowSource {
     fn slice(&self, record: &RecordBatch, rows: usize) -> Result<Batch> {
         Batch::table(vec![record.slice(0, rows)], self.metadata.clone())
@@ -160,7 +205,9 @@ impl ArrowSource {
         if batch.estimated_bytes()? <= self.budget.max_bytes {
             return Ok(batch);
         }
-        let rows = self.fitting_prefix_rows(record, rows)?;
+        let rows = fitting_prefix_rows(rows - 1, self.budget.max_bytes, |length| {
+            self.slice(record, length)?.estimated_bytes()
+        })?;
         if rows == 0 {
             return Err(invalid(
                 "source.arrow.max_bytes",
@@ -170,18 +217,26 @@ impl ArrowSource {
         self.slice(record, rows)
     }
 
-    fn fitting_prefix_rows(&self, record: &RecordBatch, upper: usize) -> Result<usize> {
-        // Visible Arrow slice charges are monotone; find a fitting prefix without copying.
-        let (mut low, mut high) = (0, upper);
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            if self.slice(record, middle)?.estimated_bytes()? <= self.budget.max_bytes {
-                low = middle;
-            } else {
-                high = middle - 1;
+    fn tick_batch(&mut self, mut remaining: usize) -> Result<Batch> {
+        let mut parts = Vec::new();
+        while remaining > 0 {
+            let record = self
+                .current
+                .take()
+                .or_else(|| self.records.next())
+                .ok_or_else(|| invalid("source.complete_ticks", "invalid planned length"))?;
+            let rows = record.num_rows();
+            if rows > remaining {
+                parts.push(record.slice(0, remaining));
+                self.current = Some(record.slice(remaining, rows - remaining));
+                break;
+            }
+            if rows != 0 {
+                parts.push(record);
+                remaining -= rows;
             }
         }
-        Ok(low)
+        Batch::table(parts, self.metadata.clone())
     }
 
     fn validate_time(&mut self, batch: &Batch) -> Result<()> {
@@ -206,7 +261,11 @@ impl StreamSource for ArrowSource {
             max_batch_rows: self.budget.max_rows,
             max_batch_bytes: self.budget.max_bytes,
             schema: SourceSchema::Exact(self.schema.clone()),
-            native_watermarks: NativeWatermarkCapability::NeverEmits,
+            native_watermarks: if self.ticks.is_some() {
+                NativeWatermarkCapability::EmitsNative
+            } else {
+                NativeWatermarkCapability::NeverEmits
+            },
         }
     }
 
@@ -221,15 +280,28 @@ impl StreamSource for ArrowSource {
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
-        let Some(record) = self.current.take().or_else(|| self.records.next()) else {
-            return Ok(None);
-        };
-        let batch = self.bounded_batch(&record)?;
-        self.validate_time(&batch)?;
-        let rows = batch.num_rows();
-        if rows < record.num_rows() {
-            self.current = Some(record.slice(rows, record.num_rows() - rows));
+        if let Some(watermark) = self.watermark.take() {
+            return Ok(Some(SourceEvent::Watermark(watermark)));
         }
+        let batch = if let Some(cuts) = &self.ticks {
+            let index = usize::try_from(self.position).expect("one cut per nonempty batch");
+            let Some(&(rows, time)) = cuts.get(index) else {
+                return Ok(None);
+            };
+            self.watermark = Some(time);
+            self.tick_batch(rows)?
+        } else {
+            let Some(record) = self.current.take().or_else(|| self.records.next()) else {
+                return Ok(None);
+            };
+            let batch = self.bounded_batch(&record)?;
+            self.validate_time(&batch)?;
+            let rows = batch.num_rows();
+            if rows < record.num_rows() {
+                self.current = Some(record.slice(rows, record.num_rows() - rows));
+            }
+            batch
+        };
         self.position += 1;
         Ok(Some(SourceEvent::Data {
             batch,
@@ -239,6 +311,8 @@ impl StreamSource for ArrowSource {
 
     async fn close(&mut self) -> Result<()> {
         self.current = None;
+        self.watermark = None;
+        self.ticks = None;
         self.records = Vec::new().into_iter();
         Ok(())
     }
@@ -275,6 +349,7 @@ mod tests {
             batch: Batch::table(vec![record.clone(), record], metadata.clone()).unwrap(),
             budget: EdgeBudget::new(1, 1024).unwrap(),
             ordered_column: None,
+            ticks: None,
         };
         let mut source = descriptor.source().unwrap();
         drop(descriptor);

@@ -1,22 +1,25 @@
 use std::{cmp::Ordering, ops::Range, sync::Arc};
 
-use datafusion::{
-    arrow::{
-        array::{
-            Array, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, StringArray,
-            TimestampMicrosecondArray, UInt64Array,
-        },
-        compute::{concat_batches, take_record_batch},
-        datatypes::{DataType, Schema, SchemaRef},
-        record_batch::RecordBatch,
+use datafusion::arrow::{
+    array::{
+        Array, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, StringArray,
+        TimestampMicrosecondArray, UInt64Array,
     },
-    common::ScalarValue,
+    compute::{concat_batches, take_record_batch},
+    datatypes::{DataType, Schema, SchemaRef},
+    record_batch::RecordBatch,
 };
 
+use crate::operator::periodic_utf8::{proves_periodic_order, repeated_utf8_period};
+
 use super::{
-    CompiledCrossSectionSpec, CompiledEvaluation, EventTime, PreparedCrossSectionColumn, Result,
-    StatisticAccumulator, compute_group_outputs, operator_error, regression_residual_pairs,
+    CompiledCrossSectionSpec, CompiledEvaluation, EventTime, GroupColumn, Preparation,
+    PreparedCrossSectionColumn, Result, Sample, StatisticAccumulator, ValueOrder, operator_error,
+    regression_residual_pairs, statistic_transform,
 };
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn supports_payload(schema: &Schema) -> bool {
     // Only flat scalar columns have a bounded future row representation
@@ -54,6 +57,12 @@ struct Keys<'a> {
     sequences: &'a UInt64Array,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FLOAT_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Keys<'a> {
     fn read(record: &'a RecordBatch, compiled: &CompiledCrossSectionSpec) -> Self {
         Self {
@@ -84,6 +93,8 @@ impl<'a> Keys<'a> {
     }
 
     fn entity(&self, index: usize) -> Option<&'a str> {
+        #[cfg(test)]
+        ENTITY_READS.set(ENTITY_READS.get() + 1);
         self.entities
             .is_valid(index)
             .then(|| self.entities.value(index))
@@ -92,11 +103,15 @@ impl<'a> Keys<'a> {
     fn is_canonical(&self, watermark: Option<EventTime>) -> bool {
         let times = self.times.values();
         let sequences = self.sequences.values();
-        !times.is_empty()
-            && self.times.null_count() == 0
-            && self.sequences.null_count() == 0
-            && watermark.is_none_or(|value| times[0] > value.as_micros())
-            && times.windows(2).enumerate().all(|(left, pair)| {
+        if times.is_empty()
+            || self.times.null_count() != 0
+            || self.sequences.null_count() != 0
+            || watermark.is_some_and(|value| times[0] <= value.as_micros())
+        {
+            return false;
+        }
+        proves_periodic_order(times, self.entities)
+            || times.windows(2).enumerate().all(|(left, pair)| {
                 let right = left + 1;
                 match pair[0].cmp(&pair[1]) {
                     Ordering::Less => true,
@@ -129,7 +144,7 @@ fn times<'a>(
         .expect("columnar cross-section has microsecond event time")
 }
 
-pub(super) fn canonical_record(
+fn canonical_record(
     records: &[RecordBatch],
     compiled: &CompiledCrossSectionSpec,
     watermark: Option<EventTime>,
@@ -157,7 +172,7 @@ pub(super) fn canonical_record(
     }
 }
 
-pub(super) fn stream_record(
+pub(super) fn ordered_record(
     records: &[RecordBatch],
     compiled: &CompiledCrossSectionSpec,
     watermark: Option<EventTime>,
@@ -195,8 +210,50 @@ fn reorder_time_ordered_records(
     }
 }
 
+// Times are nondecreasing. Equal endpoints and a new time at each wrap
+// prove that each cycle spans exactly one complete timestamp.
+fn complete_time_cycles(times: &[i64], period: usize) -> bool {
+    if !times.len().is_multiple_of(period) {
+        return false;
+    }
+    let mut previous = None;
+    for group in times.chunks_exact(period) {
+        if group[0] != group[period - 1] || previous == Some(group[0]) {
+            return false;
+        }
+        previous = Some(group[0]);
+    }
+    true
+}
+
+// Unique keys make the permutation independent of the sequence column.
+fn repeated_permutation(keys: &Keys<'_>) -> Option<UInt64Array> {
+    let period = repeated_utf8_period(keys.entities)?;
+    let times = keys.times.values();
+    if period < 2 || !complete_time_cycles(times, period) {
+        return None;
+    }
+
+    let mut order = (0..period).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&row| keys.entities.value(row));
+    if order
+        .windows(2)
+        .any(|pair| keys.entities.value(pair[0]) == keys.entities.value(pair[1]))
+    {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(times.len());
+    for start in (0..times.len()).step_by(period) {
+        indices.extend(order.iter().map(|&row| (start + row) as u64));
+    }
+    Some(UInt64Array::from(indices))
+}
+
 fn reorder_ties(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> Option<RecordBatch> {
     let keys = Keys::read(record, compiled);
+    if let Some(indices) = repeated_permutation(&keys) {
+        return take_record_batch(record, &indices).ok();
+    }
     let indexed_tie = |&index: &u64| {
         keys.tie_at(usize::try_from(index).expect("permutation contains original row indices"))
     };
@@ -415,7 +472,7 @@ fn grouped_means(
         let mut accumulator = StatisticAccumulator::default();
         for (offset, &value) in values[group.clone()].iter().enumerate() {
             if is_valid(group.start + offset) && !value.is_nan() {
-                accumulator.add(value);
+                accumulator.add::<false>(value);
             }
         }
         if accumulator.count >= min_samples {
@@ -427,6 +484,116 @@ fn grouped_means(
     means.finish()
 }
 
+fn prepare_float_column(
+    column: &Float64Array,
+    rows: Range<usize>,
+    needs: Preparation,
+) -> PreparedCrossSectionColumn {
+    #[cfg(test)]
+    FLOAT_PREPARATIONS.set(FLOAT_PREPARATIONS.get() + 1);
+    let values = &column.values()[rows.clone()];
+    let samples = values
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| {
+            if column.is_null(rows.start + i) {
+                Sample::Null
+            } else if value.is_nan() {
+                Sample::Nan(value)
+            } else {
+                Sample::Valid(value)
+            }
+        })
+        .collect::<Vec<_>>();
+    let order = if needs.order {
+        ValueOrder::new(&samples, |a, b| values[a].total_cmp(&values[b]))
+    } else {
+        ValueOrder::default()
+    };
+    PreparedCrossSectionColumn::new(samples, order, needs)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "regression operands use the same Float64 conversion as classify_sample"
+)]
+fn residual_column(
+    input: &RecordBatch,
+    rows: Range<usize>,
+    dependent: usize,
+    independent: usize,
+    min_samples: u64,
+) -> Vec<Option<f64>> {
+    let y = float_column(input, dependent).slice(rows.start, rows.len());
+    let x = input.column(independent);
+    let pairs = if let Some(sequence) = x.as_any().downcast_ref::<UInt64Array>() {
+        sequence
+            .slice(rows.start, rows.len())
+            .iter()
+            .zip(&y)
+            .map(|(x, y)| {
+                x.zip(y)
+                    .filter(|(_, y)| !y.is_nan())
+                    .map(|(x, y)| (x as f64, y))
+            })
+            .collect()
+    } else {
+        float_column(input, independent)
+            .slice(rows.start, rows.len())
+            .iter()
+            .zip(&y)
+            .map(|(x, y)| x.zip(y).filter(|(x, y)| !x.is_nan() && !y.is_nan()))
+            .collect()
+    };
+    regression_residual_pairs(pairs, min_samples)
+}
+
+fn accumulate<const VARIANCE: bool>(values: &Float64Array) -> StatisticAccumulator {
+    let mut stats = StatisticAccumulator::default();
+    for (row, &value) in values.values().iter().enumerate() {
+        if values.is_valid(row) && !value.is_nan() {
+            stats.add::<VARIANCE>(value);
+        }
+    }
+    stats
+}
+
+fn append_statistic(
+    builder: &mut Float64Builder,
+    values: &Float64Array,
+    stats: StatisticAccumulator,
+    evaluation: &CompiledEvaluation,
+) {
+    match *evaluation {
+        CompiledEvaluation::Mean { min_samples } => {
+            if stats.count >= min_samples {
+                builder.append_value_n(stats.classified_mean(), values.len());
+            } else {
+                builder.append_nulls(values.len());
+            }
+        }
+        CompiledEvaluation::MeanFill { min_samples } => {
+            let fill = (stats.count >= min_samples).then(|| stats.classified_mean());
+            builder.extend(values.iter().map(|value| value.or(fill)));
+        }
+        CompiledEvaluation::Moment { min_samples, ddof }
+        | CompiledEvaluation::ZScore { min_samples, ddof } => {
+            let zscore = matches!(evaluation, CompiledEvaluation::ZScore { .. });
+            let transform = statistic_transform(stats, min_samples, ddof, zscore);
+            builder.extend(values.iter().map(|value| {
+                value.and_then(|v| {
+                    if v.is_nan() {
+                        Some(f64::NAN)
+                    } else {
+                        transform(v)
+                    }
+                })
+            }));
+        }
+        _ => unreachable!("only univariate statistics skip order and regression"),
+    }
+}
+
 fn grouped_columns(
     input: &RecordBatch,
     ranges: impl Iterator<Item = Range<usize>>,
@@ -435,35 +602,90 @@ fn grouped_columns(
     let mut builders = compiled
         .outputs
         .iter()
-        .map(|output| OutputBuilder::new(&output.data_type, input.num_rows()))
+        .map(|output| {
+            if matches!(output.evaluation, CompiledEvaluation::MeanFill { .. })
+                && input.column(output.input_index).null_count() == 0
+            {
+                OutputBuilder::Original(Arc::clone(input.column(output.input_index)))
+            } else {
+                OutputBuilder::new(&output.data_type, input.num_rows())
+            }
+        })
+        .collect::<Vec<_>>();
+    // Resolve operands once per record. Each group now needs at most one
+    // accumulator or sorted sample per column, independent of output count.
+    let mut inputs = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    let mut regressions = Vec::new();
+    for (ordinal, output) in compiled.outputs.iter().enumerate() {
+        if matches!(builders[ordinal], OutputBuilder::Original(_)) {
+            continue;
+        }
+        if let CompiledEvaluation::Residual { min_samples } = output.evaluation {
+            regressions.push((
+                ordinal,
+                output.input_index,
+                output.independent_index.expect("regression predictor"),
+                min_samples,
+            ));
+        } else {
+            inputs.entry(output.input_index).or_default().push(ordinal);
+        }
+    }
+    let inputs = inputs
+        .into_iter()
+        .map(|(index, outputs)| {
+            let variance = outputs.iter().any(|&i| {
+                matches!(
+                    compiled.outputs[i].evaluation,
+                    CompiledEvaluation::ZScore { .. }
+                )
+            });
+            (
+                float_column(input, index),
+                compiled.preparation[&index],
+                variance,
+                outputs,
+            )
+        })
         .collect::<Vec<_>>();
     for group in ranges {
-        let operand = |index| float_column(input, index).slice(group.start, group.len());
-        let columns = compute_group_outputs(
-            compiled,
-            |index, ordered| {
-                let values = operand(index).iter().map(ScalarValue::Float64).collect();
-                PreparedCrossSectionColumn::from_values(values, ordered)
-            },
-            |dependent, independent, min_samples| {
-                let x = operand(independent);
-                let y = operand(dependent);
-                let pairs = x
-                    .iter()
-                    .zip(&y)
-                    .map(|(x, y)| x.zip(y).filter(|(x, y)| !x.is_nan() && !y.is_nan()))
-                    .collect();
-                regression_residual_pairs(pairs, min_samples)
-            },
-        );
-        for (builder, column) in builders.iter_mut().zip(columns) {
-            builder.append(column);
+        for (column, needs, variance, outputs) in &inputs {
+            if needs.order {
+                let prepared = prepare_float_column(column, group.clone(), *needs);
+                for &ordinal in outputs {
+                    builders[ordinal]
+                        .append(prepared.evaluate(&compiled.outputs[ordinal].evaluation));
+                }
+            } else {
+                let values = (*column).slice(group.start, group.len());
+                let stats = if *variance {
+                    accumulate::<true>(&values)
+                } else {
+                    accumulate::<false>(&values)
+                };
+                for &ordinal in outputs {
+                    let OutputBuilder::Float(builder) = &mut builders[ordinal] else {
+                        unreachable!("moment outputs are Float64")
+                    };
+                    append_statistic(
+                        builder,
+                        &values,
+                        stats,
+                        &compiled.outputs[ordinal].evaluation,
+                    );
+                }
+            }
+        }
+        for &(ordinal, dependent, independent, minimum) in &regressions {
+            let values = residual_column(input, group.clone(), dependent, independent, minimum);
+            builders[ordinal].append(GroupColumn::Float(values));
         }
     }
     builders.into_iter().map(OutputBuilder::finish).collect()
 }
 
 enum OutputBuilder {
+    Original(ArrayRef),
     Float(Float64Builder),
     Boolean(BooleanBuilder),
 }
@@ -477,21 +699,21 @@ impl OutputBuilder {
         }
     }
 
-    fn append(&mut self, values: Vec<ScalarValue>) {
-        match self {
-            Self::Float(builder) => builder.extend(values.into_iter().map(|value| match value {
-                ScalarValue::Float64(value) => value,
-                _ => unreachable!("Float64 cross-section output has a different scalar type"),
-            })),
-            Self::Boolean(builder) => builder.extend(values.into_iter().map(|value| match value {
-                ScalarValue::Boolean(value) => value,
-                _ => unreachable!("Boolean cross-section output has a different scalar type"),
-            })),
+    fn append(&mut self, values: GroupColumn) {
+        match (self, values) {
+            (Self::Float(builder), GroupColumn::Float(values)) => builder.extend(values),
+            (Self::Boolean(builder), GroupColumn::Boolean(values)) => builder.extend(values),
+            (Self::Float(builder), GroupColumn::Mean(Some(mean), n)) => {
+                builder.append_value_n(mean, n);
+            }
+            (Self::Float(builder), GroupColumn::Mean(None, n)) => builder.append_nulls(n),
+            _ => unreachable!("compiled output and builder must have the same type"),
         }
     }
 
     fn finish(self) -> ArrayRef {
         match self {
+            Self::Original(column) => column,
             Self::Float(mut builder) => Arc::new(builder.finish()),
             Self::Boolean(mut builder) => Arc::new(builder.finish()),
         }

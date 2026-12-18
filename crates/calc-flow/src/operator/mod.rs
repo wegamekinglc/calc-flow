@@ -21,6 +21,7 @@ mod keyed;
 mod keyed_tests;
 pub(crate) mod late_output;
 mod output_chunk;
+mod periodic_utf8;
 mod retained_columns;
 pub(crate) mod rolling;
 pub(crate) mod rolling_metrics;
@@ -139,7 +140,7 @@ impl StreamRuntimeState {
             });
             let mut runtime = DataFusionRuntime::new(config)?;
             runtime.register_udfs(&udfs, &selected)?;
-            self.runtime = Some(runtime);
+            self.runtime = Some(runtime.for_stream_operator());
         }
         Ok(self.runtime.as_ref().expect("runtime initialized above"))
     }
@@ -168,7 +169,7 @@ impl StreamRuntimeState {
         });
         let mut runtime = DataFusionRuntime::with_benchmark_pool(config, pool)?;
         runtime.register_udfs(&udfs, &selected)?;
-        self.runtime = Some(runtime);
+        self.runtime = Some(runtime.for_stream_operator());
         Ok(())
     }
 }

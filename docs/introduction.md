@@ -128,9 +128,10 @@ calling thread, returning the rows that call emits. By default the session
 keeps its state in memory. Pass `RunOptions(checkpoint_directory=path)` for
 durable v4 capture and `restore=True` in the options to resume the highest
 complete epoch.
-A session accepts one dynamic input feeding rolling, row-local expression, and
-union stages. Existing `push`, `advance`, `finish`, and `close` calls may run
-inside an event loop; construction, restore, and `checkpoint()` reject one. See
+A session accepts one dynamic input feeding rolling, cross-section,
+row-local expression, and union stages. Existing `push`, `advance`, `finish`, and
+`close` calls may run inside an event loop. Construction, restore, and
+`checkpoint()` reject one. See
 [stream sessions](table-engine/python-api.md#stream-sessions). Rust exposes the same native
 durability through `StreamSession::new_with_checkpoints`, `restore`, and
 `checkpoint`; see

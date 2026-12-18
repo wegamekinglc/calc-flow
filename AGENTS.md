@@ -179,19 +179,19 @@ dashes span the full column width, including cell spaces.
   preflight, bounded source/operator/sink tasks, job-scoped event-time progress,
   aligned epoch checkpoints, managed v4 manifest recovery for durable restart,
   per-output delivery proof, and deterministic metrics. Admitted single-source
-  Rolling, Expression, and native array-sequence chains run inline in the source
-  task without checkpoint or restore, retaining logical task identities and
-  bounded sink backpressure. Eligible managed jobs can drive two to eight
+  Rolling, CrossSection, Expression, and native array-sequence chains run inline
+  in the source task without checkpoint or restore. They preserve logical task
+  identities and bounded sink backpressure. Eligible managed jobs can drive two to eight
   prepared computed Expression nodes in one operator task with the original
   logical checkpoint participants. This path requires one Tokio worker, a source
   declaring at most 64 rows per batch, Generated watermarks with zero emission
   interval, and one ordinary sink. Control construction, task/coordinator/supervisor
   internals, and reaper ownership remain
   crate-private. The crate-root `StreamSession` instead drives an admitted
-  plan (one dynamic input; rolling, expression, union, and native array-sequence
-  nodes) synchronously
-  on the caller's thread over session edges, with no tasks or queue
-  backpressure. `StreamSession::new` retains the in-memory behavior;
+  plan with one dynamic input and rolling, cross-section, expression, union,
+  and native array-sequence nodes synchronously on the caller's thread over
+  session edges, with no tasks or queue backpressure.
+  `StreamSession::new` retains the in-memory behavior.
   `new_with_checkpoints`, `restore`, and `checkpoint` add opt-in managed
   durable snapshots using v4 manifests with `job_kind=session`. See
   `docs/table-engine/runtime-envelope.md`.

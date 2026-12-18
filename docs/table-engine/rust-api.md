@@ -921,8 +921,8 @@ runners apply them. Internal edges have no queue backpressure; see
 [caller-driven sessions](runtime-envelope.md#caller-driven-sessions).
 
 `new` admits one dynamic input with no static inputs and no ExactlyOnce output,
-feeding `Rolling`, `Expression`, `Union`, and native array-sequence nodes.
-Rolling late side outputs are admitted. Every rejection is
+feeding `Rolling`, `CrossSection`, `Expression`, `Union`, and native array-sequence
+nodes. Rolling and cross-section late side outputs are admitted. Every rejection is
 `CalcFlowError::InvalidArgument` and names `StreamingRunner` as the
 alternative:
 

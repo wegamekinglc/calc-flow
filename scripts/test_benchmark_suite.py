@@ -549,14 +549,16 @@ class BenchmarkSuiteTests(unittest.TestCase):
             identifiers.add(case["id"])
             matrices.setdefault(case["backend"], set()).add(case["scenario"])
         self.assertEqual(len(cells), len(identifiers))
-        self.assertEqual(len(cells), 178)
+        self.assertEqual(len(cells), 180)
         self.assertEqual(
             set(matrices), {"calc-flow-batch", "calc-flow-stream", "finance-python"}
         )
         batch = matrices["calc-flow-batch"]
-        self.assertEqual(len(batch), 60)
+        self.assertEqual(len(batch), 61)
         self.assertEqual(matrices["calc-flow-stream"], batch)
-        self.assertEqual(matrices["finance-python"], batch - {"rsi20", "cs_demean"})
+        self.assertEqual(
+            matrices["finance-python"], batch - {"rsi20", "cs_demean", "cs_winsorize"}
+        )
         self.assertTrue(identifiers.isdisjoint(case["id"] for case in engine_cases()))
 
     def test_report_operator_table_keeps_unsupported_finance_cells_explicit(self):
@@ -572,10 +574,11 @@ class BenchmarkSuiteTests(unittest.TestCase):
         markdown = render_report(cases, [])
         operator_table = markdown.split("## Report operator comparison", 1)[1]
         rows = [row for row in operator_table.splitlines() if row.startswith("|")]
-        self.assertEqual(len(rows), 62)
+        self.assertEqual(len(rows), 63)
         unsupported = [row for row in rows if "unsupported" in row]
         self.assertEqual(
-            {row.split("|")[1].strip() for row in unsupported}, {"rsi20", "cs_demean"}
+            {row.split("|")[1].strip() for row in unsupported},
+            {"rsi20", "cs_demean", "cs_winsorize"},
         )
         self.assertNotIn("missing", operator_table)
 
@@ -596,6 +599,13 @@ class BenchmarkSuiteTests(unittest.TestCase):
             declaration = source.read_text(encoding="utf-8")
             baseline.write_text(declaration, encoding="utf-8")
             self.assertEqual(baseline_case_ids(root, shard), native_ids)
+            baseline.write_text(
+                declaration.replace('    "cs_winsorize",', ""), encoding="utf-8"
+            )
+            self.assertEqual(
+                baseline_case_ids(root, shard),
+                {key for key in native_ids if not key.endswith("/cs_winsorize")},
+            )
             baseline.write_text(
                 declaration.replace(
                     "ready-enqueue-to-arrow/report-operator-v1", "older-stream-scope"

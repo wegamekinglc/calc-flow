@@ -74,9 +74,9 @@ an unbounded application queue. One job-scoped progress driver owns watermark
 generation, idle/reactivation, multi-source minimum progress, and deterministic
 timer ordering.
 
-An admitted single-source chain of Rolling, Expression, or native
-array-sequence nodes runs inline in the source task when checkpoints and
-restore are disabled. It keeps logical operator identities and still emits to
+An admitted single-source chain of Rolling, CrossSection, Expression, or
+native array-sequence nodes runs inline in the source task when checkpoints
+and restore are disabled. It keeps logical operator identities and still emits to
 bounded sink edges. A caller-driven `StreamSession` instead drains an admitted
 plan synchronously on the caller's thread and can capture managed snapshots
 explicitly. See [operator execution](runtime-envelope.md#operator-tasks-and-barrier-alignment)

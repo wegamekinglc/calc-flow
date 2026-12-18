@@ -43,6 +43,11 @@ use crate::array::{
     MacdOptions,
     indicators::{AtrKernel, MacdKernel, MacdParameters, RsiKernel},
 };
+#[cfg(test)]
+use crate::operator::periodic_utf8::UTF8_LAG_CHECKS;
+use crate::operator::periodic_utf8::{
+    REPEATED_UTF8_MAX_PERIOD, proves_periodic_order, repeated_utf8_period,
+};
 use crate::{
     Result,
     operator::rolling_metrics::{
@@ -86,8 +91,6 @@ pub(super) fn shared_rows_test_pool(
 
 const ROLLING_KERNEL_PLAN_VERSION: u32 = 1;
 const ENTITY_PARALLEL_MIN_ROWS: usize = 64_000;
-const REPEATED_UTF8_MIN_ROWS: usize = 1_024;
-const REPEATED_UTF8_MAX_PERIOD: usize = 128;
 
 #[cfg(test)]
 thread_local! {
@@ -96,7 +99,6 @@ thread_local! {
     pub(super) static GENERIC_F64_BUILDER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static INSTALLATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTITY_SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static UTF8_LAG_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_ORDER_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_ENTITY_KEY_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DENSE_ENTITY_ROUTE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -563,43 +565,6 @@ impl<'a> DirectOrderColumns<'a> {
             entities,
             sequences,
         })
-    }
-
-    /// Strictly increasing keys break every time tie inside a cycle. At a
-    /// wrap the time must advance, including the start of a partial cycle.
-    fn proves_periodic_order(&self) -> bool {
-        // Avoid probing the key period for small, single-key or untied input.
-        if self.times.len() < REPEATED_UTF8_MIN_ROWS
-            || self.times[0] != self.times[1]
-            || self.entities.value(0) >= self.entities.value(1)
-        {
-            return false;
-        }
-        let Some(period) = utf8_period_candidate(self.entities) else {
-            return false;
-        };
-        (2..period).all(|row| self.entities.value(row - 1) < self.entities.value(row))
-            && self.times_follow_cycles(period)
-            && self.keys_repeat(period)
-    }
-
-    fn times_follow_cycles(&self, period: usize) -> bool {
-        let mut previous = None;
-        for tick in self.times.chunks(period) {
-            if previous.is_some_and(|last| last >= tick[0]) || !tick.is_sorted() {
-                return false;
-            }
-            previous = tick.last().copied();
-        }
-        true
-    }
-
-    // Scan the string payload only after the keys, times and offsets pass.
-    fn keys_repeat(&self, period: usize) -> bool {
-        let offsets = self.entities.value_offsets();
-        let displacement = offsets[period] - offsets[0];
-        utf8_offset_lag_matches(offsets, period, displacement)
-            && utf8_byte_lag_matches(self.entities, displacement) == Some(true)
     }
 
     fn compare(&self, left: usize, right: usize) -> Ordering {
@@ -1553,7 +1518,7 @@ impl RollingKernelPlan {
         let Some(columns) = DirectOrderColumns::new(self, input) else {
             return self.encoded_order_scan(input, node_id);
         };
-        let violation = if columns.proves_periodic_order() {
+        let violation = if proves_periodic_order(columns.times, columns.entities) {
             None
         } else {
             (1..input.num_rows())
@@ -3235,55 +3200,6 @@ fn direct_entity_column<'a>(
         .column(entity)
         .as_string_opt::<i32>()
         .filter(|entities| entities.null_count() == 0)
-}
-
-fn utf8_period_candidate(entities: &StringArray) -> Option<usize> {
-    if entities.len() < REPEATED_UTF8_MIN_ROWS || entities.null_count() != 0 {
-        return None;
-    }
-    let first = entities.value(0);
-    (1..=REPEATED_UTF8_MAX_PERIOD).find(|&row| entities.value(row) == first)
-}
-
-fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
-    let period = utf8_period_candidate(entities)?;
-    let offsets = entities.value_offsets();
-    let displacement = offsets[period] - offsets[0];
-    let repeated = utf8_byte_lag_matches(entities, displacement)?
-        && utf8_offset_lag_matches(offsets, period, displacement);
-    repeated.then_some(period)
-}
-
-fn utf8_offset_lag_matches(offsets: &[i32], period: usize, displacement: i32) -> bool {
-    // Check a fixed block without a branch per offset, but stop at the first
-    // bad block. The suffix includes the end offset of a partial cycle.
-    const BLOCK: usize = 32;
-    let (earlier, left) = offsets[..offsets.len() - period].as_chunks::<BLOCK>();
-    let (later, right) = offsets[period..].as_chunks::<BLOCK>();
-    for (a, b) in earlier.iter().zip(later) {
-        // Any unequal displacement leaves at least one bit set in the block.
-        let mut difference = 0;
-        for i in 0..BLOCK {
-            difference |= (b[i] - a[i]) ^ displacement;
-        }
-        if difference != 0 {
-            return false;
-        }
-    }
-    left.iter().zip(right).all(|(&a, &b)| b - a == displacement)
-}
-
-fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bool> {
-    #[cfg(test)]
-    UTF8_LAG_CHECKS.set(UTF8_LAG_CHECKS.get() + 1);
-    let lag = usize::try_from(displacement).ok().filter(|&lag| lag != 0)?;
-    let offsets = entities.value_offsets();
-    let start = usize::try_from(offsets[0]).ok()?;
-    let end = usize::try_from(offsets[entities.len()]).ok()?;
-    let bytes = entities.value_data().get(start..end)?;
-    let prefix = bytes.len().checked_sub(lag)?;
-    // Equality at the lag proves every cycle, including the trailing prefix.
-    Some(bytes[lag..] == bytes[..prefix])
 }
 
 fn repeated_utf8_entity_ids(
@@ -6712,18 +6628,6 @@ mod tests {
             row.1 = Some("bb");
         }
         assert_order_parity(&plan, &order_rows(&repeated));
-    }
-
-    #[test]
-    fn periodic_offsets_check_every_block_position_and_tail() {
-        // Nonzero start, two complete comparison blocks and a short tail.
-        let mut offsets = (1..=75).map(|i| i * 3).collect::<Vec<_>>();
-        assert!(utf8_offset_lag_matches(&offsets, 4, 12));
-        for index in 0..offsets.len() {
-            offsets[index] += 1;
-            assert!(!utf8_offset_lag_matches(&offsets, 4, 12), "offset {index}");
-            offsets[index] -= 1;
-        }
     }
 
     #[test]

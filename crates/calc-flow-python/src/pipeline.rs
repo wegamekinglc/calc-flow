@@ -71,12 +71,18 @@ struct StreamPlanState {
 
 #[pyclass(name = "StreamExecutionPlan", frozen, module = "calc_flow._native")]
 pub(crate) struct PyStreamExecutionPlan {
+    pub(crate) driver: Option<tokio::runtime::Handle>,
     state: Mutex<Option<StreamPlanState>>,
 }
 
 impl PyStreamExecutionPlan {
-    pub(crate) fn new(inner: calc_flow::StreamExecutionPlan, owner: Py<PyAny>) -> Self {
+    pub(crate) fn new(
+        inner: calc_flow::StreamExecutionPlan,
+        owner: Py<PyAny>,
+        driver: Option<tokio::runtime::Handle>,
+    ) -> Self {
         Self {
+            driver,
             state: Mutex::new(Some(StreamPlanState { inner, owner })),
         }
     }

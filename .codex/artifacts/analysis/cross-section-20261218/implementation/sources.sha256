@@ -1,0 +1,9 @@
+faa54961ccc3211f2175c16cb9580743259600fb4dcf8893fc6dd289b0657066  crates/calc-flow/src/operator/mod.rs
+33163f67498204c906e515819d9ab216efcf1d1d048881d3307d8efa642dd883  crates/calc-flow/src/operator/periodic_utf8.rs
+9455d433491f62c723291e2bcac942838c8df0605698d4ac4e451d91e75ed61b  crates/calc-flow/src/operator/cross_section.rs
+c10b312c22574461efc562547d71017318d73a5dc055872fe79b8c3bb45fdb51  crates/calc-flow/src/operator/rolling/kernel.rs
+da44e98e785a1ec716160fa7b432396b0b5319dc5afc9c787e753cd00f4c323e  crates/calc-flow/src/operator/cross_section/order.rs
+6508770e6935a2bcf6f37c3ad6e06c463f302abdf65e5ac26b5c9b43dc8d3f85  crates/calc-flow/src/operator/cross_section/columnar.rs
+0d0441b90b3180be2b9954b4ccf93070f1f740996eb1f3c97ac509f7ac49e6b3  crates/calc-flow/src/operator/cross_section/columnar/tests.rs
+193c52a6d5160de66f3f2b72524a9a31eefb23037327e4564da6fecade0e39c7  crates/calc-flow/src/operator/cross_section/tests/frontier.rs
+8dafb507e68227003c53bcca4223e00e4dc1b15545628e83a6157ed195f89e8f  crates/calc-flow/src/operator/cross_section/tests/optimized.rs

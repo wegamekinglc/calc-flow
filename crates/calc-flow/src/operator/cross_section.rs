@@ -49,9 +49,13 @@ use super::{
 
 mod columnar;
 mod late;
+mod order;
+
+use order::ValueOrder;
 
 #[cfg(test)]
 thread_local! {
+    static SCALAR_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GROUP_FINALITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -624,7 +628,7 @@ impl CrossSectionOperator {
         context.run.check_cancelled()?;
         let table = input.table_payload()?;
         if self.supports_columnar_input()
-            && let Some(record) = columnar::canonical_record(table.batches(), &self.compiled, None)
+            && let Some(record) = columnar::ordered_record(table.batches(), &self.compiled, None)
         {
             return columnar::build_record(
                 &record,
@@ -636,7 +640,7 @@ impl CrossSectionOperator {
         if let [partition] = self.compiled.partition_columns.as_slice()
             && self.supports_flat_input()
             && table.schema().field(partition.index).data_type() == &DataType::Utf8
-            && let Some(record) = columnar::canonical_record(table.batches(), &self.compiled, None)
+            && let Some(record) = columnar::ordered_record(table.batches(), &self.compiled, None)
         {
             return columnar::build_partitioned(
                 record,
@@ -915,7 +919,7 @@ impl CrossSectionOperator {
             return Ok(false);
         }
         self.validate_stream_data(ingress, batch, context)?;
-        let Some(incoming) = columnar::stream_record(
+        let Some(incoming) = columnar::ordered_record(
             batch.table_payload()?.batches(),
             &self.compiled,
             context.input_watermark(),
@@ -977,9 +981,12 @@ impl CrossSectionOperator {
             && columnar::supports_payload(schema)
             && self.compiled.outputs.iter().all(|output| {
                 schema.field(output.input_index).data_type() == &DataType::Float64
-                    && output
-                        .independent_index
-                        .is_none_or(|index| schema.field(index).data_type() == &DataType::Float64)
+                    && output.independent_index.is_none_or(|index| {
+                        matches!(
+                            schema.field(index).data_type(),
+                            DataType::Float64 | DataType::UInt64
+                        )
+                    })
             })
     }
 
@@ -1421,18 +1428,24 @@ impl CrossSectionOperator {
             return Ok(Groups::new());
         };
         let mut closing_keys = Vec::new();
-        if self.compiled.group_closing(first, node_id)? <= watermark {
+        let first_closes = self.compiled.group_closing(first, node_id)? <= watermark;
+        // Finality increases with group base. Only stop at the first open
+        // group when the tail is representable. Otherwise keep scanning in
+        // order so the first overflow remains transactional and deterministic.
+        let valid_tail = groups
+            .clone()
+            .next_back()
+            .is_none_or(|last| self.compiled.group_closing(last, node_id).is_ok());
+        if first_closes {
             closing_keys.push(first.clone());
-        } else if groups.clone().next_back().is_none_or(|last| {
-            // Valid endpoints bound every finality coordinate. A tail error
-            // requires the ordered scan to report the first invalid group.
-            self.compiled.group_closing(last, node_id).is_ok()
-        }) {
+        } else if valid_tail {
             return Ok(Groups::new());
         }
         for group in groups {
             if self.compiled.group_closing(group, node_id)? <= watermark {
                 closing_keys.push(group.clone());
+            } else if valid_tail {
+                break;
             }
         }
         self.remove_closing_groups(closing_keys, node_id)
@@ -2152,7 +2165,7 @@ struct CompiledCrossSectionSpec {
     grouping: CrossSectionGroupingSpec,
     allowed_lateness_micros: u64,
     outputs: Vec<CompiledCrossSectionOutput>,
-    ordered_inputs: BTreeSet<usize>,
+    preparation: BTreeMap<usize, Preparation>,
     configuration_hash: String,
     state_schema_fingerprint: String,
 }
@@ -2496,7 +2509,7 @@ impl BufferedRow {
 enum Sample {
     Valid(f64),
     Null,
-    Nan,
+    Nan(f64),
 }
 
 #[allow(
@@ -2521,36 +2534,51 @@ fn classify_sample(value: &ScalarValue) -> Sample {
         _ => return Sample::Null,
     };
     if sample.is_nan() {
-        Sample::Nan
+        Sample::Nan(sample)
     } else {
         Sample::Valid(sample)
     }
 }
 
-/// One measured value's exact order-statistic classification. Valid numeric
-/// values keep their lossless scalar order key; float64 conversion belongs
-/// only to the separate arithmetic statistic path.
-#[derive(Clone, Debug)]
-enum OrderSample {
-    Valid(KeyValue),
-    Null,
-    Nan,
+#[derive(Clone, Copy, Default)]
+struct Preparation {
+    order: bool,
+    statistics: bool,
 }
 
-fn classify_order_sample(value: &ScalarValue) -> OrderSample {
-    if value.is_null() {
-        return OrderSample::Null;
+enum GroupColumn {
+    Float(Vec<Option<f64>>),
+    Boolean(Vec<Option<bool>>),
+    Mean(Option<f64>, usize),
+}
+
+impl GroupColumn {
+    fn into_scalars(
+        self,
+        output: &CompiledCrossSectionOutput,
+        rows: &BTreeMap<RowIdentity, BufferedRow>,
+    ) -> Vec<ScalarValue> {
+        match self {
+            Self::Mean(value, len) => vec![ScalarValue::Float64(value); len],
+            Self::Boolean(values) => values.into_iter().map(ScalarValue::Boolean).collect(),
+            Self::Float(values) if output.data_type == DataType::Float32 => {
+                values
+                    .into_iter()
+                    .zip(rows.values())
+                    .map(|(value, row)| {
+                        let original = &row.values[output.input_index];
+                        // Preserve Float32 NaN payloads through fill and winsorization.
+                        if matches!(original, ScalarValue::Float32(Some(v)) if v.is_nan()) {
+                            original.clone()
+                        } else {
+                            float_scalar_like(original, value)
+                        }
+                    })
+                    .collect()
+            }
+            Self::Float(values) => values.into_iter().map(ScalarValue::Float64).collect(),
+        }
     }
-    let is_nan = match value {
-        ScalarValue::Float32(Some(sample)) => sample.is_nan(),
-        ScalarValue::Float64(Some(sample)) => sample.is_nan(),
-        _ => false,
-    };
-    if is_nan {
-        return OrderSample::Nan;
-    }
-    KeyValue::from_required_scalar(value, "cross_section order statistic")
-        .map_or(OrderSample::Null, OrderSample::Valid)
 }
 
 /// Computes every declared output for one complete group and returns one
@@ -2565,8 +2593,11 @@ fn compute_group(
     compute_group_outputs(
         compiled,
         |index, ordered| {
-            let values = rows.values().map(|row| row.values[index].clone()).collect();
-            PreparedCrossSectionColumn::from_values(values, ordered)
+            let values = rows
+                .values()
+                .map(|row| &row.values[index])
+                .collect::<Vec<_>>();
+            PreparedCrossSectionColumn::from_values(&values, ordered)
         },
         |dependent, independent, min_samples| {
             let pairs = rows
@@ -2584,13 +2615,17 @@ fn compute_group(
             regression_residual_pairs(pairs, min_samples)
         },
     )
+    .into_iter()
+    .zip(&compiled.outputs)
+    .map(|(column, output)| column.into_scalars(output, rows))
+    .collect()
 }
 
 fn compute_group_outputs(
     compiled: &CompiledCrossSectionSpec,
-    prepare: impl Fn(usize, bool) -> PreparedCrossSectionColumn,
-    residual: impl Fn(usize, usize, u64) -> Vec<ScalarValue>,
-) -> Vec<Vec<ScalarValue>> {
+    prepare: impl Fn(usize, Preparation) -> PreparedCrossSectionColumn,
+    residual: impl Fn(usize, usize, u64) -> Vec<Option<f64>>,
+) -> Vec<GroupColumn> {
     let mut columns = Vec::with_capacity(compiled.outputs.len());
     let mut prepared = BTreeMap::new();
     for output in &compiled.outputs {
@@ -2598,16 +2633,27 @@ fn compute_group_outputs(
             let independent_index = output
                 .independent_index
                 .expect("compiled regression has an independent column");
-            columns.push(residual(output.input_index, independent_index, min_samples));
+            columns.push(GroupColumn::Float(residual(
+                output.input_index,
+                independent_index,
+                min_samples,
+            )));
             continue;
         }
         let prepared = prepared.entry(output.input_index).or_insert_with(|| {
             prepare(
                 output.input_index,
-                compiled.ordered_inputs.contains(&output.input_index),
+                compiled.preparation[&output.input_index],
             )
         });
-        let column = match &output.evaluation {
+        columns.push(prepared.evaluate(&output.evaluation));
+    }
+    columns
+}
+
+impl PreparedCrossSectionColumn {
+    fn evaluate(&self, evaluation: &CompiledEvaluation) -> GroupColumn {
+        match evaluation {
             CompiledEvaluation::Rank {
                 direction,
                 tie_method,
@@ -2620,9 +2666,9 @@ fn compute_group_outputs(
                 null_placement,
                 min_samples,
             } => {
-                let percentile = matches!(output.evaluation, CompiledEvaluation::Percentile { .. });
-                float64_scalars(order_statistic_column_prepared(
-                    prepared,
+                let percentile = matches!(evaluation, CompiledEvaluation::Percentile { .. });
+                GroupColumn::Float(self.order.ranks(
+                    &self.samples,
                     *direction,
                     *tie_method,
                     *null_placement,
@@ -2632,25 +2678,25 @@ fn compute_group_outputs(
             }
             CompiledEvaluation::Moment { min_samples, ddof }
             | CompiledEvaluation::ZScore { min_samples, ddof } => {
-                let zscore = matches!(output.evaluation, CompiledEvaluation::ZScore { .. });
-                float64_scalars(statistic_column_with_accumulator(
-                    &prepared.samples,
-                    prepared.accumulator,
+                let zscore = matches!(evaluation, CompiledEvaluation::ZScore { .. });
+                GroupColumn::Float(statistic_column_with_accumulator(
+                    &self.samples,
+                    self.accumulator,
                     *min_samples,
                     *ddof,
                     zscore,
                 ))
             }
             CompiledEvaluation::Mean { min_samples } => {
-                let mean = (prepared.accumulator.count >= *min_samples)
-                    .then(|| prepared.accumulator.classified_mean());
-                vec![ScalarValue::Float64(mean); prepared.samples.len()]
+                let mean = (self.accumulator.count >= *min_samples)
+                    .then(|| self.accumulator.classified_mean());
+                GroupColumn::Mean(mean, self.samples.len())
             }
             CompiledEvaluation::Winsorize {
                 min_samples,
                 lower,
                 upper,
-            } => winsorize_column(prepared, *min_samples, *lower, *upper),
+            } => GroupColumn::Float(winsorize_column(self, *min_samples, *lower, *upper)),
             CompiledEvaluation::TopSelection {
                 count,
                 include_ties,
@@ -2661,36 +2707,41 @@ fn compute_group_outputs(
                 include_ties,
                 min_samples,
             } => {
-                let top = matches!(output.evaluation, CompiledEvaluation::TopSelection { .. });
-                selection_column(prepared, *count, *include_ties, *min_samples, top)
+                let top = matches!(evaluation, CompiledEvaluation::TopSelection { .. });
+                GroupColumn::Boolean(self.order.selection(
+                    self.samples.len(),
+                    *count,
+                    *include_ties,
+                    *min_samples,
+                    top,
+                ))
             }
             CompiledEvaluation::MeanFill { min_samples } => {
-                mean_fill_column(prepared, *min_samples)
+                GroupColumn::Float(mean_fill_column(self, *min_samples))
             }
             CompiledEvaluation::FractionSelection {
                 fraction,
                 top,
                 min_samples,
-            } => fraction_selection_column(prepared, *fraction, *top, *min_samples),
+            } => GroupColumn::Boolean(self.order.fraction(
+                self.samples.len(),
+                *fraction,
+                *min_samples,
+                *top,
+            )),
             CompiledEvaluation::Residual { .. } => {
                 unreachable!("handled before sample preparation")
             }
-        };
-        columns.push(column);
+        }
     }
-    columns
 }
 
 #[allow(
     clippy::cast_precision_loss,
     reason = "regression means and residuals use the declared Float64 domain"
 )]
-fn regression_residual_pairs(pairs: Vec<Option<(f64, f64)>>, min_samples: u64) -> Vec<ScalarValue> {
-    let sample_count = pairs.iter().flatten().count();
-    if u64::try_from(sample_count).unwrap_or(u64::MAX) < min_samples {
-        return vec![ScalarValue::Float64(None); pairs.len()];
-    }
-    let (mean_x, mean_y, _) =
+fn regression_residual_pairs(pairs: Vec<Option<(f64, f64)>>, min_samples: u64) -> Vec<Option<f64>> {
+    let (mean_x, mean_y, count) =
         pairs
             .iter()
             .flatten()
@@ -2702,27 +2753,22 @@ fn regression_residual_pairs(pairs: Vec<Option<(f64, f64)>>, min_samples: u64) -
                     next_count,
                 )
             });
-    let (squared_deviation, cross_deviation) =
-        pairs
-            .iter()
-            .flatten()
-            .fold((0.0, 0.0), |(squared, cross), &(x, y)| {
-                let centered_x = x - mean_x;
-                (
-                    squared + centered_x * centered_x,
-                    cross + centered_x * (y - mean_y),
-                )
-            });
-    let (x_spread, y_spread) =
-        pairs
-            .iter()
-            .flatten()
-            .fold((0.0_f64, 0.0_f64), |(x_spread, y_spread), &(x, y)| {
-                (
-                    x_spread.max((x - mean_x).abs()),
-                    y_spread.max((y - mean_y).abs()),
-                )
-            });
+    if count < min_samples {
+        return vec![None; pairs.len()];
+    }
+    let (squared_deviation, cross_deviation, x_spread, y_spread) = pairs.iter().flatten().fold(
+        (0.0, 0.0, 0.0_f64, 0.0_f64),
+        |(squared, cross, x_spread, y_spread), &(x, y)| {
+            let centered_x = x - mean_x;
+            let centered_y = y - mean_y;
+            (
+                squared + centered_x * centered_x,
+                cross + centered_x * centered_y,
+                x_spread.max(centered_x.abs()),
+                y_spread.max(centered_y.abs()),
+            )
+        },
+    );
     let cross_scale = x_spread * y_spread;
     if squared_deviation < f64::MIN_POSITIVE
         || !squared_deviation.is_finite()
@@ -2737,7 +2783,7 @@ fn regression_residual_pairs(pairs: Vec<Option<(f64, f64)>>, min_samples: u64) -
     }
     pairs
         .into_iter()
-        .map(|pair| ScalarValue::Float64(pair.map(|(x, y)| y - mean_y - slope * (x - mean_x))))
+        .map(|pair| pair.map(|(x, y)| y - mean_y - slope * (x - mean_x)))
         .collect()
 }
 
@@ -2762,14 +2808,14 @@ fn regression_running_mean(mean: f64, value: f64, count: u64) -> f64 {
     clippy::cast_precision_loss,
     reason = "normalized regression values use the declared Float64 domain"
 )]
-fn scaled_regression_residual_column(pairs: &[Option<(f64, f64)>]) -> Vec<ScalarValue> {
+fn scaled_regression_residual_column(pairs: &[Option<(f64, f64)>]) -> Vec<Option<f64>> {
     let x_scale = pairs
         .iter()
         .flatten()
         .map(|(x, _)| x.abs())
         .fold(0.0_f64, f64::max);
     if x_scale == 0.0 {
-        return vec![ScalarValue::Float64(None); pairs.len()];
+        return vec![None; pairs.len()];
     }
     let y_scale = pairs
         .iter()
@@ -2804,198 +2850,80 @@ fn scaled_regression_residual_column(pairs: &[Option<(f64, f64)>]) -> Vec<Scalar
                 )
             });
     if squared == 0.0 {
-        return vec![ScalarValue::Float64(None); pairs.len()];
+        return vec![None; pairs.len()];
     }
     let slope = cross / squared;
     normalized
         .into_iter()
-        .map(|pair| {
-            ScalarValue::Float64(pair.map(|(x, y)| ((y - mean_y) - slope * (x - mean_x)) * y_scale))
-        })
+        .map(|pair| pair.map(|(x, y)| ((y - mean_y) - slope * (x - mean_x)) * y_scale))
         .collect()
 }
 
 struct PreparedCrossSectionColumn {
-    values: Vec<ScalarValue>,
     samples: Vec<Sample>,
-    order_samples: Vec<OrderSample>,
-    ascending_value_indices: Vec<usize>,
+    order: ValueOrder,
     accumulator: StatisticAccumulator,
 }
 
 impl PreparedCrossSectionColumn {
-    fn from_values(values: Vec<ScalarValue>, ordered: bool) -> Self {
-        let samples = values.iter().map(classify_sample).collect::<Vec<_>>();
-        let (order_samples, ascending_value_indices) = if ordered {
-            let order_samples = values.iter().map(classify_order_sample).collect::<Vec<_>>();
-            let mut indices = order_samples
+    fn from_values(values: &[&ScalarValue], needs: Preparation) -> Self {
+        #[cfg(test)]
+        SCALAR_PREPARATIONS.set(SCALAR_PREPARATIONS.get() + 1);
+        let samples = values
+            .iter()
+            .map(|v| classify_sample(v))
+            .collect::<Vec<_>>();
+        let order = if needs.order {
+            // Ranking must compare integer keys without a lossy Float64 conversion.
+            let keys = values
                 .iter()
-                .enumerate()
-                .filter_map(|(index, sample)| {
-                    matches!(sample, OrderSample::Valid(_)).then_some(index)
+                .zip(&samples)
+                .map(|(value, sample)| {
+                    matches!(sample, Sample::Valid(_)).then(|| {
+                        KeyValue::from_required_scalar(value, "cross_section order statistic")
+                            .expect("validated numeric order key")
+                    })
                 })
                 .collect::<Vec<_>>();
-            indices.sort_unstable_by(|left, right| {
-                compare_order_sample_indices(&order_samples, *left, *right)
-            });
-            (order_samples, indices)
+            ValueOrder::new(&samples, |a, b| keys[a].cmp(&keys[b]))
         } else {
-            (Vec::new(), Vec::new())
+            ValueOrder::default()
         };
-        let accumulator = accumulate_statistics(&samples);
+        Self::new(samples, order, needs)
+    }
+
+    fn new(samples: Vec<Sample>, order: ValueOrder, needs: Preparation) -> Self {
+        let accumulator = if needs.statistics {
+            accumulate_statistics(&samples)
+        } else {
+            StatisticAccumulator::default()
+        };
         Self {
-            values,
             samples,
-            order_samples,
-            ascending_value_indices,
+            order,
             accumulator,
         }
     }
 }
 
-fn ordered_indices(
-    prepared: &PreparedCrossSectionColumn,
-    direction: SortDirection,
-    null_placement: NullPlacement,
-) -> Vec<usize> {
-    let mut values = prepared.ascending_value_indices.clone();
-    if direction == SortDirection::Descending {
-        values.reverse();
-    }
-    let nulls = prepared
-        .order_samples
-        .iter()
-        .enumerate()
-        .filter_map(|(index, sample)| matches!(sample, OrderSample::Null).then_some(index))
-        .collect::<Vec<_>>();
-    match null_placement {
-        NullPlacement::Exclude => values,
-        NullPlacement::First => {
-            let mut nulls = nulls;
-            nulls.extend(values);
-            nulls
-        }
-        NullPlacement::Last => {
-            values.extend(nulls);
-            values
-        }
-    }
-}
-
-fn same_order_class(samples: &[OrderSample], left: usize, right: usize) -> bool {
-    match (&samples[left], &samples[right]) {
-        (OrderSample::Null, OrderSample::Null) => true,
-        (OrderSample::Valid(left), OrderSample::Valid(right)) => left == right,
-        _ => false,
-    }
-}
-
-fn compare_order_sample_indices(
-    samples: &[OrderSample],
-    left_index: usize,
-    right_index: usize,
-) -> Ordering {
-    let value_order = match (&samples[left_index], &samples[right_index]) {
-        (OrderSample::Valid(left), OrderSample::Valid(right)) => left.cmp(right),
-        _ => Ordering::Equal,
-    };
-    value_order.then_with(|| left_index.cmp(&right_index))
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "the frozen rank/percentile output type is float64"
-)]
-fn rank_order_indices(
-    samples: &[OrderSample],
-    indices: &[usize],
-    sample_count: usize,
-    tie_method: RankTieMethod,
-) -> Vec<Option<f64>> {
-    let mut ranks = vec![None; sample_count];
-    let mut position = 0_usize;
-    while position < indices.len() {
-        let mut end = position;
-        while end < indices.len() && same_order_class(samples, indices[end], indices[position]) {
-            end += 1;
-        }
-        let first_position = f64::from(u32::try_from(position + 1).unwrap_or(u32::MAX));
-        let last_position = f64::from(u32::try_from(end).unwrap_or(u32::MAX));
-        let rank = match tie_method {
-            RankTieMethod::Average => first_position.midpoint(last_position),
-            RankTieMethod::Min => first_position,
-            RankTieMethod::Max => last_position,
-        };
-        for index in &indices[position..end] {
-            ranks[*index] = Some(rank);
-        }
-        position = end;
-    }
-    ranks
-}
-
-fn render_order_statistics(
-    samples: &[OrderSample],
-    ranks: &[Option<f64>],
-    null_placement: NullPlacement,
-    min_samples: u64,
-    ordered_count: usize,
-    percentile: bool,
-) -> Vec<Option<f64>> {
-    let valid_count = samples
-        .iter()
-        .filter(|sample| matches!(sample, OrderSample::Valid(_)))
-        .count();
-    samples
-        .iter()
-        .enumerate()
-        .map(|(index, sample)| match sample {
-            OrderSample::Nan => Some(f64::NAN),
-            OrderSample::Null if null_placement == NullPlacement::Exclude => None,
-            _ => apply_statistic(
-                ranks[index],
-                valid_count,
-                min_samples,
-                ordered_count,
-                percentile,
-            ),
-        })
-        .collect()
-}
-
-/// Computes one rank or percentile column: the ordering places valid values
-/// by direction and included nulls as one tied class at the requested end of
-/// the final sort order; excluded nulls and unmet samples produce null and
-/// NaN rows produce NaN (SCE-00 D6).
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "the frozen rank/percentile output type is float64"
-)]
 #[cfg(test)]
 fn order_statistic_column(
-    samples: &[OrderSample],
+    values: &[ScalarValue],
     direction: SortDirection,
     tie_method: RankTieMethod,
     null_placement: NullPlacement,
     min_samples: u64,
     percentile: bool,
 ) -> Vec<Option<f64>> {
-    let mut ascending_value_indices = samples
-        .iter()
-        .enumerate()
-        .filter_map(|(index, sample)| matches!(sample, OrderSample::Valid(_)).then_some(index))
-        .collect::<Vec<_>>();
-    ascending_value_indices
-        .sort_by(|left, right| compare_order_sample_indices(samples, *left, *right));
-    let prepared = PreparedCrossSectionColumn {
-        values: Vec::new(),
-        samples: Vec::new(),
-        order_samples: samples.to_vec(),
-        ascending_value_indices,
-        accumulator: StatisticAccumulator::default(),
-    };
-    order_statistic_column_prepared(
-        &prepared,
+    let prepared = PreparedCrossSectionColumn::from_values(
+        &values.iter().collect::<Vec<_>>(),
+        Preparation {
+            order: true,
+            statistics: false,
+        },
+    );
+    prepared.order.ranks(
+        &prepared.samples,
         direction,
         tie_method,
         null_placement,
@@ -3004,34 +2932,9 @@ fn order_statistic_column(
     )
 }
 
-fn order_statistic_column_prepared(
-    prepared: &PreparedCrossSectionColumn,
-    direction: SortDirection,
-    tie_method: RankTieMethod,
-    null_placement: NullPlacement,
-    min_samples: u64,
-    percentile: bool,
-) -> Vec<Option<f64>> {
-    let indices = ordered_indices(prepared, direction, null_placement);
-    let ordered_count = indices.len();
-    let ranks = rank_order_indices(
-        &prepared.order_samples,
-        &indices,
-        prepared.order_samples.len(),
-        tie_method,
-    );
-    render_order_statistics(
-        &prepared.order_samples,
-        &ranks,
-        null_placement,
-        min_samples,
-        ordered_count,
-        percentile,
-    )
-}
-
-fn float64_scalars(values: Vec<Option<f64>>) -> Vec<ScalarValue> {
-    values.into_iter().map(ScalarValue::Float64).collect()
+#[cfg(test)]
+fn type_seven_quantile(sorted: &[f64], probability: f64) -> f64 {
+    indexed_quantile(sorted.len(), |index| sorted[index], probability)
 }
 
 #[allow(
@@ -3040,12 +2943,12 @@ fn float64_scalars(values: Vec<Option<f64>>) -> Vec<ScalarValue> {
     clippy::cast_sign_loss,
     reason = "the validated probability bounds the integral quantile indices to this slice"
 )]
-fn type_seven_quantile(sorted: &[f64], probability: f64) -> f64 {
-    let scaled = probability * (sorted.len() - 1) as f64;
+fn indexed_quantile(len: usize, value: impl Fn(usize) -> f64, probability: f64) -> f64 {
+    let scaled = probability * (len - 1) as f64;
     let lower_index = scaled.floor() as usize;
     let upper_index = scaled.ceil() as usize;
-    let lower = sorted[lower_index];
-    let upper = sorted[upper_index];
+    let lower = value(lower_index);
+    let upper = value(upper_index);
     if lower_index == upper_index || lower.to_bits() == upper.to_bits() {
         return lower;
     }
@@ -3075,53 +2978,27 @@ fn winsorize_column(
     min_samples: u64,
     lower_probability: f64,
     upper_probability: f64,
-) -> Vec<ScalarValue> {
-    let valid_count = prepared.ascending_value_indices.len() as u64;
-    if valid_count < min_samples {
-        return unmet_winsorize_column(prepared);
-    }
-    let sorted = prepared
-        .ascending_value_indices
-        .iter()
-        .filter_map(|index| match prepared.samples[*index] {
-            Sample::Valid(value) => Some(value),
-            Sample::Null | Sample::Nan => None,
-        })
-        .collect::<Vec<_>>();
-    let lower = type_seven_quantile(&sorted, lower_probability);
-    let upper = type_seven_quantile(&sorted, upper_probability);
+) -> Vec<Option<f64>> {
+    let indices = &prepared.order;
+    let value = |i: usize| match prepared.samples[indices.row(i)] {
+        Sample::Valid(v) => v,
+        _ => unreachable!("only valid samples are sorted"),
+    };
+    let bounds = (indices.len() as u64 >= min_samples).then(|| {
+        (
+            indexed_quantile(indices.len(), value, lower_probability),
+            indexed_quantile(indices.len(), value, upper_probability),
+        )
+    });
     prepared
-        .values
+        .samples
         .iter()
-        .zip(&prepared.samples)
-        .map(|(original, sample)| winsorized_scalar(original, sample, lower, upper))
-        .collect()
-}
-
-fn unmet_winsorize_column(prepared: &PreparedCrossSectionColumn) -> Vec<ScalarValue> {
-    prepared
-        .values
-        .iter()
-        .zip(&prepared.samples)
-        .map(|(value, sample)| match sample {
-            Sample::Nan => value.clone(),
-            Sample::Null | Sample::Valid(_) => float_scalar_like(value, None),
+        .map(|sample| match *sample {
+            Sample::Null => None,
+            Sample::Nan(v) => Some(v),
+            Sample::Valid(v) => bounds.map(|(lower, upper)| winsorized_value(v, lower, upper)),
         })
         .collect()
-}
-
-fn winsorized_scalar(
-    original: &ScalarValue,
-    sample: &Sample,
-    lower: f64,
-    upper: f64,
-) -> ScalarValue {
-    match sample {
-        Sample::Null | Sample::Nan => original.clone(),
-        Sample::Valid(value) => {
-            float_scalar_like(original, Some(winsorized_value(*value, lower, upper)))
-        }
-    }
 }
 
 fn winsorized_value(value: f64, lower: f64, upper: f64) -> f64 {
@@ -3136,122 +3013,15 @@ fn winsorized_value(value: f64, lower: f64, upper: f64) -> f64 {
     }
 }
 
-fn descending_value_indices(prepared: &PreparedCrossSectionColumn) -> Vec<usize> {
-    let ascending = &prepared.ascending_value_indices;
-    let mut descending = Vec::with_capacity(ascending.len());
-    let mut end = ascending.len();
-    while end > 0 {
-        let mut start = end - 1;
-        while start > 0
-            && same_order_class(
-                &prepared.order_samples,
-                ascending[start - 1],
-                ascending[end - 1],
-            )
-        {
-            start -= 1;
-        }
-        descending.extend_from_slice(&ascending[start..end]);
-        end = start;
-    }
-    descending
-}
-
-fn selection_column(
-    prepared: &PreparedCrossSectionColumn,
-    count: u64,
-    include_ties: bool,
-    min_samples: u64,
-    top: bool,
-) -> Vec<ScalarValue> {
-    let valid_count = prepared.ascending_value_indices.len() as u64;
-    if valid_count < min_samples {
-        return vec![ScalarValue::Boolean(None); prepared.samples.len()];
-    }
-    let ordered = if top {
-        descending_value_indices(prepared)
-    } else {
-        prepared.ascending_value_indices.clone()
-    };
-    let selected_count = usize::try_from(count)
-        .unwrap_or(usize::MAX)
-        .min(ordered.len());
-    let mut selected = ordered[..selected_count]
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    if include_ties && selected_count > 0 && selected_count < ordered.len() {
-        let boundary = ordered[selected_count - 1];
-        selected.extend(
-            ordered[selected_count..]
-                .iter()
-                .copied()
-                .take_while(|index| same_order_class(&prepared.order_samples, boundary, *index)),
-        );
-    }
-    prepared
-        .samples
-        .iter()
-        .enumerate()
-        .map(|(index, sample)| match sample {
-            Sample::Valid(_) => ScalarValue::Boolean(Some(selected.contains(&index))),
-            Sample::Null | Sample::Nan => ScalarValue::Boolean(None),
-        })
-        .collect()
-}
-
-fn mean_fill_column(prepared: &PreparedCrossSectionColumn, min_samples: u64) -> Vec<ScalarValue> {
+fn mean_fill_column(prepared: &PreparedCrossSectionColumn, min_samples: u64) -> Vec<Option<f64>> {
     let fill =
         (prepared.accumulator.count >= min_samples).then(|| prepared.accumulator.classified_mean());
     prepared
-        .values
-        .iter()
-        .zip(&prepared.samples)
-        .map(|(original, sample)| match sample {
-            Sample::Null => fill.map_or_else(
-                || original.clone(),
-                |mean| float_scalar_like(original, Some(mean)),
-            ),
-            Sample::Nan | Sample::Valid(_) => original.clone(),
-        })
-        .collect()
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "fraction selection uses the same float64 rank domain as cross-section percentile"
-)]
-fn fraction_selection_column(
-    prepared: &PreparedCrossSectionColumn,
-    fraction: f64,
-    top: bool,
-    min_samples: u64,
-) -> Vec<ScalarValue> {
-    let valid_count = prepared.ascending_value_indices.len();
-    if (valid_count as u64) < min_samples {
-        return vec![ScalarValue::Boolean(None); prepared.samples.len()];
-    }
-    let direction = if top {
-        SortDirection::Descending
-    } else {
-        SortDirection::Ascending
-    };
-    let indices = ordered_indices(prepared, direction, NullPlacement::Exclude);
-    let ranks = rank_order_indices(
-        &prepared.order_samples,
-        &indices,
-        prepared.samples.len(),
-        RankTieMethod::Average,
-    );
-    prepared
         .samples
         .iter()
-        .enumerate()
-        .map(|(index, sample)| match sample {
-            Sample::Valid(_) => {
-                ScalarValue::Boolean(ranks[index].map(|rank| rank / valid_count as f64 <= fraction))
-            }
-            Sample::Null | Sample::Nan => ScalarValue::Boolean(None),
+        .map(|sample| match *sample {
+            Sample::Null => fill,
+            Sample::Nan(v) | Sample::Valid(v) => Some(v),
         })
         .collect()
 }
@@ -3261,13 +3031,12 @@ fn fraction_selection_column(
 /// whole statistic, and a single ordered value is exactly one half.
 #[allow(clippy::cast_precision_loss, reason = "percentiles are float64")]
 fn apply_statistic(
-    rank: Option<f64>,
+    rank: f64,
     valid_count: usize,
     min_samples: u64,
     ordered_count: usize,
     percentile: bool,
 ) -> Option<f64> {
-    let rank = rank?;
     if (valid_count as u64) < min_samples {
         return None;
     }
@@ -3297,7 +3066,7 @@ impl StatisticAccumulator {
         clippy::cast_precision_loss,
         reason = "the frozen statistic output type is float64"
     )]
-    fn add(&mut self, value: f64) {
+    fn add<const VARIANCE: bool>(&mut self, value: f64) {
         self.count += 1;
         if value.is_infinite() {
             if value > 0.0 {
@@ -3309,7 +3078,9 @@ impl StatisticAccumulator {
         let count = self.count as f64;
         let delta = value - self.mean;
         self.mean += delta / count;
-        self.m2 += delta * (value - self.mean);
+        if VARIANCE {
+            self.m2 += delta * (value - self.mean);
+        }
     }
 
     /// Classifies the sample mean from the infinity counts: both signs is
@@ -3340,63 +3111,12 @@ fn accumulate_statistics(samples: &[Sample]) -> StatisticAccumulator {
     let mut accumulator = StatisticAccumulator::default();
     for sample in samples {
         if let Sample::Valid(value) = sample {
-            accumulator.add(*value);
+            accumulator.add::<true>(*value);
         }
     }
     accumulator
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "the frozen z-score output type is float64"
-)]
-fn zscore_value(value: f64, mean: f64, m2: f64, divisor: u64) -> Option<f64> {
-    if divisor == 0 {
-        return None;
-    }
-    let variance = m2 / divisor as f64;
-    if variance.is_nan() {
-        return Some(f64::NAN);
-    }
-    let stddev = variance.sqrt();
-    if stddev == 0.0 {
-        return None;
-    }
-    Some((value - mean) / stddev)
-}
-
-fn statistic_value(
-    sample: Sample,
-    accumulator: StatisticAccumulator,
-    min_samples: u64,
-    ddof: u8,
-    zscore: bool,
-) -> Option<f64> {
-    match sample {
-        Sample::Null => None,
-        Sample::Nan => Some(f64::NAN),
-        Sample::Valid(value) => {
-            if accumulator.count < min_samples {
-                return None;
-            }
-            let mean = accumulator.classified_mean();
-            if !zscore {
-                return Some(value - mean);
-            }
-            let divisor = accumulator.count.saturating_sub(u64::from(ddof));
-            zscore_value(value, mean, accumulator.classified_m2(), divisor)
-        }
-    }
-}
-
-/// Computes one demean or z-score column over the valid sample; null rows
-/// preserve null, NaN rows preserve NaN, an unmet sample count nulls the
-/// statistic, and a non-positive divisor or zero standard deviation nulls
-/// the z-score (SCE-00 D6).
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "the frozen z-score output type is float64"
-)]
 #[cfg(test)]
 fn statistic_column(
     samples: &[Sample],
@@ -3408,6 +3128,8 @@ fn statistic_column(
     statistic_column_with_accumulator(samples, accumulator, min_samples, ddof, zscore)
 }
 
+/// Compute the group constants once. Null and NaN rows keep their own
+/// classification even when the group fails the minimum or divisor gate.
 fn statistic_column_with_accumulator(
     samples: &[Sample],
     accumulator: StatisticAccumulator,
@@ -3415,10 +3137,47 @@ fn statistic_column_with_accumulator(
     ddof: u8,
     zscore: bool,
 ) -> Vec<Option<f64>> {
+    let transform = statistic_transform(accumulator, min_samples, ddof, zscore);
     samples
         .iter()
-        .map(|sample| statistic_value(*sample, accumulator, min_samples, ddof, zscore))
+        .map(|sample| match *sample {
+            Sample::Null => None,
+            Sample::Nan(_) => Some(f64::NAN),
+            Sample::Valid(value) => transform(value),
+        })
         .collect()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the frozen z-score output type is float64"
+)]
+fn statistic_transform(
+    accumulator: StatisticAccumulator,
+    min_samples: u64,
+    ddof: u8,
+    zscore: bool,
+) -> impl Fn(f64) -> Option<f64> {
+    let mean = accumulator.classified_mean();
+    let divisor = accumulator.count.saturating_sub(u64::from(ddof));
+    let stddev = if zscore && divisor > 0 {
+        (accumulator.classified_m2() / divisor as f64).sqrt()
+    } else {
+        0.0
+    };
+    move |value| {
+        if accumulator.count < min_samples {
+            None
+        } else if !zscore {
+            Some(value - mean)
+        } else if stddev == 0.0 {
+            None
+        } else if stddev.is_nan() {
+            Some(f64::NAN)
+        } else {
+            Some((value - mean) / stddev)
+        }
+    }
 }
 
 fn validate_versions(spec: &CrossSectionSpec) -> Result<()> {
@@ -3643,11 +3402,18 @@ fn compile_spec_against_schema(
         .enumerate()
         .map(|(ordinal, output)| compile_output(input_schema, output, ordinal))
         .collect::<Result<Vec<_>>>()?;
-    let ordered_inputs = outputs
-        .iter()
-        .filter(|output| output.evaluation.requires_order())
-        .map(|output| output.input_index)
-        .collect();
+    let mut preparation = BTreeMap::<usize, Preparation>::new();
+    for output in &outputs {
+        let needs = preparation.entry(output.input_index).or_default();
+        needs.order |= output.evaluation.requires_order();
+        needs.statistics |= matches!(
+            output.evaluation,
+            CompiledEvaluation::Mean { .. }
+                | CompiledEvaluation::Moment { .. }
+                | CompiledEvaluation::ZScore { .. }
+                | CompiledEvaluation::MeanFill { .. }
+        );
+    }
     Ok(CompiledCrossSectionSpec {
         input_width: input_schema.fields().len(),
         event_time_index,
@@ -3657,7 +3423,7 @@ fn compile_spec_against_schema(
         grouping: spec.grouping,
         allowed_lateness_micros: spec.allowed_lateness_micros,
         outputs,
-        ordered_inputs,
+        preparation,
         configuration_hash,
         state_schema_fingerprint: state_schema_fingerprint(input_schema),
     })
@@ -4027,6 +3793,7 @@ mod tests {
 
     mod frontier;
     mod late;
+    mod optimized;
 
     fn mean_input_record() -> RecordBatch {
         let rows = [
@@ -5226,11 +4993,11 @@ mod tests {
         assert!(positive.is_infinite() && positive.is_sign_positive());
 
         let order_samples = [
-            OrderSample::Valid(KeyValue::Float64(2.0)),
-            OrderSample::Valid(KeyValue::Float64(2.0)),
-            OrderSample::Valid(KeyValue::Float64(1.0)),
-            OrderSample::Null,
-            OrderSample::Nan,
+            ScalarValue::Float64(Some(2.0)),
+            ScalarValue::Float64(Some(2.0)),
+            ScalarValue::Float64(Some(1.0)),
+            ScalarValue::Float64(None),
+            ScalarValue::Float64(Some(f64::NAN)),
         ];
         let ranks = order_statistic_column(
             &order_samples,
@@ -5244,7 +5011,7 @@ mod tests {
         assert!(ranks[4].unwrap().is_nan());
         assert_eq!(
             order_statistic_column(
-                &[OrderSample::Valid(KeyValue::Float64(1.0))],
+                &[ScalarValue::Float64(Some(1.0))],
                 SortDirection::Descending,
                 RankTieMethod::Min,
                 NullPlacement::First,
@@ -5255,10 +5022,7 @@ mod tests {
         );
         assert_eq!(
             order_statistic_column(
-                &[
-                    OrderSample::Null,
-                    OrderSample::Valid(KeyValue::Float64(1.0)),
-                ],
+                &[ScalarValue::Float64(None), ScalarValue::Float64(Some(1.0)),],
                 SortDirection::Descending,
                 RankTieMethod::Max,
                 NullPlacement::Last,
@@ -5270,7 +5034,7 @@ mod tests {
 
         let samples = [
             Sample::Null,
-            Sample::Nan,
+            Sample::Nan(f64::NAN),
             Sample::Valid(1.0),
             Sample::Valid(3.0),
         ];

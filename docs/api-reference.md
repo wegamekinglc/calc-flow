@@ -160,12 +160,17 @@ same runtime config as `config=` for temporary checkpoints. Explicit bindings
 and managed state provide the separate durable-recovery path. Multi-output streams yield named
 events rather than synchronized dictionaries. See [Python contracts](table-engine/python-api.md#streaming-results)
 and the [streaming guide](table-engine/streaming-guide.md).
+For small streams, `Runtime.single_worker()` selects a shared Tokio worker.
+For ordered materialized input, `SourceBinding.from_complete_ticks` packs
+complete timestamps and emits an inclusive watermark after each batch.
+See [cross-section execution choices](table-engine/streaming-guide.md#cross-section-execution-choices).
 
 `session` compiles once and returns a `StreamSession` whose `push`, `advance`,
 and `finish` run synchronously on the calling thread and return the emitted
 rows: one Arrow table for `TableExpr.session`, or every declared output name
 for `Program.session`. It admits one dynamic table input feeding rolling,
-row-local expression, and union stages. A session defaults to in-memory state.
+cross-section, row-local expression, and union stages. A session defaults to
+in-memory state.
 Use `RunOptions(checkpoint_directory=path)` or pass a
 `ManagedCheckpointRuntime` through `checkpoints=` for durable v4 capture.
 `restore=True` selects its highest complete session epoch, and
