@@ -1816,3 +1816,220 @@ fn test_run_fanout_rejects_late_oversized_utf8_before_delivery() {
     assert!(error.to_string().contains("output row"), "{error}");
     assert_eq!(before, state.snapshot().fingerprint());
 }
+
+fn deferred_fanout(rows: usize) -> (RunState, Incoming) {
+    let mut state = RunState::new(
+        "deferred-fanout",
+        JoinStateLimits::new(1024, 4_000_000, 100_000).unwrap(),
+        JoinTimeBounds::from_micros(0, 0).unwrap(),
+    )
+    .unwrap();
+    state
+        .apply(
+            JoinSide::Left,
+            fanout_input(rows, 0, true),
+            &output_schema(),
+            Some(&[1, 3]),
+            2,
+            EdgeBudget::default(),
+        )
+        .unwrap();
+    (state, fanout_input(256, 100, false))
+}
+
+#[test]
+fn fixed_fanout_plan_does_not_allocate_per_output_chunk() {
+    let (mut state, right) = deferred_fanout(256);
+    let schema = output_schema();
+    let mut output =
+        RunOutputContext::new(&schema, Some(&[1, 3]), 2, EdgeBudget::new(64, 16).unwrap());
+    output.defer_fanout = true;
+    let mut input = Some(vec![right]);
+    let mut prepared = None;
+    let cost = allocation_counter::measure(|| {
+        prepared = Some(
+            state
+                .prepare_batch(JoinSide::Right, input.take().unwrap(), output, &mut || {
+                    Ok(())
+                })
+                .unwrap(),
+        );
+    });
+    let prepared = prepared.unwrap();
+    assert_eq!(prepared.matched_rows(), 65_536);
+    assert!(prepared.outputs().is_empty());
+    assert_eq!(state.next_output_sequence(), 0);
+    assert!(cost.bytes_max < 32 * 1024, "{cost:?}");
+}
+
+#[test]
+fn fixed_fanout_delivery_bounds_temporary_coordinates() {
+    let (mut state, right) = deferred_fanout(256);
+    let schema = output_schema();
+    let mut output = RunOutputContext::new(
+        &schema,
+        Some(&[1, 3]),
+        2,
+        EdgeBudget::new(32_768, 1 << 20).unwrap(),
+    );
+    output.defer_fanout = true;
+    let mut prepared = state
+        .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+        .unwrap();
+    let job = crate::StreamJobContext::new(
+        1,
+        "join",
+        crate::JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = crate::StreamOperatorContext::new(&job, "join", None);
+    let mut sink = RangeCollector::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let cost = allocation_counter::measure(|| {
+        runtime
+            .block_on(prepared.emit(&state, output, &context, &mut sink))
+            .unwrap();
+    });
+    assert_eq!(sequences(&sink.batches), [0, 1]);
+    for (chunk, batch) in sink.batches.iter().enumerate() {
+        for (i, (left, right)) in values(batch, 0)
+            .into_iter()
+            .zip(values(batch, 1))
+            .enumerate()
+        {
+            assert_eq!(left, i64::try_from(i % 256).unwrap());
+            assert_eq!(
+                right,
+                100 + i64::try_from((chunk * 32_768 + i) / 256).unwrap()
+            );
+        }
+    }
+    // Both output chunks remain with the consumer. Allow one 32-bit coordinate
+    // array for the active chunk plus metadata and executor bookkeeping.
+    assert!(
+        cost.bytes_max < 65_536 * 16 + 32_768 * 4 + 32 * 1024,
+        "{cost:?}"
+    );
+}
+
+#[tokio::test]
+async fn deferred_fanout_preserves_projected_order_and_partial_chunks() {
+    let job = crate::StreamJobContext::new(
+        1,
+        "join",
+        crate::JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = crate::StreamOperatorContext::new(&job, "join", None);
+    for projection in [&[3, 1, 3][..], &[1], &[3], &[]] {
+        let (mut state, right) = fanout_state_with_rows(8, 11);
+        let fields = projection
+            .iter()
+            .enumerate()
+            .map(|(i, _)| Field::new(format!("p{i}"), DataType::Int64, false))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let mut output = RunOutputContext::new(
+            &schema,
+            Some(projection),
+            2,
+            EdgeBudget::new(7, 1024).unwrap(),
+        );
+        output.defer_fanout = true;
+        let mut plan = state
+            .prepare_batch(JoinSide::Right, vec![right], output, &mut || Ok(()))
+            .unwrap();
+        assert!(plan.outputs().is_empty());
+        let mut sink = RangeCollector::default();
+        plan.emit(&state, output, &context, &mut sink)
+            .await
+            .unwrap();
+        plan.commit(&mut state).unwrap();
+        assert_projected_fanout(&sink.batches, projection);
+        assert_eq!(state.next_output_sequence(), 13);
+    }
+}
+
+#[tokio::test]
+async fn deferred_utf8_gather_uses_live_right_offsets_after_expiry() {
+    let mut state = state(10);
+    let strings = ["first---", "expired-", "second--", "third---"];
+    let source = RecordBatch::try_from_iter(vec![
+        ("key", Arc::new(Int64Array::from(vec![1; 4])) as ArrayRef),
+        (
+            "value",
+            Arc::new(StringArray::from(strings.to_vec())) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let right = incoming(
+        &source,
+        vec![GroupId::new(0).unwrap(); 4],
+        &[10, 2, 10, 10],
+        &[0, 1, 2, 3],
+        vec![true; 4],
+        4,
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Utf8,
+        false,
+    )]));
+    state
+        .apply(
+            JoinSide::Right,
+            right,
+            &schema,
+            Some(&[3]),
+            2,
+            EdgeBudget::default(),
+        )
+        .unwrap();
+    let expired = state
+        .evict(JoinSide::Right, 0, EventTime::from_micros(10))
+        .unwrap();
+    assert_eq!(expired.expired_rows, 1);
+    let mut output = RunOutputContext::new(&schema, Some(&[3]), 2, EdgeBudget::new(2, 24).unwrap());
+    output.defer_fanout = true;
+    let mut plan = state
+        .prepare_batch(
+            JoinSide::Left,
+            vec![fanout_input(1, 0, false)],
+            output,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert!(plan.outputs().is_empty());
+    let job = crate::StreamJobContext::new(
+        1,
+        "join",
+        crate::JsonMap::new(),
+        None,
+        crate::CancellationToken::new(),
+    );
+    let context = crate::StreamOperatorContext::new(&job, "join", None);
+    let mut sink = RangeCollector::default();
+    plan.emit(&state, output, &context, &mut sink)
+        .await
+        .unwrap();
+    plan.commit(&mut state).unwrap();
+    assert_eq!(sequences(&sink.batches), [0, 1, 2]);
+    for (batch, expected) in sink
+        .batches
+        .iter()
+        .zip([strings[0], strings[2], strings[3]])
+    {
+        assert_eq!(batch.num_rows(), 1);
+        assert!(batch.estimated_bytes().unwrap() <= 24);
+        let column = output_record(batch)
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(column.value(0), expected);
+    }
+}

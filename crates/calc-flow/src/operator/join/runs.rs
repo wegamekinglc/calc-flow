@@ -31,7 +31,7 @@ use std::{
 
 mod delivery;
 mod projected;
-use delivery::PlannedOutput;
+use delivery::{ChunkRanges, PlannedOutput};
 
 const OUTPUT_CHUNK_ROWS: usize = 64_000;
 const RUN_OWNER_BYTES: usize = size_of::<Run>() + size_of::<LiveRun>() + 64;
@@ -1940,7 +1940,7 @@ impl Prepared {
             )?),
         };
         let mut batches = Vec::with_capacity(ranges.len());
-        for range in ranges {
+        for range in ranges.iter() {
             check()?;
             self.materialize_range(
                 metadata,
@@ -1959,7 +1959,7 @@ impl Prepared {
         output: &RunOutputContext<'_>,
         payloads: &mut RunPayloads<'_>,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(Vec<std::ops::Range<usize>>, bool)> {
+    ) -> Result<(ChunkRanges, bool)> {
         let schema = output.schema;
         let budget = output.budget;
         // Final Arrow measurement includes validity buffers for nullable product columns.
@@ -1976,10 +1976,10 @@ impl Prepared {
                 );
             }
             return Ok((
-                (0..self.probe.len())
-                    .step_by(per_chunk)
-                    .map(|start| start..(start + per_chunk).min(self.probe.len()))
-                    .collect(),
+                ChunkRanges::Fixed {
+                    total: self.probe.len(),
+                    stride: per_chunk,
+                },
                 true,
             ));
         }
@@ -2024,7 +2024,7 @@ impl Prepared {
         if start < self.probe.len() {
             ranges.push(start..self.probe.len());
         }
-        Ok((ranges, fits))
+        Ok((ChunkRanges::Variable(ranges), fits))
     }
 
     fn pair_charge(

@@ -1721,6 +1721,14 @@ still count toward retained state. A large discarded field can fit the state
 budget even when it exceeds the output edge budget. More matches can then
 share one output sequence. Their row order stays the same.
 
+For high fan-out inner joins with non-null flat output and no computed
+product, the run core can validate output ranges before delivery and gather
+each chunk on demand. Fixed-width output needs only the row count and stride
+per morsel. Variable-width output keeps explicit byte-checked boundaries.
+The gather releases one side's temporary row positions before collecting the
+other side. Output columns keep their declared order. Failed delivery leaves
+the state and output sequence uncommitted.
+
 An equijoin fused with a terminal product projection can group multiple Arrow
 record batches into one output envelope. This applies when a left input
 retains no rows and each admitted row has exactly one match. The edge limits
