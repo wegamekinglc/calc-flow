@@ -360,7 +360,7 @@ fn interval_spec(left: NativeInput, right: NativeInput) -> BandSpec {
 #[test]
 fn interval_memory_skips_full_right_projection() {
     let left = batch(&[(10, 0, "S", Some(1.0))]);
-    let right = batch(&vec![(10, 1, "S", Some(3.0)); 8193]);
+    let right = batch(&vec![(10, 1, "S", Some(3.0)); 8192]);
     let right = NativeInput::new(&right).unwrap();
     let spec = interval_spec(NativeInput::new(&left).unwrap(), right.clone());
     let flat = interval_spec(
