@@ -63,11 +63,14 @@ thread_local! {
 fn uint64_binary(values: &[u64]) -> BinaryArray {
     #[cfg(test)]
     ENCODED_UINT64_ROWS.set(ENCODED_UINT64_ROWS.get() + values.len());
-    integer_binary(values.iter().copied())
+    let offsets = OffsetBuffer::from_repeated_length(INTEGER_ROW_BYTES, values.len());
+    integer_binary(offsets, values.iter().copied())
 }
 
-fn integer_binary(values: impl ExactSizeIterator<Item = u64>) -> BinaryArray {
-    let offsets = OffsetBuffer::from_repeated_length(INTEGER_ROW_BYTES, values.len());
+fn integer_binary(
+    offsets: OffsetBuffer<i32>,
+    values: impl ExactSizeIterator<Item = u64>,
+) -> BinaryArray {
     let rows = values.map(integer_row).collect::<Vec<_>>();
     BinaryArray::new(offsets, Buffer::from_vec(rows.into_flattened()), None)
 }
@@ -109,7 +112,11 @@ impl SequenceColumn {
             .values()
             .iter()
             .map(|value| value.cast_unsigned() ^ (1 << 63));
-        Some(Self::Binary(integer_binary(ordered)))
+        // Match RowConverter's exact offset capacity. The repeated-length
+        // constructor rounds the charge up to the next 64-byte boundary.
+        let offsets =
+            OffsetBuffer::from_lengths(std::iter::repeat_n(INTEGER_ROW_BYTES, signed.len()));
+        Some(Self::Binary(integer_binary(offsets, ordered)))
     }
 
     fn from_columns(columns: &[ArrayRef]) -> Result<Self> {
