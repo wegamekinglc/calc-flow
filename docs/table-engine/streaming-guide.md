@@ -867,6 +867,15 @@ It routes rows and applies updates serially in slices of up to 4,096 rows.
 This work runs inside the compact operator independently of DataFusion query
 partitions.
 
+Direct Rust calls to `SqlOperator::prepare_checkpoint_async` read compact
+keyed SQL groups directly into Arrow columns. Each step copies at most
+128 values or 64 KiB of string payload and releases the state lock before
+yielding. Full and incremental checkpoints use the same column order and
+wire format as synchronous capture. Completed Arrow batches, selected group
+indices and IPC encoding still require memory. Managed jobs prepare
+initialized SQL aggregates on their checkpoint worker using the synchronous
+export path.
+
 Use `StreamRuntimeConfig(sql_compact_state_budget=StateBudget(100_000, 64 << 20))`
 to limit each aggregate SQL node to 100,000 live groups and 64 MiB of conservative
 owned-state charges. `StateBudget.max_rows` means live groups here, including

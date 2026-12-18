@@ -1,4 +1,4 @@
-use crate::operator::keyed::ExportValue;
+use crate::operator::keyed::{ExportValue, GroupId};
 use datafusion::arrow::array::builder::{
     ArrayBuilder, BooleanBuilder, Date32Builder, Date64Builder, Decimal32Builder, Decimal64Builder,
     Decimal128Builder, Decimal256Builder, DurationMicrosecondBuilder, DurationMillisecondBuilder,
@@ -353,27 +353,18 @@ impl ColumnExport {
         Ok(self.row == groups.len())
     }
 
-    fn step_scalars(
+    fn step_scalars<'v>(
         &mut self,
-        rows: &[Vec<ExportValue>],
-        key_count: usize,
-        aggregate_offsets: &[usize],
-        column: StateColumn,
+        count: usize,
+        mut read: impl FnMut(usize) -> Result<ExportValue<'v>>,
         name: &str,
-        check: &mut impl FnMut() -> Result<()>,
     ) -> Result<bool> {
-        check()?;
         let mut bytes = 0;
         for _ in 0..STATE_CHUNK_ROWS {
-            if self.row == rows.len() {
+            if self.row == count {
                 return Ok(true);
             }
-            let value = match column {
-                StateColumn::Key(key) => &rows[self.row][key],
-                StateColumn::Aggregate(aggregate, state) => {
-                    &rows[self.row][key_count + aggregate_offsets[aggregate] + state]
-                }
-            };
+            let value = read(self.row)?;
             let copied = self.copy_export_value(value, STRING_STEP_BYTES - bytes, name)?;
             bytes += copied;
             #[cfg(test)]
@@ -382,22 +373,20 @@ impl ColumnExport {
                 break;
             }
         }
-        Ok(self.row == rows.len())
+        Ok(self.row == count)
     }
 
     fn copy_export_value(
         &mut self,
-        value: &ExportValue,
+        value: ExportValue<'_>,
         limit: usize,
         name: &str,
     ) -> Result<usize> {
         match value {
-            ExportValue::Utf8(value) => self.string::<StringBuilder>(value.as_deref(), limit, name),
-            ExportValue::LargeUtf8(value) => {
-                self.string::<LargeStringBuilder>(value.as_deref(), limit, name)
-            }
+            ExportValue::Utf8(value) => self.string::<StringBuilder>(value, limit, name),
+            ExportValue::LargeUtf8(value) => self.string::<LargeStringBuilder>(value, limit, name),
             ExportValue::Scalar(value) => {
-                append_fixed(self.builder.as_mut(), value, name)?;
+                append_fixed(self.builder.as_mut(), &value, name)?;
                 self.row += 1;
                 Ok(0)
             }
@@ -615,30 +604,30 @@ fn export_structure_charge(
     Ok((record_count, charge))
 }
 
-pub(super) struct ScalarExportCursor {
-    rows: Vec<Vec<ExportValue>>,
+// The operator owns the state exclusively during checkpoint preparation.
+// Read only the current column and release its guard before yielding.
+pub(super) struct KeyedExportCursor<'a> {
+    native: &'a IncrementalSql,
+    slots: Option<&'a [usize]>,
     descriptor: NativeStateDescriptor,
     columns: Vec<StateColumn>,
-    offsets: Vec<usize>,
     records: Vec<RecordBatch>,
     arrays: Vec<ArrayRef>,
     builder: Option<ColumnExport>,
-    census_row: usize,
-    census_complete: bool,
     record_count: usize,
     reservation: MemoryReservation,
-    name: String,
+    name: &'a str,
 }
 
-impl ScalarExportCursor {
+impl<'a> KeyedExportCursor<'a> {
     pub(super) fn new(
-        rows: Vec<Vec<ExportValue>>,
-        mut descriptor: NativeStateDescriptor,
+        native: &'a IncrementalSql,
+        slots: Option<&'a [usize]>,
+        descriptor: NativeStateDescriptor,
         reservation: MemoryReservation,
-        name: &str,
+        name: &'a str,
     ) -> Self {
-        let count = rows.len();
-        descriptor.group_count = count;
+        let count = descriptor.group_count;
         let columns =
             (0..descriptor.key_fields.len())
                 .map(StateColumn::Key)
@@ -648,84 +637,56 @@ impl ScalarExportCursor {
                     },
                 ))
                 .collect::<Vec<_>>();
-        let offsets = descriptor
-            .state_fields
-            .iter()
-            .scan(0usize, |offset, fields| {
-                let current = *offset;
-                *offset += fields.len();
-                Some(current)
-            })
-            .collect::<Vec<_>>();
         let record_count = count.div_ceil(CHUNK_ROWS).max(1);
         Self {
-            rows,
+            native,
+            slots,
             descriptor,
             columns,
-            offsets,
             records: Vec::with_capacity(record_count),
             arrays: Vec::new(),
             builder: None,
-            census_row: 0,
-            census_complete: false,
             record_count,
             reservation,
-            name: name.to_owned(),
+            name,
         }
     }
 
     pub(super) fn step(&mut self, check: &mut impl FnMut() -> Result<()>) -> Result<bool> {
         check()?;
-        if !self.census_complete {
-            self.census_step();
-            return Ok(false);
-        }
         if self.arrays.len() == self.columns.len() {
             self.finish_record()?;
             return Ok(self.records.len() == self.record_count);
         }
-        self.step_column(check)
+        self.step_column()?;
+        Ok(false)
     }
 
-    fn census_step(&mut self) {
-        self.census_row = (self.census_row + STATE_CHUNK_ROWS).min(self.rows.len());
-        if self.census_row == self.rows.len() {
-            self.census_complete = true;
-        }
-        #[cfg(test)]
-        super::super::super::compact::direct_async_tests::after_census(
-            self.name.as_str(),
-            self.census_row,
-        );
-    }
-
-    fn step_column(&mut self, check: &mut impl FnMut() -> Result<()>) -> Result<bool> {
+    fn step_column(&mut self) -> Result<()> {
+        let start = self.records.len() * CHUNK_ROWS;
+        let count = self
+            .descriptor
+            .group_count
+            .saturating_sub(start)
+            .min(CHUNK_ROWS);
+        let index = self.arrays.len();
+        let column = self.columns[index];
         if self.builder.is_none() {
-            let start = self.records.len() * CHUNK_ROWS;
-            let rows = self.rows.len().saturating_sub(start).min(CHUNK_ROWS);
-            let column = self.arrays.len();
             self.builder = Some(ColumnExport::new(
-                self.descriptor.wire_schema.field(column).data_type(),
-                rows,
+                self.descriptor.wire_schema.field(index).data_type(),
+                count,
                 0,
-                self.name.as_str(),
+                self.name,
             )?);
         }
-        let start = self.records.len() * CHUNK_ROWS;
-        let end = (start + CHUNK_ROWS).min(self.rows.len());
-        let column = self.arrays.len();
-        let complete = self
-            .builder
-            .as_mut()
-            .expect("started export column")
-            .step_scalars(
-                &self.rows[start..end],
-                self.descriptor.key_fields.len(),
-                &self.offsets,
-                self.columns[column],
-                self.name.as_str(),
-                check,
-            )?;
+        let complete = self.append_chunk(start, count, column)?;
+        #[cfg(test)]
+        if index == 0 {
+            super::super::super::compact::direct_async_tests::after_census(
+                self.name,
+                start + self.builder.as_ref().unwrap().row,
+            );
+        }
         if complete {
             let array = self
                 .builder
@@ -734,19 +695,39 @@ impl ScalarExportCursor {
                 .builder
                 .finish();
             #[cfg(test)]
-            super::super::super::compact::direct_async_tests::after_array(
-                self.name.as_str(),
-                &array,
-            );
+            super::super::super::compact::direct_async_tests::after_array(self.name, &array);
             self.arrays.push(array);
         }
-        Ok(false)
+        Ok(())
+    }
+
+    fn append_chunk(&mut self, start: usize, count: usize, column: StateColumn) -> Result<bool> {
+        let builder = self.builder.as_mut().expect("started export column");
+        let group =
+            |row: usize| GroupId::new(self.slots.map_or(start + row, |slots| slots[start + row]));
+        if let Some(sum) = &self.native.keyed_sum {
+            let state = sum.lock();
+            builder.step_scalars(
+                count,
+                |row| state.export_value(group(row)?, column),
+                self.name,
+            )
+        } else if let Some(keyed) = &self.native.keyed_state {
+            let state = keyed.lock();
+            builder.step_scalars(
+                count,
+                |row| state.export_value(group(row)?, column),
+                self.name,
+            )
+        } else {
+            Err(df_error(self.name, "keyed aggregate plan is missing"))
+        }
     }
 
     fn finish_record(&mut self) -> Result<()> {
         let arrays = std::mem::replace(&mut self.arrays, Vec::with_capacity(self.columns.len()));
         let record = RecordBatch::try_new(self.descriptor.wire_schema.clone(), arrays)
-            .map_err(|error| df_error(self.name.as_str(), error))?;
+            .map_err(|error| df_error(self.name, error))?;
         self.records.push(record);
         Ok(())
     }

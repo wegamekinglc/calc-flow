@@ -29,10 +29,10 @@ const HASH_EQUALITY: &str = "typed-row-hash-exact-column-equality-v1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct GroupId(u32);
 
-pub(crate) enum ExportValue {
+pub(crate) enum ExportValue<'a> {
     Scalar(ScalarValue),
-    Utf8(Option<Arc<str>>),
-    LargeUtf8(Option<Arc<str>>),
+    Utf8(Option<&'a str>),
+    LargeUtf8(Option<&'a str>),
 }
 
 impl GroupId {
@@ -162,17 +162,19 @@ impl KeyStore {
         self.fingerprint
     }
 
-    pub(crate) fn fields_len(&self) -> usize {
-        self.schema.fields.len()
-    }
-
-    pub(crate) fn export_value(&self, group: GroupId, column: usize) -> Result<ExportValue> {
+    pub(crate) fn export_value(&self, group: GroupId, column: usize) -> Result<ExportValue<'_>> {
         let field = &self.schema.fields[column];
         match &self.columns[column] {
-            KeyColumn::Utf8(values) => Ok(ExportValue::Utf8(values[group.index()].clone())),
+            KeyColumn::Utf8(values) => Ok(ExportValue::Utf8(values[group.index()].as_deref())),
             KeyColumn::LargeUtf8(values) => {
-                Ok(ExportValue::LargeUtf8(values[group.index()].clone()))
+                Ok(ExportValue::LargeUtf8(values[group.index()].as_deref()))
             }
+            KeyColumn::Int64(values) => Ok(ExportValue::Scalar(ScalarValue::Int64(
+                values[group.index()],
+            ))),
+            KeyColumn::UInt64(values) => Ok(ExportValue::Scalar(ScalarValue::UInt64(
+                values[group.index()],
+            ))),
             column => {
                 let array = column.array(std::slice::from_ref(&group), field.data_type())?;
                 let value = ScalarValue::try_from_array(&array, 0)

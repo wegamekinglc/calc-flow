@@ -1054,3 +1054,39 @@ fn test_sum_operation_tags_fit_signed_arrow_utf8_offsets() {
     assert!(error.to_string().contains("Utf8"));
     assert!(keyed_sum::operation_bytes(usize::MAX, 1).is_err());
 }
+
+#[tokio::test]
+async fn test_keyed_sum_async_export_matches_full_and_dirty_snapshots() {
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let job = StreamJobContext::new(
+        985,
+        "keyed-sum",
+        JsonMap::new(),
+        None,
+        CancellationToken::new(),
+    );
+    let context = StreamOperatorContext::new(&job, "keyed-sum", None);
+    for unsigned in [false, true] {
+        let mut plan = plan(&runtime, unsigned).await;
+        let rows = fixture(unsigned);
+        let full = record(unsigned, &rows);
+        for chunk in [full.clone(), full.slice(2, 2)] {
+            plan.clear_checkpoint_changes();
+            let input = Batch::table(vec![chunk], crate::BatchMetadata::default()).unwrap();
+            let tx = plan.update(&input, &context, "keyed-sum").await.unwrap();
+            plan.commit(tx);
+            let sync = plan.export_native_state("keyed-sum", || Ok(())).unwrap();
+            let direct = plan
+                .export_native_state_async("keyed-sum", || Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(sync.records(), direct.records());
+            let dirty = plan.export_dirty_state("keyed-sum", &|| Ok(())).unwrap();
+            let delta = plan
+                .export_dirty_state_async("keyed-sum", || Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(dirty.records(), delta.records());
+        }
+    }
+}
