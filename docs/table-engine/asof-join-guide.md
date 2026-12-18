@@ -251,12 +251,15 @@ watermark**. Equality remains on-time. `late_policy="error"` fails admission;
 allowed-lateness setting. Program compile-time lateness options belong to
 rolling/cross-section stages and do not override the ASOF declaration.
 
-Admission validates schema/type/nulls, then lateness, on-time duplicate
-identities, and resource limits before committing a complete batch. A historical
-identity already below its own watermark follows the late policy; duplicate
-detection does not retain an unbounded lifetime seen-set. Sources and the
-runtime may reject invalid schemas or progress before ASOF sees them, using
-their existing structured error category.
+Admission validates schema/type/nulls and lateness. Each input message can
+have at most 4,294,967,295 accepted rows across its Arrow record batches
+because a checkpoint represents the message as one run. Larger accepted
+counts fail with `AsofInvalidInput` before assembly. ASOF then checks on-time
+duplicate identities and resource limits before committing the batch.
+A historical identity already below its own watermark follows the late policy.
+Duplicate detection does not retain an unbounded lifetime seen-set.
+Sources and the runtime may reject invalid schemas or progress before ASOF
+sees them, using their existing structured error category.
 
 ## Bounded state and workspace
 

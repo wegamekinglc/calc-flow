@@ -615,10 +615,11 @@ locators use canonical `(time, key, sequence)` order. Finalization selects a
 closed prefix, materializes left/right locators through Arrow `take` or
 `interleave`, and commits that prefix only after output acceptance.
 Right eviction cuts expired or dominated payload prefixes and separately
-retires identity-only history when right progress or EOF permits. Its semantic state version is `3`;
-layout/accounting version `12` uses `arrow-columnar-60.2.0` and stores canonical
-shared keys, per-run identity/payload columns, and control/index-capacity
-descriptors. Eligible source-history routes instead retain versioned callback
+retires identity-only history when right progress or EOF permits.
+The semantic state version is `3`. Layout/accounting version `12` uses
+`arrow-columnar-60.2.0` and stores canonical shared keys, per-run
+identity/payload columns, and control/index-capacity descriptors.
+Eligible source-history routes instead retain versioned callback
 replay records whose segments use native v4 source-history handles.
 Restore cross-validates native rows/counters/terminal state
 with the wrapper's ingress progress and output frontier before readiness is

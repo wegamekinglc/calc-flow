@@ -163,6 +163,15 @@ impl StreamAsofJoinOperator {
         validated: admission::ValidatedInput,
         context: &dyn kernel::KernelContext,
     ) -> Result<admission::PreparedRecord<'a>> {
+        // The checkpoint descriptor limits the entire run, including all
+        // accepted rows assembled from multiple Arrow record batches.
+        if validated.accepted > u64::from(u32::MAX) {
+            return Err(reason(
+                &self.name,
+                StreamingFailureReason::AsofInvalidInput,
+                "ASOF input exceeds the per-run limit of 4294967295 accepted rows",
+            ));
+        }
         if batches.len() == 1 {
             return Ok(admission::PreparedRecord::Input(&batches[0]));
         }
