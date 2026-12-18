@@ -240,23 +240,16 @@ impl OrderedAsof {
 type Winners<'a> = HashMap<&'a str, (Option<u64>, Option<f64>), RandomState>;
 
 impl Probe {
-    // A complete timestamp group with identical strictly increasing keys
-    // has exactly one right winner per row. Borrow its values during append.
-    fn aligned_prices(
+    fn complete_group(
         &self,
         first: usize,
         stamp: i64,
-        left: &StringArray,
-        rows: std::ops::Range<usize>,
-        stop: Option<&CancellationToken>,
-    ) -> Option<&[f64]> {
+        width: usize,
+    ) -> Option<(&Prices, std::ops::Range<usize>)> {
         let block = self.right.get(first)?;
-        if block.keys.null_count() != 0 || block.values.null_count() != 0 {
-            return None;
-        }
         let times = block.times.values();
         let start = times.partition_point(|&t| t < stamp);
-        let end = start + rows.len();
+        let end = start + width;
         if times.get(end - 1) != Some(&stamp)
             || times.get(end) == Some(&stamp)
             || (end == times.len()
@@ -267,8 +260,25 @@ impl Probe {
         {
             return None;
         }
+        Some((block, start..end))
+    }
+
+    // A complete timestamp group with identical strictly increasing keys
+    // has exactly one right winner per row. Borrow its values during append.
+    fn aligned_prices(
+        &self,
+        first: usize,
+        stamp: i64,
+        left: &StringArray,
+        rows: std::ops::Range<usize>,
+        stop: Option<&CancellationToken>,
+    ) -> Option<&[f64]> {
+        let (block, right) = self.complete_group(first, stamp, rows.len())?;
+        if block.keys.null_count() != 0 || block.values.null_count() != 0 {
+            return None;
+        }
         let mut previous = None;
-        for (i, j) in rows.zip(start..end) {
+        for (i, j) in rows.zip(right.clone()) {
             if i.is_multiple_of(256) && stop.is_some_and(CancellationToken::is_cancelled) {
                 return None;
             }
@@ -278,7 +288,7 @@ impl Probe {
             }
             previous = Some(key);
         }
-        Some(&block.values.values()[start..end])
+        Some(&block.values.values()[right])
     }
 
     fn fill<'a>(&'a self, first: usize, stamp: i64, winners: &mut Winners<'a>) {

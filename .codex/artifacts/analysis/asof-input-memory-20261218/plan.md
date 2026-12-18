@@ -120,3 +120,13 @@ Keep the same four inputs, CPU pinning, oracle, block lengths (3, 3, 24,
 round, statistics, performance conditions and 600-second cap including
 setup and cleanup. Estimate 4 to 12 minutes per release build separately.
 Use the replay commands above. Do not pool any results across revisions.
+
+## Ordered probe complexity fix
+
+Codacy flagged the aligned-price helper on `b0824f89`. Extract the check
+for a complete timestamp group and verify this new production build against
+the same `9c19cdc6` baseline. Use the identical four inputs, settings,
+oracle, block sizes, rounds, sample counts, statistics and hold conditions.
+Use at most 370 seconds of the remaining 600-second measurement budget after
+the previous 216.85-second comparison. Allow 4 to 12 minutes separately
+for the release build. Report the two revisions independently.
