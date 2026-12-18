@@ -63,3 +63,41 @@ Ordered peak RSS increased by 3.86 MiB. File-backed RSS at return grew
 by 6.17 MiB and anonymous RSS fell by 2.37 MiB. For interval, the first
 round includes 12.86 → 13.61 ms in its last pair. Retain all pairs and
 do not pool any observations across builds.
+
+## Interval input slices and consecutive matches
+
+The [new comparison](plan.md#interval-input-slices-and-consecutive-matches)
+uses main `9c19cdc63872b4a6e59107a4678d79a4825161c7` and candidate
+`f3cabd4dbfff4d0597a7fa16cca09ae3f14e0bcf`. The [raw samples](slices.jsonl.gz)
+contain both binary hashes, all 2,112 oracle checks, plans and memory readings.
+All four workloads improved in both rounds. Timings are block means, with
+3, 3, 24 and 18 calls per block respectively. p95 describes the distribution
+of those means. Throughput uses input rows on one side. The baseline build
+took 10m58s and the candidate build took 3m35s. Measurement took 210.79 s.
+
+| Case            | p50 ms          | p95 ms           | M rows/s       | Hot peak MiB    | Time delta R1     | Time delta R2     | Verdict  |
+|-----------------|-----------------|------------------|----------------|-----------------|-------------------|-------------------|----------|
+| ASOF reverse 16 | 96.889 → 63.142 | 104.198 → 66.565 | 10.38 → 15.75  | 340.68 → 294.27 | -40.45 to -37.62% | -30.98 to -25.77% | improved |
+| ASOF reverse 1  | 95.510 → 68.795 | 103.989 → 78.146 | 10.31 → 14.17  | 291.96 → 282.68 | -29.34 to -25.72% | -30.41 to -22.56% | improved |
+| ASOF ordered    | 13.500 → 8.038  | 14.534 → 8.582   | 73.75 → 123.70 | 299.38 → 309.01 | -43.89 to -34.90% | -44.48 to -37.61% | improved |
+| Interval        | 16.847 → 9.387  | 19.363 → 11.134  | 7.34 → 13.35   | 382.09 → 367.14 | -46.39 to -38.20% | -50.13 to -41.43% | improved |
+
+The cold peak increments on reverse 16 fell from 97.95 and 97.45 MiB
+to 34.20 and 34.13 MiB. Interval fell from 98.79 and 98.81 MiB to 66.75
+and 66.65 MiB. Removing the whole left projection keeps the 8,192-row
+interval initialization test below 16 KiB of cumulative allocation,
+down from 241,290 bytes. A second dense partition with 2,048 offsets
+allocates under 4 KiB, down from 16,408 bytes.
+
+**Ordered ASOF hot peak RSS rose by 9.63 MiB.** At return, median
+file-backed RSS grew 6.16 MiB and anonymous RSS grew 3.53 MiB. The
+anonymous increase varied by round (+4.29 and +0.84 MiB). Cold anonymous
+increments fell from 8,076 and 8,056 KiB to 8,000 and 7,936 KiB. Cold
+file-backed increments rose from 22,272 to 26,096 KiB in both rounds.
+Eliminating the aligned winner map reduces local allocations. This did
+not lower total process memory for ordered inputs. These process readings
+include retained memory from validation on previous calls.
+
+The benchmarks exercise aligned ordered keys and dense interval matches.
+Non-aligned probes, gaps, nulls, ties, uneven slices and overflowing
+timestamps have correctness checks only.
