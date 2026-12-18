@@ -339,3 +339,89 @@ fn asof_right_slices_resolve_cross_batch_ties_and_unmatched_rows() {
         assert_eq!(output.column(1).as_ref(), expected.as_ref());
     }
 }
+
+fn interval_spec(left: NativeInput, right: NativeInput) -> BandSpec {
+    BandSpec {
+        left,
+        right,
+        left_key: 2,
+        right_key: 2,
+        left_time: 0,
+        right_time: 0,
+        left_sequence: 1,
+        right_sequence: 1,
+        left_price: 3,
+        right_price: 3,
+        offsets: Arc::from([0]),
+        shared: Arc::default(),
+    }
+}
+
+#[test]
+fn interval_memory_skips_full_right_projection() {
+    let left = batch(&[(10, 0, "S", Some(1.0))]);
+    let right = batch(&vec![(10, 1, "S", Some(3.0)); 8193]);
+    let right = NativeInput::new(&right).unwrap();
+    let spec = interval_spec(NativeInput::new(&left).unwrap(), right.clone());
+    let flat = interval_spec(
+        spec.left.clone(),
+        NativeInput {
+            schema: Arc::clone(&right.schema),
+            batches: Arc::from([concat_batches(&right.schema, right.batches.iter()).unwrap()]),
+        },
+    );
+    let cost = |spec: &BandSpec| {
+        allocation_counter::measure(|| {
+            let state = BandPrepared::new(spec).unwrap();
+            assert_eq!(state.bands.entries[0].entries.len(), 8192);
+        })
+    };
+    let one = cost(&flat);
+    let split = cost(&spec);
+    assert!(
+        split.bytes_total <= one.bytes_total + 4096,
+        "{one:?}, {split:?}"
+    );
+}
+
+#[test]
+fn interval_memory_writes_primitive_output_once() {
+    let left = batch(&[(10, 0, "S", Some(2.0))]);
+    let right = batch(&vec![(10, 1, "S", Some(3.0)); 8193]);
+    let spec = interval_spec(
+        NativeInput::new(&left).unwrap(),
+        NativeInput::new(&right).unwrap(),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        spec.left.schema.field(1).clone(),
+        spec.right
+            .schema
+            .field(1)
+            .clone()
+            .with_name("right_sequence"),
+        spec.right.schema.field(3).clone(),
+    ]));
+    let mut state = BandState::new(&spec, schema, 8192, 0, 1).unwrap();
+    let cost = allocation_counter::measure(|| {
+        let batch = state.next_batch().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 8192);
+        assert_eq!(
+            batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(8191)
+                .to_bits(),
+            6.0_f64.to_bits()
+        );
+    });
+    assert!(cost.bytes_max < 8192 * 3 * 8 + 16 * 1024, "{cost:?}");
+    let last = state.next_batch().unwrap().unwrap();
+    assert_eq!(last.num_rows(), 1);
+    let retained = last.get_array_memory_size();
+    assert!(
+        retained < 4096,
+        "short final batch retained {retained} bytes"
+    );
+}

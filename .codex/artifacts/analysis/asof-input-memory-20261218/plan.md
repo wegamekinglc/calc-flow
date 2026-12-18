@@ -99,3 +99,24 @@ CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 d=.codex/artifacts/analysis/asof-input-memory-20261218
 PYTHONPATH=. python "$d/measure.py" > target/asof.jsonl
 ```
+
+## Ordered and interval allocations
+
+The [right-batch result](right-only.jsonl.gz) on `9cd6415f` left both controls uncertain. In its
+two release binaries, the shared State::next_batch body grew from 6809 to
+9025 bytes. The ordered Probe::run body was 4428 bytes in both binaries.
+These sizes alone cannot explain the observed timing variation. Keep the
+previous evidence and hold that revision.
+
+The next candidate on `feature/asof-input-memory` isolates generic ASOF
+batch processing, removes full right projection and optional-value staging
+in interval Join, trims partial output batches, and avoids the per-timestamp winner map for provably
+aligned unique keys. Treat both former controls as directly changed
+workloads and keep all four correctness and performance checks. Freeze
+main at `9c19cdc63872b4a6e59107a4678d79a4825161c7` and record the new
+implementation commit and both release binary digests before sampling.
+Keep the same four inputs, CPU pinning, oracle, block lengths (3, 3, 24,
+18), two independent rounds, one warmup and ten alternating pairs per
+round, statistics, performance conditions and 600-second cap including
+setup and cleanup. Estimate 4 to 12 minutes per release build separately.
+Use the replay commands above. Do not pool any results across revisions.

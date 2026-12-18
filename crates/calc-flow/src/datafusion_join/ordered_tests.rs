@@ -379,3 +379,35 @@ async fn ordered_fragmented_inputs_fall_back() {
         assert_eq!(output.num_rows(), rows.num_rows());
     }
 }
+
+#[tokio::test]
+async fn ordered_asof_checks_all_right_peers_before_copying_aligned_values() {
+    let left = batch(&[
+        (1, 1, "A", None),
+        (1, 2, "B", None),
+        (2, 3, "A", None),
+        (2, 4, "B", None),
+    ]);
+    // The first block looks aligned, but a later block contains the winner.
+    let split = batch(&[
+        (1, 1, "A", Some(1.0)),
+        (1, 2, "B", Some(2.0)),
+        (1, 4, "A", Some(4.0)),
+        (2, 5, "A", Some(5.0)),
+    ]);
+    // Matching row counts alone do not prove uniqueness or key equality.
+    let duplicate = batch(&[
+        (1, 1, "A", Some(1.0)),
+        (1, 2, "A", Some(2.0)),
+        (2, 3, "B", Some(3.0)),
+        (2, 4, "A", Some(4.0)),
+    ]);
+    for right in [&split, &duplicate] {
+        let (name, output) = finite_query(ASOF_SQL, &left, right).await;
+        assert!(name.contains("CalcFlowOrderedAsofExec"), "{name}");
+        assert_eq!(
+            asof_rows(&output),
+            asof_rows(&reference(ASOF_SQL, &left, right).await)
+        );
+    }
+}

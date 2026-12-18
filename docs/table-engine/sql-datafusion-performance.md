@@ -281,7 +281,11 @@ to streams or graphs with downstream nodes.
   microsecond timestamps and Utf8 keys. The projection is a left UInt64 column
   and a right Float64 column. Null keys never match. Null sequences win and
   equal sequences retain the first right row. A probe indexes only the
-  current timestamp. Groups above 4,096 rows, groups split across more than
+  current timestamp. If the complete right timestamp group lies in one
+  batch and its strictly increasing keys match the left probe group in
+  order, the probe can copy prices directly without building the winner
+  map. This requires non-null key arrays and a non-null right price array.
+  Groups above 4,096 rows, groups split across more than
   four probe pieces, and heavily fragmented large inputs fall back.
   This route is independent of the rolling switch. It does not handle
   general predecessor searches with `ASOF JOIN`.
@@ -313,6 +317,11 @@ limits. The ordered join can probe up to four left slices concurrently,
 bounded by the effective partition count and available work. Its physical
 plan reports this limit as `parallelism`. Results are delivered in left
 input order. The cumulative AVG scan is serial.
+
+The native interval join (`CalcFlowBandJoinExec`) builds its right index
+directly from the original batches, preserving the source order of ties.
+It writes nullable sequences and products directly into Arrow builders for
+each output batch. The left projection remains shared across partitions.
 
 ## Rolling rewrite boundary
 

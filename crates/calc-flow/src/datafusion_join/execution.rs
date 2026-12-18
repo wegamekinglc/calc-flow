@@ -4,7 +4,8 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{
-            Array, ArrayRef, Float64Array, PrimitiveArray, StringArray, UInt64Array, UInt64Builder,
+            Array, ArrayBuilder, ArrayRef, Float64Array, Float64Builder, PrimitiveArray,
+            StringArray, UInt64Array, UInt64Builder,
             cast::AsArray,
             types::{
                 TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -288,6 +289,8 @@ impl AsofState {
         })
     }
 
+    // Keep the generic ASOF probe out of the shared interval dispatch loop.
+    #[inline(never)]
     fn next_batch(&mut self) -> DataFusionResult<Option<RecordBatch>> {
         let rows = self.remaining.min(self.batch_size);
         if rows == 0 {
@@ -474,26 +477,29 @@ fn band_entry(time: i64, row: usize, sequences: &UInt64Array, prices: &Float64Ar
     }
 }
 
-fn build_bands(
-    right: &RecordBatch,
-    spec: &BandSpec,
-    key: usize,
-    time: usize,
-    sequence: usize,
-    price: usize,
-) -> DataFusionResult<BandMap> {
-    let (right_keys, right_times, right_sequences, right_prices) =
-        band_right_inputs(right, key, time, sequence, price)?;
+fn build_bands(spec: &BandSpec) -> DataFusionResult<BandMap> {
     let mut groups = BandGroups::default();
-    for row in 0..right_times.len() {
-        if right_keys.is_null(row) {
-            continue;
+    // Visit the original batches in order so stable sorting preserves tied rows.
+    for batch in spec.right.batches.iter() {
+        let (keys, times, sequences, prices) = band_right_inputs(
+            batch,
+            spec.right_key,
+            spec.right_time,
+            spec.right_sequence,
+            spec.right_price,
+        )?;
+        for row in 0..times.len() {
+            if keys.is_null(row) {
+                continue;
+            }
+            if let Some(time) = times.get(row) {
+                push_band(
+                    &mut groups,
+                    keys.value(row),
+                    band_entry(time, row, sequences, prices),
+                );
+            }
         }
-        let Some(time) = right_times.get(row) else {
-            continue;
-        };
-        let entry = band_entry(time, row, right_sequences, right_prices);
-        push_band(&mut groups, right_keys.value(row), entry);
     }
     Ok(index_bands(groups, spec))
 }
@@ -647,23 +653,7 @@ impl BandPrepared {
                 spec.left_price,
             ],
         )?;
-        let (right, right_columns) = project_columns(
-            &spec.right,
-            &[
-                spec.right_key,
-                spec.right_time,
-                spec.right_sequence,
-                spec.right_price,
-            ],
-        )?;
-        let bands = Arc::new(build_bands(
-            &right,
-            spec,
-            right_columns[0],
-            right_columns[1],
-            right_columns[2],
-            right_columns[3],
-        )?);
+        let bands = Arc::new(build_bands(spec)?);
         let (left_keys, left_times, left_sequences, left_prices, time_bounds) = band_left_inputs(
             &left,
             left_columns[0],
@@ -683,17 +673,17 @@ impl BandPrepared {
 }
 
 struct BandRows {
-    sequences: Vec<Option<u64>>,
-    right_sequences: Vec<Option<u64>>,
-    values: Vec<Option<f64>>,
+    sequences: UInt64Builder,
+    right_sequences: UInt64Builder,
+    values: Float64Builder,
 }
 
 impl BandRows {
     fn new(capacity: usize) -> Self {
         Self {
-            sequences: Vec::with_capacity(capacity),
-            right_sequences: Vec::with_capacity(capacity),
-            values: Vec::with_capacity(capacity),
+            sequences: UInt64Builder::with_capacity(capacity),
+            right_sequences: UInt64Builder::with_capacity(capacity),
+            values: Float64Builder::with_capacity(capacity),
         }
     }
 }
@@ -842,14 +832,14 @@ impl BandState {
             && entries.get(next).is_some_and(|entry| entry.time == target)
         {
             let entry = entries[next];
-            rows.sequences.push(
+            rows.sequences.append_option(
                 (!self.left_sequences.is_null(self.row))
                     .then(|| self.left_sequences.value(self.row)),
             );
-            rows.right_sequences.push(entry.sequence);
+            rows.right_sequences.append_option(entry.sequence);
             let left_price =
                 (!self.left_prices.is_null(self.row)).then(|| self.left_prices.value(self.row));
-            rows.values.push(match (left_price, entry.price) {
+            rows.values.append_option(match (left_price, entry.price) {
                 (Some(left), Some(right)) => Some(left * right),
                 _ => None,
             });
@@ -882,10 +872,19 @@ impl BandState {
         if rows.values.is_empty() {
             return Ok(None);
         }
+        let mut sequences = rows.sequences.finish();
+        let mut right_sequences = rows.right_sequences.finish();
+        let mut values = rows.values.finish();
+        // A short partition tail can outlive the executor in the result table.
+        if values.len() < self.batch_size {
+            sequences.shrink_to_fit();
+            right_sequences.shrink_to_fit();
+            values.shrink_to_fit();
+        }
         let columns: Vec<ArrayRef> = vec![
-            Arc::new(UInt64Array::from_iter(rows.sequences)),
-            Arc::new(UInt64Array::from_iter(rows.right_sequences)),
-            Arc::new(Float64Array::from_iter(rows.values)),
+            Arc::new(sequences),
+            Arc::new(right_sequences),
+            Arc::new(values),
         ];
         RecordBatch::try_new(Arc::clone(&self.schema), columns)
             .map(Some)
