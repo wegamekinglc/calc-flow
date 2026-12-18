@@ -240,11 +240,59 @@ impl OrderedAsof {
 type Winners<'a> = HashMap<&'a str, (Option<u64>, Option<f64>), RandomState>;
 
 impl Probe {
-    fn fill<'a>(&'a self, stamp: i64, winners: &mut Winners<'a>) {
+    fn complete_non_null_group(
+        &self,
+        first: usize,
+        stamp: i64,
+        width: usize,
+    ) -> Option<(&Prices, std::ops::Range<usize>)> {
+        let block = self.right.get(first)?;
+        if block.keys.null_count() != 0 || block.values.null_count() != 0 {
+            return None;
+        }
+        let times = block.times.values();
+        let start = times.partition_point(|&t| t < stamp);
+        let end = start + width;
+        if times.get(end - 1) != Some(&stamp)
+            || times.get(end) == Some(&stamp)
+            || (end == times.len()
+                && self
+                    .right
+                    .get(first + 1)
+                    .is_some_and(|next| next.times.value(0) == stamp))
+        {
+            return None;
+        }
+        Some((block, start..end))
+    }
+
+    // A complete timestamp group with identical strictly increasing keys
+    // has exactly one right winner per row. Borrow its values during append.
+    fn aligned_prices(
+        &self,
+        first: usize,
+        stamp: i64,
+        left: &StringArray,
+        rows: std::ops::Range<usize>,
+        stop: Option<&CancellationToken>,
+    ) -> Option<&[f64]> {
+        let (block, right) = self.complete_non_null_group(first, stamp, rows.len())?;
+        let mut previous = None;
+        for (i, j) in rows.zip(right.clone()) {
+            if i.is_multiple_of(256) && stop.is_some_and(CancellationToken::is_cancelled) {
+                return None;
+            }
+            let key = block.keys.value(j);
+            if left.value(i) != key || previous.is_some_and(|prior| prior >= key) {
+                return None;
+            }
+            previous = Some(key);
+        }
+        Some(&block.values.values()[right])
+    }
+
+    fn fill<'a>(&'a self, first: usize, stamp: i64, winners: &mut Winners<'a>) {
         winners.clear();
-        let first = self
-            .right
-            .partition_point(|b| b.times.value(b.times.len() - 1) < stamp);
         for block in &self.right[first..] {
             if block.times.value(0) > stamp {
                 break;
@@ -288,24 +336,42 @@ impl Probe {
             .downcast_ref::<TimestampMicrosecondArray>()
             .expect("validated time");
         let mut winners = Winners::with_hasher(RandomState::new());
-        let mut last = None;
         let mut prices = Float64Array::builder(left.num_rows());
-        for i in 0..left.num_rows() {
-            if i.is_multiple_of(256) && stop.is_some_and(CancellationToken::is_cancelled) {
+        let check = || {
+            if stop.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution(
                     "ordered ASOF probe cancelled".into(),
                 ));
             }
-            let stamp = times.value(i);
-            if last != Some(stamp) {
-                self.fill(stamp, &mut winners);
-                last = Some(stamp);
-            }
-            if keys.is_null(i) {
-                prices.append_null();
+            Ok(())
+        };
+        let mut row = 0;
+        for group in times.values().chunk_by(|a, b| a == b) {
+            let stamp = group[0];
+            let first = self
+                .right
+                .partition_point(|b| b.times.value(b.times.len() - 1) < stamp);
+            let rows = row..row + group.len();
+            if keys.null_count() == 0
+                && let Some(values) = self.aligned_prices(first, stamp, keys, rows.clone(), stop)
+            {
+                prices.append_slice(values);
             } else {
-                prices.append_option(winners.get(keys.value(i)).and_then(|winner| winner.1));
+                check()?;
+                self.fill(first, stamp, &mut winners);
+                for i in rows {
+                    if i.is_multiple_of(256) {
+                        check()?;
+                    }
+                    if keys.is_null(i) {
+                        prices.append_null();
+                    } else {
+                        prices
+                            .append_option(winners.get(keys.value(i)).and_then(|winner| winner.1));
+                    }
+                }
             }
+            row += group.len();
         }
         let output = RecordBatch::try_new(
             schema,
@@ -318,4 +384,47 @@ impl Probe {
         elapsed.done();
         Ok(output)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_memory_avoids_winner_map_for_aligned_unique_keys() {
+    use super::tests::batch;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+
+    let keys = (0..2048).map(|i| format!("key-{i:04}")).collect::<Vec<_>>();
+    let rows = keys
+        .iter()
+        .map(|key| (10, 1, key.as_str(), Some(2.0)))
+        .collect::<Vec<_>>();
+    let data = batch(&rows);
+    let mut input = NativeInput::new(&data).unwrap();
+    let block = super::tests::combined(&data);
+    input.batches = Arc::from([block.clone()]);
+    let spec = AsofSpec {
+        left: input.clone(),
+        right: input,
+        left_time: 0,
+        right_time: 0,
+        left_key: 2,
+        right_key: 2,
+        left_output: 1,
+        right_sequence: 1,
+        right_output: 3,
+    };
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+        spec.left.schema.field(1).clone(),
+        spec.right.schema.field(3).clone(),
+    ]));
+    let probe = OrderedAsof::try_new(spec, 1, TILE_ROWS, &CancellationToken::new())
+        .unwrap()
+        .probe;
+    let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
+    let cost = allocation_counter::measure(|| {
+        let result = probe
+            .run(&block, Arc::clone(&schema), &metrics, None)
+            .unwrap();
+        assert_eq!(result.column(1), block.column(3));
+    });
+    assert!(cost.bytes_max < 32 * 1024, "{cost:?}");
 }
