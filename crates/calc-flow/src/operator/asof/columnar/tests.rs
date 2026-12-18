@@ -26,7 +26,7 @@ fn input_schema() -> SchemaRef {
     ]))
 }
 
-fn spec(tolerance: u64, rows: u64, bytes: u64) -> StreamAsofJoinSpec {
+pub(super) fn spec(tolerance: u64, rows: u64, bytes: u64) -> StreamAsofJoinSpec {
     let side = |prefix: &str| {
         AsofJoinSide::new(
             vec!["key".into()],
@@ -45,7 +45,7 @@ fn spec(tolerance: u64, rows: u64, bytes: u64) -> StreamAsofJoinSpec {
     .unwrap()
 }
 
-fn record(rows: &[(i64, i64, i64, Option<&str>)]) -> RecordBatch {
+pub(super) fn record(rows: &[(i64, i64, i64, Option<&str>)]) -> RecordBatch {
     RecordBatch::try_new(
         input_schema(),
         vec![
@@ -63,7 +63,7 @@ fn record(rows: &[(i64, i64, i64, Option<&str>)]) -> RecordBatch {
     .unwrap()
 }
 
-fn state(declaration: &StreamAsofJoinSpec, pool: &Arc<dyn MemoryPool>) -> ColumnarState {
+pub(super) fn state(declaration: &StreamAsofJoinSpec, pool: &Arc<dyn MemoryPool>) -> ColumnarState {
     ColumnarState::new(
         "asof-columnar-test",
         declaration,
@@ -81,7 +81,7 @@ fn select(state: &ColumnarState, frontier: Option<i64>, ended: bool, limit: usiz
     state.select_prefix(state.finalizable_len(frontier, ended, limit))
 }
 
-fn admit(state: &mut ColumnarState, side: usize, input: &RecordBatch) -> Result<()> {
+pub(super) fn admit(state: &mut ColumnarState, side: usize, input: &RecordBatch) -> Result<()> {
     state.admit(
         PreparedRecord::Input(input),
         ValidatedInput {
@@ -1028,7 +1028,7 @@ fn test_fresh_compacted_run_builds_its_dense_locators_in_one_allocation() {
     let (&id, run) = state.left_runs.first_key_value().unwrap();
     let mut locators = Vec::new();
     let allocations = allocation_counter::measure(|| {
-        locators = super::run::Run::fresh_locators(id, run.rows());
+        locators = super::run::Run::fresh_locators(id, run.rows()).collect();
     });
     assert_eq!(locators.len(), rows.len());
     assert!(
@@ -1727,6 +1727,53 @@ fn expired_payload_prefix_keeps_identities_without_copying_locators() {
 }
 
 #[test]
+fn signed_identity_only_rows_restore_after_cold_and_cached_eviction() {
+    use super::run::SequenceColumn;
+
+    let declaration = spec(0, 256, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let input = record(&[(1, 2, -1, None), (1, 2, i64::MIN, None)]);
+    for cached in [false, true] {
+        let mut source = state(&declaration, &pool);
+        admit(&mut source, 1, &input).unwrap();
+        if cached {
+            source.capture(1 << 20).unwrap();
+        }
+        let retired = source.evict(super::Progress {
+            left_watermark: Some(3),
+            ..super::Progress::default()
+        });
+        assert_eq!((retired.payloads, retired.identities), (2, 0));
+        let snapshot = source.capture(1 << 20).unwrap();
+        assert_eq!(snapshot, source.capture(1 << 20).unwrap());
+        let run = source.right_runs.first_key_value().unwrap().1;
+        if cached {
+            assert!(matches!(run.sequences(), SequenceColumn::Binary(_)));
+        } else {
+            assert!(matches!(run.sequences(), SequenceColumn::Int64(_, None)));
+        }
+        let mut restored = ColumnarState::restore(
+            "asof-columnar-test",
+            &declaration,
+            &[input_schema(), input_schema()],
+            &pool,
+            &snapshot,
+        )
+        .unwrap();
+        for state in [&mut source, &mut restored] {
+            assert!(matches!(
+                admit(state, 1, &input),
+                Err(crate::CalcFlowError::OperatorReason {
+                    reason_code: StreamingFailureReason::AsofDuplicateIdentity,
+                    ..
+                })
+            ));
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
 fn fully_expired_right_runs_retire_without_copying_locator_columns() {
     let declaration = spec(5, 8_192, 8 << 20);
     for cleared_identities in [false, true] {
@@ -2373,6 +2420,75 @@ fn test_duplicate_left_commit_rejects_stale_selection_without_retiring_state() {
     ));
     assert_eq!(state.persistent_bytes(), bytes);
     assert_eq!(state.right_payload_rows(), 1);
+}
+
+#[test]
+fn signed_sequences_compare_without_allocating_canonical_rows_at_admission() {
+    use super::run::SequenceColumn;
+    let input = record(
+        &(0..4096)
+            .map(|i| (1, 1, i - 2048, None))
+            .collect::<Vec<_>>(),
+    );
+    let names = ["sequence".to_owned()];
+    let mut saved = None;
+    let allocation = allocation_counter::measure(|| {
+        let column = SequenceColumn::from_names(&input, &names).unwrap();
+        assert!(column.compare(2047, &column, 2048).is_lt());
+        saved = Some(column);
+    });
+    assert!(allocation.bytes_max < 2048, "{allocation:?}");
+    assert_eq!(saved.unwrap().array().len(), input.num_rows());
+}
+
+#[test]
+fn signed_sequences_encode_slices_without_temporary_row_offsets() {
+    use super::run::SequenceColumn;
+    use datafusion::arrow::{
+        array::ArrayRef,
+        row::{RowConverter, SortField},
+    };
+
+    let extrema = [i64::MIN, -256, -1, 0, 1, 256, i64::MAX];
+    let mut values = vec![42];
+    values.extend(extrema.iter().copied().cycle().take(4096));
+    let data = Arc::new(Int64Array::from(values).slice(1, 4096)) as ArrayRef;
+    let record = RecordBatch::try_from_iter([("seq", data.clone())]).unwrap();
+    let names = ["seq".to_owned()];
+    let encoded = SequenceColumn::from_names(&record, &names).unwrap();
+    let binary = RowConverter::new(vec![SortField::new(DataType::Int64)])
+        .unwrap()
+        .convert_columns(&[data])
+        .unwrap()
+        .try_into_binary()
+        .unwrap();
+    let restored = SequenceColumn::from_array(&(Arc::new(binary.clone()) as ArrayRef)).unwrap();
+    for (left, a) in extrema.iter().enumerate() {
+        for (right, b) in extrema.iter().enumerate() {
+            assert_eq!(encoded.compare(left, &encoded, right), a.cmp(b));
+            assert_eq!(encoded.compare(left, &restored, right), a.cmp(b));
+            assert_eq!(restored.compare(left, &encoded, right), a.cmp(b));
+        }
+    }
+    assert_eq!(encoded.memory_size(), restored.memory_size());
+    let mut captured = None;
+    let allocation = allocation_counter::measure(|| {
+        captured = Some(encoded.array());
+    });
+    let first = captured.unwrap().to_data();
+    assert_eq!(first, binary.to_data());
+    let second = encoded.array().to_data();
+    assert!(
+        first
+            .buffers()
+            .iter()
+            .zip(second.buffers())
+            .all(|(a, b)| a.ptr_eq(b))
+    );
+    // Build the final bytes and i32 offsets directly. No intermediate
+    // usize offsets, row lengths or extra encoded copy should be needed.
+    let limit = binary.get_array_memory_size() as u64 + 2048;
+    assert!(allocation.bytes_total <= limit, "{allocation:?}");
 }
 
 #[test]

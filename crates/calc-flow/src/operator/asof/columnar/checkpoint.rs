@@ -6,6 +6,7 @@ use crate::operator::keyed::{GroupId, MORSEL_ROWS};
 use crate::{Result, StateSegment};
 use datafusion::arrow::{
     array::{Array, BooleanArray, Int64Array, UInt32Array},
+    buffer::BooleanBuffer,
     datatypes::{Schema, SchemaRef},
     record_batch::RecordBatch,
 };
@@ -55,10 +56,9 @@ impl ColumnarState {
             return Ok(BTreeMap::new());
         }
         let mut segments = BTreeMap::new();
-        let mut scratch = Vec::new();
         if !self.keys.is_empty() {
             let record = self.key_record()?;
-            let bytes = codec::encode_batch(&record, limit, &mut scratch)?;
+            let bytes = codec::encode_batch(&record, limit)?;
             segments.insert(KEYS_ID.into(), StateSegment::new(bytes));
         }
         let mut descriptors = Vec::new();
@@ -67,11 +67,11 @@ impl ColumnarState {
                 let large_sequence = matches!(run.sequences(), SequenceColumn::LargeBinary(_));
                 let identity = identity_record(run, large_sequence)?;
                 let identity_id = identity_id(side, run_id);
-                let bytes = codec::encode_batch(&identity, limit, &mut scratch)?;
+                let bytes = codec::encode_batch(&identity, limit)?;
                 segments.insert(identity_id, StateSegment::new(bytes));
                 let (payload_charge, identity_charge) = run.charges();
                 if let Some(payload) = run.payload_record() {
-                    let bytes = codec::encode_batch(payload, limit, &mut scratch)?;
+                    let bytes = codec::encode_batch(payload, limit)?;
                     segments.insert(payload_id(side, run_id), StateSegment::new(bytes));
                 }
                 descriptors.push(RunDescriptor {
@@ -357,12 +357,16 @@ fn identity_record(run: &Run, large_sequence: bool) -> Result<RecordBatch> {
         .iter()
         .map(|group| u32::try_from(group.index()).expect("GroupId is backed by u32"))
         .collect::<Vec<_>>();
+    let live = |flags: &[bool]| {
+        let bits = BooleanBuffer::collect_bool(flags.len(), |index| flags[index]);
+        Arc::new(BooleanArray::new(bits, None))
+    };
     let columns = vec![
         Arc::new(UInt32Array::from(groups)) as _,
-        Arc::new(Int64Array::from(run.times().to_vec())) as _,
+        Arc::new(Int64Array::new(run.times.clone(), None)) as _,
         run.sequences().array(),
-        Arc::new(BooleanArray::from(run.payload_liveness().to_vec())) as _,
-        Arc::new(BooleanArray::from(run.identity_liveness().to_vec())) as _,
+        live(run.payload_liveness()),
+        live(run.identity_liveness()),
     ];
     RecordBatch::try_new(identity_schema(large_sequence), columns)
         .map_err(|error| super::super::arrow_error(&error))
@@ -413,5 +417,40 @@ fn verify_checksum(segment: &StateSegment) -> Result<()> {
 fn mismatch(message: &str) -> crate::CalcFlowError {
     crate::CalcFlowError::CheckpointMismatch {
         message: format!("ASOF columnar snapshot: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{admit, record, spec, state};
+    use super::{Int64Array, identity_record};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use std::sync::Arc;
+
+    #[test]
+    fn identity_capture_borrows_times_and_packs_live_flags_in_place() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let mut state = state(&spec(0, 16_384, 16 << 20), &pool);
+        let rows = (0..16_381).map(|i| (1, i, i, None)).collect::<Vec<_>>();
+        admit(&mut state, 1, &record(&rows)).unwrap();
+        let run = state.right_runs.first_key_value().unwrap().1;
+        // Isolate the framing columns from any first sequence encoding.
+        let _sequence = run.sequences().array();
+        let mut identity = None;
+        let allocation = allocation_counter::measure(|| {
+            identity = Some(identity_record(run, false).unwrap());
+        });
+        let identity = identity.unwrap();
+        let times = identity
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(times.values().as_ptr(), run.times().as_ptr());
+        let expected = rows.len() * size_of::<u32>() + 2 * rows.len().div_ceil(8);
+        assert!(
+            allocation.bytes_total < (expected + 8192) as u64,
+            "{allocation:?}"
+        );
     }
 }

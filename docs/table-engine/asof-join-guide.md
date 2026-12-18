@@ -251,12 +251,15 @@ watermark**. Equality remains on-time. `late_policy="error"` fails admission;
 allowed-lateness setting. Program compile-time lateness options belong to
 rolling/cross-section stages and do not override the ASOF declaration.
 
-Admission validates schema/type/nulls, then lateness, on-time duplicate
-identities, and resource limits before committing a complete batch. A historical
-identity already below its own watermark follows the late policy; duplicate
-detection does not retain an unbounded lifetime seen-set. Sources and the
-runtime may reject invalid schemas or progress before ASOF sees them, using
-their existing structured error category.
+Admission validates schema/type/nulls and lateness. Each input message can
+have at most 4,294,967,295 accepted rows across its Arrow record batches
+because a checkpoint represents the message as one run. Larger accepted
+counts fail with `AsofInvalidInput` before assembly. ASOF then checks on-time
+duplicate identities and resource limits before committing the batch.
+A historical identity already below its own watermark follows the late policy.
+Duplicate detection does not retain an unbounded lifetime seen-set.
+Sources and the runtime may reject invalid schemas or progress before ASOF
+sees them, using their existing structured error category.
 
 ## Bounded state and workspace
 
@@ -299,10 +302,18 @@ order. Pending left locators merge in canonical `(time, key, sequence)` order,
 using typed key ranks rather than group birth order. Out-of-order admission
 merges locator columns without rewriting the Arrow payloads. The same run and
 locator identities are used by duplicate validation, selection, checkpoint
-capture, and restore. Runs with a single non-null `UInt64` sequence column
-compare values directly when both hold typed sequence buffers. Checkpoint
-capture and runs retaining identities after their last live payload use the
-canonical binary sequence encoding.
+capture, and restore. Runs with a single non-null `Int64` or `UInt64`
+sequence column that fits the binary representation compare their typed
+values directly. Checkpoints use canonical binary sequence encoding.
+When the final payload retires with live identities, a signed sequence
+keeps the cached encoding if present. Otherwise it retains only its compact
+integer values and encodes them temporarily during subsequent captures.
+Unsigned sequences retain the canonical encoding after payload retirement.
+Composite and oversized sequences continue through Arrow's row converter.
+Checkpoint capture shares the run's immutable timestamp buffer and packs
+the two live masks directly into bitmaps. For each Arrow IPC segment the
+encoder checks the combined buffer length against the workspace limit
+before copying the stream into an exact-capacity byte vector.
 
 For each finalizable left row, selection chooses the greatest right
 `(time, sequence)` within the inclusive tolerance from that key's ordered

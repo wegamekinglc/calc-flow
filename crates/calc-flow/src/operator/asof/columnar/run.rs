@@ -8,8 +8,8 @@ use crate::operator::keyed::GroupId;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, BinaryArray, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
-        StringArray, UInt64Array,
+        Array, ArrayRef, BinaryArray, Int64Array, LargeBinaryArray, LargeBinaryBuilder,
+        LargeStringArray, StringArray, UInt64Array,
     },
     buffer::{Buffer, OffsetBuffer, ScalarBuffer},
     datatypes::{DataType, Field, Schema, SchemaRef},
@@ -30,6 +30,8 @@ pub(in crate::operator::asof) struct RowLocator {
 
 #[derive(Clone)]
 pub(super) enum SequenceColumn {
+    // Only cache an encoding while the payload owns the typed buffer.
+    Int64(ScalarBuffer<i64>, Option<OnceLock<Arc<BinaryArray>>>),
     UInt64(ScalarBuffer<u64>, OnceLock<Arc<BinaryArray>>),
     Binary(BinaryArray),
     LargeBinary(LargeBinaryArray),
@@ -47,10 +49,10 @@ pub(super) fn sequence_tuple_copy_count(extents: impl IntoIterator<Item = usize>
     sequence_copy_count(extents.into_iter().fold(0, usize::saturating_add))
 }
 
-const UINT64_ROW_BYTES: usize = 1 + size_of::<u64>();
+const INTEGER_ROW_BYTES: usize = 1 + size_of::<u64>();
 
-fn uint64_row(value: u64) -> [u8; UINT64_ROW_BYTES] {
-    let mut row = [1; UINT64_ROW_BYTES];
+fn integer_row(value: u64) -> [u8; INTEGER_ROW_BYTES] {
+    let mut row = [1; INTEGER_ROW_BYTES];
     row[1..].copy_from_slice(&value.to_be_bytes());
     row
 }
@@ -60,16 +62,34 @@ thread_local! {
     pub(super) static ENCODED_UINT64_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Arrow's ascending signed rows flip the sign bit before big-endian encoding.
+fn signed_key(value: i64) -> u64 {
+    value.cast_unsigned() ^ (1 << 63)
+}
+
+fn int64_binary(values: &[i64]) -> BinaryArray {
+    // Match RowConverter's exact offset capacity.
+    let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(INTEGER_ROW_BYTES, values.len()));
+    integer_binary(offsets, values.iter().copied().map(signed_key))
+}
+
 fn uint64_binary(values: &[u64]) -> BinaryArray {
     #[cfg(test)]
     ENCODED_UINT64_ROWS.set(ENCODED_UINT64_ROWS.get() + values.len());
-    let offsets = OffsetBuffer::from_repeated_length(UINT64_ROW_BYTES, values.len());
-    let rows = values.iter().copied().map(uint64_row).collect::<Vec<_>>();
+    let offsets = OffsetBuffer::from_repeated_length(INTEGER_ROW_BYTES, values.len());
+    integer_binary(offsets, values.iter().copied())
+}
+
+fn integer_binary(
+    offsets: OffsetBuffer<i32>,
+    values: impl ExactSizeIterator<Item = u64>,
+) -> BinaryArray {
+    let rows = values.map(integer_row).collect::<Vec<_>>();
     BinaryArray::new(offsets, Buffer::from_vec(rows.into_flattened()), None)
 }
 
-fn uint64_binary_bytes(rows: usize) -> usize {
-    rows * UINT64_ROW_BYTES + (rows + 1) * size_of::<i32>()
+fn integer_binary_bytes(rows: usize) -> usize {
+    rows * INTEGER_ROW_BYTES + (rows + 1) * size_of::<i32>()
 }
 
 impl SequenceColumn {
@@ -87,18 +107,23 @@ impl SequenceColumn {
         Self::from_columns(&columns)
     }
 
-    fn single_uint64(columns: &[ArrayRef]) -> Option<Self> {
+    fn single_integer(columns: &[ArrayRef]) -> Option<Self> {
         let [column] = columns else { return None };
-        let values = column.as_any().downcast_ref::<UInt64Array>()?;
         // Keep the same Binary/LargeBinary threshold as RowConverter's Rows::size().
         let max_rows = (i32::MAX as usize - size_of::<Rows>() - size_of::<usize>())
-            / (UINT64_ROW_BYTES + size_of::<usize>());
-        (values.null_count() == 0 && values.len() <= max_rows)
-            .then(|| Self::UInt64(values.values().clone(), OnceLock::new()))
+            / (INTEGER_ROW_BYTES + size_of::<usize>());
+        if column.null_count() != 0 || column.len() > max_rows {
+            return None;
+        }
+        if let Some(values) = column.as_any().downcast_ref::<UInt64Array>() {
+            return Some(Self::UInt64(values.values().clone(), OnceLock::new()));
+        }
+        let signed = column.as_any().downcast_ref::<Int64Array>()?;
+        Some(Self::Int64(signed.values().clone(), Some(OnceLock::new())))
     }
 
     fn from_columns(columns: &[ArrayRef]) -> Result<Self> {
-        if let Some(values) = Self::single_uint64(columns) {
+        if let Some(values) = Self::single_integer(columns) {
             return Ok(values);
         }
         let fields = columns
@@ -125,13 +150,17 @@ impl SequenceColumn {
 
     fn with_bytes<T>(&self, row: usize, use_value: impl FnOnce(&[u8]) -> T) -> T {
         match self {
-            Self::UInt64(values, _) => use_value(&uint64_row(values[row])),
+            Self::Int64(values, _) => use_value(&integer_row(signed_key(values[row]))),
+            Self::UInt64(values, _) => use_value(&integer_row(values[row])),
             Self::Binary(values) => use_value(values.value(row)),
             Self::LargeBinary(values) => use_value(values.value(row)),
         }
     }
 
     pub(super) fn compare(&self, row: usize, other: &Self, other_row: usize) -> Ordering {
+        if let (Self::Int64(left, _), Self::Int64(right, _)) = (self, other) {
+            return left[row].cmp(&right[other_row]);
+        }
         if let (Self::UInt64(left, _), Self::UInt64(right, _)) = (self, other) {
             return left[row].cmp(&right[other_row]);
         }
@@ -142,22 +171,39 @@ impl SequenceColumn {
 
     fn logical_charge(&self) -> usize {
         match self {
-            Self::UInt64(values, _) => 128 + uint64_binary_bytes(values.len()),
+            Self::Int64(values, _) => 128 + integer_binary_bytes(values.len()),
+            Self::UInt64(values, _) => 128 + integer_binary_bytes(values.len()),
             _ => logical_array_charge(&self.array()),
         }
     }
 
     fn detach_from_payload(&mut self) {
-        if let Self::UInt64(values, encoded) = self {
-            let binary = encoded
+        let binary = match self {
+            Self::Int64(values, cache) => {
+                // A cold eviction needs only the existing sequence buffer.
+                // Retain one representation even after a later checkpoint.
+                let Some(encoded) = cache.take().and_then(OnceLock::into_inner) else {
+                    if values.inner().capacity() > values.inner().len() {
+                        *values = values.to_vec().into();
+                    }
+                    return;
+                };
+                Arc::unwrap_or_clone(encoded)
+            }
+            Self::UInt64(values, encoded) => encoded
                 .take()
-                .map_or_else(|| uint64_binary(values), Arc::unwrap_or_clone);
-            *self = Self::Binary(binary);
-        }
+                .map_or_else(|| uint64_binary(values), Arc::unwrap_or_clone),
+            Self::Binary(_) | Self::LargeBinary(_) => return,
+        };
+        *self = Self::Binary(binary);
     }
 
     pub(super) fn array(&self) -> ArrayRef {
         match self {
+            Self::Int64(values, None) => Arc::new(int64_binary(values)),
+            Self::Int64(values, Some(encoded)) => encoded
+                .get_or_init(|| Arc::new(int64_binary(values)))
+                .clone(),
             Self::UInt64(values, encoded) => encoded
                 .get_or_init(|| Arc::new(uint64_binary(values)))
                 .clone(),
@@ -189,7 +235,10 @@ impl SequenceColumn {
 
     pub(super) fn memory_size(&self) -> usize {
         match self {
-            Self::UInt64(values, _) => size_of::<BinaryArray>() + uint64_binary_bytes(values.len()),
+            Self::Int64(values, _) => size_of::<BinaryArray>() + integer_binary_bytes(values.len()),
+            Self::UInt64(values, _) => {
+                size_of::<BinaryArray>() + integer_binary_bytes(values.len())
+            }
             Self::Binary(values) => values.get_array_memory_size(),
             Self::LargeBinary(values) => values.get_array_memory_size(),
         }
@@ -530,8 +579,11 @@ impl Run {
         }
     }
 
-    pub(super) fn fresh_locators(run: u64, rows: usize) -> Vec<RowLocator> {
-        (0..rows).map(|row| Self::locator(run, row)).collect()
+    pub(super) fn fresh_locators(
+        run: u64,
+        rows: usize,
+    ) -> impl ExactSizeIterator<Item = RowLocator> + Clone {
+        (0..rows).map(move |row| Self::locator(run, row))
     }
 
     pub(super) fn time(&self, locator: RowLocator) -> i64 {
