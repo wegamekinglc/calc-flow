@@ -82,6 +82,42 @@ two rounds of ten alternating pairs and one warmup pair per round, with
 Allow 4–10 minutes for the release build separately, and 600 seconds
 total for the comparison. Do not add samples or pool previous results.
 
+## Typed signed sequences
+
+The [direct encoding candidate](signed.jsonl.gz) at
+`877539fd841a034805808e8b363e5a1214a4159d` confirmed a hot-key
+regression. Completion rose by 14.22% and 15.01% in the two rounds.
+Do not merge it. A separate [fault diagnostic](faults.jsonl) measured
+the same hot-key case on CPU 20 via Linux /proc process statistics.
+It used one 48-call warmup block and one 48-call observed block per
+version, with no timing interpretation. The comparison took about a
+second of a 30-second budget. Minor faults per call rose from 737 to
+1,081, with no major faults. This suggests extra page churn but cannot
+attribute the timing difference to a single cause.
+
+Test a different storage strategy. Preserve the signed values already
+owned by the compacted input, compare them directly, and materialize
+canonical bytes for checkpointing and identity-only retention. Reuse the
+run timestamp buffer at capture and pack liveness bits without copying
+the two boolean columns. Rebuild
+both arms and check the typed values against old binary checkpoints.
+
+In addition to the same uniform and hot-key admissions, measure the
+new first-capture work explicitly. A third hot-key workload captures
+a synchronous checkpoint immediately after right admission. Time that
+operation separately and include it in first output and completion.
+Check segment lengths across all calls and both arms. In the untimed
+allocation process also restore before continuing and validate every
+output row. Do not pool the three cases or earlier candidates.
+
+Compare e938a392 to the next implementation on this branch. Record the
+exact commits and digests before starting. Retain CPU 20, release builds,
+the existing separate allocator process, 48 calls per observation,
+one warmup pair and ten alternating pairs per round for two rounds.
+Apply the same gates to every timing including checkpoint time. Budget
+600 seconds including all setups, verification, warmups and cleanup.
+Estimate 4–10 minutes per build separately. Do not extend the experiment.
+
 ## Replay
 
 From the repository root with Python 3.13 and the required Rust dependencies

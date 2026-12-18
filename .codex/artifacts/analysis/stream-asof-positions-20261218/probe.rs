@@ -2,7 +2,9 @@
 fn positions(observe: impl Fn(&mut dyn FnMut()) -> (u64, u64)) {
     const PENDING: usize = 4096;
     const RETAINED: usize = 65_536;
-    let skew = std::env::var("ASOF_POSITIONS").unwrap() == "skew";
+    let case = std::env::var("ASOF_POSITIONS").unwrap();
+    let capture = case == "capture";
+    let skew = case == "skew" || capture;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -19,6 +21,8 @@ fn positions(observe: impl Fn(&mut dyn FnMut()) -> (u64, u64)) {
         let mut total = 0;
         let mut admission = 0;
         let mut first = 0.0;
+        let mut checkpoint = 0;
+        let mut snapshot_bytes = 0;
         let mut peak = 0;
         let mut allocated = 0;
         for _ in 0..calls.max(1) {
@@ -38,6 +42,24 @@ fn positions(observe: impl Fn(&mut dyn FnMut()) -> (u64, u64)) {
                 push();
             }
             admission += collector.started.elapsed().as_nanos();
+            if capture {
+                let started = Instant::now();
+                let snapshot = op.checkpoint(Epoch::INITIAL).unwrap();
+                checkpoint += started.elapsed().as_nanos();
+                let bytes = snapshot
+                    .segments
+                    .values()
+                    .map(|s| s.bytes().len())
+                    .sum::<usize>();
+                assert!(bytes > 0);
+                assert!(snapshot_bytes == 0 || snapshot_bytes == bytes);
+                snapshot_bytes = bytes;
+                if calls == 0 {
+                    op = operator();
+                    op.restore(&snapshot).unwrap();
+                    assert_eq!(op.status().retained_right_rows, RETAINED as u64);
+                }
+            }
             rt.block_on(op.process_data("left", left.clone(), &cx, &mut edges))
                 .unwrap();
             assert!(edges.drain("output").is_empty());
@@ -70,7 +92,7 @@ fn positions(observe: impl Fn(&mut dyn FnMut()) -> (u64, u64)) {
                 Some(EventTime::from_micros(FRONTIER - 1))
             );
         }
-        println!("{admission} {first} {total} {peak} {allocated}");
+        println!("{admission} {first} {total} {peak} {allocated} {checkpoint} {snapshot_bytes}");
         io::stdout().flush().unwrap();
     }
 }

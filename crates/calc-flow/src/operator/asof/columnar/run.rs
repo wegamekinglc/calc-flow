@@ -30,6 +30,7 @@ pub(in crate::operator::asof) struct RowLocator {
 
 #[derive(Clone)]
 pub(super) enum SequenceColumn {
+    Int64(ScalarBuffer<i64>, OnceLock<Arc<BinaryArray>>),
     UInt64(ScalarBuffer<u64>, OnceLock<Arc<BinaryArray>>),
     Binary(BinaryArray),
     LargeBinary(LargeBinaryArray),
@@ -60,6 +61,17 @@ thread_local! {
     pub(super) static ENCODED_UINT64_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Arrow's ascending signed rows flip the sign bit before big-endian encoding.
+fn signed_key(value: i64) -> u64 {
+    value.cast_unsigned() ^ (1 << 63)
+}
+
+fn int64_binary(values: &[i64]) -> BinaryArray {
+    // Match RowConverter's exact offset capacity.
+    let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(INTEGER_ROW_BYTES, values.len()));
+    integer_binary(offsets, values.iter().copied().map(signed_key))
+}
+
 fn uint64_binary(values: &[u64]) -> BinaryArray {
     #[cfg(test)]
     ENCODED_UINT64_ROWS.set(ENCODED_UINT64_ROWS.get() + values.len());
@@ -75,7 +87,7 @@ fn integer_binary(
     BinaryArray::new(offsets, Buffer::from_vec(rows.into_flattened()), None)
 }
 
-fn uint64_binary_bytes(rows: usize) -> usize {
+fn integer_binary_bytes(rows: usize) -> usize {
     rows * INTEGER_ROW_BYTES + (rows + 1) * size_of::<i32>()
 }
 
@@ -105,18 +117,8 @@ impl SequenceColumn {
         if let Some(values) = column.as_any().downcast_ref::<UInt64Array>() {
             return Some(Self::UInt64(values.values().clone(), OnceLock::new()));
         }
-        // Arrow's ascending signed rows flip the sign bit before big-endian
-        // encoding. Write the final bytes and offsets directly at admission.
         let signed = column.as_any().downcast_ref::<Int64Array>()?;
-        let ordered = signed
-            .values()
-            .iter()
-            .map(|value| value.cast_unsigned() ^ (1 << 63));
-        // Match RowConverter's exact offset capacity. The repeated-length
-        // constructor rounds the charge up to the next 64-byte boundary.
-        let offsets =
-            OffsetBuffer::from_lengths(std::iter::repeat_n(INTEGER_ROW_BYTES, signed.len()));
-        Some(Self::Binary(integer_binary(offsets, ordered)))
+        Some(Self::Int64(signed.values().clone(), OnceLock::new()))
     }
 
     fn from_columns(columns: &[ArrayRef]) -> Result<Self> {
@@ -147,6 +149,7 @@ impl SequenceColumn {
 
     fn with_bytes<T>(&self, row: usize, use_value: impl FnOnce(&[u8]) -> T) -> T {
         match self {
+            Self::Int64(values, _) => use_value(&integer_row(signed_key(values[row]))),
             Self::UInt64(values, _) => use_value(&integer_row(values[row])),
             Self::Binary(values) => use_value(values.value(row)),
             Self::LargeBinary(values) => use_value(values.value(row)),
@@ -154,6 +157,9 @@ impl SequenceColumn {
     }
 
     pub(super) fn compare(&self, row: usize, other: &Self, other_row: usize) -> Ordering {
+        if let (Self::Int64(left, _), Self::Int64(right, _)) = (self, other) {
+            return left[row].cmp(&right[other_row]);
+        }
         if let (Self::UInt64(left, _), Self::UInt64(right, _)) = (self, other) {
             return left[row].cmp(&right[other_row]);
         }
@@ -164,22 +170,30 @@ impl SequenceColumn {
 
     fn logical_charge(&self) -> usize {
         match self {
-            Self::UInt64(values, _) => 128 + uint64_binary_bytes(values.len()),
+            Self::Int64(values, _) => 128 + integer_binary_bytes(values.len()),
+            Self::UInt64(values, _) => 128 + integer_binary_bytes(values.len()),
             _ => logical_array_charge(&self.array()),
         }
     }
 
     fn detach_from_payload(&mut self) {
-        if let Self::UInt64(values, encoded) = self {
-            let binary = encoded
+        let binary = match self {
+            Self::Int64(values, encoded) => encoded
                 .take()
-                .map_or_else(|| uint64_binary(values), Arc::unwrap_or_clone);
-            *self = Self::Binary(binary);
-        }
+                .map_or_else(|| int64_binary(values), Arc::unwrap_or_clone),
+            Self::UInt64(values, encoded) => encoded
+                .take()
+                .map_or_else(|| uint64_binary(values), Arc::unwrap_or_clone),
+            Self::Binary(_) | Self::LargeBinary(_) => return,
+        };
+        *self = Self::Binary(binary);
     }
 
     pub(super) fn array(&self) -> ArrayRef {
         match self {
+            Self::Int64(values, encoded) => encoded
+                .get_or_init(|| Arc::new(int64_binary(values)))
+                .clone(),
             Self::UInt64(values, encoded) => encoded
                 .get_or_init(|| Arc::new(uint64_binary(values)))
                 .clone(),
@@ -211,7 +225,10 @@ impl SequenceColumn {
 
     pub(super) fn memory_size(&self) -> usize {
         match self {
-            Self::UInt64(values, _) => size_of::<BinaryArray>() + uint64_binary_bytes(values.len()),
+            Self::Int64(values, _) => size_of::<BinaryArray>() + integer_binary_bytes(values.len()),
+            Self::UInt64(values, _) => {
+                size_of::<BinaryArray>() + integer_binary_bytes(values.len())
+            }
             Self::Binary(values) => values.get_array_memory_size(),
             Self::LargeBinary(values) => values.get_array_memory_size(),
         }

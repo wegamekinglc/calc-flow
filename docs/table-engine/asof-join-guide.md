@@ -302,13 +302,13 @@ order. Pending left locators merge in canonical `(time, key, sequence)` order,
 using typed key ranks rather than group birth order. Out-of-order admission
 merges locator columns without rewriting the Arrow payloads. The same run and
 locator identities are used by duplicate validation, selection, checkpoint
-capture, and restore. Runs with a single non-null `UInt64` sequence column
-compare values directly when both hold typed sequence buffers. Checkpoint
-capture and runs retaining identities after their last live payload use the
-canonical binary sequence encoding. For a single non-null `Int64` sequence that
-fits the binary representation, admission writes the canonical bytes and
-32-bit offsets directly. Composite and oversized sequences continue through
-Arrow's row converter.
+capture, and restore. Runs with a single non-null `Int64` or `UInt64`
+sequence column that fits the binary representation compare their typed
+values directly. The first checkpoint or retirement of the last payload
+with live identities materializes the canonical binary sequence encoding.
+Composite and oversized sequences continue through Arrow's row converter.
+Checkpoint capture shares the run's immutable timestamp buffer and packs
+the two live masks directly into bitmaps.
 
 For each finalizable left row, selection chooses the greatest right
 `(time, sequence)` within the inclusive tolerance from that key's ordered

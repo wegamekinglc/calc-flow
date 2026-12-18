@@ -17,7 +17,7 @@ from scripts.benchmark_suite.statistics import paired_round
 from scripts.toolkit import linear_percentile
 
 ARMS = ("base", "candidate")
-CASES = ("uniform", "skew")
+CASES = ("uniform", "skew", "capture")
 CALLS = 48
 TIMERS = ("admission", "first", "total")
 CPU = 20
@@ -67,17 +67,25 @@ def start(binary, case):
 
 
 def observe(worker, calls):
-    admission, first, total, peak, allocated = request(worker, calls).split()
+    admission, first, total, peak, allocated, checkpoint, size = request(
+        worker, calls
+    ).split()
     if not 0 < int(admission) <= float(first) * 1e9 <= int(total):
         raise ValueError("invalid timer")
+    if not 0 <= int(checkpoint) <= int(total) - int(admission):
+        raise ValueError("invalid checkpoint time")
     if not calls:
         if not 0 < int(peak) <= int(allocated):
             raise ValueError("invalid allocation")
-        return dict(peak=int(peak), allocated=int(allocated), kib=memory(worker))
+        return dict(
+            peak=int(peak), allocated=int(allocated), kib=memory(worker), size=int(size)
+        )
     return dict(
         admission=int(admission) / calls,
         first=float(first) * 1e9 / calls,
         total=int(total) / calls,
+        checkpoint=int(checkpoint) / calls,
+        size=int(size),
     )
 
 
@@ -101,6 +109,12 @@ def run_round(binaries, case, iteration):
             for i in range(SAMPLES)
         ]
         after = {arm: memory(worker) for arm, worker in workers.items()}
+    sizes = {
+        pair[arm]["size"] for pair in [allocations, warmup, *samples] for arm in ARMS
+    }
+    if len(sizes) != 1 or (sizes.pop() > 0) != (case == "capture"):
+        raise ValueError("unexpected snapshot length")
+    timers = (*TIMERS, "checkpoint") if case == "capture" else TIMERS
     return dict(
         warmup=warmup,
         allocations=allocations,
@@ -108,21 +122,21 @@ def run_round(binaries, case, iteration):
         after=after,
         intervals={
             timer: paired_round(*[[s[a][timer] for s in samples] for a in ARMS])
-            for timer in TIMERS
+            for timer in timers
         },
     )
 
 
 def summarize(rounds):
     result = {}
-    for timer in TIMERS:
+    for timer in rounds[0]["intervals"]:
         summary = {"verdict": _paired_verdict([r["intervals"][timer] for r in rounds])}
         for arm in ARMS:
             ns = [s[arm][timer] for r in rounds for s in r["samples"]]
             summary[arm] = dict(
                 p50_ms=median(ns) / 1e6,
                 p95_ms=linear_percentile(ns, 0.95) / 1e6,
-                rows_per_s=(65536 if timer == "admission" else 69632)
+                rows_per_s=(65536 if timer in ("admission", "checkpoint") else 69632)
                 * len(ns)
                 * 1e9
                 / sum(ns),

@@ -2376,6 +2376,25 @@ fn test_duplicate_left_commit_rejects_stale_selection_without_retiring_state() {
 }
 
 #[test]
+fn signed_sequences_compare_without_allocating_canonical_rows_at_admission() {
+    use super::run::SequenceColumn;
+    let input = record(
+        &(0..4096)
+            .map(|i| (1, 1, i - 2048, None))
+            .collect::<Vec<_>>(),
+    );
+    let names = ["sequence".to_owned()];
+    let mut saved = None;
+    let allocation = allocation_counter::measure(|| {
+        let column = SequenceColumn::from_names(&input, &names).unwrap();
+        assert!(column.compare(2047, &column, 2048).is_lt());
+        saved = Some(column);
+    });
+    assert!(allocation.bytes_max < 2048, "{allocation:?}");
+    assert_eq!(saved.unwrap().array().len(), input.num_rows());
+}
+
+#[test]
 fn signed_sequences_encode_slices_without_temporary_row_offsets() {
     use super::run::SequenceColumn;
     use datafusion::arrow::{
@@ -2389,11 +2408,7 @@ fn signed_sequences_encode_slices_without_temporary_row_offsets() {
     let data = Arc::new(Int64Array::from(values).slice(1, 4096)) as ArrayRef;
     let record = RecordBatch::try_from_iter([("seq", data.clone())]).unwrap();
     let names = ["seq".to_owned()];
-    let mut encoded = None;
-    let allocation = allocation_counter::measure(|| {
-        encoded = Some(SequenceColumn::from_names(&record, &names).unwrap());
-    });
-    let encoded = encoded.unwrap();
+    let encoded = SequenceColumn::from_names(&record, &names).unwrap();
     let binary = RowConverter::new(vec![SortField::new(DataType::Int64)])
         .unwrap()
         .convert_columns(&[data])
@@ -2409,7 +2424,11 @@ fn signed_sequences_encode_slices_without_temporary_row_offsets() {
         }
     }
     assert_eq!(encoded.memory_size(), restored.memory_size());
-    let first = encoded.array().to_data();
+    let mut captured = None;
+    let allocation = allocation_counter::measure(|| {
+        captured = Some(encoded.array());
+    });
+    let first = captured.unwrap().to_data();
     assert_eq!(first, binary.to_data());
     let second = encoded.array().to_data();
     assert!(
