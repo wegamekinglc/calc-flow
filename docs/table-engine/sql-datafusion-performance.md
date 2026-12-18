@@ -281,10 +281,18 @@ to streams or graphs with downstream nodes.
   microsecond timestamps and Utf8 keys. The projection is a left UInt64 column
   and a right Float64 column. Null keys never match. Null sequences win and
   equal sequences retain the first right row. A probe indexes only the
-  current timestamp. If the complete right timestamp group lies in one
-  batch and its strictly increasing keys match the left probe group in
-  order, the probe can copy prices directly without building the winner
-  map. This requires non-null key arrays and a non-null right price array.
+  current timestamp. The index keeps right row positions and reads the
+  winning prices from the input. A complete right timestamp group with
+  strictly increasing keys matching the left probe in order can bypass
+  the index. This requires non-null keys and non-null right prices.
+  When a whole output batch matches a contiguous range of complete groups
+  in one right batch, the output can share the immutable Arrow price buffer.
+  Sharing requires the reported right price buffer capacities to fit the
+  output price column rounded up to 64 bytes. Adjacent slices of the same
+  allocation count once. If some batches require copies, the result can
+  retain both the shared buffers and the copied batches. An external
+  Arrow owner may hold additional data
+  beyond the capacity reported through the Arrow interface.
   Groups above 4,096 rows, groups split across more than
   four probe pieces, and heavily fragmented large inputs fall back.
   This route is independent of the rolling switch. It does not handle
