@@ -8,7 +8,7 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{Array, Float64Array, StringArray, TimestampMicrosecondArray, UInt64Array},
-        datatypes::{DataType, SchemaRef},
+        datatypes::{ArrowNativeType, DataType, SchemaRef},
         record_batch::RecordBatch,
     },
     common::{DataFusionError, Result, runtime::SpawnedTask},
@@ -17,7 +17,7 @@ use datafusion::{
     },
 };
 use futures::{StreamExt, stream};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
 use super::{AsofSpec, NativeInput};
@@ -50,6 +50,30 @@ struct Probe {
     key: usize,
     output: usize,
     right: Vec<Prices>,
+    share_prices: bool,
+}
+
+// Do not keep a large price allocation alive for a much smaller result.
+// Consecutive slices can share an allocation. FFI slices can report a
+// growing visible prefix, so charge the largest reported capacity per run.
+fn price_buffers_fit(right: &[Prices], rows: usize) -> bool {
+    let mut remaining = (rows * size_of::<f64>()).next_multiple_of(64);
+    let mut previous = None;
+    let mut charged = 0;
+    for block in right {
+        let buffer = block.values.values().inner();
+        if previous != Some(buffer.data_ptr()) {
+            previous = Some(buffer.data_ptr());
+            charged = 0;
+        }
+        let extra = buffer.capacity().saturating_sub(charged);
+        if extra > remaining {
+            return false;
+        }
+        remaining -= extra;
+        charged += extra;
+    }
+    true
 }
 
 impl Prices {
@@ -151,8 +175,25 @@ fn ordered_sizes(
     if rows == 0 || rows > crate::datafusion::MAX_SQL_RESULT_BYTES / 18 {
         return None;
     }
-    let right_rows = ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?;
+    // Identical timestamp arrays have the same nulls, slices and group
+    // boundaries. Reuse admission only when the probe tile size also matches.
+    let right_rows = if shared_times(spec, size) {
+        rows
+    } else {
+        ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?
+    };
     Some((rows, right_rows))
+}
+
+fn shared_times(spec: &AsofSpec, size: usize) -> bool {
+    let left = &spec.left.batches;
+    let right = &spec.right.batches;
+    size == TILE_ROWS
+        && left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| Arc::ptr_eq(a.column(spec.left_time), b.column(spec.right_time)))
 }
 
 impl OrderedAsof {
@@ -179,6 +220,7 @@ impl OrderedAsof {
                 time: spec.left_time,
                 key: spec.left_key,
                 output: spec.left_output,
+                share_prices: price_buffers_fit(&right, rows),
                 right,
             }),
             lanes,
@@ -237,13 +279,106 @@ impl OrderedAsof {
     }
 }
 
-type Winners<'a> = HashMap<&'a str, (Option<u64>, Option<f64>), RandomState>;
+#[derive(Clone, Copy)]
+struct Winner<'a> {
+    block: &'a Prices,
+    row: usize,
+}
+
+impl Winner<'_> {
+    fn rank(self) -> Option<Reverse<u64>> {
+        self.block
+            .seq
+            .is_valid(self.row)
+            .then(|| Reverse(self.block.seq.value(self.row)))
+    }
+
+    fn value(&self) -> Option<f64> {
+        self.block
+            .values
+            .is_valid(self.row)
+            .then(|| self.block.values.value(self.row))
+    }
+}
+
+type Winners<'a> = HashMap<&'a str, Winner<'a>, RandomState>;
+
+fn check_cancelled(stop: Option<&CancellationToken>) -> Result<()> {
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution(
+            "ordered ASOF probe cancelled".into(),
+        ));
+    }
+    Ok(())
+}
+
+// Nulls have already been excluded. Equal bytes alone cannot distinguish
+// different string boundaries. Compare offsets relative to each slice.
+fn same_keys(
+    left: &StringArray,
+    left_row: usize,
+    right: &StringArray,
+    right_row: usize,
+    count: usize,
+) -> bool {
+    let a = &left.value_offsets()[left_row..=left_row + count];
+    let b = &right.value_offsets()[right_row..=right_row + count];
+    if std::ptr::eq(a, b) && std::ptr::eq(left.value_data(), right.value_data()) {
+        return true;
+    }
+    let lhs = &left.value_data()[a[0].as_usize()..a[count].as_usize()];
+    let rhs = &right.value_data()[b[0].as_usize()..b[count].as_usize()];
+    lhs == rhs && a.iter().zip(b).all(|(x, y)| x - a[0] == y - b[0])
+}
+
+fn distinct_keys<'a>(
+    keys: &'a StringArray,
+    rows: std::ops::Range<usize>,
+    seen: &mut HashSet<&'a str, RandomState>,
+) -> bool {
+    let mut values = rows.map(|row| keys.value(row));
+    if values.clone().is_sorted_by(|a, b| a < b) {
+        return true;
+    }
+    seen.clear();
+    values.all(|key| seen.insert(key))
+}
+
+fn matching_prefix(
+    keys: &StringArray,
+    times: &[i64],
+    right: &StringArray,
+    start: usize,
+    stop: Option<&CancellationToken>,
+) -> usize {
+    let mut row = 0;
+    let mut previous = 0;
+    let mut seen = HashSet::with_hasher(RandomState::new());
+    for group in times.chunk_by(|a, b| a == b) {
+        let count = group.len();
+        if stop.is_some_and(CancellationToken::is_cancelled)
+            || !same_keys(keys, row, right, start + row, count)
+        {
+            break;
+        }
+        // A repeated sequence inherits the prior complete group's
+        // uniqueness, even if the keys are in arbitrary order.
+        let repeated = previous == count && same_keys(keys, row - count, keys, row, count);
+        if !repeated && !distinct_keys(keys, row..row + count, &mut seen) {
+            break;
+        }
+        previous = count;
+        row += count;
+    }
+    row
+}
 
 impl Probe {
-    fn complete_non_null_group(
+    fn complete_non_null_range(
         &self,
         first: usize,
         stamp: i64,
+        last: i64,
         width: usize,
     ) -> Option<(&Prices, std::ops::Range<usize>)> {
         let block = self.right.get(first)?;
@@ -253,13 +388,13 @@ impl Probe {
         let times = block.times.values();
         let start = times.partition_point(|&t| t < stamp);
         let end = start + width;
-        if times.get(end - 1) != Some(&stamp)
-            || times.get(end) == Some(&stamp)
+        if times.get(end - 1) != Some(&last)
+            || times.get(end) == Some(&last)
             || (end == times.len()
                 && self
                     .right
                     .get(first + 1)
-                    .is_some_and(|next| next.times.value(0) == stamp))
+                    .is_some_and(|next| next.times.value(0) == last))
         {
             return None;
         }
@@ -276,9 +411,20 @@ impl Probe {
         rows: std::ops::Range<usize>,
         stop: Option<&CancellationToken>,
     ) -> Option<&[f64]> {
-        let (block, right) = self.complete_non_null_group(first, stamp, rows.len())?;
+        let (block, right) = self.complete_non_null_range(first, stamp, stamp, rows.len())?;
+        Self::check_keys(left, rows, block, right.start, stop)?;
+        Some(&block.values.values()[right])
+    }
+
+    fn check_keys(
+        left: &StringArray,
+        rows: std::ops::Range<usize>,
+        block: &Prices,
+        start: usize,
+        stop: Option<&CancellationToken>,
+    ) -> Option<()> {
         let mut previous = None;
-        for (i, j) in rows.zip(right.clone()) {
+        for (i, j) in rows.zip(start..) {
             if i.is_multiple_of(256) && stop.is_some_and(CancellationToken::is_cancelled) {
                 return None;
             }
@@ -288,7 +434,28 @@ impl Probe {
             }
             previous = Some(key);
         }
-        Some(&block.values.values()[right])
+        Some(())
+    }
+
+    // Preserve the verified prefix if keys diverge late in the tile.
+    // Only a complete tile can return the slice directly to the caller.
+    fn aligned_prefix(
+        &self,
+        keys: &StringArray,
+        times: &[i64],
+        stop: Option<&CancellationToken>,
+    ) -> Option<Float64Array> {
+        let stamp = *times.first()?;
+        let first = self
+            .right
+            .partition_point(|b| b.times.value(b.times.len() - 1) < stamp);
+        let last = *times.last()?;
+        let (block, range) = self.complete_non_null_range(first, stamp, last, times.len())?;
+        if &block.times.values()[range.clone()] != times {
+            return None;
+        }
+        let row = matching_prefix(keys, times, &block.keys, range.start, stop);
+        (row != 0).then(|| Float64Array::new(block.values.values().slice(range.start, row), None))
     }
 
     fn fill<'a>(&'a self, first: usize, stamp: i64, winners: &mut Winners<'a>) {
@@ -305,14 +472,17 @@ impl Probe {
                 if block.keys.is_null(i) {
                     continue;
                 }
-                let seq = block.seq.is_valid(i).then(|| block.seq.value(i));
-                let value = block.values.is_valid(i).then(|| block.values.value(i));
-                let current = winners.entry(block.keys.value(i)).or_insert((seq, value));
+                let candidate = Winner { block, row: i };
                 // DESC NULLS FIRST. Equal sequences retain the first row,
                 // even when the same timestamp spans two right batches.
-                if seq.map(Reverse) < current.0.map(Reverse) {
-                    *current = (seq, value);
-                }
+                winners
+                    .entry(block.keys.value(i))
+                    .and_modify(|current| {
+                        if candidate.rank() < current.rank() {
+                            *current = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
             }
         }
     }
@@ -335,18 +505,41 @@ impl Probe {
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
             .expect("validated time");
-        let mut winners = Winners::with_hasher(RandomState::new());
-        let mut prices = Float64Array::builder(left.num_rows());
-        let check = || {
-            if stop.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution(
-                    "ordered ASOF probe cancelled".into(),
-                ));
-            }
-            Ok(())
+        let prefix = if self.share_prices && keys.null_count() == 0 {
+            self.aligned_prefix(keys, times.values(), stop)
+        } else {
+            None
         };
-        let mut row = 0;
-        for group in times.values().chunk_by(|a, b| a == b) {
+        let prices = match prefix {
+            Some(values) if values.len() == keys.len() => values,
+            partial => {
+                let prefix = partial
+                    .as_ref()
+                    .map_or(&[][..], |array| array.values().as_ref());
+                self.gather_prices(keys, times, prefix, stop)?
+            }
+        };
+        let output = RecordBatch::try_new(
+            schema,
+            vec![Arc::clone(left.column(self.output)), Arc::new(prices)],
+        )?;
+        metrics.record_output(output.num_rows());
+        elapsed.done();
+        Ok(output)
+    }
+
+    fn gather_prices(
+        &self,
+        keys: &StringArray,
+        times: &TimestampMicrosecondArray,
+        prefix: &[f64],
+        stop: Option<&CancellationToken>,
+    ) -> Result<Float64Array> {
+        let mut winners = Winners::with_hasher(RandomState::new());
+        let mut prices = Float64Array::builder(keys.len());
+        prices.append_slice(prefix);
+        let mut row = prefix.len();
+        for group in times.values()[row..].chunk_by(|a, b| a == b) {
             let stamp = group[0];
             let first = self
                 .right
@@ -357,74 +550,207 @@ impl Probe {
             {
                 prices.append_slice(values);
             } else {
-                check()?;
+                check_cancelled(stop)?;
                 self.fill(first, stamp, &mut winners);
                 for i in rows {
                     if i.is_multiple_of(256) {
-                        check()?;
+                        check_cancelled(stop)?;
                     }
-                    if keys.is_null(i) {
-                        prices.append_null();
-                    } else {
-                        prices
-                            .append_option(winners.get(keys.value(i)).and_then(|winner| winner.1));
-                    }
+                    let winner = keys
+                        .is_valid(i)
+                        .then(|| winners.get(keys.value(i)))
+                        .flatten();
+                    prices.append_option(winner.and_then(Winner::value));
                 }
             }
             row += group.len();
         }
-        let output = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::clone(left.column(self.output)),
-                Arc::new(prices.finish()),
-            ],
-        )?;
-        metrics.record_output(output.num_rows());
-        elapsed.done();
-        Ok(output)
+        Ok(prices.finish())
     }
 }
 
 #[cfg(test)]
-#[test]
-fn ordered_memory_avoids_winner_map_for_aligned_unique_keys() {
-    use super::tests::batch;
+mod memory_tests {
+    use super::*;
+    use crate::datafusion::datafusion_join::tests::{batch, combined};
+    use datafusion::arrow::datatypes::Schema;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
-    let keys = (0..2048).map(|i| format!("key-{i:04}")).collect::<Vec<_>>();
-    let rows = keys
-        .iter()
-        .map(|key| (10, 1, key.as_str(), Some(2.0)))
-        .collect::<Vec<_>>();
-    let data = batch(&rows);
-    let mut input = NativeInput::new(&data).unwrap();
-    let block = super::tests::combined(&data);
-    input.batches = Arc::from([block.clone()]);
-    let spec = AsofSpec {
-        left: input.clone(),
-        right: input,
-        left_time: 0,
-        right_time: 0,
-        left_key: 2,
-        right_key: 2,
-        left_output: 1,
-        right_sequence: 1,
-        right_output: 3,
-    };
-    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-        spec.left.schema.field(1).clone(),
-        spec.right.schema.field(3).clone(),
-    ]));
-    let probe = OrderedAsof::try_new(spec, 1, TILE_ROWS, &CancellationToken::new())
-        .unwrap()
-        .probe;
-    let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
-    let cost = allocation_counter::measure(|| {
+    fn plan(left: &RecordBatch, right: Vec<RecordBatch>) -> (Arc<Probe>, SchemaRef) {
+        let spec = AsofSpec {
+            left: NativeInput {
+                schema: left.schema(),
+                batches: Arc::from([left.clone()]),
+            },
+            right: NativeInput {
+                schema: right[0].schema(),
+                batches: right.into(),
+            },
+            left_time: 0,
+            right_time: 0,
+            left_key: 2,
+            right_key: 2,
+            left_output: 1,
+            right_sequence: 1,
+            right_output: 3,
+        };
+        let schema = Arc::new(Schema::new(vec![
+            spec.left.schema.field(1).clone(),
+            spec.right.schema.field(3).clone(),
+        ]));
+        let probe = OrderedAsof::try_new(spec, 1, TILE_ROWS, &CancellationToken::new())
+            .unwrap()
+            .probe;
+        (probe, schema)
+    }
+
+    fn values(batch: &RecordBatch, column: usize) -> &Float64Array {
+        batch.column(column).as_any().downcast_ref().unwrap()
+    }
+
+    #[test]
+    fn ordered_memory_avoids_winner_map_for_aligned_unique_keys() {
+        let keys = (0..2048).map(|i| format!("key-{i:04}")).collect::<Vec<_>>();
+        let rows = keys
+            .iter()
+            .map(|key| (10, 1, key.as_str(), Some(2.0)))
+            .collect::<Vec<_>>();
+        let block = combined(&batch(&rows));
+        let (probe, schema) = plan(&block, vec![block.clone()]);
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
+        let cost = allocation_counter::measure(|| {
+            let result = probe.run(&block, schema, &metrics, None).unwrap();
+            assert_eq!(result.column(1), block.column(3));
+            assert!(
+                values(&result, 1)
+                    .values()
+                    .ptr_eq(values(&block, 3).values())
+            );
+        });
+        assert!(cost.bytes_max < 4096, "{cost:?}");
+    }
+
+    #[test]
+    fn distinct_inputs_reuse_aligned_slices_but_not_oversized_allocations() {
+        let left = combined(&batch(&[
+            (1, 8, "A", None),
+            (1, 9, "B", None),
+            (2, 10, "B", None),
+            (2, 11, "D", None),
+        ]));
+        let right = combined(&batch(&[
+            (1, 1, "A", Some(3.)),
+            (1, 2, "B", Some(4.)),
+            (2, 3, "B", Some(5.)),
+            (2, 4, "D", Some(6.)),
+        ]));
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
+        let (probe, schema) = plan(&left, vec![right.slice(0, 2), right.slice(2, 2)]);
         let result = probe
-            .run(&block, Arc::clone(&schema), &metrics, None)
+            .run(&left.slice(2, 2), schema, &metrics, None)
             .unwrap();
-        assert_eq!(result.column(1), block.column(3));
-    });
-    assert!(cost.bytes_max < 32 * 1024, "{cost:?}");
+        assert_eq!(values(&result, 1), &Float64Array::from(vec![5., 6.]));
+        assert!(
+            values(&result, 1)
+                .values()
+                .ptr_eq(&values(&right, 3).values().slice(2, 2))
+        );
+        let big = combined(&batch(&vec![(1, 1, "A", Some(7.)); 8192]));
+        let tiny = left.slice(0, 1);
+        let (probe, schema) = plan(&tiny, vec![big.slice(0, 1)]);
+        let result = probe.run(&tiny, schema, &metrics, None).unwrap();
+        assert_eq!(values(&result, 1), &Float64Array::from(vec![7.]));
+        assert_ne!(
+            values(&result, 1).values().inner().data_ptr(),
+            values(&big, 3).values().inner().data_ptr()
+        );
+    }
+
+    #[test]
+    fn partial_tile_does_not_borrow_a_later_duplicate_or_skip_missing_prices() {
+        let left = combined(&batch(&[(1, 9, "A", None), (2, 10, "B", None)]));
+        let right = combined(&batch(&[
+            (1, 1, "A", Some(3.)),
+            (2, 1, "B", Some(4.)),
+            (2, 2, "B", Some(5.)),
+        ]));
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
+        let (probe, schema) = plan(&left, vec![right.slice(0, 2), right.slice(2, 1)]);
+        let result = probe.run(&left, schema, &metrics, None).unwrap();
+        assert_eq!(values(&result, 1), &Float64Array::from(vec![3., 5.]));
+        let (probe, schema) = plan(&left, vec![right.slice(0, 1)]);
+        let result = probe.run(&left, schema, &metrics, None).unwrap();
+        assert_eq!(
+            values(&result, 1),
+            &Float64Array::from(vec![Some(3.), None])
+        );
+    }
+
+    #[test]
+    fn matching_endpoints_still_require_equal_times_and_keys_inside_the_tile() {
+        let left = combined(&batch(&[
+            (1, 10, "A", None),
+            (2, 11, "B", None),
+            (3, 12, "C", None),
+        ]));
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
+        for (middle, key, expected) in [
+            (2, "C", vec![Some(1.), Some(2.), Some(3.)]),
+            (1, "C", vec![Some(1.), None, Some(3.)]),
+            (2, "D", vec![Some(1.), Some(2.), None]),
+        ] {
+            let right = combined(&batch(&[
+                (1, 1, "A", Some(1.)),
+                (middle, 2, "B", Some(2.)),
+                (3, 3, key, Some(3.)),
+            ]));
+            let (probe, schema) = plan(&left, vec![right.clone()]);
+            let result = probe.run(&left, schema, &metrics, None).unwrap();
+            let out = values(&result, 1);
+            assert_eq!(out, &Float64Array::from(expected));
+            assert_eq!(
+                out.values().ptr_eq(values(&right, 3).values()),
+                middle == 2 && key == "C"
+            );
+        }
+    }
+
+    #[test]
+    fn reuse_repeated_unsorted_keys_only_when_string_boundaries_match() {
+        let rows = [
+            (1, 1, "ba", Some(1.)),
+            (1, 2, "b", Some(2.)),
+            (1, 3, "ab", Some(3.)),
+            (2, 4, "ba", Some(4.)),
+            (2, 5, "b", Some(5.)),
+            (2, 6, "ab", Some(6.)),
+        ];
+        let left = combined(&batch(&rows));
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
+        let right = combined(&batch(&rows));
+        let (probe, schema) = plan(&left, vec![right.clone()]);
+        let result = probe.run(&left, schema, &metrics, None).unwrap();
+        assert!(
+            values(&result, 1)
+                .values()
+                .ptr_eq(values(&right, 3).values())
+        );
+
+        // Both groups spell "babab". Moving the first boundary adds a duplicate.
+        let mut changed = rows;
+        changed[3].2 = "b";
+        changed[4].2 = "ab";
+        let right = combined(&batch(&changed));
+        let (probe, schema) = plan(&left, vec![right.clone()]);
+        let result = probe.run(&left, schema.clone(), &metrics, None).unwrap();
+        assert_eq!(
+            values(&result, 1),
+            &Float64Array::from(vec![Some(1.), Some(2.), Some(3.), None, Some(4.), Some(6.)])
+        );
+        let result = probe.run(&right, schema, &metrics, None).unwrap();
+        assert_eq!(
+            values(&result, 1),
+            &Float64Array::from(vec![1., 2., 3., 4., 6., 6.])
+        );
+    }
 }
