@@ -37,3 +37,18 @@ d=.codex/artifacts/analysis/ordered-asof-rss-20261219
 python "$d/fixture.py"
 PYTHONPATH=. python target/ordered.py > target/ordered.jsonl
 ```
+
+## Revision after the permutation controls
+
+Hold `7e73991f644d5236febed4bfba0d9845b4851a53`. The adjacent
+permutation had a higher median and p95, and both permutation controls
+were inconclusive. Keep that run separate. Do not add observations.
+
+The revised candidate checks aligned key ranges by their Arrow bytes and
+relative string offsets, reuses uniqueness across repeated timestamp groups
+and handles distinct unsorted keys. This changes the algorithm exercised by
+all three workloads. Reuse the frozen baseline, CPU set, workloads, call
+counts, samples, ordering, correctness checks and acceptance rules above.
+Measure the new code once with the remaining 250 seconds of the original
+365-second allowance. The initial run took 100.03 seconds. Allow another
+3 to 10 minutes for the release build separately.

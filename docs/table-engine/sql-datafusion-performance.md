@@ -287,12 +287,16 @@ to streams or graphs with downstream nodes.
   the index. This requires non-null keys and non-null right prices.
   When a whole output batch matches a contiguous range of complete groups
   in one right batch, the output can share the immutable Arrow price buffer.
+  This also works for unique unsorted keys in matching order. The probe
+  verifies uniqueness with a set for unsorted groups. Consecutive groups
+  with identical string bytes and relative offsets reuse that check.
+  Both sides can share the time order check if every timestamp array is
+  the same Arrow object and the probe uses the same tile size.
   Sharing requires the reported right price buffer capacities to fit the
   output price column rounded up to 64 bytes. Adjacent slices of the same
   allocation count once. If some batches require copies, the result can
   retain both the shared buffers and the copied batches. An external
-  Arrow owner may hold additional data
-  beyond the capacity reported through the Arrow interface.
+  Arrow owner may hold additional data beyond the capacity reported through the Arrow interface.
   Groups above 4,096 rows, groups split across more than
   four probe pieces, and heavily fragmented large inputs fall back.
   This route is independent of the rolling switch. It does not handle

@@ -8,7 +8,7 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{Array, Float64Array, StringArray, TimestampMicrosecondArray, UInt64Array},
-        datatypes::{DataType, SchemaRef},
+        datatypes::{ArrowNativeType, DataType, SchemaRef},
         record_batch::RecordBatch,
     },
     common::{DataFusionError, Result, runtime::SpawnedTask},
@@ -17,7 +17,7 @@ use datafusion::{
     },
 };
 use futures::{StreamExt, stream};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
 use super::{AsofSpec, NativeInput};
@@ -175,8 +175,25 @@ fn ordered_sizes(
     if rows == 0 || rows > crate::datafusion::MAX_SQL_RESULT_BYTES / 18 {
         return None;
     }
-    let right_rows = ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?;
+    // Identical timestamp arrays have the same nulls, slices and group
+    // boundaries. Reuse admission only when the probe tile size also matches.
+    let right_rows = if shared_times(spec, size) {
+        rows
+    } else {
+        ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?
+    };
     Some((rows, right_rows))
+}
+
+fn shared_times(spec: &AsofSpec, size: usize) -> bool {
+    let left = &spec.left.batches;
+    let right = &spec.right.batches;
+    size == TILE_ROWS
+        && left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| Arc::ptr_eq(a.column(spec.left_time), b.column(spec.right_time)))
 }
 
 impl OrderedAsof {
@@ -295,6 +312,67 @@ fn check_cancelled(stop: Option<&CancellationToken>) -> Result<()> {
     Ok(())
 }
 
+// Nulls have already been excluded. Equal bytes alone cannot distinguish
+// different string boundaries. Compare offsets relative to each slice.
+fn same_keys(
+    left: &StringArray,
+    left_row: usize,
+    right: &StringArray,
+    right_row: usize,
+    count: usize,
+) -> bool {
+    let a = &left.value_offsets()[left_row..=left_row + count];
+    let b = &right.value_offsets()[right_row..=right_row + count];
+    if std::ptr::eq(a, b) && std::ptr::eq(left.value_data(), right.value_data()) {
+        return true;
+    }
+    let lhs = &left.value_data()[a[0].as_usize()..a[count].as_usize()];
+    let rhs = &right.value_data()[b[0].as_usize()..b[count].as_usize()];
+    lhs == rhs && a.iter().zip(b).all(|(x, y)| x - a[0] == y - b[0])
+}
+
+fn distinct_keys<'a>(
+    keys: &'a StringArray,
+    rows: std::ops::Range<usize>,
+    seen: &mut HashSet<&'a str, RandomState>,
+) -> bool {
+    let mut values = rows.map(|row| keys.value(row));
+    if values.clone().is_sorted_by(|a, b| a < b) {
+        return true;
+    }
+    seen.clear();
+    values.all(|key| seen.insert(key))
+}
+
+fn matching_prefix(
+    keys: &StringArray,
+    times: &[i64],
+    right: &StringArray,
+    start: usize,
+    stop: Option<&CancellationToken>,
+) -> usize {
+    let mut row = 0;
+    let mut previous = 0;
+    let mut seen = HashSet::with_hasher(RandomState::new());
+    for group in times.chunk_by(|a, b| a == b) {
+        let count = group.len();
+        if stop.is_some_and(CancellationToken::is_cancelled)
+            || !same_keys(keys, row, right, start + row, count)
+        {
+            break;
+        }
+        // A repeated sequence inherits the prior complete group's
+        // uniqueness, even if the keys are in arbitrary order.
+        let repeated = previous == count && same_keys(keys, row - count, keys, row, count);
+        if !repeated && !distinct_keys(keys, row..row + count, &mut seen) {
+            break;
+        }
+        previous = count;
+        row += count;
+    }
+    row
+}
+
 impl Probe {
     fn complete_non_null_range(
         &self,
@@ -376,15 +454,7 @@ impl Probe {
         if &block.times.values()[range.clone()] != times {
             return None;
         }
-        let mut row = 0;
-        for group in times.chunk_by(|a, b| a == b) {
-            if Self::check_keys(keys, row..row + group.len(), block, range.start + row, stop)
-                .is_none()
-            {
-                break;
-            }
-            row += group.len();
-        }
+        let row = matching_prefix(keys, times, &block.keys, range.start, stop);
         (row != 0).then(|| Float64Array::new(block.values.values().slice(range.start, row), None))
     }
 
@@ -643,5 +713,44 @@ mod memory_tests {
                 middle == 2 && key == "C"
             );
         }
+    }
+
+    #[test]
+    fn reuse_repeated_unsorted_keys_only_when_string_boundaries_match() {
+        let rows = [
+            (1, 1, "ba", Some(1.)),
+            (1, 2, "b", Some(2.)),
+            (1, 3, "ab", Some(3.)),
+            (2, 4, "ba", Some(4.)),
+            (2, 5, "b", Some(5.)),
+            (2, 6, "ab", Some(6.)),
+        ];
+        let left = combined(&batch(&rows));
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::default(), 0);
+        let right = combined(&batch(&rows));
+        let (probe, schema) = plan(&left, vec![right.clone()]);
+        let result = probe.run(&left, schema, &metrics, None).unwrap();
+        assert!(
+            values(&result, 1)
+                .values()
+                .ptr_eq(values(&right, 3).values())
+        );
+
+        // Both groups spell "babab". Moving the first boundary adds a duplicate.
+        let mut changed = rows;
+        changed[3].2 = "b";
+        changed[4].2 = "ab";
+        let right = combined(&batch(&changed));
+        let (probe, schema) = plan(&left, vec![right.clone()]);
+        let result = probe.run(&left, schema.clone(), &metrics, None).unwrap();
+        assert_eq!(
+            values(&result, 1),
+            &Float64Array::from(vec![Some(1.), Some(2.), Some(3.), None, Some(4.), Some(6.)])
+        );
+        let result = probe.run(&right, schema, &metrics, None).unwrap();
+        assert_eq!(
+            values(&result, 1),
+            &Float64Array::from(vec![1., 2., 3., 4., 6., 6.])
+        );
     }
 }

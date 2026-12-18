@@ -42,5 +42,5 @@ source = (
     + source[source.index("            case.calculate =") :]
 )
 source = source.replace('label in ("reverse", "single")', "label in CASES")
-source = source.replace("signal.alarm(580)", "signal.alarm(355)")
+source = source.replace("signal.alarm(580)", "signal.alarm(240)")
 Path("target/ordered.py").write_text(source)
