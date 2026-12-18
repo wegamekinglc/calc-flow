@@ -144,6 +144,35 @@ to each timer including the first checkpoint. Allow 4–10 minutes for
 the candidate release build and 600 seconds total for the comparison.
 Keep prior results separate and do not add observations.
 
+## Results for the single-allocation IPC path
+
+[Raw observations](final.jsonl.gz) compare the release binaries at
+`e938a39296cae34cac8058dc08a926a946ed6204` and
+`80411e5238682f69c5a1192eb777a4a51651aa4c`. The builds took 2m46s
+and 2m50s separately. Measurement and checks took 23.08 seconds. The
+compressed JSON Lines file includes build hashes, allocation data, paired
+samples, intervals, summaries and snapshot lengths. Timings are in
+nanoseconds per call averaged over each 48-call block. The summary uses
+milliseconds. Allocation counts are bytes and process memory is in KiB.
+
+- Admission peak allocated bytes decreased from 6,499,760 to 3,551,804
+  on uniform keys and from 7,465,616 to 3,551,804 on hot keys.
+- Median completion fell from 2.956 to 1.988 ms on uniform keys, 3.012
+  to 2.567 ms on hot keys and 5.664 to 4.960 ms with the checkpoint.
+  Both rounds improved for admission, first output and completion.
+- The first checkpoint verdict was `no-confirmed-regression`. Its
+  p50 fell from 3.164 to 3.036 ms and p95 from 3.400 to 3.092 ms.
+  Paired changes were -2.53% [-4.59, -1.30]% and -7.07%
+  [-8.76, -5.58]%. Both versions wrote 3,754,640 segment bytes.
+- Process high water fell in all cases. End-of-round RSS varied.
+  In the second uniform round the candidate retained 356 KiB more RSS.
+
+These operator measurements cover fresh ordered runs. They do not time
+managed storage, repeated identity-only captures after cold eviction,
+or restore itself. The capture case restores in the untimed check.
+Earlier measurements with only two cases used the probes at the indicated
+commits. Each change was measured separately.
+
 ## Replay
 
 From the repository root with Python 3.13 and the required Rust dependencies

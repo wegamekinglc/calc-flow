@@ -149,7 +149,9 @@ mod tests {
         use datafusion::arrow::array::StringArray;
 
         let values = Int64Array::from_iter_values(0..65_538);
-        let strings = StringArray::from_iter((0..65_538).map(|i| (i % 3 != 0).then_some("value")));
+        let strings = (0..65_538)
+            .map(|i| (i % 3 != 0).then_some("value"))
+            .collect::<StringArray>();
         let batch = RecordBatch::try_from_iter([
             ("n", Arc::new(values) as datafusion::arrow::array::ArrayRef),
             ("s", Arc::new(strings) as datafusion::arrow::array::ArrayRef),
