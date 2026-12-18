@@ -530,8 +530,11 @@ impl Run {
         }
     }
 
-    pub(super) fn fresh_locators(run: u64, rows: usize) -> Vec<RowLocator> {
-        (0..rows).map(|row| Self::locator(run, row)).collect()
+    pub(super) fn fresh_locators(
+        run: u64,
+        rows: usize,
+    ) -> impl ExactSizeIterator<Item = RowLocator> + Clone {
+        (0..rows).map(move |row| Self::locator(run, row))
     }
 
     pub(super) fn time(&self, locator: RowLocator) -> i64 {

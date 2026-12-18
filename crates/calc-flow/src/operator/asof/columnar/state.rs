@@ -208,7 +208,7 @@ impl LocatorColumn {
 }
 
 enum IncomingIndexRows<'a> {
-    Fresh(&'a [RowLocator]),
+    Fresh,
     Restored {
         payloads: &'a [RowLocator],
         identities: &'a [RowLocator],
@@ -218,24 +218,30 @@ enum IncomingIndexRows<'a> {
 impl IncomingIndexRows<'_> {
     fn group_counts(&self, run: &Run) -> BTreeMap<usize, [usize; 2]> {
         let mut counts = BTreeMap::<usize, [usize; 2]>::new();
-        let mut count = |rows: &[RowLocator], column: usize| {
-            for locator in rows {
-                #[cfg(test)]
-                PROJECTED_GROUP_VISITS.set(PROJECTED_GROUP_VISITS.get() + 1);
-                let entry = counts.entry(run.group(*locator).index()).or_default();
-                #[cfg(test)]
-                PROJECTED_COUNT_UPDATES.set(PROJECTED_COUNT_UPDATES.get() + 1);
-                entry[column] += 1;
-            }
+        let mut count = |group: GroupId, column: usize| {
+            #[cfg(test)]
+            PROJECTED_GROUP_VISITS.set(PROJECTED_GROUP_VISITS.get() + 1);
+            let entry = counts.entry(group.index()).or_default();
+            #[cfg(test)]
+            PROJECTED_COUNT_UPDATES.set(PROJECTED_COUNT_UPDATES.get() + 1);
+            entry[column] += 1;
         };
         match self {
-            IncomingIndexRows::Fresh(locators) => count(locators, 0),
-            IncomingIndexRows::Restored {
+            Self::Fresh => {
+                for &group in run.groups() {
+                    count(group, 0);
+                }
+            }
+            Self::Restored {
                 payloads,
                 identities,
             } => {
-                count(payloads, 0);
-                count(identities, 1);
+                for &locator in *payloads {
+                    count(run.group(locator), 0);
+                }
+                for &locator in *identities {
+                    count(run.group(locator), 1);
+                }
             }
         }
         counts
@@ -404,6 +410,24 @@ fn group_locators(run: &Run, key_count: usize, locators: &[RowLocator]) -> Vec<V
     by_key
 }
 
+fn group_fresh_right(run: &Run, run_id: u64, key_count: usize) -> Vec<Vec<RowLocator>> {
+    // Fresh runs index every row. Avoid a full position vector and repeated
+    // bucket growth, without allocating counts for a sparse update.
+    let mut by_key = if key_count <= run.rows() {
+        let mut counts = vec![0; key_count];
+        for &group in run.groups() {
+            counts[group.index()] += 1;
+        }
+        counts.into_iter().map(Vec::with_capacity).collect()
+    } else {
+        vec![Vec::new(); key_count]
+    };
+    for (row, &group) in run.groups().iter().enumerate() {
+        by_key[group.index()].push(Run::locator(run_id, row));
+    }
+    by_key
+}
+
 fn compare_identity(runs: &BTreeMap<u64, Run>, left: RowLocator, right: RowLocator) -> Ordering {
     #[cfg(test)]
     INDEX_IDENTITY_COMPARISONS.set(INDEX_IDENTITY_COMPARISONS.get() + 1);
@@ -539,7 +563,7 @@ impl ColumnarState {
         rows: &IncomingIndexRows<'_>,
     ) -> Result<usize> {
         let (payload_rows, identity_rows) = match rows {
-            IncomingIndexRows::Fresh(locators) => (locators.len(), locators.len()),
+            IncomingIndexRows::Fresh => (run.rows(), run.rows()),
             IncomingIndexRows::Restored {
                 payloads,
                 identities,
@@ -567,8 +591,8 @@ impl ColumnarState {
             self.right_by_key.len()
         };
         projected = match rows {
-            IncomingIndexRows::Fresh(locators) if resident_groups <= locators.len() => {
-                self.project_fresh_group_charge(side, run, locators, resident_groups, projected)?
+            IncomingIndexRows::Fresh if resident_groups <= run.rows() => {
+                self.project_fresh_group_charge(side, run, resident_groups, projected)?
             }
             _ => self.project_sparse_or_restored_charge(side, run, rows, projected)?,
         };
@@ -593,7 +617,6 @@ impl ColumnarState {
         &self,
         side: usize,
         run: &Run,
-        locators: &[RowLocator],
         resident_groups: usize,
         mut projected: usize,
     ) -> Result<usize> {
@@ -604,13 +627,13 @@ impl ColumnarState {
             .filter(|&group| self.group_spare_bytes(side, group) != 0)
             .count();
         let mut reclaimed = BTreeSet::new();
-        for &locator in locators {
+        for &group in run.groups() {
             if remaining == 0 {
                 break;
             }
             #[cfg(test)]
             PROJECTED_GROUP_VISITS.set(PROJECTED_GROUP_VISITS.get() + 1);
-            let group = run.group(locator).index();
+            let group = group.index();
             let spare = self.group_spare_bytes(side, group);
             if spare != 0 && reclaimed.insert(group) {
                 projected = projected
@@ -621,8 +644,7 @@ impl ColumnarState {
         }
         // Right rows are indexed once for payloads and once for identities.
         let columns = 1 + usize::from(side == 1);
-        locators
-            .len()
+        run.rows()
             .checked_mul(columns * size_of::<RowLocator>())
             .and_then(|bytes| projected.checked_add(bytes))
             .ok_or_else(|| self.state_limit())
@@ -650,7 +672,7 @@ impl ColumnarState {
         let empty = RightBucket::default();
         for (group, [payloads, restored_identities]) in rows.group_counts(run) {
             let identities = match rows {
-                IncomingIndexRows::Fresh(_) => payloads,
+                IncomingIndexRows::Fresh => payloads,
                 IncomingIndexRows::Restored { .. } => restored_identities,
             };
             let next = if side == 0 {
@@ -854,7 +876,7 @@ impl ColumnarState {
         let locators = Run::fresh_locators(run_id, run.rows());
         let left_order = self.left_append_order(side, &run);
         let ordered_by_key =
-            left_order.is_some() || self.validate_new_identities(side, &run, &locators)?;
+            left_order.is_some() || self.validate_new_identities(side, &run, locators.clone())?;
         let _workspace = self.admission_workspace(
             run.payload_record().expect("new run payload"),
             run.sequences(),
@@ -872,7 +894,7 @@ impl ColumnarState {
                 "stream_asof_join.limits.max_state_rows exceeded",
             ));
         }
-        let projected = self.projected_charge(side, &run, &IncomingIndexRows::Fresh(&locators))?;
+        let projected = self.projected_charge(side, &run, &IncomingIndexRows::Fresh)?;
         self.reserve_charge(projected)?;
         self.rebuild_key_order()?;
         self.left_by_key
@@ -884,13 +906,13 @@ impl ColumnarState {
             self.left_runs.insert(run_id, run);
             let pending_sorted =
                 left_order.is_some_and(|order| order.matches_ranks(&self.key_ranks));
-            self.install_left(run_id, locators, ordered_by_key, pending_sorted);
+            self.install_left(run_id, locators.collect(), ordered_by_key, pending_sorted);
         } else {
             self.right_rows += locators.len();
             self.right_payloads += locators.len();
             self.run_bytes += run.charge();
             self.right_runs.insert(run_id, run);
-            self.install_right(run_id, &locators, ordered_by_key);
+            self.install_right(run_id, ordered_by_key);
             self.right_expiry = RightExpiry::UNKNOWN;
         }
         self.next_run = next_run;
@@ -1077,12 +1099,17 @@ impl ColumnarState {
         }
     }
 
-    fn strictly_appends_identities(&self, side: usize, run: &Run, locators: &[RowLocator]) -> bool {
+    fn strictly_appends_identities(
+        &self,
+        side: usize,
+        run: &Run,
+        locators: impl ExactSizeIterator<Item = RowLocator>,
+    ) -> bool {
         if self.keys.len() > locators.len() {
             return false;
         }
         let mut last_rows = vec![None; self.keys.len()];
-        for &locator in locators {
+        for locator in locators {
             let group = run.group(locator).index();
             // The first row for this key must also follow its last resident identity.
             let previous = match last_rows[group].replace(locator.row) {
@@ -1106,12 +1133,12 @@ impl ColumnarState {
         &self,
         side: usize,
         run: &Run,
-        locators: &[RowLocator],
+        locators: impl ExactSizeIterator<Item = RowLocator> + Clone,
     ) -> Result<bool> {
-        if self.strictly_appends_identities(side, run, locators) {
+        if self.strictly_appends_identities(side, run, locators.clone()) {
             return Ok(true);
         }
-        let mut sorted = locators.to_vec();
+        let mut sorted = locators.clone().collect::<Vec<_>>();
         sorted.sort_unstable_by(|left, right| {
             #[cfg(test)]
             ADMISSION_IDENTITY_COMPARISONS.set(ADMISSION_IDENTITY_COMPARISONS.get() + 1);
@@ -1126,7 +1153,7 @@ impl ColumnarState {
         {
             return Err(self.duplicate_identity());
         }
-        for locator in locators.iter().copied() {
+        for locator in locators {
             let group = run.group(locator).index();
             let Some(resident) = self.resident_identities(side, group) else {
                 continue;
@@ -1228,7 +1255,8 @@ impl ColumnarState {
         {
             return Err(self.state_limit());
         }
-        let ordered_by_key = self.validate_new_identities(side, &run, &identities)?;
+        let ordered_by_key =
+            self.validate_new_identities(side, &run, identities.iter().copied())?;
         let projected = self.projected_charge(
             side,
             &run,
@@ -1325,8 +1353,8 @@ impl ColumnarState {
         self.adjust_index(before, after);
     }
 
-    fn install_right(&mut self, run_id: u64, locators: &[RowLocator], ordered_by_key: bool) {
-        let by_key = group_locators(&self.right_runs[&run_id], self.keys.len(), locators);
+    fn install_right(&mut self, run_id: u64, ordered_by_key: bool) {
+        let by_key = group_fresh_right(&self.right_runs[&run_id], run_id, self.keys.len());
         for (group, rows) in by_key.into_iter().enumerate() {
             if rows.is_empty() {
                 continue;
@@ -2090,8 +2118,49 @@ fn replace_projected_column(
 
 #[cfg(test)]
 mod tests {
-    use super::{Run, SingletonMinimum, payload_prefix_len};
+    use super::super::tests::{record, spec, state};
+    use super::{RowLocator, Run, SingletonMinimum, admission, payload_prefix_len};
     use std::cell::Cell;
+
+    #[test]
+    fn ordered_right_run_allocates_only_the_two_resident_locator_columns() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        const ROWS: usize = 16_384;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let declaration = spec(0, ROWS as u64, 16 << 20);
+        let mut state = state(&declaration, &pool);
+        let input = record(
+            &(0..i64::try_from(ROWS).unwrap())
+                .map(|i| (1, i, i, None))
+                .collect::<Vec<_>>(),
+        );
+        let prepared = state
+            .prepare_run(
+                admission::PreparedRecord::Input(&input),
+                declaration.right(),
+                admission::ValidatedInput {
+                    index: 1,
+                    accepted: ROWS as u64,
+                    watermark: None,
+                },
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let allocation = allocation_counter::measure(|| {
+            state.install_prepared_run(1, prepared).unwrap();
+        });
+        assert_eq!(state.right_by_key[0].payloads.len(), ROWS);
+        assert_eq!(state.right_by_key[0].identities.len(), ROWS);
+        let column = ROWS * size_of::<RowLocator>();
+        // Allow the key and run bookkeeping but no third full-size vector.
+        let bound = 2 * column + column / 4;
+        assert!(allocation.bytes_max <= bound as u64, "{allocation:?}");
+        assert!(allocation.bytes_total <= bound as u64, "{allocation:?}");
+        drop(state);
+        assert_eq!(pool.reserved(), 0);
+    }
 
     fn reference_prefix(times: &[i64], threshold: i128, tolerance: u64) -> usize {
         let expired = times
@@ -2107,7 +2176,7 @@ mod tests {
 
     fn measure_prefix(times: &[i64], threshold: i128, tolerance: u64) -> usize {
         let reads = Cell::new(0);
-        let rows = Run::fresh_locators(0, times.len());
+        let rows = Run::fresh_locators(0, times.len()).collect::<Vec<_>>();
         let mut minimum = SingletonMinimum::EMPTY;
         let prefix = payload_prefix_len(&rows, threshold, tolerance, &mut minimum, |locator| {
             reads.set(reads.get() + 1);

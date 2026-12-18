@@ -26,7 +26,7 @@ fn input_schema() -> SchemaRef {
     ]))
 }
 
-fn spec(tolerance: u64, rows: u64, bytes: u64) -> StreamAsofJoinSpec {
+pub(super) fn spec(tolerance: u64, rows: u64, bytes: u64) -> StreamAsofJoinSpec {
     let side = |prefix: &str| {
         AsofJoinSide::new(
             vec!["key".into()],
@@ -45,7 +45,7 @@ fn spec(tolerance: u64, rows: u64, bytes: u64) -> StreamAsofJoinSpec {
     .unwrap()
 }
 
-fn record(rows: &[(i64, i64, i64, Option<&str>)]) -> RecordBatch {
+pub(super) fn record(rows: &[(i64, i64, i64, Option<&str>)]) -> RecordBatch {
     RecordBatch::try_new(
         input_schema(),
         vec![
@@ -63,7 +63,7 @@ fn record(rows: &[(i64, i64, i64, Option<&str>)]) -> RecordBatch {
     .unwrap()
 }
 
-fn state(declaration: &StreamAsofJoinSpec, pool: &Arc<dyn MemoryPool>) -> ColumnarState {
+pub(super) fn state(declaration: &StreamAsofJoinSpec, pool: &Arc<dyn MemoryPool>) -> ColumnarState {
     ColumnarState::new(
         "asof-columnar-test",
         declaration,
@@ -1028,7 +1028,7 @@ fn test_fresh_compacted_run_builds_its_dense_locators_in_one_allocation() {
     let (&id, run) = state.left_runs.first_key_value().unwrap();
     let mut locators = Vec::new();
     let allocations = allocation_counter::measure(|| {
-        locators = super::run::Run::fresh_locators(id, run.rows());
+        locators = super::run::Run::fresh_locators(id, run.rows()).collect();
     });
     assert_eq!(locators.len(), rows.len());
     assert!(

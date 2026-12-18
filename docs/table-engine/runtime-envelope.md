@@ -605,13 +605,17 @@ preserves downstream acceptance of later legal rows at `C`. The public
 `StreamOperator` trait gains no new control-injection or callback requirement.
 
 ASOF admission preflights shared keys, immutable run payload/identity columns,
-locator indexes, and workspace before committing a complete batch. Per-key
-locators preserve `(time, sequence)` order, while pending left locators use
-canonical `(time, key, sequence)` order. Finalization selects a closed prefix,
-materializes left/right locators through Arrow `take` or `interleave`, and
-commits that prefix only after output acceptance. Right eviction cuts expired
-or dominated payload prefixes and separately retires identity-only history when
-right progress or EOF permits. Its semantic state version is `3`;
+locator indexes, and workspace before committing a complete batch. Fresh
+right runs derive positions from row offsets while filling the per-key
+indexes. Unordered inputs can still need a temporary sort for duplicate
+detection. The admission budget retains its conservative workspace allowance.
+Restored runs use their separate live payload and identity positions.
+Per-key locators preserve `(time, sequence)` order, while pending left
+locators use canonical `(time, key, sequence)` order. Finalization selects a
+closed prefix, materializes left/right locators through Arrow `take` or
+`interleave`, and commits that prefix only after output acceptance.
+Right eviction cuts expired or dominated payload prefixes and separately
+retires identity-only history when right progress or EOF permits. Its semantic state version is `3`;
 layout/accounting version `12` uses `arrow-columnar-60.2.0` and stores canonical
 shared keys, per-run identity/payload columns, and control/index-capacity
 descriptors. Eligible source-history routes instead retain versioned callback
