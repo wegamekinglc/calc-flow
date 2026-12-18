@@ -558,6 +558,33 @@ async fn test_columnar_accepted_counter_overflow_installs_no_state() {
 }
 
 #[test]
+fn run_row_count_must_fit_the_checkpoint_before_assembly() {
+    let (mut operator, batch) = fixture();
+    let job = StreamJobContext::new(1, "asof", JsonMap::new(), None, CancellationToken::new());
+    let context = StreamOperatorContext::new(&job, "asof", None);
+    let batches = batch.table_payload().unwrap().batches();
+    // Exercise the validated count boundary without allocating billions of rows.
+    let mut input = admission::ValidatedInput {
+        index: 0,
+        watermark: None,
+        accepted: u64::from(u32::MAX),
+    };
+    assert!(matches!(
+        operator.prepare_record(batches, input, &context),
+        Ok(admission::PreparedRecord::Input(_))
+    ));
+    input.accepted += 1;
+    assert!(matches!(
+        operator.prepare_record(batches, input, &context),
+        Err(CalcFlowError::OperatorReason {
+            reason_code: StreamingFailureReason::AsofInvalidInput,
+            ..
+        })
+    ));
+    assert!(operator.state.is_empty());
+}
+
+#[test]
 fn test_multirecord_assembly_detaches_sliced_input_and_retains_its_reservation() {
     let (mut operator, _) = fixture();
     let large = "x".repeat(1 << 20);

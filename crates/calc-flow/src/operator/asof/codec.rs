@@ -1,12 +1,19 @@
 mod framing;
 
 use crate::{CalcFlowError, Result};
-use datafusion::arrow::{datatypes::Schema, ipc::writer::StreamWriter, record_batch::RecordBatch};
+use datafusion::arrow::{
+    datatypes::Schema,
+    ipc::writer::{StreamEncoder, StreamWriter},
+    record_batch::RecordBatch,
+};
 use sha2::{Digest as _, Sha256};
 use std::io::{self, Write};
 
-/// Bounded IPC sink over a caller-owned buffer. The growable writer fails
-/// closed when the encoded stream exceeds the supplied limit.
+fn workspace_exhausted() -> io::Error {
+    io::Error::other("ASOF bounded encoding workspace exhausted")
+}
+
+/// Bounded sink for the checkpoint control document.
 pub(super) struct BoundedWriter<'a> {
     bytes: &'a mut Vec<u8>,
     limit: usize,
@@ -24,9 +31,7 @@ impl Write for BoundedWriter<'_> {
             .checked_add(bytes.len())
             .is_some_and(|size| size <= self.limit);
         if !fits {
-            return Err(io::Error::other(
-                "ASOF bounded encoding workspace exhausted",
-            ));
+            return Err(workspace_exhausted());
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -35,26 +40,24 @@ impl Write for BoundedWriter<'_> {
         Ok(())
     }
 }
-fn write_batch(batch: &RecordBatch, output: &mut impl Write) -> Result<()> {
-    let mut writer = StreamWriter::try_new(output, batch.schema().as_ref())
-        .map_err(|error| super::arrow_error(&error))?;
-    writer
-        .write(batch)
-        .map_err(|error| super::arrow_error(&error))?;
-    writer.finish().map_err(|error| super::arrow_error(&error))
-}
-/// Encodes one row batch in a single pass through the reusable `scratch`
-/// buffer, then copies the exact bytes so the retained payload keeps the
-/// `len == capacity` allocation parity that checkpoint round-trips and the
-/// inventory charge rely on.
-pub(super) fn encode_batch(
-    batch: &RecordBatch,
-    limit: usize,
-    scratch: &mut Vec<u8>,
-) -> Result<Vec<u8>> {
-    scratch.clear();
-    write_batch(batch, &mut BoundedWriter::growable(scratch, limit))?;
-    Ok(scratch.clone())
+
+/// The IPC encoder can borrow the run's Arrow buffers. Check the entire
+/// stream length before copying them into one exact-capacity segment.
+pub(super) fn encode_batch(batch: &RecordBatch, limit: usize) -> Result<Vec<u8>> {
+    let mut encoder =
+        StreamEncoder::try_new(batch.schema_ref()).map_err(|e| super::arrow_error(&e))?;
+    let mut buffers = encoder.encode(batch).map_err(|e| super::arrow_error(&e))?;
+    buffers.extend(encoder.finish().map_err(|e| super::arrow_error(&e))?);
+    let size = buffers
+        .iter()
+        .try_fold(0usize, |size, buffer| size.checked_add(buffer.len()))
+        .filter(|&size| size <= limit)
+        .ok_or_else(|| super::arrow_error(&workspace_exhausted().into()))?;
+    let mut bytes = Vec::with_capacity(size);
+    for buffer in buffers {
+        bytes.extend_from_slice(&buffer);
+    }
+    Ok(bytes)
 }
 
 pub(super) fn decode_table_batch(
@@ -142,6 +145,46 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn asof_ipc_uses_one_exact_segment_with_the_original_stream_framing() {
+        use datafusion::arrow::array::StringArray;
+
+        let values = Int64Array::from_iter_values(0..65_538);
+        let strings = (0..65_538)
+            .map(|i| (i % 3 != 0).then_some("value"))
+            .collect::<StringArray>();
+        let batch = RecordBatch::try_from_iter([
+            ("n", Arc::new(values) as datafusion::arrow::array::ArrayRef),
+            ("s", Arc::new(strings) as datafusion::arrow::array::ArrayRef),
+        ])
+        .unwrap()
+        .slice(1, 65_536);
+        let mut expected = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut expected, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        let limit = expected.len();
+        let mut encoded = Vec::new();
+        let allocation = allocation_counter::measure(|| {
+            encoded = encode_batch(&batch, limit).unwrap();
+        });
+        assert_eq!(encoded.len(), limit);
+        assert_eq!(encoded.as_slice(), expected.as_slice());
+        assert_eq!(encoded.capacity(), limit);
+        let err = encode_batch(&batch, limit - 1).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ASOF bounded encoding workspace exhausted")
+        );
+        // Sliced strings may need rebased offsets, but no second IPC-sized buffer.
+        assert!(
+            allocation.bytes_max < (limit * 3 / 2) as u64,
+            "{allocation:?}"
+        );
+    }
+
+    #[test]
     fn asof_batch_framing_rejects_rows_above_limit_before_arrow_decode() {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",
@@ -151,7 +194,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))])
                 .unwrap();
-        let bytes = encode_batch(&batch, 1 << 20, &mut Vec::new()).unwrap();
+        let bytes = encode_batch(&batch, 1 << 20).unwrap();
         let digest = schema_digest(&schema).unwrap();
         assert!(decode_table_batch(&bytes, &digest, &schema, 1).is_err());
         assert_eq!(
