@@ -82,13 +82,16 @@ def observe(worker, calls):
 
 
 def run_round(binaries, case, iteration):
+    order = ARMS[::-1] if iteration % 2 else ARMS
+    allocations = {}
+    for arm in order:
+        with start(binaries[arm].with_name("counted"), case) as worker:
+            allocations[arm] = observe(worker, 0)
     with ExitStack() as stack:
         workers = {
             arm: stack.enter_context(start(binary, case))
             for arm, binary in binaries.items()
         }
-        order = ARMS[::-1] if iteration % 2 else ARMS
-        allocations = {arm: observe(workers[arm], 0) for arm in order}
         warmup = {arm: observe(workers[arm], CALLS) for arm in order}
         samples = [
             {
@@ -142,6 +145,9 @@ def main():
                     arm=arm,
                     source=(binary.parent / "source").read_text().strip(),
                     sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    counted_sha256=hashlib.sha256(
+                        binary.with_name("counted").read_bytes()
+                    ).hexdigest(),
                 )
             ),
             flush=True,

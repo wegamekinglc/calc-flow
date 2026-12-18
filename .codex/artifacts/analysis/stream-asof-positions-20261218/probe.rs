@@ -1,5 +1,5 @@
 // Compiled only in the two temporary benchmark archives.
-fn positions() {
+fn positions(observe: impl Fn(&mut dyn FnMut()) -> (u64, u64)) {
     const PENDING: usize = 4096;
     const RETAINED: usize = 65_536;
     let skew = std::env::var("ASOF_POSITIONS").unwrap() == "skew";
@@ -33,9 +33,7 @@ fn positions() {
             };
             collector.started = Instant::now();
             if calls == 0 {
-                let allocation = allocation_counter::measure(push);
-                peak = allocation.bytes_max;
-                allocated = allocation.bytes_total;
+                (peak, allocated) = observe(&mut push);
             } else {
                 push();
             }

@@ -24,7 +24,11 @@ from these two workloads.
 
 Use two independent rounds per case and a fresh process per arm and
 round. Capture right admission peak and cumulative allocated bytes on
-a separate untimed checked call. Warm up one pair. Measure ten alternating
+a separate untimed checked call. Before collecting any observations,
+split the probes into separate executables. The counting allocator can
+change the cost of growing buckets even outside the measurement window.
+Verify the timed executable has no allocation-counter symbols, and run
+memory checks in separate processes. Warm up one pair in the timing workers. Measure ten alternating
 pairs per round, reversing initial order in round two. Every observation
 averages 48 calls, including validation. Time right admission, first
 output and completion through the watermark. Exclude fixture and operator
