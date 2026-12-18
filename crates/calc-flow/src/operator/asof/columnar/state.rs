@@ -111,15 +111,44 @@ pub(super) struct IndexCapacities {
     pub(super) right_identities: Vec<u64>,
 }
 
+// Left positions and independently restored columns need no reference count.
+// Shared right columns advance their own heads over one immutable allocation.
+enum Positions {
+    Owned(Vec<RowLocator>),
+    Shared(Arc<Vec<RowLocator>>),
+}
+
+impl Default for Positions {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl Positions {
+    fn values(&self) -> &Vec<RowLocator> {
+        match self {
+            Self::Owned(values) => values,
+            Self::Shared(values) => values,
+        }
+    }
+
+    fn into_owned(self) -> Vec<RowLocator> {
+        match self {
+            Self::Owned(values) => values,
+            Self::Shared(values) => Arc::unwrap_or_clone(values),
+        }
+    }
+}
+
 #[derive(Default)]
 struct LocatorColumn {
-    values: Vec<RowLocator>,
+    positions: Positions,
     head: usize,
 }
 
 impl LocatorColumn {
     fn len(&self) -> usize {
-        self.values.len() - self.head
+        self.positions.values().len() - self.head
     }
 
     fn is_empty(&self) -> bool {
@@ -127,7 +156,7 @@ impl LocatorColumn {
     }
 
     fn rows(&self) -> &[RowLocator] {
-        &self.values[self.head..]
+        &self.positions.values()[self.head..]
     }
 
     fn first(&self) -> Option<RowLocator> {
@@ -135,11 +164,11 @@ impl LocatorColumn {
     }
 
     fn capacity_bytes(&self) -> usize {
-        self.values.capacity() * size_of::<RowLocator>()
+        self.positions.values().capacity() * size_of::<RowLocator>()
     }
 
     fn spare_bytes(&self) -> usize {
-        (self.values.capacity() - self.len()) * size_of::<RowLocator>()
+        (self.positions.values().capacity() - self.len()) * size_of::<RowLocator>()
     }
 
     fn drop_prefix(&mut self, count: usize) -> (usize, usize) {
@@ -147,7 +176,7 @@ impl LocatorColumn {
         assert!(count <= self.len());
         self.head += count;
         if self.is_empty() {
-            self.values = Vec::new();
+            self.positions = Positions::default();
             self.head = 0;
         }
         (before, self.capacity_bytes())
@@ -155,10 +184,10 @@ impl LocatorColumn {
 
     fn retain(&mut self, mut keep: impl FnMut(RowLocator) -> bool) -> (usize, usize) {
         let before = self.capacity_bytes();
-        let mut values = std::mem::take(&mut self.values);
+        let mut values = std::mem::take(&mut self.positions).into_owned();
         values.drain(..self.head);
         values.retain(|&locator| keep(locator));
-        self.values = values.into_boxed_slice().into_vec();
+        self.positions = Positions::Owned(values.into_boxed_slice().into_vec());
         self.head = 0;
         (before, self.capacity_bytes())
     }
@@ -178,7 +207,7 @@ impl LocatorColumn {
         }
         if self.is_empty() {
             // Projection charges the live length, excluding staging vector spare capacity.
-            self.values = incoming.into_boxed_slice().into_vec();
+            self.positions = Positions::Owned(incoming.into_boxed_slice().into_vec());
             self.head = 0;
             return (before, self.capacity_bytes());
         }
@@ -201,7 +230,7 @@ impl LocatorColumn {
         }
         merged.extend_from_slice(&existing[left..]);
         merged.extend_from_slice(&incoming[right..]);
-        self.values = merged;
+        self.positions = Positions::Owned(merged);
         self.head = 0;
         (before, self.capacity_bytes())
     }
@@ -270,6 +299,40 @@ struct PreparedRun {
 struct RightBucket {
     payloads: LocatorColumn,
     identities: LocatorColumn,
+}
+
+impl RightBucket {
+    fn can_share(&self, incoming: usize) -> bool {
+        // A few rows would save less than the Arc and Vec headers cost.
+        if self.payloads.is_empty() && self.identities.is_empty() {
+            return incoming >= 4;
+        }
+        // A watermark may have retired different prefixes of the same array.
+        std::ptr::eq(self.payloads.rows(), self.identities.rows())
+    }
+
+    fn merge_fresh(
+        &mut self,
+        rows: Vec<RowLocator>,
+        ordered: bool,
+        mut compare: impl FnMut(RowLocator, RowLocator) -> Ordering,
+    ) -> (usize, usize) {
+        // Charge both logical capacities even when their storage is shared.
+        let before = self.payloads.capacity_bytes() + self.identities.capacity_bytes();
+        if self.can_share(rows.len()) {
+            self.payloads.merge(rows, ordered, compare);
+            let merged = std::mem::take(&mut self.payloads.positions).into_owned();
+            let shared = Arc::new(merged);
+            self.payloads.positions = Positions::Shared(Arc::clone(&shared));
+            self.identities.positions = Positions::Shared(shared);
+            self.identities.head = 0;
+        } else {
+            self.payloads.merge(rows.clone(), ordered, &mut compare);
+            self.identities.merge(rows, ordered, compare);
+        }
+        let after = self.payloads.capacity_bytes() + self.identities.capacity_bytes();
+        (before, after)
+    }
 }
 
 const SELECTION_ROW_BYTES: usize = 72;
@@ -1359,26 +1422,15 @@ impl ColumnarState {
             if rows.is_empty() {
                 continue;
             }
-            let (before, after) = {
-                let runs = &self.right_runs;
-                self.right_by_key[group].payloads.merge(
-                    rows.clone(),
-                    ordered_by_key,
-                    |left, right| compare_identity(runs, left, right),
-                )
-            };
-            self.adjust_index(before, after);
-            let (before, after) = {
-                let runs = &self.right_runs;
-                self.right_by_key[group]
-                    .identities
-                    .merge(rows, ordered_by_key, |left, right| {
-                        compare_identity(runs, left, right)
-                    })
-            };
+            let runs = &self.right_runs;
+            let (before, after) =
+                self.right_by_key[group].merge_fresh(rows, ordered_by_key, |left, right| {
+                    compare_identity(runs, left, right)
+                });
             self.adjust_index(before, after);
         }
     }
+
     fn install_right_restored(
         &mut self,
         run_id: u64,
@@ -2097,7 +2149,7 @@ fn restore_locator_capacity(column: &mut LocatorColumn, bytes: u64) -> Option<()
     }
     let mut values = Vec::with_capacity(capacity);
     values.extend_from_slice(column.rows());
-    column.values = values;
+    column.positions = Positions::Owned(values);
     column.head = 0;
     Some(())
 }
@@ -2118,12 +2170,12 @@ fn replace_projected_column(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{record, spec, state};
+    use super::super::tests::{admit, record, spec, state};
     use super::{RowLocator, Run, SingletonMinimum, admission, payload_prefix_len};
     use std::cell::Cell;
 
     #[test]
-    fn ordered_right_run_allocates_only_the_two_resident_locator_columns() {
+    fn ordered_right_run_allocates_one_shared_position_column() {
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         use std::sync::Arc;
 
@@ -2154,10 +2206,47 @@ mod tests {
         assert_eq!(state.right_by_key[0].payloads.len(), ROWS);
         assert_eq!(state.right_by_key[0].identities.len(), ROWS);
         let column = ROWS * size_of::<RowLocator>();
-        // Allow the key and run bookkeeping but no third full-size vector.
-        let bound = 2 * column + column / 4;
+        // Allow the key and run bookkeeping but no second full-size vector.
+        let bound = column + column / 4;
         assert!(allocation.bytes_max <= bound as u64, "{allocation:?}");
         assert!(allocation.bytes_total <= bound as u64, "{allocation:?}");
+        drop(state);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn right_indexes_split_on_append_after_partial_payload_eviction() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mut state = state(&spec(0, 128, 1 << 20), &pool);
+        let rows = |start| {
+            record(
+                &(start..start + 16)
+                    .rev()
+                    .map(|i| (1, i, i, None))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for start in [0, 16] {
+            admit(&mut state, 1, &rows(start)).unwrap();
+            let bucket = &state.right_by_key[0];
+            assert!(std::ptr::eq(
+                bucket.payloads.rows(),
+                bucket.identities.rows()
+            ));
+        }
+        let retired = state.evict(super::super::Progress {
+            left_watermark: Some(8),
+            ..super::super::Progress::default()
+        });
+        assert_eq!((retired.payloads, retired.identities), (8, 0));
+        admit(&mut state, 1, &rows(32)).unwrap();
+        let bucket = &state.right_by_key[0];
+        assert_eq!((bucket.payloads.len(), bucket.identities.len()), (40, 48));
+        assert_eq!(bucket.payloads.rows(), &bucket.identities.rows()[8..]);
+        assert!(admit(&mut state, 1, &record(&[(1, 3, 3, None)])).is_err());
         drop(state);
         assert_eq!(pool.reserved(), 0);
     }

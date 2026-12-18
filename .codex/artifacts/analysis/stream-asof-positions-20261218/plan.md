@@ -39,6 +39,25 @@ comparisons or adverse p50, p95 or sustained rate. Do not add samples.
 Budget 600 seconds total including workers, fixtures, memory checks,
 warmup, timing, validation and cleanup.
 
+## Shared right indexes
+
+Hold the [initial version](initial.jsonl.gz) at
+`f66273b7e22946beff8a3ae8f333ea2ea57e5ba9`. Hot-key right admission
+p50 increased from 2.435 to 2.554 ms and completion p95 increased from
+3.074 to 3.294 ms. All three hot-key comparisons were inconclusive.
+Uniform keys improved on all three timings. Keep every observation separate.
+
+The next implementation shares the immutable positions when right
+payloads and identities have the same rows and separates the columns when
+the two live prefixes diverge. Verify independent eviction, appending,
+duplicate checks and unchanged logical charges in tests. Reuse the same
+baseline binaries, probe source, two cases, CPU, 48 calls per observation,
+one warmup pair, ten alternating pairs per round, two independent rounds,
+separate allocation measurements and all gates above. Allow 4–10 minutes
+for the new candidate build and 600 seconds in total for this comparison.
+Record the candidate commit and both executable digests before sampling.
+These timings cover fresh admission and settlement only.
+
 ## Replay
 
 From the repository root with Python 3.13 and the required Rust dependencies

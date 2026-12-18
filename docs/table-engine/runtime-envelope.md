@@ -607,7 +607,11 @@ preserves downstream acceptance of later legal rows at `C`. The public
 ASOF admission preflights shared keys, immutable run payload/identity columns,
 locator indexes, and workspace before committing a complete batch. Fresh
 right runs derive positions from row offsets while filling the per-key
-indexes. Unordered inputs can still need a temporary sort for duplicate
+indexes. A new right bucket with at least four rows shares one immutable
+array of positions between its payload and identity indexes. Their live
+prefixes advance independently. Appends merge once while the live slices
+coincide and separately after they diverge. Both logical capacities remain
+charged. Unordered inputs can still need a temporary sort for duplicate
 detection. The admission budget retains its conservative workspace allowance.
 Restored runs use their separate live payload and identity positions.
 Per-key locators preserve `(time, sequence)` order, while pending left

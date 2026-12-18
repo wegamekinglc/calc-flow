@@ -81,7 +81,7 @@ fn select(state: &ColumnarState, frontier: Option<i64>, ended: bool, limit: usiz
     state.select_prefix(state.finalizable_len(frontier, ended, limit))
 }
 
-fn admit(state: &mut ColumnarState, side: usize, input: &RecordBatch) -> Result<()> {
+pub(super) fn admit(state: &mut ColumnarState, side: usize, input: &RecordBatch) -> Result<()> {
     state.admit(
         PreparedRecord::Input(input),
         ValidatedInput {
