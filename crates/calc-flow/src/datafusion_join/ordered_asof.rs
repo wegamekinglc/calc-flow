@@ -240,13 +240,16 @@ impl OrderedAsof {
 type Winners<'a> = HashMap<&'a str, (Option<u64>, Option<f64>), RandomState>;
 
 impl Probe {
-    fn complete_group(
+    fn complete_non_null_group(
         &self,
         first: usize,
         stamp: i64,
         width: usize,
     ) -> Option<(&Prices, std::ops::Range<usize>)> {
         let block = self.right.get(first)?;
+        if block.keys.null_count() != 0 || block.values.null_count() != 0 {
+            return None;
+        }
         let times = block.times.values();
         let start = times.partition_point(|&t| t < stamp);
         let end = start + width;
@@ -273,10 +276,7 @@ impl Probe {
         rows: std::ops::Range<usize>,
         stop: Option<&CancellationToken>,
     ) -> Option<&[f64]> {
-        let (block, right) = self.complete_group(first, stamp, rows.len())?;
-        if block.keys.null_count() != 0 || block.values.null_count() != 0 {
-            return None;
-        }
+        let (block, right) = self.complete_non_null_group(first, stamp, rows.len())?;
         let mut previous = None;
         for (i, j) in rows.zip(right.clone()) {
             if i.is_multiple_of(256) && stop.is_some_and(CancellationToken::is_cancelled) {
