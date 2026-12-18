@@ -672,6 +672,13 @@ must match. The report retains both sides under `oracle_source_sha256` and
 `oracle_<module>_sha256`. A null baseline for `datafusion_oracles` records
 the file's verified absence from that checkout.
 
+After the December 17 release, commit `32d3d90f` added a `cs_winsorize` branch
+to `report_operator_oracles.py`. None of the nine stream operator scenarios
+calls it. Only those Python nodes at the four reviewed scales accept this
+ordered helper change. All four blocks must match the same pinned test file,
+`warm_stream.py` and `rolling_indicator_comparison.py`. The report retains
+both helper hashes under `oracle_report_operator_oracles_sha256`.
+
 For an older baseline, a reviewed node can receive `new-coverage` only if
 the sealed Git tree lacks its test file. Both baseline blocks must be
 populated, and both candidate blocks must agree on identity and match the

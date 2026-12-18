@@ -1,4 +1,4 @@
-"""Exact pytest nodes and checkout bytes for the December 13 oracle review."""
+"""Exact pytest nodes and checkout bytes for reviewed oracle changes."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ _ARRAY_SUPPORT = (
     "8899c389850ac600c1bf9c9310a28da56ed641505f3970c35f298747e0865aef",
     "f793115e40dfb0203402608ee3281300d95c73d266f6cdb04057ff949ee2730f",
 )
+_STREAM_SOURCE = "067565aaad2abe397a781b331ff25de43af4d58be26baad4323e383eaa5409c0"
+_STREAM_ORACLE = "5c54407bde1fb0835b79dc4984776e9fe63d100d12f6047f3875533b51cb49a4"
 ORACLE_HASHES = {
     "benchmarks/test_array_kernel.py": {
         "source": (
@@ -55,7 +57,7 @@ ORACLE_HASHES = {
     "benchmarks/test_stream_operators.py": {
         "source": (
             "37a04983f632c5b680101240528564b45ae8d977a85e714013a3002245735e80",
-            "067565aaad2abe397a781b331ff25de43af4d58be26baad4323e383eaa5409c0",
+            _STREAM_SOURCE,
         ),
         "warm_stream": (
             "be98dcdb8945ea6733e4d9ddcf3ff5f5db15a5d48871618fd973826c4a34c83e",
@@ -65,10 +67,7 @@ ORACLE_HASHES = {
             "225b6bf13b4b7f337ceecf5579a3b7f54f99ab758b072185088507d7ab16b81a",
         )
         * 2,
-        "report_operator_oracles": (
-            "5c54407bde1fb0835b79dc4984776e9fe63d100d12f6047f3875533b51cb49a4",
-        )
-        * 2,
+        "report_operator_oracles": (_STREAM_ORACLE,) * 2,
     },
     "benchmarks/test_symbolic_baseline.py": {
         "source": (
@@ -78,6 +77,33 @@ ORACLE_HASHES = {
         "symbolic_support": (SYMBOLIC_SUPPORT_SHA256,) * 2,
     },
 }
+
+# calc-flow-python-v2026.12.17 -> 32d3d90f added only the cs_winsorize
+# oracle. None of the stream scenarios invoke it, even outside the timer.
+STREAM_ORACLE_HASHES = {
+    **ORACLE_HASHES["benchmarks/test_stream_operators.py"],
+    "source": (_STREAM_SOURCE,) * 2,
+    "report_operator_oracles": (
+        _STREAM_ORACLE,
+        "19d536e75d98c8cd8d61eff7ab2ad9abe5599c32ec02d2784b7b2d60c470ff70",
+    ),
+}
+STREAM_OPERATOR_CASES = frozenset(
+    "benchmarks/test_stream_operators.py::test_stream_operator_lifecycle"
+    f"[{scale}-{scenario}]"
+    for scale in LEGACY_SCALES
+    for scenario in (
+        "expression",
+        "sql",
+        "rolling_state",
+        "rolling_scan_64",
+        "rolling_scan_256",
+        "cross_section",
+        "window_aggregate",
+        "stream_join",
+        "stream_asof_join",
+    )
+)
 
 
 def _python_nodes(scale: str):
@@ -110,21 +136,6 @@ def _python_nodes(scale: str):
         f"repeated_compiled_plan_execution[{scale}]",
     ):
         yield f"benchmarks/test_datafusion.py::test_{node}"
-    for scenario in (
-        "expression",
-        "sql",
-        "rolling_state",
-        "rolling_scan_64",
-        "rolling_scan_256",
-        "cross_section",
-        "window_aggregate",
-        "stream_join",
-        "stream_asof_join",
-    ):
-        yield (
-            "benchmarks/test_stream_operators.py::test_stream_operator_lifecycle"
-            f"[{scale}-{scenario}]"
-        )
     for node in (
         f"projection_twenty_derived_columns[{scale}]",
         f"sce05_row_local_milestone_pair[{scale}]",
@@ -142,9 +153,8 @@ def _python_nodes(scale: str):
 
 
 ORACLE_CASES = {
-    "python": frozenset(
-        name for scale in LEGACY_SCALES for name in _python_nodes(scale)
-    ),
+    "python": STREAM_OPERATOR_CASES
+    | frozenset(name for scale in LEGACY_SCALES for name in _python_nodes(scale)),
     "lifecycle": frozenset(
         {
             "benchmarks/test_symbolic_baseline.py::"
