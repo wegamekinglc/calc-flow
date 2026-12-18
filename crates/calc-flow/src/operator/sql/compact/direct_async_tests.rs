@@ -516,3 +516,20 @@ async fn test_direct_compact_large_string_export_yields_inside_one_value() {
     assert!(uninstalled);
     assert_eq!(paid, before);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_keyed_checkpoint_first_poll_does_not_copy_all_groups() {
+    let name = "bounded-keyed-export-poll";
+    let (mut operator, job, expected, pool) = seeded(name).await;
+    let before = pool.reserved();
+    let context = StreamOperatorContext::new(&job, name, None);
+    let allocations = allocation_counter::measure(|| {
+        let mut work = operator.prepare_checkpoint_async(&context);
+        let mut task = Context::from_waker(Waker::noop());
+        assert!(work.as_mut().poll(&mut task).is_pending());
+    });
+    assert_eq!(pool.reserved(), before);
+    assert!(allocations.bytes_max < 256 * 1024, "{allocations:?}");
+    operator.prepare_checkpoint_async(&context).await.unwrap();
+    same_snapshot(&expected, &operator.checkpoint(Epoch::INITIAL).unwrap());
+}

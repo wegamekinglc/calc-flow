@@ -8,7 +8,6 @@ use super::{
     IncrementalSql, MemoryReservation, RecordBatch, Result, ScalarValue, Schema, SchemaRef,
     checked_bytes, df_error, ensure_reservation, native_grouped_result,
 };
-use crate::operator::keyed::ExportValue;
 use datafusion::arrow::{
     array::{Array, Int64Array, LargeStringArray, StringArray, UInt64Array},
     datatypes::FieldRef,
@@ -17,7 +16,7 @@ use datafusion::arrow::{
 const STATE_CHUNK_ROWS: usize = 128;
 
 #[derive(Clone, Copy)]
-enum StateColumn {
+pub(super) enum StateColumn {
     Key(usize),
     Aggregate(usize, usize),
 }
@@ -531,20 +530,6 @@ impl IncrementalSql {
         }
     }
 
-    fn keyed_export_rows(
-        &self,
-        slots: Option<&[usize]>,
-        name: &str,
-    ) -> Result<Vec<Vec<ExportValue>>> {
-        if let Some(keyed) = &self.keyed_sum {
-            keyed.export_rows(slots)
-        } else if let Some(keyed) = &self.keyed_state {
-            keyed.export_rows(slots)
-        } else {
-            Err(df_error(name, "keyed aggregate plan is missing"))
-        }
-    }
-
     async fn export_keyed_async(
         &self,
         slots: Option<&[usize]>,
@@ -552,8 +537,7 @@ impl IncrementalSql {
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<PaidNativeStateRecords> {
         let (descriptor, reservation) = self.prepare_keyed_export(slots, name)?;
-        let rows = self.keyed_export_rows(slots, name)?;
-        let mut cursor = export::ScalarExportCursor::new(rows, descriptor, reservation, name);
+        let mut cursor = export::KeyedExportCursor::new(self, slots, descriptor, reservation, name);
         loop {
             if cursor.step(&mut check)? {
                 break;

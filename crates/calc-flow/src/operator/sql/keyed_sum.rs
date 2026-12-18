@@ -1,3 +1,4 @@
+use super::compact_state::StateColumn as WireColumn;
 use super::{
     AggregateFunctionExpr, ArrayRef, BooleanArray, CHUNK_ROWS, GroupKey, Int64Array, RETRACT,
     RecordBatch, Result, ScalarValue, SchemaRef, UInt64Array, UPSERT, grouped_sum, predicate,
@@ -211,22 +212,6 @@ impl KeyedSum {
         })
     }
 
-    pub(super) fn export_rows(&self, slots: Option<&[usize]>) -> Result<Vec<Vec<ExportValue>>> {
-        let state = self.lock();
-        let count = slots.map_or(state.keys.len(), <[usize]>::len);
-        (0..count)
-            .map(|row| {
-                let slot = slots.map_or(row, |slots| slots[row]);
-                let group = GroupId::new(slot)?;
-                let mut values = (0..state.keys.fields_len())
-                    .map(|column| state.keys.export_value(group, column))
-                    .collect::<Result<Vec<_>>>()?;
-                values.push(ExportValue::Scalar(state.sums.value(group).scalar()));
-                Ok(values)
-            })
-            .collect()
-    }
-
     pub(super) fn export(
         &self,
         slots: Option<&[usize]>,
@@ -290,7 +275,7 @@ impl KeyedSum {
         self.lock().keys.canonical_bytes()
     }
 
-    fn lock(&self) -> MutexGuard<'_, KeyedSumState> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, KeyedSumState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -998,6 +983,20 @@ fn combine_change_records(schema: &SchemaRef, records: &[RecordBatch]) -> Result
 }
 
 impl KeyedSumState {
+    pub(super) fn export_value(
+        &self,
+        group: GroupId,
+        column: WireColumn,
+    ) -> Result<ExportValue<'_>> {
+        match column {
+            WireColumn::Key(index) => self.keys.export_value(group, index),
+            WireColumn::Aggregate(0, 0) => Ok(ExportValue::Scalar(self.sums.value(group).scalar())),
+            WireColumn::Aggregate(_, _) => {
+                Err(super::df_error("keyed SUM", "unexpected checkpoint field"))
+            }
+        }
+    }
+
     fn flush_versions(
         &self,
         schema: &SchemaRef,

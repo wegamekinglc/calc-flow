@@ -1,3 +1,4 @@
+use super::compact_state::StateColumn as WireColumn;
 use super::{
     AggregateFunctionExpr, ArrayRef, BooleanArray, CHUNK_ROWS, GroupKey, PartialGroups,
     RecordBatch, Result, ScalarValue, SchemaRef, df_error, global_record, grouped_float,
@@ -284,29 +285,6 @@ impl KeyedState {
         Ok(transaction)
     }
 
-    pub(super) fn export_rows(&self, slots: Option<&[usize]>) -> Result<Vec<Vec<ExportValue>>> {
-        let state = self.lock();
-        let count = slots.map_or(state.groups, <[usize]>::len);
-        (0..count)
-            .map(|row| {
-                let slot = slots.map_or(row, |slots| slots[row]);
-                let group = GroupId::new(slot)?;
-                let mut values = match &state.keys {
-                    Some(keys) => (0..keys.fields_len())
-                        .map(|column| keys.export_value(group, column))
-                        .collect::<Result<Vec<_>>>()?,
-                    None => Vec::new(),
-                };
-                for aggregate in &state.aggregates {
-                    for column in &aggregate.states {
-                        values.push(column.export_value(group));
-                    }
-                }
-                Ok(values)
-            })
-            .collect()
-    }
-
     pub(super) fn export(
         &self,
         slots: Option<&[usize]>,
@@ -432,7 +410,7 @@ impl KeyedState {
         self.lock().aggregates[aggregate].states[field].values[group.index()].clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1224,18 +1202,6 @@ impl StateColumn {
         .then_some(size_of::<ScalarValue>() + OUTPUT_SCALAR_OVERHEAD)
     }
 
-    fn export_value(&self, group: GroupId) -> ExportValue {
-        match &self.values[group.index()] {
-            ScalarValue::Utf8(value) => {
-                ExportValue::Utf8(value.as_ref().map(|value| Arc::<str>::from(value.as_str())))
-            }
-            ScalarValue::LargeUtf8(value) => {
-                ExportValue::LargeUtf8(value.as_ref().map(|value| Arc::<str>::from(value.as_str())))
-            }
-            value => ExportValue::Scalar(value.clone()),
-        }
-    }
-
     fn array(&self, groups: &[GroupId]) -> Result<ArrayRef> {
         if groups.is_empty() {
             return Ok(datafusion::arrow::array::new_empty_array(
@@ -1252,6 +1218,28 @@ impl StateColumn {
 }
 
 impl State {
+    pub(super) fn export_value(
+        &self,
+        group: GroupId,
+        column: WireColumn,
+    ) -> Result<ExportValue<'_>> {
+        match column {
+            WireColumn::Key(index) => self
+                .keys
+                .as_ref()
+                .ok_or_else(|| df_error("keyed export", "missing key columns"))?
+                .export_value(group, index),
+            WireColumn::Aggregate(aggregate, field) => {
+                let value = &self.aggregates[aggregate].states[field].values[group.index()];
+                Ok(match value {
+                    ScalarValue::Utf8(v) => ExportValue::Utf8(v.as_deref()),
+                    ScalarValue::LargeUtf8(v) => ExportValue::LargeUtf8(v.as_deref()),
+                    value => ExportValue::Scalar(value.clone()),
+                })
+            }
+        }
+    }
+
     fn grow(&mut self, groups: usize) -> Result<()> {
         let new = groups.saturating_sub(self.groups);
         let width = self.aggregates.iter().try_fold(
