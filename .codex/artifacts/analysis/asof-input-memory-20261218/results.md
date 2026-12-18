@@ -1,5 +1,7 @@
 # Batch Join results
 
+## Ordered and interval allocations
+
 All four workloads improved under the repository paired rule. The time and
 rate columns are baseline → candidate. p50 and p95 are for block means.
 Intervals compare elapsed time in two independent rounds.
@@ -40,3 +42,24 @@ separate. These symbol sizes are diagnostic only. They cannot identify the
 cause of earlier fluctuations. The ordered workload exercises aligned
 keys. Other key orders, nullable fallback and split timestamp groups have
 correctness coverage only.
+
+## Ordered probe helper
+
+The [helper extraction](plan.md#ordered-probe-complexity-fix) at
+`a3bd4e7d29324e8b5fbb3624d5730f81394d6f28` was held. The first interval
+round was inconclusive under the paired rule. The second round alone
+cannot clear it. All 2,112 calls passed the oracle. These independent
+[measurements](helper.jsonl.gz) use the same baseline and units as above.
+The release build took 5m09s. Measurement took 220.46 s.
+
+| Case            | p50 ms           | p95 ms           | M rows/s       | Hot peak MiB    | Time delta R1     | Time delta R2     | Verdict      |
+|-----------------|------------------|------------------|----------------|-----------------|-------------------|-------------------|--------------|
+| ASOF reverse 16 | 108.372 → 78.421 | 114.668 → 87.741 | 9.29 → 12.60   | 340.79 → 294.11 | -29.21 to -18.68% | -30.12 to -21.59% | improved     |
+| ASOF reverse 1  | 111.265 → 81.111 | 117.349 → 89.235 | 8.94 → 12.17   | 291.94 → 282.65 | -27.59 to -20.89% | -31.97 to -22.24% | improved     |
+| ASOF ordered    | 13.497 → 7.962   | 14.301 → 9.020   | 74.29 → 124.58 | 302.38 → 306.23 | -45.11 to -40.31% | -41.39 to -34.63% | improved     |
+| Interval        | 16.304 → 13.737  | 19.245 → 17.397  | 7.84 → 9.22    | 387.05 → 368.93 | -21.35 to 5.82%   | -24.39 to -15.64% | inconclusive |
+
+Ordered peak RSS increased by 3.86 MiB. File-backed RSS at return grew
+by 6.17 MiB and anonymous RSS fell by 2.37 MiB. For interval, the first
+round includes 12.86 → 13.61 ms in its last pair. Retain all pairs and
+do not pool any observations across builds.

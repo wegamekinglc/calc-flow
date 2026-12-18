@@ -392,15 +392,7 @@ fn interval_memory_writes_primitive_output_once() {
         NativeInput::new(&left).unwrap(),
         NativeInput::new(&right).unwrap(),
     );
-    let schema = Arc::new(Schema::new(vec![
-        spec.left.schema.field(1).clone(),
-        spec.right
-            .schema
-            .field(1)
-            .clone()
-            .with_name("right_sequence"),
-        spec.right.schema.field(3).clone(),
-    ]));
+    let schema = band_schema(&spec);
     let mut state = BandState::new(&spec, schema, 8192, 0, 1).unwrap();
     let cost = allocation_counter::measure(|| {
         let batch = state.next_batch().unwrap().unwrap();
@@ -424,4 +416,165 @@ fn interval_memory_writes_primitive_output_once() {
         retained < 4096,
         "short final batch retained {retained} bytes"
     );
+}
+
+fn band_schema(spec: &BandSpec) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        spec.left.schema.field(1).clone(),
+        spec.right
+            .schema
+            .field(1)
+            .clone()
+            .with_name("right_sequence"),
+        spec.right.schema.field(3).clone(),
+    ]))
+}
+
+#[test]
+fn interval_probe_memory_skips_left_projection() {
+    let left = batch(&vec![(10, 0, "S", Some(1.0)); 8192]);
+    let right = batch(&[(10, 1, "S", Some(3.0))]);
+    let spec = interval_spec(
+        NativeInput::new(&left).unwrap(),
+        NativeInput::new(&right).unwrap(),
+    );
+    let schema = band_schema(&spec);
+    let cost = allocation_counter::measure(|| {
+        std::hint::black_box(BandState::new(&spec, schema, 64, 0, 4).unwrap());
+    });
+    // Copying even one numeric left column would need 64 KiB.
+    assert!(cost.bytes_total < 16 * 1024, "{cost:?}");
+}
+
+#[test]
+fn interval_probe_memory_skips_unused_dense_cursors() {
+    let left = batch(&[(10, 0, "S", Some(1.0))]);
+    let right = batch(&[(10, 1, "S", Some(3.0)), (11, 2, "S", None)]);
+    let mut spec = interval_spec(
+        NativeInput::new(&left).unwrap(),
+        NativeInput::new(&right).unwrap(),
+    );
+    spec.offsets = (0..2048).collect();
+    let schema = band_schema(&spec);
+    let _first = BandState::new(&spec, schema.clone(), 64, 0, 4).unwrap();
+    let cost = allocation_counter::measure(|| {
+        std::hint::black_box(BandState::new(&spec, schema, 64, 1, 4).unwrap());
+    });
+    assert!(cost.bytes_total < 4096, "{cost:?}");
+}
+
+#[test]
+fn interval_probe_preserves_strides_across_slices_and_partial_windows() {
+    use crate::datafusion::datafusion_join::tests::combined;
+
+    let left = combined(&batch(&[
+        (1, 10, "A", Some(2.0)),
+        (1, 11, "B", Some(5.0)),
+        (2, 12, "B", Some(3.0)),
+        (1, 13, "A", None),
+        (1, 14, "A", Some(1.0)),
+    ]));
+    let right = batch(&[
+        (0, 0, "A", Some(1.0)),
+        (1, 1, "A", None),
+        (2, 2, "A", Some(3.0)),
+        (0, 3, "B", Some(4.0)),
+        (1, 4, "B", Some(5.0)),
+        (2, 5, "B", Some(6.0)),
+    ]);
+    let mut spec = interval_spec(
+        NativeInput {
+            schema: left.schema(),
+            batches: vec![
+                left.slice(0, 0),
+                left.slice(0, 2),
+                left.slice(2, 0),
+                left.slice(2, 1),
+                left.slice(3, 2),
+                left.slice(5, 0),
+            ]
+            .into(),
+        },
+        NativeInput::new(&right).unwrap(),
+    );
+    spec.offsets = Arc::from([-1, 0, 1]);
+    let schema = band_schema(&spec);
+    let check = |partition,
+                 expected_sizes: &[usize],
+                 ids: Vec<u64>,
+                 refs: Vec<u64>,
+                 values: Vec<Option<f64>>| {
+        let mut state = BandState::new(&spec, schema.clone(), 4, partition, 2).unwrap();
+        let mut batches = Vec::new();
+        for &size in expected_sizes {
+            let result = state.next_batch().unwrap().unwrap();
+            assert_eq!(result.num_rows(), size);
+            batches.push(result);
+        }
+        assert!(state.next_batch().unwrap().is_none());
+        let actual = concat_batches(&schema, &batches).unwrap();
+        assert_eq!(actual.column(0).as_ref(), &UInt64Array::from(ids));
+        assert_eq!(actual.column(1).as_ref(), &UInt64Array::from(refs));
+        assert_eq!(actual.column(2).as_ref(), &Float64Array::from(values));
+    };
+    check(
+        0,
+        &[4, 4],
+        vec![10, 10, 10, 12, 12, 14, 14, 14],
+        vec![0, 1, 2, 4, 5, 0, 1, 2],
+        vec![
+            Some(2.),
+            None,
+            Some(6.),
+            Some(15.),
+            Some(18.),
+            Some(1.),
+            None,
+            Some(3.),
+        ],
+    );
+    check(
+        1,
+        &[4, 2],
+        vec![11, 11, 11, 13, 13, 13],
+        vec![3, 4, 5, 0, 1, 2],
+        vec![Some(20.), Some(25.), Some(30.), None, None, None],
+    );
+}
+
+#[test]
+fn interval_dense_window_keeps_null_sequences() {
+    let source = sliced_right_source();
+    let input = |len| NativeInput {
+        schema: source.schema(),
+        batches: Arc::from([source.slice(6, len)]),
+    };
+    let mut spec = interval_spec(input(1), input(2));
+    spec.offsets = Arc::from([0, 1]);
+    let mut state = BandState::new(&spec, band_schema(&spec), 2, 0, 1).unwrap();
+    let out = state.next_batch().unwrap().unwrap();
+    assert_eq!(out.column(0).null_count(), 2);
+    assert_eq!(
+        out.column(1).as_ref(),
+        &UInt64Array::from(vec![None, Some(4)])
+    );
+    assert_eq!(
+        out.column(2).as_ref(),
+        &Float64Array::from(vec![121., 231.])
+    );
+}
+
+#[test]
+fn interval_dense_window_validates_the_last_timestamp() {
+    let max = crate::datafusion_interval::representable_bounds(TimeUnit::Microsecond).1;
+    let left = batch(&[(max, 0, "S", None)]);
+    let right = batch(&[(max, 1, "S", None), (max + 1, 2, "S", None)]);
+    let mut spec = interval_spec(
+        NativeInput::new(&left).unwrap(),
+        NativeInput::new(&right).unwrap(),
+    );
+    spec.offsets = Arc::from([0, 1]);
+    let mut state = BandState::new(&spec, band_schema(&spec), 2, 0, 1).unwrap();
+    let error = state.next_batch().unwrap_err();
+    assert!(error.to_string().contains("Timestamp out of range"));
 }

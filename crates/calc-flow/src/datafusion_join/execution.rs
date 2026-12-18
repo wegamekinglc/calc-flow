@@ -380,7 +380,42 @@ struct BandEntry {
 struct KeyBand {
     entries: Vec<BandEntry>,
     dense_step: Option<i64>,
-    offset_indices: Vec<Option<i64>>,
+    offsets: BandOffsets,
+}
+
+#[derive(Debug)]
+enum BandOffsets {
+    Consecutive(i64),
+    Individual(Vec<Option<i64>>),
+}
+
+impl BandOffsets {
+    fn new(step: Option<i64>, offsets: &[i64]) -> Self {
+        let Some(step) = step else {
+            return Self::Individual(Vec::new());
+        };
+        if offsets.len() > 1
+            && offsets[0] % step == 0
+            && offsets
+                .windows(2)
+                .all(|pair| pair[1].checked_sub(pair[0]) == Some(step))
+        {
+            return Self::Consecutive(offsets[0] / step);
+        }
+        Self::Individual(
+            offsets
+                .iter()
+                .map(|offset| (offset % step == 0).then(|| offset / step))
+                .collect(),
+        )
+    }
+
+    fn index(&self, position: usize) -> Option<i128> {
+        match self {
+            Self::Consecutive(first) => Some(i128::from(*first) + position as i128),
+            Self::Individual(indices) => indices[position].map(i128::from),
+        }
+    }
 }
 
 fn band_step(entries: &[BandEntry]) -> Option<i64> {
@@ -420,53 +455,49 @@ fn index_bands(groups: BandGroups, spec: &BandSpec) -> BandMap {
             let index = indices.len();
             indices.insert(key, index);
             let dense_step = band_step(&entries);
-            let offset_indices = dense_step.map_or_else(Vec::new, |step| {
-                spec.offsets
-                    .iter()
-                    .map(|offset| (offset % step == 0).then(|| offset / step))
-                    .collect()
-            });
             KeyBand {
                 entries,
                 dense_step,
-                offset_indices,
+                offsets: BandOffsets::new(dense_step, &spec.offsets),
             }
         })
         .collect();
     BandMap { indices, entries }
 }
 
-type BandRightInputs<'a> = (
-    &'a StringArray,
-    Timestamps,
-    &'a UInt64Array,
-    &'a Float64Array,
-);
+struct BandInputs<'a> {
+    keys: &'a StringArray,
+    times: Timestamps,
+    sequences: &'a UInt64Array,
+    prices: &'a Float64Array,
+}
 
-fn band_right_inputs(
-    right: &RecordBatch,
-    key: usize,
-    time: usize,
-    sequence: usize,
-    price: usize,
-) -> DataFusionResult<BandRightInputs<'_>> {
-    let right_keys = right
+fn band_inputs(
+    batch: &RecordBatch,
+    [key, time, sequence, price]: [usize; 4],
+) -> DataFusionResult<BandInputs<'_>> {
+    let keys = batch
         .column(key)
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or_else(|| DataFusionError::Internal("native band key must be Utf8".into()))?;
-    let right_times = timestamps(right.column(time))?;
-    let right_sequences = right
+    let times = timestamps(batch.column(time))?;
+    let sequences = batch
         .column(sequence)
         .as_any()
         .downcast_ref::<UInt64Array>()
         .ok_or_else(|| DataFusionError::Internal("native band sequence must be UInt64".into()))?;
-    let right_prices = right
+    let prices = batch
         .column(price)
         .as_any()
         .downcast_ref::<Float64Array>()
         .ok_or_else(|| DataFusionError::Internal("native band price must be Float64".into()))?;
-    Ok((right_keys, right_times, right_sequences, right_prices))
+    Ok(BandInputs {
+        keys,
+        times,
+        sequences,
+        prices,
+    })
 }
 
 fn band_entry(time: i64, row: usize, sequences: &UInt64Array, prices: &Float64Array) -> BandEntry {
@@ -481,12 +512,19 @@ fn build_bands(spec: &BandSpec) -> DataFusionResult<BandMap> {
     let mut groups = BandGroups::default();
     // Visit the original batches in order so stable sorting preserves tied rows.
     for batch in spec.right.batches.iter() {
-        let (keys, times, sequences, prices) = band_right_inputs(
+        let BandInputs {
+            keys,
+            times,
+            sequences,
+            prices,
+        } = band_inputs(
             batch,
-            spec.right_key,
-            spec.right_time,
-            spec.right_sequence,
-            spec.right_price,
+            [
+                spec.right_key,
+                spec.right_time,
+                spec.right_sequence,
+                spec.right_price,
+            ],
         )?;
         for row in 0..times.len() {
             if keys.is_null(row) {
@@ -516,8 +554,8 @@ fn band_first(
         return first;
     }
     if let Some(step) = band.dense_step {
-        let index = if let Some(offset) = band.offset_indices[offset_index] {
-            dense_base.map(|base| base + i128::from(offset))
+        let index = if let Some(offset) = band.offsets.index(offset_index) {
+            dense_base.map(|base| base + offset)
         } else {
             let step = i128::from(step);
             let delta = i128::from(target) - i128::from(band.entries[0].time);
@@ -568,23 +606,11 @@ pub(super) struct BandShared {
 #[derive(Debug)]
 pub(super) struct BandPrepared {
     bands: Arc<BandMap>,
-    left_keys: StringArray,
-    left_times: Timestamps,
-    left_sequences: UInt64Array,
-    left_prices: Float64Array,
     time_bounds: (i64, i64),
 }
 
-type BandLeftInputs = (
-    StringArray,
-    Timestamps,
-    UInt64Array,
-    Float64Array,
-    (i64, i64),
-);
-
-fn band_time_bounds(left: &RecordBatch, left_time: usize) -> DataFusionResult<(i64, i64)> {
-    let DataType::Timestamp(unit, timezone) = left.column(left_time).data_type() else {
+fn band_time_bounds(left: &Schema, left_time: usize) -> DataFusionResult<(i64, i64)> {
+    let DataType::Timestamp(unit, timezone) = left.field(left_time).data_type() else {
         return Err(DataFusionError::Internal(
             "native band time must be a timestamp".into(),
         ));
@@ -596,79 +622,11 @@ fn band_time_bounds(left: &RecordBatch, left_time: usize) -> DataFusionResult<(i
     Ok(crate::datafusion_interval::representable_bounds(*unit))
 }
 
-fn band_left_arrays(
-    left: &RecordBatch,
-    key: usize,
-    sequence: usize,
-    price: usize,
-) -> DataFusionResult<(StringArray, UInt64Array, Float64Array)> {
-    let left_keys = left
-        .column(key)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| DataFusionError::Internal("native band key must be Utf8".into()))?
-        .clone();
-    let left_sequences = left
-        .column(sequence)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| DataFusionError::Internal("native band sequence must be UInt64".into()))?
-        .clone();
-    let left_prices = left
-        .column(price)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .ok_or_else(|| DataFusionError::Internal("native band price must be Float64".into()))?
-        .clone();
-    Ok((left_keys, left_sequences, left_prices))
-}
-
-fn band_left_inputs(
-    left: &RecordBatch,
-    key: usize,
-    time: usize,
-    sequence: usize,
-    price: usize,
-) -> DataFusionResult<BandLeftInputs> {
-    let (left_keys, left_sequences, left_prices) = band_left_arrays(left, key, sequence, price)?;
-    let left_times = timestamps(left.column(time))?;
-    let time_bounds = band_time_bounds(left, time)?;
-    Ok((
-        left_keys,
-        left_times,
-        left_sequences,
-        left_prices,
-        time_bounds,
-    ))
-}
-
 impl BandPrepared {
     fn new(spec: &BandSpec) -> DataFusionResult<Self> {
-        let (left, left_columns) = project_columns(
-            &spec.left,
-            &[
-                spec.left_key,
-                spec.left_time,
-                spec.left_sequence,
-                spec.left_price,
-            ],
-        )?;
         let bands = Arc::new(build_bands(spec)?);
-        let (left_keys, left_times, left_sequences, left_prices, time_bounds) = band_left_inputs(
-            &left,
-            left_columns[0],
-            left_columns[1],
-            left_columns[2],
-            left_columns[3],
-        )?;
-        Ok(Self {
-            bands,
-            left_keys,
-            left_times,
-            left_sequences,
-            left_prices,
-            time_bounds,
-        })
+        let time_bounds = band_time_bounds(&spec.left.schema, spec.left_time)?;
+        Ok(Self { bands, time_bounds })
     }
 }
 
@@ -686,16 +644,30 @@ impl BandRows {
             values: Float64Builder::with_capacity(capacity),
         }
     }
+
+    fn append_window(&mut self, left: &BandInputs<'_>, row: usize, entries: &[BandEntry]) {
+        if left.sequences.is_null(row) {
+            self.sequences.append_nulls(entries.len());
+        } else {
+            self.sequences
+                .append_value_n(left.sequences.value(row), entries.len());
+        }
+        let price = (!left.prices.is_null(row)).then(|| left.prices.value(row));
+        for entry in entries {
+            self.right_sequences.append_option(entry.sequence);
+            self.values
+                .append_option(price.zip(entry.price).map(|(a, b)| a * b));
+        }
+    }
 }
 
 struct BandState {
     schema: SchemaRef,
     bands: Arc<BandMap>,
     cursors: Vec<Vec<usize>>,
-    left_keys: StringArray,
-    left_times: Timestamps,
-    left_sequences: UInt64Array,
-    left_prices: Float64Array,
+    left: Arc<[RecordBatch]>,
+    left_columns: [usize; 4],
+    batch: usize,
     offsets: Arc<[i64]>,
     time_bounds: (i64, i64),
     batch_size: usize,
@@ -731,16 +703,23 @@ impl BandState {
             .bands
             .entries
             .iter()
-            .map(|_| vec![0; spec.offsets.len()])
+            .map(|band| match band.dense_step {
+                Some(_) => Vec::new(),
+                None => vec![0; spec.offsets.len()],
+            })
             .collect();
         Ok(Self {
             schema,
             bands: Arc::clone(&prepared.bands),
             cursors,
-            left_keys: prepared.left_keys.clone(),
-            left_times: prepared.left_times.clone(),
-            left_sequences: prepared.left_sequences.clone(),
-            left_prices: prepared.left_prices.clone(),
+            left: Arc::clone(&spec.left.batches),
+            left_columns: [
+                spec.left_key,
+                spec.left_time,
+                spec.left_sequence,
+                spec.left_price,
+            ],
+            batch: 0,
             offsets: Arc::clone(&spec.offsets),
             time_bounds: prepared.time_bounds,
             batch_size,
@@ -766,39 +745,38 @@ impl BandState {
         self.next_match = None;
     }
 
-    fn band_index(&mut self) -> Option<usize> {
+    fn band_index(&mut self, keys: &StringArray) -> Option<usize> {
         if self.band_row == self.row {
             return self.current_band;
         }
-        let index = self
-            .bands
-            .indices
-            .get(self.left_keys.value(self.row))
-            .copied();
+        let index = self.bands.indices.get(keys.value(self.row)).copied();
         self.band_row = self.row;
         self.current_band = index;
         index
     }
 
-    fn next_target(&mut self) -> DataFusionResult<Option<(usize, i64, i64)>> {
+    fn next_target(
+        &mut self,
+        left: &BandInputs<'_>,
+    ) -> DataFusionResult<Option<(usize, i64, i64)>> {
         loop {
-            if self.row >= self.left_times.len() {
+            if self.row >= left.times.len() {
                 return Ok(None);
             }
             if self.offset_index == self.offsets.len() {
                 self.advance_row();
                 continue;
             }
-            let Some(time) = self.left_times.get(self.row) else {
+            let Some(time) = left.times.get(self.row) else {
                 self.advance_row();
                 continue;
             };
             let target = band_target(time, self.offsets[self.offset_index], self.time_bounds)?;
-            if self.left_keys.is_null(self.row) {
+            if left.keys.is_null(self.row) {
                 self.skip_offset();
                 continue;
             }
-            let Some(index) = self.band_index() else {
+            let Some(index) = self.band_index(left.keys) else {
                 self.skip_offset();
                 continue;
             };
@@ -819,8 +797,25 @@ impl BandState {
         });
     }
 
+    // At an aligned probe, consecutive offsets select consecutive entries.
+    // A dense band has exactly one row per step. The first target has already
+    // passed band_target and the last bounds all intermediate timestamps.
+    fn dense_window(&self, band_index: usize, available: usize) -> Option<&[BandEntry]> {
+        if self.offset_index != 0 || self.next_match.is_some() || self.offsets.len() > available {
+            return None;
+        }
+        let band = &self.bands.entries[band_index];
+        let BandOffsets::Consecutive(first) = band.offsets else {
+            return None;
+        };
+        let start = usize::try_from(self.dense_base? + i128::from(first)).ok()?;
+        let entries = band.entries.get(start..)?.get(..self.offsets.len())?;
+        (entries.last()?.time <= self.time_bounds.1).then_some(entries)
+    }
+
     fn append_matches(
         &mut self,
+        left: &BandInputs<'_>,
         band_index: usize,
         first: usize,
         target: i64,
@@ -833,12 +828,10 @@ impl BandState {
         {
             let entry = entries[next];
             rows.sequences.append_option(
-                (!self.left_sequences.is_null(self.row))
-                    .then(|| self.left_sequences.value(self.row)),
+                (!left.sequences.is_null(self.row)).then(|| left.sequences.value(self.row)),
             );
             rows.right_sequences.append_option(entry.sequence);
-            let left_price =
-                (!self.left_prices.is_null(self.row)).then(|| self.left_prices.value(self.row));
+            let left_price = (!left.prices.is_null(self.row)).then(|| left.prices.value(self.row));
             rows.values.append_option(match (left_price, entry.price) {
                 (Some(left), Some(right)) => Some(left * right),
                 _ => None,
@@ -851,13 +844,19 @@ impl BandState {
         }
     }
 
-    fn next_batch(&mut self) -> DataFusionResult<Option<RecordBatch>> {
-        let mut rows = BandRows::new(self.batch_size);
+    fn append_batch(&mut self, left: &BandInputs<'_>, rows: &mut BandRows) -> DataFusionResult<()> {
         while rows.values.len() < self.batch_size {
-            let Some((band_index, time, target)) = self.next_target()? else {
+            let Some((band_index, time, target)) = self.next_target(left)? else {
                 break;
             };
             self.update_dense_base(band_index, time);
+            if let Some(entries) =
+                self.dense_window(band_index, self.batch_size - rows.values.len())
+            {
+                rows.append_window(left, self.row, entries);
+                self.advance_row();
+                continue;
+            }
             let band = &self.bands.entries[band_index];
             let first = band_first(
                 band,
@@ -867,7 +866,28 @@ impl BandState {
                 self.next_match,
                 self.dense_base,
             );
-            self.append_matches(band_index, first, target, &mut rows);
+            self.append_matches(left, band_index, first, target, rows);
+        }
+        Ok(())
+    }
+
+    fn next_batch(&mut self) -> DataFusionResult<Option<RecordBatch>> {
+        let mut rows = BandRows::new(self.batch_size);
+        let left = Arc::clone(&self.left);
+        while rows.values.len() < self.batch_size {
+            let Some(input) = left.get(self.batch) else {
+                break;
+            };
+            if self.row >= input.num_rows() {
+                // Carry the partition stride across empty and uneven batches.
+                // Cached positions are local to the input that supplied them.
+                self.row -= input.num_rows();
+                self.batch += 1;
+                self.band_row = usize::MAX;
+                self.dense_row = usize::MAX;
+                continue;
+            }
+            self.append_batch(&band_inputs(input, self.left_columns)?, &mut rows)?;
         }
         if rows.values.is_empty() {
             return Ok(None);

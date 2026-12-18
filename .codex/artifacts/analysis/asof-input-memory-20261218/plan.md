@@ -130,3 +130,23 @@ oracle, block sizes, rounds, sample counts, statistics and hold conditions.
 Use at most 370 seconds of the remaining 600-second measurement budget after
 the previous 216.85-second comparison. Allow 4 to 12 minutes separately
 for the release build. Report the two revisions independently.
+
+## Interval input slices and consecutive matches
+
+The helper build `a3bd4e7d29324e8b5fbb3624d5730f81394d6f28` remains on
+hold. Its interval comparison was inconclusive. See the separate
+[helper results](results.md#ordered-probe-helper).
+
+The next implementation on `feature/asof-input-memory` removes the full left
+interval projection, unneeded partition cursors and repeated work for
+consecutive offsets on a dense time grid. Compare it with frozen main
+`9c19cdc63872b4a6e59107a4678d79a4825161c7`. The 128,000-row interval
+case exercises both left slices, the dense middle and incomplete windows
+at both ends. Retain the same three 1M-row ASOF cases to guard shared
+dispatch and both ASOF implementations in the final binary. Keep the same
+affinity, full oracle, output checks, warmup, ten alternating pairs per
+round, two independent rounds, block lengths (3, 3, 24, 18), paired rule,
+and hold conditions as above. Freeze the new code revision and extension
+hashes before starting. Allow 4–12 min for the release build separately.
+Use one fixed comparison with a 600 s limit from setup to cleanup. Do not
+retry inconclusive cases or pool earlier results.

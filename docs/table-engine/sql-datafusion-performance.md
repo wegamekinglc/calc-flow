@@ -321,7 +321,11 @@ input order. The cumulative AVG scan is serial.
 The native interval join (`CalcFlowBandJoinExec`) builds its right index
 directly from the original batches, preserving the source order of ties.
 It writes nullable sequences and products directly into Arrow builders for
-each output batch. The left projection remains shared across partitions.
+each output batch. Partitions read the original left batches in strides
+without concatenating their columns. For evenly spaced unique right times,
+a complete matching window with consecutive offsets can be copied in order
+when it fits in the current output batch. Partial windows, gaps and ties
+keep the per-offset checks.
 
 ## Rolling rewrite boundary
 
