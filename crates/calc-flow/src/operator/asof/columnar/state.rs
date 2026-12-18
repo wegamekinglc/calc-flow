@@ -2246,7 +2246,13 @@ mod tests {
         let bucket = &state.right_by_key[0];
         assert_eq!((bucket.payloads.len(), bucket.identities.len()), (40, 48));
         assert_eq!(bucket.payloads.rows(), &bucket.identities.rows()[8..]);
-        assert!(admit(&mut state, 1, &record(&[(1, 3, 3, None)])).is_err());
+        assert!(matches!(
+            admit(&mut state, 1, &record(&[(1, 3, 3, None)])),
+            Err(crate::CalcFlowError::OperatorReason {
+                reason_code: crate::StreamingFailureReason::AsofDuplicateIdentity,
+                ..
+            })
+        ));
         drop(state);
         assert_eq!(pool.reserved(), 0);
     }
