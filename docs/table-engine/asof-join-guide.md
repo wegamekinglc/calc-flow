@@ -311,7 +311,9 @@ integer values and encodes them temporarily during subsequent captures.
 Unsigned sequences retain the canonical encoding after payload retirement.
 Composite and oversized sequences continue through Arrow's row converter.
 Checkpoint capture shares the run's immutable timestamp buffer and packs
-the two live masks directly into bitmaps.
+the two live masks directly into bitmaps. For each Arrow IPC segment the
+encoder checks the combined buffer length against the workspace limit
+before copying the stream into an exact-capacity byte vector.
 
 For each finalizable left row, selection chooses the greatest right
 `(time, sequence)` within the inclusive tolerance from that key's ordered

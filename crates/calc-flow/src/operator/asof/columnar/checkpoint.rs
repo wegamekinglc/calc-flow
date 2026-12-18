@@ -56,10 +56,9 @@ impl ColumnarState {
             return Ok(BTreeMap::new());
         }
         let mut segments = BTreeMap::new();
-        let mut scratch = Vec::new();
         if !self.keys.is_empty() {
             let record = self.key_record()?;
-            let bytes = codec::encode_batch(&record, limit, &mut scratch)?;
+            let bytes = codec::encode_batch(&record, limit)?;
             segments.insert(KEYS_ID.into(), StateSegment::new(bytes));
         }
         let mut descriptors = Vec::new();
@@ -68,11 +67,11 @@ impl ColumnarState {
                 let large_sequence = matches!(run.sequences(), SequenceColumn::LargeBinary(_));
                 let identity = identity_record(run, large_sequence)?;
                 let identity_id = identity_id(side, run_id);
-                let bytes = codec::encode_batch(&identity, limit, &mut scratch)?;
+                let bytes = codec::encode_batch(&identity, limit)?;
                 segments.insert(identity_id, StateSegment::new(bytes));
                 let (payload_charge, identity_charge) = run.charges();
                 if let Some(payload) = run.payload_record() {
-                    let bytes = codec::encode_batch(payload, limit, &mut scratch)?;
+                    let bytes = codec::encode_batch(payload, limit)?;
                     segments.insert(payload_id(side, run_id), StateSegment::new(bytes));
                 }
                 descriptors.push(RunDescriptor {

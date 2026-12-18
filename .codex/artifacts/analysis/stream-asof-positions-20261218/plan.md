@@ -119,6 +119,31 @@ Apply the same gates to every timing including checkpoint time. Budget
 600 seconds including all setups, verification, warmups and cleanup.
 Estimate 4–10 minutes per build separately. Do not extend the experiment.
 
+## Checkpoint IPC allocation
+
+The [typed version](typed.jsonl.gz) at
+`bdca4a21d69a18867c4d1c59c4d15f59617d03db` reduced both admission
+peaks and improved the two workloads without checkpoints. The first
+checkpoint itself regressed by 9.32% and 7.56% in the paired rounds,
+despite lower overall completion time. Hold that revision.
+
+Replace the growing IPC scratch buffer and full segment clone with
+Arrow stream buffers, a checked length and one exact allocation. Test
+the old stream framing byte for byte, retained capacity, bounded
+allocation and errors at the byte limit. The capture workload measures
+this path. Uniform and skewed admission without capture remain controls
+for the previous changes and hot-key regression.
+
+Compare the same rebuilt main e938a392 executables and the reviewed
+candidate using the same probe and three workloads. Record both commits
+and binary hashes before starting. Use the same fixed warmup and ten
+alternating pairs per round, 48 calls per observation and two independent
+rounds. Keep the separate allocation workers, full output oracle,
+restored result validation and snapshot length checks. Apply the gates
+to each timer including the first checkpoint. Allow 4–10 minutes for
+the candidate release build and 600 seconds total for the comparison.
+Keep prior results separate and do not add observations.
+
 ## Replay
 
 From the repository root with Python 3.13 and the required Rust dependencies
