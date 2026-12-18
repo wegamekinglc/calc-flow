@@ -800,10 +800,7 @@ impl BandState {
     // At an aligned probe, consecutive offsets select consecutive entries.
     // A dense band has exactly one row per step. The first target has already
     // passed band_target and the last bounds all intermediate timestamps.
-    fn dense_window(&self, band_index: usize, available: usize) -> Option<&[BandEntry]> {
-        if self.offset_index != 0 || self.next_match.is_some() || self.offsets.len() > available {
-            return None;
-        }
+    fn dense_window(&self, band_index: usize) -> Option<&[BandEntry]> {
         let band = &self.bands.entries[band_index];
         let BandOffsets::Consecutive(first) = band.offsets else {
             return None;
@@ -850,8 +847,10 @@ impl BandState {
                 break;
             };
             self.update_dense_base(band_index, time);
-            if let Some(entries) =
-                self.dense_window(band_index, self.batch_size - rows.values.len())
+            if self.offset_index == 0
+                && self.next_match.is_none()
+                && self.offsets.len() <= self.batch_size - rows.values.len()
+                && let Some(entries) = self.dense_window(band_index)
             {
                 rows.append_window(left, self.row, entries);
                 self.advance_row();

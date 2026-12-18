@@ -150,3 +150,14 @@ and hold conditions as above. Freeze the new code revision and extension
 hashes before starting. Allow 4–12 min for the release build separately.
 Use one fixed comparison with a 600 s limit from setup to cleanup. Do not
 retry inconclusive cases or pool earlier results.
+
+## Dense window complexity fix
+
+Codacy flagged the complexity of dense_window in b8e661bb. Check output
+capacity and progress at the append site before looking up the aligned
+window. Rebuild and compare this production change with the same 9c19cdc6
+baseline using exactly the four cases, blocks, rounds, oracle, settings
+and hold conditions above. Record the commit and extension hashes before
+sampling. Use at most 375 s of the 600 s measurement budget remaining
+after the first 210.79 s comparison. Allow 4–12 min separately for the
+release build. Keep both measurements independent.
