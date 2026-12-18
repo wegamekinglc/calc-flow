@@ -661,10 +661,10 @@ impl Side {
         Some(start..=end)
     }
 
-    fn uniform_bucket_width(&self, visits: usize) -> Option<usize> {
+    fn uniform_bucket_width(&self) -> Option<usize> {
         let (last, bucket) = self.buckets.last_key_value()?;
         let width = bucket.active().len();
-        if self.buckets.len() > visits || width < 2 {
+        if width < 2 {
             return None;
         }
         (last.index() == self.buckets.len() - 1
@@ -991,6 +991,10 @@ impl Probe {
         if incoming_is_left && let Some(dense) = Self::dense_dimension(side, incoming, bounds) {
             return Some(dense);
         }
+        // Avoid the tree lookup and time proof for sparse or singleton inputs.
+        if side.buckets.len() > incoming.len().min(side.rows / 2) {
+            return None;
+        }
         Self::uniform_fanout(side, incoming, bounds, incoming_is_left)
     }
 
@@ -1008,7 +1012,7 @@ impl Probe {
         if covered.is_empty() {
             return None;
         }
-        let width = side.uniform_bucket_width(incoming.len())?;
+        let width = side.uniform_bucket_width()?;
         if incoming.times.iter().any(|t| !covered.contains(t))
             || incoming.groups.iter().any(|group| group.index() >= groups)
         {
