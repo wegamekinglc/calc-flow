@@ -58,6 +58,30 @@ for the new candidate build and 600 seconds in total for this comparison.
 Record the candidate commit and both executable digests before sampling.
 These timings cover fresh admission and settlement only.
 
+## Signed sequence encoding
+
+Hold the [shared-position version](shared.jsonl.gz) at
+`1e2929cc7f827e3b6799ecef5924df2952fd50f1`. Both workloads reduced
+the admission peak. Hot-key completion p50 rose from 2.900 to 2.951 ms
+and throughput fell from 24.01 to 23.55 million input rows/s. Its
+paired changes remained inconclusive. The follow-up commit `88edf9cc`
+tightened one test assertion without changing the measured code.
+
+The next admission change directly constructs canonical Arrow binary
+rows and 32-bit offsets for a single non-null signed 64-bit sequence.
+This removes generic intermediate row offsets and keeps encoding at
+admission so the first checkpoint does not inherit extra work. Both
+workloads have that sequence layout with equal right-side timestamps.
+Test byte equality with RowConverter, memory charge, slices, extrema,
+ordering, duplicate checks, fallback and restore.
+
+Use the same independent baseline binaries and unchanged probe, inputs,
+timers and gates. Freeze the new commit and digests before timing. Keep
+two rounds of ten alternating pairs and one warmup pair per round, with
+48 calls per observation and the same separate allocation measurement.
+Allow 4–10 minutes for the release build separately, and 600 seconds
+total for the comparison. Do not add samples or pool previous results.
+
 ## Replay
 
 From the repository root with Python 3.13 and the required Rust dependencies

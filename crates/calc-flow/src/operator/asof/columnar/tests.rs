@@ -2376,6 +2376,56 @@ fn test_duplicate_left_commit_rejects_stale_selection_without_retiring_state() {
 }
 
 #[test]
+fn signed_sequences_encode_slices_without_temporary_row_offsets() {
+    use super::run::SequenceColumn;
+    use datafusion::arrow::{
+        array::ArrayRef,
+        row::{RowConverter, SortField},
+    };
+
+    let extrema = [i64::MIN, -256, -1, 0, 1, 256, i64::MAX];
+    let mut values = vec![42];
+    values.extend(extrema.iter().copied().cycle().take(4096));
+    let data = Arc::new(Int64Array::from(values).slice(1, 4096)) as ArrayRef;
+    let record = RecordBatch::try_from_iter([("seq", data.clone())]).unwrap();
+    let names = ["seq".to_owned()];
+    let mut encoded = None;
+    let allocation = allocation_counter::measure(|| {
+        encoded = Some(SequenceColumn::from_names(&record, &names).unwrap());
+    });
+    let encoded = encoded.unwrap();
+    let binary = RowConverter::new(vec![SortField::new(DataType::Int64)])
+        .unwrap()
+        .convert_columns(&[data])
+        .unwrap()
+        .try_into_binary()
+        .unwrap();
+    let restored = SequenceColumn::from_array(&(Arc::new(binary.clone()) as ArrayRef)).unwrap();
+    for (left, a) in extrema.iter().enumerate() {
+        for (right, b) in extrema.iter().enumerate() {
+            assert_eq!(encoded.compare(left, &encoded, right), a.cmp(b));
+            assert_eq!(encoded.compare(left, &restored, right), a.cmp(b));
+            assert_eq!(restored.compare(left, &encoded, right), a.cmp(b));
+        }
+    }
+    assert_eq!(encoded.memory_size(), restored.memory_size());
+    let first = encoded.array().to_data();
+    assert_eq!(first, binary.to_data());
+    let second = encoded.array().to_data();
+    assert!(
+        first
+            .buffers()
+            .iter()
+            .zip(second.buffers())
+            .all(|(a, b)| a.ptr_eq(b))
+    );
+    // Build the final bytes and i32 offsets directly. No intermediate
+    // usize offsets, row lengths or extra encoded copy should be needed.
+    let limit = binary.get_array_memory_size() as u64 + 2048;
+    assert!(allocation.bytes_total <= limit, "{allocation:?}");
+}
+
+#[test]
 fn test_single_uint64_sequence_retains_values_until_checkpoint_encoding() {
     use super::run::SequenceColumn;
     use datafusion::arrow::{

@@ -8,8 +8,8 @@ use crate::operator::keyed::GroupId;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, BinaryArray, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
-        StringArray, UInt64Array,
+        Array, ArrayRef, BinaryArray, Int64Array, LargeBinaryArray, LargeBinaryBuilder,
+        LargeStringArray, StringArray, UInt64Array,
     },
     buffer::{Buffer, OffsetBuffer, ScalarBuffer},
     datatypes::{DataType, Field, Schema, SchemaRef},
@@ -47,10 +47,10 @@ pub(super) fn sequence_tuple_copy_count(extents: impl IntoIterator<Item = usize>
     sequence_copy_count(extents.into_iter().fold(0, usize::saturating_add))
 }
 
-const UINT64_ROW_BYTES: usize = 1 + size_of::<u64>();
+const INTEGER_ROW_BYTES: usize = 1 + size_of::<u64>();
 
-fn uint64_row(value: u64) -> [u8; UINT64_ROW_BYTES] {
-    let mut row = [1; UINT64_ROW_BYTES];
+fn integer_row(value: u64) -> [u8; INTEGER_ROW_BYTES] {
+    let mut row = [1; INTEGER_ROW_BYTES];
     row[1..].copy_from_slice(&value.to_be_bytes());
     row
 }
@@ -63,13 +63,17 @@ thread_local! {
 fn uint64_binary(values: &[u64]) -> BinaryArray {
     #[cfg(test)]
     ENCODED_UINT64_ROWS.set(ENCODED_UINT64_ROWS.get() + values.len());
-    let offsets = OffsetBuffer::from_repeated_length(UINT64_ROW_BYTES, values.len());
-    let rows = values.iter().copied().map(uint64_row).collect::<Vec<_>>();
+    integer_binary(values.iter().copied())
+}
+
+fn integer_binary(values: impl ExactSizeIterator<Item = u64>) -> BinaryArray {
+    let offsets = OffsetBuffer::from_repeated_length(INTEGER_ROW_BYTES, values.len());
+    let rows = values.map(integer_row).collect::<Vec<_>>();
     BinaryArray::new(offsets, Buffer::from_vec(rows.into_flattened()), None)
 }
 
 fn uint64_binary_bytes(rows: usize) -> usize {
-    rows * UINT64_ROW_BYTES + (rows + 1) * size_of::<i32>()
+    rows * INTEGER_ROW_BYTES + (rows + 1) * size_of::<i32>()
 }
 
 impl SequenceColumn {
@@ -87,18 +91,29 @@ impl SequenceColumn {
         Self::from_columns(&columns)
     }
 
-    fn single_uint64(columns: &[ArrayRef]) -> Option<Self> {
+    fn single_integer(columns: &[ArrayRef]) -> Option<Self> {
         let [column] = columns else { return None };
-        let values = column.as_any().downcast_ref::<UInt64Array>()?;
         // Keep the same Binary/LargeBinary threshold as RowConverter's Rows::size().
         let max_rows = (i32::MAX as usize - size_of::<Rows>() - size_of::<usize>())
-            / (UINT64_ROW_BYTES + size_of::<usize>());
-        (values.null_count() == 0 && values.len() <= max_rows)
-            .then(|| Self::UInt64(values.values().clone(), OnceLock::new()))
+            / (INTEGER_ROW_BYTES + size_of::<usize>());
+        if column.null_count() != 0 || column.len() > max_rows {
+            return None;
+        }
+        if let Some(values) = column.as_any().downcast_ref::<UInt64Array>() {
+            return Some(Self::UInt64(values.values().clone(), OnceLock::new()));
+        }
+        // Arrow's ascending signed rows flip the sign bit before big-endian
+        // encoding. Write the final bytes and offsets directly at admission.
+        let signed = column.as_any().downcast_ref::<Int64Array>()?;
+        let ordered = signed
+            .values()
+            .iter()
+            .map(|value| value.cast_unsigned() ^ (1 << 63));
+        Some(Self::Binary(integer_binary(ordered)))
     }
 
     fn from_columns(columns: &[ArrayRef]) -> Result<Self> {
-        if let Some(values) = Self::single_uint64(columns) {
+        if let Some(values) = Self::single_integer(columns) {
             return Ok(values);
         }
         let fields = columns
@@ -125,7 +140,7 @@ impl SequenceColumn {
 
     fn with_bytes<T>(&self, row: usize, use_value: impl FnOnce(&[u8]) -> T) -> T {
         match self {
-            Self::UInt64(values, _) => use_value(&uint64_row(values[row])),
+            Self::UInt64(values, _) => use_value(&integer_row(values[row])),
             Self::Binary(values) => use_value(values.value(row)),
             Self::LargeBinary(values) => use_value(values.value(row)),
         }
