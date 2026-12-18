@@ -6,6 +6,7 @@ use crate::operator::keyed::{GroupId, MORSEL_ROWS};
 use crate::{Result, StateSegment};
 use datafusion::arrow::{
     array::{Array, BooleanArray, Int64Array, UInt32Array},
+    buffer::BooleanBuffer,
     datatypes::{Schema, SchemaRef},
     record_batch::RecordBatch,
 };
