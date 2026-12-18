@@ -97,7 +97,8 @@ attribute the timing difference to a single cause.
 
 Test a different storage strategy. Preserve the signed values already
 owned by the compacted input, compare them directly, and materialize
-canonical bytes for checkpointing and identity-only retention. Reuse the
+canonical bytes for checkpointing. Preserve the existing cold eviction
+allocation bound by keeping a single identity representation. Reuse the
 run timestamp buffer at capture and pack liveness bits without copying
 the two boolean columns. Rebuild
 both arms and check the typed values against old binary checkpoints.

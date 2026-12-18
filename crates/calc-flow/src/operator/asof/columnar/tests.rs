@@ -1727,6 +1727,53 @@ fn expired_payload_prefix_keeps_identities_without_copying_locators() {
 }
 
 #[test]
+fn signed_identity_only_rows_restore_after_cold_and_cached_eviction() {
+    use super::run::SequenceColumn;
+
+    let declaration = spec(0, 256, 1 << 20);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let input = record(&[(1, 2, -1, None), (1, 2, i64::MIN, None)]);
+    for cached in [false, true] {
+        let mut source = state(&declaration, &pool);
+        admit(&mut source, 1, &input).unwrap();
+        if cached {
+            source.capture(1 << 20).unwrap();
+        }
+        let retired = source.evict(super::Progress {
+            left_watermark: Some(3),
+            ..super::Progress::default()
+        });
+        assert_eq!((retired.payloads, retired.identities), (2, 0));
+        let snapshot = source.capture(1 << 20).unwrap();
+        assert_eq!(snapshot, source.capture(1 << 20).unwrap());
+        let run = source.right_runs.first_key_value().unwrap().1;
+        if cached {
+            assert!(matches!(run.sequences(), SequenceColumn::Binary(_)));
+        } else {
+            assert!(matches!(run.sequences(), SequenceColumn::Int64(_, None)));
+        }
+        let mut restored = ColumnarState::restore(
+            "asof-columnar-test",
+            &declaration,
+            &[input_schema(), input_schema()],
+            &pool,
+            &snapshot,
+        )
+        .unwrap();
+        for state in [&mut source, &mut restored] {
+            assert!(matches!(
+                admit(state, 1, &input),
+                Err(crate::CalcFlowError::OperatorReason {
+                    reason_code: StreamingFailureReason::AsofDuplicateIdentity,
+                    ..
+                })
+            ));
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
 fn fully_expired_right_runs_retire_without_copying_locator_columns() {
     let declaration = spec(5, 8_192, 8 << 20);
     for cleared_identities in [false, true] {

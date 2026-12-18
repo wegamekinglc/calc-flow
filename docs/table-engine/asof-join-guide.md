@@ -304,8 +304,11 @@ merges locator columns without rewriting the Arrow payloads. The same run and
 locator identities are used by duplicate validation, selection, checkpoint
 capture, and restore. Runs with a single non-null `Int64` or `UInt64`
 sequence column that fits the binary representation compare their typed
-values directly. The first checkpoint or retirement of the last payload
-with live identities materializes the canonical binary sequence encoding.
+values directly. Checkpoints use canonical binary sequence encoding.
+When the final payload retires with live identities, a signed sequence
+keeps the cached encoding if present. Otherwise it retains only its compact
+integer values and encodes them temporarily during subsequent captures.
+Unsigned sequences retain the canonical encoding after payload retirement.
 Composite and oversized sequences continue through Arrow's row converter.
 Checkpoint capture shares the run's immutable timestamp buffer and packs
 the two live masks directly into bitmaps.

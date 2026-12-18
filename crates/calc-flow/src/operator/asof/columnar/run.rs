@@ -30,7 +30,8 @@ pub(in crate::operator::asof) struct RowLocator {
 
 #[derive(Clone)]
 pub(super) enum SequenceColumn {
-    Int64(ScalarBuffer<i64>, OnceLock<Arc<BinaryArray>>),
+    // Only cache an encoding while the payload owns the typed buffer.
+    Int64(ScalarBuffer<i64>, Option<OnceLock<Arc<BinaryArray>>>),
     UInt64(ScalarBuffer<u64>, OnceLock<Arc<BinaryArray>>),
     Binary(BinaryArray),
     LargeBinary(LargeBinaryArray),
@@ -118,7 +119,7 @@ impl SequenceColumn {
             return Some(Self::UInt64(values.values().clone(), OnceLock::new()));
         }
         let signed = column.as_any().downcast_ref::<Int64Array>()?;
-        Some(Self::Int64(signed.values().clone(), OnceLock::new()))
+        Some(Self::Int64(signed.values().clone(), Some(OnceLock::new())))
     }
 
     fn from_columns(columns: &[ArrayRef]) -> Result<Self> {
@@ -178,9 +179,17 @@ impl SequenceColumn {
 
     fn detach_from_payload(&mut self) {
         let binary = match self {
-            Self::Int64(values, encoded) => encoded
-                .take()
-                .map_or_else(|| int64_binary(values), Arc::unwrap_or_clone),
+            Self::Int64(values, cache) => {
+                // A cold eviction needs only the existing sequence buffer.
+                // Retain one representation even after a later checkpoint.
+                let Some(encoded) = cache.take().and_then(OnceLock::into_inner) else {
+                    if values.inner().capacity() > values.inner().len() {
+                        *values = values.to_vec().into();
+                    }
+                    return;
+                };
+                Arc::unwrap_or_clone(encoded)
+            }
             Self::UInt64(values, encoded) => encoded
                 .take()
                 .map_or_else(|| uint64_binary(values), Arc::unwrap_or_clone),
@@ -191,7 +200,8 @@ impl SequenceColumn {
 
     pub(super) fn array(&self) -> ArrayRef {
         match self {
-            Self::Int64(values, encoded) => encoded
+            Self::Int64(values, None) => Arc::new(int64_binary(values)),
+            Self::Int64(values, Some(encoded)) => encoded
                 .get_or_init(|| Arc::new(int64_binary(values)))
                 .clone(),
             Self::UInt64(values, encoded) => encoded
