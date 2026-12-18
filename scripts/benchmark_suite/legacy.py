@@ -22,12 +22,16 @@ from scripts.benchmark_suite.provenance import harness_sha256
 from scripts.benchmark_suite.pytest_sources import (
     ORACLE_CASES,
     ORACLE_HASHES,
+    STREAM_OPERATOR_CASES,
+    STREAM_ORACLE_HASHES,
     SYMBOLIC_SUPPORT_SHA256,
 )
 from scripts.benchmark_suite.report import comparison, validate_shards
 from scripts.toolkit import FULL_SHA, git_output, sha256_file
 
 _SOURCE_CHANGE = "benchmark benchmark_source_sha256 changed; no timing classification"
+_REPORT_ORACLE = "benchmark_report_operator_oracles_sha256"
+_REPORT_ORACLE_CHANGE = f"benchmark {_REPORT_ORACLE} changed; no timing classification"
 # Commit 83088c5d removed an obsolete profile label from an untimed plan assertion.
 _ROLLING_EXPLAIN_SOURCES = {
     "baseline": "9abc1fc9a800ee545bc70c83b7c5550e0323f49eb34959b2d3f699a0d0b6fd4f",
@@ -47,14 +51,21 @@ _SYMBOLIC_PROJECTION_SOURCES = {
 }
 
 
+def _reviewed_oracle(name: str, blocks: dict, hashes: dict) -> dict:
+    if not _matches_reviewed_blocks(name, blocks, hashes):
+        return {}
+    return {
+        f"oracle_{key}_sha256": {"baseline": base, "candidate": head}
+        for key, (base, head) in hashes.items()
+    }
+
+
 def _reviewed_pytest_source(family: str, name: str, blocks: dict) -> dict:
     if name in ORACLE_CASES.get(family, ()):
         hashes = ORACLE_HASHES[name.partition("::")[0]]
-        if _matches_reviewed_blocks(name, blocks, hashes):
-            return {
-                f"oracle_{key}_sha256": {"baseline": base, "candidate": head}
-                for key, (base, head) in hashes.items()
-            }
+        transition = _reviewed_oracle(name, blocks, hashes)
+        if transition:
+            return transition
     if family == "python" and name in _ROLLING_EXPLAIN_CASES:
         label, sources = "rolling_explain_source_sha256", _ROLLING_EXPLAIN_SOURCES
     elif family in ("python", "lifecycle") and (
@@ -297,11 +308,15 @@ def _block_row(
         }
     problem = block_problem(name, blocks, rust=shard["family"] == "rust")
     if problem:
-        transition = (
-            _reviewed_pytest_source(shard["family"], name, blocks)
-            if problem == _SOURCE_CHANGE
-            else {}
-        )
+        transition = {}
+        if problem == _SOURCE_CHANGE:
+            transition = _reviewed_pytest_source(shard["family"], name, blocks)
+        elif (
+            problem == _REPORT_ORACLE_CHANGE
+            and shard["family"] == "python"
+            and name in STREAM_OPERATOR_CASES
+        ):
+            transition = _reviewed_oracle(name, blocks, STREAM_ORACLE_HASHES)
         if not transition:
             return {**row, "status": "error", "error": problem}
         row["metadata"] = {**row["metadata"], **transition}
@@ -378,14 +393,15 @@ def _matching_fingerprints_problem(
     source = metadata[0].get("benchmark_source_sha256")
     if any(row.get("benchmark_source_sha256") != source for row in metadata):
         return _SOURCE_CHANGE
-    # A helper-only edit cannot use a reviewed test-file transition.
+    # Check the one independently reviewed helper last so its change cannot
+    # mask a mismatch in another helper.
     helpers = {
         key
         for row in metadata
         for key in row
         if key.startswith("benchmark_") and key.endswith("_sha256")
     } - {"benchmark_source_sha256", "benchmark_support_sha256"}
-    for key in sorted(helpers):
+    for key in sorted(helpers, key=lambda field: (field == _REPORT_ORACLE, field)):
         if any(key not in row or row[key] != metadata[0].get(key) for row in metadata):
             return f"benchmark {key} changed; no timing classification"
     return None

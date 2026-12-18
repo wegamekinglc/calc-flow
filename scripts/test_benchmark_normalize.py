@@ -251,6 +251,91 @@ class BenchmarkNormalizeTests(unittest.TestCase):
         lifecycle = {"id": "lifecycle", "family": "lifecycle"}
         self.assertEqual(combine_blocks(lifecycle, blocks)[0]["status"], "error")
 
+    def test_stream_oracle_change_requires_the_reviewed_release_pair(self):
+        shard = {"id": "python-overhead", "family": "python", "scale": "overhead"}
+        path = "benchmarks/test_stream_operators.py"
+        name = f"{path}::test_stream_operator_lifecycle[overhead-cross_section]"
+        source = "067565aaad2abe397a781b331ff25de43af4d58be26baad4323e383eaa5409c0"
+        original = "5c54407bde1fb0835b79dc4984776e9fe63d100d12f6047f3875533b51cb49a4"
+        current = "19d536e75d98c8cd8d61eff7ab2ad9abe5599c32ec02d2784b7b2d60c470ff70"
+        descriptor = {
+            "scenario": "cross_section",
+            "scale": "overhead",
+            "backend": "calc-flow-stream",
+            "scope": "program-stream-lifecycle-to-arrow",
+            "input_rows": 960,
+            "output_rows": 960,
+        }
+
+        hashes = ORACLE_HASHES[path]
+
+        def block(oracle, test_source=source):
+            return _oracle_block(
+                name,
+                descriptor,
+                test_source,
+                benchmark_report_operator_oracles_sha256=oracle,
+                benchmark_warm_stream_sha256=hashes["warm_stream"][1],
+                benchmark_rolling_indicator_comparison_sha256=hashes[
+                    "rolling_indicator_comparison"
+                ][1],
+            )
+
+        base, head = block(original), block(current)
+        blocks = {"baseline": [base, base], "candidate": [head, head]}
+        row = combine_blocks(shard, blocks)[0]
+        self.assertEqual(row["status"], "ok", row.get("error"))
+        self.assertEqual(row["comparison"], "suite-blocks")
+        self.assertEqual(
+            row["metadata"]["oracle_report_operator_oracles_sha256"],
+            {"baseline": original, "candidate": current},
+        )
+        self.assertEqual(
+            row["metadata"]["oracle_source_sha256"],
+            {"baseline": source, "candidate": source},
+        )
+
+        older = block(original, hashes["source"][0])
+        previous = {"baseline": [older, older], "candidate": [base, base]}
+        self.assertEqual(
+            combine_blocks(shard, previous)[0]["comparison"], "suite-blocks"
+        )
+        unknown = name.replace("cross_section", "cs_winsorize")
+        for invalid in (
+            {"baseline": [head, head], "candidate": [base, base]},
+            {**blocks, "baseline": [older, older]},
+            {
+                "baseline": [block(original, "d" * 64)] * 2,
+                "candidate": [block(current, "d" * 64)] * 2,
+            },
+            {**blocks, "baseline": [base, {}]},
+            {**blocks, "baseline": [{}, {}]},
+            {side: [{unknown: pair[0][name]}] * 2 for side, pair in blocks.items()},
+        ):
+            self.assertEqual(combine_blocks(shard, invalid)[0]["status"], "error")
+        lifecycle = {"id": "lifecycle", "family": "lifecycle"}
+        self.assertEqual(combine_blocks(lifecycle, blocks)[0]["status"], "error")
+
+        for side, pair in blocks.items():
+            for index, item in enumerate(pair):
+                for field in (
+                    "benchmark_report_operator_oracles_sha256",
+                    "benchmark_source_sha256",
+                    "benchmark_warm_stream_sha256",
+                    "benchmark_rolling_indicator_comparison_sha256",
+                    "benchmark_unreviewed_sha256",
+                    "benchmark_support_sha256",
+                    "workload_fingerprint",
+                    "output_rows",
+                ):
+                    with self.subTest(side=side, index=index, field=field):
+                        changed = {**item[name]["metadata"], field: "f" * 64}
+                        broken = list(pair)
+                        broken[index] = {name: {**item[name], "metadata": changed}}
+                        row = combine_blocks(shard, {**blocks, side: broken})[0]
+                        self.assertEqual(row["status"], "error")
+                        self.assertNotIn("result", row)
+
     def test_oracle_helper_provenance_comes_from_the_measured_checkout(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
