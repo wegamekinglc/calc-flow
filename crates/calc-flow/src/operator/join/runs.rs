@@ -649,6 +649,29 @@ impl Side {
         }
     }
 
+    fn covered_incoming_times(
+        &self,
+        bounds: JoinTimeBounds,
+        incoming_is_left: bool,
+    ) -> Option<std::ops::RangeInclusive<EventTime>> {
+        let live = self.live_expiration();
+        let start =
+            super::native_lookup::time_range(bounds, !incoming_is_left, live.first()?.time).0;
+        let end = super::native_lookup::time_range(bounds, !incoming_is_left, live.last()?.time).1;
+        Some(start..=end)
+    }
+
+    fn uniform_bucket_width(&self, visits: usize) -> Option<usize> {
+        let (last, bucket) = self.buckets.last_key_value()?;
+        let width = bucket.active().len();
+        if self.buckets.len() > visits || width < 2 {
+            return None;
+        }
+        (last.index() == self.buckets.len() - 1
+            && self.buckets.values().all(|b| b.active().len() == width))
+        .then_some(width)
+    }
+
     fn expiration_charge(&self) -> usize {
         self.expiration.capacity() * size_of::<LocatorEntry>()
     }
@@ -855,9 +878,9 @@ struct ProbeSpan {
 }
 
 impl ProbeSpan {
-    // A span holds one fanout window or consecutive single hits at the same bucket offset.
+    // Each position addresses its own key bucket at the same relative offsets.
     fn matches(&self) -> usize {
-        self.window.len() + (self.positions.len() - 1)
+        self.window.len() * self.positions.len()
     }
 
     fn windows(
@@ -867,15 +890,20 @@ impl ProbeSpan {
         let start = range.start.saturating_sub(self.first);
         let end = (range.end - self.first).min(self.matches());
         let position = usize::from(self.positions.start);
-        let (positions, window) = if self.window.len() == 1 {
-            (position + start..position + end, self.window.clone())
+        let width = self.window.len();
+        let positions = if width == 1 {
+            start..end
+        } else if self.positions.len() == 1 {
+            0..1
         } else {
-            (
-                position..position + 1,
-                self.window.start + start..self.window.start + end,
-            )
+            start / width..end.div_ceil(width)
         };
-        positions.map(move |position| (position, window.clone()))
+        positions.map(move |row| {
+            let base = row * width;
+            let first = self.window.start + start.saturating_sub(base);
+            let last = self.window.start + (end - base).min(width);
+            (position + row, first..last)
+        })
     }
 }
 
@@ -954,6 +982,49 @@ impl Probe {
         })
     }
 
+    fn dense_matches(
+        side: &Side,
+        incoming: &Incoming,
+        bounds: JoinTimeBounds,
+        incoming_is_left: bool,
+    ) -> Option<Self> {
+        if incoming_is_left && let Some(dense) = Self::dense_dimension(side, incoming, bounds) {
+            return Some(dense);
+        }
+        Self::uniform_fanout(side, incoming, bounds, incoming_is_left)
+    }
+
+    // All active buckets have the same non-singleton width and group IDs
+    // cover a dense prefix. The newest and oldest retained times bound the
+    // intersection of incoming times that match every row of every bucket.
+    fn uniform_fanout(
+        side: &Side,
+        incoming: &Incoming,
+        bounds: JoinTimeBounds,
+        incoming_is_left: bool,
+    ) -> Option<Self> {
+        let groups = side.buckets.len();
+        let covered = side.covered_incoming_times(bounds, incoming_is_left)?;
+        if covered.is_empty() {
+            return None;
+        }
+        let width = side.uniform_bucket_width(incoming.len())?;
+        if incoming.times.iter().any(|t| !covered.contains(t))
+            || incoming.groups.iter().any(|group| group.index() >= groups)
+        {
+            return None;
+        }
+        Some(Self {
+            spans: vec![ProbeSpan {
+                first: 0,
+                positions: 0..u16::try_from(incoming.len()).expect("input fits a Join morsel"),
+                window: 0..width,
+            }],
+            count: incoming.len().checked_mul(width)?,
+            dimension: None,
+        })
+    }
+
     fn push(&mut self, position: usize, window: std::ops::Range<usize>) -> Result<()> {
         let first = self.count;
         self.count = self
@@ -999,7 +1070,7 @@ impl Probe {
         let [span] = self.selected_spans(range) else {
             return None;
         };
-        (span.positions.len() > 1).then(|| {
+        (span.window.len() == 1 && span.positions.len() > 1).then(|| {
             let start = usize::from(span.positions.start) + (range.start - span.first);
             start..start + range.len()
         })
@@ -1750,10 +1821,14 @@ impl RunState {
             return self.check_match_limit(matches.count).map(|()| probe);
         }
         if !EXISTENCE
-            && incoming_side == JoinSide::Left
-            && let Some(dense) = Probe::dense_dimension(opposite, incoming, self.bounds)
+            && let Some(probe) = Probe::dense_matches(
+                opposite,
+                incoming,
+                self.bounds,
+                incoming_side == JoinSide::Left,
+            )
         {
-            return self.finish_probe(matches, dense);
+            return self.finish_probe(matches, probe);
         }
         let buckets = BucketLookup::new(&opposite.buckets, incoming.len());
         let mut cursors = ProbeCursors::default();
@@ -2676,7 +2751,7 @@ fn test_probe_clips_sparse_fanout_and_singleton_runs_at_output_boundaries() {
 
 #[cfg(test)]
 #[test]
-fn test_fanout_probe_stores_ranges_per_input_row() {
+fn test_fanout_probe_compresses_uniform_windows() {
     use super::run_tests::fanout_input;
     let mut state = RunState::new(
         "fanout-probe",
@@ -2707,7 +2782,12 @@ fn test_fanout_probe_stores_ranges_per_input_row() {
         );
     });
     assert_eq!(matches.count, 16_384);
-    assert_eq!(result.unwrap().len(), matches.count);
+    let probe = result.unwrap();
+    assert_eq!(probe.len(), matches.count);
+    assert_eq!(probe.spans.len(), 1, "{cost:?}");
+    assert_eq!(probe.contiguous_input(&(20..40)), None);
+    let samples = probe.windows(126..258).collect::<Vec<_>>();
+    assert_eq!(samples, [(0, 126..128), (1, 0..128), (2, 0..2)]);
     println!("128 by 128 probe peak allocation {} bytes", cost.bytes_max);
     assert!(cost.bytes_max < 32 * 1024, "{cost:?}");
 }
@@ -2988,4 +3068,51 @@ fn test_deferred_charge_avoids_per_row_locator_placeholders() {
     assert_eq!(charge, (4096, expected_bytes));
     assert_eq!(keys.len(), 4);
     assert!(costs.bytes_total < 110_000, "{costs:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn uniform_windows_clip_every_position_and_check_time_coverage() {
+    use super::run_tests::{fanout_input, output_schema};
+    let bounds = JoinTimeBounds::from_micros(2, 5).unwrap();
+    let mut state = RunState::new(
+        "window-coverage",
+        JoinStateLimits::new(32, 1_000_000, 100).unwrap(),
+        bounds,
+    )
+    .unwrap();
+    let mut seed = fanout_input(6, 1, true);
+    let a = GroupId::new(0).unwrap();
+    let b = GroupId::new(1).unwrap();
+    seed.groups = vec![a, b, a, b, a, b];
+    state
+        .apply(
+            JoinSide::Left,
+            seed,
+            &output_schema(),
+            Some(&[1, 3]),
+            2,
+            EdgeBudget::default(),
+        )
+        .unwrap();
+    let side = &state.sides[JoinSide::Left.index()];
+    let mut incoming = fanout_input(4, 10, false);
+    incoming.groups = vec![b, a, b, a];
+    incoming.times = [8, 15, 9, 14].map(EventTime::from_micros).into();
+    let probe = Probe::uniform_fanout(side, &incoming, bounds, false).unwrap();
+    assert_eq!(probe.len(), 12);
+    for start in 0..=12 {
+        for end in start..=12 {
+            let pairs = probe
+                .windows(start..end)
+                .flat_map(|(row, offsets)| offsets.map(move |offset| (row, offset)));
+            assert!(pairs.eq((start..end).map(|i| (i / 3, i % 3))));
+        }
+    }
+    assert!(Probe::uniform_fanout(side, &incoming, bounds, true).is_none());
+    incoming.times[2] = EventTime::from_micros(16);
+    assert!(Probe::uniform_fanout(side, &incoming, bounds, false).is_none());
+    incoming.times[2] = EventTime::from_micros(10);
+    incoming.groups[0] = GroupId::new(3).unwrap();
+    assert!(Probe::uniform_fanout(side, &incoming, bounds, false).is_none());
 }

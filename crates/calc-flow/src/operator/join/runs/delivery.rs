@@ -1,8 +1,9 @@
 //! Plan flat Join fan-out up front and gather each range on demand.
 
 use super::{
-    Batch, BatchMetadata, JoinSide, OUTPUT_CHUNK_ROWS, Prepared, PreparedRuns, Result,
-    RunOutputContext, RunPayloads, RunState, StreamJoinType, next_output_sequence, run_error,
+    Batch, BatchMetadata, JoinSide, LocatorEntry, OUTPUT_CHUNK_ROWS, Prepared, PreparedRuns,
+    Result, RunOutputContext, RunPayloads, RunState, Side, StreamJoinType, next_output_sequence,
+    run_error,
 };
 use super::{
     operator_error,
@@ -232,6 +233,13 @@ impl Prepared {
                 rows: Indices::Narrow(UInt32Array::from(rows)),
             });
         }
+        // If the first window crosses run boundaries, a single-source take
+        // cannot work. Build interleave coordinates once, in locator order.
+        if let Some(first) = windows.clone().next()
+            && first.first()?.locator.run != first.last()?.locator.run
+        {
+            return Some(interleave_windows(side, windows, count));
+        }
         SideGather::with_capacity(
             windows
                 .flatten()
@@ -252,6 +260,31 @@ impl Prepared {
             last: None,
         }
     }
+}
+
+fn interleave_windows<'a>(
+    side: &'a Side,
+    windows: impl Iterator<Item = &'a [LocatorEntry]>,
+    count: usize,
+) -> SideGather<'a> {
+    let mut sources = BTreeMap::new();
+    let mut columns = Vec::new();
+    let mut rows = Vec::with_capacity(count);
+    for window in windows {
+        for part in window.chunk_by(|a, b| a.locator.run == b.locator.run) {
+            let run = part[0].locator.run;
+            let source = *sources.entry(run).or_insert_with(|| {
+                let index = columns.len();
+                columns.push(side.runs[&run].run.payload.columns());
+                index
+            });
+            rows.extend(
+                part.iter()
+                    .map(|entry| (source, usize::from(entry.locator.row))),
+            );
+        }
+    }
+    SideGather::Multiple { columns, rows }
 }
 
 impl PreparedRuns {
@@ -279,4 +312,60 @@ impl PreparedRuns {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_run_windows_allocate_only_interleave_coordinates() {
+    use super::super::run_tests::{fanout_input, output_schema};
+    use super::{JoinStateLimits, JoinTimeBounds};
+    use crate::EdgeBudget;
+    let mut state = RunState::new(
+        "multiple-runs",
+        JoinStateLimits::new(512, 4_000_000, 8192).unwrap(),
+        JoinTimeBounds::from_micros(0, 0).unwrap(),
+    )
+    .unwrap();
+    let schema = output_schema();
+    let mut output = RunOutputContext::new(
+        &schema,
+        Some(&[1, 3]),
+        2,
+        EdgeBudget::new(4096, 1 << 20).unwrap(),
+    );
+    output.defer_fanout = true;
+    for first in [0, 128] {
+        let mut seed = fanout_input(128, i64::try_from(first).unwrap(), true);
+        seed.row_ids = (first..first + 128).collect();
+        seed.next_row_id = first + 128;
+        state
+            .apply_checked(JoinSide::Left, seed, output, &mut || Ok(()))
+            .unwrap();
+    }
+    let plan = state
+        .prepare_batch(
+            JoinSide::Right,
+            vec![fanout_input(32, 400, false)],
+            output,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    let piece = &plan.planned.as_ref().unwrap().pieces[0];
+    let mut payloads = piece.payloads(&state);
+    let cost = allocation_counter::measure(|| {
+        let Some(SideGather::Multiple { columns, rows }) =
+            piece.retained_selection(&mut payloads, 63..4159)
+        else {
+            panic!("expected two source runs")
+        };
+        assert_eq!(columns.len(), 2);
+        assert_eq!(rows.len(), 4096);
+        for (i, &(source, row)) in rows.iter().enumerate() {
+            assert_eq!(source * 128 + row, (i + 63) % 256);
+        }
+    });
+    assert!(
+        cost.bytes_total < u64::try_from(4096 * size_of::<(usize, usize)>() + 2048).unwrap(),
+        "{cost:?}"
+    );
 }

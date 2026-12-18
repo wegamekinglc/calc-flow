@@ -1725,6 +1725,10 @@ For high fan-out inner joins with non-null flat output and no computed
 product, the run core can validate output ranges before delivery and gather
 each chunk on demand. Fixed-width output needs only the row count and stride
 per morsel. Variable-width output keeps explicit byte-checked boundaries.
+An inner join can represent all matched rows with one repeated window
+when each incoming key has the same number of retained rows and the
+time bounds cover all of them. Each row still reads its own key bucket.
+A window known to span runs supplies interleave positions directly.
 The gather releases one side's temporary row positions before collecting the
 other side. Output columns keep their declared order. Failed delivery leaves
 the state and output sequence uncommitted.

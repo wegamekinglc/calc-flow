@@ -31,3 +31,21 @@ builds estimated at 3 to 10 minutes per revision. Stop on resource pressure.
 Build from the repository root with `bash "$d/build.sh" base <main-sha>` and
 `bash "$d/build.sh" candidate <candidate-sha>`, with `d` set to this directory.
 Run `PYTHONPATH=. python "$d/measure.py"` with the benchmark dependencies.
+
+## Uniform windows and multiple retained runs
+
+The [first candidate](initial.jsonl.gz) at `24b1fcdf` is held. Its tight,
+slow and multiple-run first-emission results were uncertain. The slow p95
+rose and multi-run completion went from 5.128 to 5.394 ms at the median.
+The multi-run path allocated one full set of single-run positions before
+it discovered the second source and replaced them with interleave indices.
+
+In the next implementation, prove uniform full-window coverage before
+compressing a fan-out and avoid speculative single-source allocation when
+a window already spans multiple sources. Check every clipped boundary,
+time limits and mixed-run order. Retain main `9c19cdc6`, build settings,
+CPU, all four workloads, independent allocators and processes, correctness
+checks, calls per observation, warmup, two rounds and ten alternating pairs
+per round. Keep the same performance criteria and separate 600-second
+budget for the changed implementation. Build time is separate, estimated
+at 3 to 10 minutes. Do not combine measurements across candidates.
