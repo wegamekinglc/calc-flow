@@ -1,5 +1,7 @@
 # Multi-batch ASOF probe plan
 
+## Initial comparison
+
 Compare calc-flow at 2b866aad59430f3b83a4e34130f070042d40e1ae with
 feature/asof-input-memory. The main extension produced at ff9597a5
 has the identical source tree apart from the window measurement archive.
@@ -42,9 +44,37 @@ ten pairs, CPU affinity, oracle and separate 600-second total budget.
 Allow 5 to 12 minutes for the new release build. Hold an inconclusive
 candidate and investigate each adverse measurement.
 
+## Right input batches
+
+The [index-only samples](index-only.jsonl.gz) at `96c5de54` improved
+both generic cases. Ordered ASOF and interval controls were inconclusive,
+so this revision was held. The next change reads the right keys, times
+and sequences in place and gathers primitive values per output chunk.
+Check allocation counts at initialization, verify ties across sliced
+batches, and compare the current generic, ordered and interval paths.
+
+Use the four original workloads above, now comparing updated main
+`e938a39296cae34cac8058dc08a926a946ed6204` with the new candidate on
+`feature/asof-input-memory`. Rebuild both extensions against the same lock
+file and release settings. Allow 5–12 minutes per build separately.
+Record implementation hashes and binary digests before the experiment.
+Keep the same oracle, affinity, process isolation, one warmup pair and
+ten alternating pairs per round, two rounds and 600-second total budget.
+
+The previous baseline took about 99 ms per generic call, 11 ms per
+ordered call and 16 ms per interval call. Fix approximately a quarter
+second of engine work per baseline observation before starting. Average
+three calls per generic observation, 24 for ordered and 18 for interval.
+Include every timing and validate each result. Keep p95 of block means
+separate from individual request latency. Do not pool the two earlier
+experiments with these measurements. Hold any regression, inconclusive
+case, adverse p50, p95 or sustained rate. Do not extend the run after
+seeing any results.
+
 ## Replay
 
-The [initial samples](initial.jsonl.gz) contain two independent rounds
+The [initial samples](initial.jsonl.gz) and index-only samples use
+three calls for every observation. Both contain two independent rounds
 for each input layout, including the warmup, all observations, process
 high water marks and physical plan checks. Process memory is in KiB and
 call durations are in nanoseconds. Per-case summaries use MiB and ms.
@@ -60,6 +90,12 @@ benchmark dependencies installed and CPUs 20, 22, 24 and 26 available,
 run the measurement from the repository root.
 
 ```bash
+# Run in each isolated source tree. Use a distinct target directory per
+# revision or force Cargo to rebuild the workspace crates when switching.
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --locked --release -p calc-flow-python -p calc-flow --lib \
+  --features calc-flow/benchmark-internals
+# After installing both copies, run in the candidate tree.
 d=.codex/artifacts/analysis/asof-input-memory-20261218
 PYTHONPATH=. python "$d/measure.py" > target/asof.jsonl
 ```

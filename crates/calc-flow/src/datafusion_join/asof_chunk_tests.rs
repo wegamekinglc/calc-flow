@@ -195,7 +195,7 @@ fn multi_batch_asof_skips_null_probes_and_copies_sliced_output() {
 }
 
 #[test]
-fn multi_batch_asof_index_does_not_retain_sequence_copies() {
+fn multi_batch_asof_index_does_not_copy_right_columns() {
     const ROWS: usize = 16_384;
     let left = batch(&[(2, 0, "S", None)]);
     let rows = (0..ROWS)
@@ -218,12 +218,124 @@ fn multi_batch_asof_index_does_not_retain_sequence_copies() {
     let allocation = allocation_counter::measure(|| {
         state = Some(AsofState::new(&spec, schema, 64).unwrap());
     });
-    // The retained right price and (time, row) pairs need 24 bytes per
-    // input row on 64-bit platforms. Allow another eight for bookkeeping.
+    // The power-of-two group needs one 16-byte index entry per row on
+    // 64-bit targets. Even a single copied Float64 column would exceed
+    // the retained bound. Count transient projection buffers as well.
     assert!(
-        allocation.bytes_current <= i64::try_from(32 * ROWS).unwrap(),
+        allocation.bytes_current <= i64::try_from(20 * ROWS).unwrap()
+            && allocation.bytes_total <= u64::try_from(40 * ROWS).unwrap(),
         "{allocation:?}"
     );
     let output = state.unwrap().next_batch().unwrap().unwrap();
     assert_eq!(output.column(1).as_ref(), &Float64Array::from(vec![1.0]));
+}
+
+fn sliced_right_source() -> RecordBatch {
+    use datafusion::arrow::array::TimestampMicrosecondArray;
+
+    // The first row is outside the slices. Ties at times 1 and 2 span
+    // slices. A null sequence outranks any value and equal sequences
+    // preserve the first row, including a null output.
+    RecordBatch::try_from_iter([
+        (
+            "time",
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![
+                    Some(2),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    None,
+                    Some(3),
+                    Some(1),
+                    Some(2),
+                    Some(4),
+                ])
+                .with_timezone("UTC"),
+            ) as ArrayRef,
+        ),
+        (
+            "sequence",
+            Arc::new(UInt64Array::from(vec![
+                None,
+                Some(u64::MAX),
+                Some(4),
+                Some(3),
+                Some(9),
+                Some(8),
+                None,
+                Some(4),
+                None,
+            ])) as ArrayRef,
+        ),
+        (
+            "key",
+            Arc::new(StringArray::from(vec![
+                Some("S"),
+                Some("S"),
+                Some("S"),
+                Some("S"),
+                Some("S"),
+                Some("S"),
+                Some("S"),
+                Some("S"),
+                None,
+            ])) as ArrayRef,
+        ),
+        (
+            "price",
+            Arc::new(Float64Array::from(vec![
+                Some(999.),
+                Some(10.),
+                None,
+                Some(30.),
+                Some(90.),
+                Some(31.),
+                Some(11.),
+                Some(21.),
+                Some(40.),
+            ])) as ArrayRef,
+        ),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn asof_right_slices_resolve_cross_batch_ties_and_unmatched_rows() {
+    let source = sliced_right_source();
+    let right = NativeInput {
+        schema: source.schema(),
+        batches: vec![
+            source.slice(1, 0),
+            source.slice(1, 4),
+            source.slice(5, 0),
+            source.slice(5, 4),
+        ]
+        .into(),
+    };
+    let left = batch(&[
+        (3, 0, "S", None),
+        (1, 1, "S", None),
+        (2, 2, "S", None),
+        (4, 3, "S", None),
+        (1, 4, "S", None),
+    ]);
+    let mut spec = spec(NativeInput::new(&left).unwrap(), right);
+    for column in [3, 1, 0, 2] {
+        spec.right_output = column;
+        let schema = output_schema(&spec);
+        let mut state = AsofState::new(&spec, schema.clone(), 4).unwrap();
+        let first = state.next_batch().unwrap().unwrap();
+        let last = state.next_batch().unwrap().unwrap();
+        assert_eq!((first.num_rows(), last.num_rows()), (4, 1));
+        assert!(state.next_batch().unwrap().is_none());
+        let output = concat_batches(&schema, &[first, last]).unwrap();
+        let expected = take(
+            source.column(column),
+            &UInt64Array::from(vec![Some(5), Some(6), Some(2), None, Some(6)]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(output.column(1).as_ref(), expected.as_ref());
+    }
 }

@@ -229,14 +229,9 @@ pub(super) fn take_asof_output_rows() -> usize {
     ASOF_OUTPUT_ROWS.with(|count| count.replace(0))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct AsofEntry {
-    time: i64,
-    row: usize,
-}
-
-type AsofEntries = Vec<AsofEntry>;
-type AsofMap = hashbrown::HashMap<String, AsofEntries, RandomState>;
+#[path = "asof_index.rs"]
+mod asof_index;
+use asof_index::AsofIndex;
 
 enum AsofLeftOutput {
     Primitive(usize),
@@ -269,99 +264,23 @@ struct AsofState {
     left_key: usize,
     left_time: usize,
     left_output: AsofLeftOutput,
-    right_output: ArrayRef,
-    latest: AsofMap,
+    index: AsofIndex,
     batch: usize,
     position: usize,
     remaining: usize,
     batch_size: usize,
 }
 
-fn asof_entries<'a>(latest: &'a mut AsofMap, key: &str) -> &'a mut AsofEntries {
-    latest.entry_ref(key).or_default()
-}
-
-fn asof_right_inputs(
-    right: &RecordBatch,
-    key: usize,
-    time: usize,
-    sequence: usize,
-) -> DataFusionResult<(&StringArray, Timestamps, &UInt64Array)> {
-    let right_keys = right
-        .column(key)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| DataFusionError::Internal("native ASOF key must be Utf8".into()))?;
-    let right_times = timestamps(right.column(time))?;
-    let right_sequences = right
-        .column(sequence)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| DataFusionError::Internal("native ASOF sequence must be UInt64".into()))?;
-    Ok((right_keys, right_times, right_sequences))
-}
-
-fn build_asof_latest(
-    right: &RecordBatch,
-    key: usize,
-    time: usize,
-    sequence: usize,
-) -> DataFusionResult<AsofMap> {
-    let (right_keys, right_times, right_sequences) = asof_right_inputs(right, key, time, sequence)?;
-    let mut latest = AsofMap::with_hasher(RandomState::new());
-    for row in 0..right_times.len() {
-        if right_keys.is_null(row) {
-            continue;
-        }
-        let Some(time) = right_times.get(row) else {
-            continue;
-        };
-        asof_entries(&mut latest, right_keys.value(row)).push(AsofEntry { time, row });
-    }
-    // Sequence is needed only to choose a winner at equal timestamps.
-    // NULLS FIRST, descending sequence, then the earliest original row.
-    let priority = |row| {
-        let sequence =
-            (!right_sequences.is_null(row)).then(|| std::cmp::Reverse(right_sequences.value(row)));
-        (sequence, row)
-    };
-    for entries in latest.values_mut() {
-        entries.sort_unstable_by_key(|entry| entry.time);
-        entries.dedup_by(|other, winner| {
-            if other.time != winner.time {
-                return false;
-            }
-            if priority(other.row) < priority(winner.row) {
-                winner.row = other.row;
-            }
-            true
-        });
-    }
-    Ok(latest)
-}
-
 impl AsofState {
     fn new(spec: &AsofSpec, schema: SchemaRef, batch_size: usize) -> DataFusionResult<Self> {
         let left_output = AsofLeftOutput::new(spec)?;
-        let (right, right_columns) = project_columns(
-            &spec.right,
-            &[
-                spec.right_key,
-                spec.right_time,
-                spec.right_sequence,
-                spec.right_output,
-            ],
-        )?;
-        let latest =
-            build_asof_latest(&right, right_columns[0], right_columns[1], right_columns[2])?;
         Ok(Self {
             schema,
             left: Arc::clone(&spec.left.batches),
             left_key: spec.left_key,
             left_time: spec.left_time,
             left_output,
-            right_output: Arc::clone(right.column(right_columns[3])),
-            latest,
+            index: AsofIndex::build(spec, batch_size)?,
             batch: 0,
             position: 0,
             remaining: spec.left.batches.iter().map(RecordBatch::num_rows).sum(),
@@ -376,7 +295,7 @@ impl AsofState {
         }
         let mut matches = UInt64Builder::with_capacity(rows);
         let left = self.probe(rows, &mut matches)?;
-        let right = take(&self.right_output, &matches.finish(), None).map_err(arrow)?;
+        let right = self.index.gather(&matches.finish())?;
         let output =
             RecordBatch::try_new(Arc::clone(&self.schema), vec![left, right]).map_err(arrow)?;
         #[cfg(test)]
@@ -413,13 +332,9 @@ impl AsofState {
             let index = if keys.is_null(row) {
                 None
             } else {
-                times.get(row).and_then(|time| {
-                    let entries = self.latest.get(keys.value(row))?;
-                    let index = entries
-                        .binary_search_by_key(&time, |entry| entry.time)
-                        .ok()?;
-                    u64::try_from(entries[index].row).ok()
-                })
+                times
+                    .get(row)
+                    .and_then(|time| self.index.lookup(keys.value(row), time))
             };
             matches.append_option(index);
         }

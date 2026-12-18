@@ -286,13 +286,16 @@ to streams or graphs with downstream nodes.
   This route is independent of the rolling switch. It does not handle
   general predecessor searches with `ASOF JOIN`.
   When the generic `CalcFlowAsofJoinExec` handles this equality pattern,
-  it indexes the projected right input and probes the original left
-  batches in sequence. The right index keeps a timestamp and row position
-  per winner. Equal timestamps use the original sequence column to select
-  the winner. Output chunks may span several left batches. Fixed-width
-  primitive left outputs are assembled one chunk at a time. For other
-  output types, the executor still combines the left output column before
-  taking rows to preserve its Arrow layout and result byte accounting.
+  it probes the original left batches in sequence. The right index keeps
+  a timestamp and position per winner. Equal timestamps use the original
+  sequence column to select the winner. Output chunks may span several
+  left batches. For fixed-width primitive outputs, the executor can gather
+  both columns one chunk at a time. Right positions encode the batch and
+  row in 32 bits each when the right batch count fits within one output
+  chunk's row limit and each batch has at most 2³² − 1 rows. Otherwise
+  the executor combines the projected right columns before indexing.
+  Nonprimitive outputs keep the original projection and take operations
+  on their respective sides to preserve Arrow layout and byte accounting.
 - `CalcFlowOrderedAvgExec` handles a sequence column and one built-in
   `AVG(Float64)` with `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
   It requires one Utf8 partition key and a strictly increasing global

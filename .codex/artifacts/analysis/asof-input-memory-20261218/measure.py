@@ -1,4 +1,4 @@
-"""Isolate left input layout in native SQL ASOF using the standard oracle."""
+"""Measure native SQL ASOF input layouts using the standard oracle."""
 
 from __future__ import annotations
 
@@ -27,7 +27,9 @@ CASES = {
 }
 ARMS = ("base", "candidate")
 CORES = (20, 22, 24, 26)
-CALLS = 3
+# Amortize the short control paths over a comparable amount of engine
+# time per observation. All individual calls and outliers are retained.
+CALLS = {"reverse": 3, "single": 3, "ordered": 24, "interval": 18}
 
 
 def memory():
@@ -121,7 +123,7 @@ def worker(label, sha):
                 if command.strip() == "plan":
                     print(json.dumps(plan(case, scenario, expected)), flush=True)
                     return
-                calls = [one(case, check) for _ in range(CALLS)]
+                calls = [one(case, check) for _ in range(CALLS[label])]
                 print(json.dumps(calls), flush=True)
         finally:
             case.close()
