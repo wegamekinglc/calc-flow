@@ -39,6 +39,7 @@ mod compact_budget;
 #[cfg(test)]
 mod current_checkpoint_tests;
 mod current_retained;
+mod detach;
 mod incremental;
 pub(super) mod ipc;
 pub(super) mod metadata;
@@ -916,7 +917,7 @@ impl SqlOperator {
             return Ok((batch, None));
         }
         let (reservation, bound) = self.detachment_workspace(table, visible)?;
-        let (_encoded, _decoded, detached) = detach_sql_batch(&batch, bound)?;
+        let detached = detach_sql_batch(&batch, bound)?;
         Ok((detached, Some(std::sync::Arc::new(reservation))))
     }
 
@@ -1856,7 +1857,14 @@ fn sql_array_bytes(
         })
 }
 
-fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<(Vec<u8>, Batch, Batch)> {
+fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<Batch> {
+    let table = batch.table_payload()?;
+    if let Some(records) = detach::primitive_records(table)? {
+        let detached = Batch::table(records, batch.metadata().clone())?;
+        validate_detached_bytes(&detached, bound)?;
+        return Ok(detached);
+    }
+
     let encoded = encode_sql_state(batch)?;
     if encoded.capacity() > bound / 4 {
         return Err(sql_state_error(
@@ -1869,7 +1877,7 @@ fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<(Vec<u8>, Batch, Batc
         batch.metadata().clone(),
     )?;
     validate_detached_bytes(&detached, bound)?;
-    Ok((encoded, decoded, detached))
+    Ok(detached)
 }
 
 fn validate_detached_bytes(detached: &Batch, bound: usize) -> Result<()> {

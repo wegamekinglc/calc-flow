@@ -637,3 +637,50 @@ async fn assert_schema_workspace_funded(
         &metadata
     );
 }
+
+#[test]
+fn primitive_slice_detaches_without_serialization_workspace() {
+    let parent = Int64Array::from_iter((0_i64..131072).map(|i| (i % 3 != 0).then_some(i)));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        true,
+    )]));
+    let record = RecordBatch::try_new(schema, vec![Arc::new(parent)]).unwrap();
+    let input = Batch::table(
+        vec![record.slice(5, 2049), record.slice(7, 0)],
+        BatchMetadata::new("offset-slice", 5, JsonMap::new()).unwrap(),
+    )
+    .unwrap();
+    let mut detached = None;
+    let usage = allocation_counter::measure(|| {
+        let batch = detach_sql_batch(&input, 1 << 22).unwrap();
+        detached = Some(batch);
+    });
+    let copy = detached.unwrap();
+    assert_eq!(copy.metadata(), input.metadata());
+    assert_eq!(
+        copy.table_payload().unwrap().batches(),
+        input.table_payload().unwrap().batches()
+    );
+    let values = copy.table_payload().unwrap().batches()[0].column(0);
+    assert!(values.get_buffer_memory_size() < 20 << 10);
+    assert!(usage.bytes_max < 32 << 10, "{usage:?}");
+    assert!(detach_sql_batch(&input, 1024).is_err());
+    assert_eq!(
+        encode_sql_state(&copy).unwrap(),
+        encode_sql_state(&input).unwrap()
+    );
+}
+
+#[test]
+fn mixed_retained_columns_still_detach_through_ipc() {
+    let input = wide_input(3).0;
+    let copy = detach_sql_batch(&input, 1 << 23).unwrap();
+    assert_eq!(copy.metadata(), input.metadata());
+    assert_eq!(
+        copy.table_payload().unwrap().batches(),
+        input.table_payload().unwrap().batches()
+    );
+    assert!(detach_sql_batch(&input, 1024).is_err());
+}

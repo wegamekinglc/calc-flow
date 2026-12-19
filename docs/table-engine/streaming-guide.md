@@ -914,6 +914,13 @@ compact state has been installed. Both SQL budgets default to `None`; when
 configured together, the cumulative input quota and compact-state limits both
 apply. Neither changes the semantic plan fingerprint.
 
+For retained SQL input, a small projected slice can keep much larger Arrow
+buffers live. When the backing bytes exceed both four times the visible size
+and 64 KiB, the operator detaches the projected records. Primitive columns
+can copy their visible values and validity bits directly. Mixed layouts with
+non-primitive fields still use IPC. Both paths reserve workspace before
+copying, and checkpoints keep the same IPC format.
+
 Other SQL remains batch-local. In default mode, `ORDER BY` and `LIMIT` apply to
 each snapshot; SQL window functions alone remain batch-local. Downstream stages
 receive each snapshot as new rows. Batch SQL accepts multiple aliases.
