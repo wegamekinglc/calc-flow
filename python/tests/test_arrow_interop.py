@@ -14,6 +14,11 @@ _NON_UTF8_NESTED_TYPES = [
         pa.field("key", pa.string(), nullable=False, metadata=_METADATA),
         pa.field("value", pa.int64(), metadata=_METADATA),
     ),
+    pa.map_(
+        pa.field("key", pa.string(), nullable=False, metadata=_METADATA),
+        pa.field("value", pa.int64(), metadata=_METADATA),
+        keys_sorted=True,
+    ),
     pa.dictionary(pa.int8(), pa.struct([_NESTED_FIELD])),
     pa.union(
         [pa.field("a", pa.int64(), metadata=_METADATA)],

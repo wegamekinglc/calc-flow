@@ -82,7 +82,11 @@ def _transform_nested_type(
         return pa.map_(
             field(data_type.key_field),
             field(data_type.item_field),
-            keys_sorted=data_type.keys_sorted,
+            keys_sorted=getattr(
+                data_type,
+                "keys_sorted",
+                str(data_type).endswith(", keys_sorted>"),
+            ),
         )
     return _transform_list_view_type(data_type, metadata_transform)
 
