@@ -177,7 +177,7 @@ impl StateLineageBackend for LocalStateLineageBackend {
         let handle = handle.clone();
         let _guard = self.publication.lock().await;
         let validated_handle = handle.clone();
-        worker(move || read_validated_file(&paths.staging, &validated_handle).map(|_| ())).await?;
+        worker(move || verify_publication_file(&paths.staging, &validated_handle)).await?;
         self.validated.lock().insert(handle);
         Ok(())
     }
@@ -580,7 +580,7 @@ fn stage_file(
         #[cfg(test)]
         hook,
     )?;
-    if reuse_staged_file(paths, handle)? {
+    if staged_file_matches(&paths.staging, handle)? {
         return Ok(());
     }
     reject_committed_file(paths, handle)?;
@@ -590,14 +590,6 @@ fn stage_file(
         #[cfg(test)]
         hook,
     )
-}
-
-fn reuse_staged_file(paths: &ManagedSegmentPaths, handle: &StateHandle) -> Result<bool> {
-    match std::fs::symlink_metadata(&paths.staging) {
-        Ok(_) => read_validated_file(&paths.staging, handle).map(|_| true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(io_error(&paths.staging, source)),
-    }
 }
 
 fn reject_committed_file(paths: &ManagedSegmentPaths, handle: &StateHandle) -> Result<()> {
@@ -841,8 +833,22 @@ fn read_validated_file(path: &Path, handle: &StateHandle) -> Result<Vec<u8>> {
 }
 
 fn verify_file(path: &Path, handle: &StateHandle) -> Result<()> {
-    let metadata = segment_metadata(path, handle)?;
-    validate_segment_metadata(path, handle, &metadata)?;
+    verify_contents(path, handle, &segment_metadata(path, handle)?, "checksum")
+}
+
+fn verify_publication_file(path: &Path, handle: &StateHandle) -> Result<()> {
+    verify_contents(path, handle, &segment_metadata(path, handle)?, "SHA-256")
+}
+
+// Share the existing bounded verifier with staging while preserving each
+// caller’s checksum mismatch label.
+fn verify_contents(
+    path: &Path,
+    handle: &StateHandle,
+    metadata: &std::fs::Metadata,
+    checksum_label: &str,
+) -> Result<()> {
+    validate_segment_metadata(path, handle, metadata)?;
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
     let digest = file_digest(&mut file, path, handle.byte_len())?;
     let mut extra = [0; 1];
@@ -854,7 +860,7 @@ fn verify_file(path: &Path, handle: &StateHandle) -> Result<()> {
         return Err(segment_mismatch(handle, "byte length"));
     }
     if hex::encode(digest.finalize()) != handle.sha256() {
-        return Err(segment_mismatch(handle, "checksum"));
+        return Err(segment_mismatch(handle, checksum_label));
     }
     Ok(())
 }
@@ -903,6 +909,14 @@ fn validate_segment_metadata(
         return Err(segment_mismatch(handle, "byte length"));
     }
     Ok(())
+}
+
+fn staged_file_matches(path: &Path, handle: &StateHandle) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => verify_contents(path, handle, &metadata, "SHA-256").map(|()| true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(io_error(path, source)),
+    }
 }
 
 fn committed_file_matches(path: &Path, handle: &StateHandle) -> Result<bool> {
@@ -1266,6 +1280,25 @@ mod tests {
             &digest(bytes),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn staged_retry_checks_every_byte_without_a_segment_allocation() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("segment");
+        let key = StateLineageKey::new("retry", PIPELINE_FINGERPRINT).unwrap();
+        let mut payload = vec![17; 1024 * 1024 + 7];
+        let handle = state_handle(&key, Epoch::INITIAL, "one", &payload);
+        std::fs::write(&path, &payload).unwrap();
+        let cost = allocation_counter::measure(|| {
+            assert!(super::staged_file_matches(&path, &handle).unwrap());
+        });
+        assert!(cost.bytes_max < 64 * 1024, "{cost:?}");
+        eprintln!("verification peak {} heap bytes", cost.bytes_max);
+        *payload.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &payload).unwrap();
+        let error = super::staged_file_matches(&path, &handle).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"), "{error}");
     }
 
     fn manifest(epoch: Epoch, mut segments: Vec<StateHandle>) -> CheckpointManifest {

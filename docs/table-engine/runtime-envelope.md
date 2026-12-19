@@ -732,6 +732,9 @@ Directory creation retains separate ancestor synchronization, including retries
 through a fresh lineage session. Subsequent publication renames segments in
 order and syncs each affected committed directory once; manifest publication
 retains its separate durability boundary.
+Staging retries, local staging validation and the final check before a
+rename read segments in 8 KiB chunks. Already committed publication retries
+and explicit loads still read the complete segment.
 
 `StateLineageBackend::publish_segments` provides a compatible sequential default
 for other backends: it preflights conflicting handles and exact duplicates,
