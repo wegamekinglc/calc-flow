@@ -2,9 +2,9 @@
 use super::publication_tests::{Operation, PublicationHook, observe};
 use super::{
     BTreeSet, CalcFlowError, ManagedSegmentPaths, Path, PathBuf, Result, StateHandle, SyncMutex,
-    committed_file_matches, format_error, io_error, managed_segment_components,
-    prepare_committed_directories, prepare_staging_directories, read_validated_file,
-    sync_directory, validate_directory,
+    existing_file_matches, format_error, io_error, managed_segment_components,
+    prepare_committed_directories, prepare_staging_directories, sync_directory, validate_directory,
+    verify_publication_file,
 };
 
 pub(super) fn publish_files(
@@ -51,7 +51,7 @@ fn publish_segment(
         #[cfg(test)]
         hook,
     )?;
-    if !committed_file_matches(&paths.committed, handle)? {
+    if !existing_file_matches(&paths.committed, handle)? {
         if !validated {
             return Err(CalcFlowError::Conflict {
                 resource: "validated state segment".into(),
@@ -82,7 +82,7 @@ fn publish_staging_file(
     handle: &StateHandle,
     #[cfg(test)] hook: Option<&PublicationHook>,
 ) -> Result<()> {
-    read_validated_file(&paths.staging, handle)?;
+    verify_publication_file(&paths.staging, handle)?;
     #[cfg(test)]
     observe(hook, Operation::Rename, &paths.committed)?;
     std::fs::rename(&paths.staging, &paths.committed)
