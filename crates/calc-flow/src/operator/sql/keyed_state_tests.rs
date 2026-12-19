@@ -81,6 +81,29 @@ async fn oracle(runtime: &DataFusionRuntime, history: &[RecordBatch]) -> Vec<Vec
 }
 
 #[tokio::test]
+async fn test_dirty_grouped_charge_skips_temporary_group_ids() {
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let first = input(
+        &[Some("a"), Some("unused"), None, Some("other")],
+        &[Some(3), None, Some(4), Some(5)],
+    );
+    let mut plan = plan_for(&runtime, &first, SQL).await;
+    let job = context();
+    let context = StreamOperatorContext::new(&job, "keyed-state", None);
+    let transaction = plan.update(&first, &context, "keyed-state").await.unwrap();
+    let state = plan.keyed_state.as_ref().unwrap();
+    let full = state.output_charge(None).unwrap();
+    assert_eq!(full, state.per_value_charge_for_test(None).unwrap());
+    let selected = Some([0, 2].as_slice());
+    let expected = state.per_value_charge_for_test(selected).unwrap();
+    let cost = allocation_counter::measure(|| {
+        assert_eq!(state.output_charge(selected).unwrap(), expected);
+    });
+    assert_eq!(cost.count_total, 0, "{cost:?}");
+    drop(transaction);
+}
+
+#[tokio::test]
 async fn test_full_fixed_grouped_snapshot_charge_needs_no_slot_allocation() {
     let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
     let names = (1..CHUNK_ROWS)

@@ -117,8 +117,8 @@ impl Transaction {
             let change = change?;
             if change.previous.is_none_or(|previous| {
                 slots.iter().any(|&slot| {
-                    let current = &state.aggregates[slot].result.values[change.group.index()];
-                    !visible_scalar_eq(&previous[slot], current)
+                    let current = state.aggregates[slot].result.get(change.group.index());
+                    !visible_scalar_eq(&previous[slot], &current)
                 })
             }) {
                 visit(change)?;
@@ -146,7 +146,7 @@ fn flush_versions(
     for (slot, aggregate) in state.aggregates.iter().enumerate() {
         let values = versions.iter().map(|version| {
             version.previous.map_or_else(
-                || aggregate.result.values[version.group.index()].clone(),
+                || aggregate.result.get(version.group.index()).into_owned(),
                 |values| values[slot].clone(),
             )
         });
