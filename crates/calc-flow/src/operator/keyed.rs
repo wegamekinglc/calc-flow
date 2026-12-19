@@ -1,6 +1,9 @@
 use crate::{CalcFlowError, Result};
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BooleanArray, LargeStringArray, PrimitiveArray, StringArray},
+    array::{
+        Array, ArrayRef, BooleanArray, GenericStringBuilder, LargeStringArray, OffsetSizeTrait,
+        PrimitiveArray, StringArray,
+    },
     datatypes::{
         ArrowPrimitiveType, ArrowTimestampType, DataType, FieldRef, Schema, SchemaRef, TimeUnit,
         TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -756,7 +759,7 @@ fn birth_charge(
 fn birth_value_width(field: &FieldRef, array: &ArrayRef, row: usize) -> Result<usize> {
     match field.data_type() {
         DataType::Utf8 | DataType::LargeUtf8 => {
-            Ok(2 * size_of::<Arc<str>>() + string_value(array, row)?.len())
+            Ok(2 * size_of::<Box<str>>() + string_value(array, row)?.len())
         }
         DataType::Boolean => Ok(2 * size_of::<Option<bool>>()),
         DataType::Int8 | DataType::UInt8 => Ok(2),
@@ -1247,8 +1250,8 @@ enum KeyColumn {
     UInt16(Vec<Option<u16>>),
     UInt32(Vec<Option<u32>>),
     UInt64(Vec<Option<u64>>),
-    Utf8(Vec<Option<Arc<str>>>),
-    LargeUtf8(Vec<Option<Arc<str>>>),
+    Utf8(Vec<Option<Box<str>>>),
+    LargeUtf8(Vec<Option<Box<str>>>),
     Date32(Vec<Option<i32>>),
     Date64(Vec<Option<i64>>),
     TimestampSecond(Vec<Option<i64>>),
@@ -1379,7 +1382,7 @@ impl KeyColumn {
         values.push(
             input
                 .is_valid(row)
-                .then(|| Arc::<str>::from(input.value(row))),
+                .then(|| Box::<str>::from(input.value(row))),
         );
         Ok(())
     }
@@ -1392,7 +1395,7 @@ impl KeyColumn {
         values.push(
             input
                 .is_valid(row)
-                .then(|| Arc::<str>::from(input.value(row))),
+                .then(|| Box::<str>::from(input.value(row))),
         );
         Ok(())
     }
@@ -1766,18 +1769,8 @@ impl KeyColumn {
             Self::UInt8(_) | Self::UInt16(_) | Self::UInt32(_) | Self::UInt64(_) => {
                 self.array_unsigned(groups)
             }
-            Self::Utf8(values) => Ok(Arc::new(
-                groups
-                    .iter()
-                    .map(|group| values[group.index()].as_deref())
-                    .collect::<StringArray>(),
-            )),
-            Self::LargeUtf8(values) => Ok(Arc::new(
-                groups
-                    .iter()
-                    .map(|group| values[group.index()].as_deref())
-                    .collect::<LargeStringArray>(),
-            )),
+            Self::Utf8(values) => string_column::<i32>(values, groups),
+            Self::LargeUtf8(values) => string_column::<i64>(values, groups),
             Self::Date32(_)
             | Self::Date64(_)
             | Self::TimestampSecond(_)
@@ -1855,6 +1848,27 @@ impl KeyColumn {
             _ => Err(keyed_error("temporal key output column differs")),
         }
     }
+}
+
+fn string_column<O: OffsetSizeTrait>(
+    values: &[Option<Box<str>>],
+    groups: &[GroupId],
+) -> Result<ArrayRef> {
+    let selected = groups.iter().map(|group| values[group.index()].as_deref());
+    let bytes = selected
+        .clone()
+        .flatten()
+        .try_fold(0_usize, |total, value| {
+            total
+                .checked_add(value.len())
+                .ok_or_else(|| keyed_error("key output byte count overflowed"))
+        })?;
+    if O::from_usize(bytes).is_none() {
+        return Err(keyed_error("key output exceeds string offset range"));
+    }
+    let mut builder = GenericStringBuilder::<O>::with_capacity(groups.len(), bytes);
+    builder.extend(selected);
+    Ok(Arc::new(builder.finish()))
 }
 
 fn string_equality<T: StringKeyArray>(

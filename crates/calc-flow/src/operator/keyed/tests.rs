@@ -385,3 +385,45 @@ fn test_keyed_restore_preserves_group_ids_and_rolls_back_duplicates() {
     assert_eq!(rejected.len(), 0);
     assert_eq!(rejected.reserved_bytes(), 0);
 }
+
+#[test]
+fn string_group_output_sizes_payload_for_selected_slots() {
+    use datafusion::arrow::array::{LargeStringArray, StringArray};
+
+    let runtime = runtime();
+    let mut keys = store(
+        &runtime,
+        vec![field(DataType::Utf8), field(DataType::LargeUtf8)],
+    );
+    let input = (0..4096)
+        .map(|i| (i != 0).then(|| format!("分组-{i:05}")))
+        .collect::<Vec<_>>();
+    let arrays = vec![
+        Arc::new(input.iter().map(Option::as_deref).collect::<StringArray>()) as ArrayRef,
+        Arc::new(
+            input
+                .iter()
+                .map(Option::as_deref)
+                .collect::<LargeStringArray>(),
+        ) as ArrayRef,
+    ];
+    let slots = keys.route(&arrays, &mut || Ok(())).unwrap();
+    let selected = slots.iter().step_by(2).rev().copied().collect::<Vec<_>>();
+    let output = keys.columns(&selected).unwrap();
+    let utf8 = output[0].as_any().downcast_ref::<StringArray>().unwrap();
+    let large = output[1]
+        .as_any()
+        .downcast_ref::<LargeStringArray>()
+        .unwrap();
+    let expected = input.iter().step_by(2).rev().map(Option::as_deref);
+    assert!(utf8.iter().eq(expected.clone()));
+    assert!(large.iter().eq(expected));
+    for bytes in [utf8.values(), large.values()] {
+        assert!(
+            bytes.capacity() <= bytes.len() + 64,
+            "{} for {}",
+            bytes.capacity(),
+            bytes.len()
+        );
+    }
+}
