@@ -1087,6 +1087,13 @@ These are stream checkpoints; the inventory does not provide batch query
 resume. Layout numbers belong to each operator: rolling layouts 5/6 are
 independent of SQL's formats.
 
+For full and delta compact captures, the Arrow IPC writer can preallocate
+a smaller output buffer for large primitive columns. It estimates the
+file size from visible rows, column widths and metadata. Small files,
+variable-width schemas and estimates that cross the usual capacity boundary
+keep incremental growth. The runtime charges capacity before allocation
+and retains the charge with the segment. The file format is unchanged.
+
 Compatible layout-3 compact and layout-4 retained checkpoints remain supported.
 A nonempty retained checkpoint resumes retained execution even if its query
 would compact in a fresh job. An explicit compact budget rejects that restore;

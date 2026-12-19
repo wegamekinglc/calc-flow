@@ -1816,10 +1816,11 @@ fn encode_checkpoint_input(
     if let (Some(name), Some(export)) = (&materialized.native_name, &materialized.native) {
         compact::direct_async_tests::before_ipc(name, export.records(), export.reserved_bytes())?;
     }
-    let result = ipc::encode_with_owner(
+    let result = ipc::encode_checkpoint(
         materialized.batch(),
         input_reservation,
         owned_reservation,
+        materialized.native.is_some(),
         || check_encoding_cancelled(job, attempt),
     );
     #[cfg(test)]
