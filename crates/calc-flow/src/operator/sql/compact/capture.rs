@@ -475,12 +475,13 @@ fn encode_native_segment(
         export.records(),
         export.reserved_bytes(),
     )?;
-    let encoded = ipc::encode_with_owner(
+    let encoded = ipc::encode_checkpoint(
         &wire,
         operator
             .retention_runtime()?
             .incremental_reservation(&operator.name),
         Some(runtime.compact_state_reservation(&operator.name)),
+        true,
         check,
     )?;
     drop(wire);
