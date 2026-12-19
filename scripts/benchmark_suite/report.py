@@ -517,7 +517,8 @@ def _result_tables(
         "# Complete benchmark results",
         "",
         *annotations,
-        f"{len(rows) + len(metrics)} result rows; positive changes mean slower. "
+        f"{len(rows) + len(metrics)} result rows; positive changes mean "
+        "longer runtimes for timing and higher RSS for memory. "
         "No top-N filtering.",
         "",
         "Historical engine/warm gates use two rounds of ten interleaved samples; "

@@ -971,6 +971,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 case = measured_case(evidence=[evidence(peak) for peak in peaks])
                 report = build_report([case], [])
                 self.assertIn("Process peak RSS trend", report.markdown)
+                self.assertIn("higher RSS for memory", report.markdown)
                 self.assertIn(label, report.markdown)
                 self.assertEqual(report.errors, [])
 
