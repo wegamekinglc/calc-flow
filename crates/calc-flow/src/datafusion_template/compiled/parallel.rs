@@ -83,6 +83,48 @@ struct SimpleFilter<'a> {
     tail: &'a [Step],
 }
 
+impl SimpleFilter<'_> {
+    fn project(&self, record: &RecordBatch, node_id: &str) -> Result<Option<RecordBatch>> {
+        let projected = match self.columns {
+            Some(indices) => record
+                .project(indices)
+                .map_err(|e| datafusion_error(Some(node_id), DataFusionError::from(e)))?,
+            None => record.clone(),
+        };
+        if !selection::supports_pair(&projected)
+            || matches_prefix(self.predicate, &projected, node_id)?
+        {
+            return Ok(None);
+        }
+
+        Ok(Some(projected))
+    }
+}
+
+struct FilterWorkers<'a> {
+    owner: &'a JobMorselOwner,
+    task: TaskId,
+    lanes: usize,
+}
+
+impl<'a> FilterWorkers<'a> {
+    fn admit(rows: usize, job: &'a StreamJobContext, task: Option<TaskId>) -> Option<Self> {
+        if rows < MIN_ROWS {
+            return None;
+        }
+        let task = task?;
+        let owner = job.morsel_owner()?;
+        let workers =
+            tokio::runtime::Handle::try_current().map_or(1, |h| h.metrics().num_workers());
+        let lanes = owner.parallelism(workers).min(workers).min(MAX_LANES);
+        let charge = cost(MIN_BLOCK_ROWS);
+        if lanes < 2 || !owner.admits(charge.rows, charge.scratch_bytes + charge.output_bytes) {
+            return None;
+        }
+        Some(Self { owner, task, lanes })
+    }
+}
+
 impl CompiledExpression {
     pub(crate) fn is_simple_filter(&self) -> bool {
         self.simple_filter().is_some()
@@ -114,47 +156,44 @@ impl CompiledExpression {
         job: &StreamJobContext,
         task: Option<TaskId>,
     ) -> Result<Option<Batch>> {
-        if input.num_rows() < MIN_ROWS {
-            return Ok(None);
-        }
-        let (Some(task), Some(owner)) = (task, job.morsel_owner()) else {
+        let Some(workers) = FilterWorkers::admit(input.num_rows(), job, task) else {
             return Ok(None);
         };
-        let workers =
-            tokio::runtime::Handle::try_current().map_or(1, |h| h.metrics().num_workers());
-        let lanes = owner.parallelism(workers).min(workers).min(MAX_LANES);
-        let charge = cost(MIN_BLOCK_ROWS);
-        if lanes < 2 || !owner.admits(charge.rows, charge.scratch_bytes + charge.output_bytes) {
-            return Ok(None);
-        }
         job.check_cancelled()?;
         let [record] = input.table_payload()?.batches() else {
             return Ok(None);
         };
-        let Some(SimpleFilter {
+        let Some(filter) = self.simple_filter() else {
+            return Ok(None);
+        };
+        let Some(projected) = filter.project(record, node_id)? else {
+            return Ok(None);
+        };
+        self.run_parallel_filter(input, node_id, job, workers, filter, projected)
+            .await
+            .map(Some)
+    }
+
+    async fn run_parallel_filter(
+        &self,
+        input: &Batch,
+        node_id: &str,
+        job: &StreamJobContext,
+        workers: FilterWorkers<'_>,
+        filter: SimpleFilter<'_>,
+        projected: RecordBatch,
+    ) -> Result<Batch> {
+        let FilterWorkers { owner, task, lanes } = workers;
+        let SimpleFilter {
             columns,
             predicate,
             tail,
-        }) = self.simple_filter()
-        else {
-            return Ok(None);
-        };
-        let projected = match columns {
-            Some(indices) => record
-                .project(indices)
-                .map_err(|e| datafusion_error(Some(node_id), DataFusionError::from(e)))?,
-            None => record.clone(),
-        };
-        if !selection::supports_pair(&projected) || matches_prefix(predicate, &projected, node_id)?
-        {
-            return Ok(None);
-        }
-
+        } = filter;
         let mut state = self.state();
         let mut output = Output::default();
-        let [active, active_tail @ ..] = &mut state.steps[usize::from(columns.is_some())..] else {
-            unreachable!("the filter has a matching coalescer")
-        };
+        let (active, active_tail) = state.steps[usize::from(columns.is_some())..]
+            .split_first_mut()
+            .expect("the filter has a matching coalescer");
         let name: Arc<str> = node_id.into();
         // Each group owns at most four blocks, including results waiting for
         // earlier positions. Return any worker failure immediately, even if
@@ -199,7 +238,7 @@ impl CompiledExpression {
                 )?;
             }
         }
-        finish(self, &mut state, input, output, node_id, job).map(Some)
+        finish(self, &mut state, input, output, node_id, job)
     }
 }
 

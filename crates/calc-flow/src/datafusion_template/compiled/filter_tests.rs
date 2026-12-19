@@ -192,17 +192,19 @@ fn masked_pairs_leave_nulls_and_small_batches_on_the_bitmap_path() {
     }
 }
 
-#[tokio::test]
-async fn filtering_slices_preserves_nulls_order_and_unsigned_boundaries() {
-    let sequence = (0..140_u64)
+fn boundary_sequences() -> UInt64Array {
+    (0..140_u64)
         .map(|i| match i {
             3 => Some(u64::MAX),
             4 => Some(1 << 63),
             _ if i % 13 == 0 => None,
             _ => Some(i),
         })
-        .collect::<UInt64Array>();
-    let price = (0..140)
+        .collect()
+}
+
+fn boundary_prices() -> Float64Array {
+    (0..140)
         .map(|i| match i {
             3 => Some(f64::NEG_INFINITY),
             4 => Some(f64::NAN),
@@ -210,7 +212,13 @@ async fn filtering_slices_preserves_nulls_order_and_unsigned_boundaries() {
             _ if i % 11 == 0 => None,
             _ => Some(f64::from(i)),
         })
-        .collect::<Float64Array>();
+        .collect()
+}
+
+#[tokio::test]
+async fn filtering_slices_preserves_nulls_order_and_unsigned_boundaries() {
+    let sequence = boundary_sequences();
+    let price = boundary_prices();
     let input = RecordBatch::try_from_iter([
         ("sequence", Arc::new(sequence.clone()) as ArrayRef),
         ("price", Arc::new(price.clone()) as ArrayRef),

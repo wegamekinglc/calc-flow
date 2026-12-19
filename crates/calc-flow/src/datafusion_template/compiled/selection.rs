@@ -172,29 +172,38 @@ pub(super) fn filter_masked_pair(
     let last = pack_word(tail, mask, expected);
     let hits = first.count_ones();
     count += repeats * hits as usize + last.count_ones() as usize;
-    if suffix.is_empty() && hits.is_power_of_two() && hits < 64 {
-        let stride = 64 / hits;
-        // A repeating period with one hit per period describes a strided
-        // selection only if the partial final word matches it too.
-        if first.rotate_right(stride) == first && last == first & ((1 << tail.len()) - 1) {
-            let start = first.trailing_zeros() as usize;
-            let take = |column: &ArrayRef| {
-                let buffer = value_buffer(column.as_ref());
-                let values = buffer.typed_data::<u64>();
-                let mut words = output.allocate(count);
-                extend_strided(&mut words, &values[start..], stride as usize);
-                make_column(column.data_type(), output.publish(words))
-            };
-            return RecordBatch::try_new(
-                batch.schema(),
-                vec![take(batch.column(0))?, take(batch.column(1))?],
-            );
-        }
+    if suffix.is_empty()
+        && let Some(stride) = selection_stride(first, last, tail.len())
+    {
+        let start = first.trailing_zeros() as usize;
+        let take = |column: &ArrayRef| {
+            let buffer = value_buffer(column.as_ref());
+            let values = buffer.typed_data::<u64>();
+            let mut words = output.allocate(count);
+            extend_strided(&mut words, &values[start..], stride);
+            make_column(column.data_type(), output.publish(words))
+        };
+        return RecordBatch::try_new(
+            batch.schema(),
+            vec![take(batch.column(0))?, take(batch.column(1))?],
+        );
     }
     let words = std::iter::repeat_n(first, repeats)
         .chain(suffix)
         .chain((!tail.is_empty()).then_some(last));
     filter_words(batch, count, words, output)
+}
+
+// A repeating period with one hit per period describes a strided
+// selection only if the partial final word matches it too.
+fn selection_stride(first: u64, last: u64, tail_len: usize) -> Option<usize> {
+    let hits = first.count_ones();
+    if !hits.is_power_of_two() || hits == 64 {
+        return None;
+    }
+    let stride = 64 / hits;
+    (first.rotate_right(stride) == first && last == first & ((1 << tail_len) - 1))
+        .then_some(stride as usize)
 }
 
 fn filter_words(
@@ -219,6 +228,23 @@ fn filter_words(
     let b = right_values.typed_data::<u64>();
     let mut out_a = output.allocate(count);
     let mut out_b = output.allocate(count);
+    gather_words(words, a, b, &mut out_a, &mut out_b);
+    RecordBatch::try_new(
+        batch.schema(),
+        vec![
+            make_column(left.data_type(), output.publish(out_a))?,
+            make_column(right.data_type(), output.publish(out_b))?,
+        ],
+    )
+}
+
+fn gather_words(
+    words: impl Iterator<Item = u64>,
+    a: &[u64],
+    b: &[u64],
+    out_a: &mut Vec<u64>,
+    out_b: &mut Vec<u64>,
+) {
     for (word, mut bits) in words.enumerate() {
         if bits == 0 {
             continue;
@@ -242,13 +268,6 @@ fn filter_words(
             }
         }
     }
-    RecordBatch::try_new(
-        batch.schema(),
-        vec![
-            make_column(left.data_type(), output.publish(out_a))?,
-            make_column(right.data_type(), output.publish(out_b))?,
-        ],
-    )
 }
 
 // Primitive arrays already expose their logical slice. Avoid building
@@ -378,6 +397,17 @@ mod tests {
         }
     }
 
+    fn mixed_selection(row: usize) -> bool {
+        match (row / 64) % 6 {
+            0 => true,
+            1 => false,
+            2 => row % 64 >= 40,
+            3 => (11..37).contains(&(row % 64)),
+            4 => row % 64 == 63,
+            _ => row % 3 != 0,
+        }
+    }
+
     #[test]
     fn pair_matches_arrow_on_slices_runs_scattered_rows_and_empty_results() {
         let signed = (0..1200_i64)
@@ -405,14 +435,7 @@ mod tests {
             ),
         ])
         .unwrap();
-        let mixed = BooleanBuffer::collect_bool(1200, |row| match (row / 64) % 6 {
-            0 => true,
-            1 => false,
-            2 => row % 64 >= 40,
-            3 => (11..37).contains(&(row % 64)),
-            4 => row % 64 == 63,
-            _ => row % 3 != 0,
-        });
+        let mixed = BooleanBuffer::collect_bool(1200, mixed_selection);
         for len in [1023, 1024, 1025, 1087, 1088] {
             let batch = input.slice(7, len);
             for bits in [
