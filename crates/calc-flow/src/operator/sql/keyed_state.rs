@@ -1264,9 +1264,12 @@ impl StateColumn {
 
     fn array(&self, groups: &[GroupId]) -> Result<ArrayRef> {
         match self {
-            Self::Int64(values) => Ok(Arc::new(datafusion::arrow::array::Int64Array::from_iter(
-                groups.iter().map(|group| values[group.index()]),
-            ))),
+            Self::Int64(values) => Ok(Arc::new(
+                groups
+                    .iter()
+                    .map(|group| values[group.index()])
+                    .collect::<datafusion::arrow::array::Int64Array>(),
+            )),
             Self::Scalars { null, .. } if groups.is_empty() => {
                 Ok(datafusion::arrow::array::new_empty_array(&null.data_type()))
             }
