@@ -30,3 +30,18 @@ bash "$d/build.sh" base cfa03b702361ac62a17a34d3cff35f26518b75fa
 bash "$d/build.sh" candidate HEAD
 PYTHONPATH=. timeout -k 5s 220s python "$d/measure.py" >target/results.jsonl
 ```
+
+## Projection coverage correction
+
+The first fixture used only the selected field. SqlProjection::resolve
+returns None when every field is needed. Both versions allocated exactly
+345,253 peak bytes and 3,455,458 total bytes, bypassing detachment.
+Retain this inconclusive result as a control and do not repeat it.
+
+To measure the intended path, add one unused Int64 field to the same parent.
+Assert excess backing before processing and check the input array reference
+count, one-column retained IPC schema, fragment count, digest and numerical
+result after processing. Keep the same 128 slices, timer, paired counts and
+decision rule. The earlier control took 1.08 seconds plus preflight. Allow
+180 seconds for the actual projection case within the original 240 second
+budget including setup and checks, with a 160 second process timeout.
