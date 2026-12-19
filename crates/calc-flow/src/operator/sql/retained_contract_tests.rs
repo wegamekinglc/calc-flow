@@ -637,3 +637,166 @@ async fn assert_schema_workspace_funded(
         &metadata
     );
 }
+
+#[test]
+fn primitive_slice_detaches_without_serialization_workspace() {
+    let parent = (0_i64..131_072)
+        .map(|i| (i % 3 != 0).then_some(i))
+        .collect::<Int64Array>();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        true,
+    )]));
+    let record = RecordBatch::try_new(schema, vec![Arc::new(parent)]).unwrap();
+    let input = Batch::table(
+        vec![record.slice(5, 2049), record.slice(7, 0)],
+        BatchMetadata::new("offset-slice", 5, JsonMap::new()).unwrap(),
+    )
+    .unwrap();
+    let mut detached = None;
+    let usage = allocation_counter::measure(|| {
+        let batch = detach_sql_batch(&input, 1 << 22).unwrap();
+        detached = Some(batch);
+    });
+    let copy = detached.unwrap();
+    assert_eq!(copy.metadata(), input.metadata());
+    assert_eq!(
+        copy.table_payload().unwrap().batches(),
+        input.table_payload().unwrap().batches()
+    );
+    let values = copy.table_payload().unwrap().batches()[0].column(0);
+    assert!(values.get_buffer_memory_size() < 20 << 10);
+    assert!(usage.bytes_max < 32 << 10, "{usage:?}");
+    assert!(detach_sql_batch(&input, 1024).is_err());
+    assert_eq!(
+        encode_sql_state(&copy).unwrap(),
+        encode_sql_state(&input).unwrap()
+    );
+}
+
+#[test]
+fn overlapping_primitive_slices_copy_only_the_union_of_values() {
+    let parent = (0_i64..131_072)
+        .map(|i| (i % 7 != 0).then_some(i))
+        .collect::<Int64Array>();
+    let record = RecordBatch::try_from_iter(vec![("v", Arc::new(parent) as _)]).unwrap();
+    let records = (0..32).map(|i| record.slice(5 + i * 61, 1024)).collect();
+    let input = Batch::table(records, BatchMetadata::default()).unwrap();
+    let bound = detach::primitive_bound(input.table_payload().unwrap())
+        .unwrap()
+        .unwrap();
+    let mut output = None;
+    let usage = allocation_counter::measure(|| {
+        output = Some(detach_sql_batch(&input, bound).unwrap());
+    });
+    let copy = output.unwrap();
+    assert_eq!(
+        input.table_payload().unwrap().batches(),
+        copy.table_payload().unwrap().batches()
+    );
+    let expected = encode_sql_state(&input).unwrap();
+    let actual = encode_sql_state(&copy).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert!(actual == expected);
+    eprintln!("Overlap copy: {usage:?}");
+    assert!(usage.bytes_max < 96 << 10, "{usage:?}");
+}
+
+#[test]
+fn primitive_overlap_requires_a_contiguous_range_in_one_allocation() {
+    let record = |offset| {
+        let values = Int64Array::from_iter_values(offset..offset + 256);
+        RecordBatch::try_from_iter(vec![("v", Arc::new(values) as _)]).unwrap()
+    };
+    let source = record(0);
+    let first = source.slice(10, 64);
+    for other in [
+        source.slice(0, 64),
+        source.slice(80, 64),
+        record(1000).slice(10, 64),
+    ] {
+        let batch = Batch::table(
+            vec![first.clone(), other, first.clone()],
+            BatchMetadata::default(),
+        )
+        .unwrap();
+        let table = batch.table_payload().unwrap();
+        let (copied, shared) = detach::primitive_records(table, 1 << 20).unwrap().unwrap();
+        assert_eq!(shared, 0);
+        assert_eq!(copied, table.batches());
+    }
+}
+
+#[test]
+fn identical_value_slices_keep_independent_nulls() {
+    let values = Int64Array::from_iter_values(0..64);
+    let nullable = Int64Array::new(
+        values.values().clone(),
+        Some((0..64).map(|i| i % 3 == 0).collect()),
+    );
+    let record = |v: Int64Array| {
+        RecordBatch::try_from_iter_with_nullable(vec![("value", Arc::new(v) as ArrayRef, true)])
+            .unwrap()
+    };
+    let batch = Batch::table(
+        vec![record(values), record(nullable)],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let table = batch.table_payload().unwrap();
+    let (copies, shared) = detach::primitive_records(table, 1 << 20).unwrap().unwrap();
+    assert!(shared > 0);
+    assert_eq!(copies, table.batches());
+}
+
+#[test]
+fn primitive_slice_retains_ipc_validity_padding() {
+    let parent = (0_i64..4096)
+        .map(|i| (i % 3 != 0).then_some(i))
+        .collect::<Int64Array>();
+    let record = RecordBatch::try_from_iter(vec![("value", Arc::new(parent) as _)]).unwrap();
+    let input = Batch::table(vec![record.slice(8, 2049)], BatchMetadata::default()).unwrap();
+    let original = encode_sql_state(&input).unwrap();
+    let legacy = decode_sql_state(&original).unwrap();
+    let detached = detach_sql_batch(&input, 1 << 20).unwrap();
+    let expected = encode_sql_state(&legacy).unwrap();
+    let actual = encode_sql_state(&detached).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual.iter().zip(expected).position(|(a, b)| *a != b), None);
+}
+
+#[test]
+fn primitive_slice_rejects_unfunded_headers_before_copying() {
+    let parent = Arc::new(Int64Array::from_iter_values(0..16_384));
+    let record =
+        RecordBatch::try_from_iter((0..256).map(|i| (format!("v{i}"), parent.clone() as ArrayRef)))
+            .unwrap();
+    let input = Batch::table(vec![record.slice(0, 0); 32], BatchMetadata::default()).unwrap();
+    let bound = 512 << 10;
+    let usage = allocation_counter::measure(|| {
+        assert!(detach_sql_batch(&input, bound).is_err());
+    });
+    eprintln!("Insufficient header budget: {usage:?}");
+    assert!(usage.bytes_max < 8 << 10, "{usage:?}");
+    let required = detach::primitive_bound(input.table_payload().unwrap())
+        .unwrap()
+        .unwrap();
+    let funded = allocation_counter::measure(|| {
+        let copy = detach_sql_batch(&input, required).unwrap();
+        assert_eq!(copy.table_payload().unwrap().batches().len(), 32);
+    });
+    assert!(funded.bytes_max <= required as u64, "{funded:?}");
+}
+
+#[test]
+fn mixed_retained_columns_still_detach_through_ipc() {
+    let input = wide_input(3).0;
+    let copy = detach_sql_batch(&input, 1 << 23).unwrap();
+    assert_eq!(copy.metadata(), input.metadata());
+    assert_eq!(
+        copy.table_payload().unwrap().batches(),
+        input.table_payload().unwrap().batches()
+    );
+    assert!(detach_sql_batch(&input, 1024).is_err());
+}

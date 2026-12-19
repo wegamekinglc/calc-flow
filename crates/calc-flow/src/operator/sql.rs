@@ -39,6 +39,7 @@ mod compact_budget;
 #[cfg(test)]
 mod current_checkpoint_tests;
 mod current_retained;
+mod detach;
 mod incremental;
 pub(super) mod ipc;
 pub(super) mod metadata;
@@ -916,26 +917,30 @@ impl SqlOperator {
         if backing <= visible.saturating_mul(4).max(64 << 10) {
             return Ok((batch, None));
         }
-        let (reservation, bound) = self.detachment_workspace(table, visible)?;
-        let (_encoded, _decoded, detached) = detach_sql_batch(&batch, bound)?;
+        let bound = match detach::primitive_bound(table)? {
+            Some(bound) => bound,
+            None => self.ipc_detachment_bound(table, visible)?,
+        };
+        let reservation = self
+            .retention_runtime()?
+            .incremental_reservation(&self.name);
+        incremental::ensure_reservation(&reservation, bound, &self.name)?;
+        let detached = detach_sql_batch(&batch, bound)?;
         Ok((detached, Some(std::sync::Arc::new(reservation))))
     }
 
-    fn detachment_workspace(
+    fn ipc_detachment_bound(
         &self,
         table: &crate::batch::TableBatch,
         visible: usize,
-    ) -> Result<(datafusion::execution::memory_pool::MemoryReservation, usize)> {
+    ) -> Result<usize> {
         let wire_bytes = sql_array_bytes(
             table.batches(),
             |array| sql_ipc_buffer_bytes(&array.to_data()),
             "SQL IPC buffer bound overflowed",
         )?;
         let schema = ipc::schema_bytes(table.schema())?;
-        let reservation = self
-            .retention_runtime()?
-            .incremental_reservation(&self.name);
-        let bound = incremental::checked_bytes(
+        incremental::checked_bytes(
             8192,
             [
                 (wire_bytes.max(visible), 16),
@@ -943,9 +948,7 @@ impl SqlOperator {
                 (table.batches().len(), 8192),
             ],
             &self.name,
-        )?;
-        incremental::ensure_reservation(&reservation, bound, &self.name)?;
-        Ok((reservation, bound))
+        )
     }
 
     pub(crate) fn prepare_checkpoint_work(
@@ -1857,7 +1860,18 @@ fn sql_array_bytes(
         })
 }
 
-fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<(Vec<u8>, Batch, Batch)> {
+fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<Batch> {
+    let table = batch.table_payload()?;
+    let (records, shared) = match detach::primitive_records(table, bound)? {
+        Some(copy) => copy,
+        None => (detach_ipc_records(batch, bound)?, 0),
+    };
+    let detached = Batch::table(records, batch.metadata().clone())?;
+    validate_detached_bytes(&detached, bound, shared)?;
+    Ok(detached)
+}
+
+fn detach_ipc_records(batch: &Batch, bound: usize) -> Result<Vec<RecordBatch>> {
     let encoded = encode_sql_state(batch)?;
     if encoded.capacity() > bound / 4 {
         return Err(sql_state_error(
@@ -1865,21 +1879,23 @@ fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<(Vec<u8>, Batch, Batc
         ));
     }
     let decoded = decode_sql_state(&encoded)?;
-    let detached = Batch::table(
-        decoded.table_payload()?.batches().to_vec(),
-        batch.metadata().clone(),
-    )?;
-    validate_detached_bytes(&detached, bound)?;
-    Ok((encoded, decoded, detached))
+    Ok(decoded.table_payload()?.batches().to_vec())
 }
 
-fn validate_detached_bytes(detached: &Batch, bound: usize) -> Result<()> {
+fn validate_detached_bytes(detached: &Batch, bound: usize, shared: usize) -> Result<()> {
+    // Arrow includes the entire allocation in each slice. The single-column
+    // overlap path has one known shared value buffer and one owner per view.
     let actual = sql_array_bytes(
         detached.table_payload()?.batches(),
-        |array| Ok(array.get_array_memory_size()),
+        |array| {
+            array
+                .get_array_memory_size()
+                .checked_sub(shared)
+                .ok_or_else(|| sql_state_error("SQL shared values exceed the array charge"))
+        },
         "SQL detached allocation charge overflowed",
     )?;
-    if actual > bound / 2 {
+    if shared > bound / 2 || actual > bound / 2 - shared {
         return Err(sql_state_error(
             "SQL detached arrays exceeded their prepaid bound",
         ));
