@@ -640,7 +640,7 @@ async fn assert_schema_workspace_funded(
 
 #[test]
 fn primitive_slice_detaches_without_serialization_workspace() {
-    let parent = Int64Array::from_iter((0_i64..131072).map(|i| (i % 3 != 0).then_some(i)));
+    let parent = Int64Array::from_iter((0_i64..131_072).map(|i| (i % 3 != 0).then_some(i)));
     let schema = Arc::new(Schema::new(vec![Field::new(
         "value",
         DataType::Int64,
