@@ -81,6 +81,23 @@ async fn json_cursor_restores_exact_batches_and_metadata() {
     restored.close().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_file_names_are_rejected_before_data() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let name = OsString::from_vec(b"bad-\xff.json".to_vec());
+    std::fs::write(directory.path().join(name), b"{\"value\":1}\n").unwrap();
+    let mut reader = source(directory.path(), "json");
+    let error = reader
+        .open(None)
+        .await
+        .expect_err("a non-UTF-8 cursor name must fail before reading");
+    assert!(error.to_string().contains("UTF-8"), "{error}");
+}
+
 #[tokio::test]
 async fn csv_and_parquet_cursors_restore_exact_metadata() {
     let schema = Arc::new(Schema::new(vec![Field::new(

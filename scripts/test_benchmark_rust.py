@@ -459,6 +459,15 @@ class BenchmarkRustTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 sql_rows(path, side="baseline")
 
+    def test_baseline_sql_rows_reject_failed_correctness(self):
+        report = legacy_sql_report()
+        report["cases"][0]["correctness"]["values"] = False
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sql.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "correctness"):
+                sql_rows(path, side="baseline")
+
     def test_zero_allocation_counts_remain_valid_metric_rows(self):
         rows = allocation_rows(reports())
         self.assertEqual(len(rows), 2)

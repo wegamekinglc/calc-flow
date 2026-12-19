@@ -273,6 +273,20 @@ class Worker:
                 try:
                     await asyncio.wait_for(self.process.wait(), timeout=10)
                 except TimeoutError:
-                    await stop(self.process)
+                    owned = asyncio.create_task(stop(self.process))
+                    try:
+                        await asyncio.shield(owned)
+                    except asyncio.CancelledError as error:
+                        try:
+                            await _complete_owned(owned)
+                        except BaseException as cleanup_error:
+                            _raise_command_error(error, cleanup_error)
+                        raise
+                except asyncio.CancelledError as error:
+                    try:
+                        await _complete_owned(asyncio.create_task(stop(self.process)))
+                    except BaseException as cleanup_error:
+                        _raise_command_error(error, cleanup_error)
+                    raise
         finally:
             self.log.close()

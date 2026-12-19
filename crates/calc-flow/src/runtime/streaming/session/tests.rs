@@ -431,6 +431,63 @@ fn durable_session_checkpoint_retains_configured_epochs() {
 }
 
 #[test]
+fn rejected_fresh_session_preserves_existing_manifests() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("managed");
+    let mut config = session_config();
+    config.checkpointing = true;
+    config.retained_epochs = 2;
+    let mut session = StreamSession::new_with_checkpoints(
+        rolling_projection_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    )
+    .unwrap();
+    let input = session.input_ids()[0].to_owned();
+    for (timestamp, sequence) in [(10, 0), (11, 1)] {
+        session
+            .push(
+                &input,
+                input_batch(&[(timestamp, "a", sequence, 1.0)]),
+                Some(micros(timestamp)),
+            )
+            .unwrap();
+        session.checkpoint().unwrap();
+    }
+    drop(session);
+
+    let manifests = root.join("manifests/lineage/manifests");
+    let read_manifests = || {
+        std::fs::read_dir(&manifests)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    std::fs::read(path).unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = read_manifests();
+    assert_eq!(before.len(), 2);
+
+    config.retained_epochs = 1;
+    let result = StreamSession::new_with_checkpoints(
+        rolling_projection_plan(),
+        &config,
+        BTreeMap::new(),
+        ManagedCheckpointRuntime::new(&root).unwrap(),
+    );
+    let Err(error) = result else {
+        panic!("an existing lineage must reject fresh construction");
+    };
+    assert!(error.to_string().contains("already contains a manifest"));
+    assert_eq!(read_manifests(), before);
+}
+
+#[test]
 fn durable_session_creation_removes_stale_manifest_temps() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("managed");
@@ -489,6 +546,86 @@ fn durable_session_restore_rejects_changed_watermark_mode() {
         restored,
         Err(CalcFlowError::CheckpointMismatch { .. })
     ));
+}
+
+fn generated_watermark_test_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new(
+            "other_ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+    ]))
+}
+
+fn generated_watermark_test_plan() -> StreamExecutionPlan {
+    pass_through_plan(&generated_watermark_test_schema())
+}
+
+fn generated_watermark_test_batch() -> Batch {
+    Batch::table(
+        vec![
+            RecordBatch::try_new(
+                generated_watermark_test_schema(),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![10]).with_timezone("UTC")),
+                    Arc::new(TimestampMicrosecondArray::from(vec![10]).with_timezone("UTC")),
+                ],
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn durable_session_restore_rejects_changed_generated_watermark_configuration() {
+    for (column, delay) in [("other_ts", 1), ("ts", 2)] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("managed");
+        let mut config = session_config();
+        config.checkpointing = true;
+        let plan = generated_watermark_test_plan();
+        let input = source_id(&plan);
+        let watermarks = |column: &str, seconds: u64| {
+            BTreeMap::from([(
+                input.clone(),
+                SessionWatermark::BoundedOutOfOrderness {
+                    event_time_column: column.into(),
+                    max_out_of_orderness: std::time::Duration::from_secs(seconds),
+                },
+            )])
+        };
+        let mut session = StreamSession::new_with_checkpoints(
+            plan,
+            &config,
+            watermarks("ts", 1),
+            ManagedCheckpointRuntime::new(&root).unwrap(),
+        )
+        .unwrap();
+        session
+            .push(&input, generated_watermark_test_batch(), None)
+            .unwrap();
+        session.checkpoint().unwrap();
+        drop(session);
+
+        let restored = StreamSession::restore(
+            generated_watermark_test_plan(),
+            &config,
+            watermarks(column, delay),
+            ManagedCheckpointRuntime::new(&root).unwrap(),
+        );
+        assert!(
+            matches!(restored, Err(CalcFlowError::CheckpointMismatch { .. })),
+            "changed column {column:?} and delay {delay} must not restore"
+        );
+    }
 }
 
 fn timestamp_schema(unit: TimeUnit) -> SchemaRef {

@@ -6,18 +6,23 @@ import numpy as np
 import pyarrow as pa
 
 
+def _require(condition: object, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
 def _assert_schema(
     output: pa.Table,
     expected: tuple[tuple[str, pa.DataType, bool], ...],
     label: str,
 ) -> None:
     actual = [(field.name, field.type, field.nullable) for field in output.schema]
-    assert actual == list(expected), f"{label} output schema changed: {actual}"
+    _require(actual == list(expected), f"{label} output schema changed: {actual}")
 
 
 def _assert_values(output: pa.Table, name: str, expected: np.ndarray) -> None:
     column = output[name]
-    assert column.null_count == 0, f"{name} unexpectedly contains nulls"
+    _require(column.null_count == 0, f"{name} unexpectedly contains nulls")
     values = np.asarray(expected)
     actual = column.to_numpy(zero_copy_only=False)
     if pa.types.is_boolean(column.type):
@@ -71,7 +76,7 @@ def validate_filter(output: pa.Table, fact: pa.Table) -> None:
         ),
         "filter",
     )
-    assert output.num_rows == int(mask.sum())
+    _require(output.num_rows == int(mask.sum()), "filter output row count changed")
     output = _sorted_by_id(output)
     expected = _sorted_by_id(fact.filter(pa.array(mask, type=pa.bool_())))
     _assert_values(output, "id", expected["id"].to_numpy())
@@ -103,7 +108,10 @@ def validate_join(output: pa.Table, fact: pa.Table, dimension: pa.Table) -> None
     dimension_order = np.argsort(dimension_groups)
     sorted_groups = dimension_groups[dimension_order]
     positions = np.searchsorted(sorted_groups, fact_groups)
-    assert np.array_equal(sorted_groups[positions], fact_groups)
+    _require(
+        np.array_equal(sorted_groups[positions], fact_groups),
+        "join dimension keys do not cover every fact key",
+    )
     multipliers = dimension["multiplier"].to_numpy()[dimension_order][positions]
     expected = fact["amount"].to_numpy() * multipliers
     _assert_schema(
@@ -117,8 +125,11 @@ def validate_join(output: pa.Table, fact: pa.Table, dimension: pa.Table) -> None
     fact_order = np.argsort(fact["id"].to_numpy())
     actual_ids = output["id"].to_numpy()
     actual_order = np.argsort(actual_ids)
-    assert np.array_equal(fact["id"].to_numpy()[fact_order], actual_ids[actual_order])
-    assert np.array_equal(
+    _require(
+        np.array_equal(fact["id"].to_numpy()[fact_order], actual_ids[actual_order]),
+        "join output IDs changed",
+    )
+    np.testing.assert_array_equal(
         expected[fact_order], output["adjusted"].to_numpy()[actual_order]
     )
 
@@ -136,9 +147,12 @@ def validate_window(output: pa.Table, fact: pa.Table) -> None:
     actual_ids = output["id"].to_numpy()
     fact_order = np.argsort(fact_ids)
     sorted_fact_ids = fact_ids[fact_order]
-    assert np.array_equal(np.sort(actual_ids), sorted_fact_ids)
+    _require(np.array_equal(np.sort(actual_ids), sorted_fact_ids), "window IDs changed")
     positions = np.searchsorted(sorted_fact_ids, actual_ids)
-    assert np.array_equal(sorted_fact_ids[positions], actual_ids)
+    _require(
+        np.array_equal(sorted_fact_ids[positions], actual_ids),
+        "window output contains unknown IDs",
+    )
     rows = fact_order[positions]
     groups = fact["group_id"].to_numpy()[rows]
     amounts = fact["amount"].to_numpy()[rows]
@@ -154,7 +168,7 @@ def validate_window(output: pa.Table, fact: pa.Table) -> None:
     ]
     for start, end in zip(boundaries[:-1], boundaries[1:], strict=True):
         group_positions = sorted_positions[start:end]
-        assert np.array_equal(
+        np.testing.assert_array_equal(
             np.sort(group_positions),
             np.arange(1, end - start + 1, dtype=group_positions.dtype),
         )
@@ -162,7 +176,10 @@ def validate_window(output: pa.Table, fact: pa.Table) -> None:
         ordered_amounts = np.sort(group_amounts)
         lower = np.searchsorted(ordered_amounts, group_amounts, side="left") + 1
         upper = np.searchsorted(ordered_amounts, group_amounts, side="right")
-        assert np.all((group_positions >= lower) & (group_positions <= upper))
+        _require(
+            np.all((group_positions >= lower) & (group_positions <= upper)),
+            "window row numbers do not match the amount ordering",
+        )
 
 
 def validate_expression(

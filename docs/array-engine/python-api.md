@@ -26,7 +26,7 @@ from calc_flow import Batch
 values = cfa.from_arrow(pa.array([2.0, None, 4.0]))
 assert values.dtype == "float64"
 assert values.shape == (3,)
-assert cfa.sum(values).to_arrow().to_pylist() == [None]
+assert cfa.sum(values).to_arrow().to_pylist() == [6.0]
 assert cfa.mean(values).to_arrow().to_pylist() == [3.0]
 assert cfa.ewma(values, span=3).to_arrow().to_pylist() == [2.0, 2.0, 3.0]
 batch = Batch.from_array(values, backend="native", metadata={"source": "prices"})

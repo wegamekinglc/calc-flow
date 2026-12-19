@@ -341,6 +341,7 @@ pub struct ClickHouseSource {
     upper_bound: Option<(String, String)>,
     cursor_type: Option<String>,
     tie_breaker_type: Option<String>,
+    has_cursor: bool,
     cursor_value: String,
     tie_breaker_value: String,
     page: u64,
@@ -392,6 +393,7 @@ impl ClickHouseSource {
             upper_bound: None,
             cursor_type: None,
             tie_breaker_type: None,
+            has_cursor: false,
             cursor_value: String::new(),
             tie_breaker_value: String::new(),
             page: 0,
@@ -463,6 +465,7 @@ impl ClickHouseSource {
         };
         self.cursor_value = required("cursor")?;
         self.tie_breaker_value = required("tie_breaker")?;
+        self.has_cursor = true;
         self.page = cursor
             .payload()
             .get("page")
@@ -655,7 +658,7 @@ impl ClickHouseSource {
             .tie_breaker_type
             .as_deref()
             .ok_or_else(|| fail("read", "tie-breaker type was not frozen during open"))?;
-        if !self.cursor_value.is_empty() {
+        if self.has_cursor {
             conditions.push(format!(
                 "({}, {}) > ({{cursor:{cursor_type}}}, {{tie_breaker:{tie_type}}})",
                 self.config.cursor_column, self.config.tie_breaker_column,
@@ -852,6 +855,7 @@ impl ClickHouseSource {
         self.sequence = sequence;
         self.page = page_number;
         (self.cursor_value, self.tie_breaker_value) = page.cursor;
+        self.has_cursor = true;
         if self.config.mode == ChSourceMode::Snapshot
             && batch.num_rows() < self.capabilities.max_batch_rows
         {
@@ -1397,6 +1401,7 @@ mod tests {
         source.tie_breaker_type = Some("Int64".into());
         source.cursor_value = "2026-01-01 00:00:00.000' OR 1".into();
         source.tie_breaker_value = "7".into();
+        source.has_cursor = true;
         source.upper_bound = Some(("2026-01-02 00:00:00.000".into(), "99".into()));
 
         let (sql, params) = source.build_query(source.config.max_batch_rows).unwrap();
@@ -1433,6 +1438,40 @@ mod tests {
             Some(("2026-01-02".into(), "9".into()))
         );
         assert_eq!(restored.page, 1);
+    }
+
+    #[test]
+    fn empty_string_cursor_retains_the_composite_lower_bound() {
+        let mut source = ClickHouseSource::new(config()).unwrap();
+        source.cursor_type = Some("String".into());
+        source.tie_breaker_type = Some("Int64".into());
+        source.upper_bound = Some(("z".into(), "9".into()));
+        let page = source
+            .decode_json_page(&[serde_json::json!({
+                "updated_at": "",
+                "id": 1,
+                "label": "first"
+            })])
+            .unwrap()
+            .unwrap();
+        let SourceEvent::Data { cursor, .. } = source.accept_page(page).unwrap() else {
+            panic!("expected data");
+        };
+
+        let (sql, params) = source.build_query(source.config.max_batch_rows).unwrap();
+        assert!(sql.contains("{cursor:String}"), "{sql}");
+        assert_eq!(params[0], ("param_cursor".into(), String::new()));
+        assert_eq!(params[1], ("param_tie_breaker".into(), "1".into()));
+
+        let mut restored = ClickHouseSource::new(config()).unwrap();
+        restored.cursor_type = Some("String".into());
+        restored.tie_breaker_type = Some("Int64".into());
+        restored.restore_cursor(&cursor).unwrap();
+        let (sql, params) = restored
+            .build_query(restored.config.max_batch_rows)
+            .unwrap();
+        assert!(sql.contains("{cursor:String}"), "{sql}");
+        assert_eq!(params[0], ("param_cursor".into(), String::new()));
     }
 
     #[test]

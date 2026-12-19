@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import weakref
+from collections import UserList
 from datetime import timedelta
 
 import pyarrow as pa
@@ -225,6 +226,34 @@ def test_materialized_sequence_captures_items_before_context_entry(named) -> Non
     assert [table.num_rows for table in tables] == [2, 1]
     assert pa.concat_tables(tables).to_pydict() == {"value": [1, 2, 3]}
     assert supplied[0].to_pydict() == {"value": [99]}
+
+
+@pytest.mark.parametrize("strict", ["latest_relation", "portability"])
+def test_strict_program_stream_captures_mutable_sequence_before_context_entry(
+    strict,
+) -> None:
+    first = pa.table({"value": [1, 2]})
+    supplied = UserList([first, pa.table({"value": [3]})])
+    source = cf.table_input("events", schema=first.schema)
+    program = cf.Program("capture", mode="stream", outputs={"result": source})
+    options = {}
+    if strict == "latest_relation":
+        program = program.with_update_semantics("latest_relation")
+    else:
+        options["portability"] = cf.PortabilityRequest(
+            comparison="per_batch",
+            history="current_batch",
+            cutoff="batch_boundary",
+        )
+    results = program.stream({"events": supplied}, **options)
+    supplied[:] = [pa.table({"value": [99]})]
+
+    async def run():
+        async with results:
+            return [event.table async for event in results]
+
+    tables = asyncio.run(run())
+    assert pa.concat_tables(tables).to_pydict() == {"value": [1, 2, 3]}
 
 
 def test_materialized_stream_delivers_results_without_python_sink_calls(

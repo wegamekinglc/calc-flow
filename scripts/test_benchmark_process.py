@@ -237,6 +237,75 @@ class CommandOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BenchmarkProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_worker_close_stops_the_process_before_propagating(self):
+        waiting = asyncio.Event()
+
+        async def wait():
+            waiting.set()
+            await asyncio.Event().wait()
+
+        child = SimpleNamespace(
+            returncode=None,
+            stdin=SimpleNamespace(close=lambda: None),
+            wait=wait,
+        )
+        with tempfile.NamedTemporaryFile() as log:
+            worker = Worker(child, log)
+
+            async def settle(process):
+                self.assertIs(process, child)
+                child.returncode = -15
+
+            with patch(
+                "scripts.benchmark_suite.process.stop", side_effect=settle
+            ) as stop:
+                task = asyncio.create_task(worker.close())
+                await waiting.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            stop.assert_awaited_once_with(child)
+            self.assertTrue(log.closed)
+
+    async def test_cancel_after_close_timeout_still_finishes_owned_stop(self):
+        stopping = asyncio.Event()
+        finish_stop = asyncio.Event()
+
+        async def wait():
+            raise TimeoutError
+
+        child = SimpleNamespace(
+            returncode=None,
+            stdin=SimpleNamespace(close=lambda: None),
+            wait=wait,
+        )
+        with tempfile.NamedTemporaryFile() as log:
+            worker = Worker(child, log)
+
+            async def settle(process):
+                self.assertIs(process, child)
+                stopping.set()
+                await finish_stop.wait()
+                child.returncode = -15
+
+            with patch(
+                "scripts.benchmark_suite.process.stop", side_effect=settle
+            ) as stop:
+                task = asyncio.create_task(worker.close())
+                try:
+                    await stopping.wait()
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    finish_stop.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                finally:
+                    finish_stop.set()
+                    await asyncio.gather(task, return_exceptions=True)
+            stop.assert_awaited_once_with(child)
+            self.assertTrue(log.closed)
+
     async def test_request_journal_retains_release_context_and_partial_success(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

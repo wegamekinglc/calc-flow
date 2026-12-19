@@ -364,6 +364,7 @@ impl ClickHouseSource {
             upper_bound: self.upper_bound.clone(),
             cursor_type: self.cursor_type.clone(),
             tie_breaker_type: self.tie_breaker_type.clone(),
+            has_cursor: false,
             cursor_value: String::new(),
             tie_breaker_value: String::new(),
             page: 0,

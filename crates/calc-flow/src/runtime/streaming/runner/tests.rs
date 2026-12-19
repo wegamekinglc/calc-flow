@@ -91,6 +91,7 @@ fn write_runner_v4_fixture(root: &Path, manifest: &crate::CheckpointManifest) {
                     ended: entry.ended,
                     watermark_policy: entry.watermark_policy.clone(),
                     session_ordered_max: None,
+                    session_watermark: None,
                     history: None,
                 },
             )
@@ -9916,6 +9917,7 @@ async fn restored_ended_source_participates_without_open_seek_poll_or_barrier() 
                     ended: entry.ended,
                     watermark_policy: entry.watermark_policy.clone(),
                     session_ordered_max: None,
+                    session_watermark: None,
                     history: None,
                 },
             )

@@ -16,8 +16,8 @@ use crate::{
             V4Store,
             coordinator::V4Coordinator,
             manifest::{
-                JobKind, SessionOrderedMaximumV4, SessionTimestampUnitV4, SourceV4, V4Manifest,
-                manifest_fingerprint,
+                JobKind, SessionOrderedMaximumV4, SessionTimestampUnitV4, SessionWatermarkV4,
+                SourceV4, V4Manifest, manifest_fingerprint,
             },
             opaque::V4OpaqueAdapter,
         },
@@ -121,15 +121,24 @@ impl SessionCheckpoints {
         opened: &crate::runtime::streaming::checkpoint::OpenedManagedCheckpointRuntime,
     ) -> Result<()> {
         let directory = Self::manifest_dir(opened);
-        if directory.exists()
-            && std::fs::read_dir(&directory)
+        if directory.exists() {
+            for entry in std::fs::read_dir(&directory)
                 .map_err(|_| session_error("cannot read the v4 manifest directory"))?
-                .next()
-                .is_some()
-        {
-            return Err(session_error(
-                "session checkpoint lineage already contains a manifest; restore it or use a new lineage",
-            ));
+            {
+                let entry =
+                    entry.map_err(|_| session_error("cannot read the v4 manifest directory"))?;
+                let stale_temporary = entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("epoch-")
+                        && Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))
+                });
+                if !stale_temporary {
+                    return Err(session_error(
+                        "session checkpoint lineage already contains a manifest; restore it or use a new lineage",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -228,8 +237,8 @@ impl StreamSession {
         }
         let mut session = Self::new_with_checkpointing(plan, config, watermarks, true)?;
         let opened = Self::open_storage(&session, checkpoints)?;
+        SessionCheckpoints::ensure_fresh(&opened)?;
         let checkpoints = SessionCheckpoints::new(opened, 0, config.retained_epochs)?;
-        SessionCheckpoints::ensure_fresh(&checkpoints.opened)?;
         session.checkpoints = Some(checkpoints);
         Ok(session)
     }
@@ -308,6 +317,7 @@ impl StreamSession {
             ended: self.lifecycle == Lifecycle::Finished,
             watermark_policy: self.input.watermark_manifest_state()?,
             session_ordered_max: self.input.ordered_max_manifest(),
+            session_watermark: Some(self.input.watermark_config_manifest()?),
             history: None,
         };
         let manifest = V4Manifest {
@@ -349,6 +359,20 @@ impl StreamSession {
         if !mode_matches {
             return Err(crate::CalcFlowError::CheckpointMismatch {
                 message: "checkpoint watermark policy does not match the restored session mode"
+                    .into(),
+            });
+        }
+        let expected_watermark = self.input.watermark_config_manifest()?;
+        let watermark_matches = match &source.session_watermark {
+            Some(persisted) => persisted == &expected_watermark,
+            None => matches!(
+                &expected_watermark,
+                SessionWatermarkV4::SourceProvided | SessionWatermarkV4::Disabled
+            ),
+        };
+        if !watermark_matches {
+            return Err(crate::CalcFlowError::CheckpointMismatch {
+                message: "checkpoint watermark configuration does not match the restored session"
                     .into(),
             });
         }
@@ -455,6 +479,31 @@ impl SessionWatermarkManifest for SourceWatermarkManifestState {
 }
 
 impl SessionInput {
+    fn watermark_config_manifest(&self) -> Result<SessionWatermarkV4> {
+        match &self.mode {
+            WatermarkMode::Explicit => Ok(SessionWatermarkV4::SourceProvided),
+            WatermarkMode::Disabled => Ok(SessionWatermarkV4::Disabled),
+            WatermarkMode::Generated {
+                event_time,
+                ordered,
+            } => {
+                let generator = self.progress.generator.as_ref().ok_or_else(|| {
+                    session_error("generated session watermark generator is missing")
+                })?;
+                let max_out_of_orderness_nanos =
+                    u64::try_from(generator.max_out_of_orderness().as_nanos()).map_err(|_| {
+                        session_error("generated session watermark delay exceeds the durable range")
+                    })?;
+                Ok(SessionWatermarkV4::Generated {
+                    event_time_column: event_time.name.to_string(),
+                    unit: event_time.unit.into(),
+                    ordered: *ordered,
+                    max_out_of_orderness_nanos,
+                })
+            }
+        }
+    }
+
     fn ordered_max_manifest(&self) -> Option<SessionOrderedMaximumV4> {
         match &self.mode {
             WatermarkMode::Generated {

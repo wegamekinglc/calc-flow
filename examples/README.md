@@ -222,8 +222,8 @@ with `pipe`, overloaded arithmetic/comparisons, and
 managed-job settings. Each connector page below has feature flags, service
 preparation, environment variables, complete run commands, and delivery limits.
 
-| Connector and setup                                   | Read example                                               | Write example                                  |
-|-------------------------------------------------------|------------------------------------------------------------|------------------------------------------------|
+| Connector and setup                                                | Read example                                               | Write example                                  |
+|--------------------------------------------------------------------|------------------------------------------------------------|------------------------------------------------|
 | [File](../docs/table-engine/connectors/file.md)                    | [15_file_source.py](15_file_source.py)                     | Same script: Parquet sink                      |
 | [Kafka](../docs/table-engine/connectors/kafka.md)                  | [16_kafka_source.py](16_kafka_source.py)                   | [22_kafka_sink.py](22_kafka_sink.py)           |
 | [Kafka](../docs/table-engine/connectors/kafka.md) (protobuf)       | [27_kafka_protobuf_source.py](27_kafka_protobuf_source.py) | Source-only format                             |
