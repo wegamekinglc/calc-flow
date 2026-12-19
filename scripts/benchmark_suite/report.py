@@ -254,6 +254,46 @@ def _process_peak_rss_medians(case: dict) -> dict[str, float | None]:
     }
 
 
+def _process_rss_change(round_: object, count: int) -> float | None:
+    samples = round_.get("samples") if isinstance(round_, dict) else None
+    if not isinstance(samples, dict):
+        return None
+    medians = []
+    for side in ("baseline", "candidate"):
+        raw = samples.get(side)
+        peaks = _peak_rss_samples(raw)
+        if len(peaks) != count or len(raw) != count:
+            return None
+        medians.append(statistics.median(peaks))
+    return 100 * (medians[1] / medians[0] - 1)
+
+
+def _process_rss_trend(case: dict) -> str:
+    if case["comparison"] != "interleaved":
+        return "unpaired"
+    evidence = case.get("evidence")
+    if not isinstance(evidence, list) or len(evidence) != ROUNDS:
+        return "incomplete RSS"
+    changes = []
+    for round_, times in zip(evidence, case["candidate"], strict=True):
+        change = _process_rss_change(round_, len(times))
+        if change is None:
+            return "incomplete RSS"
+        changes.append(change)
+    return _process_rss_label(changes)
+
+
+def _process_rss_label(changes: list[float]) -> str:
+    growth = [change > THRESHOLD_PERCENT + 1e-12 for change in changes]
+    if all(growth):
+        label = "repeated growth"
+    elif any(growth):
+        label = "mixed"
+    else:
+        label = "within threshold"
+    return label + " (" + ", ".join(f"{value:+.2f}%" for value in changes) + ")"
+
+
 def _rss_mib(value: float | None) -> str:
     return "—" if value is None else f"{value / 2**20:.2f}"
 
@@ -275,8 +315,9 @@ def _result_row(case: dict, result: dict | None) -> list[object]:
     if result is None:
         return [
             *prefix,
-            *(["—"] * 7),
+            *(["—"] * 5),
             *rss_cells,
+            *(["—"] * 3),
             "error",
         ]
     changes = (
@@ -292,6 +333,7 @@ def _result_row(case: dict, result: dict | None) -> list[object]:
         f"{throughput:,.0f}" if throughput is not None else "—",
         f"{change:+.2f}%" if change is not None else "—",
         *rss_cells,
+        _process_rss_trend(case),
         changes,
         _paired_cell(result["round_intervals"]),
         result["verdict"],
@@ -459,6 +501,7 @@ def _result_tables(
         "Change",
         "Base peak RSS MiB",
         "Head peak RSS MiB",
+        "Process peak RSS trend",
         "Round min changes",
         "Paired median [CI]",
         "Result",
@@ -474,7 +517,8 @@ def _result_tables(
         "# Complete benchmark results",
         "",
         *annotations,
-        f"{len(rows) + len(metrics)} result rows; positive changes mean slower. "
+        f"{len(rows) + len(metrics)} result rows; positive changes mean "
+        "longer runtimes for timing and higher RSS for memory. "
         "No top-N filtering.",
         "",
         "Historical engine/warm gates use two rounds of ten interleaved samples; "
@@ -484,7 +528,10 @@ def _result_tables(
         "inconclusive, not proof of equivalence. Round minima remain diagnostic.",
         "Existing suite-block comparisons and cross-library references "
         "are informational. Peak RSS columns report each worker process's "
-        "lifetime high-water mark.",
+        "lifetime high-water mark. For complete interleaved cases, the trend "
+        "shows each round's change in median process peak RSS. Repeated growth "
+        f"exceeds +{THRESHOLD_PERCENT:g}% in both rounds. This diagnostic does "
+        "not affect timing verdicts or execution RSS gates.",
         "",
         table(header, rows),
     ]

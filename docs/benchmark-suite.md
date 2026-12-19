@@ -573,6 +573,18 @@ FINANCE_PYTHON_PYTHON=target/finance-python-venv/bin/python \
 
 ## Revision comparisons and regression gate
 
+The results table shows median process peak RSS in MiB for each revision.
+For interleaved comparisons, the **Process peak RSS trend** column compares
+the candidate and baseline medians separately in each round. Growth above
+5% in both rounds is labeled `repeated growth`, in one round `mixed`, and
+otherwise `within threshold`. Each side must have one valid positive byte
+count per timed sample in both rounds. The report marks gaps as
+`incomplete RSS` and other comparison types as `unpaired`.
+
+A worker's lifetime high-water mark includes preparation and earlier samples.
+Read repeated growth as a reason to investigate the case. Timing verdicts
+and the separate cross-section execution RSS checks keep their own rules.
+
 The benchmark workflow resolves immutable base/head commits before building
 clean release wheels. An explicit full baseline SHA — the manual dispatch
 input or a pull request's base — always wins. Without one, scheduled runs
