@@ -9,8 +9,12 @@ use std::{
 
 use datafusion::{
     arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
+    catalog::TableProvider,
     dataframe::DataFrame,
-    datasource::MemTable,
+    datasource::{
+        MemTable,
+        memory::{DataSourceExec, MemorySourceConfig},
+    },
     execution::{
         TaskContext,
         context::{SessionConfig, SessionContext},
@@ -478,7 +482,7 @@ impl DataFusionRuntime {
                 BatchMetadata::new("schema", 0, BTreeMap::new())?,
             )?;
             // Schema-only planning keeps the existing single-partition shape.
-            registrations.register(alias, &input, Some(node_id), 1)?;
+            registrations.register(alias, &input, Some(node_id), 1, false)?;
         }
         physical_query_schema(context, &query, node_id).await
     }
@@ -505,7 +509,7 @@ impl DataFusionRuntime {
             .fetch_add(1, Ordering::Relaxed);
         let mut registrations = TableRegistrations::new(context);
         // Schema-only planning keeps the existing single-partition shape.
-        registrations.register(alias, &input, Some(node_id), 1)?;
+        registrations.register(alias, &input, Some(node_id), 1, false)?;
         let state = context.state();
         let raw = state
             .statement_to_plan(query.statement())
@@ -1555,6 +1559,38 @@ pub(crate) fn split_record_batches(
     result
 }
 
+/// Share validated fragments until planning asks for a scan. The scan must
+/// preserve the original arrays, schema and projection for template rebinding.
+#[derive(Debug)]
+struct FragmentedInput(crate::TableBatch);
+
+#[async_trait::async_trait]
+impl TableProvider for FragmentedInput {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(self.0.schema())
+    }
+
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        datafusion::logical_expr::TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&[usize]>,
+        _filters: &[datafusion::logical_expr::Expr],
+        _limit: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let source = MemorySourceConfig::try_new(
+            &[self.0.batches().to_vec()],
+            self.schema(),
+            projection.map(<[usize]>::to_vec),
+        )?
+        .with_show_sizes(state.config_options().explain.show_sizes);
+        Ok(DataSourceExec::from_data_source(source))
+    }
+}
+
 struct TableRegistrations<'a> {
     context: &'a SessionContext,
     aliases: Vec<String>,
@@ -1579,6 +1615,7 @@ impl<'a> TableRegistrations<'a> {
         batch: &Batch,
         node_id: Option<&str>,
         input_partitions: usize,
+        multi_input: bool,
     ) -> Result<TableRegistrationTiming> {
         if !is_identifier(alias) {
             return Err(registration_error(
@@ -1591,13 +1628,20 @@ impl<'a> TableRegistrations<'a> {
         let table = batch
             .table_payload()
             .map_err(|error| registration_error(alias, node_id, error))?;
-        let partitions = split_record_batches(table.batches(), input_partitions);
-        let provider = MemTable::try_new(Arc::clone(table.schema()), partitions)
-            .map_err(|error| registration_error(alias, node_id, error))?;
+        let provider: Arc<dyn TableProvider> =
+            if multi_input && input_partitions == 1 && table.batches().len() > 1 {
+                Arc::new(FragmentedInput(table.clone()))
+            } else {
+                let partitions = split_record_batches(table.batches(), input_partitions);
+                Arc::new(
+                    MemTable::try_new(Arc::clone(table.schema()), partitions)
+                        .map_err(|error| registration_error(alias, node_id, error))?,
+                )
+            };
         let input_adapter_ns = nanos(input_adapter_start.elapsed());
         let table_register_start = Instant::now();
         self.context
-            .register_table(alias, Arc::new(provider))
+            .register_table(alias, provider)
             .map_err(|error| registration_error(alias, node_id, error))?;
         let table_register_ns = nanos(table_register_start.elapsed());
         self.aliases.push(alias.to_owned());
@@ -1665,7 +1709,8 @@ fn register_tables<'a>(
     let mut input_adapter_ns = 0_u64;
     let mut table_register_ns = 0_u64;
     for (alias, batch) in tables {
-        let timing = registrations.register(alias, batch, node_id, input_partitions)?;
+        let timing =
+            registrations.register(alias, batch, node_id, input_partitions, tables.len() > 1)?;
         input_adapter_ns = input_adapter_ns.saturating_add(timing.input_adapter_ns);
         table_register_ns = table_register_ns.saturating_add(timing.table_register_ns);
     }
@@ -1856,6 +1901,52 @@ mod tests {
                 .unwrap();
         let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
         BTreeMap::from([("input".into(), input)])
+    }
+
+    #[tokio::test]
+    async fn fragmented_join_registration_shares_inputs_until_scan() {
+        let record = RecordBatch::try_from_iter(vec![
+            ("key", Arc::new(Int32Array::from(vec![1, 2])) as _),
+            ("value", Arc::new(Int32Array::from(vec![10, 20])) as _),
+        ])
+        .unwrap();
+        let left = Batch::table(vec![record.clone(); 64], BatchMetadata::default()).unwrap();
+        let right = Batch::table(vec![record.clone(); 2], BatchMetadata::default()).unwrap();
+        let tables = BTreeMap::from([("facts".into(), left), ("dims".into(), right)]);
+        let context = SessionContext::new();
+        let owners = Arc::strong_count(record.column(0));
+        let (registrations, _, _) = register_tables(&context, &tables, None, 1).unwrap();
+        assert_eq!(Arc::strong_count(record.column(0)), owners);
+        let output = context
+            .sql("SELECT SUM(f.value) FROM facts f JOIN dims d ON f.key = d.key")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let sum = output[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap();
+        assert_eq!(sum.value(0), 64 * 2 * 30);
+        let counts = context
+            .sql("SELECT COUNT(*) FROM facts")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let count = counts[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap();
+        assert_eq!(count.value(0), 128);
+        drop(registrations);
+        assert!(!context.table_exist("facts").unwrap());
+        assert!(!context.table_exist("dims").unwrap());
+        assert_eq!(Arc::strong_count(record.column(0)), owners);
     }
 
     async fn check_stream_topk(query: &str) {

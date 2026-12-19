@@ -1,0 +1,31 @@
+# Fragmented SQL hash join inputs
+
+Compare `cfa03b702361ac62a17a34d3cff35f26518b75fa` with the committed candidate
+on `feature/sql-join-inputs`. Use Rust 1.95.0 release builds, LTO off
+and 16 codegen units. Budget 3–10 minutes per build separately. Reuse the
+SQL timing and allocation driver with identical Cargo.lock, probe sources,
+recorded revisions and executable hashes.
+
+Measure one multi-alias hash join, adapted from the maintained SQL
+performance dimension workload. An 8,192-row fact batch probes 4,096
+dimension keys in 2,048 two-row batches. Each input has 16 columns and
+the query needs two of them. This models a fragmented, wide build input
+with cheap shared Arrow slices. Time the entire SQL call including
+registration, planning and execution. Use a fresh serial runtime each
+call. Check the exact sum, one non-null result, HashJoinExec and no spill.
+Observe caller-thread peak and total allocations in a separate process,
+plus process high-water RSS. No claim about unfragmented joins, spills or
+DataFusion hash bucket sizes.
+
+Use CPU 20 with two rounds in opposite starting orders. Warm up one pair,
+then run ten alternating pairs per round and average six calls per observation.
+Keep every sample. Hold on a paired regression, an inconclusive verdict,
+higher block p50 or p95, or lower throughput. No noise retries. Limit the
+entire run including setup, verification and cleanup to 240 seconds.
+
+```bash
+d=.codex/artifacts/analysis/sql-join-inputs-20261219
+bash "$d/build.sh" base cfa03b702361ac62a17a34d3cff35f26518b75fa
+bash "$d/build.sh" candidate HEAD
+PYTHONPATH=. timeout -k 5s 220s python "$d/measure.py" >target/results.jsonl
+```
