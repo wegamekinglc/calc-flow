@@ -69,3 +69,14 @@ Keep them separate. Compare the corrected storage once using the same
 two workloads, frozen baseline, pair counts and hold rule. Allow 90 seconds
 including setup and cleanup within the original 240 seconds. Use a
 75-second process timeout. No added samples or timing retries.
+
+## Composite key charges
+
+The first bounded implementation retained 732 bytes for a single row of
+four empty strings against a 456-byte key charge. No timing was collected
+for that revision. Keep the paged representation for one string column.
+Use per-value storage for composite keys, covering the initial allocation,
+large strings, rollback and logical charges in the focused tests. The
+two timed cases, 75-second timeout, remaining 90-second budget and
+hold criteria above apply to the corrected single-key implementation.
+The composite fallback has functional and allocation checks only.

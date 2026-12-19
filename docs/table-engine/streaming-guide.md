@@ -867,12 +867,13 @@ It routes rows and applies updates serially in slices of up to 4,096 rows.
 This work runs inside the compact operator independently of DataFusion query
 partitions.
 
-The shared key store packs UTF-8 key text into pages of up to 64 KiB.
+For a single UTF-8 key, the shared key store packs text into pages of up to 64 KiB.
 A longer string gets a dedicated page. Adjacent keys share a byte boundary.
 Only the open page keeps growth capacity, bounded by the key count and
 page size. Rollback trims the page to the retained prefix.
-A complete null-free snapshot in group order
-copies these pages directly into the Arrow payload. Other selections size
+A complete null-free snapshot in group order copies these pages directly
+into the Arrow payload. Composite keys store each string individually to
+avoid allocating a page index per column. Other selections size
 their output from the requested groups, including repeated keys. Empty and
 null keys both contribute zero text bytes and keep distinct validity.
 For a single unfiltered string key, routing consumes each row hash as it

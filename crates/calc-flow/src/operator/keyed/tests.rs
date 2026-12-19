@@ -429,6 +429,32 @@ fn string_group_output_sizes_payload_for_selected_slots() {
 }
 
 #[test]
+fn composite_string_storage_fits_the_existing_key_charge() {
+    use datafusion::arrow::array::StringArray;
+
+    let runtime = runtime();
+    for (columns, rows, bytes) in [(4, 1, 0), (16, 5, 32_769)] {
+        let mut keys = store(&runtime, vec![field(DataType::Utf8); columns]);
+        let cut = keys.cut();
+        let strings = StringArray::from_iter_values((0..rows).map(|i| i.to_string().repeat(bytes)));
+        let arrays = vec![Arc::new(strings) as ArrayRef; columns];
+        let usage = allocation_counter::measure(|| {
+            keys.route(&arrays, &mut || Ok(())).unwrap();
+        });
+        let charge = i64::try_from(keys.logical_bytes()).unwrap();
+        eprintln!(
+            "{columns} string columns retained {} of {charge}",
+            usage.bytes_current
+        );
+        assert!(usage.bytes_current <= charge);
+        assert_eq!(keys.len(), rows);
+        keys.rollback(cut);
+        assert!(keys.is_empty());
+        assert_eq!(keys.logical_bytes(), 0);
+    }
+}
+
+#[test]
 fn short_string_births_allocate_once_per_identity_and_rollback() {
     use datafusion::arrow::array::StringArray;
     let runtime = runtime();
@@ -485,6 +511,21 @@ fn ordered_string_output_copies_full_pages_after_rollback() {
     keys.route(&added, &mut || Ok(())).unwrap();
     keys.rollback(cut);
     assert_eq!(keys.columns(&groups).unwrap(), arrays);
+    for (column, more) in arrays.iter().zip(&added) {
+        let mut single = store(&runtime, vec![field(column.data_type().clone())]);
+        let slots = single
+            .route(std::slice::from_ref(column), &mut || Ok(()))
+            .unwrap();
+        let prefix = single.cut();
+        single
+            .route(std::slice::from_ref(more), &mut || Ok(()))
+            .unwrap();
+        single.rollback(prefix);
+        assert_eq!(
+            single.columns(&slots).unwrap(),
+            std::slice::from_ref(column)
+        );
+    }
 }
 
 #[test]

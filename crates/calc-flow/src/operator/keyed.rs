@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use std::{mem::size_of, sync::Arc};
 
 mod strings;
-use strings::StringKeys;
+use strings::TextColumn;
 
 pub(crate) const MORSEL_ROWS: usize = 4096;
 pub(crate) const VARIABLE_STEP_BYTES: usize = 64 * 1024;
@@ -119,7 +119,7 @@ impl KeyStore {
         let columns = schema
             .fields
             .iter()
-            .map(|field| KeyColumn::new(field.data_type()))
+            .map(|field| KeyColumn::new(field.data_type(), schema.fields.len() == 1))
             .collect::<Option<Vec<_>>>()
             .expect("validated key schema");
         Self {
@@ -1264,8 +1264,8 @@ enum KeyColumn {
     UInt16(Vec<Option<u16>>),
     UInt32(Vec<Option<u32>>),
     UInt64(Vec<Option<u64>>),
-    Utf8(Box<StringKeys>),
-    LargeUtf8(Box<StringKeys>),
+    Utf8(TextColumn),
+    LargeUtf8(TextColumn),
     Date32(Vec<Option<i32>>),
     Date64(Vec<Option<i64>>),
     TimestampSecond(Vec<Option<i64>>),
@@ -1311,7 +1311,7 @@ macro_rules! output_primitive {
 }
 
 impl KeyColumn {
-    fn new(data_type: &DataType) -> Option<Self> {
+    fn new(data_type: &DataType, single: bool) -> Option<Self> {
         match data_type {
             DataType::Boolean => Some(Self::Boolean(Vec::new())),
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
@@ -1320,8 +1320,8 @@ impl KeyColumn {
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
                 Self::new_unsigned(data_type)
             }
-            DataType::Utf8 => Some(Self::Utf8(Box::default())),
-            DataType::LargeUtf8 => Some(Self::LargeUtf8(Box::default())),
+            DataType::Utf8 => Some(Self::Utf8(TextColumn::new(single))),
+            DataType::LargeUtf8 => Some(Self::LargeUtf8(TextColumn::new(single))),
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
                 Self::new_temporal(data_type)
             }

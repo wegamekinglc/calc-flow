@@ -1,4 +1,4 @@
-//! Owned key text in bounded pages. A single longer string gets its own page.
+//! Bounded pages for single keys and individually owned text for composite keys.
 use super::{GroupId, VARIABLE_STEP_BYTES, keyed_error};
 use crate::Result;
 use datafusion::arrow::{
@@ -6,6 +6,71 @@ use datafusion::arrow::{
     buffer::{Buffer, OffsetBuffer},
 };
 use std::sync::Arc;
+
+pub(super) enum TextColumn {
+    Single(Box<StringKeys>),
+    Composite(Vec<Option<Box<str>>>),
+}
+
+impl TextColumn {
+    pub(super) fn new(single: bool) -> Self {
+        if single {
+            Self::Single(Box::default())
+        } else {
+            Self::Composite(Vec::new())
+        }
+    }
+
+    pub(super) fn push(&mut self, value: Option<&str>) -> Result<()> {
+        match self {
+            Self::Single(keys) => keys.push(value),
+            Self::Composite(values) => {
+                // At most two slots per group, including the first allocation.
+                if values.capacity() == 0 {
+                    values.reserve_exact(2);
+                }
+                values.push(value.map(Box::from));
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn truncate(&mut self, groups: usize) {
+        match self {
+            Self::Single(keys) => keys.truncate(groups),
+            Self::Composite(values) => {
+                values.truncate(groups);
+                if values.capacity() / 2 > groups {
+                    values.shrink_to_fit();
+                }
+            }
+        }
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<&str> {
+        match self {
+            Self::Single(keys) => keys.get(index),
+            Self::Composite(values) => values[index].as_deref(),
+        }
+    }
+
+    pub(super) fn array<O: OffsetSizeTrait>(&self, groups: &[GroupId]) -> Result<ArrayRef> {
+        if let Self::Single(keys) = self
+            && keys.is_complete(groups)
+        {
+            return keys.full_array::<O>();
+        }
+        let bytes = groups.iter().try_fold(0_usize, |total, group| {
+            total
+                .checked_add(self.get(group.index()).map_or(0, str::len))
+                .ok_or_else(|| keyed_error("key output byte count overflowed"))
+        })?;
+        checked_offset::<O>(bytes)?;
+        let mut builder = GenericStringBuilder::<O>::with_capacity(groups.len(), bytes);
+        builder.extend(groups.iter().map(|group| self.get(group.index())));
+        Ok(Arc::new(builder.finish()))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct StringKeys {
@@ -20,7 +85,7 @@ struct Span {
 }
 
 impl StringKeys {
-    pub(super) fn push(&mut self, value: Option<&str>) -> Result<()> {
+    fn push(&mut self, value: Option<&str>) -> Result<()> {
         let text = value.unwrap_or_default();
         if self.pages.last().is_none_or(|page| {
             page.len() >= VARIABLE_STEP_BYTES || text.len() > VARIABLE_STEP_BYTES - page.len()
@@ -44,7 +109,7 @@ impl StringKeys {
         Ok(())
     }
 
-    pub(super) fn truncate(&mut self, groups: usize) {
+    fn truncate(&mut self, groups: usize) {
         if groups >= self.spans.len() {
             return;
         }
@@ -75,31 +140,19 @@ impl StringKeys {
         self.end(index) - usize::from(self.spans[index].start)
     }
 
-    pub(super) fn get(&self, index: usize) -> Option<&str> {
+    fn get(&self, index: usize) -> Option<&str> {
         let span = &self.spans[index];
         span.valid
             .then(|| &self.pages[span.page as usize][usize::from(span.start)..self.end(index)])
     }
 
-    pub(super) fn array<O: OffsetSizeTrait>(&self, groups: &[GroupId]) -> Result<ArrayRef> {
-        if self.spans.len() == groups.len()
+    fn is_complete(&self, groups: &[GroupId]) -> bool {
+        self.spans.len() == groups.len()
             && groups
                 .iter()
                 .enumerate()
                 .all(|(i, group)| group.index() == i)
             && self.spans.iter().all(|span| span.valid)
-        {
-            return self.full_array::<O>();
-        }
-        let bytes = groups.iter().try_fold(0_usize, |total, group| {
-            total
-                .checked_add(self.len_at(group.index()))
-                .ok_or_else(|| keyed_error("key output byte count overflowed"))
-        })?;
-        checked_offset::<O>(bytes)?;
-        let mut builder = GenericStringBuilder::<O>::with_capacity(groups.len(), bytes);
-        builder.extend(groups.iter().map(|group| self.get(group.index())));
-        Ok(Arc::new(builder.finish()))
     }
 
     // A complete ordered snapshot can copy each page in one operation.
