@@ -65,7 +65,17 @@ def workload(
     table = table.set_column(
         table.column_names.index("price"), table.schema.field("price"), pa.array(prices)
     )
-    table = pa.Table.from_batches(table.to_batches(max_chunksize=table_batch_rows))
+    if table_batch_rows == TABLE_BATCH_ROWS:
+        table = pa.Table.from_batches(table.to_batches(max_chunksize=TABLE_BATCH_ROWS))
+    else:
+        # Large string columns can already span several Arrow chunks.
+        # Slice first so a split inside one message cannot shift later ones.
+        table = pa.concat_tables(
+            [
+                table.slice(start, table_batch_rows).combine_chunks()
+                for start in range(0, count, table_batch_rows)
+            ]
+        )
     dimension = pa.table(
         {
             "symbol": [f"S{i:03d}" for i in range(entities)],

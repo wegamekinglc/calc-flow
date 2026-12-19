@@ -34,10 +34,23 @@ def test_sql_fixture_retains_historical_arrow_chunks_when_stream_default_grows()
     assert [batch.num_rows for batch in data.table.to_batches()] == [64_000, 1]
 
 
+@pytest.mark.parametrize("fragmented_symbols", [False, True])
 def test_filter_stream_reuses_input_buffers_without_changing_messages(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, fragmented_symbols
 ):
     from benchmarks import engine_stream
+
+    if fragmented_symbols:
+        segment = engine_comparison._segment
+
+        def split_symbols(*args):
+            table = segment(*args)
+            column = table["symbol"].chunk(0)
+            chunks = pa.chunked_array([column.slice(0, 17), column.slice(17)])
+            index = table.column_names.index("symbol")
+            return table.set_column(index, table.schema.field(index), chunks)
+
+        monkeypatch.setattr(engine_comparison, "_segment", split_symbols)
 
     size = 64_128
     monkeypatch.setattr(engine_stream, "BATCH_ROWS", size)
@@ -49,6 +62,7 @@ def test_filter_stream_reuses_input_buffers_without_changing_messages(
     runner = EngineCase(case, tmp_path)
     try:
         assert runner.data.table.equals(original.table, check_metadata=True)
+        assert [len(batch) for batch in runner.data.table.to_batches()] == [size, 64]
         assert len(runner.events) == len(expected) == 5
         assert runner.events[1::2] == expected[1::2]
         assert runner.events[-1] is None
