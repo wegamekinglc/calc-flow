@@ -266,11 +266,13 @@ fn value_buffer(column: &dyn Array) -> Buffer {
             .map(|a| a.values().inner()),
         _ => None,
     };
-    values.cloned().unwrap_or_else(|| {
-        // A custom Array implementation may expose the same physical layout.
-        let data = column.to_data();
-        data.buffers()[0].slice_with_length(data.offset() * 8, data.len() * 8)
-    })
+    if let Some(buffer) = values {
+        // ScalarBuffer can end with unused bytes after its last whole value.
+        return buffer.slice_with_length(0, column.len() * 8);
+    }
+    // A custom Array implementation may expose the same physical layout.
+    let data = column.to_data();
+    data.buffers()[0].slice_with_length(data.offset() * 8, data.len() * 8)
 }
 
 fn make_column(data_type: &DataType, buffer: Buffer) -> Result<ArrayRef, ArrowError> {
@@ -291,6 +293,27 @@ mod tests {
     use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 
     use super::*;
+
+    #[test]
+    fn pair_ignores_trailing_bytes_beyond_the_last_value() {
+        let sequence = (0..1024_u64).collect::<Vec<_>>();
+        let index: ArrayRef = Arc::new(UInt64Array::from(sequence.clone()));
+        let prices = Buffer::from_vec((0..=1024).map(f64::from).collect::<Vec<_>>());
+        for extra in 1..8 {
+            let buffer = prices.slice_with_length(0, sequence.len() * 8 + extra);
+            let price: ArrayRef = Arc::new(Float64Array::new(buffer.into(), None));
+            let batch =
+                RecordBatch::try_from_iter([("sequence", Arc::clone(&index)), ("price", price)])
+                    .unwrap();
+            let keep: BooleanArray = sequence.iter().map(|i| Some(i % 4 == 0)).collect();
+            let expected = filter_record_batch(&batch, &keep).unwrap();
+            assert_eq!(filter_columns(&batch, &keep).unwrap(), expected);
+            assert_eq!(
+                filter_masked_pair(&batch, &sequence, 3, 0, PairOutput::ShareFull).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn nullable_predicate_needs_only_two_output_buffers() {
