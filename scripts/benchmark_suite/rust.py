@@ -185,15 +185,27 @@ def _baseline_report_rows(report: dict) -> dict:
     """Read one frozen baseline report under its own legacy field contract.
 
     The baseline evidence was verified under its contemporary contract when
-    that revision was the candidate; this comparison consumes only per-case
-    samples, so an older field set (for example before ``output_rows``)
-    stays readable without weakening the candidate verifier.
+    that revision was the candidate. Older field sets (for example before
+    ``output_rows``) stay readable without weakening the candidate verifier;
+    failed correctness or explicitly incomparable evidence is still rejected.
     """
 
     if not isinstance(report.get("cases"), list) or not report["cases"]:
         raise ValueError("baseline sql report has no cases")
     rows = {}
     for case in report["cases"]:
+        correctness = case.get("correctness")
+        if not isinstance(correctness, dict) or correctness.get("values") is not True:
+            raise ValueError(f"baseline {case.get('name')} correctness failed")
+        for field in ("schema", "rows", "keys", "order", "null_nan_mask", "values"):
+            if field in correctness and correctness[field] is not True:
+                raise ValueError(f"baseline {case.get('name')} correctness failed")
+        comparability = case.get("comparability")
+        if (
+            isinstance(comparability, dict)
+            and comparability.get("comparable") is not True
+        ):
+            raise ValueError(f"baseline {case.get('name')} is not comparable")
         for engine in ("calc_flow", "raw_datafusion"):
             samples = _require_baseline_samples(
                 case.get("name"), engine, case.get(engine, {}).get("samples_ms")

@@ -10,6 +10,18 @@ from scripts.benchmark_suite import measure
 from scripts.benchmark_suite.legacy import observe_workers
 
 
+def _package_environment() -> dict:
+    packages = measure._benchmark_packages()
+    return {
+        "numpy": packages["numpy"],
+        "pyarrow": packages["pyarrow"],
+        "packages": {
+            name: packages[name]
+            for name in ("datafusion", "polars", "ta-lib", "jax", "jaxlib")
+        },
+    }
+
+
 class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
     async def test_report_operator_measurement_rejects_invalid_sample_evidence(self):
         case = {"family": "report-operators", "rows": 64_000, "scenario": "rank20"}
@@ -69,7 +81,12 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
         case = {"id": "recovery", "family": "warm", "backend": "calc-flow"}
         release = {"native_sha256": "a" * 64}
         sample = {"seconds": 0.01, "correctness": {"passed": True}}
-        environment = {**release, "polars_threads": 4, "tokio_worker_threads": "4"}
+        environment = {
+            **release,
+            **_package_environment(),
+            "polars_threads": 4,
+            "tokio_worker_threads": "4",
+        }
         workers = {}
         for side in ("baseline", "candidate"):
             requests = [environment, {"case": case, "warmup": sample}, sample]
@@ -169,6 +186,20 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
         }
         with self.assertRaisesRegex(ValueError, "benchmark lock"):
             measure.validate_package_versions(mismatched, packages)
+        for name in packages:
+            with self.subTest(missing=name):
+                missing = {
+                    **environment,
+                    "packages": {
+                        key: value
+                        for key, value in environment["packages"].items()
+                        if key != name
+                    },
+                }
+                if name in {"numpy", "pyarrow"}:
+                    missing.pop(name)
+                with self.assertRaisesRegex(ValueError, "missing.*benchmark lock"):
+                    measure.validate_package_versions(missing, packages)
 
     async def test_calc_flow_pair_still_rejects_changed_execution_environment(self):
         release = {"native_sha256": "a" * 64}
@@ -224,14 +255,10 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
             "baseline": {"native_sha256": "a" * 64},
             "candidate": {"native_sha256": "b" * 64},
         }
-        packages = measure._benchmark_packages()
         environment = {
+            **_package_environment(),
             "polars_threads": 4,
             "tokio_worker_threads": "4",
-            "packages": {
-                "polars": packages["polars"],
-                "numpy": packages["numpy"],
-            },
         }
         workers = {}
         for side, release in releases.items():
@@ -271,7 +298,11 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
             worker.close.assert_awaited_once()
 
     async def test_legacy_pair_accepts_release_before_polars_engine_metadata(self):
-        environment = {"polars_threads": 4, "tokio_worker_threads": "4"}
+        environment = {
+            **_package_environment(),
+            "polars_threads": 4,
+            "tokio_worker_threads": "4",
+        }
         releases = {
             "baseline": {"native_sha256": "a" * 64},
             "candidate": {"native_sha256": "b" * 64},
@@ -307,6 +338,7 @@ class BenchmarkMeasureTests(unittest.IsolatedAsyncioTestCase):
         release = {"native_sha256": "a" * 64}
         environment = {
             **release,
+            **_package_environment(),
             "polars_threads": 1,
             "polars_engine": "streaming",
             "tokio_worker_threads": "4",

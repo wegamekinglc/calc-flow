@@ -48,6 +48,7 @@ async def main() -> None:
     actual = pa.concat_tables(tables).to_pydict()
     if actual != {"delta": [None, 2.0, 3.0], "mean_delta": [None, 2.0, 2.5]}:
         raise RuntimeError(actual)
+    print(actual)
 
 
 if __name__ == "__main__":

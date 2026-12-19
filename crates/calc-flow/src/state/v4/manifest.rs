@@ -55,6 +55,19 @@ pub(crate) enum SessionTimestampUnitV4 {
     Nanosecond,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SessionWatermarkV4 {
+    SourceProvided,
+    Disabled,
+    Generated {
+        event_time_column: String,
+        unit: SessionTimestampUnitV4,
+        ordered: bool,
+        max_out_of_orderness_nanos: u64,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionOrderedMaximumV4 {
@@ -73,6 +86,8 @@ pub(crate) struct SourceV4 {
     pub(crate) watermark_policy: super::super::manifest::SourceWatermarkManifestState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session_ordered_max: Option<SessionOrderedMaximumV4>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_watermark: Option<SessionWatermarkV4>,
     #[serde(deserialize_with = "deserialize_required_option")]
     pub(crate) history: Option<SourceHistoryManifestEntry>,
 }

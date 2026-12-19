@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import UserList
 from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from datetime import timedelta
 from typing import NoReturn, Union
@@ -51,10 +52,14 @@ _POLICIES = (SourceProvidedWatermarks, BoundedOutOfOrderness, DisabledWatermarks
 
 def _capture_stream_inputs(
     inputs: Mapping[str, StreamInput | TableData | NativeArray],
+    *,
+    strict: bool = False,
 ) -> dict[str, StreamInput | TableData | NativeArray]:
+    sequence_types = (list, UserList) if strict else Sequence
     return {
         name: tuple(value)
-        if isinstance(value, Sequence) and not isinstance(value, _MATERIALIZED_ITEMS)
+        if isinstance(value, sequence_types)
+        and not isinstance(value, _MATERIALIZED_ITEMS)
         else value
         for name, value in inputs.items()
     }

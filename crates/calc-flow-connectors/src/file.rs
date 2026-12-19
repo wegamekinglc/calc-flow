@@ -616,17 +616,27 @@ fn discover_files(path: &Path, expected: &str) -> Result<Vec<PathBuf>> {
             "symlinks are rejected; name a regular file or directory",
         ));
     }
-    if metadata.is_dir() {
-        discover_directory(path, expected)
+    let files = if metadata.is_dir() {
+        discover_directory(path, expected)?
     } else if metadata.is_file() {
-        Ok(vec![path.to_path_buf()])
+        vec![path.to_path_buf()]
     } else {
-        Err(FileSource::fail(
+        return Err(FileSource::fail(
             "open",
             path,
             "path is neither a regular file nor a directory",
-        ))
+        ));
+    };
+    for file in &files {
+        if file.file_name().and_then(|name| name.to_str()).is_none() {
+            return Err(FileSource::fail(
+                "open",
+                file,
+                "file names must be valid UTF-8 for exact replay cursors",
+            ));
+        }
     }
+    Ok(files)
 }
 
 fn discover_directory(directory: &Path, expected: &str) -> Result<Vec<PathBuf>> {

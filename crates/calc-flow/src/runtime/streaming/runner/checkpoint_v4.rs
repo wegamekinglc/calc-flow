@@ -460,6 +460,7 @@ fn persist_sources(sources: &BTreeMap<String, SourceManifestEntry>) -> BTreeMap<
                     ended: entry.ended,
                     watermark_policy: entry.watermark_policy.clone(),
                     session_ordered_max: None,
+                    session_watermark: None,
                     history: entry.history.clone(),
                 },
             )

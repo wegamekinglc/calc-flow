@@ -56,9 +56,11 @@ def _package_mismatches(
     observed: dict[str, object], expected_packages: dict[str, str]
 ) -> list[str]:
     return [
-        f"{name}={observed[name]} (expected {version})"
+        f"{name}=missing (expected {version})"
+        if name not in observed
+        else f"{name}={observed[name]} (expected {version})"
         for name, version in expected_packages.items()
-        if name in observed and observed[name] != version
+        if name not in observed or observed[name] != version
     ]
 
 
@@ -70,7 +72,7 @@ def validate_package_versions(
     mismatches = _package_mismatches(_observed_packages(environment), expected_packages)
     if mismatches:
         raise ValueError(
-            "worker package versions differ from the benchmark lock: "
+            "worker package versions are missing or differ from the benchmark lock: "
             + ", ".join(sorted(mismatches))
         )
 

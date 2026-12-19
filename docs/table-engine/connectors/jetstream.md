@@ -45,10 +45,10 @@ triggers a checkpoint for every delivered message of 128 rows.
 
 | Option            | Meaning                                                    |
 | ----------------- | ---------------------------------------------------------- |
-| `server`          | One `nats://` or `tls://` endpoint without credentials      |
+| `server`          | One `nats://` or `tls://` endpoint without credentials     |
 | `stream`          | Existing JetStream stream                                  |
 | `consumer`        | Existing durable pull consumer                             |
-| `tls_ca`          | Optional CA bundle for the TLS endpoint                     |
+| `tls_ca`          | Optional CA bundle for the TLS endpoint                    |
 | `max_batch_rows`  | Maximum rows per broker message, default 1,024             |
 | `max_batch_bytes` | Maximum bytes per value and Arrow batch, default 256 KiB   |
 

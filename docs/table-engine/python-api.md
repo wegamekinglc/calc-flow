@@ -750,7 +750,8 @@ defensive copies.
 `__arrow_c_stream__`. It resolves the capsule exporter once per call when
 available. Older PyArrow objects use the Arrow C Data or Stream interface.
 A failure while reading batches raises `TypeError`. A failure raised directly
-by the exporter propagates to the caller.
+by the exporter propagates to the caller. Schema and nested field metadata
+preserve non-UTF-8 keys and values through the native roundtrip.
 
 `Batch.to_pyarrow()` transfers owned record-batch references to a PyArrow
 table, sharing read-only buffers and preserving schema metadata and
@@ -761,7 +762,7 @@ unrelated query metrics and run metadata.
 
 An expression node accepts exactly one calculation expression or a non-empty
 `select` projection; `filter` may accompany either mode. Connect nodes with
-`connect(source_node, target_node, source_port="output", target_port="input")`.
+`connect(source_node, target_node, *, source_port="output", target_port="input")`.
 
 ## Multi-input SQL
 

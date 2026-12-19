@@ -1889,6 +1889,10 @@ highest complete session epoch. `StreamSession.checkpoint()` captures
 synchronously and returns the integer epoch; checkpoint timing fields do not
 schedule automatic session captures.
 
+Session recovery also binds the generated watermark column, timestamp unit,
+ordered mode and exact out-of-orderness delay. Legacy generated-session
+manifests without that configuration cannot be restored; start a new lineage.
+
 See [Run options](../python-api.md#run-options) for supported fields and how the
 existing keyword arguments combine with `options=`.
 

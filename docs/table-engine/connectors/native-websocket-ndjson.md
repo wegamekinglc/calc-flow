@@ -48,13 +48,13 @@ or incompatible value fails the batch. Numbers in integer fields must
 use integer notation and fit the declared type. TLS verification is
 enabled by default. Resolve the endpoint using the `url` secret slot.
 
-| Option             | Default | Effect                                                      |
-| ------------------ | ------: | ----------------------------------------------------------- |
-| `max_frame_bytes`  |   1 MiB | Bounds one WebSocket frame and the assembled message.       |
-| `max_batch_rows`   |   8,192 | Bounds the decoded rows in one admitted batch.              |
-| `max_batch_bytes`  |   8 MiB | Bounds the decoded Arrow buffers in one admitted batch.     |
+| Option             | Default | Effect                                                       |
+| ------------------ | ------: | ------------------------------------------------------------ |
+| `max_frame_bytes`  |   1 MiB | Bounds one WebSocket frame and the assembled message.        |
+| `max_batch_rows`   |   8,192 | Bounds the decoded rows in one admitted batch.               |
+| `max_batch_bytes`  |   8 MiB | Bounds the decoded Arrow buffers in one admitted batch.      |
 | `batch_linger_ms`  |       0 | Waits up to 1,000 ms from the first held frame when enabled. |
-| `insecure`         |   false | Disables peer verification when explicitly selected.        |
+| `insecure`         |   false | Disables peer verification when explicitly selected.         |
 
 The connector reads on demand and stops reading when downstream applies
 backpressure. With zero linger, it preserves one message per batch. A
