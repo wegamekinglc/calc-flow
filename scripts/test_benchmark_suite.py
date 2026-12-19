@@ -953,6 +953,53 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertIn("128.00", report)
         self.assertIn("256.00", report)
 
+    def test_process_rss_trend_requires_complete_repeated_growth(self):
+        def evidence(peak):
+            return {
+                "samples": {
+                    "baseline": [{"process_peak_rss_bytes": 100 << 20}] * 10,
+                    "candidate": [{"process_peak_rss_bytes": peak << 20}] * 10,
+                }
+            }
+
+        for peaks, label in [
+            ((110, 120), "repeated growth (+10.00%, +20.00%)"),
+            ((110, 105), "mixed (+10.00%, +5.00%)"),
+            ((95, 90), "within threshold (-5.00%, -10.00%)"),
+        ]:
+            with self.subTest(peaks=peaks):
+                case = measured_case(evidence=[evidence(peak) for peak in peaks])
+                report = build_report([case], [])
+                self.assertIn("Process peak RSS trend", report.markdown)
+                self.assertIn(label, report.markdown)
+                self.assertEqual(report.errors, [])
+
+        case = measured_case(evidence=[evidence(120), evidence(115)])
+        case["candidate"] = [[1.15] * 10] * 2
+        report = build_report([case], [])
+        self.assertEqual(report.regressions, [case["id"]])
+        self.assertIn("repeated growth", report.markdown)
+        for invalid in [None, False, 0, -1, "120", 1.5]:
+            with self.subTest(invalid=invalid):
+                case["evidence"][1]["samples"]["candidate"][0] = {
+                    "process_peak_rss_bytes": invalid
+                }
+                self.assertIn("incomplete RSS", render_report([case], []))
+
+        for evidence_rows in [
+            None,
+            [evidence(120)],
+            [evidence(120), None],
+            [evidence(120), {"samples": {}}],
+        ]:
+            case = measured_case(evidence=evidence_rows)
+            self.assertIn("incomplete RSS", render_report([case], []))
+        case = measured_case(evidence=[evidence(120), evidence(110)])
+        case["evidence"][0]["samples"]["candidate"].append({})
+        self.assertIn("incomplete RSS", render_report([case], []))
+        case["comparison"] = "suite-blocks"
+        self.assertIn("unpaired", render_report([case], []))
+
     def test_report_exposes_batch_rows_and_worker_environment(self):
         report = render_report([measured_case(batch_rows=64_000)], [])
         self.assertIn("N=100, B=64,000", report)
