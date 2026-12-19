@@ -36,8 +36,24 @@ pub(super) fn primitive_bound(table: &TableBatch) -> Result<Option<usize>> {
     .map(Some)
 }
 
-pub(super) fn primitive_records(table: &TableBatch) -> Result<Vec<RecordBatch>> {
-    table.batches().iter().map(copy_record).collect()
+pub(super) fn primitive_records(
+    table: &TableBatch,
+    bound: usize,
+) -> Result<Option<Vec<RecordBatch>>> {
+    let Some(required) = primitive_bound(table)? else {
+        return Ok(None);
+    };
+    if required > bound {
+        return Err(sql_state_error(
+            "SQL primitive copy exceeds its prepaid bound",
+        ));
+    }
+    table
+        .batches()
+        .iter()
+        .map(copy_record)
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
 }
 
 fn copy_record(record: &RecordBatch) -> Result<RecordBatch> {

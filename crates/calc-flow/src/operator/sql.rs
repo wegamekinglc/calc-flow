@@ -1861,13 +1861,8 @@ fn sql_array_bytes(
 
 fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<Batch> {
     let table = batch.table_payload()?;
-    let records = match detach::primitive_bound(table)? {
-        Some(required) if required > bound => {
-            return Err(sql_state_error(
-                "SQL primitive copy exceeds its prepaid bound",
-            ));
-        }
-        Some(_) => detach::primitive_records(table)?,
+    let records = match detach::primitive_records(table, bound)? {
+        Some(records) => records,
         None => detach_ipc_records(batch, bound)?,
     };
     let detached = Batch::table(records, batch.metadata().clone())?;
