@@ -404,7 +404,7 @@ mod tests {
             2 => row % 64 >= 40,
             3 => (11..37).contains(&(row % 64)),
             4 => row % 64 == 63,
-            _ => row % 3 != 0,
+            _ => !row.is_multiple_of(3),
         }
     }
 
