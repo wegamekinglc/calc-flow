@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import builtins
 import hashlib
-import subprocess
+import subprocess  # nosec B404
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -493,7 +493,7 @@ except AssertionError:
 else:
     raise SystemExit("corrupt adjusted values passed under python -O")
 """
-    completed = subprocess.run(
+    completed = subprocess.run(  # nosec B603  # nosemgrep
         [sys.executable, "-O", "-c", code],
         cwd=root,
         capture_output=True,

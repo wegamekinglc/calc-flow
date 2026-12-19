@@ -46,6 +46,21 @@ def _transform_field(
     )
 
 
+def _transform_list_view_type(
+    data_type: pa.DataType,
+    metadata_transform: Callable[
+        [dict[bytes, bytes] | None], dict[bytes, bytes] | None
+    ],
+) -> pa.DataType | None:
+    if getattr(pa.types, "is_list_view", lambda _: False)(data_type):
+        return pa.list_view(_transform_field(data_type.value_field, metadata_transform))
+    if getattr(pa.types, "is_large_list_view", lambda _: False)(data_type):
+        return pa.large_list_view(
+            _transform_field(data_type.value_field, metadata_transform)
+        )
+    return None
+
+
 def _transform_nested_type(
     data_type: pa.DataType,
     metadata_transform: Callable[
@@ -69,11 +84,7 @@ def _transform_nested_type(
             field(data_type.item_field),
             keys_sorted=data_type.keys_sorted,
         )
-    if getattr(pa.types, "is_list_view", lambda _: False)(data_type):
-        return pa.list_view(field(data_type.value_field))
-    if getattr(pa.types, "is_large_list_view", lambda _: False)(data_type):
-        return pa.large_list_view(field(data_type.value_field))
-    return None
+    return _transform_list_view_type(data_type, metadata_transform)
 
 
 def _transform_type(

@@ -82,10 +82,15 @@ fn import_table_once(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, Sc
 
 fn schema_has_reserved_metadata(schema: &Schema) -> bool {
     schema.metadata().contains_key(ENCODED_METADATA_MARKER)
-        || schema.fields().iter().any(|field| {
-            field.metadata().contains_key(ENCODED_METADATA_MARKER)
-                || data_type_has_reserved_metadata(field.data_type())
-        })
+        || schema
+            .fields()
+            .iter()
+            .any(|field| field_has_reserved_metadata(field))
+}
+
+fn field_has_reserved_metadata(field: &Field) -> bool {
+    field.metadata().contains_key(ENCODED_METADATA_MARKER)
+        || data_type_has_reserved_metadata(field.data_type())
 }
 
 fn data_type_has_reserved_metadata(data_type: &DataType) -> bool {
@@ -95,23 +100,23 @@ fn data_type_has_reserved_metadata(data_type: &DataType) -> bool {
         | DataType::ListView(field)
         | DataType::LargeListView(field)
         | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => {
-            field.metadata().contains_key(ENCODED_METADATA_MARKER)
-                || data_type_has_reserved_metadata(field.data_type())
-        }
-        DataType::Struct(fields) => fields.iter().any(|field| {
-            field.metadata().contains_key(ENCODED_METADATA_MARKER)
-                || data_type_has_reserved_metadata(field.data_type())
-        }),
-        DataType::Union(fields, _) => fields.iter().any(|(_, field)| {
-            field.metadata().contains_key(ENCODED_METADATA_MARKER)
-                || data_type_has_reserved_metadata(field.data_type())
-        }),
+        | DataType::Map(field, _) => field_has_reserved_metadata(field),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| field_has_reserved_metadata(field)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| field_has_reserved_metadata(field)),
+        _ => remaining_data_type_has_reserved_metadata(data_type),
+    }
+}
+
+fn remaining_data_type_has_reserved_metadata(data_type: &DataType) -> bool {
+    match data_type {
         DataType::Dictionary(_, values) => data_type_has_reserved_metadata(values),
-        DataType::RunEndEncoded(ends, values) => [ends, values].into_iter().any(|field| {
-            field.metadata().contains_key(ENCODED_METADATA_MARKER)
-                || data_type_has_reserved_metadata(field.data_type())
-        }),
+        DataType::RunEndEncoded(ends, values) => [ends, values]
+            .into_iter()
+            .any(|field| field_has_reserved_metadata(field)),
         _ => false,
     }
 }

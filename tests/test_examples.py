@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-import subprocess
+import subprocess  # nosec B404
 import sys
 from pathlib import Path
 
@@ -23,7 +23,7 @@ EXAMPLE_SCRIPTS = tuple(
 def test_example_script_runs(script: Path) -> None:
     environment = os.environ.copy()
     environment.setdefault("JAX_PLATFORMS", "cpu")
-    completed = subprocess.run(
+    completed = subprocess.run(  # nosec B603  # nosemgrep
         [
             sys.executable,
             str(script.relative_to(ROOT)),
