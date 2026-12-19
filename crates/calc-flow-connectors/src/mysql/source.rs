@@ -175,11 +175,14 @@ impl MySqlSource {
             .values
             .iter()
             .map(|value| match value {
-                Value::Int(n) => json!(n),
-                Value::UInt(n) => json!(n),
-                _ => unreachable!("integer cursor"),
+                Value::Int(n) => Ok(json!(n)),
+                Value::UInt(n) => Ok(json!(n)),
+                _ if self.config.incremental => {
+                    Err(fail("read", "incremental cursor value is not an integer"))
+                }
+                _ => Ok(serde_json::Value::Null),
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         Cursor::unbound(
             self.sequence.to_be_bytes().to_vec(),
             JsonMap::from([
@@ -560,6 +563,18 @@ mod tests {
         assert_eq!(params[0], Value::Int(7));
         assert_eq!(params[1], Value::UInt(2));
         assert!(!sql.contains("OFFSET"));
+    }
+
+    #[test]
+    fn snapshot_keyset_cursor_does_not_require_integer_primary_keys() {
+        let mut source = snapshot_source();
+        source.schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        source.sequence = 1;
+        source.values = vec![Value::Bytes(b"orders-1".to_vec())];
+
+        let cursor = source.cursor().unwrap();
+        assert_eq!(cursor.payload()["sequence"], json!(1));
+        assert_eq!(cursor.payload()["columns"], json!(["id"]));
     }
 
     #[test]

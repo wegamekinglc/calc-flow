@@ -20,6 +20,8 @@ use pyo3::{
     types::{PyCapsule, PyList, PyModule, PyString},
 };
 
+const ENCODED_METADATA_MARKER: &str = "calc-flow:pyarrow-metadata:hex-v1";
+
 // Retain the resolved callable so arrow-pyarrow only sees one lookup on the producer.
 #[pyclass(frozen)]
 struct ArrowCapsuleExport(Py<PyAny>);
@@ -48,12 +50,80 @@ pub(crate) fn supports_capsules(py: Python<'_>) -> PyResult<bool> {
 }
 
 pub(crate) fn import_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
+    match import_table_once(value) {
+        Ok((batches, schema)) if schema_has_reserved_metadata(&schema) => {
+            let table = Table::try_new(batches, schema)
+                .map_err(|error| PyTypeError::new_err(error.to_string()))?
+                .into_pyarrow(value.py())?;
+            let encoded = metadata_helper(value.py(), "_encode_arrow_value", &table)?;
+            import_table_once(&encoded)
+        }
+        Err(error)
+            if error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("invalid utf-8") =>
+        {
+            let encoded = metadata_helper(value.py(), "_encode_arrow_value", value)?;
+            import_table_once(&encoded)
+        }
+        result => result,
+    }
+}
+
+fn import_table_once(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
     let py = value.py();
     if let Some(export) = value.getattr_opt(intern!(py, "__arrow_c_stream__"))? {
         let export = Bound::new(py, ArrowCapsuleExport(export.unbind()))?;
         return collect_reader(export.as_any());
     }
     import_legacy_table(value)
+}
+
+fn schema_has_reserved_metadata(schema: &Schema) -> bool {
+    schema.metadata().contains_key(ENCODED_METADATA_MARKER)
+        || schema.fields().iter().any(|field| {
+            field.metadata().contains_key(ENCODED_METADATA_MARKER)
+                || data_type_has_reserved_metadata(field.data_type())
+        })
+}
+
+fn data_type_has_reserved_metadata(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => {
+            field.metadata().contains_key(ENCODED_METADATA_MARKER)
+                || data_type_has_reserved_metadata(field.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().any(|field| {
+            field.metadata().contains_key(ENCODED_METADATA_MARKER)
+                || data_type_has_reserved_metadata(field.data_type())
+        }),
+        DataType::Union(fields, _) => fields.iter().any(|(_, field)| {
+            field.metadata().contains_key(ENCODED_METADATA_MARKER)
+                || data_type_has_reserved_metadata(field.data_type())
+        }),
+        DataType::Dictionary(_, values) => data_type_has_reserved_metadata(values),
+        DataType::RunEndEncoded(ends, values) => [ends, values].into_iter().any(|field| {
+            field.metadata().contains_key(ENCODED_METADATA_MARKER)
+                || data_type_has_reserved_metadata(field.data_type())
+        }),
+        _ => false,
+    }
+}
+
+fn metadata_helper<'py>(
+    py: Python<'py>,
+    name: &str,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    py.import("calc_flow._arrow_metadata")?
+        .getattr(name)?
+        .call1((value,))
 }
 
 fn table_type_error() -> PyErr {
@@ -218,9 +288,16 @@ impl OutputSchemaCache {
                 return Ok(cached_py.clone_ref(py));
             }
         }
-        let exported = schema.to_pyarrow(py)?.unbind();
+        let restore_metadata = schema.metadata().contains_key(ENCODED_METADATA_MARKER);
+        let exported = schema.to_pyarrow(py)?;
+        let exported = if restore_metadata {
+            metadata_helper(py, "_decode_arrow_schema", &exported)?
+        } else {
+            exported
+        };
+        let exported = exported.unbind();
         // Python resolves extension metadata through its mutable type registry.
-        if schema_uses_extension_registry(schema) {
+        if restore_metadata || schema_uses_extension_registry(schema) {
             return Ok(exported);
         }
         let displaced = {
@@ -347,16 +424,25 @@ pub(crate) fn export_table(
     py: Python<'_>,
     reader: Box<dyn RecordBatchReader + Send>,
 ) -> PyResult<Bound<'_, PyAny>> {
-    if supports_capsules(py)? {
+    let restore_metadata = reader
+        .schema()
+        .metadata()
+        .contains_key(ENCODED_METADATA_MARKER);
+    let table = if supports_capsules(py)? {
         let stream = FFI_ArrowArrayStream::new(reader);
         let capsule = PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?;
         py.import(intern!(py, "pyarrow"))?
             .getattr(intern!(py, "table"))?
-            .call1((ArrowTableStream(Some(capsule.unbind())),))
+            .call1((ArrowTableStream(Some(capsule.unbind())),))?
     } else {
         reader
             .into_pyarrow(py)?
-            .call_method0(intern!(py, "read_all"))
+            .call_method0(intern!(py, "read_all"))?
+    };
+    if restore_metadata {
+        metadata_helper(py, "_decode_arrow_value", &table)
+    } else {
+        Ok(table)
     }
 }
 
@@ -444,7 +530,12 @@ impl ArrowSchema {
     }
 
     pub(crate) fn into_pyarrow(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        self.0.to_pyarrow(py)
+        let exported = self.0.to_pyarrow(py)?;
+        if self.0.metadata().contains_key(ENCODED_METADATA_MARKER) {
+            metadata_helper(py, "_decode_arrow_schema", &exported)
+        } else {
+            Ok(exported)
+        }
     }
 }
 

@@ -240,6 +240,14 @@ pub(super) fn median(values: &mut [f64]) -> f64 {
     }
 }
 
+fn next_sample_index(state: &mut u64, sample_count: u64) -> usize {
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    let random = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    usize::try_from(random % sample_count).unwrap()
+}
+
 pub(super) fn bootstrap_median_confidence_interval(samples: &[f64]) -> [f64; 2] {
     const RESAMPLES: usize = 4_096;
     let mut state = 0x4d35_6570_6f63_6842_u64;
@@ -248,16 +256,27 @@ pub(super) fn bootstrap_median_confidence_interval(samples: &[f64]) -> [f64; 2] 
     for _ in 0..RESAMPLES {
         let mut resample = Vec::with_capacity(samples.len());
         for _ in samples {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let index = usize::try_from(state % sample_count).unwrap();
-            resample.push(samples[index]);
+            resample.push(samples[next_sample_index(&mut state, sample_count)]);
         }
         medians.push(median(&mut resample));
     }
     medians.sort_by(f64::total_cmp);
     [medians[RESAMPLES / 40], medians[RESAMPLES * 39 / 40]]
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    #[test]
+    fn resample_indices_do_not_strictly_alternate_parity() {
+        let mut state = 0x4d35_6570_6f63_6842_u64;
+        let indices = (0..10)
+            .map(|_| super::next_sample_index(&mut state, 10))
+            .collect::<Vec<_>>();
+        assert!(
+            indices.windows(2).any(|pair| pair[0] % 2 == pair[1] % 2),
+            "resample indices strictly alternate parity: {indices:?}"
+        );
+    }
 }
 
 pub(super) fn private_benchmark_criterion_summary(

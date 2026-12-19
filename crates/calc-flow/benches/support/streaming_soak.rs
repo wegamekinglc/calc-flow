@@ -2722,6 +2722,7 @@ async fn prepare_private_manifest_publication_benchmark() -> PrivateManifestPubl
                 ended: false,
                 watermark_policy: SourceWatermarkManifestState::Disabled { idle: false },
                 session_ordered_max: None,
+                session_watermark: None,
                 history: None,
             },
         )]),

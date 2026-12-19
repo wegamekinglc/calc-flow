@@ -63,6 +63,14 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
+fn next_sample_index(state: &mut u64, sample_count: u64) -> usize {
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    let random = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    usize::try_from(random % sample_count).unwrap()
+}
+
 fn bootstrap_median_interval(samples: &[f64]) -> [f64; 2] {
     const RESAMPLES: usize = 8_192;
     let mut state = 0x4231_4331_4232_4332_u64;
@@ -71,11 +79,7 @@ fn bootstrap_median_interval(samples: &[f64]) -> [f64; 2] {
     for _ in 0..RESAMPLES {
         let mut resample = Vec::with_capacity(samples.len());
         for _ in samples {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let index = usize::try_from(state % sample_count).unwrap();
-            resample.push(samples[index]);
+            resample.push(samples[next_sample_index(&mut state, sample_count)]);
         }
         medians.push(median(&mut resample));
     }
@@ -231,7 +235,21 @@ fn main() {
 mod tests {
     use std::path::Path;
 
-    use super::validate_executable_identity;
+    use super::{next_sample_index, validate_executable_identity};
+
+    #[test]
+    fn resample_indices_do_not_strictly_alternate_parity() {
+        let mut state = 0x4231_4331_4232_4332_u64;
+        let indices = (0..30)
+            .map(|_| next_sample_index(&mut state, 30))
+            .collect::<Vec<_>>();
+        assert!(
+            indices
+                .windows(2)
+                .any(|pair| pair[0] % 2 == pair[1] % 2),
+            "resample indices strictly alternate parity: {indices:?}"
+        );
+    }
 
     #[test]
     fn executable_identity_rejects_a_non_file_path() {

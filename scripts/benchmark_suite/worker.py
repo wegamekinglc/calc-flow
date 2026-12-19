@@ -50,7 +50,8 @@ def process_peak_rss_bytes() -> int:
     except ImportError:
         import psutil
 
-        return psutil.Process().memory_info().rss
+        memory = psutil.Process().memory_info()
+        return getattr(memory, "peak_wset", memory.rss)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak if sys.platform == "darwin" else peak * 1024
 

@@ -167,6 +167,38 @@ class TestConnectorCapabilities:
         (fallback,) = connector_capabilities([{**native, "options_schema": None}])
         assert fallback.options_schema == {}
 
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "options_schema",
+            "finite_read_options_schema",
+            "finite_write_options_schema",
+            "stream_read_options_schema",
+            "stream_write_options_schema",
+        ],
+    )
+    def test_option_schemas_are_recursively_frozen_snapshots(self, field) -> None:
+        nested = {"type": "integer"}
+        schema = {"type": "object", "properties": {"x": nested}}
+        native = {
+            "provider": "p",
+            "name": "n",
+            "version": "1",
+            "kind": "source",
+            "capabilities": {},
+            "formats": (),
+            field: schema,
+        }
+        (parsed,) = connector_capabilities([native])
+        nested["type"] = "string"
+
+        snapshot = getattr(parsed, field)
+        assert snapshot["properties"]["x"]["type"] == "integer"
+        with pytest.raises(TypeError):
+            snapshot["properties"]["x"] = {}
+        with pytest.raises(TypeError):
+            snapshot["properties"]["x"]["type"] = "number"
+
 
 class TestProjectV3Surface:
     def test_v3_types_are_re_exported(self) -> None:

@@ -5,6 +5,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import field as dataclass_field
 from dataclasses import fields, replace
+from types import MappingProxyType
 from typing import Any, Literal
 
 from calc_flow._compat import TypeAliasType, dataclass
@@ -1310,11 +1311,36 @@ class ConnectorCapability:
                 "connector capability formats must be a tuple of strings; "
                 f"found {type(self.formats).__name__}"
             )
-        if not isinstance(self.options_schema, Mapping):
-            raise TypeError(
-                "connector capability options_schema must be a Mapping; "
-                f"found {type(self.options_schema).__name__}"
-            )
+        for field_name in (
+            "options_schema",
+            "finite_read_options_schema",
+            "finite_write_options_schema",
+            "stream_read_options_schema",
+            "stream_write_options_schema",
+        ):
+            schema = getattr(self, field_name)
+            if not isinstance(schema, Mapping):
+                raise TypeError(
+                    f"connector capability {field_name} must be a Mapping; "
+                    f"found {type(schema).__name__}"
+                )
+            object.__setattr__(self, field_name, _frozen_options_schema(schema))
+
+
+def _freeze_option_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: _freeze_option_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_option_value(item) for item in value)
+    return value
+
+
+def _frozen_options_schema(value: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(
+        {key: _freeze_option_value(item) for key, item in value.items()}
+    )
 
 
 def _parse_options_schema(raw: object) -> dict[str, object]:

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import builtins
 import hashlib
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -462,3 +465,39 @@ def test_invalid_array_record_fails_before_metadata_is_attached(
 
     assert benchmark.extra_info is original
     assert benchmark.extra_info == {"retained": True}
+
+
+def test_datafusion_join_oracle_rejects_corrupt_values_with_optimized_python() -> None:
+    root = Path(__file__).resolve().parents[1]
+    code = """
+import pyarrow as pa
+from benchmarks.datafusion_oracles import validate_join
+
+fact = pa.table({
+    "id": pa.array([1], type=pa.int64()),
+    "group_id": pa.array([1], type=pa.int64()),
+    "amount": pa.array([2], type=pa.int64()),
+})
+dimension = pa.table({
+    "group_id": pa.array([1], type=pa.int64()),
+    "multiplier": pa.array([3], type=pa.int64()),
+})
+corrupt = pa.table({
+    "id": pa.array([1], type=pa.int64()),
+    "adjusted": pa.array([7], type=pa.int64()),
+})
+try:
+    validate_join(corrupt, fact, dimension)
+except AssertionError:
+    pass
+else:
+    raise SystemExit("corrupt adjusted values passed under python -O")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-O", "-c", code],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr

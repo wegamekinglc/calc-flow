@@ -3,10 +3,14 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-from scripts.benchmark_suite.worker import dispatch, environment
+from scripts.benchmark_suite.worker import (
+    dispatch,
+    environment,
+    process_peak_rss_bytes,
+)
 
 
 class BenchmarkEnvironmentTests(unittest.TestCase):
@@ -27,6 +31,16 @@ class BenchmarkEnvironmentTests(unittest.TestCase):
         self.assertEqual(identity["polars_threads"], 32)
         self.assertEqual(identity["packages"]["datafusion"], "datafusion")
         self.assertEqual(identity["packages"]["polars"], "polars")
+
+    def test_windows_fallback_reports_lifetime_peak_rss(self):
+        psutil = ModuleType("psutil")
+        psutil.Process = Mock()
+        psutil.Process.return_value.memory_info.return_value = SimpleNamespace(
+            rss=100,
+            peak_wset=200,
+        )
+        with patch.dict("sys.modules", {"resource": None, "psutil": psutil}):
+            self.assertEqual(process_peak_rss_bytes(), 200)
 
 
 class BenchmarkWorkerTests(unittest.TestCase):
