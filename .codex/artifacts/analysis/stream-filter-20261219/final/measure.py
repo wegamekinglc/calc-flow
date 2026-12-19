@@ -210,6 +210,55 @@ def check_messages(case, side):
     return counts
 
 
+def verify_lifecycle(case, label, result):
+    if label == "datafusion" and not result["sequence"].equals(
+        case.expected["sequence"]
+    ):
+        # SQL without ORDER BY may return the partitions in any order.
+        checked = verify(result.sort_by("sequence"), case.expected)
+        checked.update(chunks=result["sequence"].num_chunks, reordered=True)
+    else:
+        checked = verify(result, case.expected)
+    if not case.validate(result)["passed"]:
+        raise ValueError("suite oracle failed")
+    return checked
+
+
+def lifecycle_sample(case, label, index, clock):
+    clock.clear()
+    clock["writes"] = 0
+    before = snapshot()
+    Path("/proc/self/clear_refs").write_text("5")
+    start = time.perf_counter_ns()
+    if label == "stream":
+        result, seconds = case._stream()
+    else:
+        result = case.calculate()
+    end = time.perf_counter_ns()
+    output = snapshot()
+    checked = verify_lifecycle(case, label, result)
+    del result
+    if label == "stream":
+        if clock["writes"] != 10 or not start < clock["ready"] < clock["first"] < end:
+            raise ValueError(clock)
+        checked.update(
+            start_ms=(clock["ready"] - start) / 1e6,
+            first_ms=(clock["first"] - start) / 1e6,
+            ready_first_ms=(clock["first"] - clock["ready"]) / 1e6,
+            call_ms=(end - start) / 1e6,
+        )
+    else:
+        seconds = (end - start) / 1e9
+    emit(
+        index=index,
+        seconds=seconds,
+        before=before,
+        output=output,
+        released=snapshot(),
+        **checked,
+    )
+
+
 def lifecycle(label, side, root, info):
     backend = "calc-flow-stream" if label == "stream" else label
     config = dict(backend=backend, scenario="filter", rows=10_000_000)
@@ -254,50 +303,7 @@ def lifecycle(label, side, root, info):
             info["datafusion"] = datafusion.__version__
         emit(**info, input_bytes=case.data.table.nbytes, ready=snapshot())
         for line in sys.stdin:
-            clock.clear()
-            clock["writes"] = 0
-            before = snapshot()
-            Path("/proc/self/clear_refs").write_text("5")
-            start = time.perf_counter_ns()
-            if label == "stream":
-                result, seconds = case._stream()
-            else:
-                result = case.calculate()
-            end = time.perf_counter_ns()
-            output = snapshot()
-            if label == "datafusion" and not result["sequence"].equals(
-                case.expected["sequence"]
-            ):
-                # SQL without ORDER BY may return the partitions in any order.
-                checked = verify(result.sort_by("sequence"), case.expected)
-                checked.update(chunks=result["sequence"].num_chunks, reordered=True)
-            else:
-                checked = verify(result, case.expected)
-            if not case.validate(result)["passed"]:
-                raise ValueError("suite oracle failed")
-            del result
-            if label == "stream":
-                if (
-                    clock["writes"] != 10
-                    or not start < clock["ready"] < clock["first"] < end
-                ):
-                    raise ValueError(clock)
-                checked.update(
-                    start_ms=(clock["ready"] - start) / 1e6,
-                    first_ms=(clock["first"] - start) / 1e6,
-                    ready_first_ms=(clock["first"] - clock["ready"]) / 1e6,
-                    call_ms=(end - start) / 1e6,
-                )
-            else:
-                seconds = (end - start) / 1e9
-            emit(
-                index=int(line),
-                seconds=seconds,
-                before=before,
-                output=output,
-                released=snapshot(),
-                **checked,
-            )
+            lifecycle_sample(case, label, int(line), clock)
 
 
 def worker(label, side, expected):
