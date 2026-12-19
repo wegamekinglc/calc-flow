@@ -484,3 +484,61 @@ fn ordered_string_output_copies_full_pages_after_rollback() {
     keys.rollback(cut);
     assert_eq!(keys.columns(&groups).unwrap(), arrays);
 }
+
+#[test]
+fn repeated_string_keys_need_only_group_ids_for_routing() {
+    use datafusion::arrow::array::StringArray;
+    let runtime = runtime();
+    let mut keys = store(&runtime, vec![field(DataType::Utf8)]);
+    let strings = (0..MORSEL_ROWS)
+        .map(|i| (i % 31 != 0).then(|| format!("key-{:06}", i % 1200)))
+        .collect::<StringArray>();
+    let arrays = [Arc::new(strings) as ArrayRef];
+    let expected = keys.route(&arrays, &mut || Ok(())).unwrap();
+    let cost = allocation_counter::measure(|| {
+        let groups = keys.route(&arrays, &mut || Ok(())).unwrap();
+        assert_eq!(groups, expected);
+    });
+    eprintln!("Repeated string routing: {cost:?}");
+    assert!(
+        cost.bytes_max < (MORSEL_ROWS * size_of::<GroupId>() + 1024) as u64,
+        "{cost:?}"
+    );
+}
+
+#[test]
+fn single_string_hashes_match_filtered_routing_and_probes() {
+    use datafusion::arrow::array::{BooleanArray, LargeStringArray, StringArray};
+    let runtime = runtime();
+    let long = "界".repeat(24_000);
+    let values = vec![
+        Some(""),
+        None,
+        Some(long.as_str()),
+        Some("尾"),
+        Some(""),
+        None,
+    ];
+    for array in [
+        Arc::new(StringArray::from(values.clone())) as ArrayRef,
+        Arc::new(LargeStringArray::from(values)) as ArrayRef,
+    ] {
+        let fields = vec![field(array.data_type().clone())];
+        let mut fast = store(&runtime, fields.clone());
+        let mut selected = store(&runtime, fields);
+        let mask = BooleanArray::from(vec![true; array.len()]);
+        let input = &[array];
+        let expected = selected
+            .route_selected_with_limit(input, Some(&mask), 4, &mut || Ok(()))
+            .unwrap();
+        assert!(fast.route_with_limit(input, 3, &mut || Ok(())).is_err());
+        assert!(fast.is_empty());
+        assert_eq!(fast.route(input, &mut || Ok(())).unwrap(), expected);
+        assert_eq!(
+            fast.probe(input, &mut || Ok(())).unwrap(),
+            expected.iter().copied().map(Some).collect::<Vec<_>>()
+        );
+        assert_eq!(fast.canonical_bytes(), selected.canonical_bytes());
+        assert_eq!(fast.logical_bytes(), selected.logical_bytes());
+    }
+}

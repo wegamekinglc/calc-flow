@@ -114,3 +114,73 @@ impl StringKeys {
 fn checked_offset<O: OffsetSizeTrait>(bytes: usize) -> Result<O> {
     O::from_usize(bytes).ok_or_else(|| keyed_error("key output exceeds string offset range"))
 }
+
+impl super::KeyStore {
+    /// A single unfiltered string column needs no row-sized vector of partial hashes.
+    pub(super) fn route_string_column(
+        &mut self,
+        arrays: &[ArrayRef],
+        limit: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Option<Result<Vec<GroupId>>> {
+        use datafusion::arrow::{
+            array::{LargeStringArray, StringArray},
+            datatypes::DataType,
+        };
+        let [array] = arrays else {
+            return None;
+        };
+        match array.data_type() {
+            DataType::Utf8 => Some(self.route_text::<StringArray>(array, limit, check)),
+            DataType::LargeUtf8 => Some(self.route_text::<LargeStringArray>(array, limit, check)),
+            _ => None,
+        }
+    }
+
+    fn route_text<T: super::StringKeyArray + 'static>(
+        &mut self,
+        array: &ArrayRef,
+        limit: usize,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<GroupId>> {
+        #[cfg(test)]
+        super::HASH_CALLS.with(|count| count.set(count.get() + 1));
+        let input = super::typed_string::<T>(array)?;
+        let mut seed = super::StableHash::new();
+        seed.bytes(&[super::canonical_tag(input.data_type())?]);
+        let mut variable = super::VariableWork::new(check);
+        let mut groups = Vec::with_capacity(input.len());
+        for row in 0..input.len() {
+            let mut hash = seed;
+            super::hash_string(&mut hash, input, row, &mut variable)?;
+            let hash = hash.finish();
+            let group = match self.find_text(input, row, hash, &mut variable)? {
+                Some(group) => group,
+                None => self.birth(std::slice::from_ref(array), row, hash, limit, &mut variable)?,
+            };
+            groups.push(group);
+        }
+        Ok(groups)
+    }
+
+    fn find_text<T: super::StringKeyArray>(
+        &self,
+        input: &T,
+        row: usize,
+        hash: u64,
+        variable: &mut super::VariableWork<'_>,
+    ) -> Result<Option<GroupId>> {
+        let (super::KeyColumn::Utf8(keys) | super::KeyColumn::LargeUtf8(keys)) = &self.columns[0]
+        else {
+            unreachable!("compiled single string column")
+        };
+        for &group in self.index.iter_hash(hash) {
+            if self.hashes[group.index()] == hash
+                && super::string_equality(keys.get(group.index()), input, row, variable)?
+            {
+                return Ok(Some(group));
+            }
+        }
+        Ok(None)
+    }
+}

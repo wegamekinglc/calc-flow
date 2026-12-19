@@ -42,3 +42,15 @@ the same frozen baseline with the original probes, sample counts and gates.
 No pooling or extra samples. The earlier run took 3.58 seconds plus
 preflight. Limit this revision to 180 seconds including setup and cleanup
 within the original 240-second budget. Use a 160-second process timeout.
+
+## Single string routing
+
+Packed keys still allocated 49,152 temporary bytes for 4,096 repeated
+groups. The packed version had inconclusive timings and a 1.31% increase
+in update p95. Remove the separate array of partial hashes during single
+unfiltered string routing. Exercise both empty and pre-seeded stores
+with the same two workloads, hashes, counts and rule. Compare only with
+the original baseline. The previous two comparisons took 5.64 seconds
+of sampling plus preflight. Allow 120 seconds for this revision including
+setup and cleanup within the original 240 seconds. Set a 100 second
+process timeout. Keep all three result files distinct.

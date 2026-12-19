@@ -346,6 +346,12 @@ impl KeyStore {
         check()?;
         let rows = validate_arrays(&self.schema, arrays)?;
         let _credit = self.route_credit(rows, selection)?;
+        if !collide
+            && selection.is_none()
+            && let Some(result) = self.route_string_column(arrays, limit, check)
+        {
+            return result;
+        }
         let hashes = hash_rows(&self.schema, arrays, selection, check)?;
         self.route_rows(arrays, selection, limit, collide, hashes, check)
     }
@@ -1047,15 +1053,25 @@ fn hash_strings<T: StringKeyArray + 'static>(
         if selection.is_some_and(|selection| selection.is_null(row) || !selection.value(row)) {
             continue;
         }
-        hash.bytes(&[u8::from(values.is_null(row))]);
-        if values.is_valid(row) {
-            let bytes = values.key_value(row).as_bytes();
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let count = variable.chunk(bytes.len() - offset)?;
-                hash.bytes(&bytes[offset..offset + count]);
-                offset += count;
-            }
+        hash_string(hash, values, row, variable)?;
+    }
+    Ok(())
+}
+
+fn hash_string<T: StringKeyArray>(
+    hash: &mut StableHash,
+    values: &T,
+    row: usize,
+    variable: &mut VariableWork<'_>,
+) -> Result<()> {
+    hash.bytes(&[u8::from(values.is_null(row))]);
+    if values.is_valid(row) {
+        let bytes = values.key_value(row).as_bytes();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let count = variable.chunk(bytes.len() - offset)?;
+            hash.bytes(&bytes[offset..offset + count]);
+            offset += count;
         }
     }
     Ok(())

@@ -872,6 +872,8 @@ string gets a dedicated page. A complete null-free snapshot in group order
 copies these pages directly into the Arrow payload. Other selections size
 their output from the requested groups, including repeated keys. Empty and
 null keys both contribute zero text bytes and keep distinct validity.
+For a single unfiltered string key, routing consumes each row hash as it
+is computed. Group IDs remain available to the aggregate update.
 
 The general compact aggregate stores `Int64` state and result columns as
 nullable signed integers. Snapshot output and the managed checkpoint worker
