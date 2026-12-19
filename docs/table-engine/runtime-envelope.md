@@ -328,7 +328,10 @@ slot, including a zero-row/zero-byte data batch. Direct callers choose
 `R >= max(required_row_limit, required_simultaneous_messages)`. Zero-row data and control traffic are bounded by the envelope limit.
 
 Reservation is atomic with enqueue and is released exactly once on receive or
-queue teardown. A blocked send owns no reservation. An oversized data message
+queue teardown. Each queued message stores only its row and byte charges.
+Closing the receiver permits draining. Dropping it frees the queue storage
+even if the sender is still alive. A blocked send owns no reservation.
+An oversized data message
 fails before enqueue, a closed receiver wakes blocked senders, and each fan-out
 edge is charged independently even though immutable payload buffers are
 shared. The default `Block` path therefore propagates a slow consumer through

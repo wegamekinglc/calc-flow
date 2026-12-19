@@ -8,9 +8,17 @@ use super::{
 };
 use crate::{CalcFlowError, EdgeBudget, Result};
 
+struct QueuedMessage {
+    message: StreamMessage,
+    // Each entry is one envelope. Preserve its original charge even for
+    // external payloads whose reported size might change after enqueue.
+    rows: usize,
+    bytes: usize,
+}
+
 #[derive(Default)]
 struct ChannelState {
-    queue: VecDeque<(StreamMessage, EnvelopeCost)>,
+    queue: VecDeque<QueuedMessage>,
     charged: EnvelopeCost,
     receiver_closed: bool,
     sender_closed: bool,
@@ -47,17 +55,17 @@ impl ChannelState {
     }
 }
 
-fn fits(charged: &EnvelopeCost, cost: &EnvelopeCost, budget: &EdgeBudget) -> bool {
-    let Some(messages) = charged.messages().checked_add(cost.messages()) else {
-        return false;
-    };
-    let Some(rows) = charged.rows().checked_add(cost.rows()) else {
-        return false;
-    };
-    let Some(bytes) = charged.bytes().checked_add(cost.bytes()) else {
-        return false;
-    };
-    messages <= budget.max_rows && rows <= budget.max_rows && bytes <= budget.max_bytes
+fn admitted_charge(
+    charged: EnvelopeCost,
+    cost: EnvelopeCost,
+    budget: EdgeBudget,
+) -> Option<EnvelopeCost> {
+    debug_assert_eq!(cost.messages(), 1);
+    let messages = charged.messages().checked_add(cost.messages())?;
+    let rows = charged.rows().checked_add(cost.rows())?;
+    let bytes = charged.bytes().checked_add(cost.bytes())?;
+    (messages <= budget.max_rows && rows <= budget.max_rows && bytes <= budget.max_bytes)
+        .then_some(EnvelopeCost::new(messages, rows, bytes))
 }
 
 impl EdgeQueueCore {
@@ -77,6 +85,7 @@ impl EdgeQueueCore {
         state: &mut ChannelState,
         message: &StreamMessage,
         cost: EnvelopeCost,
+        next: EnvelopeCost,
         blocked_since: Option<tokio::time::Instant>,
         metrics_blocked_since: Option<&MetricsTimer>,
     ) -> Result<()> {
@@ -91,19 +100,13 @@ impl EdgeQueueCore {
         let metrics_blocked_elapsed = metrics_blocked_since
             .map(|timer| timer.elapsed(&self.edge, "blocked_duration"))
             .transpose()?;
-        self.metrics.record_enqueue(
-            EdgeTraffic::of_message(message, cost)?,
-            metrics_blocked_elapsed,
-        )?;
-        state.charged = state.charged.checked_add(&cost).map_err(|error| {
-            // The caller holds the lock after `fits` rejected every overflow.
-            CalcFlowError::Internal {
-                message: format!(
-                    "edge {:?} charge overflowed after a successful capacity check: {error}",
-                    self.edge
-                ),
-            }
-        })?;
+        if self.metrics.is_recording() {
+            self.metrics.record_enqueue(
+                EdgeTraffic::of_message(message, cost)?,
+                metrics_blocked_elapsed,
+            )?;
+        }
+        state.charged = next;
         state.high_water = state.high_water.max_components(&state.charged);
         state.blocked_duration = blocked_duration;
         Ok(())
@@ -180,33 +183,38 @@ impl EdgeQueueCore {
                 edge: self.edge.clone(),
             });
         }
-        if !fits(&state.charged, &cost, &self.budget) {
+        let Some(next) = admitted_charge(state.charged, cost, self.budget) else {
             self.begin_wait(&mut state, blocked_since, metrics_blocked_since)?;
             return Ok(false);
-        }
+        };
         self.prepare_enqueue(
             &mut state,
             message.as_ref().expect("pending send owns its message"),
             cost,
+            next,
             *blocked_since,
             metrics_blocked_since.as_ref(),
         )?;
-        state.queue.push_back((
-            message
+        state.queue.push_back(QueuedMessage {
+            message: message
                 .take()
                 .expect("accepted send transfers its message once"),
-            cost,
-        ));
+            rows: cost.rows(),
+            bytes: cost.bytes(),
+        });
         Ok(true)
     }
 
     pub(super) fn try_dequeue(&self) -> Result<Dequeue> {
         let mut state = self.state.lock();
-        if let Some((message, cost)) = state.queue.front() {
-            self.metrics
-                .record_dequeue(EdgeTraffic::of_message(message, *cost)?)?;
-            let charged = state.charged.checked_sub(cost)?;
-            let (message, _) = state
+        if let Some(entry) = state.queue.front() {
+            let cost = EnvelopeCost::new(1, entry.rows, entry.bytes);
+            if self.metrics.is_recording() {
+                self.metrics
+                    .record_dequeue(EdgeTraffic::of_message(&entry.message, cost)?)?;
+            }
+            let charged = state.charged.checked_sub(&cost)?;
+            let QueuedMessage { message, .. } = state
                 .queue
                 .pop_front()
                 .expect("locked queue still owns its front");
@@ -237,11 +245,59 @@ impl EdgeQueueCore {
         let mut state = self.state.lock();
         state.receiver_closed = true;
         self.metrics.record_drop(state.charged);
-        state.queue.clear();
+        let backlog = std::mem::take(&mut state.queue);
         state.charged = EnvelopeCost::ZERO;
+        drop(state);
+        // The sender can outlive the receiver. Free both the slots and their
+        // payloads without holding the queue lock during external drops.
+        drop(backlog);
     }
 
     pub(super) fn close_sender(&self) {
         self.state.lock().sender_closed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backlog() -> EdgeQueueCore {
+        let queue = EdgeQueueCore::new(
+            "backlog".into(),
+            EdgeBudget::new(4096, 4096).unwrap(),
+            &MetricsRecorder::default(),
+        )
+        .unwrap();
+        for _ in 0..4096 {
+            let mut message = Some(StreamMessage::idle());
+            let cost = queue.message_cost(message.as_ref().unwrap()).unwrap();
+            assert!(
+                queue
+                    .try_enqueue(&mut message, cost, &mut None, &mut None)
+                    .unwrap()
+            );
+        }
+        queue
+    }
+
+    #[test]
+    fn backlog_stores_only_variable_charge_components() {
+        let queue = backlog();
+        let state = queue.state.lock();
+        let entry = state.queue.front().unwrap();
+        assert!(size_of_val(entry) <= size_of::<StreamMessage>() + 2 * size_of::<usize>());
+    }
+
+    #[test]
+    fn dropping_receiver_frees_backlog_storage_with_sender_alive() {
+        let queue = backlog();
+        queue.close_receiver();
+        assert_eq!(queue.metrics().queue_depth, 4096);
+        assert!(matches!(queue.try_dequeue().unwrap(), Dequeue::Message(_)));
+        queue.drop_receiver();
+        assert_eq!(queue.state.lock().queue.capacity(), 0);
+        assert_eq!(queue.metrics().queue_depth, 0);
+        assert_eq!(queue.metrics().high_water_depth, 4096);
     }
 }
