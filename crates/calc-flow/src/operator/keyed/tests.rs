@@ -457,6 +457,8 @@ fn short_string_births_allocate_once_per_identity_and_rollback() {
     // One canonical allocation per group plus amortized column and index growth.
     eprintln!("4096 string key births: {cost:?}");
     assert!(cost.count_total < 4096 + 256, "{cost:?}");
+    assert!(cost.bytes_current < 540 << 10, "{cost:?}");
+    assert!(cost.bytes_total < 1152 << 10, "{cost:?}");
 }
 
 #[test]

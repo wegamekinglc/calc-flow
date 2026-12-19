@@ -54,3 +54,18 @@ the original baseline. The previous two comparisons took 5.64 seconds
 of sampling plus preflight. Allow 120 seconds for this revision including
 setup and cleanup within the original 240 seconds. Set a 100 second
 process timeout. Keep all three result files distinct.
+
+## Page capacity and rollback
+
+The single-pass routing revision left spare page capacity unbounded by
+the key charge. Appending one byte to 65,535 bytes could double capacity.
+The focused key birth test also retained 581,356 bytes, above the boxed
+version's 552,436 bytes. Check the capacity of a nearly full page and
+rollback to a short prefix. Replace per-key lengths with offsets and
+bound the spare capacity of the open page.
+
+The first three versions took 7.20 seconds of sampling plus preflight.
+Keep them separate. Compare the corrected storage once using the same
+two workloads, frozen baseline, pair counts and hold rule. Allow 90 seconds
+including setup and cleanup within the original 240 seconds. Use a
+75-second process timeout. No added samples or timing retries.

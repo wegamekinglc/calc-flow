@@ -17,13 +17,6 @@ struct Span {
     page: u32,
     start: u16,
     valid: bool,
-    len: usize,
-}
-
-impl Span {
-    fn end(&self) -> usize {
-        usize::from(self.start) + self.len
-    }
 }
 
 impl StringKeys {
@@ -32,6 +25,9 @@ impl StringKeys {
         if self.pages.last().is_none_or(|page| {
             page.len() >= VARIABLE_STEP_BYTES || text.len() > VARIABLE_STEP_BYTES - page.len()
         }) {
+            if let Some(closed) = self.pages.last_mut() {
+                closed.shrink_to_fit();
+            }
             self.pages.push(String::new());
         }
         let page = u32::try_from(self.pages.len() - 1)
@@ -39,30 +35,50 @@ impl StringKeys {
         let payload = &mut self.pages[page as usize];
         let start = u16::try_from(payload.len())
             .map_err(|_| keyed_error("string key page offset overflowed"))?;
-        payload.push_str(text);
+        append_text(payload, text, self.spans.len());
         self.spans.push(Span {
             page,
             start,
             valid: value.is_some(),
-            len: text.len(),
         });
         Ok(())
     }
 
     pub(super) fn truncate(&mut self, groups: usize) {
+        if groups >= self.spans.len() {
+            return;
+        }
+        let end = groups.checked_sub(1).map(|last| self.end(last));
         self.spans.truncate(groups);
-        if let Some(last) = self.spans.last() {
+        if let (Some(last), Some(end)) = (self.spans.last(), end) {
             self.pages.truncate(last.page as usize + 1);
-            self.pages[last.page as usize].truncate(last.end());
+            let payload = &mut self.pages[last.page as usize];
+            payload.truncate(end);
+            payload.shrink_to_fit();
         } else {
             self.pages.clear();
         }
+        self.pages.shrink_to_fit();
+        self.spans.shrink_to_fit();
+    }
+
+    // Adjacent keys share a boundary, including null and empty strings.
+    fn end(&self, index: usize) -> usize {
+        let page = self.spans[index].page;
+        match self.spans.get(index + 1) {
+            Some(next) if next.page == page => usize::from(next.start),
+            _ => self.pages[page as usize].len(),
+        }
+    }
+
+    fn len_at(&self, index: usize) -> usize {
+        self.end(index) - usize::from(self.spans[index].start)
     }
 
     pub(super) fn get(&self, index: usize) -> Option<&str> {
         let span = &self.spans[index];
         span.valid
-            .then(|| &self.pages[span.page as usize][usize::from(span.start)..span.end()])
+            .then(|| &self.pages[span.page as usize][usize::from(span.start)..self.end(index)])
     }
 
     pub(super) fn array<O: OffsetSizeTrait>(&self, groups: &[GroupId]) -> Result<ArrayRef> {
@@ -77,7 +93,7 @@ impl StringKeys {
         }
         let bytes = groups.iter().try_fold(0_usize, |total, group| {
             total
-                .checked_add(self.spans[group.index()].len)
+                .checked_add(self.len_at(group.index()))
                 .ok_or_else(|| keyed_error("key output byte count overflowed"))
         })?;
         checked_offset::<O>(bytes)?;
@@ -91,9 +107,9 @@ impl StringKeys {
         let mut offsets = Vec::with_capacity(self.spans.len() + 1);
         offsets.push(O::default());
         let mut total = 0_usize;
-        for span in &self.spans {
+        for i in 0..self.spans.len() {
             total = total
-                .checked_add(span.len)
+                .checked_add(self.len_at(i))
                 .ok_or_else(|| keyed_error("key output byte count overflowed"))?;
             offsets.push(checked_offset::<O>(total)?);
         }
@@ -109,6 +125,23 @@ impl StringKeys {
         .map_err(|error| keyed_error(error.to_string()))?;
         Ok(Arc::new(array))
     }
+}
+
+fn append_text(page: &mut String, text: &str, groups: usize) {
+    let required = page.len() + text.len();
+    if required > page.capacity() {
+        // Only the open page has spare capacity. Up to half the
+        // per-key overhead pays for growth, the rest for offsets.
+        let spare = groups.saturating_mul(size_of::<Arc<str>>());
+        let target = page
+            .capacity()
+            .saturating_mul(2)
+            .min(required.saturating_add(spare))
+            .min(VARIABLE_STEP_BYTES)
+            .max(required);
+        page.reserve_exact(target - page.len());
+    }
+    page.push_str(text);
 }
 
 fn checked_offset<O: OffsetSizeTrait>(bytes: usize) -> Result<O> {
@@ -182,5 +215,35 @@ impl super::KeyStore {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_page_capacity_stays_within_the_key_charge() {
+        let mut keys = StringKeys::default();
+        let large = "x".repeat(VARIABLE_STEP_BYTES - 1);
+        keys.push(Some(&large)).unwrap();
+        keys.push(Some("y")).unwrap();
+        let allocated: usize = keys.pages.iter().map(String::capacity).sum();
+        assert!(
+            allocated <= VARIABLE_STEP_BYTES + 2 * size_of::<Arc<str>>(),
+            "{allocated}"
+        );
+        assert_eq!(keys.get(0), Some(large.as_str()));
+        assert_eq!(keys.get(1), Some("y"));
+    }
+
+    #[test]
+    fn string_page_rollback_releases_capacity_beyond_the_prefix() {
+        let mut keys = StringKeys::default();
+        keys.push(Some("a")).unwrap();
+        keys.push(Some(&"b".repeat(32 << 10))).unwrap();
+        keys.truncate(1);
+        assert_eq!(keys.get(0), Some("a"));
+        assert!(keys.pages[0].capacity() <= 1 + 2 * size_of::<Arc<str>>());
     }
 }
