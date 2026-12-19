@@ -1,0 +1,10 @@
+55.0.0 SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0
+ProjectionExec: expr=[sequence@0 as sequence, price@1 as value]
+  FilterExec: CAST(sequence@0 AS Decimal128(20, 0)) % 4 = 0
+    DataSourceExec: partitions=1, partition_sizes=[1]
+
+2.2.0
+SELECT [col("sequence"), col("price").alias("value")]
+  FILTER (col("sequence") % 4) == 0
+  FROM
+    DF ["event_time", "sequence", "symbol", "price"]; PROJECT["sequence", "price"] 2/4 COLUMNS
