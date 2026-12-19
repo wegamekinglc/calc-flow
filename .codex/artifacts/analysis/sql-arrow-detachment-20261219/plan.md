@@ -61,3 +61,27 @@ once using the same projected slice workload, counts, frozen baseline and
 hold rule. Preserve the earlier evidence separately. Use a 100-second
 process timeout and allow 120 seconds including setup and cleanup within
 the original 240 seconds. No added samples or timing retries.
+
+## Overlapping primitive values
+
+Detached views may overlap one another even after dropping their original
+parent. Test storing the union of overlapping primitive value ranges once.
+Every record must retain its own row count, validity bits and IPC bytes.
+Preserve checks on the reservation and actual backing. Non-overlapping
+arrays and other layouts keep their existing path.
+
+The new attempt uses one committed candidate descended from
+`828368beceefee5734ace63001f8a6a25daa4938`. Use only the corrected
+projection workload with 128 overlapping views. Verify the numerical
+output, schema, number of fragments and checkpoint digest as before.
+
+For this follow-up, use the original probe and frozen comparison at
+`cfa03b702361ac62a17a34d3cff35f26518b75fa`, with the same locked
+release profile. Estimate 3–10 minutes to build the candidate separately.
+Reuse the verified baseline. Allow 180 seconds total for this PR including
+preflight, warmup, startup, correctness checks and cleanup. Set a 150-second
+process timeout. On CPU 20 use two rounds in opposite starting orders, one
+warmup pair and ten alternating pairs per round, four calls per observation.
+Sample allocation and RSS separately from uninstrumented timing. Keep all
+samples. Hold on a paired regression, an inconclusive verdict, slower
+pooled p50 or p95 or lower throughput. Do not add samples or pool revisions.

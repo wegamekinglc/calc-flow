@@ -1861,12 +1861,12 @@ fn sql_array_bytes(
 
 fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<Batch> {
     let table = batch.table_payload()?;
-    let records = match detach::primitive_records(table, bound)? {
-        Some(records) => records,
-        None => detach_ipc_records(batch, bound)?,
+    let (records, shared) = match detach::primitive_records(table, bound)? {
+        Some(copy) => copy,
+        None => (detach_ipc_records(batch, bound)?, 0),
     };
     let detached = Batch::table(records, batch.metadata().clone())?;
-    validate_detached_bytes(&detached, bound)?;
+    validate_detached_bytes(&detached, bound, shared)?;
     Ok(detached)
 }
 
@@ -1881,13 +1881,20 @@ fn detach_ipc_records(batch: &Batch, bound: usize) -> Result<Vec<RecordBatch>> {
     Ok(decoded.table_payload()?.batches().to_vec())
 }
 
-fn validate_detached_bytes(detached: &Batch, bound: usize) -> Result<()> {
+fn validate_detached_bytes(detached: &Batch, bound: usize, shared: usize) -> Result<()> {
+    // Arrow includes the entire allocation in each slice. The single-column
+    // overlap path has one known shared value buffer and one owner per view.
     let actual = sql_array_bytes(
         detached.table_payload()?.batches(),
-        |array| Ok(array.get_array_memory_size()),
+        |array| {
+            array
+                .get_array_memory_size()
+                .checked_sub(shared)
+                .ok_or_else(|| sql_state_error("SQL shared values exceed the array charge"))
+        },
         "SQL detached allocation charge overflowed",
     )?;
-    if actual > bound / 2 {
+    if shared > bound / 2 || actual > bound / 2 - shared {
         return Err(sql_state_error(
             "SQL detached arrays exceeded their prepaid bound",
         ));

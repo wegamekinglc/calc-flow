@@ -923,6 +923,12 @@ including zero-row batches. Mixed layouts with non-primitive fields still
 use IPC. Both paths reserve workspace before copying, and checkpoints keep
 the same IPC format.
 
+When a single primitive column contains overlapping slices from one
+allocation, the detached batches can share a new value buffer. The visible
+ranges must form a continuous prefix from the first slice as batches arrive,
+and their union must fit in half the total row count. Each batch keeps its
+own validity bits. The original parent is released by the detached data.
+
 Other SQL remains batch-local. In default mode, `ORDER BY` and `LIMIT` apply to
 each snapshot; SQL window functions alone remain batch-local. Downstream stages
 receive each snapshot as new rows. Batch SQL accepts multiple aliases.
