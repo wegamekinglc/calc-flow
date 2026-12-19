@@ -1092,7 +1092,9 @@ a smaller output buffer for large primitive columns. It estimates the
 file size from visible rows, column widths and metadata. Small files,
 variable-width schemas and estimates that cross the usual capacity boundary
 keep incremental growth. The runtime charges capacity before allocation
-and retains the charge with the segment. The file format is unchanged.
+and retains the charge with the segment. For schema digests the writer
+streams the file bytes directly into SHA-256. The file format and
+checkpoint identity are unchanged.
 
 Compatible layout-3 compact and layout-4 retained checkpoints remain supported.
 A nonempty retained checkpoint resumes retained execution even if its query

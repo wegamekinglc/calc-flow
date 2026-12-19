@@ -102,13 +102,16 @@ fn reserve_descriptor(
 
 pub(super) fn encode_schema(schema: &SchemaRef) -> Result<StateSegment> {
     let mut bytes = Vec::new();
-    let mut writer = FileWriter::try_new(&mut bytes, schema)
+    write_schema(schema, &mut bytes)?;
+    Ok(StateSegment::new(bytes))
+}
+
+fn write_schema(schema: &SchemaRef, output: impl std::io::Write) -> Result<()> {
+    let mut writer = FileWriter::try_new(output, schema)
         .map_err(|error| sql_state_error(&format!("logical schema IPC failed: {error}")))?;
     writer
         .finish()
-        .map_err(|error| sql_state_error(&error.to_string()))?;
-    drop(writer);
-    Ok(StateSegment::new(bytes))
+        .map_err(|error| sql_state_error(&error.to_string()))
 }
 
 pub(super) fn decode_schema(segment: &StateSegment) -> Result<SchemaRef> {
@@ -124,7 +127,9 @@ pub(super) fn decode_schema(segment: &StateSegment) -> Result<SchemaRef> {
 }
 
 pub(super) fn schema_digest(schema: &SchemaRef) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(encode_schema(schema)?.bytes())))
+    let mut digest = Sha256::new();
+    write_schema(schema, &mut digest)?;
+    Ok(hex::encode(digest.finalize()))
 }
 
 pub(super) fn plan_dependencies_fit(plan: &LogicalPlan, columns: &RetainedColumns) -> Result<bool> {
@@ -338,5 +343,33 @@ fn normalized(identifier: &Ident) -> String {
         identifier.value.clone()
     } else {
         identifier.value.to_ascii_lowercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+    #[test]
+    fn schema_digest_matches_ipc_without_allocating_the_file() {
+        let fields = (0..64)
+            .map(|index| Field::new(format!("value_{index}"), DataType::Int64, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let mut segment = None;
+        let file = allocation_counter::measure(|| {
+            segment = Some(super::encode_schema(&schema).unwrap());
+        });
+        let segment = segment.unwrap();
+        let digest = allocation_counter::measure(|| {
+            assert_eq!(super::schema_digest(&schema).unwrap(), segment.sha256());
+        });
+        let bytes = u64::try_from(segment.bytes().len()).unwrap();
+        assert!(
+            digest.bytes_total + bytes <= file.bytes_total,
+            "{digest:?} vs {file:?}"
+        );
     }
 }

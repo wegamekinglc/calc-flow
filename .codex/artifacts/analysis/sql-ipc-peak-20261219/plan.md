@@ -38,3 +38,29 @@ bash "$probe/build.sh" base 65d8d09cd93aea0347e9ebcf1b567fe8f4f2d4f5
 bash "$probe/build.sh" candidate HEAD
 PYTHONPATH=. timeout -k 5s 510s python "$d/measure.py" >target/ipc.jsonl
 ```
+
+## Revised checkpoint identity construction
+
+The first comparison at `7d264b89` took 151.85 seconds. Full p50/p95
+fell, but delta p95 rose from 0.415 to 0.429 ms with an inconclusive
+paired verdict. Hold that revision. Preserve the original samples and
+candidate separately. The initial timing processes also reported 6.07 to
+6.65 MiB higher high-water RSS. Compare end-of-run anonymous and other
+resident pages separately. Neither measurement isolates capture RSS.
+
+The revised implementation streams schema-only IPC into the digest,
+reuses the two schema digests shared by the identity and its native
+descriptor, and moves prepared JSON values into that descriptor. These
+changes directly affect both full and delta checkpoint construction.
+Compare the revised commit on the same branch against the same frozen
+baseline binaries. Keep both cases, oracle, CPU, sample counts, ordering,
+verdict and hold criteria unchanged. Limit this comparison to 350 seconds
+including preflight and cleanup within the original 540 seconds. No
+further comparisons. Estimate 3 to 10 minutes for the new release build.
+
+```bash
+mv target/candidate target/candidate-first
+mv target/ipc.jsonl target/ipc-first.jsonl
+bash "$probe/build.sh" candidate HEAD
+PYTHONPATH=. timeout -k 5s 320s python "$d/measure.py" >target/ipc.jsonl
+```

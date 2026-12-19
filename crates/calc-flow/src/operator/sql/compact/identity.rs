@@ -70,17 +70,22 @@ fn identity_value(
     ordinals: Vec<usize>,
     descriptor: &NativeStateDescriptor,
 ) -> Result<CompactIdentity> {
+    let logical_schema_sha256 = retention::schema_digest(logical)?;
+    let physical_schema_sha256 = retention::schema_digest(physical)?;
+    let state_schema_sha256 = retention::schema_digest(&descriptor.wire_schema)?;
+    let output_schema_sha256 = retention::schema_digest(&descriptor.output_schema)?;
+    let native_descriptor = native_json(descriptor, &state_schema_sha256, &output_schema_sha256)?;
     Ok(CompactIdentity {
         query_sha256: operator.query_digest(),
         aggregate_output: operator.aggregate_output,
         input_alias: operator.aliases[0].clone(),
         runtime_config: runtime.compact_runtime_config(),
-        logical_schema_sha256: retention::schema_digest(logical)?,
-        physical_schema_sha256: retention::schema_digest(physical)?,
+        logical_schema_sha256,
+        physical_schema_sha256,
         retained_ordinals: ordinals,
-        state_schema_sha256: retention::schema_digest(&descriptor.wire_schema)?,
-        output_schema_sha256: retention::schema_digest(&descriptor.output_schema)?,
-        native_descriptor: native_json(descriptor)?,
+        state_schema_sha256,
+        output_schema_sha256,
+        native_descriptor,
     })
 }
 
@@ -214,25 +219,12 @@ fn case_json(
     )
 }
 
-fn native_json(descriptor: &NativeStateDescriptor) -> Result<Value> {
-    let aggregates = descriptor
-        .aggregate_names
-        .iter()
-        .enumerate()
-        .map(|(slot, function)| aggregate_json(descriptor, slot, function))
-        .collect::<Result<Vec<_>>>()?;
-    let keys = fields_json(&descriptor.key_fields)?;
-    let key_inputs = descriptor
-        .key_inputs
+fn input_array(inputs: &[NativeAggregateInput]) -> Result<Value> {
+    inputs
         .iter()
         .map(input_json)
-        .collect::<Result<Vec<_>>>()?;
-    let input_checks = descriptor
-        .input_checks
-        .iter()
-        .map(input_json)
-        .collect::<Result<Vec<_>>>()?;
-    native_output_json(descriptor, &aggregates, &keys, &key_inputs, &input_checks)
+        .collect::<Result<Vec<_>>>()
+        .map(Value::Array)
 }
 
 fn aggregate_json(
@@ -240,49 +232,68 @@ fn aggregate_json(
     slot: usize,
     function: &str,
 ) -> Result<Value> {
-    let inputs = descriptor.aggregate_inputs[slot]
-        .iter()
+    let mut value = json!({"function":function});
+    value["inputs"] = input_array(&descriptor.aggregate_inputs[slot])?;
+    value["filter"] = descriptor.aggregate_filters[slot]
+        .as_ref()
         .map(input_json)
-        .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"function":function, "inputs":inputs,
-        "filter":descriptor.aggregate_filters[slot].as_ref().map(input_json).transpose()?,
-        "all_rows":descriptor.count_all_rows[slot],
-        "state_fields":fields_json(&descriptor.state_fields[slot])?,
-        "result_field":fields_json(std::slice::from_ref(&descriptor.result_fields[slot]))?}))
+        .transpose()?
+        .unwrap_or_default();
+    value["all_rows"] = Value::Bool(descriptor.count_all_rows[slot]);
+    value["state_fields"] = fields_json(&descriptor.state_fields[slot])?;
+    value["result_field"] = fields_json(std::slice::from_ref(&descriptor.result_fields[slot]))?;
+    Ok(value)
 }
 
-fn native_output_json(
+fn native_json(
     descriptor: &NativeStateDescriptor,
-    aggregates: &[Value],
-    keys: &Value,
-    key_inputs: &[Value],
-    input_checks: &[Value],
+    wire_digest: &str,
+    output_digest: &str,
 ) -> Result<Value> {
-    let mut value =
-        native_output_base_json(descriptor, aggregates, keys, key_inputs, input_checks)?;
+    let aggregates = descriptor
+        .aggregate_names
+        .iter()
+        .enumerate()
+        .map(|(slot, function)| aggregate_json(descriptor, slot, function))
+        .collect::<Result<Vec<_>>>()?;
+    // Preserve checkpoint key order and move the assembled subtrees directly into place.
+    let mut value = json!({"policy":descriptor.policy});
+    value["keys"] = fields_json(&descriptor.key_fields)?;
+    value["key_inputs"] = input_array(&descriptor.key_inputs)?;
+    value["input_checks"] = input_array(&descriptor.input_checks)?;
+    value["aggregates"] = Value::Array(aggregates);
+    append_output(&mut value, descriptor, wire_digest, output_digest)?;
+    Ok(value)
+}
+
+fn append_output(
+    value: &mut Value,
+    descriptor: &NativeStateDescriptor,
+    wire_digest: &str,
+    output_digest: &str,
+) -> Result<()> {
+    value["projection"] = input_array(&descriptor.projection)?;
+    value["post_filter"] = descriptor
+        .post_filter
+        .as_ref()
+        .map(input_json)
+        .transpose()?
+        .unwrap_or_default();
+    value["post_order"] = descriptor
+        .post_order
+        .as_ref()
+        .map(|order| order_json(&order.keys, order.skip, order.fetch))
+        .transpose()?
+        .unwrap_or_default();
+    value["wire_schema_sha256"] = Value::from(wire_digest);
+    value["output_schema_sha256"] = Value::from(output_digest);
     if let Some(key_layout) = &descriptor.key_layout {
         value["key_layout"] = json!(key_layout);
     }
     if let Some(ordered) = &descriptor.ordered_last {
         value["ordered_last"] = ordered_last_json(ordered)?;
     }
-    Ok(value)
-}
-
-fn native_output_base_json(
-    descriptor: &NativeStateDescriptor,
-    aggregates: &[Value],
-    keys: &Value,
-    key_inputs: &[Value],
-    input_checks: &[Value],
-) -> Result<Value> {
-    Ok(json!({"policy":descriptor.policy, "keys":keys,
-        "key_inputs":key_inputs, "input_checks":input_checks, "aggregates":aggregates,
-        "projection":descriptor.projection.iter().map(input_json).collect::<Result<Vec<_>>>()?,
-        "post_filter":descriptor.post_filter.as_ref().map(input_json).transpose()?,
-        "post_order":descriptor.post_order.as_ref().map(|order| order_json(&order.keys, order.skip, order.fetch)).transpose()?,
-        "wire_schema_sha256":retention::schema_digest(&descriptor.wire_schema)?,
-        "output_schema_sha256":retention::schema_digest(&descriptor.output_schema)?}))
+    Ok(())
 }
 
 fn ordered_last_json(ordered: &OrderedLastDescriptor) -> Result<Value> {

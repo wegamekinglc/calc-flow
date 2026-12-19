@@ -11,7 +11,7 @@ changes = [
     ("nanos, peak, allocated, snapshot", "nanos, peak, allocated, live, snapshot"),
     ("peak=int(peak),", "peak=int(peak), live=int(live),"),
     ("observe(workers[arm], 4,", "observe(workers[arm], 24,"),
-    ("signal.alarm(210)", "signal.alarm(500)"),
+    ("signal.alarm(210)", "signal.alarm(310)"),
     ("Path(__file__).resolve().parent.parent", f"Path({str(root)!r})"),
 ]
 for before, after in changes:
