@@ -478,7 +478,7 @@ impl DataFusionRuntime {
                 BatchMetadata::new("schema", 0, BTreeMap::new())?,
             )?;
             // Schema-only planning keeps the existing single-partition shape.
-            registrations.register(alias, &input, Some(node_id), 1, false)?;
+            registrations.register(alias, &input, Some(node_id), 1)?;
         }
         physical_query_schema(context, &query, node_id).await
     }
@@ -505,7 +505,7 @@ impl DataFusionRuntime {
             .fetch_add(1, Ordering::Relaxed);
         let mut registrations = TableRegistrations::new(context);
         // Schema-only planning keeps the existing single-partition shape.
-        registrations.register(alias, &input, Some(node_id), 1, false)?;
+        registrations.register(alias, &input, Some(node_id), 1)?;
         let state = context.state();
         let raw = state
             .statement_to_plan(query.statement())
@@ -937,10 +937,15 @@ impl DataFusionRuntime {
 
     fn can_capture_template(
         &self,
+        projected_join: bool,
         snapshot: bool,
         tables: &BTreeMap<String, Batch>,
         plan: &dyn datafusion::physical_plan::ExecutionPlan,
     ) -> bool {
+        // A projected join scan no longer identifies the full registered table.
+        if projected_join {
+            return false;
+        }
         if snapshot {
             self.allow_snapshot_scan(tables) && direct_scan(plan)
         } else {
@@ -977,7 +982,7 @@ impl DataFusionRuntime {
         snapshot: bool,
     ) -> Result<PlannedQuery<'a>> {
         let (registrations, input_adapter_ns, table_register_ns) =
-            register_tables(context, tables, node_id, self.input_partitions)?;
+            register_tables(context, tables, node_id, self.input_partitions, query)?;
         let diagnostics = !self.stream_operator && self.config.collect_diagnostics;
         let logical_planning_start = Instant::now();
         let dataframe = plan_statement(context, query)
@@ -1017,7 +1022,12 @@ impl DataFusionRuntime {
         let rolling_audit = native_audit.unwrap_or_else(|| self.rolling_rewrite_audit.snapshot());
         let audit_ns = nanos(audit_start.elapsed());
         let physical_planning_ns = nanos(physical_planning_start.elapsed());
-        if self.can_capture_template(snapshot, tables, physical_plan.as_ref()) {
+        if self.can_capture_template(
+            registrations.projected_join,
+            snapshot,
+            tables,
+            physical_plan.as_ref(),
+        ) {
             self.templates.capture(&TemplateCandidate {
                 allow_stream_topk: self.stream_operator && self.selected_udfs.is_empty(),
                 query: query.text(),
@@ -1555,43 +1565,13 @@ pub(crate) fn split_record_batches(
     result
 }
 
-/// Share validated fragments until planning asks for a scan. The scan must
-/// preserve the original arrays, schema and projection for template rebinding.
-#[derive(Debug)]
-struct FragmentedInput(crate::TableBatch);
-
-#[async_trait::async_trait]
-impl datafusion::catalog::TableProvider for FragmentedInput {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(self.0.schema())
-    }
-
-    fn table_type(&self) -> datafusion::logical_expr::TableType {
-        datafusion::logical_expr::TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn datafusion::catalog::Session,
-        projection: Option<&[usize]>,
-        _filters: &[datafusion::logical_expr::Expr],
-        _limit: Option<usize>,
-    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        use datafusion::datasource::memory::{DataSourceExec, MemorySourceConfig};
-
-        let source = MemorySourceConfig::try_new(
-            &[self.0.batches().to_vec()],
-            self.schema(),
-            projection.map(<[usize]>::to_vec),
-        )?
-        .with_show_sizes(state.config_options().explain.show_sizes);
-        Ok(DataSourceExec::from_data_source(source))
-    }
-}
+#[path = "datafusion_fragments.rs"]
+mod fragments;
 
 struct TableRegistrations<'a> {
     context: &'a SessionContext,
     aliases: Vec<String>,
+    projected_join: bool,
 }
 
 struct TableRegistrationTiming {
@@ -1604,6 +1584,7 @@ impl<'a> TableRegistrations<'a> {
         Self {
             context,
             aliases: Vec::new(),
+            projected_join: false,
         }
     }
 
@@ -1613,7 +1594,6 @@ impl<'a> TableRegistrations<'a> {
         batch: &Batch,
         node_id: Option<&str>,
         input_partitions: usize,
-        multi_input: bool,
     ) -> Result<TableRegistrationTiming> {
         if !is_identifier(alias) {
             return Err(registration_error(
@@ -1627,8 +1607,8 @@ impl<'a> TableRegistrations<'a> {
             .table_payload()
             .map_err(|error| registration_error(alias, node_id, error))?;
         let provider: Arc<dyn datafusion::catalog::TableProvider> =
-            if multi_input && input_partitions == 1 && table.batches().len() > 1 {
-                Arc::new(FragmentedInput(table.clone()))
+            if self.projected_join && table.batches().len() > 1 {
+                Arc::new(fragments::FragmentedInput(table.clone()))
             } else {
                 let partitions = split_record_batches(table.batches(), input_partitions);
                 Arc::new(
@@ -1702,13 +1682,14 @@ fn register_tables<'a>(
     tables: &BTreeMap<String, Batch>,
     node_id: Option<&str>,
     input_partitions: usize,
+    query: &ValidatedQuery,
 ) -> Result<(TableRegistrations<'a>, u64, u64)> {
     let mut registrations = TableRegistrations::new(context);
+    registrations.projected_join = input_partitions == 1 && fragments::direct_join(query, tables);
     let mut input_adapter_ns = 0_u64;
     let mut table_register_ns = 0_u64;
     for (alias, batch) in tables {
-        let timing =
-            registrations.register(alias, batch, node_id, input_partitions, tables.len() > 1)?;
+        let timing = registrations.register(alias, batch, node_id, input_partitions)?;
         input_adapter_ns = input_adapter_ns.saturating_add(timing.input_adapter_ns);
         table_register_ns = table_register_ns.saturating_add(timing.table_register_ns);
     }
@@ -1913,15 +1894,21 @@ mod tests {
         let tables = BTreeMap::from([("facts".into(), left), ("dims".into(), right)]);
         let context = SessionContext::new();
         let owners = Arc::strong_count(record.column(0));
-        let (registrations, _, _) = register_tables(&context, &tables, None, 1).unwrap();
+        let sql = "SELECT SUM(f.value) FROM facts f JOIN dims d ON f.key = d.key";
+        let query = parse_select_query(sql).unwrap();
+        let (registrations, _, _) = register_tables(&context, &tables, None, 1, &query).unwrap();
         assert_eq!(Arc::strong_count(record.column(0)), owners);
-        let output = context
-            .sql("SELECT SUM(f.value) FROM facts f JOIN dims d ON f.key = d.key")
-            .await
-            .unwrap()
-            .collect()
+        let unused = Arc::strong_count(record.column(1));
+        let provider = context.table_provider("dims").await.unwrap();
+        let scan = provider
+            .scan(&context.state(), Some(&[0]), &[], None)
             .await
             .unwrap();
+        assert_eq!(scan.schema().fields().len(), 1);
+        assert_eq!(Arc::strong_count(record.column(1)), unused);
+        drop(scan);
+        drop(provider);
+        let output = context.sql(sql).await.unwrap().collect().await.unwrap();
         let sum = output[0]
             .column(0)
             .as_any()

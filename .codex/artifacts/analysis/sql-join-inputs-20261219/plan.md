@@ -29,3 +29,16 @@ bash "$d/build.sh" base cfa03b702361ac62a17a34d3cff35f26518b75fa
 bash "$d/build.sh" candidate HEAD
 PYTHONPATH=. timeout -k 5s 220s python "$d/measure.py" >target/results.jsonl
 ```
+
+## Projected join scans
+
+The registration-only version at `dec590d0d69fbb00b5b158e73ab37a8142b7c729` increased
+p95 by 2.30%. The projection regression test also found that a two-fragment
+scan held two extra references to an unselected array. Limit the second
+approach to direct joins, project before creating scan batches and avoid
+the intermediate full-width batch vector. Verify output, shape, spill
+and original column ownership. Reuse the original single workload, fixed
+pair count, frozen baseline and statistics. No pooling or added samples.
+The initial measurement took 1.57 seconds plus preflight. Limit the revised
+measurement to 180 seconds including setup and cleanup within the original
+240 second budget. Use a 160 second process timeout.

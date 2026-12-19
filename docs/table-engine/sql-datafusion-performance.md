@@ -7,11 +7,12 @@ default configuration uses one fixed partition. Applications can opt into
 conservative auto parallelism and independently control SQL rolling rewrites
 and diagnostic collection.
 
-When a query registers several inputs with one input partition, each
-multi-batch table shares its existing batch list until DataFusion requests
-a scan. The scan keeps its original schema, projection and batch order.
-The change saves a list of batch and column references per fragmented
-input. Hash table sizing and spill policy remain under DataFusion control.
+For direct multi-input joins with one input partition, a fragmented
+table shares its original batch list until DataFusion requests a scan.
+The scan takes references only to requested columns and keeps each
+fragment's row count, even for a zero-column projection. These scans skip
+template capture because the projected schema can differ from the original
+input. DataFusion still chooses the build side and controls spilling.
 
 Eligible immutable row-local stream SQL reuses the same compiled DataFusion
 expression steps as stream expressions after its first execution. Later calls
