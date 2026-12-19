@@ -72,16 +72,21 @@ async fn open_managed_storage(
 struct PreparedManagedNamespace {
     state_root: PathBuf,
     manifest_root: PathBuf,
-    lease: ManagedRootLease,
+    lease: Arc<ManagedRootLease>,
 }
 
 async fn prepare_managed_namespace(requested: &Path) -> crate::Result<PreparedManagedNamespace> {
     let canonical_root = prepare_managed_root(requested).await?;
-    let lease = acquire_managed_root_lease(canonical_root.clone()).await?;
+    let lease = Arc::new(acquire_managed_root_lease(canonical_root.clone()).await?);
     let state_root = prepare_fixed_child(&canonical_root, STATE_CHILD).await?;
     let manifest_root = prepare_fixed_child(&canonical_root, MANIFEST_CHILD).await?;
-    preflight_directory(&state_root).await?;
-    preflight_directory(&manifest_root).await?;
+    // Both workers must finish cleanup even if the other probe fails.
+    let (state, manifests) = tokio::join!(
+        preflight_directory(&state_root, Arc::clone(&lease)),
+        preflight_directory(&manifest_root, Arc::clone(&lease)),
+    );
+    state?;
+    manifests?;
     Ok(PreparedManagedNamespace {
         state_root,
         manifest_root,
@@ -110,7 +115,7 @@ impl fmt::Debug for ManagedCheckpointRuntime {
 pub(crate) struct OpenedManagedCheckpointRuntime {
     state_backend: Arc<LocalStateBackend>,
     manifest_root: PathBuf,
-    _lease: ManagedRootLease,
+    _lease: Arc<ManagedRootLease>,
 }
 
 impl OpenedManagedCheckpointRuntime {
@@ -225,9 +230,11 @@ fn validate_fixed_child_parent(root: &Path, canonical: PathBuf) -> crate::Result
     }
 }
 
-async fn preflight_directory(root: &Path) -> crate::Result<()> {
+async fn preflight_directory(root: &Path, lease: Arc<ManagedRootLease>) -> crate::Result<()> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
+        // Dropping an open future cannot stop an outstanding filesystem call.
+        let _lease = lease;
         validate_directory(&root)?;
         std::fs::read_dir(&root).map_err(|_| initialization_error())?;
         let probe_id = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
@@ -406,5 +413,46 @@ fn lease_conflict() -> CalcFlowError {
 fn cancelled_open() -> CalcFlowError {
     CalcFlowError::Cancelled {
         run_id: "managed-checkpoint-open".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_probe_keeps_the_root_leased_until_worker_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let lease = Arc::new(acquire_managed_root_lease_blocking(root.clone()).unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            // Hold the only filesystem worker so the queued probe cannot finish.
+            let blocker = tokio::task::spawn_blocking(move || gate.recv().unwrap());
+            let mut probe = Box::pin(preflight_directory(&root, lease));
+            assert!(futures::poll!(&mut probe).is_pending());
+            drop(probe);
+            assert!(matches!(
+                register_process_lease(&root),
+                Err(CalcFlowError::Conflict { .. })
+            ));
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            // Let the queued probe run before runtime shutdown can discard it.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        drop(runtime);
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(PREFLIGHT_PROBE_PREFIX)
+        }));
+        let _lease = acquire_managed_root_lease_blocking(root).unwrap();
     }
 }

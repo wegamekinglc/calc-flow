@@ -50,14 +50,7 @@ impl LocalStateBackend {
             .await
             .map_err(|source| io_error(&requested, source))?;
         let prepared_path = path.clone();
-        worker(move || {
-            validate_directory(&prepared_path)?;
-            for component in ["locks", "staging", "committed"] {
-                ensure_child_directory(&prepared_path, component)?;
-            }
-            Ok(())
-        })
-        .await?;
+        worker(move || prepare_root_directories(&prepared_path, sync_directory)).await?;
         let identity_hash = digest(path.to_string_lossy().as_bytes());
         Ok(Self {
             root: Arc::new(ManagedStateRoot {
@@ -1116,10 +1109,27 @@ fn portable_hash_name(name: &std::ffi::OsStr) -> Result<String> {
     Ok(name.into())
 }
 
+fn prepare_root_directories(root: &Path, sync: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    for component in ["locks", "staging", "committed"] {
+        create_or_validate_child(root, component)?;
+    }
+    // A previous open may have created every sibling but failed to sync their
+    // parent. Confirm all three entries before returning even on a retry.
+    sync(root)
+}
+
 fn ensure_child_directory(parent: &Path, component: &str) -> Result<PathBuf> {
+    let (path, created) = create_or_validate_child(parent, component)?;
+    if created {
+        sync_directory(parent)?;
+    }
+    Ok(path)
+}
+
+fn create_or_validate_child(parent: &Path, component: &str) -> Result<(PathBuf, bool)> {
     validate_directory(parent)?;
     let path = parent.join(component);
-    match std::fs::symlink_metadata(&path) {
+    let created = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 return Err(format_error(format!(
@@ -1127,14 +1137,15 @@ fn ensure_child_directory(parent: &Path, component: &str) -> Result<PathBuf> {
                     path.display()
                 )));
             }
+            false
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir(&path).map_err(|source| io_error(&path, source))?;
-            sync_directory(parent)?;
+            true
         }
         Err(source) => return Err(io_error(&path, source)),
-    }
-    Ok(path)
+    };
+    Ok((path, created))
 }
 
 fn validate_directory(path: &Path) -> Result<()> {
@@ -1245,6 +1256,46 @@ mod tests {
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const RUNTIME_CONFIG_HASH: &str =
         "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    #[test]
+    fn root_sync_covers_all_fixed_directories_and_propagates_failure() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let error = super::prepare_root_directories(root, |parent| {
+            assert_eq!(parent, root);
+            for child in ["locks", "staging", "committed"] {
+                assert!(root.join(child).is_dir());
+            }
+            Err(super::io_error(parent, ErrorKind::PermissionDenied.into()))
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::CalcFlowError::Io { path, source }
+                if path == root.display().to_string() && source.kind() == ErrorKind::PermissionDenied
+        ));
+        let mut synced = false;
+        super::prepare_root_directories(root, |parent| {
+            synced = true;
+            super::sync_directory(parent)
+        })
+        .unwrap();
+        assert!(synced);
+    }
+
+    #[tokio::test]
+    async fn root_creation_validates_existing_entries_and_can_resume_after_repair() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let invalid = root.join("staging");
+        tokio::fs::write(&invalid, b"preserve").await.unwrap();
+        assert!(LocalStateBackend::new(root).await.is_err());
+        assert_eq!(tokio::fs::read(&invalid).await.unwrap(), b"preserve");
+        tokio::fs::remove_file(&invalid).await.unwrap();
+        LocalStateBackend::new(root).await.unwrap();
+        assert!(root.join("staging").is_dir());
+        assert!(root.join("committed").is_dir());
+    }
 
     const FAULT_POINTS: [CommitFaultPoint; 10] = [
         CommitFaultPoint::AfterLease,

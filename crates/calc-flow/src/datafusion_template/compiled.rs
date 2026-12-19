@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use datafusion::{
-    arrow::{compute::filter_record_batch, datatypes::SchemaRef, record_batch::RecordBatch},
+    arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
     common::{DataFusionError, cast::as_boolean_array},
-    physical_expr::{PhysicalExpr, projection::Projector},
+    physical_expr::projection::Projector,
     physical_plan::{
         ExecutionPlan, coalesce::LimitedBatchCoalescer, filter::FilterExec,
         projection::ProjectionExec,
@@ -22,7 +22,11 @@ use crate::{
 
 use super::memory_scan;
 
+mod parallel;
+mod predicate;
 mod scale;
+mod selection;
+use predicate::Predicate;
 use scale::ScaledProjection;
 
 pub(crate) struct CompiledExpression {
@@ -51,7 +55,7 @@ enum Step {
 }
 
 struct Filter {
-    predicate: Arc<dyn PhysicalExpr>,
+    predicate: Predicate,
     projection: Option<Vec<usize>>,
     schema: SchemaRef,
     batch_size: usize,
@@ -100,6 +104,12 @@ impl CompiledExpression {
         node_id: &str,
         context: &StreamOperatorContext<'_>,
     ) -> Result<Batch> {
+        if let Some(output) = self
+            .try_parallel_filter(input, node_id, context.job(), context.task_id())
+            .await?
+        {
+            return Ok(output);
+        }
         let mut state = self.state();
         let mut output = Output::default();
         for (index, record) in input.table_payload()?.batches().iter().enumerate() {
@@ -181,6 +191,12 @@ trait Cancellation {
     fn check(&self) -> Result<()>;
 }
 
+impl Cancellation for crate::StreamJobContext {
+    fn check(&self) -> Result<()> {
+        self.check_cancelled()
+    }
+}
+
 impl Cancellation for StreamOperatorContext<'_> {
     fn check(&self) -> Result<()> {
         self.check_cancelled()
@@ -232,7 +248,7 @@ fn compile_step(plan: &dyn ExecutionPlan, input: &dyn ExecutionPlan) -> Option<S
     }
     let filter = plan.downcast_ref::<FilterExec>()?;
     Some(Step::Filter(Filter {
-        predicate: Arc::clone(filter.predicate()),
+        predicate: Predicate::new(filter.predicate(), &input.schema()),
         projection: filter.projection().as_ref().map(|indices| indices.to_vec()),
         schema: plan.schema(),
         batch_size: filter.batch_size(),
@@ -296,20 +312,18 @@ fn push<C: Cancellation>(
                 .map_err(|error| datafusion_error(Some(node_id), error))?;
             push(tail, active_tail, record, output, node_id, context)
         }
-        Step::Filter(filter) => push_filter(
-            filter,
+        Step::Filter(filter) => push_filtered(
             active_head,
             tail,
             active_tail,
-            record,
+            filter_record(filter, record, node_id)?,
             output,
             (node_id, context),
         ),
     }
 }
 
-fn push_filter<C: Cancellation>(
-    filter: &Filter,
+fn push_filtered<C: Cancellation>(
     active: &mut ActiveStep,
     tail: &[Step],
     active_tail: &mut [ActiveStep],
@@ -318,7 +332,6 @@ fn push_filter<C: Cancellation>(
     node_context: (&str, &C),
 ) -> Result<()> {
     let (node_id, context) = node_context;
-    let record = filter_record(filter, record, node_id)?;
     let coalescer = active.coalescer.as_mut().expect("filter call state");
     coalescer
         .push_batch(record)
@@ -327,10 +340,17 @@ fn push_filter<C: Cancellation>(
 }
 
 fn filter_record(filter: &Filter, record: RecordBatch, node_id: &str) -> Result<RecordBatch> {
+    if filter.projection.is_none()
+        && let Some(output) = filter
+            .predicate
+            .try_masked_pair(&record, selection::PairOutput::ShareFull)
+            .map_err(|error| datafusion_error(Some(node_id), error))?
+    {
+        return Ok(output);
+    }
     let mask = filter
         .predicate
         .evaluate(&record)
-        .and_then(|value| value.into_array(record.num_rows()))
         .map_err(|error| datafusion_error(Some(node_id), error))?;
     let projected = match &filter.projection {
         Some(indices) => record
@@ -346,7 +366,7 @@ fn filter_record(filter: &Filter, record: RecordBatch, node_id: &str) -> Result<
             ),
         )
     })?;
-    filter_record_batch(&projected, mask)
+    selection::filter_columns(&projected, mask)
         .map_err(|error| datafusion_error(Some(node_id), DataFusionError::from(error)))
 }
 
@@ -452,3 +472,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod filter_tests;
+
+#[cfg(test)]
+mod parallel_tests;

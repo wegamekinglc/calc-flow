@@ -15,10 +15,14 @@ use tokio::sync::Notify;
 
 use crate::{CalcFlowError, Result};
 
+mod buffers;
 mod job;
+pub(crate) use buffers::FilterBuffers;
 #[cfg(test)]
 pub(crate) use job::MorselTestHooks;
-pub(crate) use job::{JobMorselOwner, ManagedMorsel, NumericReservation, execute_managed};
+pub(crate) use job::{
+    JobMorselOwner, ManagedMorsel, ManagedMorselRunner, NumericReservation, execute_managed,
+};
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
@@ -426,7 +430,7 @@ impl MorselClient {
     }
 }
 
-/// Owns the fixed workers and settles every outstanding ticket on teardown.
+/// Owns up to the configured worker count and settles all tickets on teardown.
 pub(crate) struct MorselPool {
     inner: Arc<Inner>,
     workers: Vec<JoinHandle<()>>,
@@ -436,6 +440,10 @@ pub(crate) struct MorselPool {
 
 impl MorselPool {
     pub(crate) fn new(name: &str, config: MorselPoolConfig) -> Result<Self> {
+        Self::with_initial_workers(name, config, config.workers)
+    }
+
+    fn with_initial_workers(name: &str, config: MorselPoolConfig, workers: usize) -> Result<Self> {
         validate_config(config)?;
         let inner = Arc::new(Inner {
             id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
@@ -452,35 +460,30 @@ impl MorselPool {
             cancelled: Arc::new(AtomicBool::new(false)),
             next_ticket: AtomicU64::new(1),
         });
-        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(config.workers);
-        for index in 0..config.workers {
-            let worker_inner = Arc::clone(&inner);
-            let handle = match thread::Builder::new()
-                .name(format!("{name}-morsel-{index}"))
-                .spawn(move || worker_loop(worker_inner))
-            {
-                Ok(handle) => handle,
-                Err(error) => {
-                    inner.cancelled.store(true, Ordering::Release);
-                    lock(&inner.state).closed = true;
-                    inner.ready.notify_all();
-                    inner.settled.notify_all();
-                    for worker in workers {
-                        let _ = worker.join();
-                    }
-                    return Err(CalcFlowError::Internal {
-                        message: format!("morsel worker could not start: {error}"),
-                    });
-                }
-            };
-            workers.push(handle);
-        }
-        Ok(Self {
+        let mut pool = Self {
             inner,
-            workers,
+            workers: Vec::new(),
             closed: false,
             join_error: None,
-        })
+        };
+        // On partial startup failure the pool's Drop closes and joins the workers.
+        pool.ensure_workers(workers)?;
+        Ok(pool)
+    }
+
+    fn ensure_workers(&mut self, requested: usize) -> Result<()> {
+        let target = requested.clamp(1, self.inner.config.workers);
+        for index in self.workers.len()..target {
+            let worker_inner = Arc::clone(&self.inner);
+            let handle = thread::Builder::new()
+                .name(format!("{}-morsel-{index}", self.inner.name))
+                .spawn(move || worker_loop(worker_inner))
+                .map_err(|error| CalcFlowError::Internal {
+                    message: format!("morsel worker could not start: {error}"),
+                })?;
+            self.workers.push(handle);
+        }
+        Ok(())
     }
 
     pub(crate) fn client(&self) -> MorselClient {
@@ -649,6 +652,7 @@ impl Inner {
         O: Send + 'static,
         F: FnOnce(T, &MorselLease) -> Result<O> + Send + 'static,
     {
+        let work = Box::new(work);
         let mut state = lock(&self.state);
         if state.closed || self.cancelled.load(Ordering::Acquire) {
             drop(state);
@@ -662,7 +666,8 @@ impl Inner {
                 run_id: self.name.clone(),
             });
         }
-        state.queue.push_back(Box::new(work));
+        state.queue.push_back(work);
+        drop(state);
         self.ready.notify_one();
         Ok(())
     }

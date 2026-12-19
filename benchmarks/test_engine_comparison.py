@@ -34,6 +34,45 @@ def test_sql_fixture_retains_historical_arrow_chunks_when_stream_default_grows()
     assert [batch.num_rows for batch in data.table.to_batches()] == [64_000, 1]
 
 
+def test_filter_stream_reuses_input_buffers_without_changing_messages(
+    monkeypatch, tmp_path
+):
+    from benchmarks import engine_stream
+
+    size = 64_128
+    monkeypatch.setattr(engine_stream, "BATCH_ROWS", size)
+    monkeypatch.setattr(engine_comparison, "BATCH_ROWS", size)
+    rows = size + 64
+    original = workload(rows, scenario="filter")
+    expected = engine_stream.stream_events(original.table, original.entities)
+    case = dict(backend="calc-flow-stream", scenario="filter", rows=rows)
+    runner = EngineCase(case, tmp_path)
+    try:
+        assert runner.data.table.equals(original.table, check_metadata=True)
+        assert len(runner.events) == len(expected) == 5
+        assert runner.events[1::2] == expected[1::2]
+        assert runner.events[-1] is None
+        for index in range(2):
+            event = runner.events[2 * index]
+            reference = expected[2 * index]
+            assert event.cursor == reference.cursor
+            table = event.batch.to_pyarrow()
+            assert table.equals(reference.batch.to_pyarrow(), check_metadata=True)
+            assert len(table.to_batches()) == 1
+            for name in table.column_names:
+                source = runner.data.table[name].chunk(index)
+                values = table[name].chunk(0)
+                # Arrow can rebase a slice at its first value on export.
+                for original_buffer, exported in zip(
+                    source.buffers(), values.buffers()
+                ):
+                    if original_buffer is not None:
+                        offset = exported.address - original_buffer.address
+                        assert 0 <= offset <= original_buffer.size - exported.size
+    finally:
+        runner.close()
+
+
 def test_interval_sql_fits_one_bounded_hash_build():
     from datafusion import RuntimeEnvBuilder, SessionConfig, SessionContext
 

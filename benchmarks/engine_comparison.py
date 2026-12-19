@@ -51,7 +51,9 @@ class Workload:
     entities: int
 
 
-def workload(count: int, *, scenario: str | None = None) -> Workload:
+def workload(
+    count: int, *, scenario: str | None = None, table_batch_rows: int = TABLE_BATCH_ROWS
+) -> Workload:
     if type(count) is not int or count <= 0:
         raise ValueError("rows must be a positive integer")
     entities = 64 if scenario == "interval_join" else min(64, max(1, count // 40))
@@ -63,7 +65,7 @@ def workload(count: int, *, scenario: str | None = None) -> Workload:
     table = table.set_column(
         table.column_names.index("price"), table.schema.field("price"), pa.array(prices)
     )
-    table = pa.Table.from_batches(table.to_batches(max_chunksize=TABLE_BATCH_ROWS))
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=table_batch_rows))
     dimension = pa.table(
         {
             "symbol": [f"S{i:03d}" for i in range(entities)],
@@ -388,7 +390,18 @@ def _late_fragmented_group_by(data: Workload) -> Workload:
 
 
 def _workloads_for_case(case: dict) -> tuple[Workload, Workload]:
-    data = workload(case["rows"], scenario=case["scenario"])
+    # Align the filter fixture's zero-copy slices with its existing messages.
+    # Splitting at 64K first would force a second full input into combine_chunks.
+    stream_filter = (
+        case["scenario"] == "filter"
+        and case["backend"].startswith("calc-flow-stream")
+        and "batch_rows" not in case
+    )
+    data = workload(
+        case["rows"],
+        scenario=case["scenario"],
+        table_batch_rows=BATCH_ROWS if stream_filter else TABLE_BATCH_ROWS,
+    )
     fixture = case.get("fixture")
     if fixture == "window-distinct-timestamps":
         data = _distinct_timestamps(data)

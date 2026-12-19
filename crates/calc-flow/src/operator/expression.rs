@@ -78,6 +78,10 @@ impl SyncExpressionOperator {
         }
     }
 
+    pub(crate) fn compiled_expression(&self) -> Option<&CompiledExpression> {
+        self.compiled.as_deref()
+    }
+
     pub(crate) fn has_exact_computed_schema(&self) -> bool {
         self.compiled
             .as_ref()

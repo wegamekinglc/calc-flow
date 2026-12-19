@@ -88,8 +88,9 @@ impl SqlAggregateOutputMode {
 ///
 /// Batch graphs may use several input aliases. Stream graphs accept one alias,
 /// emit cumulative aggregate snapshots and process row-level SQL per batch.
-/// Eligible immutable row-level stream queries reuse compiled expression steps
-/// after their first execution, with fresh filter state for each input batch.
+/// Eligible immutable row-level queries reuse compiled expression steps with
+/// fresh filter state for each input batch. Simple two-column filters can use
+/// these steps as soon as the first physical plan is available.
 /// Use [`Self::set_state_budget`] to enforce an application-chosen state limit.
 pub struct SqlOperator {
     replacement: Option<Box<super::SnapshotSqlOperator>>,

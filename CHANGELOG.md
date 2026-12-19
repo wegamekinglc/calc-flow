@@ -9,6 +9,26 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-19 — Run the state and manifest write checks concurrently during
+  [managed checkpoint startup](docs/table-engine/runtime-envelope.md#manifest-publication-and-recovery).
+  Sync the common parent of the three fixed local state directories once
+  per open on Unix, including retries.
+
+- 2026-12-19 — Reduce temporary allocations in [compiled stream filters](docs/table-engine/sql-datafusion-performance.md#uint64-filter-predicates).
+  Build masked UInt64 equality results directly as a bitmap and filter
+  pairs of primitive columns without a separate row index. Gather eligible
+  pairs of 64-bit numeric columns together using their Arrow value buffers
+  directly. Reuse selection bits when masked values repeat and copy
+  evenly spaced matches at a fixed stride after checking the entire block.
+  Reuse compiled steps for eligible SQL filters
+  from the first batch. Process large, eligible filters
+  in asynchronous jobs with up to four concurrent blocks. Share the pool
+  client and cancellation state across blocks of one input. Size each block
+  to reduce scheduling and Arrow chunks within the job budget, preserving
+  row and message order. Reuse released output vectors of the same size
+  across eligible messages, keeping up to 4 MiB of idle capacity per job.
+  Reuse the generated input buffers in the default stream filter benchmark.
+
 - 2026-12-18 — Run all cross-section outputs in caller-driven sessions and
   inline eligible single-source streams. Share Arrow scans for mean,
   demean, z-score and mean fill. Reuse ordered rows for ranking, selection

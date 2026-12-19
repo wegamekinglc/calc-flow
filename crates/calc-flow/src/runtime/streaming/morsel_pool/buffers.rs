@@ -1,0 +1,139 @@
+//! Reuse exact-size output allocations across workers in one streaming job.
+
+use std::sync::{Arc, Weak};
+
+use datafusion::arrow::{buffer::Buffer, datatypes::ToByteSlice};
+use parking_lot::Mutex;
+use tokio_util::bytes::Bytes;
+
+// At most two columns per lane in one four-lane group.
+const SLOTS: usize = 8;
+const MAX_WORDS: usize = 65_536;
+type FreeList = Mutex<Vec<Vec<u64>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct FilterBuffers(Arc<FreeList>);
+
+impl FilterBuffers {
+    pub(crate) const MAX_BYTES: usize = SLOTS * MAX_WORDS * size_of::<u64>();
+
+    pub(crate) fn take(&self, count: usize) -> Vec<u64> {
+        if eligible(count) {
+            let mut free = self.0.lock();
+            if let Some(index) = free.iter().position(|v| v.capacity() == count) {
+                return free.swap_remove(index);
+            }
+        }
+        Vec::with_capacity(count)
+    }
+
+    pub(crate) fn publish(&self, words: Vec<u64>) -> Buffer {
+        if !eligible(words.len()) || words.len() != words.capacity() {
+            return Buffer::from_vec(words);
+        }
+        Buffer::from(Bytes::from_owner(Output {
+            words,
+            free: Arc::downgrade(&self.0),
+        }))
+    }
+}
+
+// Avoid a shared lock and owner metadata for small or sparse results.
+fn eligible(words: usize) -> bool {
+    (16_384..=MAX_WORDS).contains(&words)
+}
+
+// Only the last Arrow reference, including slices exported to Python, can
+// drop the owner. A held output must never extend the lifetime of the job.
+struct Output {
+    words: Vec<u64>,
+    free: Weak<FreeList>,
+}
+
+impl AsRef<[u8]> for Output {
+    fn as_ref(&self) -> &[u8] {
+        self.words.as_slice().to_byte_slice()
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let Some(free) = self.free.upgrade() else {
+            return;
+        };
+        self.words.clear();
+        let mut slots = free.lock();
+        if slots.len() == SLOTS {
+            // Evict a stale size without deallocating under the lock.
+            std::mem::swap(&mut slots[0], &mut self.words);
+            slots.rotate_left(1);
+        } else {
+            slots.push(std::mem::take(&mut self.words));
+        }
+    }
+}
+
+#[cfg(test)]
+impl FilterBuffers {
+    pub(crate) fn idle_bytes(&self) -> usize {
+        self.0
+            .lock()
+            .iter()
+            .map(|v| v.capacity() * size_of::<u64>())
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_reader_can_return_a_vector_to_its_job() {
+        let pool = FilterBuffers::default();
+        let other = FilterBuffers::default();
+        let full = pool.publish(vec![42; MAX_WORDS]);
+        let pointer = full.as_ptr();
+        let slice = full.slice_with_length(8, 8);
+        drop(full);
+        assert_eq!(pool.idle_bytes(), 0);
+        assert_eq!(slice.typed_data::<u64>(), &[42]);
+
+        std::thread::spawn(move || drop(slice)).join().unwrap();
+        assert_eq!(pool.idle_bytes(), MAX_WORDS * 8);
+        assert_eq!(other.idle_bytes(), 0);
+        let smaller = pool.take(MAX_WORDS - 1);
+        assert_eq!(smaller.capacity(), MAX_WORDS - 1);
+        assert_eq!(pool.idle_bytes(), MAX_WORDS * 8);
+        let recycled = pool.take(MAX_WORDS);
+        assert_eq!(recycled.as_ptr().cast::<u8>(), pointer);
+        assert!(recycled.is_empty());
+        assert_eq!(pool.idle_bytes(), 0);
+    }
+
+    #[test]
+    fn idle_storage_is_bounded_even_when_many_outputs_are_held() {
+        let pool = FilterBuffers::default();
+        drop(pool.publish(vec![0; 16_383]));
+        drop(pool.publish(vec![0; MAX_WORDS + 1]));
+        let mut excess = Vec::with_capacity(MAX_WORDS);
+        excess.resize(MAX_WORDS - 1, 0);
+        drop(pool.publish(excess));
+        assert_eq!(pool.idle_bytes(), 0);
+
+        let results = (0..SLOTS + 2)
+            .map(|_| pool.publish(vec![0; MAX_WORDS]))
+            .collect::<Vec<_>>();
+        assert_eq!(pool.idle_bytes(), 0);
+        drop(results);
+        assert_eq!(pool.idle_bytes(), FilterBuffers::MAX_BYTES);
+        drop(pool.publish(vec![0; MAX_WORDS - 1]));
+        assert_eq!(pool.idle_bytes(), FilterBuffers::MAX_BYTES - 8);
+
+        let held = pool.publish(vec![17; MAX_WORDS]);
+        let weak = Arc::downgrade(&pool.0);
+        drop(pool);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(held.typed_data::<u64>()[MAX_WORDS - 1], 17);
+    }
+}

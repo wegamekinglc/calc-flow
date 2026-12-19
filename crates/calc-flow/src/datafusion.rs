@@ -632,8 +632,14 @@ impl DataFusionRuntime {
         let parse_start = Instant::now();
         let query = parse_select_query(query)?;
         let sql_parse_ns = nanos(parse_start.elapsed());
-        self.execute_query(&query, sql_parse_ns, tables, node_id, None)
-            .await
+        self.execute_query(
+            &query,
+            sql_parse_ns,
+            tables,
+            node_id,
+            QueryExecution::Standard,
+        )
+        .await
     }
 
     /// Executes one query that was validated and parsed when its operator was
@@ -648,7 +654,8 @@ impl DataFusionRuntime {
         require_tables(tables)?;
         #[cfg(test)]
         owned::note_legacy_inputs(tables);
-        self.execute_query(query, 0, tables, node_id, None).await
+        self.execute_query(query, 0, tables, node_id, QueryExecution::Standard)
+            .await
     }
 
     pub(crate) async fn sql_ordered(
@@ -680,8 +687,14 @@ impl DataFusionRuntime {
     ) -> Result<Batch> {
         self.ensure_open()?;
         require_tables(tables)?;
-        self.execute_query(query, 0, tables, Some(node), Some(budget))
-            .await
+        self.execute_query(
+            query,
+            0,
+            tables,
+            Some(node),
+            QueryExecution::Snapshot(budget),
+        )
+        .await
     }
 
     pub(crate) fn replacement_state_pool(&self) -> Arc<crate::state_memory_pool::OwnedStatePool> {
@@ -734,14 +747,35 @@ impl DataFusionRuntime {
     ) -> Result<Batch> {
         self.ensure_open()?;
         if self.selected_udfs.is_empty()
-            && let Some(partitions) = self.active_partitions()
-            && let Some(template) = self.templates.find(query.text(), tables, partitions)
-            && let Some(compiled) = template.compiled_expression()
+            && let Some(compiled) = self.cached_expression(query, tables)
         {
             let input = tables.values().next().expect("single-table template");
             return compiled.evaluate(input, node_id, context).await;
         }
-        self.sql_validated(query, tables, Some(node_id)).await
+        if !self.stream_operator || !self.selected_udfs.is_empty() {
+            return self.sql_validated(query, tables, Some(node_id)).await;
+        }
+        require_tables(tables)?;
+        #[cfg(test)]
+        owned::note_legacy_inputs(tables);
+        self.execute_query(
+            query,
+            0,
+            tables,
+            Some(node_id),
+            QueryExecution::RowLocal(context),
+        )
+        .await
+    }
+
+    fn cached_expression(
+        &self,
+        query: &ValidatedQuery,
+        tables: &BTreeMap<String, Batch>,
+    ) -> Option<Arc<CompiledExpression>> {
+        self.templates
+            .find(query.text(), tables, self.active_partitions()?)?
+            .compiled_expression()
     }
 
     /// The partition count the open session plans with; templates captured
@@ -762,10 +796,10 @@ impl DataFusionRuntime {
         sql_parse_ns: u64,
         tables: &BTreeMap<String, Batch>,
         node_id: Option<&str>,
-        snapshot_budget: Option<crate::EdgeBudget>,
+        execution: QueryExecution<'_>,
     ) -> Result<Batch> {
         // Declared before registrations so alias cleanup runs before unlock.
-        let _query_guard = self.query_lock.lock().await;
+        let query_guard = self.query_lock.lock().await;
         self.ensure_open()?;
         let input_rows = tables.values().fold(0_usize, |total, batch| {
             total.saturating_add(batch.num_rows())
@@ -776,12 +810,28 @@ impl DataFusionRuntime {
         let context = self.context_for_rows(input_rows, active_entities, active_entities_source);
         let session_state_create_ns =
             u64::from(!context_preexisting) * nanos(session_state_create_start.elapsed());
+        let snapshot_budget = match execution {
+            QueryExecution::Snapshot(budget) => Some(budget),
+            _ => None,
+        };
         let planned = if snapshot_budget.is_some() {
             self.prepare_snapshot(context, query, tables, node_id)
                 .await?
         } else {
             self.prepare_query(context, query, tables, node_id).await?
         };
+        // Planning just captured the immutable template, including its empty
+        // scan. Release the original plan and its registrations before awaiting
+        // any worker. Unsupported shapes execute the plan we already built.
+        if let (QueryExecution::RowLocal(stream), Some(node)) = (execution, node_id)
+            && let Some(compiled) = self.cached_expression(query, tables)
+            && compiled.is_simple_filter()
+        {
+            drop(planned);
+            drop(query_guard);
+            let input = tables.values().next().expect("single-table template");
+            return Box::pin(compiled.evaluate(input, node, stream)).await;
+        }
         let planning_ns = sql_parse_ns
             .saturating_add(planned.logical_planning_ns)
             .saturating_add(planned.physical_planning_ns);
@@ -1614,6 +1664,13 @@ impl Drop for TableRegistrations<'_> {
             let _ = self.context.deregister_table(alias.as_str());
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum QueryExecution<'a> {
+    Standard,
+    Snapshot(crate::EdgeBudget),
+    RowLocal(&'a crate::operator::StreamOperatorContext<'a>),
 }
 
 /// Planned query state carried from the planning phases to execution.
