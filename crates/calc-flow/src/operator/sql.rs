@@ -1859,12 +1859,16 @@ fn sql_array_bytes(
 
 fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<Batch> {
     let table = batch.table_payload()?;
-    if let Some(records) = detach::primitive_records(table)? {
-        let detached = Batch::table(records, batch.metadata().clone())?;
-        validate_detached_bytes(&detached, bound)?;
-        return Ok(detached);
-    }
+    let records = match detach::primitive_records(table)? {
+        Some(records) => records,
+        None => detach_ipc_records(batch, bound)?,
+    };
+    let detached = Batch::table(records, batch.metadata().clone())?;
+    validate_detached_bytes(&detached, bound)?;
+    Ok(detached)
+}
 
+fn detach_ipc_records(batch: &Batch, bound: usize) -> Result<Vec<RecordBatch>> {
     let encoded = encode_sql_state(batch)?;
     if encoded.capacity() > bound / 4 {
         return Err(sql_state_error(
@@ -1872,12 +1876,7 @@ fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<Batch> {
         ));
     }
     let decoded = decode_sql_state(&encoded)?;
-    let detached = Batch::table(
-        decoded.table_payload()?.batches().to_vec(),
-        batch.metadata().clone(),
-    )?;
-    validate_detached_bytes(&detached, bound)?;
-    Ok(detached)
+    Ok(decoded.table_payload()?.batches().to_vec())
 }
 
 fn validate_detached_bytes(detached: &Batch, bound: usize) -> Result<()> {
