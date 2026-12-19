@@ -11,6 +11,7 @@ cd "$dir"
 bench=crates/calc-flow/benches/m4_state_window.rs
 sed -i '/^fn state_backend_io/,$d' "$bench"
 cat "$d/probe.rs" >> "$bench"
+touch crates/calc-flow/src/lib.rs
 date -Is
 cargo build --release --locked --offline -p calc-flow --features benchmark-internals \
     --bench m4_state_window --message-format=json >build.json

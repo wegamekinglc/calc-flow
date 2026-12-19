@@ -866,7 +866,7 @@ fn verify_contents(
 }
 
 fn file_digest(file: &mut File, path: &Path, length: u64) -> Result<Sha256> {
-    const CHUNK: usize = 32 * 1024;
+    const CHUNK: usize = 16 * 1024;
     let mut buffer = [0; CHUNK];
     let mut remaining = length;
     let mut digest = Sha256::new();
