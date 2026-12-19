@@ -9,12 +9,8 @@ use std::{
 
 use datafusion::{
     arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
-    catalog::TableProvider,
     dataframe::DataFrame,
-    datasource::{
-        MemTable,
-        memory::{DataSourceExec, MemorySourceConfig},
-    },
+    datasource::MemTable,
     execution::{
         TaskContext,
         context::{SessionConfig, SessionContext},
@@ -1565,7 +1561,7 @@ pub(crate) fn split_record_batches(
 struct FragmentedInput(crate::TableBatch);
 
 #[async_trait::async_trait]
-impl TableProvider for FragmentedInput {
+impl datafusion::catalog::TableProvider for FragmentedInput {
     fn schema(&self) -> SchemaRef {
         Arc::clone(self.0.schema())
     }
@@ -1581,6 +1577,8 @@ impl TableProvider for FragmentedInput {
         _filters: &[datafusion::logical_expr::Expr],
         _limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        use datafusion::datasource::memory::{DataSourceExec, MemorySourceConfig};
+
         let source = MemorySourceConfig::try_new(
             &[self.0.batches().to_vec()],
             self.schema(),
@@ -1628,7 +1626,7 @@ impl<'a> TableRegistrations<'a> {
         let table = batch
             .table_payload()
             .map_err(|error| registration_error(alias, node_id, error))?;
-        let provider: Arc<dyn TableProvider> =
+        let provider: Arc<dyn datafusion::catalog::TableProvider> =
             if multi_input && input_partitions == 1 && table.batches().len() > 1 {
                 Arc::new(FragmentedInput(table.clone()))
             } else {
