@@ -184,3 +184,48 @@ async fn stream_cpu_sql_hot_error_preserves_error_and_cache() {
         1
     );
 }
+
+#[tokio::test]
+async fn stream_cpu_sql_first_filter_uses_the_captured_template() {
+    let job = job(CancellationToken::new());
+    let mut sql = operator("SELECT sequence, value AS price FROM input WHERE value > 3.5");
+    let mut reference = sql.clone();
+    for offset in [0, 8] {
+        compare(&mut sql, &mut reference, offset, &job).await;
+        assert_eq!(sql.stream_state.runtime().unwrap().completed_queries(), 0);
+    }
+    assert!(sql.retained.is_none());
+}
+
+#[tokio::test]
+async fn first_masked_filter_replans_on_schema_change_and_reads_current_rows() {
+    use datafusion::arrow::{
+        array::{ArrayRef, UInt64Array},
+        compute::concat_batches,
+    };
+    let job = job(CancellationToken::new());
+    let mut sql = operator("SELECT sequence, price AS value FROM input WHERE sequence % 4 = 0");
+    let mut reference = sql.clone();
+    for (offset, shift) in [(0, 0), (1, 11), (0, 77)] {
+        let size = 16_385;
+        let sequence = UInt64Array::from_iter_values((0..size).map(|row| u64::MAX - row - shift));
+        let price = Float64Array::from_iter_values((0..size).map(|_| 5.0));
+        let mut fields = [
+            ("sequence", Arc::new(sequence) as ArrayRef),
+            ("price", Arc::new(price) as ArrayRef),
+        ];
+        fields.rotate_left(offset);
+        let record = RecordBatch::try_from_iter(fields).unwrap();
+        let input = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        let expected = sql_output(&mut reference, input.clone()).await.unwrap();
+        let actual = collect(&mut sql, input, &job).await.unwrap();
+        let expected = expected.table_payload().unwrap();
+        let actual = actual.table_payload().unwrap();
+        assert_eq!(expected.schema(), actual.schema());
+        assert_eq!(
+            concat_batches(expected.schema(), expected.batches()).unwrap(),
+            concat_batches(actual.schema(), actual.batches()).unwrap()
+        );
+        assert_eq!(sql.stream_state.runtime().unwrap().completed_queries(), 0);
+    }
+}

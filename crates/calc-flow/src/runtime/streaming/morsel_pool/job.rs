@@ -6,7 +6,8 @@ use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::{
-    MorselClient, MorselCost, MorselLease, MorselPool, MorselPoolConfig, MorselTicket, lock,
+    FilterBuffers, MorselClient, MorselCost, MorselLease, MorselPool, MorselPoolConfig,
+    MorselTicket, lock,
 };
 use crate::runtime::streaming::{
     stop::GatherStop,
@@ -42,6 +43,7 @@ pub(crate) struct NumericReservation {
 struct JobMorselState {
     numeric: Weak<NumericReservation>,
     pool: Option<MorselPool>,
+    filter_buffers: Option<FilterBuffers>,
     abandoned: Vec<BoxFuture<'static, Vec<TaskFailure>>>,
     #[cfg(test)]
     client: Option<MorselClient>,
@@ -72,6 +74,7 @@ impl JobMorselOwner {
                 state: Mutex::new(JobMorselState {
                     numeric: Weak::new(),
                     pool: None,
+                    filter_buffers: None,
                     abandoned: Vec::new(),
                     #[cfg(test)]
                     client: None,
@@ -103,14 +106,27 @@ impl JobMorselOwner {
     }
 
     pub(crate) fn client(&self) -> Result<MorselClient> {
+        self.client_with_limit(None)
+    }
+
+    fn client_with_limit(&self, limit: Option<usize>) -> Result<MorselClient> {
         let mut state = lock(&self.inner.state);
         if state.closed {
             return Err(CalcFlowError::Cancelled {
                 run_id: self.inner.run_id.clone(),
             });
         }
-        if state.pool.is_none() {
-            state.pool = Some(MorselPool::new(&self.inner.run_id, self.inner.config)?);
+        let config = self.inner.config;
+        if let Some(pool) = &mut state.pool {
+            // A narrow filter must not permanently reduce other operators' capacity.
+            pool.ensure_workers(limit.unwrap_or(config.workers))?;
+        } else {
+            state.pool = Some(match limit {
+                Some(workers) => {
+                    MorselPool::with_initial_workers(&self.inner.run_id, config, workers)?
+                }
+                None => MorselPool::new(&self.inner.run_id, config)?,
+            });
         }
         let client = state
             .pool
@@ -126,6 +142,19 @@ impl JobMorselOwner {
 
     pub(crate) fn admits(&self, rows: usize, bytes: usize) -> bool {
         rows <= self.inner.config.max_rows && bytes <= self.inner.config.max_bytes
+    }
+
+    pub(crate) fn filter_buffers(&self) -> Option<FilterBuffers> {
+        let mut state = lock(&self.inner.state);
+        if state.closed {
+            return None;
+        }
+        Some(
+            state
+                .filter_buffers
+                .get_or_insert_with(FilterBuffers::default)
+                .clone(),
+        )
     }
 
     pub(crate) fn reserve_numeric(
@@ -231,11 +260,12 @@ impl JobMorselOwner {
     }
 
     pub(crate) async fn close_and_drain(&self) -> Result<()> {
-        let pool = {
+        let (pool, buffers) = {
             let mut state = lock(&self.inner.state);
             state.closed = true;
-            state.pool.take()
+            (state.pool.take(), state.filter_buffers.take())
         };
+        drop(buffers);
         let Some(mut pool) = pool else {
             return Ok(());
         };
@@ -268,6 +298,14 @@ impl JobMorselOwner {
     }
 
     #[cfg(test)]
+    pub(crate) fn started_workers(&self) -> usize {
+        lock(&self.inner.state)
+            .pool
+            .as_ref()
+            .map_or(0, |pool| pool.workers.len())
+    }
+
+    #[cfg(test)]
     pub(crate) fn active_bytes(&self) -> usize {
         lock(&self.inner.state)
             .client
@@ -292,20 +330,22 @@ impl<T, F> ManagedMorsel<T, F> {
     }
 }
 
-struct CancelOnDrop<T: Send + 'static> {
+// Borrow the diagnostic name until a dropped future needs to transfer
+// ownership of a pending ticket to the job.
+struct CancelOnDrop<'a, T: Send + 'static> {
     ticket: Option<MorselTicket<Result<T>>>,
-    owner: JobMorselOwner,
+    owner: &'a JobMorselOwner,
     task: Option<TaskId>,
-    task_name: String,
+    task_name: &'a str,
 }
 
-impl<T: Send + 'static> CancelOnDrop<T> {
+impl<T: Send + 'static> CancelOnDrop<'_, T> {
     fn disarm(&mut self) {
         self.ticket = None;
     }
 }
 
-impl<T: Send + 'static> Drop for CancelOnDrop<T> {
+impl<T: Send + 'static> Drop for CancelOnDrop<'_, T> {
     fn drop(&mut self) {
         let Some(ticket) = self.ticket.take() else {
             return;
@@ -315,7 +355,7 @@ impl<T: Send + 'static> Drop for CancelOnDrop<T> {
             self.owner.retain_abandoned(
                 vec![ticket],
                 task,
-                std::mem::take(&mut self.task_name),
+                self.task_name.to_owned(),
                 None,
                 |result| match result {
                     Ok(Ok(_) | Err(CalcFlowError::Cancelled { .. }))
@@ -340,41 +380,80 @@ where
     F: FnOnce(T, &MorselLease) -> Result<O> + Send + 'static,
     M: FnOnce(CalcFlowError) -> CalcFlowError + Send,
 {
-    let owner = job.managed_morsel_owner();
-    let client = owner.client()?;
-    let stop = GatherStop::from_job(job);
-    let ManagedMorsel {
-        input,
-        cost,
-        operation,
-    } = work;
-    let submission = client.submit_async(input, cost, move |input, lease: &MorselLease| {
-        Ok(operation(input, lease))
-    });
-    tokio::pin!(submission);
-    let ticket = tokio::select! {
-        biased;
-        () = stop.wait() => {
-            return Err(CalcFlowError::Cancelled { run_id: job.job_id().to_string() });
-        }
-        result = &mut submission => result.map_err(map_submission)?,
-    };
-    let mut cancel = CancelOnDrop {
-        ticket: Some(ticket.clone()),
-        owner: owner.clone(),
-        task,
-        task_name: name.to_owned(),
-    };
-    let output = tokio::select! {
-        biased;
-        () = stop.wait() => {
-            return Err(CalcFlowError::Cancelled { run_id: job.job_id().to_string() });
-        }
-        result = ticket.join_async() => result,
-    };
-    cancel.disarm();
-    stop.check()?;
-    output?
+    ManagedMorselRunner::new(job, None)?
+        .execute(name, task, work, map_submission)
+        .await
+}
+
+// Resolve the pool and cancellation state once per input. Every block
+// still acquires its own admission credits and owns a separate ticket.
+pub(crate) struct ManagedMorselRunner<'a> {
+    owner: &'a JobMorselOwner,
+    client: MorselClient,
+    stop: GatherStop,
+    job_id: u64,
+}
+
+impl<'a> ManagedMorselRunner<'a> {
+    pub(crate) fn new(job: &'a StreamJobContext, worker_limit: Option<usize>) -> Result<Self> {
+        let owner = job.managed_morsel_owner();
+        Ok(Self {
+            owner,
+            client: owner.client_with_limit(worker_limit)?,
+            stop: GatherStop::from_job(job),
+            job_id: job.job_id(),
+        })
+    }
+
+    pub(crate) async fn execute<T, O, F, M>(
+        &self,
+        name: &str,
+        task: Option<TaskId>,
+        work: ManagedMorsel<T, F>,
+        map_submission: M,
+    ) -> Result<O>
+    where
+        T: Send + 'static,
+        O: Send + 'static,
+        F: FnOnce(T, &MorselLease) -> Result<O> + Send + 'static,
+        M: FnOnce(CalcFlowError) -> CalcFlowError + Send,
+    {
+        let ManagedMorsel {
+            input,
+            cost,
+            operation,
+        } = work;
+        let submission =
+            self.client
+                .submit_async(input, cost, move |input, lease: &MorselLease| {
+                    Ok(operation(input, lease))
+                });
+        let stopped = self.stop.wait();
+        tokio::pin!(stopped);
+        let ticket = tokio::select! {
+            biased;
+            () = &mut stopped => {
+                return Err(CalcFlowError::Cancelled { run_id: self.job_id.to_string() });
+            }
+            result = submission => result.map_err(map_submission)?,
+        };
+        let mut cancel = CancelOnDrop {
+            ticket: Some(ticket.clone()),
+            owner: self.owner,
+            task,
+            task_name: name,
+        };
+        let output = tokio::select! {
+            biased;
+            () = &mut stopped => {
+                return Err(CalcFlowError::Cancelled { run_id: self.job_id.to_string() });
+            }
+            result = ticket.join_async() => result,
+        };
+        cancel.disarm();
+        self.stop.check()?;
+        output?
+    }
 }
 
 impl Drop for JobMorselInner {

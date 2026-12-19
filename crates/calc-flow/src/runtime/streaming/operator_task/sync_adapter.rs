@@ -112,7 +112,25 @@ pub(super) async fn data(
     input_watermark: Option<EventTime>,
     rolling: Option<RollingMetricsRecorder>,
 ) -> Result<()> {
-    data_callback(inputs, batch, input_watermark, rolling.clone())?;
+    // Only the async driver can await the job pool. Session and direct
+    // callbacks keep their caller-thread execution contract.
+    if let CompiledStreamOperator::SyncExpression(node) = &mut inputs.operator
+        && let Some(program) = node.operator().compiled_expression()
+        && let Some(output) = program
+            .try_parallel_filter(
+                &batch,
+                &inputs.node_id,
+                inputs.context.job(),
+                inputs.context.task_id(),
+            )
+            .await?
+    {
+        node.context_mut().set_input_watermark(input_watermark);
+        node.context_mut().check_cancelled()?;
+        node.emitter_mut().emit(0, output)?;
+    } else {
+        data_callback(inputs, batch, input_watermark, rolling.clone())?;
+    }
     flush(inputs, rolling.as_ref()).await
 }
 

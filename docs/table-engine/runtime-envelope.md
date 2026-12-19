@@ -800,12 +800,22 @@ settlement bound, a late transaction fence remains possible; operators must
 resolve that failed launch before reusing its transactional identity. Durable
 recovery reconciles uncertain post-publication commits.
 
-Checkpointed startup remains gated: pure preflight completes before the runtime
+Checkpointed startup remains gated. Pure preflight completes before the runtime
 opens the lineage, strictly selects and validates the manifest, reloads
 operator state, creates fresh durable progress, resets/restores operators,
 opens non-ended sources with their exact cursor, opens sinks, and completes
 transactional recovery before the data gate is released. Ended sources are
 removed before connector ownership.
+
+During managed storage initialization, the state and manifest directories
+each receive a separate write, sync and removal probe. The probes can run
+concurrently on blocking workers. Each worker holds the managed root lease
+through cleanup, and opening waits for both results. The local backend
+validates or creates its `locks`, `staging` and `committed` directories
+before synchronizing their shared parent once on Unix. It also synchronizes
+on reopen because an earlier attempt may have created the directories and
+then failed to sync them. Segment and manifest publication still perform
+their own durability checks.
 
 The durable projection contains source cursor/sequence/end/watermark policy and
 native history handles, operator ingress progress, output frontiers and state
@@ -1310,12 +1320,17 @@ watermark, lateness, duplicate, null, output-budget, and recovery semantics
 are enforced on both paths.
 
 Column-only stream projections reuse Arrow arrays without SQL planning.
-Other eligible single-input, row-local stream expressions and SQL first execute through
-SQL. Later batches with the same query, alias and exact Arrow schema, including
-metadata, reuse compiled immutable DataFusion expressions for arithmetic and
-filtering. Evaluation uses the planned output schema and SQL visible-slice
-collection limits. The cache holds at most eight templates and no input rows;
-filter buffers belong to each call. Selected UDFs, non-immutable functions,
+Eligible single-input, row-local stream expressions and SQL reuse compiled
+immutable DataFusion expressions for arithmetic and filtering. A simple
+[two-column SQL filter](sql-datafusion-performance.md#uint64-filter-predicates)
+can run the compiled steps on the first batch after planning. Other eligible
+SQL queries start reuse on the next batch with the same query, alias, exact
+Arrow schema (including metadata) and partition count. Evaluation uses the
+planned output schema and SQL visible-slice collection limits. The cache
+holds at most eight templates and no input rows. Filter state is fresh on
+each call. A parallel filter can reuse cleared output vectors within a job
+after the last reader releases them, with up to 4 MiB of idle capacity per job.
+Selected UDFs, non-immutable functions,
 non-row-local plans, limits, ordered scans and unsupported templates retain the
 SQL path. SQL fallback can bind input-free templates when the query,
 aliases, exact schemas and effective partition count match a plan made

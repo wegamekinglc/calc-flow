@@ -15,13 +15,17 @@ template capture because the projected schema can differ from the original
 input. DataFusion still chooses the build side and controls spilling.
 
 Eligible immutable row-local stream SQL reuses the same compiled DataFusion
-expression steps as stream expressions after its first execution. Later calls
-with the same query, input alias and exact schema avoid rebinding and scheduling
-a new physical plan. Filter state is fresh for each call. Selected UDFs,
-non-immutable functions, aggregates, sorts, limits and unsupported plan shapes
-stay outside compiled row-local evaluation. This reuse does not change configured
-DataFusion partition policy or aggregate reduction order. Stream callback
-metrics cover both paths.
+expression steps as stream expressions. The first input still determines the
+partition policy and goes through logical and physical planning. A simple
+[two-column filter](#uint64-filter-predicates) can immediately use the compiled
+steps from that plan, skipping the generic DataFusion execution stream.
+Other eligible queries begin reuse on the next matching input. Later calls
+with the same query, input alias, exact schema and partition count avoid
+rebinding and scheduling a new physical plan. Filter state is fresh for each
+call. Selected UDFs, non-immutable functions, aggregates, sorts, limits and
+unsupported plan shapes stay outside compiled row-local evaluation. This
+reuse does not change configured DataFusion partition policy or aggregate
+reduction order. Stream callback metrics cover both paths.
 
 For single-partition stream SQL with one alias and no selected UDFs, a
 bounded sort on plain columns over an unordered in-memory scan can reuse
@@ -267,6 +271,86 @@ All six ordinary comparisons and either comparison orientation are covered;
 the full UInt64 domain and null behavior are preserved. Unproved types,
 casts, literals and zero divisors retain DataFusion's original expression and
 error behavior. Projected arithmetic is not specialized by this filter rule.
+
+For power-of-two divisors, the optimizer uses a bit mask to compute the
+remainder. A compiled row-local stream filter comparing that masked
+`UInt64` column with a `UInt64` literal for equality avoids a temporary
+integer array. Its general path builds the Boolean bitmap directly and
+preserves the column's nulls.
+
+For any predicate whose filter projects exactly two primitive columns,
+the compiled path avoids storing a shared list of selected rows or ranges.
+For at least 1,024 rows and two null-free `Int64`, `UInt64` or `Float64`
+columns, it counts matches to size the output, then selects both columns
+together in input order. For Arrow primitive arrays it reads the sliced
+value buffers directly and builds typed arrays from the two output vectors.
+This avoids temporary buffer lists and preserves floating-point bit patterns.
+A null predicate excludes the row. A single
+contiguous run in a bitmap word can be copied as a range. Other primitive
+pairs use separate Arrow kernels. Other output shapes keep Arrow's default
+filtering strategy.
+
+For the same null-free pair with masked equality and no projection inside
+the filter, the kernel packs up to 64 matches into a word using precomputed
+bit positions. It reuses the first word while the corresponding masked
+values agree. At the first difference it resumes packing from that group
+of 64 rows. Different values can still select the same rows, so the kernel
+allocates space for subsequent words only when the selection changes.
+It checks the final partial word separately.
+
+If every word and the tail confirm a fixed spacing between matches, the
+kernel reads each column at that stride. Strides of 2, 4 and 8 use fixed-size
+groups and include the first value of an incomplete final group. The kernel
+checks the actual values even for a declared sequence column. Irregular
+patterns use the joint selection loop above.
+
+First-batch reuse requires a single filter over two numeric columns of the
+64-bit types above. A scan can prune columns before the filter. The filter
+itself must keep both columns and use a direct comparison with a non-null
+numeric literal or the masked equality above. An optional final projection
+can select or rename two columns. The compiled serial path supports nulls.
+
+An asynchronous stream job can split one null-free record batch of at least
+262,144 rows into blocks. This applies to prepared
+expressions and eligible row-local SQL filters, including the first batch.
+If the first 64 rows all match, the serial kernel checks the whole record
+so a complete match can share the input buffers. An individually selected
+block is copied to avoid retaining its parent record.
+
+The job processes up to four blocks at a time, limited by the Tokio worker
+count and the job's compute pool. It balances the rows across workers and
+groups, rounding each block up to a multiple of 64 rows. Blocks contain
+65,536 to 262,144 rows, with a possibly shorter final block. For example,
+four workers can process a million rows in a single group. If the job's
+row or byte limit cannot cover the larger group, the filter uses 65,536-row
+blocks and admits each one as capacity becomes available. Workers check
+for cancellation before and after each block.
+
+A filter starts only the workers it needs. It acquires the compute pool
+client once per record and shares the job's cancellation and deadline state
+across blocks. Each block still waits independently for its budget and
+result. If the operator stops waiting, the job retains the unfinished
+tickets and their task names to report any late failures.
+Other operators can grow the shared pool to its configured width. Completed
+blocks count toward the group limit while an earlier block is pending.
+The operator emits one ordered output message after all groups succeed.
+The message can contain more Arrow chunks. Single-worker runtimes, synchronous
+sessions and jobs without enough capacity for one block stay on the serial
+path. The block limit bounds work in progress. The job also retains the
+input and the accumulated output until delivery.
+
+When one group covers the entire record, the workers can reuse output
+allocations across messages in the same job. The configured limits must
+cover a full group plus 4 MiB of idle storage. This check uses the configured
+limit. The idle storage is additional to active work and does not reserve
+admission credits. The job keeps at most eight cleared vectors, each for
+16,384 to 65,536 selected 64-bit values (128 to 512 KiB). A worker reuses
+a vector only when its capacity exactly matches the new column length.
+
+Each vector returns to the job only after its last Arrow reference is gone,
+including slices exported to Python. Holding results can therefore require
+new allocations. Closing the job releases its idle storage. Outputs held
+by the caller remain readable and cannot keep the cache alive.
 
 This rule is independent of `enable_rolling_rewrite`. The original benchmark
 query retains `sequence % 4 = 0`; the separately named
