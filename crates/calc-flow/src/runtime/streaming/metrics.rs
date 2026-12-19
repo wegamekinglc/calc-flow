@@ -190,6 +190,10 @@ pub(crate) struct EdgeMetricsHandle {
 }
 
 impl EdgeMetricsHandle {
+    pub(super) fn is_recording(&self) -> bool {
+        self.metrics.is_some()
+    }
+
     pub(super) fn timer(&self) -> MetricsTimer {
         MetricsTimer {
             started: self.clock.now(),
