@@ -867,10 +867,11 @@ It routes rows and applies updates serially in slices of up to 4,096 rows.
 This work runs inside the compact operator independently of DataFusion query
 partitions.
 
-The shared key store owns each new UTF-8 string key once per key column
-in addition to its canonical identity. It sizes Arrow string payload buffers
-from the selected groups, including repeated selections. An empty or null
-key contributes no payload bytes.
+The shared key store packs UTF-8 key text into 64 KiB pages. A longer
+string gets a dedicated page. A complete null-free snapshot in group order
+copies these pages directly into the Arrow payload. Other selections size
+their output from the requested groups, including repeated keys. Empty and
+null keys both contribute zero text bytes and keep distinct validity.
 
 The general compact aggregate stores `Int64` state and result columns as
 nullable signed integers. Snapshot output and the managed checkpoint worker

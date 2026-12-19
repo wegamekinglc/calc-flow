@@ -30,3 +30,15 @@ bash "$d/build.sh" base cfa03b702361ac62a17a34d3cff35f26518b75fa
 bash "$d/build.sh" candidate HEAD
 PYTHONPATH=. timeout -k 5s 220s python "$d/measure.py" >target/results.jsonl
 ```
+
+## Packed storage revision
+
+The boxed-key version at `14f32d6f72a316793891070e36b3942fab0cb8f2` increased
+initial p95 by 7.29% and both timing verdicts were inconclusive. Keep its
+samples separately. A focused allocation test found 8,249 allocations for
+4,096 short keys. Replace per-key text allocations with pages and use bulk
+copies for full valid snapshots in group order. Recheck both cases against
+the same frozen baseline with the original probes, sample counts and gates.
+No pooling or extra samples. The earlier run took 3.58 seconds plus
+preflight. Limit this revision to 180 seconds including setup and cleanup
+within the original 240-second budget. Use a 160-second process timeout.

@@ -1,9 +1,6 @@
 use crate::{CalcFlowError, Result};
 use datafusion::arrow::{
-    array::{
-        Array, ArrayRef, BooleanArray, GenericStringBuilder, LargeStringArray, OffsetSizeTrait,
-        PrimitiveArray, StringArray,
-    },
+    array::{Array, ArrayRef, BooleanArray, LargeStringArray, PrimitiveArray, StringArray},
     datatypes::{
         ArrowPrimitiveType, ArrowTimestampType, DataType, FieldRef, Schema, SchemaRef, TimeUnit,
         TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -17,6 +14,9 @@ use hashbrown::HashTable;
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use std::{mem::size_of, sync::Arc};
+
+mod strings;
+use strings::StringKeys;
 
 pub(crate) const MORSEL_ROWS: usize = 4096;
 pub(crate) const VARIABLE_STEP_BYTES: usize = 64 * 1024;
@@ -168,10 +168,8 @@ impl KeyStore {
     pub(crate) fn export_value(&self, group: GroupId, column: usize) -> Result<ExportValue<'_>> {
         let field = &self.schema.fields[column];
         match &self.columns[column] {
-            KeyColumn::Utf8(values) => Ok(ExportValue::Utf8(values[group.index()].as_deref())),
-            KeyColumn::LargeUtf8(values) => {
-                Ok(ExportValue::LargeUtf8(values[group.index()].as_deref()))
-            }
+            KeyColumn::Utf8(values) => Ok(ExportValue::Utf8(values.get(group.index()))),
+            KeyColumn::LargeUtf8(values) => Ok(ExportValue::LargeUtf8(values.get(group.index()))),
             KeyColumn::Int64(values) => Ok(ExportValue::Scalar(ScalarValue::Int64(
                 values[group.index()],
             ))),
@@ -759,7 +757,7 @@ fn birth_charge(
 fn birth_value_width(field: &FieldRef, array: &ArrayRef, row: usize) -> Result<usize> {
     match field.data_type() {
         DataType::Utf8 | DataType::LargeUtf8 => {
-            Ok(2 * size_of::<Box<str>>() + string_value(array, row)?.len())
+            Ok(2 * size_of::<Arc<str>>() + string_value(array, row)?.len())
         }
         DataType::Boolean => Ok(2 * size_of::<Option<bool>>()),
         DataType::Int8 | DataType::UInt8 => Ok(2),
@@ -1250,8 +1248,8 @@ enum KeyColumn {
     UInt16(Vec<Option<u16>>),
     UInt32(Vec<Option<u32>>),
     UInt64(Vec<Option<u64>>),
-    Utf8(Vec<Option<Box<str>>>),
-    LargeUtf8(Vec<Option<Box<str>>>),
+    Utf8(Box<StringKeys>),
+    LargeUtf8(Box<StringKeys>),
     Date32(Vec<Option<i32>>),
     Date64(Vec<Option<i64>>),
     TimestampSecond(Vec<Option<i64>>),
@@ -1306,8 +1304,8 @@ impl KeyColumn {
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
                 Self::new_unsigned(data_type)
             }
-            DataType::Utf8 => Some(Self::Utf8(Vec::new())),
-            DataType::LargeUtf8 => Some(Self::LargeUtf8(Vec::new())),
+            DataType::Utf8 => Some(Self::Utf8(Box::default())),
+            DataType::LargeUtf8 => Some(Self::LargeUtf8(Box::default())),
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
                 Self::new_temporal(data_type)
             }
@@ -1379,12 +1377,7 @@ impl KeyColumn {
             unreachable!("UTF-8 key birth dispatch was checked")
         };
         let input = typed_string::<StringArray>(array)?;
-        values.push(
-            input
-                .is_valid(row)
-                .then(|| Box::<str>::from(input.value(row))),
-        );
-        Ok(())
+        values.push(input.is_valid(row).then(|| input.value(row)))
     }
 
     fn push_large_utf8(&mut self, array: &ArrayRef, row: usize) -> Result<()> {
@@ -1392,12 +1385,7 @@ impl KeyColumn {
             unreachable!("large UTF-8 key birth dispatch was checked")
         };
         let input = typed_string::<LargeStringArray>(array)?;
-        values.push(
-            input
-                .is_valid(row)
-                .then(|| Box::<str>::from(input.value(row))),
-        );
-        Ok(())
+        values.push(input.is_valid(row).then(|| input.value(row)))
     }
 
     fn push_primitive(&mut self, array: &ArrayRef, row: usize) -> Result<()> {
@@ -1555,13 +1543,13 @@ impl KeyColumn {
                 Ok(values[group] == input.is_valid(row).then_some(input.value(row)))
             }
             Self::Utf8(values) => string_equality(
-                values[group].as_deref(),
+                values.get(group),
                 typed_string::<StringArray>(array)?,
                 row,
                 variable,
             ),
             Self::LargeUtf8(values) => string_equality(
-                values[group].as_deref(),
+                values.get(group),
                 typed_string::<LargeStringArray>(array)?,
                 row,
                 variable,
@@ -1769,8 +1757,8 @@ impl KeyColumn {
             Self::UInt8(_) | Self::UInt16(_) | Self::UInt32(_) | Self::UInt64(_) => {
                 self.array_unsigned(groups)
             }
-            Self::Utf8(values) => string_column::<i32>(values, groups),
-            Self::LargeUtf8(values) => string_column::<i64>(values, groups),
+            Self::Utf8(values) => values.array::<i32>(groups),
+            Self::LargeUtf8(values) => values.array::<i64>(groups),
             Self::Date32(_)
             | Self::Date64(_)
             | Self::TimestampSecond(_)
@@ -1848,27 +1836,6 @@ impl KeyColumn {
             _ => Err(keyed_error("temporal key output column differs")),
         }
     }
-}
-
-fn string_column<O: OffsetSizeTrait>(
-    values: &[Option<Box<str>>],
-    groups: &[GroupId],
-) -> Result<ArrayRef> {
-    let selected = groups.iter().map(|group| values[group.index()].as_deref());
-    let bytes = selected
-        .clone()
-        .flatten()
-        .try_fold(0_usize, |total, value| {
-            total
-                .checked_add(value.len())
-                .ok_or_else(|| keyed_error("key output byte count overflowed"))
-        })?;
-    if O::from_usize(bytes).is_none() {
-        return Err(keyed_error("key output exceeds string offset range"));
-    }
-    let mut builder = GenericStringBuilder::<O>::with_capacity(groups.len(), bytes);
-    builder.extend(selected);
-    Ok(Arc::new(builder.finish()))
 }
 
 fn string_equality<T: StringKeyArray>(

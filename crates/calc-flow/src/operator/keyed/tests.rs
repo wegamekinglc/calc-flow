@@ -427,3 +427,60 @@ fn string_group_output_sizes_payload_for_selected_slots() {
         );
     }
 }
+
+#[test]
+fn short_string_births_allocate_once_per_identity_and_rollback() {
+    use datafusion::arrow::array::StringArray;
+    let runtime = runtime();
+    let mut keys = store(&runtime, vec![field(DataType::Utf8)]);
+    let prefix = Arc::new(StringArray::from(vec![None, Some(""), Some("原有")])) as ArrayRef;
+    let first = keys
+        .route(std::slice::from_ref(&prefix), &mut || Ok(()))
+        .unwrap();
+    let cut = keys.cut();
+    let fresh = Arc::new(StringArray::from_iter_values(
+        (0..4096).map(|i| format!("merchant-{i:08}")),
+    )) as ArrayRef;
+    let cost = allocation_counter::measure(|| {
+        keys.route(&[fresh], &mut || Ok(())).unwrap();
+    });
+    let long = "好".repeat(70_000);
+    let extra = Arc::new(StringArray::from(vec![long.as_str(), "尾"])) as ArrayRef;
+    keys.route(&[extra], &mut || Ok(())).unwrap();
+    keys.rollback(cut);
+    assert_eq!(keys.columns(&first).unwrap()[0].as_ref(), prefix.as_ref());
+    let suffix = Arc::new(StringArray::from(vec!["尾", long.as_str(), "尾"])) as ArrayRef;
+    let slots = keys
+        .route(std::slice::from_ref(&suffix), &mut || Ok(()))
+        .unwrap();
+    assert_eq!(keys.columns(&slots).unwrap()[0].as_ref(), suffix.as_ref());
+    // One canonical allocation per group plus amortized column and index growth.
+    eprintln!("4096 string key births: {cost:?}");
+    assert!(cost.count_total < 4096 + 256, "{cost:?}");
+}
+
+#[test]
+fn ordered_string_output_copies_full_pages_after_rollback() {
+    use datafusion::arrow::array::{LargeStringArray, StringArray};
+    let runtime = runtime();
+    let mut keys = store(
+        &runtime,
+        vec![field(DataType::Utf8), field(DataType::LargeUtf8)],
+    );
+    let page = "a".repeat(64 << 10);
+    let long = "界".repeat(25_000);
+    let values = ["short", page.as_str(), "", long.as_str(), "尾"];
+    let arrays = [
+        Arc::new(StringArray::from_iter_values(values)) as ArrayRef,
+        Arc::new(LargeStringArray::from_iter_values(values)) as ArrayRef,
+    ];
+    let groups = keys.route(&arrays, &mut || Ok(())).unwrap();
+    let cut = keys.cut();
+    let added = [
+        Arc::new(StringArray::from(vec!["more"])) as ArrayRef,
+        Arc::new(LargeStringArray::from(vec!["more"])) as ArrayRef,
+    ];
+    keys.route(&added, &mut || Ok(())).unwrap();
+    keys.rollback(cut);
+    assert_eq!(keys.columns(&groups).unwrap(), arrays);
+}
