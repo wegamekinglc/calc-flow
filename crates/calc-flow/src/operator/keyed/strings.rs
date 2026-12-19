@@ -40,7 +40,7 @@ impl TextColumn {
             Self::Single(keys) => keys.truncate(groups),
             Self::Composite(values) => {
                 values.truncate(groups);
-                if values.capacity() / 2 > groups {
+                if values.capacity().div_ceil(2) > groups {
                     values.shrink_to_fit();
                 }
             }
@@ -274,6 +274,26 @@ impl super::KeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_composite_rollbacks_release_odd_slot_capacities() {
+        let mut column = TextColumn::new(false);
+        for _ in 0..5 {
+            column.push(Some("key")).unwrap();
+        }
+        for groups in [3, 1, 0] {
+            column.truncate(groups);
+            let TextColumn::Composite(values) = &column else {
+                unreachable!();
+            };
+            assert_eq!(values.len(), groups);
+            assert!(
+                values.capacity() <= 2 * groups,
+                "{groups} groups retained {} slots",
+                values.capacity()
+            );
+        }
+    }
 
     #[test]
     fn string_page_capacity_stays_within_the_key_charge() {
