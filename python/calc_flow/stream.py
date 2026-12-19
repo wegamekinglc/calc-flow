@@ -670,7 +670,11 @@ def _stream_program(request: _StreamRequest) -> StreamResults[StreamOutput]:
     return StreamResults(
         replace(
             request,
-            inputs=_capture_stream_inputs(request.inputs),
+            inputs=_capture_stream_inputs(
+                request.inputs,
+                strict=request.portability is not None
+                or request.program.update_semantics != "legacy_append",
+            ),
             watermarks=_capture_watermarks(request.watermarks),
         ),
         table_output=False,

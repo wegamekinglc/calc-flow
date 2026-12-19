@@ -5,7 +5,6 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import field as dataclass_field
 from dataclasses import fields, replace
-from types import MappingProxyType
 from typing import Any, Literal
 
 from calc_flow._compat import TypeAliasType, dataclass
@@ -1261,6 +1260,28 @@ class ConnectorCapabilities:
     lookup: bool
 
 
+class _FrozenOptionsDict(dict[str, object]):
+    __slots__ = ()
+
+    def _reject_mutation(self, *args: object, **kwargs: object) -> None:
+        raise TypeError("connector capability options schema is immutable")
+
+    __setitem__ = _reject_mutation
+    __delitem__ = _reject_mutation
+    __ior__ = _reject_mutation
+    clear = _reject_mutation
+    pop = _reject_mutation
+    popitem = _reject_mutation
+    setdefault = _reject_mutation
+    update = _reject_mutation
+
+    def __copy__(self) -> _FrozenOptionsDict:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _FrozenOptionsDict:
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectorCapability:
     provider: str
@@ -1329,7 +1350,7 @@ class ConnectorCapability:
 
 def _freeze_option_value(value: object) -> object:
     if isinstance(value, Mapping):
-        return MappingProxyType(
+        return _FrozenOptionsDict(
             {key: _freeze_option_value(item) for key, item in value.items()}
         )
     if isinstance(value, (list, tuple)):
@@ -1338,7 +1359,7 @@ def _freeze_option_value(value: object) -> object:
 
 
 def _frozen_options_schema(value: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType(
+    return _FrozenOptionsDict(
         {key: _freeze_option_value(item) for key, item in value.items()}
     )
 

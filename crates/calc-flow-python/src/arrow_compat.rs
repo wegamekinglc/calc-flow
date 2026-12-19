@@ -159,9 +159,12 @@ fn import_legacy_records(
     if !is_pyarrow_instance(value, arrow, intern!(py, "RecordBatch"))? {
         return Err(table_type_error());
     }
-    let batch = RecordBatch::from_pyarrow_bound(value)?;
-    let schema = batch.schema();
-    Ok((vec![batch], schema))
+    let batches = PyList::new(py, [value])?;
+    let table = arrow
+        .getattr(intern!(py, "Table"))?
+        .call_method1(intern!(py, "from_batches"), (batches,))?;
+    let reader = table.call_method0(intern!(py, "to_reader"))?;
+    collect_reader(&reader)
 }
 
 fn collect_reader(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
