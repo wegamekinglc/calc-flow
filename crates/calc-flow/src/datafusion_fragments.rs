@@ -78,7 +78,10 @@ impl FragmentedInput {
                     .iter()
                     .map(|&i| Arc::clone(record.column(i)))
                     .collect();
-                let options = RecordBatchOptions::new().with_row_count(Some(record.num_rows()));
+                // The original batch can legally alias fields within nested arrays.
+                let options = RecordBatchOptions::new()
+                    .with_match_field_names(false)
+                    .with_row_count(Some(record.num_rows()));
                 RecordBatch::try_new_with_options(Arc::clone(&schema), columns, &options)
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;

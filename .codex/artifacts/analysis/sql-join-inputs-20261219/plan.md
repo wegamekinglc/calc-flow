@@ -42,3 +42,15 @@ pair count, frozen baseline and statistics. No pooling or added samples.
 The initial measurement took 1.57 seconds plus preflight. Limit the revised
 measurement to 180 seconds including setup and cleanup within the original
 240 second budget. Use a 160 second process timeout.
+
+## Arrow child field names
+
+Specialist review identified that the projected batch constructor rejected
+a nested field alias allowed by the original input and native Arrow projection.
+Check the corrected constructor on that input. Since the comparison mode
+changes for every projected column, compare the fixed source once with the
+frozen baseline using the original workload, probes, counts and decision
+rule. The two earlier runs took 3.13 seconds of sampling plus preflight.
+Keep their evidence separate. Allow 120 seconds for this final comparison
+including setup and cleanup within the original 240 seconds. Use a
+100-second process timeout. Do not rerun on noise.

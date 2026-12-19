@@ -1883,6 +1883,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fragmented_join_preserves_nested_field_aliases() {
+        use datafusion::arrow::{
+            array::{ArrayRef, StructArray},
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatchOptions,
+        };
+        use datafusion::catalog::TableProvider;
+
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let column = StructArray::from(vec![(
+            Arc::new(Field::new("physical", DataType::Int32, false)),
+            values,
+        )]);
+        let logical = DataType::Struct(vec![Field::new("alias", DataType::Int32, false)].into());
+        let schema = Arc::new(Schema::new(vec![Field::new("nested", logical, false)]));
+        let options = RecordBatchOptions::new().with_match_field_names(false);
+        let record =
+            RecordBatch::try_new_with_options(schema.clone(), vec![Arc::new(column)], &options)
+                .unwrap();
+        let batch = Batch::table(vec![record; 2], BatchMetadata::default()).unwrap();
+        let provider = fragments::FragmentedInput(batch.table_payload().unwrap().clone());
+        let context = SessionContext::new();
+        let scan = provider
+            .scan(&context.state(), Some(&[0]), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(scan.schema(), schema);
+        let records = datafusion::physical_plan::collect(scan, context.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(records, batch.table_payload().unwrap().batches());
+    }
+
+    #[tokio::test]
     async fn fragmented_join_registration_shares_inputs_until_scan() {
         let record = RecordBatch::try_from_iter(vec![
             ("key", Arc::new(Int32Array::from(vec![1, 2])) as _),
