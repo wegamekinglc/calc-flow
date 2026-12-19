@@ -916,26 +916,30 @@ impl SqlOperator {
         if backing <= visible.saturating_mul(4).max(64 << 10) {
             return Ok((batch, None));
         }
-        let (reservation, bound) = self.detachment_workspace(table, visible)?;
+        let bound = match detach::primitive_bound(table)? {
+            Some(bound) => bound,
+            None => self.ipc_detachment_bound(table, visible)?,
+        };
+        let reservation = self
+            .retention_runtime()?
+            .incremental_reservation(&self.name);
+        incremental::ensure_reservation(&reservation, bound, &self.name)?;
         let detached = detach_sql_batch(&batch, bound)?;
         Ok((detached, Some(std::sync::Arc::new(reservation))))
     }
 
-    fn detachment_workspace(
+    fn ipc_detachment_bound(
         &self,
         table: &crate::batch::TableBatch,
         visible: usize,
-    ) -> Result<(datafusion::execution::memory_pool::MemoryReservation, usize)> {
+    ) -> Result<usize> {
         let wire_bytes = sql_array_bytes(
             table.batches(),
             |array| sql_ipc_buffer_bytes(&array.to_data()),
             "SQL IPC buffer bound overflowed",
         )?;
         let schema = ipc::schema_bytes(table.schema())?;
-        let reservation = self
-            .retention_runtime()?
-            .incremental_reservation(&self.name);
-        let bound = incremental::checked_bytes(
+        incremental::checked_bytes(
             8192,
             [
                 (wire_bytes.max(visible), 16),
@@ -943,9 +947,7 @@ impl SqlOperator {
                 (table.batches().len(), 8192),
             ],
             &self.name,
-        )?;
-        incremental::ensure_reservation(&reservation, bound, &self.name)?;
-        Ok((reservation, bound))
+        )
     }
 
     pub(crate) fn prepare_checkpoint_work(
@@ -1859,8 +1861,13 @@ fn sql_array_bytes(
 
 fn detach_sql_batch(batch: &Batch, bound: usize) -> Result<Batch> {
     let table = batch.table_payload()?;
-    let records = match detach::primitive_records(table)? {
-        Some(records) => records,
+    let records = match detach::primitive_bound(table)? {
+        Some(required) if required > bound => {
+            return Err(sql_state_error(
+                "SQL primitive copy exceeds its prepaid bound",
+            ));
+        }
+        Some(_) => detach::primitive_records(table)?,
         None => detach_ipc_records(batch, bound)?,
     };
     let detached = Batch::table(records, batch.metadata().clone())?;

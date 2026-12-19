@@ -45,3 +45,19 @@ result after processing. Keep the same 128 slices, timer, paired counts and
 decision rule. The earlier control took 1.08 seconds plus preflight. Allow
 180 seconds for the actual projection case within the original 240 second
 budget including setup and checks, with a 160 second process timeout.
+
+## Prepaid primitive copies and aligned validity
+
+Check the copy bound before allocating any column. Cover object overhead
+when many empty columns carry no visible bytes. Base the reservation on
+visible primitive data and the number of arrays instead of constructing
+IPC descriptors for shared parent buffers. Preserve byte-aligned bitmap
+padding exactly as the IPC writer does.
+
+The projection comparison for the preceding copy implementation was
+inconclusive. The initial control and that comparison took 2.14 seconds of
+sampling plus preflight. Test the revised reservation and copy implementation
+once using the same projected slice workload, counts, frozen baseline and
+hold rule. Preserve the earlier evidence separately. Use a 100-second
+process timeout and allow 120 seconds including setup and cleanup within
+the original 240 seconds. No added samples or timing retries.

@@ -676,6 +676,45 @@ fn primitive_slice_detaches_without_serialization_workspace() {
 }
 
 #[test]
+fn primitive_slice_retains_ipc_validity_padding() {
+    let parent = (0_i64..4096)
+        .map(|i| (i % 3 != 0).then_some(i))
+        .collect::<Int64Array>();
+    let record = RecordBatch::try_from_iter(vec![("value", Arc::new(parent) as _)]).unwrap();
+    let input = Batch::table(vec![record.slice(8, 2049)], BatchMetadata::default()).unwrap();
+    let original = encode_sql_state(&input).unwrap();
+    let legacy = decode_sql_state(&original).unwrap();
+    let detached = detach_sql_batch(&input, 1 << 20).unwrap();
+    let expected = encode_sql_state(&legacy).unwrap();
+    let actual = encode_sql_state(&detached).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual.iter().zip(expected).position(|(a, b)| *a != b), None);
+}
+
+#[test]
+fn primitive_slice_rejects_unfunded_headers_before_copying() {
+    let parent = Arc::new(Int64Array::from_iter_values(0..16_384));
+    let record =
+        RecordBatch::try_from_iter((0..256).map(|i| (format!("v{i}"), parent.clone() as ArrayRef)))
+            .unwrap();
+    let input = Batch::table(vec![record.slice(0, 0); 32], BatchMetadata::default()).unwrap();
+    let bound = 512 << 10;
+    let usage = allocation_counter::measure(|| {
+        assert!(detach_sql_batch(&input, bound).is_err());
+    });
+    eprintln!("Insufficient header budget: {usage:?}");
+    assert!(usage.bytes_max < 8 << 10, "{usage:?}");
+    let required = detach::primitive_bound(input.table_payload().unwrap())
+        .unwrap()
+        .unwrap();
+    let funded = allocation_counter::measure(|| {
+        let copy = detach_sql_batch(&input, required).unwrap();
+        assert_eq!(copy.table_payload().unwrap().batches().len(), 32);
+    });
+    assert!(funded.bytes_max <= required as u64, "{funded:?}");
+}
+
+#[test]
 fn mixed_retained_columns_still_detach_through_ipc() {
     let input = wide_input(3).0;
     let copy = detach_sql_batch(&input, 1 << 23).unwrap();

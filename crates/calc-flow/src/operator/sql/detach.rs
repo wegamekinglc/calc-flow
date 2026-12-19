@@ -1,26 +1,43 @@
 //! Copy only the visible fixed-width values and validity bits of retained SQL slices.
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BooleanBufferBuilder, PrimitiveArray},
+    array::{Array, ArrayRef, PrimitiveArray},
+    buffer::{BooleanBuffer, Buffer},
     datatypes::ArrowPrimitiveType,
     downcast_primitive_array,
     record_batch::RecordBatch,
 };
 use std::sync::Arc;
 
-use super::sql_state_error;
+use super::{incremental, sql_state_error};
 use crate::{Result, TableBatch};
 
-pub(super) fn primitive_records(table: &TableBatch) -> Result<Option<Vec<RecordBatch>>> {
+pub(super) fn primitive_bound(table: &TableBatch) -> Result<Option<usize>> {
     let fields = table.schema().fields();
     if fields.is_empty() || fields.iter().any(|field| !field.data_type().is_primitive()) {
         return Ok(None);
     }
-    table
-        .batches()
-        .iter()
-        .map(copy_record)
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+    let batches = table.batches().len();
+    let arrays = batches
+        .checked_mul(fields.len())
+        .ok_or_else(|| sql_state_error("SQL detached array count overflowed"))?;
+    // Charge visible values and validity, plus 512 bytes per array for the
+    // primitive header, shared owners, buffer descriptors and bitmap padding.
+    // Even a zero-row fragment needs these objects. Keep half the reservation
+    // for construction overhead as required by validate_detached_bytes.
+    incremental::checked_bytes(
+        8192,
+        [
+            (table.estimated_bytes()?, 2),
+            (arrays, 1024),
+            (batches, 256),
+        ],
+        "SQL primitive detachment",
+    )
+    .map(Some)
+}
+
+pub(super) fn primitive_records(table: &TableBatch) -> Result<Vec<RecordBatch>> {
+    table.batches().iter().map(copy_record).collect()
 }
 
 fn copy_record(record: &RecordBatch) -> Result<RecordBatch> {
@@ -44,9 +61,15 @@ fn copy_values<T: ArrowPrimitiveType>(array: &PrimitiveArray<T>) -> ArrayRef {
         .nulls()
         .filter(|bits| bits.null_count() > 0)
         .map(|bits| {
-            let mut copy = BooleanBufferBuilder::new(array.len());
-            copy.append_buffer(bits.inner());
-            copy.finish().into()
+            // Match the IPC writer, including padding in the last byte. Arrow
+            // shares aligned slices and allocates for shifted slices.
+            let sliced = bits.inner().sliced();
+            let bytes = if bits.offset().is_multiple_of(8) {
+                Buffer::from_slice_ref(sliced.as_slice())
+            } else {
+                sliced
+            };
+            BooleanBuffer::new(bytes, 0, array.len()).into()
         });
     Arc::new(
         PrimitiveArray::<T>::new(array.values().to_vec().into(), nulls)
