@@ -580,7 +580,7 @@ fn stage_file(
         #[cfg(test)]
         hook,
     )?;
-    if existing_file_matches(&paths.staging, handle)? {
+    if staged_file_matches(&paths.staging, handle)? {
         return Ok(());
     }
     reject_committed_file(paths, handle)?;
@@ -840,8 +840,8 @@ fn verify_publication_file(path: &Path, handle: &StateHandle) -> Result<()> {
     verify_contents(path, handle, &segment_metadata(path, handle)?, "SHA-256")
 }
 
-// Validate both sides of the publication fence without retaining a segment-sized
-// payload. An actual load still reads the bytes it returns to the caller.
+// Share the existing bounded verifier with staging while preserving each
+// caller’s checksum mismatch label.
 fn verify_contents(
     path: &Path,
     handle: &StateHandle,
@@ -866,15 +866,13 @@ fn verify_contents(
 }
 
 fn file_digest(file: &mut File, path: &Path, length: u64) -> Result<Sha256> {
-    const CHUNK: usize = 16 * 1024;
-    let mut buffer = [0; CHUNK];
+    let mut buffer = [0; 8192];
     let mut remaining = length;
     let mut digest = Sha256::new();
     while remaining != 0 {
-        let count =
-            usize::try_from(remaining.min(CHUNK as u64)).map_err(|_| CalcFlowError::Internal {
-                message: "verification buffer size overflowed".into(),
-            })?;
+        let count = usize::try_from(remaining.min(8192)).map_err(|_| CalcFlowError::Internal {
+            message: "verification buffer size overflowed".into(),
+        })?;
         file.read_exact(&mut buffer[..count])
             .map_err(|source| io_error(path, source))?;
         digest.update(&buffer[..count]);
@@ -913,9 +911,17 @@ fn validate_segment_metadata(
     Ok(())
 }
 
-fn existing_file_matches(path: &Path, handle: &StateHandle) -> Result<bool> {
+fn staged_file_matches(path: &Path, handle: &StateHandle) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => verify_contents(path, handle, &metadata, "SHA-256").map(|()| true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(io_error(path, source)),
+    }
+}
+
+fn committed_file_matches(path: &Path, handle: &StateHandle) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => read_validated_file(path, handle).map(|_| true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(io_error(path, source)),
     }
@@ -1277,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_retry_checks_every_byte_without_a_segment_allocation() {
+    fn staged_retry_checks_every_byte_without_a_segment_allocation() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("segment");
         let key = StateLineageKey::new("retry", PIPELINE_FINGERPRINT).unwrap();
@@ -1285,13 +1291,13 @@ mod tests {
         let handle = state_handle(&key, Epoch::INITIAL, "one", &payload);
         std::fs::write(&path, &payload).unwrap();
         let cost = allocation_counter::measure(|| {
-            assert!(super::existing_file_matches(&path, &handle).unwrap());
+            assert!(super::staged_file_matches(&path, &handle).unwrap());
         });
         assert!(cost.bytes_max < 64 * 1024, "{cost:?}");
         eprintln!("verification peak {} heap bytes", cost.bytes_max);
         *payload.last_mut().unwrap() ^= 1;
         std::fs::write(&path, &payload).unwrap();
-        let error = super::existing_file_matches(&path, &handle).unwrap_err();
+        let error = super::staged_file_matches(&path, &handle).unwrap_err();
         assert!(error.to_string().contains("SHA-256"), "{error}");
     }
 

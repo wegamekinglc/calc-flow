@@ -2,7 +2,7 @@
 use super::publication_tests::{Operation, PublicationHook, observe};
 use super::{
     BTreeSet, CalcFlowError, ManagedSegmentPaths, Path, PathBuf, Result, StateHandle, SyncMutex,
-    existing_file_matches, format_error, io_error, managed_segment_components,
+    committed_file_matches, format_error, io_error, managed_segment_components,
     prepare_committed_directories, prepare_staging_directories, sync_directory, validate_directory,
     verify_publication_file,
 };
@@ -51,7 +51,7 @@ fn publish_segment(
         #[cfg(test)]
         hook,
     )?;
-    if !existing_file_matches(&paths.committed, handle)? {
+    if !committed_file_matches(&paths.committed, handle)? {
         if !validated {
             return Err(CalcFlowError::Conflict {
                 resource: "validated state segment".into(),

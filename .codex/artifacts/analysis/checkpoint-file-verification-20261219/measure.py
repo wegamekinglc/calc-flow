@@ -1,4 +1,4 @@
-"""Pair local publication and retry using the existing process driver."""
+"""Pair local staging through publication using the existing process driver."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def observe(worker, calls):
 
 def run_round(case, iteration):
     order = ARMS[::-1] if iteration % 2 else ARMS
-    calls = 8 if case == "publish" else 24
+    calls = 8
     with ExitStack() as stack:
         workers = {
             arm: stack.enter_context(
@@ -71,7 +71,7 @@ def main():
             ),
             flush=True,
         )
-    for case in ("publish", "retry"):
+    for case in ("publish",):
         rounds = []
         for i in range(ROUNDS):
             data = run_round(case, i)
