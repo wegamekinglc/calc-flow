@@ -867,6 +867,14 @@ It routes rows and applies updates serially in slices of up to 4,096 rows.
 This work runs inside the compact operator independently of DataFusion query
 partitions.
 
+The general compact aggregate stores `Int64` state and result columns as
+nullable signed integers. Snapshot output and the managed checkpoint worker
+read these columns directly into Arrow arrays. For general grouped aggregates
+with only numeric and Boolean state and result columns, incremental checkpoint
+accounting reads the selected key sizes without copying the group indices.
+Budget accounting still charges the conservative `ScalarValue` width.
+Group order and the checkpoint format remain unchanged.
+
 Direct Rust calls to `SqlOperator::prepare_checkpoint_async` read compact
 keyed SQL groups directly into Arrow columns. Each step copies at most
 128 values or 64 KiB of string payload and releases the state lock before

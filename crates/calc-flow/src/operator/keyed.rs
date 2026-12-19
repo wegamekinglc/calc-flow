@@ -619,6 +619,13 @@ impl KeyStore {
         self.full_output_charge
     }
 
+    pub(crate) fn selected_output_charge(&self, slots: &[usize]) -> Result<usize> {
+        slots.iter().try_fold(0usize, |total, &slot| {
+            let group = GroupId::new(slot)?;
+            add_key_output_charge(total, &self.canonical[group.index()])
+        })
+    }
+
     pub(crate) fn output_charge(&self, groups: &[GroupId]) -> Result<usize> {
         groups.iter().try_fold(0usize, |total, group| {
             add_key_output_charge(total, &self.canonical[group.index()])

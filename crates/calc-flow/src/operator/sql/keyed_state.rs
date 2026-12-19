@@ -10,6 +10,7 @@ use datafusion::arrow::{array::Array, datatypes::FieldRef};
 use datafusion::execution::memory_pool::MemoryReservation;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     mem::size_of,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -55,9 +56,15 @@ struct AggregateState {
     initialized: Vec<bool>,
 }
 
-struct StateColumn {
-    null: ScalarValue,
-    values: Vec<ScalarValue>,
+// Store signed integer state and results at their nullable native width.
+// Reservations still use the conservative ScalarValue charge, including
+// for the materialized values retained by transaction undo.
+enum StateColumn {
+    Int64(Vec<Option<i64>>),
+    Scalars {
+        null: ScalarValue,
+        values: Vec<ScalarValue>,
+    },
 }
 
 pub(super) struct Transaction {
@@ -368,18 +375,23 @@ impl KeyedState {
                         aggregate
                             .states
                             .iter()
-                            .map(|column| column.values[slot].clone())
+                            .map(|column| column.get(slot).into_owned())
                             .collect()
                     })
                     .collect();
                 let results = state
                     .aggregates
                     .iter()
-                    .map(|aggregate| aggregate.result.values[slot].clone())
+                    .map(|aggregate| aggregate.result.get(slot).into_owned())
                     .collect();
                 (keys, states, results)
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn per_value_charge_for_test(&self, slots: Option<&[usize]>) -> Result<usize> {
+        self.lock().output_charge(slots)
     }
 
     #[cfg(test)]
@@ -397,7 +409,7 @@ impl KeyedState {
         value: ScalarValue,
     ) {
         let mut state = self.lock();
-        state.aggregates[aggregate].states[field].values[group.index()] = value;
+        assert!(state.aggregates[aggregate].states[field].set(group.index(), value));
     }
 
     #[cfg(test)]
@@ -407,7 +419,9 @@ impl KeyedState {
         field: usize,
         group: GroupId,
     ) -> ScalarValue {
-        self.lock().aggregates[aggregate].states[field].values[group.index()].clone()
+        self.lock().aggregates[aggregate].states[field]
+            .get(group.index())
+            .into_owned()
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
@@ -1157,30 +1171,76 @@ impl AggregateState {
 
     fn truncate(&mut self, groups: usize) {
         for column in &mut self.states {
-            column.values.truncate(groups);
+            column.truncate(groups);
         }
-        self.result.values.truncate(groups);
+        self.result.truncate(groups);
         self.initialized.truncate(groups);
     }
 }
 
 impl StateColumn {
     fn new(field: &FieldRef) -> Result<Self> {
-        Ok(Self {
-            null: ScalarValue::try_from(field.data_type())
-                .map_err(|error| df_error("keyed aggregate", error))?,
-            values: Vec::new(),
+        let null = ScalarValue::try_from(field.data_type())
+            .map_err(|error| df_error("keyed aggregate", error))?;
+        Ok(match null {
+            ScalarValue::Int64(_) => Self::Int64(Vec::new()),
+            _ => Self::Scalars {
+                null,
+                values: Vec::new(),
+            },
         })
     }
 
     fn grow(&mut self, groups: usize) {
-        self.values.resize(groups, self.null.clone());
+        match self {
+            Self::Int64(values) => values.resize(groups, None),
+            Self::Scalars { null, values } => values.resize(groups, null.clone()),
+        }
+    }
+
+    fn truncate(&mut self, groups: usize) {
+        match self {
+            Self::Int64(values) => values.truncate(groups),
+            Self::Scalars { values, .. } => values.truncate(groups),
+        }
+    }
+
+    fn get(&self, slot: usize) -> Cow<'_, ScalarValue> {
+        match self {
+            Self::Int64(values) => Cow::Owned(ScalarValue::Int64(values[slot])),
+            Self::Scalars { values, .. } => Cow::Borrowed(&values[slot]),
+        }
+    }
+
+    fn set(&mut self, slot: usize, value: ScalarValue) -> bool {
+        match (self, value) {
+            (Self::Int64(values), ScalarValue::Int64(value)) => values[slot] = value,
+            (Self::Scalars { null, values }, value) if value.data_type() == null.data_type() => {
+                values[slot] = value;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn export_value(&self, slot: usize) -> ExportValue<'_> {
+        match self.get(slot) {
+            Cow::Borrowed(ScalarValue::Utf8(value)) => ExportValue::Utf8(value.as_deref()),
+            Cow::Borrowed(ScalarValue::LargeUtf8(value)) => {
+                ExportValue::LargeUtf8(value.as_deref())
+            }
+            value => ExportValue::Scalar(value.into_owned()),
+        }
     }
 
     fn fixed_output_charge(&self) -> Option<usize> {
+        let charge = size_of::<ScalarValue>() + OUTPUT_SCALAR_OVERHEAD;
+        let Self::Scalars { null, .. } = self else {
+            return Some(charge);
+        };
         // These ScalarValue variants charge only their inline size for present values and nulls.
         matches!(
-            &self.null,
+            null,
             ScalarValue::Null
                 | ScalarValue::Boolean(_)
                 | ScalarValue::Int8(_)
@@ -1199,21 +1259,25 @@ impl StateColumn {
                 | ScalarValue::Decimal128(..)
                 | ScalarValue::Decimal256(..)
         )
-        .then_some(size_of::<ScalarValue>() + OUTPUT_SCALAR_OVERHEAD)
+        .then_some(charge)
     }
 
     fn array(&self, groups: &[GroupId]) -> Result<ArrayRef> {
-        if groups.is_empty() {
-            return Ok(datafusion::arrow::array::new_empty_array(
-                &self.null.data_type(),
-            ));
+        match self {
+            Self::Int64(values) => Ok(Arc::new(
+                groups
+                    .iter()
+                    .map(|group| values[group.index()])
+                    .collect::<datafusion::arrow::array::Int64Array>(),
+            )),
+            Self::Scalars { null, .. } if groups.is_empty() => {
+                Ok(datafusion::arrow::array::new_empty_array(&null.data_type()))
+            }
+            Self::Scalars { values, .. } => {
+                ScalarValue::iter_to_array(groups.iter().map(|group| values[group.index()].clone()))
+                    .map_err(|error| df_error("keyed aggregate", error))
+            }
         }
-        ScalarValue::iter_to_array(
-            groups
-                .iter()
-                .map(|group| self.values[group.index()].clone()),
-        )
-        .map_err(|error| df_error("keyed aggregate", error))
     }
 }
 
@@ -1230,12 +1294,7 @@ impl State {
                 .ok_or_else(|| df_error("keyed export", "missing key columns"))?
                 .export_value(group, index),
             WireColumn::Aggregate(aggregate, field) => {
-                let value = &self.aggregates[aggregate].states[field].values[group.index()];
-                Ok(match value {
-                    ScalarValue::Utf8(v) => ExportValue::Utf8(v.as_deref()),
-                    ScalarValue::LargeUtf8(v) => ExportValue::LargeUtf8(v.as_deref()),
-                    value => ExportValue::Scalar(value.clone()),
-                })
+                Ok(self.aggregates[aggregate].states[field].export_value(group.index()))
             }
         }
     }
@@ -1283,16 +1342,12 @@ impl State {
         self.aggregates[aggregate]
             .states
             .iter()
-            .map(|column| column.values[group.index()].clone())
+            .map(|column| column.get(group.index()).into_owned())
             .collect()
     }
 
     fn seed_state(&self, aggregate: usize, group: GroupId) -> Vec<ScalarValue> {
         self.state(aggregate, group)
-    }
-
-    fn result(&self, aggregate: usize, group: GroupId) -> ScalarValue {
-        self.aggregates[aggregate].result.values[group.index()].clone()
     }
 
     fn set_state(
@@ -1307,15 +1362,13 @@ impl State {
             return Err(df_error("keyed aggregate", "aggregate state width differs"));
         }
         for (column, value) in target.states.iter_mut().zip(values) {
-            if value.data_type() != column.null.data_type() {
+            if !column.set(group.index(), value) {
                 return Err(df_error("keyed aggregate", "aggregate state type differs"));
             }
-            column.values[group.index()] = value;
         }
-        if result.data_type() != target.result.null.data_type() {
+        if !target.result.set(group.index(), result) {
             return Err(df_error("keyed aggregate", "aggregate result type differs"));
         }
-        target.result.values[group.index()] = result;
         target.initialized[group.index()] = true;
         Ok(())
     }
@@ -1365,11 +1418,8 @@ impl State {
     }
 
     fn append_result_columns(&self, columns: &mut Vec<ArrayRef>, groups: &[GroupId]) -> Result<()> {
-        for (index, _) in self.aggregates.iter().enumerate() {
-            columns.push(
-                ScalarValue::iter_to_array(groups.iter().map(|group| self.result(index, *group)))
-                    .map_err(|error| df_error("keyed aggregate", error))?,
-            );
+        for aggregate in &self.aggregates {
+            columns.push(aggregate.result.array(groups)?);
         }
         Ok(())
     }
@@ -1396,21 +1446,24 @@ impl State {
     }
 
     fn snapshot_output_charge(&self, slots: Option<&[usize]>) -> Result<usize> {
-        if slots.is_none()
-            && let Some(keys) = &self.keys
+        if let Some(keys) = &self.keys
             && keys.len() == self.groups
             && let Some(row_charge) = AggregateState::fixed_output_row_charge(&self.aggregates)
         {
-            return self
-                .groups
+            let key_bytes = match slots {
+                None => keys.full_output_charge(),
+                Some(slots) => keys.selected_output_charge(slots)?,
+            };
+            return slots
+                .map_or(self.groups, <[usize]>::len)
                 .checked_mul(row_charge)
-                .and_then(|bytes| keys.full_output_charge().checked_add(bytes))
+                .and_then(|bytes| key_bytes.checked_add(bytes))
                 .ok_or_else(|| df_error("keyed aggregate", "output charge overflowed"));
         }
         self.output_charge(slots)
     }
 
-    // Keep per-value accounting separate from the full-snapshot fast-path selection.
+    // Variable-width aggregate columns require individual value charges.
     #[inline(never)]
     fn output_charge(&self, slots: Option<&[usize]>) -> Result<usize> {
         let count = slots.map_or(self.groups, <[usize]>::len);
@@ -1426,12 +1479,11 @@ impl State {
                 aggregate
                     .states
                     .iter()
-                    .map(|column| &column.values[group.index()])
-                    .chain(std::iter::once(&aggregate.result.values[group.index()]))
+                    .chain(std::iter::once(&aggregate.result))
             });
-            values.try_fold(total, |total, value| {
+            values.try_fold(total, |total, column| {
                 total
-                    .checked_add(value.size())
+                    .checked_add(column.get(group.index()).size())
                     .and_then(|total| total.checked_add(OUTPUT_SCALAR_OVERHEAD))
                     .ok_or_else(|| df_error("keyed aggregate", "output charge overflowed"))
             })
@@ -1447,10 +1499,8 @@ impl GroupUndo {
                 aggregate
                     .states
                     .iter()
-                    .map(|column| column.values[group.index()].size())
-                    .chain(std::iter::once(
-                        aggregate.result.values[group.index()].size(),
-                    ))
+                    .map(|column| column.get(group.index()).size())
+                    .chain(std::iter::once(aggregate.result.get(group.index()).size()))
                     .fold(charge, usize::saturating_add)
             },
         )
@@ -1464,14 +1514,14 @@ impl GroupUndo {
                 aggregate
                     .states
                     .iter()
-                    .map(|column| column.values[group.index()].clone())
+                    .map(|column| column.get(group.index()).into_owned())
                     .collect()
             })
             .collect();
         let results = state
             .aggregates
             .iter()
-            .map(|aggregate| aggregate.result.values[group.index()].clone())
+            .map(|aggregate| aggregate.result.get(group.index()).into_owned())
             .collect();
         let initialized = state
             .aggregates
@@ -1495,22 +1545,31 @@ impl GroupUndo {
                 if aggregate.initialized[self.group.index()] != *initialized {
                     return true;
                 }
-                if aggregate.result.values[self.group.index()] != self.results[index] {
+                if *aggregate.result.get(self.group.index()) != self.results[index] {
                     return true;
                 }
                 aggregate.states.iter().enumerate().any(|(field, column)| {
-                    column.values[self.group.index()] != self.states[index][field]
+                    *column.get(self.group.index()) != self.states[index][field]
                 })
             })
     }
 
     fn restore(self, state: &mut State) {
-        for (index, aggregate) in state.aggregates.iter_mut().enumerate() {
-            for (field, column) in aggregate.states.iter_mut().enumerate() {
-                column.values[self.group.index()] = self.states[index][field].clone();
+        // Undo values were read from the same columns before the update.
+        let slot = self.group.index();
+        for ((aggregate, states), result) in state
+            .aggregates
+            .iter_mut()
+            .zip(self.states)
+            .zip(self.results)
+        {
+            for (column, value) in aggregate.states.iter_mut().zip(states) {
+                assert!(column.set(slot, value));
             }
-            aggregate.result.values[self.group.index()] = self.results[index].clone();
-            aggregate.initialized[self.group.index()] = self.initialized[index];
+            assert!(aggregate.result.set(slot, result));
+        }
+        for (aggregate, initialized) in state.aggregates.iter_mut().zip(self.initialized) {
+            aggregate.initialized[slot] = initialized;
         }
     }
 }
@@ -1544,7 +1603,7 @@ fn history_count(
     let Some(column) = state.aggregates[index].states.first() else {
         return Ok(None);
     };
-    match (function, &column.values[row]) {
+    match (function, column.get(row).as_ref()) {
         ("count", ScalarValue::Int64(value)) => {
             let value = value.ok_or_else(|| df_error(name, "native COUNT state is null"))?;
             u64::try_from(value)
@@ -1624,4 +1683,33 @@ fn global_fingerprint() -> [u8; 32] {
     digest.update(b"shared-keyed-columns-v1/global-reserved-slot-zero-v1");
     digest.update(datafusion::DATAFUSION_VERSION.as_bytes());
     digest.finalize().into()
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field};
+
+    #[test]
+    fn test_int64_groups_retain_only_nullable_integers() {
+        let field = Arc::new(Field::new("count", DataType::Int64, true));
+        let mut column = StateColumn::new(&field).unwrap();
+        let usage = allocation_counter::measure(|| column.grow(CHUNK_ROWS));
+        assert_eq!(
+            usize::try_from(usage.bytes_current).unwrap(),
+            CHUNK_ROWS * size_of::<Option<i64>>(),
+            "{usage:?}"
+        );
+        let group = GroupId::new(CHUNK_ROWS - 1).unwrap();
+        assert!(column.array(&[group]).unwrap().is_null(0));
+        assert!(column.set(group.index(), ScalarValue::Int64(Some(i64::MIN))));
+        assert!(!column.set(group.index(), ScalarValue::UInt64(Some(7))));
+        assert_eq!(
+            *column.get(group.index()),
+            ScalarValue::Int64(Some(i64::MIN))
+        );
+        column.truncate(group.index());
+        column.grow(CHUNK_ROWS);
+        assert_eq!(*column.get(group.index()), ScalarValue::Int64(None));
+    }
 }
