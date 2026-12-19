@@ -7,6 +7,32 @@ import pytest
 import calc_flow as cf
 import calc_flow.array as cfa
 
+_METADATA = {b"\xff": b"\xfe"}
+_NESTED_FIELD = pa.field("nested", pa.int64(), metadata=_METADATA)
+_NON_UTF8_NESTED_TYPES = [
+    pa.map_(
+        pa.field("key", pa.string(), nullable=False, metadata=_METADATA),
+        pa.field("value", pa.int64(), metadata=_METADATA),
+    ),
+    pa.dictionary(pa.int8(), pa.struct([_NESTED_FIELD])),
+    pa.union(
+        [pa.field("a", pa.int64(), metadata=_METADATA)],
+        mode="sparse",
+        type_codes=[7],
+    ),
+    pa.list_(_NESTED_FIELD),
+    pa.list_(_NESTED_FIELD, 2),
+    pa.large_list(_NESTED_FIELD),
+]
+if hasattr(pa, "run_end_encoded"):
+    _NON_UTF8_NESTED_TYPES.append(
+        pa.run_end_encoded(pa.int16(), pa.struct([_NESTED_FIELD]))
+    )
+if hasattr(pa, "list_view"):
+    _NON_UTF8_NESTED_TYPES.append(pa.list_view(_NESTED_FIELD))
+if hasattr(pa, "large_list_view"):
+    _NON_UTF8_NESTED_TYPES.append(pa.large_list_view(_NESTED_FIELD))
+
 
 @pytest.mark.parametrize("record_batch", [False, True])
 def test_arrow_table_roundtrip_keeps_offsets_and_metadata(record_batch: bool) -> None:
@@ -62,6 +88,58 @@ def test_arrow_roundtrip_preserves_non_utf8_metadata(
     assert result.schema.equals(schema, check_metadata=True)
     assert result.to_pydict() == {"x": values}
     assert source.schema.equals(schema, check_metadata=True)
+
+
+@pytest.mark.parametrize("data_type", _NON_UTF8_NESTED_TYPES)
+def test_non_utf8_metadata_schema_transforms_nested_layouts(
+    data_type: pa.DataType,
+) -> None:
+    from calc_flow._arrow_metadata import _decode_schema, _encode_schema
+
+    schema = pa.schema(
+        [pa.field("x", data_type, metadata=_METADATA)], metadata=_METADATA
+    )
+    decoded = _decode_schema(_encode_schema(schema))
+    assert decoded.equals(schema, check_metadata=True)
+
+
+def test_metadata_decoder_preserves_plain_schema_and_unencoded_entries() -> None:
+    from calc_flow._arrow_metadata import _decode_schema, _encode_schema
+
+    plain = pa.schema([pa.field("x", pa.int64())])
+    assert _decode_schema(plain) is plain
+
+    schema = pa.schema([pa.field("x", pa.int64())], metadata=_METADATA)
+    encoded = _encode_schema(schema)
+    enriched = encoded.with_metadata({**encoded.metadata, b"owner": b"alice"})
+    decoded = _decode_schema(enriched)
+    assert decoded.metadata[b"owner"] == b"alice"
+    assert decoded.metadata[b"\xff"] == b"\xfe"
+
+
+def test_metadata_helpers_accept_reader_stream_and_schema_exports() -> None:
+    from calc_flow._arrow_metadata import (
+        _decode_arrow_schema,
+        _decode_arrow_value,
+        _encode_arrow_value,
+    )
+
+    schema = pa.schema([pa.field("x", pa.int64())], metadata=_METADATA)
+    record = pa.RecordBatch.from_arrays([pa.array([1])], schema=schema)
+    table = pa.Table.from_batches([record])
+    reader = pa.RecordBatchReader.from_batches(schema, [record])
+    encoded = _encode_arrow_value(reader)
+    assert _decode_arrow_value(encoded).schema.equals(schema, check_metadata=True)
+    assert _decode_arrow_schema(encoded.schema).equals(schema, check_metadata=True)
+
+    if hasattr(table, "__arrow_c_stream__"):
+
+        class Stream:
+            def __arrow_c_stream__(self, _requested_schema=None):
+                return table.__arrow_c_stream__()
+
+        streamed = _encode_arrow_value(Stream())
+        assert _decode_arrow_value(streamed).schema.equals(schema, check_metadata=True)
 
 
 @pytest.mark.parametrize("record_batch", [False, True])

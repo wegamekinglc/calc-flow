@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import copy, deepcopy
 
 import pytest
 
@@ -193,6 +194,8 @@ class TestConnectorCapabilities:
         nested["type"] = "string"
 
         snapshot = getattr(parsed, field)
+        assert copy(snapshot) is snapshot
+        assert deepcopy(snapshot) is snapshot
         assert snapshot["properties"]["x"]["type"] == "integer"
         with pytest.raises(TypeError):
             snapshot["properties"]["x"] = {}
