@@ -198,6 +198,9 @@ class TestConnectorCapabilities:
             snapshot["properties"]["x"] = {}
         with pytest.raises(TypeError):
             snapshot["properties"]["x"]["type"] = "number"
+        snapshot.__init__({"added": 2})
+        assert "added" not in snapshot
+        assert snapshot["properties"]["x"]["type"] == "integer"
 
 
 class TestProjectV3Surface:

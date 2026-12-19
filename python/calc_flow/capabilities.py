@@ -1263,6 +1263,14 @@ class ConnectorCapabilities:
 class _FrozenOptionsDict(dict[str, object]):
     __slots__ = ()
 
+    def __new__(cls, *args: object, **kwargs: object) -> _FrozenOptionsDict:
+        self = dict.__new__(cls)
+        dict.__init__(self, *args, **kwargs)
+        return self
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
     def _reject_mutation(self, *args: object, **kwargs: object) -> None:
         raise TypeError("connector capability options schema is immutable")
 
