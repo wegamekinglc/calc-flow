@@ -316,25 +316,13 @@ class BenchmarkNormalizeTests(unittest.TestCase):
         lifecycle = {"id": "lifecycle", "family": "lifecycle"}
         self.assertEqual(combine_blocks(lifecycle, blocks)[0]["status"], "error")
 
-        for side, pair in blocks.items():
-            for index, item in enumerate(pair):
-                for field in (
-                    "benchmark_report_operator_oracles_sha256",
-                    "benchmark_source_sha256",
-                    "benchmark_warm_stream_sha256",
-                    "benchmark_rolling_indicator_comparison_sha256",
-                    "benchmark_unreviewed_sha256",
-                    "benchmark_support_sha256",
-                    "workload_fingerprint",
-                    "output_rows",
-                ):
-                    with self.subTest(side=side, index=index, field=field):
-                        changed = {**item[name]["metadata"], field: "f" * 64}
-                        broken = list(pair)
-                        broken[index] = {name: {**item[name], "metadata": changed}}
-                        row = combine_blocks(shard, {**blocks, side: broken})[0]
-                        self.assertEqual(row["status"], "error")
-                        self.assertNotIn("result", row)
+        self._assert_oracle_drift_rejected(
+            shard,
+            name,
+            blocks,
+            "benchmark_warm_stream_sha256",
+            "benchmark_rolling_indicator_comparison_sha256",
+        )
 
     def test_oracle_helper_provenance_comes_from_the_measured_checkout(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -385,6 +373,80 @@ class BenchmarkNormalizeTests(unittest.TestCase):
         ):
             broken = {**blocks, "baseline": [invalid, base]}
             self.assertEqual(combine_blocks(shard, broken)[0]["status"], "error")
+
+    def test_datafusion_oracle_change_requires_the_reviewed_release_pair(self):
+        shard = {"id": "python-small", "family": "python", "scale": "small"}
+        name = "benchmarks/test_datafusion.py::test_window_function[small]"
+        source = "c3fc3b3916209146650badb4c6089c6d49571a458e7e0c94fda8fe5071884a5e"
+        original = "e88c87149c4c2d0278198f6515ceef1478865c8585d5ed417bc1a734b8492813"
+        current = "de727e74eb02d31c0dd173ab7044f93cab5502d482c2529bfd3f496308db34d7"
+        descriptor = {
+            "scenario": "datafusion_window",
+            "scale": "small",
+            "scope": "pytest-native-boundary",
+            "input_rows": 10000,
+            "output_rows": 10000,
+        }
+
+        def block(oracle, test_source=source):
+            return _oracle_block(
+                name,
+                descriptor,
+                test_source,
+                benchmark_datafusion_oracles_sha256=oracle,
+            )
+
+        base, head = block(original), block(current)
+        blocks = {"baseline": [base, base], "candidate": [head, head]}
+        row = combine_blocks(shard, blocks)[0]
+        self.assertEqual(row["status"], "ok", row.get("error"))
+        self.assertEqual(row["comparison"], "suite-blocks")
+        self.assertEqual(
+            row["metadata"]["oracle_datafusion_oracles_sha256"],
+            {"baseline": original, "candidate": current},
+        )
+        self.assertEqual(
+            row["metadata"]["oracle_source_sha256"],
+            {"baseline": source, "candidate": source},
+        )
+
+        unknown = name.replace("window_function", "unreviewed")
+        for invalid in (
+            {"baseline": [head, head], "candidate": [base, base]},
+            {
+                "baseline": [block(original, "d" * 64)] * 2,
+                "candidate": [block(current, "d" * 64)] * 2,
+            },
+            {**blocks, "baseline": [block(None), base]},
+            {**blocks, "candidate": [head, {}]},
+            {side: [{unknown: pair[0][name]}] * 2 for side, pair in blocks.items()},
+        ):
+            self.assertEqual(combine_blocks(shard, invalid)[0]["status"], "error")
+        lifecycle = {"id": "lifecycle", "family": "lifecycle"}
+        self.assertEqual(combine_blocks(lifecycle, blocks)[0]["status"], "error")
+
+        self._assert_oracle_drift_rejected(shard, name, blocks)
+
+    def _assert_oracle_drift_rejected(self, shard, name, blocks, *extra_fields):
+        for side, pair in blocks.items():
+            for index, item in enumerate(pair):
+                for field in (
+                    "benchmark_datafusion_oracles_sha256",
+                    "benchmark_source_sha256",
+                    "benchmark_report_operator_oracles_sha256",
+                    *extra_fields,
+                    "benchmark_unreviewed_sha256",
+                    "benchmark_support_sha256",
+                    "workload_fingerprint",
+                    "output_rows",
+                ):
+                    with self.subTest(side=side, index=index, field=field):
+                        changed = {**item[name]["metadata"], field: "f" * 64}
+                        broken = list(pair)
+                        broken[index] = {name: {**item[name], "metadata": changed}}
+                        row = combine_blocks(shard, {**blocks, side: broken})[0]
+                        self.assertEqual(row["status"], "error")
+                        self.assertNotIn("result", row)
 
     def test_json_overflow_is_not_a_finite_measurement(self):
         with tempfile.TemporaryDirectory() as directory:
