@@ -74,26 +74,42 @@ pub(crate) fn import_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatc
     }
 }
 
+fn is_pyarrow_table_input(value: &Bound<'_, PyAny>, arrow: &Bound<'_, PyModule>) -> PyResult<bool> {
+    for name in ["Table", "RecordBatch", "RecordBatchReader"] {
+        if is_pyarrow_instance(value, arrow, name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn materialize_arrow_capsule<'py>(
+    arrow: &Bound<'py, PyModule>,
+    export: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let capsule = export.call0()?.cast_into::<PyCapsule>()?;
+    let pointer = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
+    arrow
+        .getattr(intern!(arrow.py(), "RecordBatchReader"))?
+        .call_method1(
+            intern!(arrow.py(), "_import_from_c"),
+            (pointer.as_ptr() as usize,),
+        )?
+        .call_method0(intern!(arrow.py(), "read_all"))
+}
+
 fn materialize_generic_stream<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = value.py();
     let arrow = py.import(intern!(py, "pyarrow"))?;
-    for name in ["Table", "RecordBatch", "RecordBatchReader"] {
-        if is_pyarrow_instance(value, &arrow, name)? {
-            return Ok(None);
-        }
+    if is_pyarrow_table_input(value, &arrow)? {
+        return Ok(None);
     }
     let Some(export) = value.getattr_opt(intern!(py, "__arrow_c_stream__"))? else {
         return Ok(None);
     };
-    let capsule = export.call0()?.cast_into::<PyCapsule>()?;
-    let pointer = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
-    arrow
-        .getattr(intern!(py, "RecordBatchReader"))?
-        .call_method1(intern!(py, "_import_from_c"), (pointer.as_ptr() as usize,))?
-        .call_method0(intern!(py, "read_all"))
-        .map(Some)
+    materialize_arrow_capsule(&arrow, &export).map(Some)
 }
 
 fn import_table_once(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
