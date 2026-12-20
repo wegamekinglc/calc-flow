@@ -1035,14 +1035,17 @@ impl SqlOperator {
     }
 
     fn merged_batch(&self, batch: &Batch, count: usize) -> Result<Batch> {
-        let Some(previous) = &self.retained else {
-            // A source cursor belongs only to its input message.
-            return Ok(batch.with_source_cursor(None));
-        };
-        if batch.num_rows() == 0 {
+        if batch.num_rows() == 0
+            && let Some(previous) = &self.retained
+        {
             return Ok(previous.batch.with_metadata(batch.metadata().clone()));
         }
-        let history = previous.records();
+        // Clone even the first descriptors to shed spare column capacity.
+        // The Arrow values stay shared and the input cursor stays with its message.
+        let history = self
+            .retained
+            .as_ref()
+            .map_or(&[][..], RetainedSqlInput::records);
         #[cfg(test)]
         self.retained_handles_copied
             .fetch_add(history.len(), std::sync::atomic::Ordering::SeqCst);
