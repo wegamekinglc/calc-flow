@@ -229,16 +229,24 @@ impl SqlSumRangeKernel {
             return Ok(input.clone());
         }
         let held = trailing_peer_rows(incoming.entities, incoming.times);
-        let whole = held == input.num_rows();
-        if whole && can_defer(state.pending.as_ref(), input) {
+        if held == input.num_rows() && can_defer(state.pending.as_ref(), input) {
             return self.whole_group(state, input, incoming);
         }
+        self.combine_and_split(state, input, held)
+    }
+
+    fn combine_and_split(
+        &self,
+        state: &mut SqlSumRangeState,
+        input: &RecordBatch,
+        held: usize,
+    ) -> crate::Result<RecordBatch> {
         let combined = match state.pending.take() {
             Some(peers) => peers.complete(Some(input))?,
             None => input.clone(),
         };
         // A mixed batch contains its entire trailing peer group.
-        let held = if whole {
+        let held = if held == input.num_rows() {
             let columns = self.columns(&combined)?;
             trailing_peer_rows(columns.entities, columns.times)
         } else {
