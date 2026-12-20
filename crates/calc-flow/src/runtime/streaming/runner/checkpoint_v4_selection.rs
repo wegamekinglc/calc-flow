@@ -188,10 +188,7 @@ mod tests {
         eprintln!("Restore manifest handoff: {usage:?}");
         assert_eq!(usage.count_total, 0);
         let manifest = worker.unwrap();
-        assert!(std::ptr::eq(
-            &manifest.operators,
-            &selected.manifest.operators
-        ));
+        assert!(Arc::ptr_eq(&manifest, &selected.manifest));
         drop(selected);
         assert_eq!(manifest.operators.len(), 1);
         assert_eq!(manifest.epoch, 1);
