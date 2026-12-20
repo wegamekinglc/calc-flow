@@ -391,14 +391,14 @@ default, and this runtime limit does not change the project fingerprint.
 The preceding retained-only rule applies to old-only nodes, including old-only
 declarations that explicitly select layout 5 or 6.
 
-For supported indicator/numeric slab nodes, `StateBudget.max_bytes` covers the
+For supported indicator/numeric slab nodes, `StateBudget::max_bytes()` covers the
 state table's logical retained state under the standard checkpoint-copy
 exclusion. For indicator nodes that remain on the legacy mixed-family path, it
 instead bounds the whole operator's participating peak: committed state,
 isolated candidates, all prepared output chunks, scratch and live encoded
 checkpoint/restore segments. Mixed old rolling outputs participate too.
 Shared allocations count once by ownership, while distinct copies count
-separately. `max_rows` keeps its retained-row meaning. The rule applies to
+separately. `StateBudget::max_rows()` still limits retained rows. The rule applies to
 finite and streaming execution; it adds no serialized budget field or smaller
 implicit default. Captures and unfinished workers retain their charges across
 reset, and a lower budget must admit all live owners. These logical charges

@@ -165,27 +165,32 @@ boundaries. NumPy/JAX fuse their allowlisted array expression into one provider
 call per accepted micro-batch. Native ArrayExpr lowers into Rust IR segments
 through the same table/SQL graph; at most one matmul occurs in each native IR.
 
-Explicit compilation on a supplied `Runtime` uses its bounded expression
-compile cache. Calls without a runtime share the process default `Runtime` and
-its cache; a supplied runtime is never replaced. Convenience `compute`/`collect`
-execution creates a fresh plan every time and neither reuses nor resets the
-caller's cached batch plans.
-Convenience `stream` also compiles a fresh owning plan for its one native job;
-state persists inside that job until termination.
+Each `Runtime` owns a bounded symbolic compile cache. Calls without a runtime
+share the process default `Runtime` and its cache. An explicit runtime keeps
+its own registrations and cache. For table calculations, the entry point
+determines what can be reused.
+
+- `compute` and `collect` can reuse the lowered project document and binding
+  names. Each call creates a fresh batch plan and leaves explicitly compiled
+  plans and their state untouched.
+- `Program.compile_batch` returns the cached plan for a matching key.
+- `Program.compile_stream` caches immutable project JSON after successful
+  native compilation. Each call returns a fresh plan because a
+  `StreamingRunner` consumes its plan. Compile again and create fresh bindings
+  and a runner for each job or restart.
+- Each convenience `stream` owns a fresh plan and one native job. State
+  persists inside that job until termination.
+
 `Program.to_project` exports the same lowered data-only graph for persistence.
 
-Each `Runtime` keeps a bounded, runtime-scoped symbolic compile cache.
-The deterministic key contains the program fingerprint, batch/stream mode,
-stream lateness policy, and exact input declaration bytes (including schemas).
-Runtime ownership scopes the cache to its session, and successful registrations
-invalidate its entries. A cache miss keeps capability analysis, lowering, and
-native compilation under the same registration lock. A hit skips repeated
-analysis and capability reconstruction. Python object identity is never a key
-input. Batch compilation returns the cached immutable plan for the same key.
-Stream compilation caches
-the immutable project JSON after successful native compilation and returns a
-fresh owning native plan on every call: a `StreamingRunner` consumes its plan.
-Compile again and create fresh bindings and a runner for each job or restart.
+The explicit compilation key includes the program fingerprint, batch/stream
+mode, stream lateness policy, DataFusion configuration and exact input
+declaration bytes (including schemas). Python object identity plays no part
+in the key. Compilation holds the runtime's registration lock. A cache hit
+can skip repeated analysis and capability reconstruction. The runtime still
+checks any [portability request](table-engine/query-history-portability.md)
+before using a cached entry.
+
 Native `collect_array` also captures fresh bindings and compiles a fresh finite
 plan; its cached template contains no payloads. Its key includes normalized
 `array_options`, whose limits bound each native IR execution, not total memory
