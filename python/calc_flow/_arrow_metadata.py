@@ -159,11 +159,10 @@ def _zero_column_batch(rows: int, schema: pa.Schema) -> pa.RecordBatch:
 
 
 def _retype_array(value: pa.Array, data_type: pa.DataType) -> pa.Array:
-    if isinstance(data_type, pa.ExtensionType):
-        storage = value.storage if isinstance(value, pa.ExtensionArray) else value
-        storage = _retype_array(storage, data_type.storage_type)
-        return pa.ExtensionArray.from_storage(data_type, storage)
-    return value.cast(data_type)
+    if not isinstance(data_type, pa.ExtensionType):
+        return value
+    storage = value.storage if isinstance(value, pa.ExtensionArray) else value
+    return pa.ExtensionArray.from_storage(data_type, storage)
 
 
 def _with_schema(value: Any, schema: pa.Schema) -> Any:

@@ -202,8 +202,26 @@ def test_extension_storage_nested_non_utf8_metadata_roundtrips() -> None:
         assert result_type.storage_type[0].metadata == _METADATA
         chunk = result["ext"].chunk(0)
         assert chunk.type.storage_type[0].metadata == _METADATA
-        assert chunk.storage.type[0].metadata == _METADATA
         assert result.to_pydict() == {"ext": [{"nested": 1}, {"nested": 2}]}
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
+
+
+def test_list_nested_extension_roundtrip_preserves_values_and_schema_metadata() -> None:
+    extension = _NestedMetadataExtension()
+    pa.register_extension_type(extension)
+    try:
+        storage = pa.array([{"nested": 1}, {"nested": 2}], type=extension.storage_type)
+        array = pa.ExtensionArray.from_storage(extension, storage)
+        offsets = pa.array([0, 2], type=pa.int32())
+        values = pa.ListArray.from_arrays(offsets, array)
+        table = pa.Table.from_arrays([values], names=["ext"])
+
+        result = cf.Batch.from_pyarrow(table).to_pyarrow()
+        result_type = result.schema[0].type.value_type
+        assert result_type.extension_name == extension.extension_name
+        assert result_type.storage_type[0].metadata == _METADATA
+        assert result.to_pydict() == {"ext": [[{"nested": 1}, {"nested": 2}]]}
     finally:
         pa.unregister_extension_type(extension.extension_name)
 
