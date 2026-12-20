@@ -1170,47 +1170,50 @@ A checkpoint-enabled runner can assign whole keys to its managed CPU pool
 when the finalized batch repeats a complete cycle of distinct, non-null
 Utf8 keys in a single partition column. Each lane retains the same keys
 throughout the batch and visits each key's rows in arrival order. The runner
-chooses four lanes when the cycle divides evenly into four parts and the
-batch, Tokio runtime and job CPU pool all support four lanes. Otherwise
-it can use two lanes for an even cycle with sufficient capacity. A busy
-numeric group, insufficient scratch space, incomplete cycle or ineligible
-plan keeps the existing serial update. Synchronous sessions always execute
-on the caller's thread.
+chooses the largest power of two in `[16, 8, 4, 2]` that evenly divides the
+cycle and fits within the batch row threshold, Tokio runtime workers, and
+job CPU pool. A busy numeric group, insufficient scratch space, incomplete
+cycle or ineligible plan keeps the existing serial update. Synchronous
+sessions always execute on the caller's thread.
 
 For numeric Rows windows, all groups must share one input and all outputs
-must be Float64 sums, means, variances or standard deviations. The router
-checks key bytes and offsets across the batch for cycles up to 128 keys.
-A batch needs 131,072 rows per lane and at least 64 times as many rows
-per key as the longest window has slots. These bounds limit the relative
-cost of copying ring pages.
+must be Float64 sums, means, variances, standard deviations, or numeric
+differences over those readouts. The router checks key bytes and offsets
+across the batch for cycles up to 128 keys. A batch needs 125,000 rows per
+lane and at least 64 times as many rows per key as the longest window has
+slots. These bounds limit the relative cost of copying ring pages.
 
 The operator processes the first cycle to make touched pages writable and
 record transaction metadata. Each lane works on private copies of its
 keys' pages. Multiple windows share a ring with separate accumulators and
 each output retains its own minimum sample count and degrees of freedom.
 Dense Float64 slices skip the Arrow validity check. The NaN policy is
-unchanged. Between scheduled rebuilds, a single window with only the sum
-family enabled may replace one finite value with another using the same
-compensated sum operation. This requires at least two finite samples and
-no other valid values. Missing or non-finite operands, non-finite sums
-and dispersion updates use the full window transition.
+unchanged. Between scheduled rebuilds, single-window mean and two-window
+mean-difference loops with only the sum family enabled operate directly
+on contiguous finite Arrow slices without intermediate ring writes,
+installing the final retained window with the exact physical ring head
+before committing or falling back to ring updates on non-finite samples.
+This requires at least two finite samples and no sticky NaN or infinity
+counters. Missing or non-finite operands, non-finite sums and dispersion
+updates use the full window transition.
 
 For a single window with one variance output, each worker selects the
 minimum sample count and degrees of freedom before processing its rows.
-It uses the same ring update and compensated moments as the serial
+It uses the same dense slice eviction and compensated moments as the serial
 single-window loop, including scheduled rebuilds and checks for lost
-precision. Each worker records progress per row and checks for cancellation
-before its first row and every 1,024 rows thereafter.
-Mixed outputs continue to select each statistic from its window.
+precision. Each worker checks for cancellation before its first row and
+every ~1,024 rows thereafter. Mixed outputs continue to select each
+statistic from its window.
 
 Scratch admission covers private state, lane outputs and final output
-buffers, including each column's validity bitmap. The operator reserves
-value buffers before dispatch and interleaves results in input order.
-It installs updated pages only after every lane succeeds. Each replaced
-ring page has one undo record. Dropping the callback discards private
-results and rolls back operator-side changes. Delivery and checkpoint
-formats are unchanged. All transitions count toward `numeric_rows`.
-Only worker transitions count toward `numeric_parallel_rows`.
+buffers, including each column's validity bitmap. The operator interleaves
+lane results in input order and recycles bounded lane scratch buffers within
+the job's morsel owner (released on drain/close) to avoid repeated page
+faults across batches. It installs updated pages only after every lane
+succeeds. Each replaced ring page has one undo record. Dropping the
+callback discards private results and rolls back operator-side changes.
+Delivery and checkpoint formats are unchanged. All transitions count toward
+`numeric_rows`. Only worker transitions count toward `numeric_parallel_rows`.
 
 ### General entity scheduling
 

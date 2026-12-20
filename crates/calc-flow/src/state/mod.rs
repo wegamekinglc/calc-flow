@@ -23,9 +23,10 @@ mod verify;
 
 pub(crate) use preloaded_snapshot::PreloadedSnapshot;
 pub(crate) use table::{
-    EntityId, EntityKey, NumericLane, PublishedRollingPages, ROLLING_PARTITION_SEGMENT,
-    RollingPageHandles, RollingPageSettlement, RollingPagesCapture, StateTable, ValueKind,
-    decode_layout7, encode_layout7, load_rolling_pages, restore_rolling_pages,
+    DualMeanSpec, EntityId, EntityKey, NumericLane, PublishedRollingPages,
+    ROLLING_PARTITION_SEGMENT, RollingPageHandles, RollingPageSettlement, RollingPagesCapture,
+    StateTable, ValueKind, decode_layout7, encode_layout7, load_rolling_pages,
+    restore_rolling_pages,
 };
 
 #[cfg(test)]

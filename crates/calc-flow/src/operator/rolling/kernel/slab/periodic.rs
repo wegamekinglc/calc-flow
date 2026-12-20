@@ -9,7 +9,8 @@ use datafusion::arrow::{
 use super::{
     Arc, EntityId, Float64Array, NumericAccumulator, OutputStorage, PendingSlab, RecordBatch,
     Result, RollingKernelPlan, RollingKernelState, RollingStage, RollingWork, SlabBuilder,
-    StateTable, StreamKernelUpdate, TypedGroupInput, TypedOutputKind, TypedOutputPlan, indicator,
+    StateTable, StreamKernelUpdate, TypedFloatReadoutKind, TypedGroupInput, TypedOutputKind,
+    TypedOutputPlan, indicator,
 };
 use crate::{
     CalcFlowError,
@@ -27,7 +28,7 @@ use crate::{
         TaskId,
         morsel_pool::{JobMorselOwner, MorselLease, NumericReservation},
     },
-    state::NumericLane,
+    state::{DualMeanSpec, NumericLane},
 };
 
 struct Schedule<'a> {
@@ -53,8 +54,8 @@ impl PendingSlab<'_> {
         if ids.len() != width || window > self.rows / width / 64 {
             return None;
         }
-        let capacity = workers.min(self.rows / 131_072);
-        [4, 2]
+        let capacity = workers.min(self.rows / 125_000);
+        [16, 8, 4, 2]
             .into_iter()
             .find(|&n| n <= capacity && width.is_multiple_of(n))
     }
@@ -166,15 +167,11 @@ impl Schedule<'_> {
         let requests = pages
             .into_iter()
             .map(|work| Lane {
-                columns: columns(plan, work.row_count()),
+                columns: columns_from_owner(plan, work.row_count(), self.owner),
                 work,
             })
             .collect::<Vec<_>>();
-        let buffers = plan
-            .outputs
-            .iter()
-            .map(|_| Vec::with_capacity(values.len()))
-            .collect::<Vec<_>>();
+        let total_rows = values.len();
         let mut exits = run_ordered_morsels(
             self.owner,
             requests,
@@ -190,10 +187,17 @@ impl Schedule<'_> {
             take_numeric_results(exits.as_mut_slice(), &context.job().job_id().to_string())?;
         let results = results.as_mut_slice();
         let stride = resolved.len() / self.lanes;
-        let outputs = buffers
-            .into_iter()
-            .enumerate()
-            .map(|(index, values)| interleave(&first[index], results, index, stride, values))
+        let outputs = (0..plan.outputs.len())
+            .map(|index| {
+                interleave(
+                    &first[index],
+                    results,
+                    index,
+                    stride,
+                    total_rows,
+                    self.owner,
+                )
+            })
             .collect();
         for lane in results {
             lane.work.install(table);
@@ -219,21 +223,22 @@ impl OrderedMorsel for Lane {
         lease: &MorselLease,
         progress: &mut LaneProgress,
     ) -> std::result::Result<Self, NumericLaneStop> {
-        let visit = |row: usize| {
-            if progress.work.numeric_rows.is_multiple_of(1024) {
-                lease.check()?;
-            }
+        let expected_rows = self.work.row_count();
+        let mut check = |rows_done: usize, row: usize| {
             progress.active_site = Some(NumericSite {
                 row: u32::try_from(row).expect("admitted morsel rows fit u32"),
                 phase: NumericPhase::Transition,
                 ordinal: 0,
             });
-            progress.work.numeric_rows += 1;
-            Ok(())
+            progress.work.numeric_rows = u64::try_from(rows_done).unwrap_or(u64::MAX);
+            lease.check()
         };
-        let result = evaluate_numeric(&mut self.work, visit, &mut self.columns);
+        let result = evaluate_numeric(&mut self.work, &mut check, &mut self.columns);
         match result {
-            Ok(()) => progress.active_site = None,
+            Ok(()) => {
+                progress.active_site = None;
+                progress.work.numeric_rows = u64::try_from(expected_rows).unwrap_or(u64::MAX);
+            }
             Err(CalcFlowError::Cancelled { .. }) => return Err(NumericLaneStop::Cancelled),
             Err(error) => {
                 return Err(NumericLaneStop::Ordinary(TaggedNumericError {
@@ -248,19 +253,52 @@ impl OrderedMorsel for Lane {
 
 fn evaluate_numeric(
     work: &mut NumericLane,
-    visit: impl FnMut(usize) -> Result<()>,
+    check: &mut impl FnMut(usize, usize) -> Result<()>,
     columns: &mut [Column],
 ) -> Result<()> {
-    // Preserve the single mean inner loop without per-row output dispatch.
+    // Preserve specialized single-output inner loops without per-row dispatch or ring writes.
     if let [column] = columns
         && let TypedOutputKind::Statistic(super::Statistic::Mean) = column.plan.kind
         && column.plan.group == 0
+        && work.single_numeric_window()
     {
         let minimum = column.plan.min_periods.max(1);
-        return work.evaluate(visit, |stats| {
-            column.append((stats[0].valid_count >= minimum).then(|| stats[0].mean()));
-            Ok(())
-        });
+        let values = &mut column.values;
+        let valid = &mut column.valid;
+        let last_null_end = &mut column.last_null_end;
+        let mut on_null = |pos: usize| {
+            valid.set_bit(pos, false);
+            if pos + 1 > *last_null_end {
+                *last_null_end = pos + 1;
+            }
+        };
+        return work.evaluate_single_mean(minimum, values, &mut on_null, check);
+    }
+    if let [column] = columns
+        && let TypedOutputKind::Difference { left, right } = column.plan.kind
+        && left.kind == TypedFloatReadoutKind::Mean
+        && right.kind == TypedFloatReadoutKind::Mean
+        && left.group != right.group
+        && left.group < 2
+        && right.group < 2
+        && work.window_count() == 2
+    {
+        let spec = DualMeanSpec {
+            left_group: left.group,
+            left_min: left.min_periods.max(1),
+            right_group: right.group,
+            right_min: right.min_periods.max(1),
+        };
+        let values = &mut column.values;
+        let valid = &mut column.valid;
+        let last_null_end = &mut column.last_null_end;
+        let mut on_null = |pos: usize| {
+            valid.set_bit(pos, false);
+            if pos + 1 > *last_null_end {
+                *last_null_end = pos + 1;
+            }
+        };
+        return work.evaluate_dual_mean_difference(spec, values, &mut on_null, check);
     }
     if let [column] = columns
         && let TypedOutputKind::Statistic(super::Statistic::Variance) = column.plan.kind
@@ -269,10 +307,18 @@ fn evaluate_numeric(
     {
         let minimum = column.plan.min_periods;
         let ddof = column.plan.ddof;
-        return work.evaluate_single_window(visit, |state| {
+        return work.evaluate_single_window(check, |state| {
             column.append((state.valid_count >= minimum).then(|| state.variance(ddof)));
         });
     }
+    let mut seen = 0_usize;
+    let visit = |row: usize| {
+        if seen.is_multiple_of(1024) {
+            check(seen, row)?;
+        }
+        seen += 1;
+        Ok(())
+    };
     work.evaluate(visit, |stats| append_numeric(columns, stats))
 }
 
@@ -285,16 +331,21 @@ struct Column {
 
 impl Column {
     fn new(plan: TypedOutputPlan, rows: usize) -> Self {
+        Self::with_values(plan, rows, Vec::with_capacity(rows))
+    }
+
+    fn with_values(plan: TypedOutputPlan, rows: usize, values: Vec<f64>) -> Self {
         let mut valid = BooleanBufferBuilder::new(rows);
         valid.append_n(rows, true);
         Self {
             plan,
-            values: Vec::with_capacity(rows),
+            values,
             valid,
             last_null_end: 0,
         }
     }
 
+    #[inline]
     fn append(&mut self, value: Option<f64>) {
         if let Some(value) = value {
             self.values.push(value);
@@ -313,6 +364,17 @@ fn columns(plan: &RollingKernelPlan, rows: usize) -> Vec<Column> {
         .collect()
 }
 
+fn columns_from_owner(
+    plan: &RollingKernelPlan,
+    rows: usize,
+    owner: &JobMorselOwner,
+) -> Vec<Column> {
+    plan.outputs
+        .iter()
+        .map(|&output| Column::with_values(output, rows, owner.take_numeric_scratch(rows)))
+        .collect()
+}
+
 #[cfg(test)]
 thread_local! {
     static GENERIC_READOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -322,11 +384,17 @@ fn append_numeric(columns: &mut [Column], stats: &[NumericAccumulator]) -> Resul
     #[cfg(test)]
     GENERIC_READOUTS.set(GENERIC_READOUTS.get() + 1);
     for column in columns {
-        let accumulator = &stats[column.plan.group];
-        let value = if accumulator.valid_count < column.plan.min_periods {
-            None
+        let value = if let TypedOutputKind::Difference { left, right } = column.plan.kind {
+            let left = SlabBuilder::readout_float(stats, left)?;
+            let right = SlabBuilder::readout_float(stats, right)?;
+            left.zip(right).map(|(l, r)| l - r)
         } else {
-            SlabBuilder::float_value(accumulator, &column.plan)?
+            let accumulator = &stats[column.plan.group];
+            if accumulator.valid_count < column.plan.min_periods {
+                None
+            } else {
+                SlabBuilder::float_value(accumulator, &column.plan)?
+            }
         };
         column.append(value);
     }
@@ -351,31 +419,127 @@ fn lane_mask_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
     lanes.checked_mul(mask_bytes(per_lane)?)
 }
 
+fn interleave_dense_suffix_small(
+    values: &mut Vec<f64>,
+    lanes: &[&[f64]],
+    stride: usize,
+    width: usize,
+) {
+    let mut tick_buf = [0.0_f64; 64];
+    let dst = &mut tick_buf[..width];
+    let ticks = lanes[0].len() / stride;
+    match lanes {
+        [l0, l1] => {
+            for (c0, c1) in l0.chunks_exact(stride).zip(l1.chunks_exact(stride)) {
+                dst[..stride].copy_from_slice(c0);
+                dst[stride..].copy_from_slice(c1);
+                values.extend_from_slice(dst);
+            }
+        }
+        [l0, l1, l2, l3] => {
+            let s2 = stride * 2;
+            let s3 = stride * 3;
+            for tick in 0..ticks {
+                let s = tick * stride;
+                let e = s + stride;
+                dst[..stride].copy_from_slice(&l0[s..e]);
+                dst[stride..s2].copy_from_slice(&l1[s..e]);
+                dst[s2..s3].copy_from_slice(&l2[s..e]);
+                dst[s3..width].copy_from_slice(&l3[s..e]);
+                values.extend_from_slice(dst);
+            }
+        }
+        [l0, l1, l2, l3, l4, l5, l6, l7] => {
+            let s2 = stride * 2;
+            let s3 = stride * 3;
+            let s4 = stride * 4;
+            let s5 = stride * 5;
+            let s6 = stride * 6;
+            let s7 = stride * 7;
+            for tick in 0..ticks {
+                let s = tick * stride;
+                let e = s + stride;
+                dst[..stride].copy_from_slice(&l0[s..e]);
+                dst[stride..s2].copy_from_slice(&l1[s..e]);
+                dst[s2..s3].copy_from_slice(&l2[s..e]);
+                dst[s3..s4].copy_from_slice(&l3[s..e]);
+                dst[s4..s5].copy_from_slice(&l4[s..e]);
+                dst[s5..s6].copy_from_slice(&l5[s..e]);
+                dst[s6..s7].copy_from_slice(&l6[s..e]);
+                dst[s7..width].copy_from_slice(&l7[s..e]);
+                values.extend_from_slice(dst);
+            }
+        }
+        slices => {
+            for tick in 0..ticks {
+                let s = tick * stride;
+                let e = s + stride;
+                for (lane_index, src) in slices.iter().enumerate() {
+                    let base = lane_index * stride;
+                    dst[base..base + stride].copy_from_slice(&src[s..e]);
+                }
+                values.extend_from_slice(dst);
+            }
+        }
+    }
+}
+
+fn interleave_dense_suffix(values: &mut Vec<f64>, lanes: &[&[f64]], stride: usize, width: usize) {
+    if width <= 64 {
+        interleave_dense_suffix_small(values, lanes, stride, width);
+        return;
+    }
+    let ticks = lanes[0].len() / stride;
+    for tick in 0..ticks {
+        let s = tick * stride;
+        let e = s + stride;
+        for src in lanes {
+            values.extend_from_slice(&src[s..e]);
+        }
+    }
+}
+
 fn interleave(
     first: &Column,
-    results: &[Lane],
+    results: &mut [Lane],
     index: usize,
     stride: usize,
-    mut values: Vec<f64>,
+    total_rows: usize,
+    owner: &JobMorselOwner,
 ) -> ArrayRef {
-    let lanes = results.iter().map(|lane| &lane.columns[index]);
-    let end = lanes.clone().map(|c| c.last_null_end).max().unwrap_or(0);
+    let width = first.values.len();
+    let lane_len = results[0].columns[index].values.len();
+    let end = results
+        .iter()
+        .map(|lane| lane.columns[index].last_null_end)
+        .max()
+        .unwrap_or(0);
+    let mut values = Vec::with_capacity(total_rows);
     let mut validity =
-        (end > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(values.capacity()));
+        (end > 0 || first.last_null_end > 0).then(|| BooleanBufferBuilder::new(total_rows));
     values.extend_from_slice(&first.values);
     if let Some(mask) = &mut validity {
-        mask.append_packed_range(0..first.values.len(), first.valid.as_slice());
+        mask.append_packed_range(0..width, first.valid.as_slice());
     }
-    // A contiguous range of keys belongs to the same lane on every tick.
-    for start in (0..results[0].columns[index].values.len()).step_by(stride) {
-        for column in lanes.clone() {
+    let null_prefix = end.div_ceil(stride) * stride;
+    for start in (0..null_prefix).step_by(stride) {
+        for lane in results.iter() {
+            let column = &lane.columns[index];
             values.extend_from_slice(&column.values[start..start + stride]);
-            if start < end
-                && let Some(mask) = &mut validity
-            {
+            if let Some(mask) = &mut validity {
                 mask.append_packed_range(start..start + stride, column.valid.as_slice());
             }
         }
+    }
+    if null_prefix < lane_len {
+        let slices = results
+            .iter()
+            .map(|lane| &lane.columns[index].values[null_prefix..])
+            .collect::<Vec<_>>();
+        interleave_dense_suffix(&mut values, &slices, stride, width);
+    }
+    for lane in results.iter_mut() {
+        owner.return_numeric_scratch(std::mem::take(&mut lane.columns[index].values));
     }
     let nulls = validity.map(|mut mask| {
         mask.append_n(values.len() - mask.len(), true);
@@ -413,7 +577,7 @@ mod tests {
             lanes[0].row_count(),
         )];
         let allocation = allocation_counter::measure(|| {
-            evaluate_numeric(&mut lanes[0], |_| Ok(()), &mut output).unwrap();
+            evaluate_numeric(&mut lanes[0], &mut |_, _| Ok(()), &mut output).unwrap();
         });
         assert_eq!(output[0].values.len(), lanes[0].row_count());
         assert_eq!(output[0].last_null_end, 36);
@@ -466,7 +630,7 @@ mod tests {
         GENERIC_READOUTS.set(0);
         for lane in &mut lanes {
             let mut columns = [Column::new(plan, lane.row_count())];
-            evaluate_numeric(lane, |_| Ok(()), &mut columns).unwrap();
+            evaluate_numeric(lane, &mut |_, _| Ok(()), &mut columns).unwrap();
             assert_eq!(columns[0].values, vec![4.0; 14]);
             assert_eq!(columns[0].last_null_end, 0);
         }

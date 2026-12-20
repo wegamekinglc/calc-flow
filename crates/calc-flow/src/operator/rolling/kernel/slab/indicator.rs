@@ -1,9 +1,10 @@
 use datafusion::arrow::array::{Array, Float64Array, Int64Array, UInt64Array};
 
 use super::super::{
-    LagValue, OutputStorage, Result, Statistic, TypedEwmaState, TypedFrame, TypedGroupInput,
-    TypedGroupPlan, TypedOutputKind, TypedOutputPlan, TypedWindowState,
-    cumulative::TypedCumulativeState, internal_error, valid_float64,
+    LagValue, OutputStorage, Result, Statistic, TypedEwmaState, TypedFloatReadout,
+    TypedFloatReadoutKind, TypedFrame, TypedGroupInput, TypedGroupPlan, TypedOutputKind,
+    TypedOutputPlan, TypedWindowState, cumulative::TypedCumulativeState, internal_error,
+    valid_float64,
 };
 use crate::{
     CalcFlowError,
@@ -83,14 +84,32 @@ pub(super) fn supports_plan(groups: &[TypedGroupPlan], outputs: &[TypedOutputPla
             _ => false,
         })
         && !outputs.is_empty()
-        && outputs.iter().all(|output| {
-            groups
-                .get(output.group)
-                .is_some_and(|group| output_supported(group, output))
-        })
+        && outputs
+            .iter()
+            .all(|output| output_supported(groups, output))
 }
 
-fn output_supported(group: &TypedGroupPlan, output: &TypedOutputPlan) -> bool {
+fn numeric_readout_supported(groups: &[TypedGroupPlan], readout: TypedFloatReadout) -> bool {
+    matches!(
+        readout.kind,
+        TypedFloatReadoutKind::Mean
+            | TypedFloatReadoutKind::Variance
+            | TypedFloatReadoutKind::Stddev
+    ) && matches!(
+        groups.get(readout.group),
+        Some(TypedGroupPlan::Numeric { .. })
+    )
+}
+
+fn output_supported(groups: &[TypedGroupPlan], output: &TypedOutputPlan) -> bool {
+    if let TypedOutputKind::Difference { left, right } = output.kind {
+        return output.storage == OutputStorage::Float64
+            && numeric_readout_supported(groups, left)
+            && numeric_readout_supported(groups, right);
+    }
+    let Some(group) = groups.get(output.group) else {
+        return false;
+    };
     match group {
         TypedGroupPlan::Numeric { .. } => match output.kind {
             TypedOutputKind::Statistic(Statistic::Count) => output.storage == OutputStorage::Count,
