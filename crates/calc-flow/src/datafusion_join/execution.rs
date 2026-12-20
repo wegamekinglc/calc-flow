@@ -12,10 +12,13 @@ use datafusion::{
                 TimestampSecondType,
             },
         },
+        buffer::NullBuffer,
         compute::{concat, concat_batches, take},
-        datatypes::{DataType, Schema, SchemaRef, TimeUnit},
+        datatypes::{ArrowPrimitiveType, DataType, Schema, SchemaRef, TimeUnit},
+        downcast_primitive_array,
         error::ArrowError,
         record_batch::RecordBatch,
+        util::bit_util::apply_bitwise_binary_op,
     },
     common::{DataFusionError, Result as DataFusionResult},
     physical_plan::{
@@ -255,8 +258,35 @@ impl AsofLeftOutput {
 
 fn take_range(output: &ArrayRef, start: usize, count: usize) -> DataFusionResult<ArrayRef> {
     // A bare slice could keep a much larger input alive in the result.
-    let indices = UInt64Array::from_iter_values(start as u64..(start + count) as u64);
-    take(output, &indices, None).map_err(arrow)
+    let column = output.as_ref();
+    downcast_primitive_array!(
+        column => Ok(copy_primitive_range(column, start, count)),
+        _ => {
+            let indices = UInt64Array::from_iter_values(start as u64..(start + count) as u64);
+            take(output, &indices, None).map_err(arrow)
+        }
+    )
+}
+
+fn copy_primitive_range<T: ArrowPrimitiveType>(
+    column: &PrimitiveArray<T>,
+    start: usize,
+    count: usize,
+) -> ArrayRef {
+    let nulls = column
+        .nulls()
+        .filter(|bits| bits.null_count() > 0 && count > 0)
+        .and_then(|bits| {
+            // Copy even byte-aligned bitmaps and match take's all-valid representation.
+            let offset = bits.offset() + start;
+            let mut validity = vec![0_u8; count.div_ceil(8)];
+            apply_bitwise_binary_op(&mut validity, 0, bits.validity(), offset, count, |_, b| b);
+            NullBuffer::from_unsliced_buffer(validity, count)
+        });
+    let values = column.values()[start..start + count].to_vec();
+    Arc::new(
+        PrimitiveArray::<T>::new(values.into(), nulls).with_data_type(column.data_type().clone()),
+    )
 }
 
 struct AsofState {
