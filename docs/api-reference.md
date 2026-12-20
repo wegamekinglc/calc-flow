@@ -19,7 +19,7 @@ For the published packages below, see
 | Surface    | Package or path                | Purpose                                    |
 |------------|--------------------------------|--------------------------------------------|
 | Python API | `calc-flow-python==2026.12.20` | Expressions, Arrow execution, integrations |
-| Rust core  | `calc-flow = "=2026.12.20"`    | Internal runtime and extension contracts   |
+| Rust core  | `calc-flow = "2026.12.20"`     | Internal runtime and extension contracts   |
 
 For examples and lifecycle detail, see the [executable example guide](examples.md),
 [Rust runtime reference](rust-api.md), [Python API](python-api.md), and
