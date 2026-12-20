@@ -360,7 +360,7 @@ async fn test_fixed_groups_release_all_admitted_input_arrays_and_buffers() {
     let raw_records = operator
         .retained
         .as_ref()
-        .map_or(0, |state| state.records.len());
+        .map_or(0, |state| state.records().len());
     let pinned_arrays = owners
         .iter()
         .flat_map(|owner| &owner.arrays)
@@ -496,7 +496,7 @@ async fn test_decimal_avg_scalar_and_grouped_discard_history_after_empty_null_pr
         let raw = operator
             .retained
             .as_ref()
-            .map_or(0, |state| state.records.len());
+            .map_or(0, |state| state.records().len());
         completed.push((state, native, raw));
     }
     let raw = completed.iter().map(|(_, _, raw)| *raw).collect::<Vec<_>>();

@@ -108,7 +108,7 @@ async fn assert_two_batches_plan_once(query: &str) {
             )
         } else {
             let retained = operator.retained.as_ref().unwrap();
-            (retained.rows, retained.records[0].schema())
+            (retained.rows, retained.records()[0].schema())
         };
         assert_eq!(retained_rows, 4 * (sequence + 1));
         assert_eq!(physical.fields().len(), 2);

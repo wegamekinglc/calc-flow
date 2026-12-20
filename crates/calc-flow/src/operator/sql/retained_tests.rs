@@ -10,6 +10,55 @@ use super::*;
 
 const RAW_SUM: &str = "SELECT SUM(abs(value)) AS total FROM events WHERE value IS NOT NULL";
 
+#[tokio::test]
+async fn retained_query_shares_the_accepted_record_descriptors() {
+    let (mut op, job, mut collector) = setup(RAW_SUM);
+    let context = StreamOperatorContext::new(&job, "totals", None);
+    for seq in 0..3 {
+        let (input, _, _) = wide_input(seq);
+        op.process_data("events", input, &context, &mut collector)
+            .await
+            .unwrap();
+        collector.drain("output");
+    }
+    let state = op.retained.as_ref().unwrap();
+    let runtime = op.stream_state.runtime().unwrap();
+    let first = state.materialize(runtime, &op.name).unwrap();
+    let second = state.materialize(runtime, &op.name).unwrap();
+    let records = first.batch.table_payload().unwrap().batches();
+    assert_eq!(records.len(), 3);
+    assert!(std::ptr::eq(
+        records,
+        second.batch.table_payload().unwrap().batches()
+    ));
+}
+
+#[tokio::test]
+async fn retained_query_shares_first_input_across_metadata_changes_without_its_cursor() {
+    let (mut op, job, mut collector) = setup(RAW_SUM);
+    let context = StreamOperatorContext::new(&job, "totals", None);
+    let cursor = Arc::new(crate::Cursor::new("events", vec![1], JsonMap::new()).unwrap());
+    let input = batch(&[2, -3]).with_source_cursor(Some(cursor.clone()));
+    let latest = BatchMetadata::new("latest", 2, JsonMap::new()).unwrap();
+    for incoming in [input.clone(), batch(&[]).with_metadata(latest.clone())] {
+        op.process_data("events", incoming, &context, &mut collector)
+            .await
+            .unwrap();
+        collector.drain("output");
+    }
+    let state = op.retained.as_ref().unwrap();
+    let current = state
+        .materialize(op.stream_state.runtime().unwrap(), &op.name)
+        .unwrap();
+    assert_eq!(current.batch.metadata(), &latest);
+    assert!(current.batch.source_cursor().is_none());
+    assert!(Arc::ptr_eq(&cursor, &input.source_cursor().unwrap()));
+    assert!(std::ptr::eq(
+        current.batch.table_payload().unwrap().batches(),
+        input.table_payload().unwrap().batches()
+    ));
+}
+
 fn wide_input(sequence: u64) -> (Batch, Weak<dyn Array>, Buffer) {
     let unused: ArrayRef = Arc::new(StringArray::from(vec![
         "unused payload".repeat(1024),
@@ -67,7 +116,7 @@ fn retained_names(operator: &SqlOperator) -> Vec<String> {
             .physical_schema()
             .clone()
     } else {
-        operator.retained.as_ref().unwrap().records[0].schema()
+        operator.retained.as_ref().unwrap().records()[0].schema()
     };
     schema
         .fields()

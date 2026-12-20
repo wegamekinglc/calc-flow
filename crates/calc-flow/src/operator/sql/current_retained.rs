@@ -140,11 +140,11 @@ fn capture_binding(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<RetainedBinding> {
     let logical = state.projection.as_ref().map_or_else(
-        || state.records[0].schema(),
+        || state.records()[0].schema(),
         |projection| projection.columns.logical_schema().clone(),
     );
     let binding = binding(operator, &logical, check)?;
-    if binding.physical != state.records[0].schema()
+    if binding.physical != state.records()[0].schema()
         || binding.projection.is_some() != state.projection.is_some()
     {
         return Err(sql_state_error(
@@ -182,8 +182,8 @@ fn capture_metadata(
         Ok(metadata.clone())
     } else {
         metadata::encode(
-            &state.metadata,
-            metadata::reserve(runtime, &state.metadata, &operator.name)?,
+            state.batch.metadata(),
+            metadata::reserve(runtime, state.batch.metadata(), &operator.name)?,
             check,
         )
     }
@@ -594,13 +594,12 @@ fn restored_records(
         table.schema().fields().len(),
         1,
     )?;
-    let mut retained = RetainedSqlInput {
-        records: Vec::new(),
-        metadata: latest,
+    let retained = RetainedSqlInput {
+        batch: decoded.with_metadata(latest),
         projection,
         projection_checked: true,
         backing_reservations: vec![backing.clone()],
-        reservation: None,
+        reservation: runtime.incremental_reservation(&operator.name),
         segment: Some(ipc::SqlInputSegment::restored(
             snapshot.segments["input-retained"].clone(),
             backing,
@@ -609,13 +608,7 @@ fn restored_records(
         rows: control.rows,
         bytes: control.bytes,
     };
-    retained.reserve_append(
-        table.batches().len(),
-        runtime,
-        &operator.name,
-        table.schema().fields().len(),
-    )?;
-    retained.records.extend(table.batches().iter().cloned());
+    retained.reserve_restored(&operator.name)?;
     Ok(RestoredRecords {
         retained,
         metadata,

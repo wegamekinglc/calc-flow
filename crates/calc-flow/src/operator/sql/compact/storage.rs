@@ -167,7 +167,7 @@ fn update_columns(
     } else {
         if let Some(state) = operator.retained.as_ref() {
             check_schema(
-                &state.records[0].schema(),
+                state.records()[0].schema_ref(),
                 prepared.batch.table_payload()?.schema(),
             )?;
         }
