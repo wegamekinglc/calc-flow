@@ -16,6 +16,8 @@ _ARRAY_SUPPORT = (
 )
 _STREAM_SOURCE = "067565aaad2abe397a781b331ff25de43af4d58be26baad4323e383eaa5409c0"
 _STREAM_ORACLE = "5c54407bde1fb0835b79dc4984776e9fe63d100d12f6047f3875533b51cb49a4"
+_DATAFUSION_SOURCE = "c3fc3b3916209146650badb4c6089c6d49571a458e7e0c94fda8fe5071884a5e"
+_DATAFUSION_ORACLE = "e88c87149c4c2d0278198f6515ceef1478865c8585d5ed417bc1a734b8492813"
 ORACLE_HASHES = {
     "benchmarks/test_array_kernel.py": {
         "source": (
@@ -41,11 +43,11 @@ ORACLE_HASHES = {
     "benchmarks/test_datafusion.py": {
         "source": (
             "3e1ba0775fe6d81581c302fba3f3f1f59eb56e253867fd5e6703f3b610ac8451",
-            "c3fc3b3916209146650badb4c6089c6d49571a458e7e0c94fda8fe5071884a5e",
+            _DATAFUSION_SOURCE,
         ),
         "datafusion_oracles": (
             None,  # This module did not exist in the release checkout.
-            "e88c87149c4c2d0278198f6515ceef1478865c8585d5ed417bc1a734b8492813",
+            _DATAFUSION_ORACLE,
         ),
     },
     "benchmarks/test_runtime.py": {
@@ -106,6 +108,33 @@ STREAM_OPERATOR_CASES = frozenset(
 )
 
 
+# calc-flow-python-v2026.12.17 -> 8d1fc7ab made post-timing assertions
+# explicit. The tests still time only plan.execute with the same inputs.
+DATAFUSION_ORACLE_HASHES = {
+    "source": (_DATAFUSION_SOURCE,) * 2,
+    "datafusion_oracles": (
+        _DATAFUSION_ORACLE,
+        "de727e74eb02d31c0dd173ab7044f93cab5502d482c2529bfd3f496308db34d7",
+    ),
+}
+DATAFUSION_CASES = frozenset(
+    f"benchmarks/test_datafusion.py::test_{node}"
+    for scale in LEGACY_SCALES
+    for node in (
+        f"projection_and_calculated_column[{scale}]",
+        f"filter_selectivity[{scale}]",
+        f"group_by_aggregation[{scale}]",
+        f"join_cardinality[{scale}]",
+        f"window_function[{scale}]",
+        f"builtin_versus_registered_udf[{scale}-builtin]",
+        f"builtin_versus_registered_udf[{scale}-registered_udf]",
+        f"execution_configuration[{scale}-1024-1]",
+        f"execution_configuration[{scale}-8192-2]",
+        f"repeated_compiled_plan_execution[{scale}]",
+    )
+)
+
+
 def _python_nodes(scale: str):
     for suite, scope in (
         ("kernel", "backend_kernel"),
@@ -124,19 +153,6 @@ def _python_nodes(scale: str):
                     f"[{scale}-array_{workload}-{backend}]"
                 )
     for node in (
-        f"projection_and_calculated_column[{scale}]",
-        f"filter_selectivity[{scale}]",
-        f"group_by_aggregation[{scale}]",
-        f"join_cardinality[{scale}]",
-        f"window_function[{scale}]",
-        f"builtin_versus_registered_udf[{scale}-builtin]",
-        f"builtin_versus_registered_udf[{scale}-registered_udf]",
-        f"execution_configuration[{scale}-1024-1]",
-        f"execution_configuration[{scale}-8192-2]",
-        f"repeated_compiled_plan_execution[{scale}]",
-    ):
-        yield f"benchmarks/test_datafusion.py::test_{node}"
-    for node in (
         f"projection_twenty_derived_columns[{scale}]",
         f"sce05_row_local_milestone_pair[{scale}]",
         f"sce08_temporal_milestone_pair[{scale}]",
@@ -154,6 +170,7 @@ def _python_nodes(scale: str):
 
 ORACLE_CASES = {
     "python": STREAM_OPERATOR_CASES
+    | DATAFUSION_CASES
     | frozenset(name for scale in LEGACY_SCALES for name in _python_nodes(scale)),
     "lifecycle": frozenset(
         {

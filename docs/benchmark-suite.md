@@ -691,6 +691,14 @@ ordered helper change. All four blocks must match the same pinned test file,
 `warm_stream.py` and `rolling_indicator_comparison.py`. The report retains
 both helper hashes under `oracle_report_operator_oracles_sha256`.
 
+Commit `8d1fc7ab` made the DataFusion result checks explicit so they also
+run under optimized Python. All ten DataFusion cases at each of the four
+scales still time only `plan.execute`. For the December 17 release comparison,
+all four blocks must match the pinned `test_datafusion.py` and the ordered
+`datafusion_oracles.py` hashes. The report records both helper hashes under
+`oracle_datafusion_oracles_sha256`. Any additional helper change invalidates
+the comparison.
+
 For an older baseline, a reviewed node can receive `new-coverage` only if
 the sealed Git tree lacks its test file. Both baseline blocks must be
 populated, and both candidate blocks must agree on identity and match the

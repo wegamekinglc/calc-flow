@@ -20,6 +20,8 @@ from scripts.benchmark_suite.normalize import pytest_rows, read_json
 from scripts.benchmark_suite.process import ROOT, child_environment, command, install
 from scripts.benchmark_suite.provenance import harness_sha256
 from scripts.benchmark_suite.pytest_sources import (
+    DATAFUSION_CASES,
+    DATAFUSION_ORACLE_HASHES,
     ORACLE_CASES,
     ORACLE_HASHES,
     STREAM_OPERATOR_CASES,
@@ -29,9 +31,22 @@ from scripts.benchmark_suite.pytest_sources import (
 from scripts.benchmark_suite.report import comparison, validate_shards
 from scripts.toolkit import FULL_SHA, git_output, sha256_file
 
-_SOURCE_CHANGE = "benchmark benchmark_source_sha256 changed; no timing classification"
-_REPORT_ORACLE = "benchmark_report_operator_oracles_sha256"
-_REPORT_ORACLE_CHANGE = f"benchmark {_REPORT_ORACLE} changed; no timing classification"
+
+def _change_message(field: str) -> str:
+    return f"benchmark {field} changed; no timing classification"
+
+
+_SOURCE_CHANGE = _change_message("benchmark_source_sha256")
+_HELPER_CHANGES = {
+    _change_message("benchmark_report_operator_oracles_sha256"): (
+        STREAM_OPERATOR_CASES,
+        STREAM_ORACLE_HASHES,
+    ),
+    _change_message("benchmark_datafusion_oracles_sha256"): (
+        DATAFUSION_CASES,
+        DATAFUSION_ORACLE_HASHES,
+    ),
+}
 # Commit 83088c5d removed an obsolete profile label from an untimed plan assertion.
 _ROLLING_EXPLAIN_SOURCES = {
     "baseline": "9abc1fc9a800ee545bc70c83b7c5550e0323f49eb34959b2d3f699a0d0b6fd4f",
@@ -311,12 +326,10 @@ def _block_row(
         transition = {}
         if problem == _SOURCE_CHANGE:
             transition = _reviewed_pytest_source(shard["family"], name, blocks)
-        elif (
-            problem == _REPORT_ORACLE_CHANGE
-            and shard["family"] == "python"
-            and name in STREAM_OPERATOR_CASES
-        ):
-            transition = _reviewed_oracle(name, blocks, STREAM_ORACLE_HASHES)
+        elif shard["family"] == "python" and problem in _HELPER_CHANGES:
+            cases, hashes = _HELPER_CHANGES[problem]
+            if name in cases:
+                transition = _reviewed_oracle(name, blocks, hashes)
         if not transition:
             return {**row, "status": "error", "error": problem}
         row["metadata"] = {**row["metadata"], **transition}
@@ -356,7 +369,7 @@ def block_problem(name: str, blocks: dict, *, rust: bool = False) -> str | None:
 def _descriptor_problem(rows: list[dict]) -> str | None:
     for key in ("rows", "scope"):
         if any(row[key] != rows[0][key] for row in rows):
-            return f"benchmark {key} changed; no timing classification"
+            return _change_message(key)
     return None
 
 
@@ -389,21 +402,24 @@ def _matching_fingerprints_problem(
         if key == "dependency_fingerprint" and not check_dependency:
             continue
         if any(row.get(key) != metadata[0].get(key) for row in metadata):
-            return f"benchmark {key} changed; no timing classification"
+            return _change_message(key)
     source = metadata[0].get("benchmark_source_sha256")
     if any(row.get("benchmark_source_sha256") != source for row in metadata):
         return _SOURCE_CHANGE
-    # Check the one independently reviewed helper last so its change cannot
-    # mask a mismatch in another helper.
+    # A reviewed helper change must be the only differing helper.
     helpers = {
         key
         for row in metadata
         for key in row
         if key.startswith("benchmark_") and key.endswith("_sha256")
     } - {"benchmark_source_sha256", "benchmark_support_sha256"}
-    for key in sorted(helpers, key=lambda field: (field == _REPORT_ORACLE, field)):
-        if any(key not in row or row[key] != metadata[0].get(key) for row in metadata):
-            return f"benchmark {key} changed; no timing classification"
+    changed = sorted(
+        key
+        for key in helpers
+        if any(key not in row or row[key] != metadata[0].get(key) for row in metadata)
+    )
+    if changed:
+        return _change_message(", ".join(changed))
     return None
 
 
