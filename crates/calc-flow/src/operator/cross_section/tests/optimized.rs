@@ -1,6 +1,89 @@
 use super::*;
 
 #[test]
+fn reversed_sequence_runs_copy_the_shared_timestamp_only_once() {
+    use datafusion::arrow::compute::concat_batches;
+
+    let sorted = RecordBatch::try_new(
+        Arc::new(input_schema()),
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from_iter_values((0..12288).map(|i| 1 + i / 8192))
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(StringArray::from(vec!["A"; 12288])),
+            Arc::new(StringArray::from(vec![None::<&str>; 12288])),
+            Arc::new(UInt64Array::from_iter_values(0..12288)),
+            Arc::new(Float64Array::from_iter(
+                (0..12288).map(|i| (i % 7 != 0).then_some(f64::from(i))),
+            )),
+        ],
+    )
+    .unwrap();
+    let op = mean_operator();
+    let pending = sorted.slice(4096, 4096);
+    let incoming = concat_batches(
+        sorted.schema_ref(),
+        [&sorted.slice(0, 4096), &sorted.slice(8192, 4096)],
+    )
+    .unwrap();
+    let mut joined = None;
+    let cost = allocation_counter::measure(|| {
+        joined = columnar::join_advancing(&pending, &incoming, &op.compiled);
+    });
+    assert_eq!(joined.as_ref(), Some(&sorted));
+    eprintln!("Reversed boundary: {cost:?}");
+    // One 12,288-row output uses 33 bytes per row plus nulls and Arrow headers.
+    assert!(cost.bytes_total < 512 * 1024, "{cost:?}");
+}
+
+#[test]
+fn shared_timestamp_checks_the_entire_incoming_prefix() {
+    let op = mean_operator();
+    let base = mean_input_record();
+    let mut columns = base.columns().to_vec();
+    columns[0] = Arc::new(TimestampMicrosecondArray::from(vec![1, 1, 1, 2]).with_timezone("UTC"));
+    columns[1] = Arc::new(StringArray::from(vec!["A", "B", "C", "D"]));
+    let sorted = RecordBatch::try_new(base.schema(), columns).unwrap();
+    let incoming =
+        datafusion::arrow::compute::take_record_batch(&sorted, &UInt64Array::from(vec![0, 2, 3]))
+            .unwrap();
+    let pending = sorted.slice(1, 1);
+    let joined = columnar::join_advancing(&pending, &incoming, &op.compiled);
+    assert_eq!(joined.as_ref(), Some(&sorted));
+    let duplicate = sorted.slice(2, 1);
+    assert!(columnar::join_advancing(&duplicate, &incoming, &op.compiled).is_none());
+}
+
+#[test]
+fn reversed_runs_preserve_compaction_of_hidden_null_bytes() {
+    let op = mean_operator();
+    let base = mean_input_record();
+    let pending = base.slice(1, 1);
+    let incoming = datafusion::arrow::compute::concat_batches(
+        base.schema_ref(),
+        [&base.slice(0, 1), &base.slice(2, 2)],
+    )
+    .unwrap();
+    let (offsets, values, _) = StringArray::from(vec!["hidden", "a", "b"]).into_parts();
+    let mut columns = incoming.columns().to_vec();
+    columns[2] = Arc::new(StringArray::new(
+        offsets,
+        values,
+        Some(vec![false, true, true].into()),
+    ));
+    let incoming = RecordBatch::try_new(base.schema(), columns).unwrap();
+    let joined = columnar::join_advancing(&pending, &incoming, &op.compiled).unwrap();
+    let payload = joined
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(payload.value_offsets(), &[0, 0, 0, 1, 2]);
+    assert_eq!(payload.null_count(), 2);
+}
+
+#[test]
 fn repeated_disorder_sorts_only_one_distinct_entity_cycle() {
     let cycle = ["z", "a", "ä", "bb"];
     let rows = 2048;
