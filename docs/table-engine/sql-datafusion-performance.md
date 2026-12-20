@@ -347,6 +347,13 @@ admission credits. The job keeps at most eight cleared vectors, each for
 16,384 to 65,536 selected 64-bit values (128 to 512 KiB). A worker reuses
 a vector only when its capacity exactly matches the new column length.
 
+If the job has no idle vectors, the submitting task can reserve capacity
+for a masked UInt64 filter. It samples the first and last complete 64-row
+groups and any partial tail for regularly spaced matches. These empty
+vectors count toward the same 4 MiB limit. Workers still check every row.
+If a block has a different number of matches, it uses a vector sized for
+the actual result.
+
 Each vector returns to the job only after its last Arrow reference is gone,
 including slices exported to Python. Holding results can therefore require
 new allocations. Closing the job releases its idle storage. Outputs held

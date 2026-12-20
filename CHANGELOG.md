@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-20 — Check the first 64 rows of eligible masked UInt64
+  [stream filters](docs/table-engine/sql-datafusion-performance.md#uint64-filter-predicates)
+  without allocating. For regularly spaced matches, reserve output capacity
+  before dispatching workers within the existing 4 MiB idle limit per job.
+
 - 2026-12-19 — Run the state and manifest write checks concurrently during
   [managed checkpoint startup](docs/table-engine/runtime-envelope.md#manifest-publication-and-recovery).
   Sync the common parent of the three fixed local state directories once

@@ -342,6 +342,32 @@ async fn managed_filter_holds_no_live_output_in_its_idle_buffers() {
     assert_eq!(table(&second).num_rows(), 65_536);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regular_filter_reserves_output_before_the_workers_run() {
+    use std::sync::atomic::AtomicUsize;
+
+    let owner = JobMorselOwner::new(7, 4, Arc::default());
+    let job = managed_job(&owner);
+    let context =
+        StreamOperatorContext::new(&job, "quotes", None).with_task_id(Some(TaskId::new(1)));
+    let buffers = owner.filter_buffers().unwrap();
+    let reserved = Arc::new(AtomicUsize::default());
+    let seen = Arc::clone(&reserved);
+    owner.set_hooks(MorselTestHooks {
+        before_run: Some(Arc::new(move |_| {
+            seen.fetch_max(buffers.idle_bytes(), Ordering::Relaxed);
+        })),
+        ..MorselTestHooks::default()
+    });
+    let batch = input(300_001);
+    let program = compile(&batch, "sequence % 4 = 1").await;
+    let result = program.evaluate(&batch, "quotes", &context).await.unwrap();
+    assert_eq!(result.num_rows(), 75_000);
+    assert_eq!(reserved.load(Ordering::Relaxed), 75_000 * 16);
+    assert_eq!(owner.filter_buffers().unwrap().idle_bytes(), 0);
+    owner.close_and_drain().await.unwrap();
+}
+
 #[test]
 fn managed_filter_shares_the_node_name_across_blocks() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -361,6 +387,8 @@ fn managed_filter_shares_the_node_name_across_blocks() {
             .unwrap()
     };
     let expected = filter("quotes");
+    // Both measurements must start with the same idle output capacity.
+    drop(filter("quotes"));
     // Amplify per-ticket copies without depending on the sizes of runtime
     // bookkeeping structures. Measure only the operator's calling thread.
     let long_name = "q".repeat(16_384);

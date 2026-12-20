@@ -140,6 +140,33 @@ fn extend_strided(output: &mut Vec<u64>, values: &[u64], stride: usize) {
     }
 }
 
+// Sample the ends to reserve capacity on the submitting thread. Blocks
+// start at word boundaries. Workers still count every hit and take only
+// an exact match, even if the interior has a different pattern.
+pub(super) fn prepare_strided_buffers(
+    buffers: &FilterBuffers,
+    values: &[u64],
+    mask: u64,
+    expected: u64,
+    block_rows: usize,
+) {
+    let (words, tail) = values.as_chunks::<64>();
+    let first = pack_word(&words[0], mask, expected);
+    let last = pack_word(tail, mask, expected);
+    let Some(stride) = selection_stride(first, last, tail.len()) else {
+        return;
+    };
+    if !same_masked_values(&words[0], &words[words.len() - 1], mask) {
+        return;
+    }
+    let start = first.trailing_zeros() as usize;
+    buffers.prepare_pairs(
+        values
+            .chunks(block_rows)
+            .map(|block| block.len().saturating_sub(start).div_ceil(stride)),
+    );
+}
+
 pub(super) fn filter_masked_pair(
     batch: &RecordBatch,
     values: &[u64],
@@ -453,6 +480,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn strided_reservation_is_only_a_hint_when_middle_rows_change() {
+        let mut values = (0..131_073).collect::<Vec<u64>>();
+        let pool = FilterBuffers::default();
+        values[12_344] ^= 1;
+        values[131_072] ^= 1;
+        prepare_strided_buffers(&pool, &values, 3, 0, 131_136);
+        assert_eq!(pool.idle_bytes(), 0);
+        values.pop();
+        values[131_071] = 0;
+        prepare_strided_buffers(&pool, &values, 3, 0, 131_072);
+        assert_eq!(pool.idle_bytes(), 0);
+        values[131_071] = 131_071;
+        prepare_strided_buffers(&pool, &values, 3, 0, 131_072);
+        assert_eq!(pool.idle_bytes(), 32_768 * 16);
+
+        let ids: ArrayRef = Arc::new(UInt64Array::from(values.clone()));
+        let batch = RecordBatch::try_from_iter([("a", Arc::clone(&ids)), ("b", ids)]).unwrap();
+        let keep: BooleanArray = values.iter().map(|v| Some(v % 4 == 0)).collect();
+        let actual =
+            filter_masked_pair(&batch, &values, 3, 0, PairOutput::Block(Some(&pool))).unwrap();
+        assert_eq!(actual, filter_record_batch(&batch, &keep).unwrap());
+        assert_eq!(pool.idle_bytes(), 32_768 * 16);
     }
 
     #[test]
