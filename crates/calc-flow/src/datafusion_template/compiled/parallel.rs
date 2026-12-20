@@ -201,6 +201,7 @@ impl CompiledExpression {
         let (block_rows, buffers) = block_layout(owner, projected.num_rows(), lanes);
         let group_rows = lanes * block_rows;
         let runner = ManagedMorselRunner::new(job, Some(lanes))?;
+        prepare_output(predicate, &projected, block_rows, buffers.as_ref());
         for offset in (0..projected.num_rows()).step_by(group_rows) {
             job.check_cancelled()?;
             let end = offset.saturating_add(group_rows).min(projected.num_rows());
@@ -246,10 +247,41 @@ impl CompiledExpression {
 // serial kernel check every row and share the input buffers in that case.
 fn matches_prefix(predicate: &Predicate, record: &RecordBatch, name: &str) -> Result<bool> {
     const WORD: usize = u64::BITS as usize;
+    // Admission has already ruled out nulls and short records.
+    if let Predicate::MaskedEq {
+        index,
+        mask,
+        expected,
+    } = predicate
+    {
+        let column = datafusion::common::cast::as_uint64_array(record.column(*index))
+            .map_err(|error| datafusion_error(Some(name), error))?;
+        return Ok(column.values()[..WORD]
+            .iter()
+            .all(|v| v & mask == *expected));
+    }
     predicate
         .evaluate(&record.slice(0, WORD))
         .and_then(|mask| Ok(as_boolean_array(&mask)?.true_count() == WORD))
         .map_err(|error| datafusion_error(Some(name), error))
+}
+
+fn prepare_output(
+    predicate: &Predicate,
+    record: &RecordBatch,
+    block_rows: usize,
+    buffers: Option<&FilterBuffers>,
+) {
+    if let Some(buffers) = buffers
+        && let Predicate::MaskedEq {
+            index,
+            mask,
+            expected,
+        } = predicate
+        && let Ok(column) = datafusion::common::cast::as_uint64_array(record.column(*index))
+    {
+        selection::prepare_strided_buffers(buffers, column.values(), *mask, *expected, block_rows);
+    }
 }
 
 fn only_columns(tail: &[Step]) -> bool {
@@ -347,4 +379,30 @@ fn recycling_requires_one_group_and_room_for_idle_storage() {
     assert!(block_layout(&owner, MIN_ROWS, MAX_LANES).1.is_some());
     owner.cap_bytes_before_start(limit - 1);
     assert!(block_layout(&owner, MIN_ROWS, MAX_LANES).1.is_none());
+}
+
+#[test]
+fn masked_prefix_checks_only_the_first_word_without_allocating() {
+    use datafusion::arrow::array::{ArrayRef, UInt64Array};
+
+    let predicate = Predicate::MaskedEq {
+        index: 0,
+        mask: 3,
+        expected: 2,
+    };
+    for mismatch in [0, 63, 64] {
+        let values =
+            UInt64Array::from_iter_values((0..66).map(|i| if i == mismatch + 1 { 3 } else { 2 }));
+        let column: ArrayRef = Arc::new(values);
+        let record = RecordBatch::try_from_iter([("id", column)])
+            .unwrap()
+            .slice(1, 65);
+        let allocations = allocation_counter::measure(|| {
+            assert_eq!(
+                matches_prefix(&predicate, &record, "id").unwrap(),
+                mismatch == 64
+            );
+        });
+        assert_eq!(allocations.count_total, 0);
+    }
 }

@@ -1329,7 +1329,8 @@ Arrow schema (including metadata) and partition count. Evaluation uses the
 planned output schema and SQL visible-slice collection limits. The cache
 holds at most eight templates and no input rows. Filter state is fresh on
 each call. A parallel filter can reuse cleared output vectors within a job
-after the last reader releases them, with up to 4 MiB of idle capacity per job.
+after the last reader releases them. The 4 MiB idle capacity per job includes
+[reservations for regularly spaced matches](sql-datafusion-performance.md#uint64-filter-predicates).
 Selected UDFs, non-immutable functions,
 non-row-local plans, limits, ordered scans and unsupported templates retain the
 SQL path. SQL fallback can bind input-free templates when the query,

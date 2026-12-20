@@ -17,6 +17,19 @@ pub(crate) struct FilterBuffers(Arc<FreeList>);
 impl FilterBuffers {
     pub(crate) const MAX_BYTES: usize = SLOTS * MAX_WORDS * size_of::<u64>();
 
+    // Reserve uninitialized capacity on the submitting thread when earlier
+    // outputs are still held. Never evict recycled buffers for an estimate.
+    pub(crate) fn prepare_pairs(&self, counts: impl IntoIterator<Item = usize>) {
+        let mut free = self.0.lock();
+        if !free.is_empty() {
+            return;
+        }
+        for count in counts.into_iter().take(SLOTS / 2).filter(|&n| eligible(n)) {
+            free.push(Vec::with_capacity(count));
+            free.push(Vec::with_capacity(count));
+        }
+    }
+
     pub(crate) fn take(&self, count: usize) -> Vec<u64> {
         if eligible(count) {
             let mut free = self.0.lock();
@@ -87,6 +100,26 @@ impl FilterBuffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_pairs_are_bounded_and_never_reclaim_a_live_column() {
+        let pool = FilterBuffers::default();
+        let count = MAX_WORDS / 2;
+        pool.prepare_pairs([count, MAX_WORDS, 8, MAX_WORDS + 1]);
+        assert_eq!(pool.idle_bytes(), 2 * (count + MAX_WORDS) * 8);
+        let mut first = pool.take(count);
+        first.resize(count, 1);
+        let held = pool.publish(first);
+        pool.prepare_pairs([MAX_WORDS; 8]);
+        assert_eq!(pool.idle_bytes(), (count + 2 * MAX_WORDS) * 8);
+        let second = pool.take(count);
+        assert_ne!(second.as_ptr().cast::<u8>(), held.as_ptr());
+        assert!(held.typed_data::<u64>().iter().all(|&word| word == 1));
+
+        let empty = FilterBuffers::default();
+        empty.prepare_pairs([MAX_WORDS; 8]);
+        assert_eq!(empty.idle_bytes(), FilterBuffers::MAX_BYTES);
+    }
 
     #[test]
     fn only_the_last_reader_can_return_a_vector_to_its_job() {
