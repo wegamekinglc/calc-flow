@@ -4,8 +4,8 @@ use ahash::RandomState;
 use datafusion::{
     arrow::{
         array::{
-            Array, ArrayBuilder, ArrayRef, BooleanBufferBuilder, Float64Array, Float64Builder,
-            PrimitiveArray, StringArray, UInt64Array, UInt64Builder,
+            Array, ArrayBuilder, ArrayRef, Float64Array, Float64Builder, PrimitiveArray,
+            StringArray, UInt64Array, UInt64Builder,
             cast::AsArray,
             types::{
                 TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -18,6 +18,7 @@ use datafusion::{
         downcast_primitive_array,
         error::ArrowError,
         record_batch::RecordBatch,
+        util::bit_util::apply_bitwise_binary_op,
     },
     common::{DataFusionError, Result as DataFusionResult},
     physical_plan::{
@@ -278,9 +279,9 @@ fn copy_primitive_range<T: ArrowPrimitiveType>(
         .and_then(|bits| {
             // Copy even byte-aligned bitmaps and match take's all-valid representation.
             let offset = bits.offset() + start;
-            let mut validity = BooleanBufferBuilder::new(count);
-            validity.append_packed_range(offset..offset + count, bits.validity());
-            NullBuffer::from_unsliced_buffer(validity.build().into_inner(), count)
+            let mut validity = vec![0_u8; count.div_ceil(8)];
+            apply_bitwise_binary_op(&mut validity, 0, bits.validity(), offset, count, |_, b| b);
+            NullBuffer::from_unsliced_buffer(validity, count)
         });
     let values = column.values()[start..start + count].to_vec();
     Arc::new(

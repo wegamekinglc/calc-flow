@@ -5,9 +5,10 @@ use crate::datafusion::datafusion_join::tests::batch;
 fn contiguous_asof_values_avoid_indices_and_release_the_parent() {
     use datafusion::arrow::array::TimestampMicrosecondArray;
 
-    let input =
-        TimestampMicrosecondArray::from_iter((0..65536).map(|i| (i % 11 != 0).then_some(i)))
-            .with_timezone("UTC");
+    let input = (0..65536)
+        .map(|i| (i % 11 != 0).then_some(i))
+        .collect::<TimestampMicrosecondArray>()
+        .with_timezone("UTC");
     let slice: ArrayRef = Arc::new(input.slice(7, 32768));
     let mut output = None;
     let cost = allocation_counter::measure(|| {
@@ -25,7 +26,10 @@ fn contiguous_asof_values_avoid_indices_and_release_the_parent() {
             result.nulls().unwrap().validity(),
             expected.nulls().unwrap().validity()
         );
-        assert!(result.get_buffer_memory_size() < 512);
+        assert_eq!(
+            result.get_buffer_memory_size(),
+            expected.get_buffer_memory_size()
+        );
     }
     eprintln!("Contiguous ASOF: {cost:?}");
     assert!(cost.bytes_max < 72000, "{cost:?}");
