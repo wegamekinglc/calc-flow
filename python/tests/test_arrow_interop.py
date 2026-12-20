@@ -164,6 +164,9 @@ def test_metadata_helpers_accept_reader_stream_and_schema_exports() -> None:
         assert _decode_arrow_value(streamed).schema.equals(schema, check_metadata=True)
 
 
+@pytest.mark.skipif(
+    not hasattr(pa.Table, "__arrow_c_stream__"), reason="requires Arrow capsules"
+)
 def test_one_shot_arrow_stream_with_non_utf8_metadata_is_exported_once() -> None:
     schema = pa.schema([("x", pa.int64())], metadata=_METADATA)
     table = pa.table({"x": [1, 2]}, schema=schema)
