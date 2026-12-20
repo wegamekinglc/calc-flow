@@ -294,6 +294,7 @@ fn gather_words(
 
 // Decode four positions once for both columns. Appending the two arrays
 // checks output capacity per group instead of once per selected value.
+#[inline]
 fn gather_scattered(
     mut bits: u64,
     a: &[u64],
@@ -302,13 +303,15 @@ fn gather_scattered(
     out_b: &mut Vec<u64>,
 ) {
     for _ in 0..bits.count_ones() / 4 {
-        let indices: [usize; 4] = std::array::from_fn(|_| {
+        let [first, second, third, fourth] = std::array::from_fn(|_| {
             let i = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             i
         });
-        out_a.extend_from_slice(&indices.map(|i| a[i]));
-        out_b.extend_from_slice(&indices.map(|i| b[i]));
+        // Array::map can call a separate iterator for every element in
+        // portable release builds. Keep the four loads explicit.
+        out_a.extend_from_slice(&[a[first], a[second], a[third], a[fourth]]);
+        out_b.extend_from_slice(&[b[first], b[second], b[third], b[fourth]]);
     }
     while bits != 0 {
         let i = bits.trailing_zeros() as usize;
