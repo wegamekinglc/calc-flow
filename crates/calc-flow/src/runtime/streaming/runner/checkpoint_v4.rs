@@ -284,12 +284,36 @@ impl PageRestoreLayout {
     }
 }
 
+#[cfg(test)]
+static SNAPSHOT_MANIFEST_HANDOFFS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<usize, usize>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn record_snapshot_manifest_handoff(source: usize, worker: &Arc<V4Manifest>) {
+    SNAPSHOT_MANIFEST_HANDOFFS
+        .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap()
+        .insert(source, Arc::as_ptr(worker) as usize);
+}
+
+#[cfg(test)]
+pub(super) fn take_snapshot_manifest_handoff(source: usize) -> Option<usize> {
+    SNAPSHOT_MANIFEST_HANDOFFS
+        .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap()
+        .remove(&source)
+}
+
 pub(super) async fn load_snapshots<'a>(
     checkpoint: &OpenedCheckpointRuntime,
     manifest: &Arc<V4Manifest>,
     nodes: impl IntoIterator<Item = &'a RuntimeStreamNode>,
 ) -> Result<BTreeMap<String, OperatorStateSnapshot>> {
     let root = store_root(checkpoint);
+    #[cfg(test)]
+    let manifest_source = Arc::as_ptr(manifest) as usize;
     let manifest = Arc::clone(manifest);
     let layouts = nodes
         .into_iter()
@@ -302,6 +326,8 @@ pub(super) async fn load_snapshots<'a>(
         .collect::<Vec<_>>();
     let budget = V4InflightBudget::new(checkpoint.config.checkpoint_inflight_max_bytes);
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        record_snapshot_manifest_handoff(manifest_source, &manifest);
         let mut store = V4Store::new(root);
         layouts
             .into_iter()

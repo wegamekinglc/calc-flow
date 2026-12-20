@@ -105,6 +105,9 @@ mod tests {
 
     use chrono::Utc;
 
+    use super::super::{
+        CheckpointRuntimeSpec, ValidatedCheckpointRuntime, open_checkpoint_runtime,
+    };
     use super::{select_latest, *};
     use crate::JsonMap;
     use crate::state::v4::{JobKind, OperatorV4, SinkV4, SourceV4, V4Store, manifest_fingerprint};
@@ -113,7 +116,7 @@ mod tests {
     fn identity() -> PreparedManifestIdentity {
         PreparedManifestIdentity {
             pipeline_name: "pipeline".into(),
-            pipeline_fingerprint: "fingerprint".into(),
+            pipeline_fingerprint: "f".repeat(64),
             runtime_config_hash: "runtime".into(),
             source_ids: BTreeSet::from(["source".into()]),
             operator_ids: BTreeSet::from(["operator".into()]),
@@ -172,26 +175,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_loader_shares_the_selected_operator_directory() {
+    async fn snapshot_loader_shares_selected_manifest_with_worker() {
         let root = tempfile::tempdir().unwrap();
         let identity = identity();
         let mut store = V4Store::new(root.path().join("lineage"));
         store.publish_manifest(&manifest(&identity, 1)).unwrap();
-        let selected = select_latest(root.path(), &identity)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut worker = None;
-        let usage = allocation_counter::measure(|| {
-            worker = Some(Arc::clone(&selected.manifest));
-        });
-        eprintln!("Restore manifest handoff: {usage:?}");
-        assert_eq!(usage.count_total, 0);
-        let manifest = worker.unwrap();
-        assert!(Arc::ptr_eq(&manifest, &selected.manifest));
-        drop(selected);
-        assert_eq!(manifest.operators.len(), 1);
-        assert_eq!(manifest.epoch, 1);
+        let backend = Arc::new(
+            crate::LocalStateBackend::new(root.path().join("state"))
+                .await
+                .unwrap(),
+        );
+        let spec =
+            CheckpointRuntimeSpec::new(backend, root.path(), crate::StreamRuntimeConfig::default())
+                .unwrap();
+        let checkpoint = open_checkpoint_runtime(
+            ValidatedCheckpointRuntime { spec, identity },
+            &crate::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let manifest = Arc::clone(&checkpoint.selected_v4.as_ref().unwrap().manifest);
+        let source = Arc::as_ptr(&manifest) as usize;
+
+        let snapshots = super::super::checkpoint_v4::load_snapshots(
+            &checkpoint,
+            &manifest,
+            std::iter::empty::<&crate::pipeline::RuntimeStreamNode>(),
+        )
+        .await
+        .unwrap();
+        assert!(snapshots.is_empty());
+        let worker = super::super::checkpoint_v4::take_snapshot_manifest_handoff(source)
+            .expect("the restore worker must receive a manifest");
+        assert_eq!(
+            worker, source,
+            "the restore worker deep-cloned the manifest"
+        );
     }
 
     #[tokio::test]

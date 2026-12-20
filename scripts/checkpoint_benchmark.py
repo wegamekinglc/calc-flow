@@ -530,14 +530,16 @@ def common_statistics(samples: Sequence[float]) -> dict[str, object]:
         for index, sample in enumerate(samples)
     ]
     state = 0x4231_4331_4232_4332
+    mask = (1 << 64) - 1
     medians = []
     for _ in range(8_192):
         resample = []
         for _ in normalized:
-            state = (state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) & (
-                (1 << 64) - 1
-            )
-            resample.append(normalized[state % len(normalized)])
+            state ^= state >> 12
+            state ^= (state << 25) & mask
+            state ^= state >> 27
+            random = (state * 0x2545_F491_4F6C_DD1D) & mask
+            resample.append(normalized[random % len(normalized)])
         medians.append(_median(resample))
     medians.sort()
     median = _median(normalized)

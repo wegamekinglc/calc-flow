@@ -117,6 +117,11 @@ def _transform_type(
             data_type.run_end_type,
             _transform_type(data_type.value_type, metadata_transform),
         )
+    if isinstance(data_type, pa.ExtensionType):
+        storage = _transform_type(data_type.storage_type, metadata_transform)
+        return data_type.__arrow_ext_deserialize__(
+            storage, data_type.__arrow_ext_serialize__()
+        )
     return data_type
 
 
@@ -153,6 +158,13 @@ def _zero_column_batch(rows: int, schema: pa.Schema) -> pa.RecordBatch:
     )
 
 
+def _retype_array(value: pa.Array, data_type: pa.DataType) -> pa.Array:
+    if not isinstance(data_type, pa.ExtensionType):
+        return value
+    storage = value.storage if isinstance(value, pa.ExtensionArray) else value
+    return pa.ExtensionArray.from_storage(data_type, storage)
+
+
 def _with_schema(value: Any, schema: pa.Schema) -> Any:
     if value.num_columns == 0 and value.num_rows:
         if isinstance(value, pa.RecordBatch):
@@ -165,8 +177,23 @@ def _with_schema(value: Any, schema: pa.Schema) -> Any:
             schema=schema,
         )
     if isinstance(value, pa.RecordBatch):
-        return pa.RecordBatch.from_arrays(value.columns, schema=schema)
-    return pa.Table.from_arrays(value.columns, schema=schema)
+        return pa.RecordBatch.from_arrays(
+            [
+                _retype_array(array, field.type)
+                for array, field in zip(value.columns, schema)
+            ],
+            schema=schema,
+        )
+    return pa.Table.from_arrays(
+        [
+            pa.chunked_array(
+                [_retype_array(chunk, field.type) for chunk in column.chunks],
+                type=field.type,
+            )
+            for column, field in zip(value.columns, schema)
+        ],
+        schema=schema,
+    )
 
 
 def _encode_arrow_value(value: Any) -> Any:
