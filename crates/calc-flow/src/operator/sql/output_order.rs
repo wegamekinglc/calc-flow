@@ -5,7 +5,13 @@ use super::{
 };
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::{
-    arrow::compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take},
+    arrow::{
+        array::{Array, GenericStringArray, OffsetSizeTrait, UInt32Array},
+        compute::{
+            SortColumn, SortOptions, concat, concat_batches, interleave, lexsort_to_indices, take,
+        },
+        datatypes::DataType,
+    },
     logical_expr::{FetchType, Projection, SkipType, Sort},
 };
 
@@ -15,6 +21,10 @@ use crate::{
 };
 
 use super::native_expression::{NativeAggregateInput, describe_input, expression_work};
+
+#[cfg(test)]
+#[path = "output_order/tests.rs"]
+mod tests;
 
 struct Shape<'a> {
     projection: &'a Projection,
@@ -277,18 +287,15 @@ struct SortOutput {
 impl SortWork {
     fn run(self, lease: &MorselLease) -> Result<SortOutput> {
         lease.check()?;
-        let input = concat_batches(&self.schema, &self.records)
-            .map_err(|error| df_error(&self.name, error))?;
-        let keys = self.sort_keys(&input, lease)?;
-        let indices = lexsort_to_indices(
-            &keys,
-            self.fetch.map(|fetch| self.skip.saturating_add(fetch)),
-        )
-        .map_err(|error| df_error(&self.name, error))?;
-        let start = self.skip.min(indices.len());
-        let count = indices.len() - start;
-        let indices = indices.slice(start, count);
-        let columns = self.sorted_columns(&input, &indices, lease)?;
+        let columns = if let Some(index) = self.topk_key() {
+            self.topk_columns(index, lease)?
+        } else {
+            let input = concat_batches(&self.schema, &self.records)
+                .map_err(|error| df_error(&self.name, error))?;
+            let keys = self.sort_keys(&input, lease)?;
+            let indices = self.sorted_indices(&keys)?;
+            self.sorted_columns(&input, &indices, lease)?
+        };
         lease.check()?;
         let records = vec![
             RecordBatch::try_new(self.schema, columns)
@@ -302,6 +309,14 @@ impl SortWork {
 }
 
 impl SortWork {
+    fn sorted_indices(&self, keys: &[SortColumn]) -> Result<UInt32Array> {
+        let limit = self.fetch.map(|fetch| self.skip.saturating_add(fetch));
+        let indices =
+            lexsort_to_indices(keys, limit).map_err(|error| df_error(&self.name, error))?;
+        let start = self.skip.min(indices.len());
+        Ok(indices.slice(start, indices.len() - start))
+    }
+
     fn sort_keys(&self, input: &RecordBatch, lease: &MorselLease) -> Result<Vec<SortColumn>> {
         self.keys
             .iter()
@@ -323,7 +338,7 @@ impl SortWork {
     fn sorted_columns(
         &self,
         input: &RecordBatch,
-        indices: &datafusion::arrow::array::UInt32Array,
+        indices: &UInt32Array,
         lease: &MorselLease,
     ) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
         input
@@ -334,5 +349,139 @@ impl SortWork {
                 take(column.as_ref(), indices, None).map_err(|error| df_error(&self.name, error))
             })
             .collect::<Result<Vec<_>>>()
+    }
+}
+
+impl SortWork {
+    fn topk_key(&self) -> Option<usize> {
+        let limit = self.skip.checked_add(self.fetch?)?;
+        let index = self.direct_primitive_key()?;
+        // For narrow payloads the position pairs alone could exceed the
+        // savings from avoiding concatenation.
+        let has_strings = self
+            .schema
+            .fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8));
+        if !has_strings || !self.small_prefix(limit) {
+            return None;
+        }
+        self.schema
+            .fields()
+            .iter()
+            .enumerate()
+            .all(|(i, field)| i == index || self.can_interleave(i, field.data_type()))
+            .then_some(index)
+    }
+
+    fn direct_primitive_key(&self) -> Option<usize> {
+        let [key] = self.keys.as_slice() else {
+            return None;
+        };
+        let index = key.expression.downcast_ref::<super::Column>()?.index();
+        let field = self.schema.fields().get(index)?;
+        field.data_type().is_primitive().then_some(index)
+    }
+
+    fn small_prefix(&self, limit: usize) -> bool {
+        if self.records.len() < 2 || self.schema.fields().len() < 2 {
+            return false;
+        }
+        let rows = self.records.iter().try_fold(0_usize, |rows, record| {
+            if record.schema_ref() != &self.schema {
+                return None;
+            }
+            rows.checked_add(record.num_rows())
+        });
+        // Keep the extra batch lookups to a small fraction of the sort input.
+        rows.is_some_and(|rows| u32::try_from(rows).is_ok() && limit <= rows / 10)
+    }
+
+    fn can_interleave(&self, index: usize, data_type: &DataType) -> bool {
+        // Interleave can retain bytes behind nulls that take would drop.
+        if self
+            .records
+            .iter()
+            .any(|r| r.column(index).null_count() != 0)
+        {
+            return false;
+        }
+        match data_type {
+            DataType::Utf8 => self.offsets_fit::<i32>(index),
+            DataType::LargeUtf8 => self.offsets_fit::<i64>(index),
+            _ => data_type.is_primitive() || *data_type == DataType::Boolean,
+        }
+    }
+
+    // Preserve any offset overflow error that concatenating the full payload would report.
+    fn offsets_fit<O: OffsetSizeTrait>(&self, index: usize) -> bool {
+        self.records
+            .iter()
+            .try_fold(0_usize, |bytes, record| {
+                let array = record
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<GenericStringArray<O>>()?;
+                let offsets = array.value_offsets();
+                bytes.checked_add(offsets[array.len()].as_usize() - offsets[0].as_usize())
+            })
+            .and_then(O::from_usize)
+            .is_some()
+    }
+
+    fn column_parts(&self, index: usize) -> Vec<&dyn Array> {
+        self.records
+            .iter()
+            .map(|record| record.column(index).as_ref())
+            .collect()
+    }
+
+    fn topk_columns(
+        &self,
+        index: usize,
+        lease: &MorselLease,
+    ) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+        let key = SortColumn {
+            values: concat(&self.column_parts(index))
+                .map_err(|error| df_error(&self.name, error))?,
+            options: Some(self.keys[0].options),
+        };
+        lease.check()?;
+        let indices = self.sorted_indices(std::slice::from_ref(&key))?;
+        let positions = self.row_positions(&indices);
+        (0..self.schema.fields().len())
+            .map(|i| {
+                lease.check()?;
+                let output = if i == index {
+                    take(key.values.as_ref(), &indices, None)
+                } else {
+                    interleave(&self.column_parts(i), &positions)
+                };
+                output.map_err(|error| df_error(&self.name, error))
+            })
+            .collect()
+    }
+
+    fn row_positions(&self, indices: &UInt32Array) -> Vec<(usize, usize)> {
+        let mut next = 0;
+        let starts = self
+            .records
+            .iter()
+            .map(|record| {
+                let start = next;
+                next += record.num_rows();
+                start
+            })
+            .collect::<Vec<_>>();
+        indices
+            .values()
+            .iter()
+            .map(|&index| {
+                let row = index as usize;
+                // The last matching start skips any empty batches at this boundary.
+                let batch = starts.partition_point(|&start| start <= row) - 1;
+                (batch, row - starts[batch])
+            })
+            .collect()
     }
 }
