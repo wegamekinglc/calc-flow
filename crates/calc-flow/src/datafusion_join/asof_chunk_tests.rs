@@ -1,6 +1,45 @@
 use super::*;
 use crate::datafusion::datafusion_join::tests::batch;
 
+#[test]
+fn contiguous_asof_values_avoid_indices_and_release_the_parent() {
+    use datafusion::arrow::array::TimestampMicrosecondArray;
+
+    let input =
+        TimestampMicrosecondArray::from_iter((0..65536).map(|i| (i % 11 != 0).then_some(i)))
+            .with_timezone("UTC");
+    let slice: ArrayRef = Arc::new(input.slice(7, 32768));
+    let mut output = None;
+    let cost = allocation_counter::measure(|| {
+        output = Some(take_range(&slice, 3, 8192).unwrap());
+    });
+    let output = output.unwrap();
+    assert_eq!(output.as_ref(), &input.slice(10, 8192) as &dyn Array);
+    assert!(output.get_buffer_memory_size() < 70000);
+    for start in [0, 1, 6, 17] {
+        let indices = UInt64Array::from_iter_values(start..start + 37);
+        let expected = take(&slice, &indices, None).unwrap();
+        let result = take_range(&slice, usize::try_from(start).unwrap(), 37).unwrap();
+        assert_eq!(result.as_ref(), expected.as_ref());
+        assert_eq!(
+            result.nulls().unwrap().validity(),
+            expected.nulls().unwrap().validity()
+        );
+        assert!(result.get_buffer_memory_size() < 512);
+    }
+    eprintln!("Contiguous ASOF: {cost:?}");
+    assert!(cost.bytes_max < 72000, "{cost:?}");
+}
+
+#[test]
+fn contiguous_asof_slice_handles_empty_and_all_valid_ranges() {
+    let input: ArrayRef = Arc::new(UInt64Array::from(vec![None, Some(2), Some(3)]));
+    let valid = take_range(&input, 1, 2).unwrap();
+    assert!(valid.nulls().is_none());
+    assert_eq!(valid.as_ref(), &UInt64Array::from(vec![2, 3]) as &dyn Array);
+    assert!(take_range(&input, 3, 0).unwrap().is_empty());
+}
+
 fn spec(left: NativeInput, right: NativeInput) -> AsofSpec {
     AsofSpec {
         left,
