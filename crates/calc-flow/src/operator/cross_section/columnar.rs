@@ -306,14 +306,37 @@ pub(super) fn join_advancing(
 
     // Only the shared timestamp can be out of order across the boundary.
     let prefix_len = next.times.values().partition_point(|&time| time == last.0);
-    let prefix = concat_batches(
-        incoming.schema_ref(),
-        [pending, &incoming.slice(0, prefix_len)],
-    )
-    .ok()?;
-    let prefix = reorder_ties(&prefix, compiled)?;
+    let prefix = incoming.slice(0, prefix_len);
     let rest = incoming.slice(prefix_len, incoming.num_rows() - prefix_len);
-    concat_batches(incoming.schema_ref(), [&prefix, &rest]).ok()
+    // Both runs are canonical. Strict separation proves that moving the
+    // whole prefix ahead of pending cannot hide a duplicate identity.
+    if next.tie_at(prefix_len - 1) < previous.tie_at(0)
+        && [pending, &prefix].into_iter().all(preserves_null_widths)
+    {
+        return concat_batches(incoming.schema_ref(), [&prefix, pending, &rest]).ok();
+    }
+    reorder_boundary(pending, &prefix, &rest, compiled)
+}
+
+fn reorder_boundary(
+    pending: &RecordBatch,
+    prefix: &RecordBatch,
+    rest: &RecordBatch,
+    compiled: &CompiledCrossSectionSpec,
+) -> Option<RecordBatch> {
+    let shared = concat_batches(prefix.schema_ref(), [pending, prefix]).ok()?;
+    let shared = reorder_ties(&shared, compiled)?;
+    concat_batches(prefix.schema_ref(), [&shared, rest]).ok()
+}
+
+fn preserves_null_widths(record: &RecordBatch) -> bool {
+    // Arrow take compacts hidden bytes in null string and binary slots.
+    // Keep that path when concatenation might retain those bytes.
+    record.columns().iter().all(|column| {
+        column.null_count() == 0
+            || crate::operator::row_cost::variable_offsets(column.as_ref())
+                .is_none_or(|offsets| offsets.total_width() == 0)
+    })
 }
 
 pub(super) fn closed_rows(
