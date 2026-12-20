@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from scripts.benchmark_suite import catalog, measure, report, validation
 from scripts.benchmark_suite.measure import validate_stream_sample
+from scripts.test_benchmark_measure import _package_environment
 
 
 def checkpoint_case():
@@ -184,6 +185,7 @@ class RetainedBenchmarkSuiteTests(unittest.TestCase):
             if message["operation"] == "hello":
                 return {
                     **release,
+                    **_package_environment(),
                     "polars_threads": catalog.polars_thread_count(case),
                     "tokio_worker_threads": str(catalog.worker_thread_count(case)),
                 }

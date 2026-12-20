@@ -9,9 +9,17 @@ from unittest import mock
 
 
 def _worker_response(operation, release, case):
+    if operation == "hello":
+        from scripts.test_benchmark_measure import _package_environment
+
+        return {
+            **release,
+            **_package_environment(),
+            "polars_threads": 4,
+            "tokio_worker_threads": "4",
+        }
     sample = {"seconds": 1.0, "correctness": {"passed": True}}
     return {
-        "hello": {**release, "polars_threads": 4, "tokio_worker_threads": "4"},
         "prepare": {"case": case, "warmup": sample},
         "sample": sample,
         "finish": {"state": "completed"},
