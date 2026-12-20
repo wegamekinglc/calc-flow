@@ -235,7 +235,13 @@ fn main() {
 mod tests {
     use std::path::Path;
 
-    use super::{next_sample_index, validate_executable_identity};
+    use super::{bootstrap_median_interval, next_sample_index, validate_executable_identity};
+
+    #[test]
+    fn bootstrap_matches_the_python_known_answer() {
+        let samples = [1.0, 2.0].repeat(15);
+        assert_eq!(bootstrap_median_interval(&samples), [1.0, 2.0]);
+    }
 
     #[test]
     fn resample_indices_do_not_strictly_alternate_parity() {

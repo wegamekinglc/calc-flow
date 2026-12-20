@@ -310,6 +310,11 @@ class ArtifactIntegrityTests(unittest.TestCase):
             self.assertEqual(first.read_bytes(), second.read_bytes())
             self.assertTrue(first.read_bytes().endswith(b"\n"))
 
+    def test_common_statistics_matches_the_rust_xorshift_known_answer(self) -> None:
+        statistics = benchmark.common_statistics([1.0, 2.0] * 15)
+        self.assertEqual(statistics["median_ns"], 1.5)
+        self.assertEqual(statistics["median_confidence_interval_ns"], [1.0, 2.0])
+
     def test_common_run_validation_recomputes_raw_statistics(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

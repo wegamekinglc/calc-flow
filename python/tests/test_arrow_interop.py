@@ -39,6 +39,23 @@ if hasattr(pa, "large_list_view"):
     _NON_UTF8_NESTED_TYPES.append(pa.large_list_view(_NESTED_FIELD))
 
 
+class _NestedMetadataExtension(pa.ExtensionType):
+    def __init__(self, storage_type: pa.DataType | None = None):
+        super().__init__(
+            storage_type or pa.struct([_NESTED_FIELD]),
+            "calc_flow.test.nested_metadata_extension",
+        )
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b"nested-metadata"
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _NestedMetadataExtension:
+        return cls(storage_type)
+
+
 @pytest.mark.parametrize("record_batch", [False, True])
 def test_arrow_table_roundtrip_keeps_offsets_and_metadata(record_batch: bool) -> None:
     values = pa.array([0, 1, None, 3], type=pa.int64()).slice(1)
@@ -145,6 +162,44 @@ def test_metadata_helpers_accept_reader_stream_and_schema_exports() -> None:
 
         streamed = _encode_arrow_value(Stream())
         assert _decode_arrow_value(streamed).schema.equals(schema, check_metadata=True)
+
+
+def test_one_shot_arrow_stream_with_non_utf8_metadata_is_exported_once() -> None:
+    schema = pa.schema([("x", pa.int64())], metadata=_METADATA)
+    table = pa.table({"x": [1, 2]}, schema=schema)
+
+    class OneShot:
+        def __init__(self, source: pa.Table):
+            self.source = source
+            self.calls = 0
+
+        def __arrow_c_stream__(self, _requested_schema=None):
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("stream already exported")
+            return self.source.__arrow_c_stream__()
+
+    stream = OneShot(table)
+    result = cf.Batch.from_pyarrow(stream).to_pyarrow()
+    assert stream.calls == 1
+    assert result.schema.equals(schema, check_metadata=True)
+    assert result.to_pydict() == {"x": [1, 2]}
+
+
+def test_extension_storage_nested_non_utf8_metadata_roundtrips() -> None:
+    extension = _NestedMetadataExtension()
+    pa.register_extension_type(extension)
+    try:
+        storage = pa.array([{"nested": 1}, {"nested": 2}], type=extension.storage_type)
+        array = pa.ExtensionArray.from_storage(extension, storage)
+        table = pa.Table.from_arrays([array], names=["ext"])
+
+        result = cf.Batch.from_pyarrow(table).to_pyarrow()
+        assert result.schema.equals(table.schema, check_metadata=True)
+        assert result["ext"].type == extension
+        assert result.to_pydict() == {"ext": [{"nested": 1}, {"nested": 2}]}
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
 
 
 @pytest.mark.parametrize("record_batch", [False, True])

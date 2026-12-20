@@ -117,6 +117,11 @@ def _transform_type(
             data_type.run_end_type,
             _transform_type(data_type.value_type, metadata_transform),
         )
+    if isinstance(data_type, pa.ExtensionType):
+        storage = _transform_type(data_type.storage_type, metadata_transform)
+        return data_type.__arrow_ext_deserialize__(
+            storage, data_type.__arrow_ext_serialize__()
+        )
     return data_type
 
 

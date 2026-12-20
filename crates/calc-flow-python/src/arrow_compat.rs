@@ -50,6 +50,9 @@ pub(crate) fn supports_capsules(py: Python<'_>) -> PyResult<bool> {
 }
 
 pub(crate) fn import_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
+    if let Some(table) = materialize_generic_stream(value)? {
+        return import_table(&table);
+    }
     match import_table_once(value) {
         Ok((batches, schema)) if schema_has_reserved_metadata(&schema) => {
             let table = Table::try_new(batches, schema)
@@ -69,6 +72,25 @@ pub(crate) fn import_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatc
         }
         result => result,
     }
+}
+
+fn materialize_generic_stream<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = value.py();
+    if !value.hasattr(intern!(py, "__arrow_c_stream__"))? {
+        return Ok(None);
+    }
+    let arrow = py.import(intern!(py, "pyarrow"))?;
+    for name in ["Table", "RecordBatch", "RecordBatchReader"] {
+        if is_pyarrow_instance(value, &arrow, name)? {
+            return Ok(None);
+        }
+    }
+    arrow
+        .getattr(intern!(py, "table"))?
+        .call1((value,))
+        .map(Some)
 }
 
 fn import_table_once(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
