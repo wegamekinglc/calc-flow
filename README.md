@@ -17,7 +17,7 @@ repository.
 ## Install
 
 The Python quickstart below works with the portable
-[calc-flow-python 2026.12.17](https://pypi.org/project/calc-flow-python/2026.12.17/)
+[calc-flow-python 2026.12.20](https://pypi.org/project/calc-flow-python/2026.12.20/)
 package on CPython 3.9 or newer.
 
 ```bash
@@ -112,7 +112,7 @@ The [Rust runtime reference](docs/rust-api.md) and
 extension work. The `calc-flow` crate's exports remain available to those users.
 
 For native applications, see the [Rust installation and quickstart](crates/calc-flow/README.md).
-The quickstart works with [calc-flow 2026.12.17 on crates.io](https://crates.io/crates/calc-flow/2026.12.17).
+The quickstart works with [calc-flow 2026.12.20 on crates.io](https://crates.io/crates/calc-flow/2026.12.20).
 The [Rust release guide](docs/rust-release.md) covers packaging, external
 consumers, and the registry dependency audit.
 

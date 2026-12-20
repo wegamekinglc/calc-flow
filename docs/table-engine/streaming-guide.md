@@ -2196,10 +2196,9 @@ the configured state budget.
 
 ### Cross-section execution choices
 
-The `2026.12.17` release supports cross-section calculations through
-`collect` and `stream`. To use a cross-section session,
-`SourceBinding.from_complete_ticks` or `Runtime.single_worker()` below,
-[build from the current checkout](../getting-started.md#build-and-install-from-source).
+Version `2026.12.20` adds cross-section calculations in sessions alongside
+`collect` and `stream`. The [portable package](../getting-started.md#install-published-packages)
+also includes `SourceBinding.from_complete_ticks` and `Runtime.single_worker()`.
 
 When one consumer needs both the mean and the deviation from that mean,
 select them together using the same input column and group. For example,
