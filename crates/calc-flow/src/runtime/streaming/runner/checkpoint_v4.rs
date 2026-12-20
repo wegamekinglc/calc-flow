@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use chrono::Utc;
@@ -285,11 +286,11 @@ impl PageRestoreLayout {
 
 pub(super) async fn load_snapshots<'a>(
     checkpoint: &OpenedCheckpointRuntime,
-    manifest: &V4Manifest,
+    manifest: &Arc<V4Manifest>,
     nodes: impl IntoIterator<Item = &'a RuntimeStreamNode>,
 ) -> Result<BTreeMap<String, OperatorStateSnapshot>> {
     let root = store_root(checkpoint);
-    let manifest = manifest.clone();
+    let manifest = Arc::clone(manifest);
     let layouts = nodes
         .into_iter()
         .map(|node| {
