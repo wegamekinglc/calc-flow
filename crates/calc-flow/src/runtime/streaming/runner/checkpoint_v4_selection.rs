@@ -1,6 +1,6 @@
 //! Native selection of the highest complete runner checkpoint-v4 manifest.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use crate::state::PreparedManifestIdentity;
 use crate::state::v4::manifest::{is_legacy_manifest, manifest_epoch};
@@ -9,7 +9,7 @@ use crate::{Epoch, Result};
 
 #[derive(Debug)]
 pub(in crate::runtime::streaming) struct SelectedRunnerV4 {
-    pub manifest: V4Manifest,
+    pub manifest: Arc<V4Manifest>,
     pub next_epoch: Epoch,
     pub runtime_config_changed: bool,
 }
@@ -65,7 +65,7 @@ pub(super) async fn select_latest(
             Ok(SelectedRunnerV4 {
                 runtime_config_changed: manifest.runtime_config_hash
                     != identity.runtime_config_hash,
-                manifest,
+                manifest: Arc::new(manifest),
                 next_epoch,
             })
         })
@@ -169,6 +169,29 @@ mod tests {
         };
         manifest.manifest_fingerprint = manifest_fingerprint(&manifest).unwrap();
         manifest
+    }
+
+    #[tokio::test]
+    async fn snapshot_loader_shares_the_selected_operator_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = identity();
+        let mut store = V4Store::new(root.path().join("lineage"));
+        store.publish_manifest(&manifest(&identity, 1)).unwrap();
+        let selected = select_latest(root.path(), &identity)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut worker = None;
+        let usage = allocation_counter::measure(|| {
+            worker = Some(Arc::clone(&selected.manifest));
+        });
+        eprintln!("Restore manifest handoff: {usage:?}");
+        assert_eq!(usage.count_total, 0);
+        let manifest = worker.unwrap();
+        assert!(Arc::ptr_eq(&manifest, &selected.manifest));
+        drop(selected);
+        assert_eq!(manifest.operators.len(), 1);
+        assert_eq!(manifest.epoch, 1);
     }
 
     #[tokio::test]
