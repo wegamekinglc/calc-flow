@@ -14,9 +14,11 @@ fn reversed_sequence_runs_copy_the_shared_timestamp_only_once() {
             Arc::new(StringArray::from(vec!["A"; 12288])),
             Arc::new(StringArray::from(vec![None::<&str>; 12288])),
             Arc::new(UInt64Array::from_iter_values(0..12288)),
-            Arc::new(Float64Array::from_iter(
-                (0..12288).map(|i| (i % 7 != 0).then_some(f64::from(i))),
-            )),
+            Arc::new(
+                (0..12288)
+                    .map(|i| (i % 7 != 0).then_some(f64::from(i)))
+                    .collect::<Float64Array>(),
+            ),
         ],
     )
     .unwrap();
