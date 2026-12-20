@@ -122,13 +122,12 @@ pub struct SqlOperator {
 }
 
 struct RetainedSqlInput {
-    records: Vec<RecordBatch>,
-    metadata: BatchMetadata,
+    batch: Batch,
     projection: Option<std::sync::Arc<retention::SqlProjection>>,
     projection_checked: bool,
     backing_reservations:
         Vec<std::sync::Arc<datafusion::execution::memory_pool::MemoryReservation>>,
-    reservation: Option<datafusion::execution::memory_pool::MemoryReservation>,
+    reservation: datafusion::execution::memory_pool::MemoryReservation,
     segment: Option<std::sync::Arc<ipc::SqlInputSegment>>,
     metadata_segment: Option<std::sync::Arc<metadata::SqlMetadata>>,
     rows: u64,
@@ -244,20 +243,20 @@ fn record_copy_reservation(
 }
 
 impl RetainedSqlInput {
+    fn records(&self) -> &[RecordBatch] {
+        self.batch
+            .table_payload()
+            .expect("retained SQL table")
+            .batches()
+    }
+
     fn materialize(&self, runtime: &DataFusionRuntime, name: &str) -> Result<MaterializedSqlInput> {
-        let reservation = record_copy_reservation(
-            runtime,
-            name,
-            self.records.len(),
-            self.records[0].num_columns(),
-            2,
-        )?;
-        let records = self.records.clone();
-        #[cfg(test)]
-        incremental_tests::after_record_copies(&self.metadata, records.len());
-        let batch = Batch::table(records, self.metadata.clone())?;
+        // Preserve the query's admission charge even when it shares the retained table.
+        let records = self.records();
+        let reservation =
+            record_copy_reservation(runtime, name, records.len(), records[0].num_columns(), 2)?;
         Ok(MaterializedSqlInput {
-            batch,
+            batch: self.batch.clone(),
             native: None,
             #[cfg(test)]
             native_name: None,
@@ -275,23 +274,19 @@ impl RetainedSqlInput {
         BatchMetadata,
         datafusion::execution::memory_pool::MemoryReservation,
     )> {
-        let reservation = record_copy_reservation(
-            runtime,
-            name,
-            self.records.len(),
-            self.records[0].num_columns(),
-            2,
-        )?;
-        let mut records = Vec::with_capacity(self.records.len());
-        for chunk in self.records.chunks(8192) {
+        let retained = self.records();
+        let reservation =
+            record_copy_reservation(runtime, name, retained.len(), retained[0].num_columns(), 2)?;
+        let mut records = Vec::with_capacity(retained.len());
+        for chunk in retained.chunks(8192) {
             context.check_cancelled()?;
             records.extend_from_slice(chunk);
             #[cfg(test)]
-            incremental_tests::after_record_copies(&self.metadata, chunk.len());
+            incremental_tests::after_record_copies(self.batch.metadata(), chunk.len());
             tokio::task::yield_now().await;
         }
         context.check_cancelled()?;
-        Ok((records, self.metadata.clone(), reservation))
+        Ok((records, self.batch.metadata().clone(), reservation))
     }
 
     fn needs_checkpoint(&self) -> bool {
@@ -327,55 +322,26 @@ impl RetainedSqlInput {
             None
         };
         let metadata = if self.metadata_segment.is_none() {
-            let reservation = metadata::reserve(runtime, &self.metadata, name)?;
-            Some((self.metadata.clone(), reservation))
+            let reservation = metadata::reserve(runtime, self.batch.metadata(), name)?;
+            Some((self.batch.metadata().clone(), reservation))
         } else {
             None
         };
         Ok((prepared, metadata))
     }
 
-    fn reserve_append(
-        &mut self,
-        additional: usize,
-        runtime: &DataFusionRuntime,
-        name: &str,
-        columns: usize,
-    ) -> Result<()> {
-        let (capacity, bytes) = self.append_capacity(additional, columns)?;
-        let reservation = self
-            .reservation
-            .get_or_insert_with(|| runtime.incremental_reservation(name));
-        incremental::ensure_reservation(reservation, bytes, name)?;
-        self.backing_reservations
-            .try_reserve_exact(capacity - self.backing_reservations.len())
-            .map_err(|error| CalcFlowError::Internal {
-                message: format!("SQL backing lease allocation failed: {error}"),
-            })?;
-        self.records
-            .try_reserve_exact(capacity - self.records.len())
-            .map_err(|error| CalcFlowError::Internal {
-                message: format!("SQL retained record allocation failed: {error}"),
-            })?;
-        Ok(())
-    }
-
-    fn append_capacity(&self, additional: usize, columns: usize) -> Result<(usize, usize)> {
-        let count = self
-            .records
+    fn reserve_restored(&self, name: &str) -> Result<()> {
+        // Keep the historical power-of-two capacity charge for restored state.
+        let records = self.records();
+        let capacity = records
             .len()
-            .checked_add(additional)
-            .ok_or_else(|| sql_state_error("retained record count overflowed"))?;
-        let capacity = count
-            .max(1)
             .checked_next_power_of_two()
-            .ok_or_else(|| sql_state_error("retained record capacity overflowed"))?
-            .max(self.records.capacity());
-        let width = retained_record_width(columns)?;
+            .ok_or_else(|| sql_state_error("retained record capacity overflowed"))?;
+        let width = retained_record_width(records[0].num_columns())?;
         let bytes = capacity
             .checked_mul(width)
             .ok_or_else(|| sql_state_error("retained capacity charge overflowed"))?;
-        Ok((capacity, bytes))
+        incremental::ensure_reservation(&self.reservation, bytes, name)
     }
 }
 
@@ -864,7 +830,7 @@ impl SqlOperator {
     )> {
         let schema = self.retained.as_ref().map_or_else(
             || batch.table_payload().map(|table| table.schema().clone()),
-            |state| Ok(state.records[0].schema()),
+            |state| Ok(state.records()[0].schema()),
         )?;
         let projection =
             retention::SqlProjection::resolve(runtime, &self.validated, alias, schema, &self.name)?;
@@ -1068,14 +1034,25 @@ impl SqlOperator {
         Ok((rows, bytes))
     }
 
-    fn merged_records(batch: &Batch, previous: Option<&RetainedSqlInput>) -> Vec<RecordBatch> {
-        let mut records = previous
-            .map(|state| state.records.clone())
-            .unwrap_or_default();
-        if batch.num_rows() > 0 || records.is_empty() {
-            records.extend_from_slice(batch.table_payload().expect("validated table").batches());
+    fn merged_batch(&self, batch: &Batch, count: usize) -> Result<Batch> {
+        if batch.num_rows() == 0
+            && let Some(previous) = &self.retained
+        {
+            return Ok(previous.batch.with_metadata(batch.metadata().clone()));
         }
-        records
+        // Clone even the first descriptors to shed spare column capacity.
+        // The Arrow values stay shared and the input cursor stays with its message.
+        let history = self
+            .retained
+            .as_ref()
+            .map_or(&[][..], RetainedSqlInput::records);
+        #[cfg(test)]
+        self.retained_handles_copied
+            .fetch_add(history.len(), std::sync::atomic::Ordering::SeqCst);
+        let mut records = Vec::with_capacity(count);
+        records.extend_from_slice(history);
+        records.extend_from_slice(batch.table_payload()?.batches());
+        Batch::table(records, batch.metadata().clone())
     }
 
     fn accumulate(&self, prepared: &PreparedRetention) -> Result<RetainedSqlInput> {
@@ -1084,7 +1061,7 @@ impl SqlOperator {
         let (rows, bytes) = self.accumulated_charge(batch, previous)?;
         let table = batch.table_payload()?;
         let count = previous
-            .map_or(0, |state| state.records.len())
+            .map_or(0, |state| state.records().len())
             .checked_add(table.batches().len())
             .ok_or_else(|| sql_state_error("retained record count overflowed"))?;
         let reservation = record_copy_reservation(
@@ -1094,36 +1071,23 @@ impl SqlOperator {
             table.schema().fields().len(),
             2,
         )?;
-        #[cfg(test)]
-        self.retained_handles_copied.fetch_add(
-            previous.map_or(0, |state| state.records.len()),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        let records = Self::merged_records(batch, previous);
-        let schema = records[0].schema();
-        if records.iter().any(|record| record.schema() != schema) {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "batches".into(),
-                message: "schemas must match".into(),
-            });
-        }
         let segment = previous
             .filter(|_| batch.num_rows() == 0)
             .and_then(|state| state.segment.clone());
         Ok(RetainedSqlInput {
-            records,
-            metadata: batch.metadata().clone(),
+            batch: self.merged_batch(batch, count)?,
             projection: prepared.projection.clone(),
             projection_checked: true,
             backing_reservations: previous
-                .map_or_else(Vec::new, |state| state.backing_reservations.clone())
-                .into_iter()
-                .chain(prepared.backing_reservation.iter().cloned())
+                .map_or(&[][..], |state| state.backing_reservations.as_slice())
+                .iter()
+                .chain(&prepared.backing_reservation)
+                .cloned()
                 .collect(),
-            reservation: Some(reservation),
+            reservation,
             segment,
             metadata_segment: previous
-                .filter(|state| state.metadata == *batch.metadata())
+                .filter(|state| state.batch.metadata() == batch.metadata())
                 .and_then(|state| state.metadata_segment.clone()),
             rows,
             bytes,
@@ -1311,7 +1275,7 @@ impl SqlOperator {
     ) -> Result<Option<Box<incremental::IncrementalSql>>> {
         let schema = self.retained.as_ref().map_or_else(
             || batch.table_payload().map(|table| table.schema().clone()),
-            |state| Ok(state.records[0].schema()),
+            |state| Ok(state.records()[0].schema()),
         )?;
         let mut plan = if let Some((raw, analyzed)) = plans {
             incremental::IncrementalSql::from_plan(
@@ -2331,7 +2295,13 @@ mod tests {
             second.segments["batch-metadata"].bytes()
         );
         assert_eq!(
-            restored.retained.as_ref().unwrap().metadata.source(),
+            restored
+                .retained
+                .as_ref()
+                .unwrap()
+                .batch
+                .metadata()
+                .source(),
             "different-empty-metadata"
         );
     }
@@ -2362,7 +2332,7 @@ mod tests {
             assert!(operator.incremental.is_none());
             (
                 (state.rows, state.bytes),
-                state.metadata.clone(),
+                state.batch.metadata().clone(),
                 operator.retained_capture.is_some(),
             )
         }

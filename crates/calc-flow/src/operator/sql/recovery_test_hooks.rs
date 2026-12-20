@@ -89,7 +89,7 @@ fn key(operator: &SqlOperator, metadata: &BatchMetadata) -> Key {
 }
 
 pub(super) fn prepared(operator: &SqlOperator, retained: &RetainedSqlInput) -> Result<()> {
-    let key = key(operator, &retained.metadata);
+    let key = key(operator, retained.batch.metadata());
     let hook = HOOKS
         .lock()
         .unwrap()
@@ -101,13 +101,10 @@ pub(super) fn prepared(operator: &SqlOperator, retained: &RetainedSqlInput) -> R
             .iter()
             .map(|lease| lease.size())
             .sum::<usize>()
-            + retained
-                .reservation
-                .as_ref()
-                .map_or(0, MemoryReservation::size);
+            + retained.reservation.size();
         hook(Candidate {
-            metadata: retained.metadata.clone(),
-            records: retained.records.clone(),
+            metadata: retained.batch.metadata().clone(),
+            records: retained.records().to_vec(),
             rows: retained.rows,
             bytes: retained.bytes,
             reserved,
@@ -122,7 +119,7 @@ pub(super) fn prepared(operator: &SqlOperator, retained: &RetainedSqlInput) -> R
 }
 
 pub(super) fn installing(operator: &SqlOperator, retained: &RetainedSqlInput) {
-    installing_metadata(operator, &retained.metadata);
+    installing_metadata(operator, retained.batch.metadata());
 }
 
 pub(super) fn installing_metadata(operator: &SqlOperator, metadata: &BatchMetadata) {

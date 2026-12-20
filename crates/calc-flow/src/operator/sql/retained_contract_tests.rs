@@ -221,7 +221,7 @@ async fn test_sql_retained_shared_ipc_backing_detaches_only_selected_payload() {
     assert_eq!(emitted.len(), 1);
     let observed = emitted[0].as_data().unwrap();
     assert_raw_oracle(&operator, &decoded, observed).await;
-    let retained = &operator.retained.as_ref().unwrap().records[0];
+    let retained = &operator.retained.as_ref().unwrap().records()[0];
     assert_eq!(retained.num_columns(), 1);
     assert!(
         retained.column(0).to_data().buffers()[0].capacity() < 4096,
@@ -515,7 +515,7 @@ async fn test_sql_retained_shared_backing_with_large_schema_metadata_remains_val
     assert_eq!(emitted.len(), 1);
     let observed = emitted[0].as_data().unwrap();
     assert_raw_oracle(&operator, &input, observed).await;
-    let retained = &operator.retained.as_ref().unwrap().records[0];
+    let retained = &operator.retained.as_ref().unwrap().records()[0];
     assert_eq!(retained.num_columns(), 1);
     assert!(retained.column(0).to_data().buffers()[0].capacity() < 4096);
     assert_eq!(retained.schema().metadata(), &metadata);
@@ -537,7 +537,7 @@ async fn test_sql_retained_shared_backing_with_large_schema_metadata_remains_val
     let (mut restored, _, mut continued) = setup(RAW_SUM);
     StreamOperator::restore(&mut restored, &snapshot).unwrap();
     assert_eq!(
-        restored.retained.as_ref().unwrap().records[0]
+        restored.retained.as_ref().unwrap().records()[0]
             .schema()
             .metadata(),
         &metadata
@@ -599,7 +599,7 @@ async fn assert_schema_workspace_funded(
     assert!(operator.retained.as_ref().unwrap().projection.is_none());
     let state = operator.retained.as_ref().unwrap();
     let gauges = (state.rows, state.bytes);
-    let schema = state.records[0].schema();
+    let schema = state.records()[0].schema();
     let allocated = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = allocated.clone();
     tests::on_schema_allocation(input.metadata().source(), move || {
@@ -620,8 +620,8 @@ async fn assert_schema_workspace_funded(
     let state = operator.retained.as_ref().unwrap();
     assert_eq!((state.rows, state.bytes), gauges);
     assert!(state.segment.is_none());
-    assert!(Arc::ptr_eq(&state.records[0].schema(), &schema));
-    assert_eq!(state.metadata, *input.metadata());
+    assert!(Arc::ptr_eq(&state.records()[0].schema(), &schema));
+    assert_eq!(state.batch.metadata(), input.metadata());
     assert_eq!(
         allocated.load(std::sync::atomic::Ordering::SeqCst),
         0,

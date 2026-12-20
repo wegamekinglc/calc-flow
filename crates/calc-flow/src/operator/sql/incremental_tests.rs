@@ -1234,7 +1234,7 @@ async fn test_sql_incremental_restore_reserves_empty_record_handles_atomically()
     assert!(restored.retained.is_none());
     drop(pressure);
     StreamOperator::restore(&mut restored, &snapshot).unwrap();
-    assert_eq!(restored.retained.as_ref().unwrap().records.len(), 12_000);
+    assert_eq!(restored.retained.as_ref().unwrap().records().len(), 12_000);
 }
 
 #[tokio::test]
@@ -1274,7 +1274,7 @@ async fn test_sql_incremental_prepare_stops_copying_records_when_cancelled() {
     assert_eq!(output.len(), 1);
     assert_raw_copy_output(&operator, &input, output[0].as_data().unwrap()).await;
     let state = operator.retained.as_ref().unwrap();
-    let before = (state.rows, state.bytes, state.metadata.clone());
+    let before = (state.rows, state.bytes, state.batch.metadata().clone());
     let pool = operator
         .retention_runtime()
         .unwrap()
@@ -1303,7 +1303,10 @@ async fn test_sql_incremental_prepare_stops_copying_records_when_cancelled() {
         "copy must stop at a bounded record chunk"
     );
     let state = operator.retained.as_ref().unwrap();
-    assert_eq!((state.rows, state.bytes, state.metadata.clone()), before);
+    assert_eq!(
+        (state.rows, state.bytes, state.batch.metadata().clone()),
+        before
+    );
     assert!(state.segment.is_none());
     assert!(operator.retained_capture.is_none());
     assert_eq!(pool.reserved(), paid_before);
