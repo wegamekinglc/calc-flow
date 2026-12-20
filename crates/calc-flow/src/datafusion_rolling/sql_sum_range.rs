@@ -27,7 +27,51 @@ pub(super) struct SqlSumRangeState {
     samples: VecDeque<TimedValue>,
     sum: Option<f64>,
     count: u64,
-    pending: Option<RecordBatch>,
+    pending: Option<PendingPeers>,
+}
+
+// All fragments belong to one (entity, timestamp). Keep a running
+// charge so appending a peer never scans the pending history.
+#[derive(Clone, Debug)]
+struct PendingPeers {
+    first: RecordBatch,
+    rest: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+impl PendingPeers {
+    fn fragment_bytes(record: &RecordBatch) -> usize {
+        record
+            .get_array_memory_size()
+            .saturating_add(size_of_val(record.columns()))
+    }
+
+    fn new(first: RecordBatch) -> Self {
+        Self {
+            bytes: Self::fragment_bytes(&first),
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    fn append(&mut self, record: &RecordBatch) {
+        self.bytes = self.bytes.saturating_add(Self::fragment_bytes(record));
+        self.rest.push(record.clone());
+    }
+
+    fn complete(self, next: Option<&RecordBatch>) -> crate::Result<RecordBatch> {
+        if self.rest.is_empty() && next.is_none() {
+            return Ok(self.first);
+        }
+        let records = std::iter::once(&self.first).chain(&self.rest).chain(next);
+        concat_batches(self.first.schema_ref(), records)
+            .map_err(|error| internal(&format!("SQL range pending input failed: {error}")))
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.bytes
+            .saturating_add(self.rest.capacity() * size_of::<RecordBatch>())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,19 +184,12 @@ impl SqlSumRangeKernel {
         finish: bool,
     ) -> crate::Result<RollingExecutionBatch> {
         let started = Instant::now();
-        self.columns(input)?;
+        let incoming = self.columns(input)?;
         let input_validation_ns = elapsed_ns(started);
         let started = Instant::now();
-        let combined = combine_pending(state.pending.take(), input)?;
-        let columns = self.columns(&combined)?;
-        let held = if finish {
-            0
-        } else {
-            trailing_peer_rows(columns.entities, columns.times)
-        };
-        let processed = combined.num_rows() - held;
-        let pending = (held != 0).then(|| combined.slice(processed, held));
-        let output_input = combined.slice(0, processed);
+        let output_input = self.ready_rows(&mut state, input, incoming, finish)?;
+        let columns = self.columns(&output_input)?;
+        let processed = output_input.num_rows();
         let entity_encode_ns = elapsed_ns(started);
         let started = Instant::now();
         let mut output = Float64Builder::with_capacity(processed);
@@ -161,7 +198,6 @@ impl SqlSumRangeKernel {
         let started = Instant::now();
         let columns = vec![std::sync::Arc::new(output.finish()) as ArrayRef];
         let output_build_ns = elapsed_ns(started);
-        state.pending = pending;
         let state_bytes = state.estimated_bytes();
         let entities = usize::from(state.entity.is_some());
         Ok(RollingExecutionBatch {
@@ -179,6 +215,72 @@ impl SqlSumRangeKernel {
                 ..DataFusionRollingMetrics::default()
             },
         })
+    }
+
+    fn ready_rows(
+        &self,
+        state: &mut SqlSumRangeState,
+        input: &RecordBatch,
+        incoming: InputColumns<'_>,
+        finish: bool,
+    ) -> crate::Result<RecordBatch> {
+        if finish {
+            return state
+                .pending
+                .take()
+                .expect("finishing peers")
+                .complete((input.num_rows() != 0).then_some(input));
+        }
+        if input.num_rows() == 0 {
+            return Ok(input.clone());
+        }
+        let held = trailing_peer_rows(incoming.entities, incoming.times);
+        if held == input.num_rows() {
+            return self.whole_group(state, input, incoming);
+        }
+        // A mixed batch contains its entire trailing peer group.
+        let combined = match state.pending.take() {
+            Some(peers) => peers.complete(Some(input))?,
+            None => input.clone(),
+        };
+        Ok(Self::split(state, &combined, held))
+    }
+
+    fn split(state: &mut SqlSumRangeState, combined: &RecordBatch, held: usize) -> RecordBatch {
+        let processed = combined.num_rows() - held;
+        state.pending = Some(PendingPeers::new(combined.slice(processed, held)));
+        combined.slice(0, processed)
+    }
+
+    fn whole_group(
+        &self,
+        state: &mut SqlSumRangeState,
+        input: &RecordBatch,
+        incoming: InputColumns<'_>,
+    ) -> crate::Result<RecordBatch> {
+        let Some(mut peers) = state.pending.take() else {
+            state.pending = Some(PendingPeers::new(input.clone()));
+            return Ok(input.slice(0, 0));
+        };
+        let open = self.columns(&peers.first)?;
+        let same = open.times.value(0) == incoming.times.value(0)
+            && open.entities.value(0) == incoming.entities.value(0);
+        if !can_defer(&peers, input) {
+            let combined = peers.complete(Some(input))?;
+            let held = if same {
+                combined.num_rows()
+            } else {
+                input.num_rows()
+            };
+            return Ok(Self::split(state, &combined, held));
+        }
+        if !same {
+            state.pending = Some(PendingPeers::new(input.clone()));
+            return peers.complete(None);
+        }
+        peers.append(input);
+        state.pending = Some(peers);
+        Ok(input.slice(0, 0))
     }
 
     fn columns<'a>(&self, input: &'a RecordBatch) -> crate::Result<InputColumns<'a>> {
@@ -306,13 +408,10 @@ impl SqlSumRangeState {
         size_of::<Self>()
             + self.samples.capacity() * size_of::<TimedValue>()
             + self.entity.as_ref().map_or(0, String::capacity)
-            + self.pending.as_ref().map_or(0, |pending| {
-                pending
-                    .columns()
-                    .iter()
-                    .map(Array::get_array_memory_size)
-                    .sum()
-            })
+            + self
+                .pending
+                .as_ref()
+                .map_or(0, PendingPeers::estimated_bytes)
     }
 }
 
@@ -343,18 +442,18 @@ fn typed_column<'a, T: 'static>(
         .ok_or_else(|| internal(message))
 }
 
-fn combine_pending(
-    pending: Option<RecordBatch>,
-    input: &RecordBatch,
-) -> crate::Result<RecordBatch> {
-    match pending {
-        Some(pending) if input.num_rows() != 0 => {
-            concat_batches(&pending.schema(), [&pending, input])
-                .map_err(|error| internal(&format!("SQL range pending input failed: {error}")))
-        }
-        Some(pending) => Ok(pending),
-        None => Ok(input.clone()),
-    }
+fn can_defer(peers: &PendingPeers, input: &RecordBatch) -> bool {
+    compact_fragment(input) && (!peers.rest.is_empty() || compact_fragment(&peers.first))
+}
+
+fn compact_fragment(input: &RecordBatch) -> bool {
+    // A short view could otherwise pin a large parent for each fragment.
+    input
+        .columns()
+        .iter()
+        .all(|column| column.data_type().is_primitive() || column.data_type() == &DataType::Utf8)
+        && crate::batch::record_estimated_bytes(input)
+            .is_ok_and(|visible| input.get_array_memory_size() <= visible.saturating_mul(2))
 }
 
 fn trailing_peer_rows(entities: &StringArray, times: &TimestampMicrosecondArray) -> usize {
@@ -384,6 +483,145 @@ fn internal(message: &str) -> crate::CalcFlowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragmented_peers_wait_without_recopying_the_prefix() {
+        let kernel = SqlSumRangeKernel {
+            partition_index: 0,
+            event_time_index: 1,
+            input_index: 2,
+            preceding_micros: 10,
+            fingerprint: String::new(),
+        };
+        let record = RecordBatch::try_from_iter([
+            (
+                "id",
+                std::sync::Arc::new(StringArray::from(vec!["A"; 1024])) as ArrayRef,
+            ),
+            (
+                "ts",
+                std::sync::Arc::new(TimestampMicrosecondArray::from(vec![3; 1024])) as ArrayRef,
+            ),
+            (
+                "v",
+                std::sync::Arc::new(Float64Array::from(vec![1.0; 1024])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut state = SqlSumRangeState::default();
+        let cost = allocation_counter::measure(|| {
+            for _ in 0..16 {
+                let batch = kernel
+                    .update_and_fill(std::mem::take(&mut state), &record)
+                    .unwrap();
+                assert_eq!(batch.input.num_rows(), 0);
+                let super::super::RollingExecutionState::SqlSumRange(next) = batch.state else {
+                    panic!("unexpected range state")
+                };
+                state = next;
+            }
+        });
+        eprintln!("Pending peers: {cost:?}");
+        assert!(cost.bytes_total < 128 << 10, "{cost:?}");
+        let empty = RecordBatch::new_empty(record.schema());
+        let result = kernel.finish(state, &empty).unwrap().unwrap();
+        assert_eq!(result.input.num_rows(), 16384);
+        let sums = result.columns[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(sums, &Float64Array::from(vec![16384.0; 16384]));
+    }
+
+    #[test]
+    fn pending_peers_charge_columns_and_close_on_entity_change() {
+        let kernel = SqlSumRangeKernel {
+            partition_index: 0,
+            event_time_index: 1,
+            input_index: 2,
+            preceding_micros: 10,
+            fingerprint: String::new(),
+        };
+        let group = |key: &str| {
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    std::sync::Arc::new(StringArray::from(vec![key; 256])) as ArrayRef,
+                ),
+                (
+                    "ts",
+                    std::sync::Arc::new(TimestampMicrosecondArray::from(vec![3; 256])) as ArrayRef,
+                ),
+                (
+                    "v",
+                    std::sync::Arc::new(Float64Array::from(vec![1.0; 256])) as ArrayRef,
+                ),
+            ])
+            .unwrap()
+        };
+        let first = group("A");
+        let batch = kernel
+            .update_and_fill(SqlSumRangeState::default(), &first)
+            .unwrap();
+        let charge = first.get_array_memory_size() + size_of_val(first.columns());
+        assert_eq!(
+            batch.metrics.state_bytes,
+            size_of::<SqlSumRangeState>() + charge
+        );
+        let super::super::RollingExecutionState::SqlSumRange(state) = batch.state else {
+            panic!("unexpected range state")
+        };
+        let next = kernel.update_and_fill(state, &group("B")).unwrap();
+        assert_eq!(next.input, first);
+    }
+
+    #[test]
+    fn fragmented_peers_close_on_mixed_input_after_empty_batches() {
+        let kernel = SqlSumRangeKernel {
+            partition_index: 0,
+            event_time_index: 1,
+            input_index: 2,
+            preceding_micros: 10,
+            fingerprint: String::new(),
+        };
+        let record = |times: Vec<i64>| {
+            let n = times.len();
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    std::sync::Arc::new(StringArray::from(vec!["A"; n])) as ArrayRef,
+                ),
+                (
+                    "ts",
+                    std::sync::Arc::new(TimestampMicrosecondArray::from(times)) as ArrayRef,
+                ),
+                (
+                    "v",
+                    std::sync::Arc::new(Float64Array::from(vec![1.0; n])) as ArrayRef,
+                ),
+            ])
+            .unwrap()
+        };
+        let group = record(vec![1; 512]);
+        let tiny = group.slice(0, 1);
+        assert!(!compact_fragment(&tiny));
+        let mut state = SqlSumRangeState::default();
+        for input in [&tiny, &group, &record(vec![]), &group] {
+            let result = kernel.update_and_fill(state, input).unwrap();
+            assert_eq!(result.input.num_rows(), 0);
+            let super::super::RollingExecutionState::SqlSumRange(next) = result.state else {
+                panic!("unexpected range state")
+            };
+            state = next;
+        }
+        let result = kernel.update_and_fill(state, &record(vec![1, 2])).unwrap();
+        assert_eq!(result.input.num_rows(), 1026);
+        let sums = result.columns[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(sums, &Float64Array::from(vec![1026.0; 1026]));
+    }
 
     #[test]
     fn single_value_expiration_does_not_allocate() {
