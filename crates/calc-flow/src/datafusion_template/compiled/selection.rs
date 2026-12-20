@@ -272,7 +272,7 @@ fn gather_words(
     out_a: &mut Vec<u64>,
     out_b: &mut Vec<u64>,
 ) {
-    for (word, mut bits) in words.enumerate() {
+    for (word, bits) in words.enumerate() {
         if bits == 0 {
             continue;
         }
@@ -287,13 +287,34 @@ fn gather_words(
             out_a.extend_from_slice(&a[start..end]);
             out_b.extend_from_slice(&b[start..end]);
         } else {
-            while bits != 0 {
-                let index = base + bits.trailing_zeros() as usize;
-                out_a.push(a[index]);
-                out_b.push(b[index]);
-                bits &= bits - 1;
-            }
+            gather_scattered(bits, &a[base..], &b[base..], out_a, out_b);
         }
+    }
+}
+
+// Decode four positions once for both columns. Appending the two arrays
+// checks output capacity per group instead of once per selected value.
+fn gather_scattered(
+    mut bits: u64,
+    a: &[u64],
+    b: &[u64],
+    out_a: &mut Vec<u64>,
+    out_b: &mut Vec<u64>,
+) {
+    for _ in 0..bits.count_ones() / 4 {
+        let indices: [usize; 4] = std::array::from_fn(|_| {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            i
+        });
+        out_a.extend_from_slice(&indices.map(|i| a[i]));
+        out_b.extend_from_slice(&indices.map(|i| b[i]));
+    }
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        out_a.push(a[i]);
+        out_b.push(b[i]);
+        bits &= bits - 1;
     }
 }
 
@@ -478,6 +499,26 @@ mod tests {
                     filtered.column(1).to_data().buffer::<u64>(0)[..filtered.num_rows()],
                     expected.column(1).to_data().buffer::<u64>(0)[..expected.num_rows()]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn scattered_copy_handles_every_hit_count_and_partial_word() {
+        let a = std::array::from_fn::<_, 64, _>(|i| u64::MAX - i as u64);
+        let b = a.map(|v| v.rotate_left(32));
+        for len in 1..=64 {
+            let mut bits = 0_u64;
+            for pos in (0..64).map(|i| (i * 29 + 63) % 64).filter(|&p| p < len) {
+                bits |= 1_u64 << pos;
+                let mut left = vec![17];
+                let mut right = vec![18];
+                gather_scattered(bits, &a[..len], &b[..len], &mut left, &mut right);
+                let indices = (0..len).filter(|i| bits & (1_u64 << i) != 0);
+                assert_eq!(left[0], 17);
+                assert_eq!(right[0], 18);
+                assert!(left[1..].iter().copied().eq(indices.clone().map(|i| a[i])));
+                assert!(right[1..].iter().copied().eq(indices.map(|i| b[i])));
             }
         }
     }
