@@ -1541,13 +1541,13 @@ Watermark and end handlers emit one final value per non-empty window before
 runtime-owned control forwarding, chunk outputs to the effective edge budget,
 and preserve checked operator-owned sequences across snapshot/restore.
 
-`StateBudget.rows` counts logical open `(window bounds, group)` pairs, and
-`StateBudget.bytes` covers retained accumulator and key storage. Input and close
-prepare isolated candidates and check logical and physical usage before
-committing. A budget failure installs no partial state. If a close fails, the
-operator restores the complete prefix of closing windows. Its budget charge,
-progress, metrics, terminal state and pending checkpoint operations remain
-unchanged.
+`StateBudget::max_rows()` limits the number of open `(window bounds, group)`
+pairs. `StateBudget::max_bytes()` limits the logical charge for retained
+accumulators and keys. The operator checks both limits on isolated candidates
+before committing input or closing windows. A budget failure installs no
+partial state. If a close fails, the operator restores the complete prefix
+of closing windows. Its budget charge, progress, metrics, terminal state and
+pending checkpoint operations remain unchanged.
 
 Each accepted chunk consumes one output sequence number. A preflight failure
 or rejection of the first chunk consumes none. If a later chunk is rejected,

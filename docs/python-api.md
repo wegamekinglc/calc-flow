@@ -9,9 +9,11 @@ This reference covers options and lifecycle contracts shared by the
 
 The `calc-flow-python` and explicitly installed `calc-flow-python-v3`
 distributions expose the same Python expressions and Arrow execution over the
-internal Rust runtime through PyO3. CPython 3.9 or newer is required. This page
-describes version `2026.12.17` in the current checkout. To follow this guide,
-use a source build when the published package has a different version.
+internal Rust runtime through PyO3. CPython 3.9 or newer is required. This
+reference describes the current checkout. A release and a later checkout can
+share a version number. For
+[cross-section sessions and replay by timestamp](table-engine/streaming-guide.md#cross-section-execution-choices),
+[build from source](getting-started.md#build-and-install-from-source).
 
 The [portable release](https://pypi.org/project/calc-flow-python/2026.12.17/)
 includes the file connector for `cf.io` and `BatchConnectorPlan`. For
@@ -394,6 +396,12 @@ Factories with a shared schema can supply it in both directions.
 The original `formats` and `options_schema` remain the registration overview.
 For Kafka, select the source-only `avro` format through `options.format`.
 The top-level binding format cannot select Avro.
+
+`ConnectorCapability` takes a snapshot of all five option schemas at
+construction. Each schema must be a mapping. The snapshot stores lists and
+tuples as tuples and makes every nested mapping read-only. Changing the
+original containers leaves the snapshot intact. Assigning a key in a
+snapshot raises `TypeError`, even in a nested mapping.
 
 The session ID is stable for one runtime. Revision equals the number of
 successful registration records. The native bundle advances it by three across
