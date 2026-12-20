@@ -9,6 +9,11 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-20 — Gather scattered [stream filter](docs/table-engine/sql-datafusion-performance.md#uint64-filter-predicates)
+  matches in groups of four for pairs of 64-bit numeric columns.
+  [PyArrow export](docs/table-engine/python-api.md) now supplies each record
+  on demand and table delivery skips allocation of array payload errors.
+
 - 2026-12-20 — Check the first 64 rows of eligible masked UInt64
   [stream filters](docs/table-engine/sql-datafusion-performance.md#uint64-filter-predicates)
   without allocating. For regularly spaced matches, reserve output capacity

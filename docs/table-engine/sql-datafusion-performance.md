@@ -285,9 +285,11 @@ columns, it counts matches to size the output, then selects both columns
 together in input order. For Arrow primitive arrays it reads the sliced
 value buffers directly and builds typed arrays from the two output vectors.
 This avoids temporary buffer lists and preserves floating-point bit patterns.
-A null predicate excludes the row. A single
-contiguous run in a bitmap word can be copied as a range. Other primitive
-pairs use separate Arrow kernels. Other output shapes keep Arrow's default
+A null predicate excludes the row. A single contiguous run in a bitmap
+word can be copied as a range. For scattered matches the kernel decodes
+four positions at a time, appends the corresponding values to both columns
+and copies any remaining matches individually. Other primitive pairs use
+separate Arrow kernels. Other output shapes keep Arrow's default
 filtering strategy.
 
 For the same null-free pair with masked equality and no projection inside
