@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-20 — Prepare `calc-flow` and the portable `calc-flow-python`
+  distribution for version `2026.12.20`. This release adds cross-section
+  calculations to stream sessions and supports replay of complete timestamp
+  groups with `SourceBinding.from_complete_ticks`. It also reduces allocations
+  in stream filters and preserves Arrow extension metadata during export.
+
 - 2026-12-20 — Gather scattered [stream filter](docs/table-engine/sql-datafusion-performance.md#uint64-filter-predicates)
   matches in groups of four for pairs of 64-bit numeric columns.
   [PyArrow export](docs/table-engine/python-api.md) now supplies each record
