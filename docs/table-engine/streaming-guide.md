@@ -44,9 +44,11 @@ On this page:
   - [Rehearse a checkpoint upgrade](#rehearse-a-checkpoint-upgrade)
 - [Job lifecycle](#job-lifecycle)
 - [Runtime tuning and backpressure](#runtime-tuning-and-backpressure)
+  - [Cross-section execution choices](#cross-section-execution-choices)
 - [Native array sequence recovery](../array-engine/sequence-recovery.md#native-array-sequence-recovery)
 - [Status and diagnostics](#status-and-diagnostics)
 - [Production checklist](#production-checklist)
+- [Restricted replacement aggregates](#restricted-replacement-aggregates)
 
 ## Choose batch or stream
 
@@ -775,13 +777,13 @@ A non-empty list or tuple of Table, RecordBatch and table Batch values is also
 accepted for one dynamic input. The sequence is schema-checked and concatenated
 into one materialized input whose chunks reuse the caller's immutable buffers;
 it then uses the same native source, so no Python source call happens per batch.
-The stream call captures the sequence's item references immediately, so later
-changes to the caller's list do not change that stream. Each supplied RecordBatch,
-including an empty one, remains a source record boundary; Tables use their
-Arrow-exported record boundaries. Zero-column inputs preserve their row counts.
-Empty sequences,
-mismatched schemas and non-Arrow items are rejected; snapshot SQL and
-source-provided watermarks keep their single-complete-table rules.
+The stream call captures list and tuple items immediately, so later changes
+to the caller's list do not change that stream. For custom sequences, see
+[when the stream reads inputs](python-api.md#streaming-results).
+Each supplied RecordBatch, including an empty one, remains a source record
+boundary. Tables use their Arrow-exported record boundaries. Zero-column
+inputs preserve their row counts.
+Empty sequences, mismatched schemas and non-Arrow items are rejected.
 
 `Program.stream({"events": data})` also accepts Table, RecordBatch and table
 Batch values. One Arrow import shares immutable buffers; the native source
@@ -789,12 +791,14 @@ emits record slices that fit both row and visible-byte limits, without Python
 source calls per batch. A single row that cannot fit fails the job. Empty inputs
 retain their schema. Record boundaries can produce smaller batches; chunking
 affects per-batch outputs such as cumulative SQL snapshots. When every dynamic
-input is materialized Arrow, the convenience result queue is also native, so
+input uses the native Arrow source, the result queue is also native, so
 result delivery does not call a Python sink per batch. Iterable and mixed inputs
 retain the ordinary Python result bridge with the same bounded backpressure.
-At a snapshot SQL ingress, convenience materialized inputs instead form one
-complete relation and must fit the budget whole; explicit sliced Arrow bindings
-are rejected there. See [snapshot SQL](#complete-replacement-snapshot-sql).
+
+At a snapshot SQL ingress, supply one Table, RecordBatch or table Batch
+per materialized input. The iterable adapter delivers the whole relation
+within the budget. Sequences and explicit sliced Arrow bindings are rejected
+there. See [snapshot SQL](#complete-replacement-snapshot-sql).
 
 Default event-time ordering checks and generated watermarks match iterable
 inputs. An explicit bounded-disorder or disabled policy replaces those checks.
@@ -826,9 +830,11 @@ Input and watermark-policy mappings are copied immediately, but source reference
 and read-only Arrow buffers are shared. Opening sources, compiling the fresh plan,
 and starting the native job happen on context entry.
 
-Iteration requires an entered context and one consumer. Leaving `async with`,
-breaking iteration inside it, explicit `await results.aclose()`, or task
-cancellation settles the owned job and source cleanup. `aclose` is idempotent.
+Iteration requires an entered context and one consumer. After a `break`
+from `async for`, leave the `async with` block or call `await results.aclose()`
+to stop the job and release its sources. A `break` alone leaves the result
+owner open. Cancelling a pending read also triggers cleanup. `aclose` is
+idempotent.
 Native failure raises `StreamingRuntimeError`; it is not reported as successful
 empty output. After entry, `results.job` provides status and job controls while
 the context retains ownership.
@@ -2189,6 +2195,11 @@ or `drop`. Watermarks still close groups, and pending groups remain subject to
 the configured state budget.
 
 ### Cross-section execution choices
+
+The `2026.12.17` release supports cross-section calculations through
+`collect` and `stream`. To use a cross-section session,
+`SourceBinding.from_complete_ticks` or `Runtime.single_worker()` below,
+[build from the current checkout](../getting-started.md#build-and-install-from-source).
 
 When one consumer needs both the mean and the deviation from that mean,
 select them together using the same input column and group. For example,

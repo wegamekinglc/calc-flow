@@ -55,10 +55,15 @@ for both choices; typing overloads express their mutual exclusion.
 input inference, explicit inputs and the declaration fingerprint, then checks the
 target shape. Prepared caches still include mode and registration identity;
 plans are distinct across modes and stream contexts always own a fresh job.
-Within batch mode, the existing Runtime cache can reuse a compiled plan; each
-execute call still has independent run state. The exact-schema UNION ALL
-subset below also supports multiple stream aliases. Other multi-alias SQL
-keeps its existing batch-only behavior.
+Repeated `Program.compile_batch` calls on the same runtime can return the
+same plan. Batch `Program.execute` delegates to `collect`, which can reuse
+the lowered document but creates a fresh plan for each call. See
+[symbolic compilation](../symbolic-api.md#symbolic-compilation).
+
+For append streams, multi-alias `sql` supports the
+[exact-schema UNION ALL subset](#same-schema-union). Use
+[snapshot SQL](streaming-guide.md#complete-replacement-snapshot-sql) to query
+multiple complete relations as they change.
 
 `collect_schema` plans all table outputs without data, including zero-row inputs.
 It returns exact column order, Arrow types and nullability. Array outputs reject
@@ -133,7 +138,8 @@ examples](bounded-global-ordering.md).
 
 | Frontend              | Declaration                                           | Batch                 | Stream                               |
 |-----------------------|-------------------------------------------------------|-----------------------|--------------------------------------|
-| Rust/Python DataFrame | `TableExpr.distinct(columns, spec)` (Python: `spec=`) | Complete finite input | One final relation at proved closure |
+| Rust DataFrame        | `TableExpr::distinct(&self, columns, spec)`           | Complete finite input | One final relation at proved closure |
+| Python DataFrame      | `TableExpr.distinct(columns, /, *, spec)`             | Complete finite input | One final relation at proved closure |
 | Rust/Python SQL       | `CF_DISTINCT_BOUNDED` / `CF_DISTINCT_WINDOW`          | Same native finalizer | Same native history owner            |
 
 `DistinctSpec::bounded_source` / `DistinctSpec.bounded_source` requires a fixed

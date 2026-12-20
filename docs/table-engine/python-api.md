@@ -372,25 +372,34 @@ values, or a `SourceBinding`. Sequences are schema-checked and concatenated into
 one materialized input, so they keep the native source and record boundaries
 without a Python source call per batch. Each supplied RecordBatch, including an
 empty one, keeps its boundary; Tables use their Arrow-exported boundaries.
-Zero-column inputs keep their row counts. The stream call captures sequence
-item references immediately, independently of later changes to the caller's list.
-Materialized inputs are imported once and sliced by a native source within
-`config.edge_budget`, except complete relations feeding snapshot ingress,
-which must fit the budget whole. They do not call a Python source per batch. If
-all dynamic inputs are materialized Arrow, a native bounded result queue also
-avoids Python sink calls per batch; iterable and mixed inputs retain that bridge.
-With `SourceProvidedWatermarks`, the
-iterable may also yield `Watermark` values. A single-table root without static
-parameters accepts that source directly. Otherwise pass a mapping by logical
-declaration name; Program always requires one. Static parameter entries hold
+Zero-column inputs keep their row counts.
+
+`TableExpr.stream` and `Program.stream` capture sequence item references
+at call time by default. With a portability request or `latest_relation`,
+`Program.stream` captures `list` and `collections.UserList` items immediately
+and reads other sequences after the [query checks](query-history-portability.md)
+pass on context entry. To capture a custom sequence's items earlier, convert
+it to a tuple before calling `stream`.
+
+A native Arrow source imports the data once and slices it within
+`config.edge_budget`. When every dynamic input uses that source, a bounded
+native result queue also avoids Python sink calls per batch. At snapshot SQL
+ingress, pass a single materialized table, record batch or table `Batch`.
+The iterable adapter delivers it as one complete relation that must fit the
+budget. Sequences and sliced Arrow bindings are rejected there.
+
+With `SourceProvidedWatermarks`, an async iterable may also yield
+`Watermark` values. A single-table root without static parameters accepts
+that source directly. Otherwise pass a mapping by logical declaration name.
+A Program always requires a mapping. Static parameter entries hold
 the declared table data, a `NativeArray`, or an array `Batch`. The runner
 latches them once. Register the array backend on the selected runtime,
 using `calc_flow.array.register_native(runtime)` for native arrays.
 All outputs must be table expressions.
 
-Construction copies input and watermark mappings and captures source/Batch
-references without consuming an iterable or starting work. Arrow buffers stay
-shared and read-only.
+Construction copies input and watermark mappings and captures source and
+`Batch` references without consuming async iterables or starting the job.
+Arrow buffers stay shared and read-only.
 Context entry validates inputs, compiles one fresh native stream plan, and
 starts one native job. Native state persists across input batches; a new
 `stream` call creates a new owner and fresh state. Ordinary iterables enforce

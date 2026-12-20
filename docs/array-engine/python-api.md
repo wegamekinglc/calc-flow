@@ -477,12 +477,13 @@ single ordered partition.
 
 ### Native ArrayExpr declarations and collection
 
-`array_input(name, dtype=..., shape=..., backend="native")` declares a dynamic
-native array. Shapes have zero, one or two dimensions; `None` denotes an unknown
-extent. `parameter(kind="array", backend="native", dtype=..., shape=...)`
-declares a static array with concrete dimensions. Neither declaration captures
-values. `Program.with_input` accepts an ArrayExpr only when it is an
-`array_input` declaration.
+`array_input(name, /, *, dtype, shape, backend="native")` declares a dynamic
+native array. Shapes have zero, one or two dimensions. `None` denotes an unknown
+extent. For a static native array, pass the name positionally and supply
+concrete dimensions with
+`parameter(name, kind="array", backend="native", dtype=..., shape=...)`.
+Neither declaration captures values. `Program.with_input` accepts an ArrayExpr
+only when it is an `array_input` declaration.
 
 Native ArrayExpr supports arithmetic, comparisons and Boolean operators, plus
 `reshape(shape)`, `transpose()`, and `sum/mean/min/max/var/std(axis=None,

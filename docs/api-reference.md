@@ -487,20 +487,20 @@ Constructors copy caller-owned sequences and mappings.
 | Member                                                                                  | Contract                                                                                                           |
 |-----------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
 | `Expr` / `ColumnExpr` / `ArrayExpr` / `TableExpr` / `Parameter`                         | Immutable typed declaration values with v1 digests                                                                 |
-| `table_input(name, *, schema, entity_by=(), event_time=None, sequence_by=())`           | Declare one named table input                                                                                      |
-| `parameter(name, *, kind=...)`                                                          | Declare one named static table or array input                                                                      |
+| `table_input(name, /, *, schema, entity_by=(), event_time=None, sequence_by=())`        | Declare one named table input                                                                                      |
+| `parameter(name, /, *, kind, ...)`                                                      | Declare a static table with a schema or a static array with a backend, dtype and shape                             |
 | `Field(name, data_type, nullable=True)`                                                 | One exact table field declaration                                                                                  |
-| `rows(size)` / `duration(micros)`                                                       | Row-count and exact-microsecond rolling frames                                                                     |
+| `rows(size, /)` / `duration(micros, /)`                                                 | Row-count and exact-microsecond rolling frames                                                                     |
 | `exact_time(...)` / `event_time_bucket(...)`                                            | Cross-section group declarations                                                                                   |
 | `row` / `ts` / `cs` / `table` / `linalg` / `window`                                     | Namespace functions; `ts` includes EWMA/EMA and MACD, while `table` includes ordered relational stream-join DAGs   |
-| `FeatureSet(features=())` / `.with_feature(name, value)`                                | Ordered uniquely named column expressions                                                                          |
+| `FeatureSet(features=(), /)` / `.with_feature(name, value, /)`                          | Ordered uniquely named column expressions                                                                          |
 | `TableExpr.with_columns(features=None, /, **named)`                                     | Append a mapping, named expressions, or a feature set                                                              |
 | `Program(name, /, *, mode, inputs=None, outputs=())`                                    | Immutable lifecycle, declared inputs and outputs, and the declaration v1 fingerprint                               |
 | `Program.for_mode(mode, /)`                                                             | Independent declaration wrapper for `"batch"` or `"stream"`, preserving update semantics                           |
 | `Program.execute(inputs, /, *, ...)`                                                    | Finite named Arrow tables or owned streaming events, according to the selected mode                                |
 | `with_late_output(value, /, *, allowed_lateness_micros=0)`                              | Frozen `LateOutputs(output, late)`; both TableExpr references share one stream state owner and must be consumed    |
 | `Program.analyze(runtime=None, /, *, mode=None, options=None)` / `.explain(...)`        | Static analysis plus deterministic optimization and cost facts; mode defaults to the Program's mode                |
-| `Program.compile_batch(runtime=None, /, *, ...)` / `.compile_stream(...)`               | Optimize and cache supported row-local, stateful, matrix, and relational-DAG strict project-v3 plans               |
+| `Program.compile_batch(runtime=None, /, *, ...)` / `.compile_stream(...)`               | Cache a batch plan or a stream project document. Each stream compilation returns a fresh plan.                     |
 | `AnalysisIssue` / `AnalysisResult`                                                      | Immutable findings with stable output/input-rooted paths                                                           |
 
 Structural identity uses `identical()`; public comparison operators build

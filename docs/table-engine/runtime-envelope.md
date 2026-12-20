@@ -1539,16 +1539,20 @@ Null event times are dropped and counted separately. A row-window assignment
 is late only when `window_end <= WM_in`; a hopping row can therefore update open
 assignments while dropping its closed assignments, with unchanged late metrics.
 Watermark and end handlers emit one final value per non-empty window before
-runtime-owned control forwarding, chunk outputs to the effective edge budget,
-and preserve checked operator-owned sequences across snapshot/restore.
+runtime-owned control forwarding and preserve checked operator-owned sequences
+across snapshot/restore.
 
-`StateBudget.rows` counts logical open `(window bounds, group)` pairs, and
-`StateBudget.bytes` covers retained accumulator and key storage. Input and close
-prepare isolated candidates and check logical and physical usage before
-committing. A budget failure installs no partial state. If a close fails, the
-operator restores the complete prefix of closing windows. Its budget charge,
-progress, metrics, terminal state and pending checkpoint operations remain
-unchanged.
+`StateBudget::max_rows()` limits the number of open `(window bounds, group)`
+pairs. `StateBudget::max_bytes()` limits the logical charge for retained
+accumulators and keys. Before committing an input batch, the operator checks
+the candidate state against both limits. If either limit is exceeded, the
+operator discards the entire update.
+
+When windows close, the operator splits the output into chunks that fit the
+effective output `EdgeBudget`. It releases the state charge for those windows
+only after all chunks are accepted. If chunking or delivery fails, the operator
+restores all windows selected for closure. The state charge, progress, metrics,
+terminal state and pending checkpoint operations remain unchanged.
 
 Each accepted chunk consumes one output sequence number. A preflight failure
 or rejection of the first chunk consumes none. If a later chunk is rejected,
