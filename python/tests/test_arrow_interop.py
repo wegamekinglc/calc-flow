@@ -195,8 +195,14 @@ def test_extension_storage_nested_non_utf8_metadata_roundtrips() -> None:
         table = pa.Table.from_arrays([array], names=["ext"])
 
         result = cf.Batch.from_pyarrow(table).to_pyarrow()
-        assert result.schema.equals(table.schema, check_metadata=True)
-        assert result["ext"].type == extension
+        result_type = result["ext"].type
+        assert result_type.extension_name == extension.extension_name
+        assert result_type.__arrow_ext_serialize__() == b"nested-metadata"
+        assert result_type.storage_type == extension.storage_type
+        assert result_type.storage_type[0].metadata == _METADATA
+        chunk = result["ext"].chunk(0)
+        assert chunk.type.storage_type[0].metadata == _METADATA
+        assert chunk.storage.type[0].metadata == _METADATA
         assert result.to_pydict() == {"ext": [{"nested": 1}, {"nested": 2}]}
     finally:
         pa.unregister_extension_type(extension.extension_name)

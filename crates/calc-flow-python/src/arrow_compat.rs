@@ -17,7 +17,7 @@ use pyo3::{
     intern,
     prelude::*,
     sync::PyOnceLock,
-    types::{PyCapsule, PyList, PyModule, PyString},
+    types::{PyCapsule, PyCapsuleMethods, PyList, PyModule, PyString},
 };
 
 const ENCODED_METADATA_MARKER: &str = "calc-flow:pyarrow-metadata:hex-v1";
@@ -78,18 +78,21 @@ fn materialize_generic_stream<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = value.py();
-    if !value.hasattr(intern!(py, "__arrow_c_stream__"))? {
-        return Ok(None);
-    }
     let arrow = py.import(intern!(py, "pyarrow"))?;
     for name in ["Table", "RecordBatch", "RecordBatchReader"] {
         if is_pyarrow_instance(value, &arrow, name)? {
             return Ok(None);
         }
     }
+    let Some(export) = value.getattr_opt(intern!(py, "__arrow_c_stream__"))? else {
+        return Ok(None);
+    };
+    let capsule = export.call0()?.cast_into::<PyCapsule>()?;
+    let pointer = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
     arrow
-        .getattr(intern!(py, "table"))?
-        .call1((value,))
+        .getattr(intern!(py, "RecordBatchReader"))?
+        .call_method1(intern!(py, "_import_from_c"), (pointer.as_ptr() as usize,))?
+        .call_method0(intern!(py, "read_all"))
         .map(Some)
 }
 
