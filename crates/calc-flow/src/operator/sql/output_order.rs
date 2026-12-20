@@ -356,7 +356,14 @@ impl SortWork {
     fn topk_key(&self) -> Option<usize> {
         let limit = self.skip.checked_add(self.fetch?)?;
         let index = self.direct_primitive_key()?;
-        if !self.small_prefix(limit) {
+        // For narrow payloads the position pairs alone could exceed the
+        // savings from avoiding concatenation.
+        let has_strings = self
+            .schema
+            .fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8));
+        if !has_strings || !self.small_prefix(limit) {
             return None;
         }
         self.schema

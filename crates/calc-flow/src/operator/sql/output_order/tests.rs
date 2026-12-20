@@ -66,6 +66,25 @@ fn execute(work: SortWork) -> (RecordBatch, allocation_counter::AllocationInfo) 
 }
 
 #[test]
+fn topk_keeps_narrow_payloads_on_the_ordinary_path() {
+    use datafusion::arrow::array::BooleanArray;
+    let input = RecordBatch::try_from_iter([
+        (
+            "score",
+            Arc::new(Int64Array::from_iter_values(0..100)) as ArrayRef,
+        ),
+        (
+            "flag",
+            Arc::new(BooleanArray::from(vec![true; 100])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let parts = [input.slice(0, 50), input.slice(50, 50)];
+    let work = sort_work(&parts, &[(0, SortOptions::default())], 0, 10);
+    assert_eq!(work.topk_key(), None);
+}
+
+#[test]
 fn topk_does_not_copy_discarded_payloads() {
     let parts: Vec<_> = (0..4)
         .map(|part| {
@@ -108,8 +127,9 @@ fn topk_does_not_copy_discarded_payloads() {
 #[test]
 fn topk_preserves_nulls_and_ties_across_uneven_slices_and_empty_batches() {
     let ids = Int64Array::from_iter_values(0..100);
-    let scores =
-        Int64Array::from_iter((0..100).map(|i| (!matches!(i, 0 | 17 | 65)).then_some(i % 7)));
+    let scores = (0..100)
+        .map(|i| (!matches!(i, 0 | 17 | 65)).then_some(i % 7))
+        .collect::<Int64Array>();
     let labels = LargeStringArray::from_iter_values((0..100).map(|i| format!("group-{i}")));
     let input = RecordBatch::try_from_iter([
         ("id", Arc::new(ids) as ArrayRef),
