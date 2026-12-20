@@ -49,6 +49,7 @@ tokio.workspace = true
 pyo3-build-config = "0.29.3"
 
 [dev-dependencies]
+allocation-counter = "=0.8.1"
 tempfile.workspace = true
 
 [lints]

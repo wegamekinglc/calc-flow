@@ -753,10 +753,11 @@ A failure while reading batches raises `TypeError`. A failure raised directly
 by the exporter propagates to the caller. Schema and nested field metadata
 preserve non-UTF-8 keys and values through the native roundtrip.
 
-`Batch.to_pyarrow()` transfers owned record-batch references to a PyArrow
-table, sharing read-only buffers and preserving schema metadata and
-record-batch boundaries. Each export creates an independent table through
-the current PyArrow constructor or, on older releases, a PyArrow reader.
+`Batch.to_pyarrow()` shares read-only buffers and preserves schema metadata
+and record-batch boundaries. Its Arrow stream holds the immutable table
+and supplies each record as the reader requests it. The call returns a
+complete, independent table through the current PyArrow constructor or,
+on older releases, a PyArrow reader.
 Reading `RunResult.outputs` copies the output mapping without copying
 unrelated query metrics and run metadata.
 

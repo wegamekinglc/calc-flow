@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::arrow_compat;
-use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator};
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use ndarray::{ArrayD, IxDyn};
 use num_complex::{Complex32, Complex64};
 use numpy::{Element, IntoPyArray};
@@ -190,6 +190,17 @@ impl PyBatch {
         Ok(Self::from_inner(rehome_python_payload(py, inner)?))
     }
 
+    fn table_reader(&self) -> PyResult<Box<dyn RecordBatchReader + Send>> {
+        // Keep the immutable table alive independently of the Python wrapper.
+        // The stream needs one owned record at a time, even for a many-block filter.
+        let table = self
+            .read_inner(|batch| batch.table_payload().cloned())?
+            .map_err(|_| PyTypeError::new_err("array batches do not contain a PyArrow table"))?;
+        let schema = table.schema().clone();
+        let records = (0..table.batches().len()).map(move |i| Ok(table.batches()[i].clone()));
+        Ok(Box::new(RecordBatchIterator::new(records, schema)))
+    }
+
     pub(crate) fn python_payload(&self) -> PyResult<calc_flow::Batch> {
         let batch = self.clone_inner()?;
         let payload = batch.external_payload().map_err(|_| {
@@ -204,23 +215,23 @@ impl PyBatch {
     }
 }
 
+// Source and sink handoff and GC traversal all probe for Python owners.
+fn python_owner(batch: &calc_flow::Batch) -> Option<&PythonPayload> {
+    if batch.kind() == calc_flow::BatchKind::Table {
+        return None;
+    }
+    batch.external_payload().ok()?.as_any().downcast_ref()
+}
+
 pub(crate) fn python_payload_root(batch: &calc_flow::Batch) -> Option<&Py<PyAny>> {
-    batch
-        .external_payload()
-        .ok()?
-        .as_any()
-        .downcast_ref::<PythonPayload>()
-        .map(|payload| &payload.object)
+    python_owner(batch).map(|payload| &payload.object)
 }
 
 pub(crate) fn rehome_python_payload(
     py: Python<'_>,
     batch: calc_flow::Batch,
 ) -> PyResult<calc_flow::Batch> {
-    let Ok(payload) = batch.external_payload() else {
-        return Ok(batch);
-    };
-    let Some(payload) = payload.as_any().downcast_ref::<PythonPayload>() else {
+    let Some(payload) = python_owner(&batch) else {
         return Ok(batch);
     };
     let payload = PythonPayload {
@@ -446,17 +457,7 @@ impl PyBatch {
     }
 
     fn to_pyarrow<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.clone_inner()?;
-        let table = inner
-            .table_payload()
-            .map_err(|_| PyTypeError::new_err("array batches do not contain a PyArrow table"))?;
-        // Core TableBatch already validates schemas. Transfer one owned set of
-        // record clones instead of revalidating and cloning a PyTable again.
-        let records = table.batches().to_vec().into_iter().map(Ok);
-        arrow_compat::export_table(
-            py,
-            Box::new(RecordBatchIterator::new(records, table.schema().clone())),
-        )
+        arrow_compat::export_table(py, self.table_reader()?)
     }
 
     #[getter]
@@ -510,7 +511,7 @@ impl PyBatch {
 
     #[getter]
     fn num_rows(&self) -> PyResult<usize> {
-        Ok(self.clone_inner()?.num_rows())
+        self.read_inner(calc_flow::Batch::num_rows)
     }
 
     #[getter]
@@ -528,13 +529,10 @@ impl PyBatch {
         let Some(inner) = guard.as_ref() else {
             return Ok(());
         };
-        let Ok(payload) = inner.external_payload() else {
-            return Ok(());
-        };
-        let Some(payload) = payload.as_any().downcast_ref::<PythonPayload>() else {
-            return Ok(());
-        };
-        visit.call(&payload.object)
+        if let Some(root) = python_payload_root(inner) {
+            visit.call(root)?;
+        }
+        Ok(())
     }
 
     fn __clear__(&self) {
@@ -775,6 +773,62 @@ mod tests {
                 assert_eq!(kind, "table");
             }
             assert_eq!(CLONE_REQUESTS.get() - before, 0);
+        });
+    }
+
+    #[test]
+    fn exporting_table_chunks_avoids_envelope_clones() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (records, _) = table().0.into_inner();
+            let records = vec![records[0].clone(); 4];
+            let inner =
+                calc_flow::Batch::table(records, calc_flow::BatchMetadata::default()).unwrap();
+            let batch = PyBatch::from_inner(inner);
+            let before = CLONE_REQUESTS.get();
+            assert_eq!(batch.num_rows().unwrap(), 12);
+            let exported = batch.to_pyarrow(py).unwrap();
+            assert_eq!(
+                exported.call_method0("to_batches").unwrap().len().unwrap(),
+                4
+            );
+            assert_eq!(CLONE_REQUESTS.get() - before, 0);
+        });
+    }
+
+    #[test]
+    fn exporting_table_chunks_clones_only_the_record_being_read() {
+        let (table, values) = table();
+        let (records, _) = table.into_inner();
+        let input = vec![records[0].clone(); 4];
+        let inner = calc_flow::Batch::table(input, calc_flow::BatchMetadata::default()).unwrap();
+        let batch = PyBatch::from_inner(inner);
+        let before = Arc::strong_count(&values);
+        let mut reader = batch.table_reader().unwrap();
+        assert_eq!(Arc::strong_count(&values), before);
+        batch.__clear__();
+        let first = reader.next().unwrap().unwrap();
+        assert!(Arc::ptr_eq(first.column(0), &values));
+        assert_eq!(Arc::strong_count(&values), before + 1);
+        drop(first);
+        assert_eq!(Arc::strong_count(&values), before);
+        drop(reader);
+        assert_eq!(Arc::strong_count(&values), before - 4);
+    }
+
+    #[test]
+    fn table_handoff_skips_array_payload_errors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (records, _) = table().0.into_inner();
+            let input =
+                calc_flow::Batch::table(records, calc_flow::BatchMetadata::default()).unwrap();
+            let allocations = allocation_counter::measure(|| {
+                let output = rehome_python_payload(py, input.clone()).unwrap();
+                assert!(python_payload_root(&output).is_none());
+                assert_eq!(output.num_rows(), 3);
+            });
+            assert_eq!(allocations.count_total, 0);
         });
     }
 
