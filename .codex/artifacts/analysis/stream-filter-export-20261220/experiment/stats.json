@@ -1,0 +1,237 @@
+{
+  "stream": {
+    "ms": {
+      "head_p50": 9.29093,
+      "head_p95": 11.33824575,
+      "head_min": 7.750099,
+      "head_max": 11.673952,
+      "rows_per_second": null,
+      "samples": 20,
+      "base_p50": 9.196514,
+      "change_percent": 1.0266498805960422,
+      "round_changes": [
+        -0.23998206477124362,
+        2.7427962173063425
+      ],
+      "round_min_changes": [
+        -5.215687814060754,
+        -2.8843025930110677
+      ],
+      "round_intervals": [
+        {
+          "median": -0.23998206477124362,
+          "low": -11.616582566522759,
+          "high": 3.9407902802429007,
+          "coverage": 0.978515625
+        },
+        {
+          "median": 2.7427962173063425,
+          "low": -9.962085499570817,
+          "high": 14.847612312848014,
+          "coverage": 0.978515625
+        }
+      ],
+      "verdict": "inconclusive"
+    },
+    "MiB": {
+      "head_p50": 739.947265625,
+      "head_p95": 757.637109375,
+      "head_min": 713.984375,
+      "head_max": 761.28125,
+      "rows_per_second": null,
+      "samples": 20,
+      "base_p50": 726.041015625,
+      "change_percent": 1.915353223953753,
+      "round_changes": [
+        1.927275571700371,
+        1.0437733361482238
+      ],
+      "round_min_changes": [
+        0.1555942715010472,
+        0.5114105031619465
+      ],
+      "round_intervals": [
+        {
+          "median": 1.927275571700371,
+          "low": 1.2223474515825172,
+          "high": 2.216141824373219,
+          "coverage": 0.978515625
+        },
+        {
+          "median": 1.0437733361482238,
+          "low": 0.00837889356710697,
+          "high": 2.052165534720296,
+          "coverage": 0.978515625
+        }
+      ],
+      "verdict": "no-confirmed-regression"
+    }
+  },
+  "mixed": {
+    "ms": {
+      "head_p50": 1.4165995,
+      "head_p95": 1.9278459999999997,
+      "head_min": 0.9488329999999999,
+      "head_max": 3.120192,
+      "rows_per_second": null,
+      "samples": 100,
+      "base_p50": 1.1794075,
+      "change_percent": 20.111115115004786,
+      "round_changes": [
+        24.081691514538328,
+        29.43567134720172
+      ],
+      "round_min_changes": [
+        17.063424010738657,
+        24.915185251835492
+      ],
+      "round_intervals": [
+        {
+          "median": 24.081691514538328,
+          "low": 9.412275398869241,
+          "high": 41.172119694789714,
+          "coverage": 0.9671608624357315
+        },
+        {
+          "median": 29.43567134720172,
+          "low": 8.287191428064,
+          "high": 37.26870960861284,
+          "coverage": 0.9671608624357315
+        }
+      ],
+      "verdict": "regression"
+    },
+    "MiB": {
+      "head_p50": 242.654296875,
+      "head_p95": 242.78125,
+      "head_min": 242.50390625,
+      "head_max": 242.78125,
+      "rows_per_second": null,
+      "samples": 100,
+      "base_p50": 234.828125,
+      "change_percent": 3.3327234014239204,
+      "round_changes": [
+        3.3863481656489225,
+        3.314926316489797
+      ],
+      "round_min_changes": [
+        3.3970806078460702,
+        3.2841432778212276
+      ],
+      "round_intervals": [
+        {
+          "median": 3.3863481656489225,
+          "low": 3.381626440892238,
+          "high": 3.394173335773587,
+          "coverage": 0.9671608624357315
+        },
+        {
+          "median": 3.314926316489797,
+          "low": 3.31342836707198,
+          "high": 3.3150917347261277,
+          "coverage": 0.9671608624357315
+        }
+      ],
+      "verdict": "no-confirmed-regression"
+    }
+  },
+  "price": {
+    "ms": {
+      "head_p50": 1.4594960000000001,
+      "head_p95": 1.8788277999999998,
+      "head_min": 0.9324290000000001,
+      "head_max": 2.09701,
+      "rows_per_second": null,
+      "samples": 100,
+      "base_p50": 1.427768,
+      "change_percent": 2.2222097707750965,
+      "round_changes": [
+        0.5935688143316076,
+        4.471789933991355
+      ],
+      "round_min_changes": [
+        -2.7748552981572194,
+        0.618894858999286
+      ],
+      "round_intervals": [
+        {
+          "median": 0.5935688143316076,
+          "low": -12.463433317044082,
+          "high": 17.610061439850643,
+          "coverage": 0.9671608624357315
+        },
+        {
+          "median": 4.471789933991355,
+          "low": -10.072933389457173,
+          "high": 19.428967712289325,
+          "coverage": 0.9671608624357315
+        }
+      ],
+      "verdict": "inconclusive"
+    },
+    "MiB": {
+      "head_p50": 243.24609375,
+      "head_p95": 243.28515625,
+      "head_min": 243.11328125,
+      "head_max": 243.28515625,
+      "rows_per_second": null,
+      "samples": 100,
+      "base_p50": 235.85546875,
+      "change_percent": 3.1335398068865095,
+      "round_changes": [
+        3.142033448263659,
+        3.1318317323617118
+      ],
+      "round_min_changes": [
+        3.1626580914651425,
+        3.150115167282541
+      ],
+      "round_intervals": [
+        {
+          "median": 3.142033448263659,
+          "low": 3.1368522168303548,
+          "high": 3.1466967141129176,
+          "coverage": 0.9671608624357315
+        },
+        {
+          "median": 3.1318317323617118,
+          "low": 3.13017555481947,
+          "high": 3.133436014640356,
+          "coverage": 0.9671608624357315
+        }
+      ],
+      "verdict": "no-confirmed-regression"
+    }
+  },
+  "polars": {
+    "ms": {
+      "head_p50": 8.015109500000001,
+      "head_p95": 8.545358649999999,
+      "head_min": 7.565741,
+      "head_max": 9.49767,
+      "rows_per_second": null,
+      "samples": 20,
+      "base_p50": null,
+      "change_percent": null,
+      "round_changes": [],
+      "round_min_changes": [],
+      "round_intervals": [],
+      "verdict": "external-reference"
+    },
+    "MiB": {
+      "head_p50": 820.119140625,
+      "head_p95": 826.1869140625,
+      "head_min": 817.02734375,
+      "head_max": 883.91796875,
+      "rows_per_second": null,
+      "samples": 20,
+      "base_p50": null,
+      "change_percent": null,
+      "round_changes": [],
+      "round_min_changes": [],
+      "round_intervals": [],
+      "verdict": "external-reference"
+    }
+  },
+  "elapsed_seconds": 32.670473243983
+}
