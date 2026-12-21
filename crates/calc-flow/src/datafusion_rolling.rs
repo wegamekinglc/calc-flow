@@ -48,6 +48,12 @@ use crate::operator::{
 
 mod argmax;
 pub(crate) mod ordered_avg;
+pub(crate) mod ordered_cs_mean;
+mod ordered_keys;
+mod ordered_periodic;
+pub(crate) mod ordered_rolling;
+#[cfg(test)]
+mod ordered_window_tests;
 #[cfg(test)]
 mod shared_rows_tests;
 mod sql_aggregate;
@@ -64,10 +70,10 @@ pub(crate) struct RollingRewriteAuditSnapshot {
 }
 
 impl RollingRewriteAuditSnapshot {
-    pub(crate) fn ordered_average() -> Self {
+    pub(crate) fn ordered_windows(count: usize) -> Self {
         Self {
-            candidate_windows: 1,
-            rewritten_windows: 1,
+            candidate_windows: count,
+            rewritten_windows: count,
             ..Self::default()
         }
     }

@@ -176,8 +176,15 @@ async fn rejects_unordered_and_unproved_windows() {
             asof_rows(&reference(query, left, right).await)
         );
     }
+    let bounded = CUMULATIVE.replace("UNBOUNDED", "1");
+    let (name, result) = finite_query(&bounded, &ordered, &ordered).await;
+    assert!(!name.contains("CalcFlowOrderedAvgExec"), "{name}");
+    assert!(name.contains("CalcFlowOrderedRollingExec"), "{name}");
+    assert_eq!(
+        asof_rows(&result),
+        asof_rows(&reference(&bounded, &ordered, &ordered).await)
+    );
     for query in [
-        CUMULATIVE.replace("UNBOUNDED", "1"),
         CUMULATIVE.replace("AVG", "SUM"),
         CUMULATIVE.replace("event_time,", "event_time DESC,"),
         format!("{CUMULATIVE} WHERE price > 1"),
