@@ -100,14 +100,10 @@ fn rolling_window_rows(params: &WindowFunctionParams) -> Option<usize> {
     (1..=MAX_ROLLING_WINDOW).contains(&rows).then_some(rows)
 }
 
-fn window_columns(
+fn window_order_columns(
     schema: &DFSchema,
     params: &WindowFunctionParams,
-    kind: AggregateKind,
-) -> Option<OrderedColumns> {
-    let [Expr::Column(key)] = params.partition_by.as_slice() else {
-        return None;
-    };
+) -> Option<(usize, usize)> {
     let [time, seq] = params.order_by.as_slice() else {
         return None;
     };
@@ -117,11 +113,26 @@ fn window_columns(
     if !time.asc || !seq.asc {
         return None;
     }
+    Some((
+        schema.index_of_column(stamp).ok()?,
+        schema.index_of_column(sequence).ok()?,
+    ))
+}
+
+fn window_columns(
+    schema: &DFSchema,
+    params: &WindowFunctionParams,
+    kind: AggregateKind,
+) -> Option<OrderedColumns> {
+    let [Expr::Column(key)] = params.partition_by.as_slice() else {
+        return None;
+    };
+    let (time, sequence) = window_order_columns(schema, params)?;
     let value = window_value_col(schema, params, kind)?;
     Some(OrderedColumns {
         key: schema.index_of_column(key).ok()?,
-        time: schema.index_of_column(stamp).ok()?,
-        sequence: schema.index_of_column(sequence).ok()?,
+        time,
+        sequence,
         value,
     })
 }
