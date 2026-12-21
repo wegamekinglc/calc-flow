@@ -357,3 +357,443 @@ async fn batch_rolling_periodic_falls_back_on_non_exact_floats() {
         f64::midpoint(2.0_f64 / 3.0, 3.0 / 7.0).to_bits()
     );
 }
+
+fn pair_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new(
+            "event_time",
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+            false,
+        ),
+        Field::new("sequence", DataType::UInt64, false),
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new("price", DataType::Float64, false),
+        Field::new("other", DataType::Float64, false),
+    ]))
+}
+
+fn pair_periodic_table(rows: usize, entities: usize, chunk: usize, neg_zero: bool) -> Batch {
+    let symbols: Vec<String> = (0..entities).map(|i| format!("S{i:03}")).collect();
+    let record = RecordBatch::try_new(
+        pair_schema(),
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from_iter_values(
+                    (0..rows).map(|i| i64::try_from(i / entities * 1_000_000).unwrap()),
+                )
+                .with_timezone("UTC"),
+            ) as ArrayRef,
+            Arc::new(UInt64Array::from_iter_values(
+                (0..rows).map(|i| u64::try_from(i).unwrap()),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|i| symbols[i % entities].as_str()),
+            )),
+            Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                let tick = i / entities;
+                let ent = i % entities;
+                // Include ties, optional -0.0, and one constant entity (ent == 0) for zero-variance correlation nulls.
+                if ent == 0 {
+                    42.0
+                } else if neg_zero && tick % 11 == 0 {
+                    -0.0
+                } else if tick % 11 == 1 {
+                    0.0
+                } else {
+                    let a = f64::from(u32::try_from((tick * 7 + ent) % 19).unwrap()) * 0.25;
+                    a - 2.0
+                }
+            }))),
+            Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                let tick = i / entities;
+                let ent = i % entities;
+                let a = f64::from(u32::try_from((tick * 5 + ent * 3) % 23).unwrap()) * 0.125;
+                10.0 + a
+            }))),
+        ],
+    )
+    .unwrap();
+    let chunks = (0..rows)
+        .step_by(chunk)
+        .map(|start| record.slice(start, chunk.min(rows - start)))
+        .collect();
+    Batch::table(chunks, BatchMetadata::default()).unwrap()
+}
+
+fn build_pair_rolling_op(output: RollingOutputSpec, state_layout_version: u32) -> RollingOperator {
+    let spec = RollingSpec {
+        configuration_version: ROLLING_CONFIGURATION_VERSION,
+        state_layout_version,
+        partition_by: vec!["symbol".into()],
+        event_time: "event_time".into(),
+        sequence_by: vec!["sequence".into()],
+        outputs: vec![output],
+        allowed_lateness_micros: 0,
+        late_policy: LatePolicySpec::Error {
+            scope: LateErrorScope::Envelope,
+        },
+        value_policy: RollingValuePolicy::StatefulNumericV1,
+    };
+    RollingOperator::new("roll", pair_schema(), spec).unwrap()
+}
+
+fn uint_bits(batch: &RecordBatch, name: &str) -> Vec<Option<u64>> {
+    let col = batch
+        .column_by_name(name)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    (0..col.len())
+        .map(|i| (!col.is_null(i)).then(|| col.value(i)))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_rolling_periodic_covers_sum_extrema_rank_dispersion_and_pair_bit_exact() {
+    let input = pair_periodic_table(17_001, 64, 3_200, true);
+    let single = Batch::table(
+        vec![
+            concat_batches(
+                input.table_payload().unwrap().schema(),
+                input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let sum_input = pair_periodic_table(17_001, 64, 3_200, false);
+    let sum_single = Batch::table(
+        vec![
+            concat_batches(
+                sum_input.table_payload().unwrap().schema(),
+                sum_input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+    let f20 = RollingFrameSpec::Rows { size: 20 };
+    let specs: Vec<(&str, RollingOutputSpec, u32, bool, bool)> = vec![
+        (
+            "sum20",
+            RollingOutputSpec::Sum {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            false,
+        ),
+        (
+            "min20",
+            RollingOutputSpec::Min {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            true,
+        ),
+        (
+            "max20_mp5",
+            RollingOutputSpec::Max {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 5,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            true,
+        ),
+        (
+            "argmax20",
+            RollingOutputSpec::Argmax {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            false,
+            true,
+        ),
+        (
+            "argmin20_mp3",
+            RollingOutputSpec::Argmin {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 3,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            false,
+            true,
+        ),
+        (
+            "rank20",
+            RollingOutputSpec::Rank {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            false,
+            true,
+        ),
+        (
+            "quantile20",
+            RollingOutputSpec::Quantile {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            true,
+        ),
+        (
+            "variance20",
+            RollingOutputSpec::Variance {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 1,
+                ddof: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            true,
+        ),
+        (
+            "stddev20",
+            RollingOutputSpec::Stddev {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 5,
+                ddof: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            true,
+        ),
+        (
+            "correlation20",
+            RollingOutputSpec::Correlation {
+                primitive_version: 1,
+                left: "price".into(),
+                right: "other".into(),
+                output: "value".into(),
+                frame: f20.clone(),
+                min_periods: 1,
+                ddof: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            true,
+        ),
+        (
+            "covariance20",
+            RollingOutputSpec::Covariance {
+                primitive_version: 1,
+                left: "price".into(),
+                right: "other".into(),
+                output: "value".into(),
+                frame: f20,
+                min_periods: 4,
+                ddof: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+            true,
+            true,
+        ),
+    ];
+
+    for (label, spec, layout_ver, is_float, use_neg_zero) in specs {
+        let cur_in = if use_neg_zero { &input } else { &sum_input };
+        let cur_single = if use_neg_zero { &single } else { &sum_single };
+        let mut op = build_pair_rolling_op(spec.clone(), layout_ver);
+        let actual = op
+            .process(
+                &BTreeMap::from([("input".into(), cur_in.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let payload = actual.table_payload().unwrap();
+        assert!(
+            payload.batches().len() > 1,
+            "{label}: expected periodic batch path without concat, got {} batch(es)",
+            payload.batches().len()
+        );
+        let combined = concat_batches(payload.schema(), payload.batches()).unwrap();
+
+        let mut ref_op = build_pair_rolling_op(spec, layout_ver);
+        ref_op
+            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .unwrap();
+        let expected = ref_op
+            .process(
+                &BTreeMap::from([("input".into(), cur_single.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let exp_payload = expected.table_payload().unwrap();
+        let exp_rec = concat_batches(exp_payload.schema(), exp_payload.batches()).unwrap();
+        if is_float {
+            assert_eq!(
+                float_bits(&combined, "value"),
+                float_bits(&exp_rec, "value"),
+                "{label}: float bit mismatch"
+            );
+        } else {
+            assert_eq!(
+                uint_bits(&combined, "value"),
+                uint_bits(&exp_rec, "value"),
+                "{label}: uint64 mismatch"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_paths() {
+    let input = pair_periodic_table(325, 4, 80, false);
+    let single = Batch::table(
+        vec![
+            concat_batches(
+                input.table_payload().unwrap().schema(),
+                input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+    let f8 = RollingFrameSpec::Rows { size: 8 };
+    let specs = vec![
+        (
+            RollingOutputSpec::Sum {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f8.clone(),
+                min_periods: 3,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+        ),
+        (
+            RollingOutputSpec::Max {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f8.clone(),
+                min_periods: 2,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+        ),
+        (
+            RollingOutputSpec::Quantile {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f8.clone(),
+                min_periods: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+        ),
+        (
+            RollingOutputSpec::Stddev {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f8.clone(),
+                min_periods: 2,
+                ddof: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+        ),
+        (
+            RollingOutputSpec::Correlation {
+                primitive_version: 1,
+                left: "price".into(),
+                right: "other".into(),
+                output: "value".into(),
+                frame: f8,
+                min_periods: 2,
+                ddof: 1,
+            },
+            ROLLING_STATE_LAYOUT_VERSION,
+        ),
+        (
+            RollingOutputSpec::CumulativeMean {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                min_periods: 1,
+            },
+            ROLLING_EWMA_STATE_LAYOUT_VERSION,
+        ),
+    ];
+    for (spec, layout_ver) in specs {
+        let mut op = build_pair_rolling_op(spec.clone(), layout_ver);
+        let actual = op
+            .process(
+                &BTreeMap::from([("input".into(), input.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let payload = actual.table_payload().unwrap();
+        assert!(payload.batches().len() > 1);
+        let combined = concat_batches(payload.schema(), payload.batches()).unwrap();
+
+        let mut ref_op = build_pair_rolling_op(spec, layout_ver);
+        ref_op
+            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .unwrap();
+        let expected = ref_op
+            .process(
+                &BTreeMap::from([("input".into(), single.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let exp_payload = expected.table_payload().unwrap();
+        let exp_rec = concat_batches(exp_payload.schema(), exp_payload.batches()).unwrap();
+        assert_eq!(
+            float_bits(&combined, "value"),
+            float_bits(&exp_rec, "value")
+        );
+    }
+}
