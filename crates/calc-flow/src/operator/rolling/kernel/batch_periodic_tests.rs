@@ -395,7 +395,7 @@ fn pair_periodic_table(rows: usize, entities: usize, chunk: usize, neg_zero: boo
                 // Include ties, optional -0.0, and one constant entity (ent == 0) for zero-variance correlation nulls.
                 if ent == 0 {
                     42.0
-                } else if neg_zero && tick % 11 == 0 {
+                } else if neg_zero && tick.is_multiple_of(11) {
                     -0.0
                 } else if tick % 11 == 1 {
                     0.0
@@ -449,7 +449,7 @@ fn uint_bits(batch: &RecordBatch, name: &str) -> Vec<Option<u64>> {
         .collect()
 }
 
-fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool, bool)> {
+fn window_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool, bool)> {
     let f20 = RollingFrameSpec::Rows { size: 20 };
     vec![
         (
@@ -458,7 +458,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 1,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -471,7 +471,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 1,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -484,7 +484,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 5,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -497,7 +497,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 1,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -510,7 +510,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 3,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -523,7 +523,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 1,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -536,20 +536,26 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 1,
             },
             ROLLING_STATE_LAYOUT_VERSION,
             true,
             true,
         ),
+    ]
+}
+
+fn stateful_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool, bool)> {
+    let f20 = RollingFrameSpec::Rows { size: 20 };
+    vec![
         (
             "variance20",
             RollingOutputSpec::Variance {
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 1,
                 ddof: 1,
             },
@@ -563,7 +569,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 5,
                 ddof: 1,
             },
@@ -578,7 +584,7 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
                 left: "price".into(),
                 right: "other".into(),
                 output: "value".into(),
-                frame: f20.clone(),
+                frame: f20,
                 min_periods: 1,
                 ddof: 1,
             },
@@ -602,6 +608,12 @@ fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool,
             true,
         ),
     ]
+}
+
+fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool, bool)> {
+    let mut specs = window_periodic_specs();
+    specs.extend(stateful_periodic_specs());
+    specs
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -684,29 +696,15 @@ async fn batch_rolling_periodic_covers_sum_extrema_rank_dispersion_and_pair_bit_
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_paths() {
-    let input = pair_periodic_table(325, 4, 80, false);
-    let single = Batch::table(
-        vec![
-            concat_batches(
-                input.table_payload().unwrap().schema(),
-                input.table_payload().unwrap().batches(),
-            )
-            .unwrap(),
-        ],
-        BatchMetadata::default(),
-    )
-    .unwrap();
-    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+fn serial_periodic_specs() -> Vec<(RollingOutputSpec, u32)> {
     let f8 = RollingFrameSpec::Rows { size: 8 };
-    let specs = vec![
+    vec![
         (
             RollingOutputSpec::Sum {
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f8.clone(),
+                frame: f8,
                 min_periods: 3,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -716,7 +714,7 @@ async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_pat
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f8.clone(),
+                frame: f8,
                 min_periods: 2,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -726,7 +724,7 @@ async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_pat
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f8.clone(),
+                frame: f8,
                 min_periods: 1,
             },
             ROLLING_STATE_LAYOUT_VERSION,
@@ -736,7 +734,7 @@ async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_pat
                 primitive_version: 1,
                 input: "price".into(),
                 output: "value".into(),
-                frame: f8.clone(),
+                frame: f8,
                 min_periods: 2,
                 ddof: 1,
             },
@@ -763,8 +761,25 @@ async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_pat
             },
             ROLLING_EWMA_STATE_LAYOUT_VERSION,
         ),
-    ];
-    for (spec, layout_ver) in specs {
+    ]
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_paths() {
+    let input = pair_periodic_table(325, 4, 80, false);
+    let single = Batch::table(
+        vec![
+            concat_batches(
+                input.table_payload().unwrap().schema(),
+                input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+    for (spec, layout_ver) in serial_periodic_specs() {
         let mut op = build_pair_rolling_op(spec.clone(), layout_ver);
         let actual = op
             .process(
