@@ -1,5 +1,18 @@
 //! Independent copies of first-touched pages for a verified repeated entity cycle.
 
+mod dense;
+
+use datafusion::arrow::{
+    array::{ArrayRef, BooleanBufferBuilder},
+    buffer::NullBuffer,
+};
+
+pub(crate) use dense::DualMeanSpec;
+use dense::{
+    DenseSlice, advance_pair_scalar_row, install_ring_window, run_dual_mean_diff_dense,
+    run_single_mean_dense,
+};
+
 use super::{
     Arc, Array, EntityId, Float64Array, KeyGroupId, NumericAccumulator, NumericHistory, Page,
     Result, Ring, RingPage, RingValue, StateTable, Transaction, Undo, internal,
@@ -34,6 +47,34 @@ thread_local! {
     static SLOT_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn borrow_numeric_page_journaled<'a>(
+    transaction: &mut Transaction,
+    page: &'a mut Option<Page<RingPage>>,
+) -> &'a mut RingPage {
+    let page = page.as_mut().expect("ring page");
+    #[cfg(test)]
+    super::RECURRENT_PAGE_BORROWS.set(super::RECURRENT_PAGE_BORROWS.get() + 1);
+    let slot = page.id.slot;
+    // Every slot will be overwritten. Retain the original Arc in Undo so
+    // rollback restores both its contents and its original buffer address.
+    if !page
+        .value
+        .slot_stamps
+        .iter()
+        .all(|&stamp| stamp == transaction.id)
+    {
+        let mut working = (*page.value).clone();
+        working.slot_stamps.fill(transaction.id);
+        let previous = std::mem::replace(&mut page.value, Arc::new(working));
+        transaction.undo.push(Undo::RingPage {
+            group: KeyGroupId(0),
+            slot,
+            value: previous,
+        });
+    }
+    Arc::get_mut(&mut page.value).expect("first touch made the ring page writable")
+}
+
 /// One window per entity, borrowed once after the first tick has made
 /// every page writable. The output callback still observes input order.
 struct SingleWindow<'a> {
@@ -42,21 +83,8 @@ struct SingleWindow<'a> {
 }
 
 impl<'a> SingleWindow<'a> {
-    fn borrow(transaction: &mut Transaction, slot: u32, page: &'a mut RingPage) -> Self {
-        // Every slot will be overwritten. Undo restores this snapshot
-        // before unwinding the first tick (and any earlier writes).
-        if !page
-            .slot_stamps
-            .iter()
-            .all(|&stamp| stamp == transaction.id)
-        {
-            transaction.undo.push(Undo::RingPage {
-                group: KeyGroupId(0),
-                slot,
-                value: Arc::new(page.clone()),
-            });
-            page.slot_stamps.fill(transaction.id);
-        }
+    fn borrow(transaction: &mut Transaction, page: &'a mut Option<Page<RingPage>>) -> Self {
+        let page = borrow_numeric_page_journaled(transaction, page);
         Self {
             ring: &mut page.ring,
             accumulator: &mut page.numeric.as_mut().expect("numeric group")[0],
@@ -79,24 +107,58 @@ impl<'a> SingleWindow<'a> {
             .advance_periodic(leaving, entering, window, history)
             .map_err(|error| internal(&format!("rolling numeric arithmetic failed: {error:?}")))
     }
-    // The first window has already filled the ring. Skip all overwritten
-    // rotations, keeping the same physical head for subsequent checkpoints.
+
     fn install_tail(&mut self, values: &[f64], width: usize, entity: usize) {
-        let window = self.ring.capacity();
         let count = values.len() / width + usize::from(entity < values.len() % width);
-        let head = self.ring.position(count % window);
-        self.ring.head = head;
-        let start = entity + (count - window) * width;
-        let (before, after) = self.ring.slots.split_at_mut(head);
-        for (slot, &value) in after
-            .iter_mut()
-            .chain(before)
-            .zip(values[start..].iter().step_by(width))
-        {
-            #[cfg(test)]
-            SLOT_WRITES.set(SLOT_WRITES.get() + 1);
-            *slot = RingValue::Float64(Some(value));
+        install_ring_window(self.ring, values, width, entity, count);
+    }
+}
+
+/// Two shared windows per entity, borrowed once after the first tick.
+struct DualWindow<'a> {
+    ring: &'a mut Ring,
+    accumulators: &'a mut [NumericAccumulator],
+}
+
+impl<'a> DualWindow<'a> {
+    fn borrow(transaction: &mut Transaction, page: &'a mut Option<Page<RingPage>>) -> Self {
+        let page = borrow_numeric_page_journaled(transaction, page);
+        Self {
+            ring: &mut page.ring,
+            accumulators: page.numeric.as_mut().expect("numeric group"),
         }
+    }
+
+    #[inline]
+    fn push(
+        &mut self,
+        windows: [usize; 2],
+        max_window: usize,
+        entering: Option<f64>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        SLOT_WRITES.set(SLOT_WRITES.get() + 1);
+        let update = self
+            .ring
+            .write_numeric(self.ring.next_write_index(), entering);
+        for (acc, window) in self.accumulators.iter_mut().zip(windows) {
+            let leaving = StateTable::numeric_leaving(self.ring, update, window, max_window);
+            let offset = self.ring.len.saturating_sub(window);
+            let history = NumericHistory {
+                ring: self.ring,
+                offset,
+            };
+            acc.advance_periodic(leaving, entering, window, history)
+                .map_err(|error| {
+                    internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    fn install_tail(&mut self, values: &[f64], width: usize, entity: usize) {
+        let count = values.len() / width + usize::from(entity < values.len() % width);
+        install_ring_window(self.ring, values, width, entity, count);
     }
 }
 
@@ -114,21 +176,63 @@ fn finish_dense_cycle(
     for start in (stride..values.len()).step_by(width) {
         for (row, state) in (start..values.len()).zip(windows.iter_mut()) {
             let evicted = row - stride;
-            let history = values[evicted + width..=row]
-                .iter()
-                .step_by(width)
-                .copied()
-                .map(Some);
-            state
-                .accumulator
-                .advance_periodic(Some(values[evicted]), Some(values[row]), window, history)
-                .map_err(|error| {
-                    internal(&format!("rolling numeric arithmetic failed: {error:?}"))
-                })?;
+            let leaving = Some(values[evicted]);
+            let entering = Some(values[row]);
+            if !state.accumulator.try_mean_pair(leaving, entering, window) {
+                let history = values[evicted + width..=row]
+                    .iter()
+                    .step_by(width)
+                    .copied()
+                    .map(Some);
+                state
+                    .accumulator
+                    .advance_periodic(leaving, entering, window, history)
+                    .map_err(|error| {
+                        internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                    })?;
+            }
             emit(row, std::slice::from_ref(state.accumulator))?;
         }
     }
     for (entity, state) in windows.iter_mut().enumerate() {
+        state.install_tail(values, width, entity);
+    }
+    Ok(())
+}
+
+fn finish_dense_dual_cycle(
+    duals: &mut [DualWindow<'_>],
+    windows: [usize; 2],
+    max_window: usize,
+    values: &[f64],
+    mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+) -> Result<()> {
+    let width = duals.len();
+    let stride = max_window * width;
+    let strides = [windows[0] * width, windows[1] * width];
+    for start in (stride..values.len()).step_by(width) {
+        for (row, state) in (start..values.len()).zip(duals.iter_mut()) {
+            let entering = Some(values[row]);
+            for (g, &window) in windows.iter().enumerate() {
+                let evicted = row - strides[g];
+                let leaving = Some(values[evicted]);
+                let acc = &mut state.accumulators[g];
+                if !acc.try_mean_pair(leaving, entering, window) {
+                    let history = values[evicted + width..=row]
+                        .iter()
+                        .step_by(width)
+                        .copied()
+                        .map(Some);
+                    acc.advance_periodic(leaving, entering, window, history)
+                        .map_err(|error| {
+                            internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                        })?;
+                }
+            }
+            emit(row, state.accumulators)?;
+        }
+    }
+    for (entity, state) in duals.iter_mut().enumerate() {
         state.install_tail(values, width, entity);
     }
     Ok(())
@@ -153,8 +257,7 @@ pub(super) fn write_single_window(
     transaction.undo.reserve(width);
     let mut windows = pages
         .iter_mut()
-        .map(StateTable::borrow_numeric_page)
-        .map(|(slot, page)| SingleWindow::borrow(transaction, slot, page))
+        .map(|page| SingleWindow::borrow(transaction, page))
         .collect::<Vec<_>>();
     let value_at = numeric_input(values, nan_as_value);
     let dense = dense_input(values, row_count, window, width);
@@ -173,6 +276,117 @@ pub(super) fn write_single_window(
         return finish_dense_cycle(&mut windows, window, data, emit);
     }
     Ok(())
+}
+
+pub(super) fn write_dual_window(
+    transaction: &mut Transaction,
+    pages: &mut [Option<Page<RingPage>>],
+    windows: [usize; 2],
+    row_count: usize,
+    values: &Float64Array,
+    nan_as_value: bool,
+    mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
+) -> Result<()> {
+    let max_window = windows[0].max(windows[1]);
+    let width = pages.len();
+    transaction.undo.reserve(width);
+    let mut duals = pages
+        .iter_mut()
+        .map(|page| DualWindow::borrow(transaction, page))
+        .collect::<Vec<_>>();
+    let value_at = numeric_input(values, nan_as_value);
+    let dense = dense_input(values, row_count, max_window, width);
+    let limit = if dense.is_some() {
+        width * max_window
+    } else {
+        row_count
+    };
+    for start in (width..limit).step_by(width) {
+        for (row, state) in (start..limit).zip(&mut duals) {
+            state.push(windows, max_window, value_at(row))?;
+            emit(row, state.accumulators)?;
+        }
+    }
+    if let Some(data) = dense {
+        return finish_dense_dual_cycle(&mut duals, windows, max_window, data, emit);
+    }
+    Ok(())
+}
+
+fn mark_null(valid: &mut Option<BooleanBufferBuilder>, rows: usize, index: usize) {
+    let builder = valid.get_or_insert_with(|| {
+        let mut mask = BooleanBufferBuilder::new(rows);
+        mask.append_n(rows, true);
+        mask
+    });
+    builder.set_bit(index, false);
+}
+
+#[inline]
+fn push_page_single(page: &mut RingPage, window: usize, entering: Option<f64>) -> Result<u64> {
+    #[cfg(test)]
+    SLOT_WRITES.set(SLOT_WRITES.get() + 1);
+    let update = page
+        .ring
+        .write_numeric(page.ring.next_write_index(), entering);
+    let acc = &mut page.numeric.as_mut().expect("numeric group")[0];
+    if !acc.try_mean_pair(update.evicted, entering, window) {
+        let history = NumericHistory {
+            ring: &page.ring,
+            offset: 0,
+        };
+        acc.advance_periodic(update.evicted, entering, window, history)
+            .map_err(|error| internal(&format!("rolling numeric arithmetic failed: {error:?}")))?;
+    }
+    Ok(acc.valid_count)
+}
+
+#[inline]
+fn push_page_dual(
+    page: &mut RingPage,
+    windows: [usize; 2],
+    max_window: usize,
+    entering: Option<f64>,
+) -> Result<()> {
+    #[cfg(test)]
+    SLOT_WRITES.set(SLOT_WRITES.get() + 1);
+    let update = page
+        .ring
+        .write_numeric(page.ring.next_write_index(), entering);
+    let numeric = page.numeric.as_mut().expect("numeric group");
+    for (acc, window) in numeric.iter_mut().zip(windows) {
+        let leaving = StateTable::numeric_leaving(&page.ring, update, window, max_window);
+        if !acc.try_mean_pair(leaving, entering, window) {
+            let offset = page.ring.len.saturating_sub(window);
+            let history = NumericHistory {
+                ring: &page.ring,
+                offset,
+            };
+            acc.advance_periodic(leaving, entering, window, history)
+                .map_err(|error| {
+                    internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                })?;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn emit_dual_page_value(
+    page: &RingPage,
+    spec: DualMeanSpec,
+    out: &mut Vec<f64>,
+    on_null: &mut impl FnMut(usize),
+) {
+    let numeric = page.numeric.as_ref().expect("numeric group");
+    let left = &numeric[spec.left_group];
+    let right = &numeric[spec.right_group];
+    if left.valid_count >= spec.left_min && right.valid_count >= spec.right_min {
+        out.push(left.mean() - right.mean());
+    } else {
+        on_null(out.len());
+        out.push(0.0);
+    }
 }
 
 impl NumericLane {
@@ -200,28 +414,471 @@ impl NumericLane {
         self.windows.as_ref() == [self.max_window]
     }
 
-    // The first tick has already detached each private ring page. One
-    // accumulator per page can use the same scalar transition as serial Rows.
-    pub(crate) fn evaluate_single_window(
+    pub(crate) fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    fn finish_single_mean_ring(
         &mut self,
-        mut visit: impl FnMut(usize) -> Result<()>,
-        mut emit: impl FnMut(&NumericAccumulator),
+        start_tick: usize,
+        minimum: u64,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let total_ticks = self.values.len() / self.width;
+        let stride = self.pages.len();
+        let value_at = numeric_input(&self.values, self.nan_as_value);
+        let mut since_check = 0_usize;
+        for tick in start_tick..total_ticks {
+            if since_check >= 1024 {
+                check(*rows_done, tick * self.width + self.start)?;
+                since_check = 0;
+            }
+            let row_base = tick * self.width + self.start;
+            for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+                let valid_count =
+                    push_page_single(page, self.max_window, value_at(row_base + offset))?;
+                if valid_count >= minimum {
+                    out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
+                } else {
+                    on_null(out.len());
+                    out.push(0.0);
+                }
+            }
+            *rows_done += stride;
+            since_check += stride;
+        }
+        Ok(())
+    }
+
+    fn install_lane_rings(&mut self, synced_ticks: usize) {
+        let data = self.values.values();
+        for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+            install_ring_window(
+                &mut page.ring,
+                data,
+                self.width,
+                self.start + offset,
+                synced_ticks,
+            );
+        }
+    }
+
+    fn tick0_is_finite(&self) -> bool {
+        let stride = self.pages.len();
+        self.values.values()[self.start..self.start + stride]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+
+    fn can_dense_single_mean(&self, total_ticks: usize, minimum: u64) -> bool {
+        self.values.null_count() == 0
+            && total_ticks / 2 >= self.max_window
+            && minimum <= u64::try_from(self.max_window).unwrap_or(u64::MAX)
+    }
+
+    fn warmup_single_mean(
+        &mut self,
+        minimum: u64,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<bool> {
+        let stride = self.pages.len();
+        let mut all_finite = self.tick0_is_finite();
+        let mut since_check = 0_usize;
+        for tick in 1..self.max_window {
+            if since_check >= 1024 {
+                check(*rows_done, tick * self.width + self.start)?;
+                since_check = 0;
+            }
+            all_finite &= self.push_single_mean_tick(tick, minimum, out, on_null)?;
+            *rows_done += stride;
+            since_check += stride;
+        }
+        Ok(all_finite)
+    }
+
+    fn push_single_mean_tick(
+        &mut self,
+        tick: usize,
+        minimum: u64,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+    ) -> Result<bool> {
+        let data = self.values.values();
+        let row_base = tick * self.width + self.start;
+        let mut all_finite = true;
+        for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+            let raw = data[row_base + offset];
+            all_finite &= raw.is_finite();
+            let entering = (self.nan_as_value || !raw.is_nan()).then_some(raw);
+            let valid_count = push_page_single(page, self.max_window, entering)?;
+            if valid_count >= minimum {
+                out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
+            } else {
+                on_null(out.len());
+                out.push(0.0);
+            }
+        }
+        Ok(all_finite)
+    }
+
+    pub(crate) fn evaluate_single_mean(
+        &mut self,
+        minimum: u64,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
         debug_assert!(self.single_numeric_window());
+        let total_ticks = self.values.len() / self.width;
+        if total_ticks <= 1 {
+            return Ok(());
+        }
+        let mut rows_done = 0_usize;
+        check(0, self.width + self.start)?;
+        if !self.can_dense_single_mean(total_ticks, minimum) {
+            return self.finish_single_mean_ring(1, minimum, out, on_null, &mut rows_done, check);
+        }
+        if !self.warmup_single_mean(minimum, out, on_null, &mut rows_done, check)? {
+            return self.finish_single_mean_ring(
+                self.max_window,
+                minimum,
+                out,
+                on_null,
+                &mut rows_done,
+                check,
+            );
+        }
+        let slice = DenseSlice {
+            data: self.values.values(),
+            width: self.width,
+            start: self.start,
+            first_tick: self.max_window,
+            end_tick: total_ticks,
+        };
+        let stopped = run_single_mean_dense(
+            &mut self.pages,
+            slice,
+            self.max_window,
+            out,
+            &mut rows_done,
+            check,
+        )?;
+        self.install_lane_rings(stopped.unwrap_or(total_ticks));
+        if let Some(resume_tick) = stopped {
+            return self.finish_single_mean_ring(
+                resume_tick,
+                minimum,
+                out,
+                on_null,
+                &mut rows_done,
+                check,
+            );
+        }
+        Ok(())
+    }
+
+    fn finish_dual_mean_diff_ring(
+        &mut self,
+        start_tick: usize,
+        spec: DualMeanSpec,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let windows = [self.windows[0], self.windows[1]];
+        let total_ticks = self.values.len() / self.width;
+        let stride = self.pages.len();
         let value_at = numeric_input(&self.values, self.nan_as_value);
-        for tick in (self.width..self.values.len()).step_by(self.width) {
+        let mut since_check = 0_usize;
+        for tick in start_tick..total_ticks {
+            if since_check >= 1024 {
+                check(*rows_done, tick * self.width + self.start)?;
+                since_check = 0;
+            }
+            let row_base = tick * self.width + self.start;
             for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
-                let row = tick + self.start + offset;
-                visit(row)?;
+                push_page_dual(page, windows, self.max_window, value_at(row_base + offset))?;
+                emit_dual_page_value(page, spec, out, on_null);
+            }
+            *rows_done += stride;
+            since_check += stride;
+        }
+        Ok(())
+    }
+
+    fn push_dual_warmup_tick(
+        &mut self,
+        tick: usize,
+        windows: [usize; 2],
+        spec: DualMeanSpec,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+    ) -> Result<bool> {
+        let data = self.values.values();
+        let row_base = tick * self.width + self.start;
+        let mut all_finite = true;
+        for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+            let raw = data[row_base + offset];
+            all_finite &= raw.is_finite();
+            let entering = (self.nan_as_value || !raw.is_nan()).then_some(raw);
+            push_page_dual(page, windows, self.max_window, entering)?;
+            emit_dual_page_value(page, spec, out, on_null);
+        }
+        Ok(all_finite)
+    }
+
+    fn warmup_dual_mean_diff(
+        &mut self,
+        windows: [usize; 2],
+        spec: DualMeanSpec,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<bool> {
+        let stride = self.pages.len();
+        let mut all_finite = self.tick0_is_finite();
+        let mut since_check = 0_usize;
+        for tick in 1..self.max_window {
+            if since_check >= 1024 {
+                check(*rows_done, tick * self.width + self.start)?;
+                since_check = 0;
+            }
+            all_finite &= self.push_dual_warmup_tick(tick, windows, spec, out, on_null)?;
+            *rows_done += stride;
+            since_check += stride;
+        }
+        Ok(all_finite)
+    }
+
+    fn can_dense_dual_mean(
+        &self,
+        windows: [usize; 2],
+        total_ticks: usize,
+        spec: DualMeanSpec,
+    ) -> bool {
+        let left_max = u64::try_from(windows[spec.left_group]).unwrap_or(u64::MAX);
+        let right_max = u64::try_from(windows[spec.right_group]).unwrap_or(u64::MAX);
+        self.values.null_count() == 0
+            && total_ticks / 2 >= self.max_window
+            && spec.left_min <= left_max
+            && spec.right_min <= right_max
+    }
+
+    fn run_dual_mean_dense_lane(
+        &mut self,
+        spec: DualMeanSpec,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let windows = [self.windows[0], self.windows[1]];
+        let total_ticks = self.values.len() / self.width;
+        if !self.warmup_dual_mean_diff(windows, spec, out, on_null, rows_done, check)? {
+            return self.finish_dual_mean_diff_ring(
+                self.max_window,
+                spec,
+                out,
+                on_null,
+                rows_done,
+                check,
+            );
+        }
+        let slice = DenseSlice {
+            data: self.values.values(),
+            width: self.width,
+            start: self.start,
+            first_tick: self.max_window,
+            end_tick: total_ticks,
+        };
+        let stopped =
+            run_dual_mean_diff_dense(&mut self.pages, slice, spec, windows, out, rows_done, check)?;
+        self.install_lane_rings(stopped.unwrap_or(total_ticks));
+        if let Some(resume_tick) = stopped {
+            return self.finish_dual_mean_diff_ring(
+                resume_tick,
+                spec,
+                out,
+                on_null,
+                rows_done,
+                check,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evaluate_dual_mean_difference(
+        &mut self,
+        spec: DualMeanSpec,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let [w0, w1] = self.windows.as_ref() else {
+            return Err(internal(
+                "dual mean difference requires two numeric windows",
+            ));
+        };
+        let windows = [*w0, *w1];
+        let total_ticks = self.values.len() / self.width;
+        if total_ticks <= 1 {
+            return Ok(());
+        }
+        let mut rows_done = 0_usize;
+        check(0, self.width + self.start)?;
+        if !self.can_dense_dual_mean(windows, total_ticks, spec) {
+            return self.finish_dual_mean_diff_ring(1, spec, out, on_null, &mut rows_done, check);
+        }
+        self.run_dual_mean_dense_lane(spec, out, on_null, &mut rows_done, check)
+    }
+
+    fn finish_single_window_ring(
+        &mut self,
+        start_tick: usize,
+        end_tick: usize,
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+        emit: &mut impl FnMut(&NumericAccumulator),
+    ) -> Result<bool> {
+        let stride = self.pages.len();
+        let value_at = numeric_input(&self.values, self.nan_as_value);
+        let mut all_finite = true;
+        let mut since_check = 0_usize;
+        for tick in start_tick..end_tick {
+            if since_check >= 1024 {
+                check(*rows_done, tick * self.width + self.start)?;
+                since_check = 0;
+            }
+            let row_base = tick * self.width + self.start;
+            for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+                let entering = value_at(row_base + offset);
+                all_finite &= entering.is_some_and(f64::is_finite);
                 let mut state = SingleWindow {
                     ring: &mut page.ring,
                     accumulator: &mut page.numeric.as_mut().expect("numeric group")[0],
                 };
-                state.push(self.max_window, value_at(row))?;
+                state.push(self.max_window, entering)?;
                 emit(state.accumulator);
             }
+            *rows_done += stride;
+            since_check += stride;
+        }
+        Ok(all_finite)
+    }
+
+    fn run_single_window_dense(
+        &mut self,
+        total_ticks: usize,
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+        emit: &mut impl FnMut(&NumericAccumulator),
+    ) -> Result<Option<usize>> {
+        let stride = self.pages.len();
+        let data = self.values.values();
+        let mut resume_tick = None;
+        let mut since_check = 0_usize;
+        for tick in self.max_window..total_ticks {
+            if since_check >= 1024 {
+                check(*rows_done, tick * self.width + self.start)?;
+                since_check = 0;
+            }
+            let enter_base = tick * self.width + self.start;
+            if !data[enter_base..enter_base + stride]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                resume_tick = Some(tick);
+                break;
+            }
+            let leave_base = (tick - self.max_window) * self.width + self.start;
+            for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+                let row = enter_base + offset;
+                let evicted = leave_base + offset;
+                let history = data[evicted + self.width..=row]
+                    .iter()
+                    .step_by(self.width)
+                    .copied()
+                    .map(Some);
+                let acc = &mut page.numeric.as_mut().expect("numeric group")[0];
+                acc.advance_periodic(
+                    Some(data[evicted]),
+                    Some(data[row]),
+                    self.max_window,
+                    history,
+                )
+                .map_err(|error| {
+                    internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                })?;
+                emit(acc);
+            }
+            *rows_done += stride;
+            since_check += stride;
+        }
+        let synced_ticks = resume_tick.unwrap_or(total_ticks);
+        for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
+            install_ring_window(
+                &mut page.ring,
+                data,
+                self.width,
+                self.start + offset,
+                synced_ticks,
+            );
+        }
+        Ok(resume_tick)
+    }
+
+    fn can_dense_single_window(&self, total_ticks: usize) -> bool {
+        self.values.null_count() == 0 && total_ticks / 2 >= self.max_window
+    }
+
+    fn run_single_window_dense_lane(
+        &mut self,
+        total_ticks: usize,
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+        emit: &mut impl FnMut(&NumericAccumulator),
+    ) -> Result<()> {
+        let tick0_finite = self.tick0_is_finite();
+        let warmup_finite =
+            self.finish_single_window_ring(1, self.max_window, rows_done, check, emit)?;
+        let resume = if tick0_finite && warmup_finite {
+            self.run_single_window_dense(total_ticks, rows_done, check, emit)?
+        } else {
+            Some(self.max_window)
+        };
+        if let Some(start_tick) = resume {
+            self.finish_single_window_ring(start_tick, total_ticks, rows_done, check, emit)?;
         }
         Ok(())
+    }
+
+    // The first tick has already detached each private ring page. One
+    // accumulator per page can use the same scalar transition as serial Rows.
+    pub(crate) fn evaluate_single_window(
+        &mut self,
+        mut check: impl FnMut(usize, usize) -> Result<()>,
+        mut emit: impl FnMut(&NumericAccumulator),
+    ) -> Result<()> {
+        debug_assert!(self.single_numeric_window());
+        let total_ticks = self.values.len() / self.width;
+        if total_ticks <= 1 {
+            return Ok(());
+        }
+        let mut rows_done = 0_usize;
+        check(0, self.width + self.start)?;
+        if !self.can_dense_single_window(total_ticks) {
+            self.finish_single_window_ring(1, total_ticks, &mut rows_done, &mut check, &mut emit)?;
+            return Ok(());
+        }
+        self.run_single_window_dense_lane(total_ticks, &mut rows_done, &mut check, &mut emit)
     }
 
     pub(crate) fn evaluate(
@@ -297,7 +954,492 @@ fn numeric_stride(width: usize, rows: usize, lanes: usize) -> Result<usize> {
     Ok(width / lanes)
 }
 
+fn finish_single_serial_tail(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    max_window: usize,
+    full_ticks: usize,
+    out: &mut Vec<f64>,
+) -> Result<Option<usize>> {
+    let width = pages.len();
+    let tail_start = full_ticks * width;
+    if !data[tail_start..].iter().all(|v| v.is_finite()) {
+        for (entity, page) in pages.iter_mut().enumerate() {
+            install_ring_window(&mut page.ring, data, width, entity, full_ticks);
+        }
+        return Ok(Some(tail_start));
+    }
+    for (entity, page) in pages.iter_mut().enumerate() {
+        let row = tail_start + entity;
+        if row < data.len() {
+            let evicted = row - max_window * width;
+            let acc = &mut page.numeric.as_mut().expect("numeric group")[0];
+            let leaving = Some(data[evicted]);
+            let entering = Some(data[row]);
+            if !acc.try_mean_pair(leaving, entering, max_window) {
+                let history = data[evicted + width..=row]
+                    .iter()
+                    .step_by(width)
+                    .copied()
+                    .map(Some);
+                acc.advance_periodic(leaving, entering, max_window, history)
+                    .map_err(|error| {
+                        internal(&format!("rolling numeric arithmetic failed: {error:?}"))
+                    })?;
+            }
+            out.push(acc.mean());
+        }
+        let count = full_ticks + usize::from(row < data.len());
+        install_ring_window(&mut page.ring, data, width, entity, count);
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+struct SingleSerialConfig {
+    max_window: usize,
+    nan_as_value: bool,
+    minimum: u64,
+}
+
+fn warmup_single_serial(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    config: SingleSerialConfig,
+    out: &mut Vec<f64>,
+    valid: &mut Option<BooleanBufferBuilder>,
+) -> Result<bool> {
+    let width = pages.len();
+    let mut all_finite = data[..width].iter().all(|v| v.is_finite());
+    for tick in 1..config.max_window {
+        let row_base = tick * width;
+        for (entity, page) in pages.iter_mut().enumerate() {
+            let row = row_base + entity;
+            let raw = data[row];
+            all_finite &= raw.is_finite();
+            let entering = (config.nan_as_value || !raw.is_nan()).then_some(raw);
+            let valid_count = push_page_single(page, config.max_window, entering)?;
+            if valid_count >= config.minimum {
+                out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
+            } else {
+                mark_null(valid, data.len(), row);
+                out.push(0.0);
+            }
+        }
+    }
+    Ok(all_finite)
+}
+
+fn finish_single_serial_ring_rows(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    resume_row: usize,
+    config: SingleSerialConfig,
+    out: &mut Vec<f64>,
+    valid: &mut Option<BooleanBufferBuilder>,
+) -> Result<()> {
+    let width = pages.len();
+    for start_row in (resume_row..data.len()).step_by(width) {
+        for (row, page) in (start_row..data.len()).zip(pages.iter_mut()) {
+            let raw = data[row];
+            let entering = (config.nan_as_value || !raw.is_nan()).then_some(raw);
+            let valid_count = push_page_single(page, config.max_window, entering)?;
+            if valid_count >= config.minimum {
+                out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
+            } else {
+                mark_null(valid, data.len(), row);
+                out.push(0.0);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish_dual_serial_tail(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    windows: [usize; 2],
+    spec: DualMeanSpec,
+    full_ticks: usize,
+    out: &mut Vec<f64>,
+) -> Result<Option<usize>> {
+    let width = pages.len();
+    let tail_start = full_ticks * width;
+    if !data[tail_start..].iter().all(|v| v.is_finite()) {
+        for (entity, page) in pages.iter_mut().enumerate() {
+            install_ring_window(&mut page.ring, data, width, entity, full_ticks);
+        }
+        return Ok(Some(tail_start));
+    }
+    for (entity, page) in pages.iter_mut().enumerate() {
+        let row = tail_start + entity;
+        if row < data.len() {
+            let numeric = page.numeric.as_mut().expect("numeric group");
+            advance_pair_scalar_row(numeric, data, width, row, windows)?;
+            out.push(numeric[spec.left_group].mean() - numeric[spec.right_group].mean());
+        }
+        let count = full_ticks + usize::from(row < data.len());
+        install_ring_window(&mut page.ring, data, width, entity, count);
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+struct DualSerialConfig {
+    windows: [usize; 2],
+    max_window: usize,
+    nan_as_value: bool,
+    spec: DualMeanSpec,
+}
+
+fn warmup_dual_serial(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    config: DualSerialConfig,
+    out: &mut Vec<f64>,
+    valid: &mut Option<BooleanBufferBuilder>,
+) -> Result<bool> {
+    let width = pages.len();
+    let mut all_finite = data[..width].iter().all(|v| v.is_finite());
+    for tick in 1..config.max_window {
+        let row_base = tick * width;
+        for (entity, page) in pages.iter_mut().enumerate() {
+            let row = row_base + entity;
+            let raw = data[row];
+            all_finite &= raw.is_finite();
+            let entering = (config.nan_as_value || !raw.is_nan()).then_some(raw);
+            push_page_dual(page, config.windows, config.max_window, entering)?;
+            let numeric = page.numeric.as_ref().expect("numeric group");
+            let left = &numeric[config.spec.left_group];
+            let right = &numeric[config.spec.right_group];
+            if left.valid_count >= config.spec.left_min
+                && right.valid_count >= config.spec.right_min
+            {
+                out.push(left.mean() - right.mean());
+            } else {
+                mark_null(valid, data.len(), row);
+                out.push(0.0);
+            }
+        }
+    }
+    Ok(all_finite)
+}
+
+fn finish_dual_serial_ring_rows(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    resume_row: usize,
+    config: DualSerialConfig,
+    out: &mut Vec<f64>,
+    valid: &mut Option<BooleanBufferBuilder>,
+) -> Result<()> {
+    let width = pages.len();
+    for start_row in (resume_row..data.len()).step_by(width) {
+        for (row, page) in (start_row..data.len()).zip(pages.iter_mut()) {
+            let raw = data[row];
+            let entering = (config.nan_as_value || !raw.is_nan()).then_some(raw);
+            push_page_dual(page, config.windows, config.max_window, entering)?;
+            let numeric = page.numeric.as_ref().expect("numeric group");
+            let left = &numeric[config.spec.left_group];
+            let right = &numeric[config.spec.right_group];
+            if left.valid_count >= config.spec.left_min
+                && right.valid_count >= config.spec.right_min
+            {
+                out.push(left.mean() - right.mean());
+            } else {
+                mark_null(valid, data.len(), row);
+                out.push(0.0);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn full_tick_locals_match(order_len: usize, locals: &[usize]) -> bool {
+    let Some((first, rest)) = locals.split_at_checked(order_len) else {
+        return false;
+    };
+    first.iter().copied().eq(0..order_len)
+        && rest.chunks(order_len).all(|tick| first.starts_with(tick))
+}
+
+fn install_serial_rings(pages: &mut [&mut RingPage], data: &[f64], ticks_done: usize) {
+    let width = pages.len();
+    for (entity, page) in pages.iter_mut().enumerate() {
+        install_ring_window(&mut page.ring, data, width, entity, ticks_done);
+    }
+}
+
+fn run_single_serial_body(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    full_ticks: usize,
+    config: SingleSerialConfig,
+    out: &mut Vec<f64>,
+    valid: &mut Option<BooleanBufferBuilder>,
+) -> Result<()> {
+    let width = pages.len();
+    let all_finite = warmup_single_serial(pages, data, config, out, valid)?;
+    let resume_row = if all_finite {
+        let mut rows_done = 0_usize;
+        let slice = DenseSlice {
+            data,
+            width,
+            start: 0,
+            first_tick: config.max_window,
+            end_tick: full_ticks,
+        };
+        if let Some(stop_tick) = run_single_mean_dense(
+            pages,
+            slice,
+            config.max_window,
+            out,
+            &mut rows_done,
+            &mut |_, _| Ok(()),
+        )? {
+            install_serial_rings(pages, data, stop_tick);
+            Some(stop_tick * width)
+        } else {
+            finish_single_serial_tail(pages, data, config.max_window, full_ticks, out)?
+        }
+    } else {
+        Some(config.max_window * width)
+    };
+    if let Some(resume) = resume_row {
+        finish_single_serial_ring_rows(pages, data, resume, config, out, valid)?;
+    }
+    Ok(())
+}
+
+fn run_dual_serial_body(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    full_ticks: usize,
+    config: DualSerialConfig,
+    out: &mut Vec<f64>,
+    valid: &mut Option<BooleanBufferBuilder>,
+) -> Result<()> {
+    let width = pages.len();
+    let all_finite = warmup_dual_serial(pages, data, config, out, valid)?;
+    let resume_row = if all_finite {
+        let mut rows_done = 0_usize;
+        let slice = DenseSlice {
+            data,
+            width,
+            start: 0,
+            first_tick: config.max_window,
+            end_tick: full_ticks,
+        };
+        if let Some(stop_tick) = run_dual_mean_diff_dense(
+            pages,
+            slice,
+            config.spec,
+            config.windows,
+            out,
+            &mut rows_done,
+            &mut |_, _| Ok(()),
+        )? {
+            install_serial_rings(pages, data, stop_tick);
+            Some(stop_tick * width)
+        } else {
+            finish_dual_serial_tail(pages, data, config.windows, config.spec, full_ticks, out)?
+        }
+    } else {
+        Some(config.max_window * width)
+    };
+    if let Some(resume) = resume_row {
+        finish_dual_serial_ring_rows(pages, data, resume, config, out, valid)?;
+    }
+    Ok(())
+}
+
 impl StateTable {
+    fn validated_repeated_row_count(
+        &self,
+        order: &[EntityId],
+        locals: &[usize],
+        values_len: usize,
+    ) -> Option<usize> {
+        if order.is_empty() {
+            return None;
+        }
+        let row_count = if locals.len() < values_len {
+            values_len
+        } else if values_len >= locals.len() && full_tick_locals_match(order.len(), locals) {
+            locals.len()
+        } else {
+            return None;
+        };
+        let valid_order = row_count >= order.len()
+            && Self::full_tick_order_is_valid(order)
+            && self.full_tick_entities_are_valid(order);
+        valid_order.then_some(row_count)
+    }
+
+    fn single_mean_fast_geometry(
+        &self,
+        column: usize,
+        order: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        minimum: u64,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some(row_count) = self.validated_repeated_row_count(order, locals, values.len()) else {
+            return Ok(None);
+        };
+        let schema = &self.rings[column];
+        let max_window = Self::numeric_max_window(schema)?;
+        let full_ticks = row_count / order.len();
+        let dense = values.null_count() == 0 && full_ticks / 2 >= max_window;
+        let admitted = Self::reuse_numeric_pages(order, row_count)
+            && Self::single_window_rotation(schema, max_window, full_ticks)
+            && minimum <= u64::try_from(max_window).unwrap_or(u64::MAX);
+        Ok((dense && admitted).then_some((row_count, max_window)))
+    }
+
+    fn dual_mean_fast_geometry(
+        &self,
+        column: usize,
+        order: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        spec: DualMeanSpec,
+    ) -> Result<Option<(usize, usize, [usize; 2])>> {
+        let Some(row_count) = self.validated_repeated_row_count(order, locals, values.len()) else {
+            return Ok(None);
+        };
+        let schema = &self.rings[column];
+        let max_window = Self::numeric_max_window(schema)?;
+        let full_ticks = row_count / order.len();
+        let Some(windows) = Self::dual_window_rotation(schema, max_window, full_ticks) else {
+            return Ok(None);
+        };
+        let dense = values.null_count() == 0 && full_ticks / 2 >= max_window;
+        let bounds = spec.left_min <= u64::try_from(windows[spec.left_group]).unwrap_or(u64::MAX)
+            && spec.right_min <= u64::try_from(windows[spec.right_group]).unwrap_or(u64::MAX);
+        let admitted = Self::reuse_numeric_pages(order, row_count) && bounds;
+        Ok((dense && admitted).then_some((row_count, max_window, windows)))
+    }
+
+    /// Direct-slice 1T fast path for single-window rolling mean on dense periodic cycles.
+    pub(crate) fn write_numeric_single_mean_fast(
+        &mut self,
+        column: usize,
+        order: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        nan_as_value: bool,
+        minimum: u64,
+    ) -> Result<Option<ArrayRef>> {
+        let Some((row_count, max_window)) =
+            self.single_mean_fast_geometry(column, order, locals, values, minimum)?
+        else {
+            return Ok(None);
+        };
+        let width = order.len();
+        let mut out = Vec::with_capacity(row_count);
+        let mut valid = None;
+        self.write_numeric_first_tick(column, order, values, nan_as_value, &mut |row, stats| {
+            if stats[0].valid_count >= minimum {
+                out.push(stats[0].mean());
+            } else {
+                mark_null(&mut valid, row_count, row);
+                out.push(0.0);
+            }
+            Ok(())
+        })?;
+        let transaction = self
+            .transaction
+            .as_mut()
+            .ok_or_else(|| internal("state-table mutation requires a transaction"))?;
+        let partition = self
+            .partitions
+            .get_mut(&KeyGroupId(0))
+            .expect("full-tick group was validated");
+        let start = order[0].row as usize;
+        transaction.undo.reserve(width);
+        let mut pages = partition.rings[column][start..start + width]
+            .iter_mut()
+            .map(|page| borrow_numeric_page_journaled(transaction, page))
+            .collect::<Vec<_>>();
+        let config = SingleSerialConfig {
+            max_window,
+            nan_as_value,
+            minimum,
+        };
+        run_single_serial_body(
+            &mut pages,
+            &values.values()[..row_count],
+            row_count / width,
+            config,
+            &mut out,
+            &mut valid,
+        )?;
+        let nulls = valid.map(|mut mask| NullBuffer::new(mask.finish()));
+        Ok(Some(Arc::new(Float64Array::new(out.into(), nulls))))
+    }
+
+    /// Direct-slice 1T fast path for two-window rolling mean difference on dense periodic cycles.
+    pub(crate) fn write_numeric_dual_mean_diff_fast(
+        &mut self,
+        column: usize,
+        order: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        nan_as_value: bool,
+        spec: DualMeanSpec,
+    ) -> Result<Option<ArrayRef>> {
+        let Some((row_count, max_window, windows)) =
+            self.dual_mean_fast_geometry(column, order, locals, values, spec)?
+        else {
+            return Ok(None);
+        };
+        let width = order.len();
+        let mut out = Vec::with_capacity(row_count);
+        let mut valid = None;
+        self.write_numeric_first_tick(column, order, values, nan_as_value, &mut |row, stats| {
+            let left = &stats[spec.left_group];
+            let right = &stats[spec.right_group];
+            if left.valid_count >= spec.left_min && right.valid_count >= spec.right_min {
+                out.push(left.mean() - right.mean());
+            } else {
+                mark_null(&mut valid, row_count, row);
+                out.push(0.0);
+            }
+            Ok(())
+        })?;
+        let transaction = self
+            .transaction
+            .as_mut()
+            .ok_or_else(|| internal("state-table mutation requires a transaction"))?;
+        let partition = self
+            .partitions
+            .get_mut(&KeyGroupId(0))
+            .expect("full-tick group was validated");
+        let start = order[0].row as usize;
+        transaction.undo.reserve(width);
+        let mut pages = partition.rings[column][start..start + width]
+            .iter_mut()
+            .map(|page| borrow_numeric_page_journaled(transaction, page))
+            .collect::<Vec<_>>();
+        let config = DualSerialConfig {
+            windows,
+            max_window,
+            nan_as_value,
+            spec,
+        };
+        run_dual_serial_body(
+            &mut pages,
+            &values.values()[..row_count],
+            row_count / width,
+            config,
+            &mut out,
+            &mut valid,
+        )?;
+        let nulls = valid.map(|mut mask| NullBuffer::new(mask.finish()));
+        Ok(Some(Arc::new(Float64Array::new(out.into(), nulls))))
+    }
+
     /// The first tick owns copy-on-write and metadata undo. Workers can be
     /// discarded at any await point without touching the live transaction.
     pub(crate) fn split_numeric_cycle(
@@ -538,5 +1680,227 @@ mod tests {
         table.rollback().unwrap();
         assert_eq!(table.canonical_state_for_test(), original);
         assert_eq!(installed, order.len());
+    }
+
+    #[test]
+    fn repeated_dual_window_skips_ring_writes_in_steady_state() {
+        use super::super::{NUMERIC_INPUT_READS, NUMERIC_WINDOW_UPDATES};
+
+        let mut table = StateTable::with_checkpointing(true);
+        let column = table.add_numeric_rows_column("dual", 5);
+        table.set_numeric_dispersion(column, 0, false);
+        let slow = table.add_numeric_window(column, 20);
+        table.set_numeric_dispersion(column, slow, false);
+        table.begin().unwrap();
+        let order = [b"a", b"b", b"c"].map(|key| {
+            table
+                .resolve_or_append(EntityKey::new(key.to_vec()))
+                .unwrap()
+        });
+        // Warm one entity with null and one with finite value to cover warm state.
+        table.push_numeric_rows(column, order[0], None).unwrap();
+        table
+            .push_numeric_rows(column, order[1], Some(-7.5))
+            .unwrap();
+        table.commit().unwrap();
+
+        let mut reference = table.clone();
+        let values = Float64Array::from_iter_values((0..305).map(|i| {
+            if i % 71 == 0 {
+                1.0e16
+            } else {
+                100.0 + f64::from(i % 29) / 8.0
+            }
+        }))
+        .slice(2, 302);
+
+        table.begin().unwrap();
+        reference.begin().unwrap();
+        NUMERIC_WINDOW_UPDATES.set(0);
+        NUMERIC_INPUT_READS.set(0);
+        super::SLOT_WRITES.set(0);
+        let ok = table
+            .write_numeric_repeated_tick(column, &order, 302, &values, false, |row, stats| {
+                let id = order[row % order.len()];
+                reference.push_numeric_rows(column, id, Some(values.value(row)))?;
+                let expected = reference.numeric_accumulators(column, id)?;
+                assert_eq!(stats.len(), 2);
+                for g in 0..2 {
+                    assert_eq!(stats[g].valid_count, expected[g].valid_count);
+                    assert_eq!(stats[g].mean().to_bits(), expected[g].mean().to_bits());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(ok);
+        // Warmup writes 19 slots per entity + install_tail writes 20 slots per entity.
+        assert_eq!(super::SLOT_WRITES.get(), 3 * (19 + 20));
+        table.commit().unwrap();
+        reference.commit().unwrap();
+        assert_eq!(
+            table.canonical_state_for_test(),
+            reference.canonical_state_for_test()
+        );
+    }
+
+    fn warm_dual_lane_fixture() -> (StateTable, [super::EntityId; 4]) {
+        let mut table = StateTable::with_checkpointing(true);
+        let col = table.add_numeric_rows_column("fast", 5);
+        table.set_numeric_dispersion(col, 0, false);
+        let slow = table.add_numeric_window(col, 20);
+        table.set_numeric_dispersion(col, slow, false);
+        table.begin().unwrap();
+        let order = [b"e0", b"e1", b"e2", b"e3"]
+            .map(|k| table.resolve_or_append(EntityKey::new(k.to_vec())).unwrap());
+        // Warm with unequal histories to test desynchronized since_rebuild and sticky NaN.
+        table.push_numeric_rows(col, order[0], None).unwrap();
+        table.push_numeric_rows(col, order[1], Some(1.5)).unwrap();
+        table.push_numeric_rows(col, order[1], Some(2.5)).unwrap();
+        table
+            .push_numeric_rows(col, order[2], Some(f64::NAN))
+            .unwrap();
+        table.commit().unwrap();
+        (table, order)
+    }
+
+    fn dual_lane_test_values(rows: usize, mid_special: Option<f64>) -> Float64Array {
+        let overflow_bits = 1.0e308_f64.to_bits();
+        Float64Array::from_iter_values((0..rows).map(|r| {
+            let is_overflow_band = mid_special.is_some_and(|v| v.to_bits() == overflow_bits)
+                && (250..290).contains(&r);
+            match mid_special {
+                Some(special) if r == 261 || is_overflow_band => special,
+                _ => 50.0 + f64::from(u32::try_from(r % 41).unwrap()) / 4.0,
+            }
+        }))
+    }
+
+    fn dual_lane_test_spec(reversed: bool) -> super::DualMeanSpec {
+        if reversed {
+            super::DualMeanSpec {
+                left_group: 1,
+                left_min: 20,
+                right_group: 0,
+                right_min: 5,
+            }
+        } else {
+            super::DualMeanSpec {
+                left_group: 0,
+                left_min: 5,
+                right_group: 1,
+                right_min: 20,
+            }
+        }
+    }
+
+    fn eval_dual_lane_reference(
+        reference: &mut StateTable,
+        order: &[super::EntityId],
+        values: &Float64Array,
+        nan_as_value: bool,
+        spec: super::DualMeanSpec,
+    ) -> Vec<Vec<Option<f64>>> {
+        reference.begin().unwrap();
+        let mut ref_lanes = reference
+            .split_numeric_cycle(order, values, nan_as_value, 2, |_| Ok(()))
+            .unwrap();
+        let mut ref_outs = Vec::new();
+        for lane in &mut ref_lanes {
+            let mut out = Vec::with_capacity(lane.row_count());
+            lane.evaluate(
+                |_| Ok(()),
+                |stats| {
+                    let l = &stats[spec.left_group];
+                    let r = &stats[spec.right_group];
+                    out.push(
+                        (l.valid_count >= spec.left_min && r.valid_count >= spec.right_min)
+                            .then(|| l.mean() - r.mean()),
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+            lane.install(reference);
+            ref_outs.push(out);
+        }
+        reference.commit().unwrap();
+        ref_outs
+    }
+
+    fn assert_dual_lane_outputs(
+        case_name: &str,
+        lane_idx: usize,
+        out: Vec<f64>,
+        nulls: Vec<bool>,
+        expected: &[Option<f64>],
+    ) {
+        let actual: Vec<Option<f64>> = out
+            .into_iter()
+            .zip(nulls)
+            .map(|(v, is_null)| (!is_null).then_some(v))
+            .collect();
+        for (pos, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                a.map(f64::to_bits),
+                b.map(f64::to_bits),
+                "case {case_name} lane {lane_idx} pos {pos}: actual={a:?} expected={b:?}"
+            );
+        }
+    }
+
+    fn assert_dense_dual_lane_case(
+        case_name: &str,
+        mid_special: Option<f64>,
+        nan_as_value: bool,
+        reversed: bool,
+    ) {
+        let (mut table, order) = warm_dual_lane_fixture();
+        let mut reference = table.clone();
+        let values = dual_lane_test_values(600, mid_special);
+        let spec = dual_lane_test_spec(reversed);
+        let ref_outs =
+            eval_dual_lane_reference(&mut reference, &order, &values, nan_as_value, spec);
+
+        table.begin().unwrap();
+        let mut cand_lanes = table
+            .split_numeric_cycle(&order, &values, nan_as_value, 2, |_| Ok(()))
+            .unwrap();
+        super::SLOT_WRITES.set(0);
+        for (lane_idx, lane) in cand_lanes.iter_mut().enumerate() {
+            let mut out = Vec::with_capacity(lane.row_count());
+            let mut nulls = vec![false; lane.row_count()];
+            lane.evaluate_dual_mean_difference(
+                spec,
+                &mut out,
+                &mut |pos| nulls[pos] = true,
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+            lane.install(&mut table);
+            assert_dual_lane_outputs(case_name, lane_idx, out, nulls, &ref_outs[lane_idx]);
+        }
+        let overflow_bits = 1.0e308_f64.to_bits();
+        if mid_special.is_none_or(|v| v.to_bits() == overflow_bits) {
+            assert_eq!(super::SLOT_WRITES.get(), 4 * (19 + 20), "case {case_name}");
+        }
+        table.commit().unwrap();
+        assert_eq!(
+            table.canonical_state_for_test(),
+            reference.canonical_state_for_test(),
+            "case {case_name} canonical state mismatch"
+        );
+    }
+
+    #[test]
+    fn dense_parallel_lanes_skip_ring_writes_and_match_serial_state() {
+        for (case_name, mid_special, nan_as_value, reversed) in [
+            ("finite_cold_warm", None, false, false),
+            ("mid_nan_skip", Some(f64::NAN), false, false),
+            ("mid_nan_value", Some(f64::NAN), true, false),
+            ("mid_inf", Some(f64::INFINITY), false, false),
+            ("sum_overflow_1e308", Some(1.0e308), false, true),
+        ] {
+            assert_dense_dual_lane_case(case_name, mid_special, nan_as_value, reversed);
+        }
     }
 }

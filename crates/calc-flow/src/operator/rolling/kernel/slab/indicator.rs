@@ -1,9 +1,10 @@
 use datafusion::arrow::array::{Array, Float64Array, Int64Array, UInt64Array};
 
 use super::super::{
-    LagValue, OutputStorage, Result, Statistic, TypedEwmaState, TypedFrame, TypedGroupInput,
-    TypedGroupPlan, TypedOutputKind, TypedOutputPlan, TypedWindowState,
-    cumulative::TypedCumulativeState, internal_error, valid_float64,
+    LagValue, OutputStorage, Result, Statistic, TypedEwmaState, TypedFloatReadout,
+    TypedFloatReadoutKind, TypedFrame, TypedGroupInput, TypedGroupPlan, TypedOutputKind,
+    TypedOutputPlan, TypedWindowState, cumulative::TypedCumulativeState, internal_error,
+    valid_float64,
 };
 use crate::{
     CalcFlowError,
@@ -83,11 +84,41 @@ pub(super) fn supports_plan(groups: &[TypedGroupPlan], outputs: &[TypedOutputPla
             _ => false,
         })
         && !outputs.is_empty()
-        && outputs.iter().all(|output| {
-            groups
-                .get(output.group)
-                .is_some_and(|group| output_supported(group, output))
-        })
+        && outputs
+            .iter()
+            .all(|output| plan_output_supported(groups, output))
+}
+
+fn numeric_readout_supported(groups: &[TypedGroupPlan], readout: TypedFloatReadout) -> bool {
+    matches!(
+        readout.kind,
+        TypedFloatReadoutKind::Mean
+            | TypedFloatReadoutKind::Variance
+            | TypedFloatReadoutKind::Stddev
+    ) && matches!(
+        groups.get(readout.group),
+        Some(TypedGroupPlan::Numeric { .. })
+    )
+}
+
+fn difference_output_supported(
+    groups: &[TypedGroupPlan],
+    storage: OutputStorage,
+    left: TypedFloatReadout,
+    right: TypedFloatReadout,
+) -> bool {
+    storage == OutputStorage::Float64
+        && numeric_readout_supported(groups, left)
+        && numeric_readout_supported(groups, right)
+}
+
+fn plan_output_supported(groups: &[TypedGroupPlan], output: &TypedOutputPlan) -> bool {
+    if let TypedOutputKind::Difference { left, right } = output.kind {
+        return difference_output_supported(groups, output.storage, left, right);
+    }
+    groups
+        .get(output.group)
+        .is_some_and(|group| output_supported(group, output))
 }
 
 fn output_supported(group: &TypedGroupPlan, output: &TypedOutputPlan) -> bool {

@@ -411,3 +411,87 @@ async fn macd_components_keep_serial_dispatch_and_restore_across_frozen_growth()
     let skew = RecordBatch::try_new(batch.schema(), columns).unwrap();
     assert_family_lanes(&plan, &skew, 0).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn managed_dual_mean_difference_scales_to_eight_lanes_and_matches_serial() {
+    use super::super::super::{TypedFloatReadout, TypedFloatReadoutKind, TypedOutputKind};
+
+    let (mut plan, base) = fixture(1_000_000);
+    plan.groups = vec![
+        TypedGroupPlan::Numeric {
+            input_index: 2,
+            frame: TypedFrame::Rows(5),
+            dispersion: false,
+        },
+        TypedGroupPlan::Numeric {
+            input_index: 2,
+            frame: TypedFrame::Rows(20),
+            dispersion: false,
+        },
+    ];
+    plan.outputs = vec![super::TypedOutputPlan {
+        group: 0,
+        kind: TypedOutputKind::Difference {
+            left: TypedFloatReadout {
+                group: 0,
+                kind: TypedFloatReadoutKind::Mean,
+                min_periods: 5,
+                ddof: 0,
+            },
+            right: TypedFloatReadout {
+                group: 1,
+                kind: TypedFloatReadoutKind::Mean,
+                min_periods: 20,
+                ddof: 0,
+            },
+        },
+        storage: super::OutputStorage::Float64,
+        min_periods: 0,
+        ddof: 0,
+    }];
+    let keys = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
+    let mut cols = base.columns().to_vec();
+    cols[1] = Arc::new(StringArray::from_iter_values(
+        keys.into_iter().cycle().take(1_000_000),
+    ));
+    // Dense finite input on 1M rows to exercise both 8-lane scaling and dense zero-ring path.
+    cols[2] = Arc::new(Float64Array::from_iter_values(
+        (0..1_000_000_u32).map(|r| 100.0 + f64::from(r % 97) / 8.0),
+    ));
+    let dense_batch = RecordBatch::try_new(base.schema(), cols).unwrap();
+
+    let launches = Arc::new(AtomicU64::default());
+    let owner = JobMorselOwner::new(7, 8, Arc::clone(&launches));
+    owner.set_worker_limit_for_test(8);
+    let job = job(&owner);
+    let context = StreamOperatorContext::new(&job, "r", None).with_task_id(Some(TaskId::new(1)));
+    let mut serial = RollingKernelState::default();
+    let mut managed = RollingKernelState::default();
+
+    let mut reference = plan
+        .prepare_slab_ordered_stream(&mut serial, &dense_batch, "r", None)
+        .unwrap();
+    let expected = reference.take_columns();
+    reference.commit(&mut serial);
+
+    let mut update = plan
+        .prepare_managed_slab(&mut managed, &dense_batch, &context)
+        .await
+        .unwrap();
+    assert_eq!(launches.load(Ordering::SeqCst), 8);
+    let actual = update.take_columns();
+    let actual_arr = actual[0].as_any().downcast_ref::<Float64Array>().unwrap();
+    let expected_arr = expected[0].as_any().downcast_ref::<Float64Array>().unwrap();
+    assert!(
+        actual_arr
+            .iter()
+            .map(|v| v.map(f64::to_bits))
+            .eq(expected_arr.iter().map(|v| v.map(f64::to_bits)))
+    );
+    update.commit(&mut managed);
+    assert_eq!(
+        managed.canonical_state_for_test(),
+        serial.canonical_state_for_test()
+    );
+    owner.close_and_drain().await.unwrap();
+}

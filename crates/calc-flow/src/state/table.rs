@@ -20,7 +20,7 @@ pub(crate) use v4::rolling::{
 #[cfg(test)]
 pub(crate) use self::core::KeyGroupId;
 pub(crate) use self::core::{
-    EntityId, EntityKey, NumericLane, RingKind, StateTable, TableFreeze, ValueKind,
+    DualMeanSpec, EntityId, EntityKey, NumericLane, RingKind, StateTable, TableFreeze, ValueKind,
 };
 
 use self::core::{KeyedValue, RingValue};
