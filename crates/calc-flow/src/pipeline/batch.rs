@@ -264,10 +264,17 @@ pub struct BatchExecutionPlan {
     has_operator_state: bool,
     row_parallel_sql: bool,
     row_local_projection: bool,
+    ordered_sql_scope: OrderedSqlScope,
     /// Experimental benchmark-only input partition count; one in production.
     input_partitions: usize,
     pub(crate) run_lock: tokio::sync::Mutex<()>,
     operation_state: StdMutex<OperationState>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OrderedSqlScope {
+    Isolated,
+    Shared,
 }
 
 #[derive(Default)]
@@ -292,6 +299,25 @@ struct OperationToken(u64);
 struct PlanTransaction<'a> {
     plan: &'a BatchExecutionPlan,
     _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+fn ordered_sql_scope(nodes: &BTreeMap<String, NodeDefinition>) -> OrderedSqlScope {
+    if nodes.len() == 1 {
+        return OrderedSqlScope::Isolated;
+    }
+    let mut sql_count = 0_usize;
+    for node in nodes.values() {
+        match &node.operator {
+            NodeOperator::Sql(_) => sql_count += 1,
+            NodeOperator::Expression(expr) if expr.is_pure_column_projection() => {}
+            _ => return OrderedSqlScope::Shared,
+        }
+    }
+    if sql_count == 1 {
+        OrderedSqlScope::Isolated
+    } else {
+        OrderedSqlScope::Shared
+    }
 }
 
 fn validate_finite_node(node_id: &str, operator: &NodeOperator) -> Result<()> {
@@ -342,6 +368,7 @@ impl PipelineBuilder {
                 NodeOperator::Sql(sql) => sql.is_simple_projection(),
                 _ => false,
             });
+        let ordered_sql_scope = ordered_sql_scope(&self.nodes);
         let mut native_statics = crate::array::NativeStaticPlan::default();
         native_statics.set_endpoints(&graph.external_inputs);
         for node in self.nodes.values() {
@@ -363,6 +390,7 @@ impl PipelineBuilder {
             has_operator_state,
             row_parallel_sql,
             row_local_projection,
+            ordered_sql_scope,
             input_partitions: 1,
             run_lock: tokio::sync::Mutex::new(()),
             operation_state: StdMutex::new(OperationState::default()),
@@ -596,7 +624,7 @@ impl BatchExecutionPlan {
                 let mut runtime = DataFusionRuntime::with_batch_templates(
                     table.config,
                     Arc::clone(&self.query_templates),
-                    self.nodes.len() == 1,
+                    self.ordered_sql_scope == OrderedSqlScope::Isolated,
                 )?;
                 runtime.register_udfs(&table.udfs, &table.selected_udfs)?;
                 runtime.set_input_partitions(self.input_partitions)?;
@@ -1685,5 +1713,128 @@ mod join_tests {
             .await
             .unwrap();
         assert_eq!(output["output"].num_rows(), 1);
+    }
+
+    fn identity_wrapper(
+        name: &str,
+        cols: &[&str],
+        schema: &Arc<Schema>,
+    ) -> crate::ExpressionOperator {
+        use crate::{BatchKind, ExpressionOperator, Port};
+        let select = cols.iter().map(|c| (*c).to_owned()).collect();
+        ExpressionOperator::new(name, "", select, None, vec![])
+            .unwrap()
+            .with_ports(
+                Port::with_schema_ref("input", BatchKind::Table, true, Some(Arc::clone(schema)))
+                    .unwrap(),
+                Port::with_schema_ref("output", BatchKind::Table, true, Some(Arc::clone(schema)))
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_plan_enables_ordered_sql_through_identity_projection_wrappers() {
+        use datafusion::arrow::array::{Float64Array, StringArray, UInt64Array};
+
+        use crate::{
+            BatchKind, Edge, ExecutionOptions, PipelineBuilder, Port, PortEndpoint, SqlOperator,
+            UdfRegistry,
+        };
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
+                false,
+            ),
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("value", DataType::Float64, true),
+        ]));
+        let input_wrap = identity_wrapper(
+            "input",
+            &["event_time", "sequence", "symbol", "price"],
+            &input_schema,
+        );
+        let sql_node = SqlOperator::new(
+            "cf_sql",
+            "SELECT sequence, AVG(price) OVER (PARTITION BY symbol ORDER BY event_time, sequence ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS value FROM input",
+            vec!["input".into()],
+            vec![],
+        )
+        .unwrap()
+        .with_ports(
+            vec![
+                Port::with_schema_ref(
+                    "input",
+                    BatchKind::Table,
+                    true,
+                    Some(Arc::clone(&input_schema)),
+                )
+                .unwrap(),
+            ],
+            Port::with_schema_ref(
+                "output",
+                BatchKind::Table,
+                true,
+                Some(Arc::clone(&output_schema)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let output_wrap = identity_wrapper("out", &["sequence", "value"], &output_schema);
+        let plan = PipelineBuilder::new("wrapped-sql")
+            .unwrap()
+            .add_node("input", Box::new(input_wrap))
+            .unwrap()
+            .add_node("cf_sql", Box::new(sql_node))
+            .unwrap()
+            .add_node("out", Box::new(output_wrap))
+            .unwrap()
+            .connect(Edge {
+                source: PortEndpoint::new("input", "output").unwrap(),
+                target: PortEndpoint::new("cf_sql", "input").unwrap(),
+            })
+            .unwrap()
+            .connect(Edge {
+                source: PortEndpoint::new("cf_sql", "output").unwrap(),
+                target: PortEndpoint::new("out", "input").unwrap(),
+            })
+            .unwrap()
+            .compile_batch(&UdfRegistry::new().snapshot())
+            .unwrap();
+        let record = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![1, 1, 2, 2]).with_timezone("UTC")),
+                Arc::new(UInt64Array::from(vec![0, 1, 2, 3])),
+                Arc::new(StringArray::from(vec!["A", "B", "A", "B"])),
+                Arc::new(Float64Array::from(vec![1.0, 3.0, 3.0, 7.0])),
+            ],
+        )
+        .unwrap();
+        let input_key = plan.external_inputs.keys().next().unwrap().clone();
+        let result = plan
+            .execute(
+                BTreeMap::from([(
+                    input_key,
+                    Batch::table(vec![record], BatchMetadata::default()).unwrap(),
+                )]),
+                ExecutionOptions::default(),
+            )
+            .await
+            .unwrap();
+        let metric = &result.datafusion_metrics[0];
+        assert!(
+            metric.physical_plan.contains("CalcFlowOrderedAvgExec"),
+            "{}",
+            metric.physical_plan
+        );
+        assert_eq!(metric.sort_operator_count, 0);
     }
 }

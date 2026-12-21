@@ -1,0 +1,1431 @@
+//! Zero-concatenation periodic batch rolling fast path for `RollingOperator`.
+//!
+//! - Exact binary64 bounded means (`sma`, `dual_sma`) execute across independent
+//!   zero-barrier batch chunks via tail priming.
+//! - Recurrences (`ewma`, `cumulative_mean`, `ewma_diff`) execute in coarse
+//!   super-batch entity lanes with exact `next_ewma` bit-parity.
+
+use std::{cmp::Ordering, ops::Range, sync::Arc};
+
+use ahash::RandomState;
+use datafusion::arrow::{
+    array::{Array, ArrayRef, BooleanBufferBuilder, Float64Array, StringArray},
+    buffer::NullBuffer,
+    datatypes::{ArrowNativeType, SchemaRef},
+    record_batch::RecordBatch,
+};
+use hashbrown::HashSet;
+
+use super::{
+    DirectOrderColumns, KernelSelection, OutputStorage, RollingKernelPlan, Statistic,
+    TypedFloatReadout, TypedFloatReadoutKind, TypedFrame, TypedGroupPlan, TypedOutputKind,
+};
+use crate::{Result, TableBatch, array::rolling::next_ewma, operator::StateBudget};
+
+const MAX_ENTITIES: usize = 4096;
+const MAX_WINDOW: usize = 4096;
+const CHUNK_ROWS: usize = 64_000;
+const MIN_PARALLEL_ROWS: usize = 16_384;
+const SUPER_BATCH_COUNT: usize = 8;
+const MAX_LANES: usize = 8;
+const EXACT_SCALE: f64 = 1024.0;
+const MAX_EXACT_SCALED_SUM: f64 = 4_503_599_627_370_496.0;
+
+#[derive(Clone, Copy, Debug)]
+enum BatchOp {
+    SingleMean {
+        window: usize,
+        min_periods: usize,
+    },
+    DualMeanDiff {
+        left_w: usize,
+        right_w: usize,
+        min_periods: usize,
+    },
+    Ewma {
+        alpha: f64,
+        cumulative: bool,
+        min_periods: usize,
+    },
+    EwmaDiff {
+        left_alpha: f64,
+        left_cum: bool,
+        right_alpha: f64,
+        right_cum: bool,
+        min_periods: usize,
+    },
+}
+
+impl BatchOp {
+    const fn min_periods(self) -> usize {
+        match self {
+            Self::SingleMean { min_periods, .. }
+            | Self::DualMeanDiff { min_periods, .. }
+            | Self::Ewma { min_periods, .. }
+            | Self::EwmaDiff { min_periods, .. } => min_periods,
+        }
+    }
+
+    const fn max_window(self) -> usize {
+        match self {
+            Self::SingleMean { window, .. } => window,
+            Self::DualMeanDiff {
+                left_w, right_w, ..
+            } => {
+                if left_w > right_w {
+                    left_w
+                } else {
+                    right_w
+                }
+            }
+            Self::Ewma { .. } | Self::EwmaDiff { .. } => 0,
+        }
+    }
+
+    const fn needs_exact_sum(self) -> bool {
+        matches!(self, Self::SingleMean { .. } | Self::DualMeanDiff { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeriodicOpPlan {
+    input_index: usize,
+    op: BatchOp,
+}
+
+fn match_mean_readout(
+    plan: &RollingKernelPlan,
+    r: TypedFloatReadout,
+) -> Option<(usize, usize, usize)> {
+    if r.kind != TypedFloatReadoutKind::Mean {
+        return None;
+    }
+    let TypedGroupPlan::Numeric {
+        input_index,
+        frame: TypedFrame::Rows(window),
+        ..
+    } = plan.groups[r.group]
+    else {
+        return None;
+    };
+    let min_periods = usize::try_from(r.min_periods).ok()?;
+    let valid = (1..=MAX_WINDOW).contains(&window) && (1..=window).contains(&min_periods);
+    valid.then_some((input_index, window, min_periods))
+}
+
+fn match_ewma_readout(
+    plan: &RollingKernelPlan,
+    r: TypedFloatReadout,
+) -> Option<(usize, f64, bool, usize)> {
+    if r.kind != TypedFloatReadoutKind::Ewma {
+        return None;
+    }
+    let TypedGroupPlan::Ewma {
+        input_index,
+        alpha,
+        cumulative,
+    } = plan.groups[r.group]
+    else {
+        return None;
+    };
+    let min_periods = usize::try_from(r.min_periods).ok()?;
+    (min_periods >= 1).then_some((input_index, alpha, cumulative, min_periods))
+}
+
+fn match_difference_op(
+    plan: &RollingKernelPlan,
+    left: TypedFloatReadout,
+    right: TypedFloatReadout,
+) -> Option<PeriodicOpPlan> {
+    if let (Some((li, lw, lm)), Some((ri, rw, rm))) = (
+        match_mean_readout(plan, left),
+        match_mean_readout(plan, right),
+    ) {
+        return (li == ri).then_some(PeriodicOpPlan {
+            input_index: li,
+            op: BatchOp::DualMeanDiff {
+                left_w: lw,
+                right_w: rw,
+                min_periods: lm.max(rm),
+            },
+        });
+    }
+    let (li, la, lc, lm) = match_ewma_readout(plan, left)?;
+    let (ri, ra, rc, rm) = match_ewma_readout(plan, right)?;
+    (li == ri).then_some(PeriodicOpPlan {
+        input_index: li,
+        op: BatchOp::EwmaDiff {
+            left_alpha: la,
+            left_cum: lc,
+            right_alpha: ra,
+            right_cum: rc,
+            min_periods: lm.max(rm),
+        },
+    })
+}
+
+fn match_output_kind(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    match output.kind {
+        TypedOutputKind::Statistic(Statistic::Mean) => {
+            let readout = TypedFloatReadout {
+                group: output.group,
+                kind: TypedFloatReadoutKind::Mean,
+                min_periods: output.min_periods,
+                ddof: output.ddof,
+            };
+            let (input_index, window, min_periods) = match_mean_readout(plan, readout)?;
+            Some(PeriodicOpPlan {
+                input_index,
+                op: BatchOp::SingleMean {
+                    window,
+                    min_periods,
+                },
+            })
+        }
+        TypedOutputKind::Ewma => {
+            let readout = TypedFloatReadout {
+                group: output.group,
+                kind: TypedFloatReadoutKind::Ewma,
+                min_periods: output.min_periods,
+                ddof: output.ddof,
+            };
+            let (input_index, alpha, cumulative, min_periods) = match_ewma_readout(plan, readout)?;
+            Some(PeriodicOpPlan {
+                input_index,
+                op: BatchOp::Ewma {
+                    alpha,
+                    cumulative,
+                    min_periods,
+                },
+            })
+        }
+        TypedOutputKind::Difference { left, right } => match_difference_op(plan, left, right),
+        _ => None,
+    }
+}
+
+fn match_periodic_op(plan: &RollingKernelPlan) -> Option<PeriodicOpPlan> {
+    let eligible =
+        plan.selection == KernelSelection::OrderedPrimitive && plan.partition_columns.len() == 1;
+    let [output] = plan.outputs.as_slice() else {
+        return None;
+    };
+    if !eligible || output.storage != OutputStorage::Float64 {
+        return None;
+    }
+    match_output_kind(plan, output)
+}
+
+struct KeyPattern<'a> {
+    bytes: &'a [u8],
+    offsets: Vec<i32>,
+    strictly_sorted: bool,
+}
+
+impl<'a> KeyPattern<'a> {
+    fn from_prefix(keys: &'a StringArray, width: usize) -> Self {
+        let raw = &keys.value_offsets()[0..=width];
+        let base = raw[0];
+        let bytes = &keys.value_data()[base.as_usize()..raw[width].as_usize()];
+        let offsets = raw.iter().map(|&o| o - base).collect();
+        let strictly_sorted = (1..width).all(|i| keys.value(i - 1) < keys.value(i));
+        Self {
+            bytes,
+            offsets,
+            strictly_sorted,
+        }
+    }
+
+    fn matches(&self, keys: &StringArray, row: usize, count: usize) -> bool {
+        let raw = &keys.value_offsets()[row..=row + count];
+        let base = raw[0];
+        let data = &keys.value_data()[base.as_usize()..raw[count].as_usize()];
+        let expected_bytes = &self.bytes[..self.offsets[count].as_usize()];
+        data == expected_bytes
+            && raw
+                .iter()
+                .zip(&self.offsets[..=count])
+                .all(|(&actual, &expected)| actual - base == expected)
+    }
+}
+
+fn detect_period(first: &RecordBatch, key_col: usize) -> Option<usize> {
+    let keys = first
+        .column(key_col)
+        .as_any()
+        .downcast_ref::<StringArray>()?;
+    if keys.null_count() != 0 || keys.is_empty() {
+        return None;
+    }
+    let limit = keys.len().min(MAX_ENTITIES);
+    let mut seen: HashSet<&str, RandomState> = HashSet::with_hasher(RandomState::new());
+    for index in 0..limit {
+        let key = keys.value(index);
+        if !seen.insert(key) {
+            return (key == keys.value(0)).then_some(index);
+        }
+    }
+    (keys.len() <= MAX_ENTITIES).then_some(keys.len())
+}
+
+fn slice_batches(table: &TableBatch, chunk_rows: usize) -> Vec<RecordBatch> {
+    let mut out = Vec::new();
+    for batch in table.batches() {
+        let rows = batch.num_rows();
+        if rows == 0 {
+            continue;
+        }
+        if rows <= chunk_rows {
+            out.push(batch.clone());
+        } else {
+            for start in (0..rows).step_by(chunk_rows) {
+                out.push(batch.slice(start, chunk_rows.min(rows - start)));
+            }
+        }
+    }
+    out
+}
+
+fn split_ranges(total: usize, parts: usize) -> Vec<Range<usize>> {
+    let parts = parts.clamp(1, total.max(1));
+    let base = total / parts;
+    let extra = total % parts;
+    let mut ranges = Vec::with_capacity(parts);
+    let mut start = 0;
+    for index in 0..parts {
+        let len = base + usize::from(index < extra);
+        ranges.push(start..start + len);
+        start += len;
+    }
+    ranges
+}
+
+fn runtime_workers() -> usize {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .map_or(1, |handle| handle.metrics().num_workers())
+        .clamp(1, MAX_LANES)
+}
+
+#[inline]
+fn is_exact_value(value: f64, max_abs: f64) -> bool {
+    if value.abs() > max_abs || value.to_bits() == (-0.0_f64).to_bits() {
+        return false;
+    }
+    let scaled = value * EXACT_SCALE;
+    scaled.trunc().to_bits() == scaled.to_bits()
+}
+
+fn batch_times_follow_sorted_pattern(times: &[i64], width: usize) -> bool {
+    let mut prev_last: Option<i64> = None;
+    for tick in times.chunks(width) {
+        if prev_last.is_some_and(|last| last >= tick[0]) || !tick.is_sorted() {
+            return false;
+        }
+        prev_last = tick.last().copied();
+    }
+    true
+}
+
+fn batch_order_strict(
+    direct: &DirectOrderColumns<'_>,
+    pattern: &KeyPattern<'_>,
+    width: usize,
+) -> bool {
+    if pattern.strictly_sorted && batch_times_follow_sorted_pattern(direct.times, width) {
+        return true;
+    }
+    (1..direct.times.len()).all(|row| direct.compare(row - 1, row) == Ordering::Less)
+}
+
+fn pattern_matches_all(keys: &StringArray, pattern: &KeyPattern<'_>, width: usize) -> bool {
+    let rows = keys.len();
+    let full = rows / width;
+    for tick in 0..full {
+        if !pattern.matches(keys, tick * width, width) {
+            return false;
+        }
+    }
+    let rem = rows % width;
+    rem == 0 || pattern.matches(keys, full * width, rem)
+}
+
+fn validate_values(values: &Float64Array, exact_max_abs: Option<f64>) -> bool {
+    if values.null_count() != 0 {
+        return false;
+    }
+    let slice = values.values();
+    if !slice.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    match exact_max_abs {
+        Some(limit) => slice.iter().all(|&v| is_exact_value(v, limit)),
+        None => true,
+    }
+}
+
+struct ValidationSpec<'a> {
+    plan: &'a RollingKernelPlan,
+    op_plan: PeriodicOpPlan,
+    pattern: &'a KeyPattern<'a>,
+    width: usize,
+    total_batches: usize,
+    exact_max_abs: Option<f64>,
+}
+
+fn validate_one_batch(batch: &RecordBatch, spec: &ValidationSpec<'_>, is_last: bool) -> bool {
+    let rows = batch.num_rows();
+    if !is_last && !rows.is_multiple_of(spec.width) {
+        return false;
+    }
+    let Some(direct) = DirectOrderColumns::new(spec.plan, batch) else {
+        return false;
+    };
+    let Some(values) = batch
+        .column(spec.op_plan.input_index)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+    else {
+        return false;
+    };
+    validate_values(values, spec.exact_max_abs)
+        && pattern_matches_all(direct.entities, spec.pattern, spec.width)
+        && batch_order_strict(&direct, spec.pattern, spec.width)
+}
+
+fn boundary_strictly_ascending(
+    plan: &RollingKernelPlan,
+    left: &RecordBatch,
+    right: &RecordBatch,
+) -> bool {
+    let Some(a) = DirectOrderColumns::new(plan, left) else {
+        return false;
+    };
+    let Some(b) = DirectOrderColumns::new(plan, right) else {
+        return false;
+    };
+    let li = left.num_rows() - 1;
+    let ord = a.times[li].cmp(&b.times[0]).then_with(|| {
+        a.entities
+            .value(li)
+            .as_bytes()
+            .cmp(b.entities.value(0).as_bytes())
+    });
+    if ord != Ordering::Equal {
+        return ord == Ordering::Less;
+    }
+    compare_boundary_seq(&a, li, &b, 0) == Ordering::Less
+}
+
+fn compare_boundary_seq(
+    a: &DirectOrderColumns<'_>,
+    li: usize,
+    b: &DirectOrderColumns<'_>,
+    ri: usize,
+) -> Ordering {
+    match (&a.sequences, &b.sequences) {
+        (super::DirectSequences::Signed(x), super::DirectSequences::Signed(y)) => x[li].cmp(&y[ri]),
+        (super::DirectSequences::Unsigned(x), super::DirectSequences::Unsigned(y)) => {
+            x[li].cmp(&y[ri])
+        }
+        _ => Ordering::Equal,
+    }
+}
+
+fn validate_all_batches(batches: &[RecordBatch], spec: &ValidationSpec<'_>, lanes: usize) -> bool {
+    let ok = if lanes <= 1 {
+        batches
+            .iter()
+            .enumerate()
+            .all(|(idx, batch)| validate_one_batch(batch, spec, idx + 1 == spec.total_batches))
+    } else {
+        let ranges = split_ranges(batches.len(), lanes);
+        std::thread::scope(|scope| {
+            let handles = ranges
+                .into_iter()
+                .map(|range| {
+                    let slice = &batches[range.clone()];
+                    let offset = range.start;
+                    scope.spawn(move || {
+                        slice.iter().enumerate().all(|(local, batch)| {
+                            validate_one_batch(
+                                batch,
+                                spec,
+                                offset + local + 1 == spec.total_batches,
+                            )
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .all(|handle| handle.join().unwrap_or(false))
+        })
+    };
+    ok && batches
+        .windows(2)
+        .all(|pair| boundary_strictly_ascending(spec.plan, &pair[0], &pair[1]))
+}
+
+fn batch_values(batch: &RecordBatch, col: usize) -> &[f64] {
+    batch
+        .column(col)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("validated Float64Array")
+        .values()
+}
+
+fn tick_offsets(batches: &[RecordBatch], width: usize) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(batches.len());
+    let mut ticks = 0_usize;
+    for batch in batches {
+        offsets.push(ticks);
+        ticks += batch.num_rows() / width;
+    }
+    offsets
+}
+
+fn build_nulls(
+    base_tick: usize,
+    width: usize,
+    min_periods: usize,
+    rows: usize,
+) -> Option<NullBuffer> {
+    let null_ticks = min_periods.saturating_sub(1).saturating_sub(base_tick);
+    let null_rows = null_ticks.saturating_mul(width).min(rows);
+    if null_rows == 0 {
+        return None;
+    }
+    let mut builder = BooleanBufferBuilder::new(rows);
+    builder.append_n(null_rows, false);
+    builder.append_n(rows - null_rows, true);
+    Some(NullBuffer::new(builder.finish()))
+}
+
+fn append_column(
+    batch: &RecordBatch,
+    values: Vec<f64>,
+    nulls: Option<NullBuffer>,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(Float64Array::new(values.into(), nulls)) as ArrayRef);
+    RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
+        super::operator_error(
+            node_id,
+            &format!("periodic batch rolling output record is invalid: {error}"),
+        )
+    })
+}
+
+struct MeanWindowState {
+    width: usize,
+    op: BatchOp,
+    sums_a: Vec<f64>,
+    sums_b: Vec<f64>,
+    tail: Vec<f64>,
+    tail_ticks: usize,
+    ticks_seen: usize,
+}
+
+impl MeanWindowState {
+    fn new(width: usize, op: BatchOp) -> Self {
+        let max_w = op.max_window();
+        let sums_b = if matches!(op, BatchOp::DualMeanDiff { .. }) {
+            vec![0.0; width]
+        } else {
+            Vec::new()
+        };
+        Self {
+            width,
+            op,
+            sums_a: vec![0.0; width],
+            sums_b,
+            tail: vec![0.0; max_w.saturating_mul(width)],
+            tail_ticks: 0,
+            ticks_seen: 0,
+        }
+    }
+
+    fn prime(
+        &mut self,
+        batches: &[RecordBatch],
+        input_index: usize,
+        start_batch: usize,
+        base_tick: usize,
+    ) {
+        self.ticks_seen = base_tick;
+        if base_tick == 0 {
+            return;
+        }
+        let need = self.op.max_window().min(base_tick);
+        let mut slices = Vec::new();
+        let mut remaining = need;
+        for b_idx in (0..start_batch).rev() {
+            if remaining == 0 {
+                break;
+            }
+            let full = batches[b_idx].num_rows() / self.width;
+            let take = full.min(remaining);
+            slices.push((b_idx, (full - take)..full));
+            remaining -= take;
+        }
+        slices.reverse();
+        let mut dst_tick = 0;
+        for (b_idx, range) in slices {
+            let vals = batch_values(&batches[b_idx], input_index);
+            let len = range.len() * self.width;
+            let src = range.start * self.width;
+            let dst = dst_tick * self.width;
+            self.tail[dst..dst + len].copy_from_slice(&vals[src..src + len]);
+            dst_tick += range.len();
+        }
+        self.tail_ticks = dst_tick;
+        self.seed_sums();
+    }
+
+    fn seed_sums(&mut self) {
+        match self.op {
+            BatchOp::SingleMean { window, .. } => {
+                sum_tail_suffix(
+                    &self.tail,
+                    self.tail_ticks,
+                    self.width,
+                    window,
+                    &mut self.sums_a,
+                );
+            }
+            BatchOp::DualMeanDiff {
+                left_w, right_w, ..
+            } => {
+                sum_tail_suffix(
+                    &self.tail,
+                    self.tail_ticks,
+                    self.width,
+                    left_w,
+                    &mut self.sums_a,
+                );
+                sum_tail_suffix(
+                    &self.tail,
+                    self.tail_ticks,
+                    self.width,
+                    right_w,
+                    &mut self.sums_b,
+                );
+            }
+            BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {}
+        }
+    }
+
+    fn eval_batch(&mut self, values: &[f64]) -> Vec<f64> {
+        let width = self.width;
+        let full_ticks = values.len() / width;
+        let rem = values.len() % width;
+        let mut out = Vec::with_capacity(values.len());
+        match self.op {
+            BatchOp::SingleMean { window, .. } => {
+                self.eval_single(values, full_ticks, window, &mut out);
+            }
+            BatchOp::DualMeanDiff {
+                left_w, right_w, ..
+            } => {
+                self.eval_diff(values, full_ticks, left_w, right_w, &mut out);
+            }
+            BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {}
+        }
+        if rem > 0 {
+            self.eval_partial(values, full_ticks, rem, &mut out);
+        }
+        self.update_tail(values, full_ticks);
+        self.ticks_seen += full_ticks;
+        out
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "window count to Float64 mean")]
+    fn eval_single(&mut self, values: &[f64], ticks: usize, window: usize, out: &mut Vec<f64>) {
+        let width = self.width;
+        let prefix = ticks.min(window);
+        for local in 0..prefix {
+            self.step_single_prefix(values, local, window, out);
+        }
+        let denom = window as f64;
+        for local in prefix..ticks {
+            let enter = &values[local * width..(local + 1) * width];
+            let leave = &values[(local - window) * width..(local - window + 1) * width];
+            for j in 0..width {
+                let sum = (self.sums_a[j] + enter[j]) - leave[j];
+                self.sums_a[j] = sum;
+                out.push(sum / denom);
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "window count to Float64 mean")]
+    fn step_single_prefix(
+        &mut self,
+        values: &[f64],
+        local: usize,
+        window: usize,
+        out: &mut Vec<f64>,
+    ) {
+        let width = self.width;
+        let global = self.ticks_seen + local;
+        let enter = &values[local * width..(local + 1) * width];
+        let leave = leave_row(
+            values,
+            &self.tail,
+            self.tail_ticks,
+            width,
+            local,
+            global,
+            window,
+        );
+        let denom = (global + 1).min(window) as f64;
+        for j in 0..width {
+            let sum = advance_sum(self.sums_a[j], enter[j], leave.map(|s| s[j]));
+            self.sums_a[j] = sum;
+            out.push(sum / denom);
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "window count to Float64 mean")]
+    fn eval_diff(
+        &mut self,
+        values: &[f64],
+        ticks: usize,
+        left_w: usize,
+        right_w: usize,
+        out: &mut Vec<f64>,
+    ) {
+        let width = self.width;
+        let max_w = left_w.max(right_w);
+        let prefix = ticks.min(max_w);
+        for local in 0..prefix {
+            self.step_diff_prefix(values, local, left_w, right_w, out);
+        }
+        let left_div = left_w as f64;
+        let right_div = right_w as f64;
+        for local in prefix..ticks {
+            let enter = &values[local * width..(local + 1) * width];
+            let left_leave = &values[(local - left_w) * width..(local - left_w + 1) * width];
+            let right_leave = &values[(local - right_w) * width..(local - right_w + 1) * width];
+            for j in 0..width {
+                let val = enter[j];
+                let sl = (self.sums_a[j] + val) - left_leave[j];
+                self.sums_a[j] = sl;
+                let sr = (self.sums_b[j] + val) - right_leave[j];
+                self.sums_b[j] = sr;
+                out.push(sl / left_div - sr / right_div);
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "window count to Float64 mean")]
+    fn step_diff_prefix(
+        &mut self,
+        values: &[f64],
+        local: usize,
+        left_w: usize,
+        right_w: usize,
+        out: &mut Vec<f64>,
+    ) {
+        let width = self.width;
+        let global = self.ticks_seen + local;
+        let enter = &values[local * width..(local + 1) * width];
+        let ll = leave_row(
+            values,
+            &self.tail,
+            self.tail_ticks,
+            width,
+            local,
+            global,
+            left_w,
+        );
+        let rl = leave_row(
+            values,
+            &self.tail,
+            self.tail_ticks,
+            width,
+            local,
+            global,
+            right_w,
+        );
+        let ld = (global + 1).min(left_w) as f64;
+        let rd = (global + 1).min(right_w) as f64;
+        for j in 0..width {
+            let val = enter[j];
+            let sl = advance_sum(self.sums_a[j], val, ll.map(|s| s[j]));
+            let sr = advance_sum(self.sums_b[j], val, rl.map(|s| s[j]));
+            self.sums_a[j] = sl;
+            self.sums_b[j] = sr;
+            out.push(sl / ld - sr / rd);
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, reason = "window count to Float64 mean")]
+    fn eval_partial(&mut self, values: &[f64], full_ticks: usize, rem: usize, out: &mut Vec<f64>) {
+        let width = self.width;
+        let global = self.ticks_seen + full_ticks;
+        let enter = &values[full_ticks * width..full_ticks * width + rem];
+        match self.op {
+            BatchOp::SingleMean { window, .. } => {
+                let leave = leave_row(
+                    values,
+                    &self.tail,
+                    self.tail_ticks,
+                    width,
+                    full_ticks,
+                    global,
+                    window,
+                );
+                let denom = (global + 1).min(window) as f64;
+                for (j, &val) in enter.iter().enumerate() {
+                    let sum = advance_sum(self.sums_a[j], val, leave.map(|s| s[j]));
+                    self.sums_a[j] = sum;
+                    out.push(sum / denom);
+                }
+            }
+            BatchOp::DualMeanDiff {
+                left_w, right_w, ..
+            } => {
+                let ll = leave_row(
+                    values,
+                    &self.tail,
+                    self.tail_ticks,
+                    width,
+                    full_ticks,
+                    global,
+                    left_w,
+                );
+                let rl = leave_row(
+                    values,
+                    &self.tail,
+                    self.tail_ticks,
+                    width,
+                    full_ticks,
+                    global,
+                    right_w,
+                );
+                let ld = (global + 1).min(left_w) as f64;
+                let rd = (global + 1).min(right_w) as f64;
+                for (j, &val) in enter.iter().enumerate() {
+                    let sl = advance_sum(self.sums_a[j], val, ll.map(|s| s[j]));
+                    let sr = advance_sum(self.sums_b[j], val, rl.map(|s| s[j]));
+                    self.sums_a[j] = sl;
+                    self.sums_b[j] = sr;
+                    out.push(sl / ld - sr / rd);
+                }
+            }
+            BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {}
+        }
+    }
+
+    fn update_tail(&mut self, values: &[f64], full_ticks: usize) {
+        let max_w = self.op.max_window();
+        if max_w == 0 || full_ticks == 0 {
+            return;
+        }
+        let width = self.width;
+        if full_ticks >= max_w {
+            let src = (full_ticks - max_w) * width;
+            self.tail[..max_w * width].copy_from_slice(&values[src..src + max_w * width]);
+            self.tail_ticks = max_w;
+            return;
+        }
+        let keep = self.tail_ticks.min(max_w - full_ticks);
+        if keep > 0 && self.tail_ticks > keep {
+            let shift = (self.tail_ticks - keep) * width;
+            self.tail.copy_within(shift..self.tail_ticks * width, 0);
+        }
+        let dst = keep * width;
+        self.tail[dst..dst + full_ticks * width].copy_from_slice(&values[..full_ticks * width]);
+        self.tail_ticks = keep + full_ticks;
+    }
+}
+
+fn sum_tail_suffix(tail: &[f64], tail_ticks: usize, width: usize, window: usize, sums: &mut [f64]) {
+    let take = tail_ticks.min(window);
+    for tick in (tail_ticks - take)..tail_ticks {
+        let row = &tail[tick * width..(tick + 1) * width];
+        for (dst, &val) in sums.iter_mut().zip(row) {
+            *dst += val;
+        }
+    }
+}
+
+fn leave_row<'a>(
+    values: &'a [f64],
+    tail: &'a [f64],
+    tail_ticks: usize,
+    width: usize,
+    local: usize,
+    global: usize,
+    window: usize,
+) -> Option<&'a [f64]> {
+    if global < window {
+        return None;
+    }
+    if local >= window {
+        let base = (local - window) * width;
+        return Some(&values[base..base + width]);
+    }
+    let row = tail_ticks - (window - local);
+    Some(&tail[row * width..(row + 1) * width])
+}
+
+#[inline]
+fn advance_sum(sum: f64, entering: f64, leaving: Option<f64>) -> f64 {
+    let added = sum + entering;
+    match leaving {
+        Some(leave) => added - leave,
+        None => added,
+    }
+}
+
+fn run_mean_chunk(
+    batches: &[RecordBatch],
+    range: Range<usize>,
+    base_tick: usize,
+    width: usize,
+    op_plan: PeriodicOpPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
+    let mut state = MeanWindowState::new(width, op_plan.op);
+    state.prime(batches, op_plan.input_index, range.start, base_tick);
+    let mut out = Vec::with_capacity(range.len());
+    let mut cur_tick = base_tick;
+    let min_periods = op_plan.op.min_periods();
+    for b_idx in range {
+        let batch = &batches[b_idx];
+        let vals = state.eval_batch(batch_values(batch, op_plan.input_index));
+        let nulls = build_nulls(cur_tick, width, min_periods, batch.num_rows());
+        out.push(append_column(batch, vals, nulls, output_schema, node_id)?);
+        cur_tick += batch.num_rows() / width;
+    }
+    Ok(out)
+}
+
+fn mean_parallel_lanes(batches: &[RecordBatch], workers: usize) -> usize {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows < MIN_PARALLEL_ROWS || batches.len() < 2 || workers <= 1 {
+        1
+    } else {
+        workers.min(batches.len())
+    }
+}
+
+fn execute_mean_parallel(
+    batches: &[RecordBatch],
+    width: usize,
+    op_plan: PeriodicOpPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    workers: usize,
+) -> Result<Vec<RecordBatch>> {
+    let lanes = mean_parallel_lanes(batches, workers);
+    if lanes <= 1 {
+        return run_mean_chunk(
+            batches,
+            0..batches.len(),
+            0,
+            width,
+            op_plan,
+            output_schema,
+            node_id,
+        );
+    }
+    let offsets = tick_offsets(batches, width);
+    let ranges = split_ranges(batches.len(), lanes);
+    let parts = std::thread::scope(|scope| {
+        let handles = ranges
+            .into_iter()
+            .map(|range| {
+                let base_tick = offsets[range.start];
+                scope.spawn(move || {
+                    run_mean_chunk(
+                        batches,
+                        range,
+                        base_tick,
+                        width,
+                        op_plan,
+                        output_schema,
+                        node_id,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    Err(super::internal_error("batch periodic mean lane panicked"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    Ok(parts.into_iter().flatten().collect())
+}
+
+struct EwmaLaneState {
+    range: Range<usize>,
+    op: BatchOp,
+    vals_a: Vec<f64>,
+    vals_b: Vec<f64>,
+    ticks_seen: u64,
+}
+
+impl EwmaLaneState {
+    fn new(range: Range<usize>, op: BatchOp) -> Self {
+        let len = range.len();
+        let vals_b = if matches!(op, BatchOp::EwmaDiff { .. }) {
+            vec![0.0; len]
+        } else {
+            Vec::new()
+        };
+        Self {
+            range,
+            op,
+            vals_a: vec![0.0; len],
+            vals_b,
+            ticks_seen: 0,
+        }
+    }
+
+    fn eval_batch(&mut self, values: &[f64], width: usize) -> Vec<f64> {
+        let full_ticks = values.len() / width;
+        let rem = values.len() % width;
+        let partial = rem.saturating_sub(self.range.start).min(self.range.len());
+        let mut out = Vec::with_capacity(full_ticks * self.range.len() + partial);
+        match self.op {
+            BatchOp::Ewma {
+                alpha, cumulative, ..
+            } => self.eval_single_ewma(values, width, full_ticks, alpha, cumulative, &mut out),
+            BatchOp::EwmaDiff {
+                left_alpha,
+                left_cum,
+                right_alpha,
+                right_cum,
+                ..
+            } => self.eval_diff_ewma(
+                values,
+                width,
+                full_ticks,
+                (left_alpha, left_cum),
+                (right_alpha, right_cum),
+                &mut out,
+            ),
+            BatchOp::SingleMean { .. } | BatchOp::DualMeanDiff { .. } => {}
+        }
+        if partial > 0 {
+            self.eval_partial_ewma(values, width, full_ticks, partial, &mut out);
+        }
+        self.ticks_seen += u64::try_from(full_ticks).unwrap_or(0);
+        out
+    }
+
+    fn eval_single_ewma(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        ticks: usize,
+        alpha: f64,
+        cumulative: bool,
+        out: &mut Vec<f64>,
+    ) {
+        let start = self.range.start;
+        let lane_w = self.range.len();
+        let mut tick = 0_usize;
+        if self.ticks_seen == 0 && ticks > 0 {
+            let enter = &values[start..start + lane_w];
+            self.vals_a.copy_from_slice(enter);
+            out.extend_from_slice(enter);
+            tick = 1;
+        }
+        if !cumulative && alpha.to_bits() != 1.0_f64.to_bits() {
+            for local in tick..ticks {
+                let enter = &values[local * width + start..local * width + start + lane_w];
+                for (prev, &val) in self.vals_a.iter_mut().zip(enter) {
+                    let next = *prev + alpha * (val - *prev);
+                    *prev = next;
+                    out.push(next);
+                }
+            }
+            return;
+        }
+        self.eval_single_ewma_general(values, width, tick..ticks, alpha, cumulative, out);
+    }
+
+    fn eval_single_ewma_general(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        tick_range: Range<usize>,
+        alpha: f64,
+        cumulative: bool,
+        out: &mut Vec<f64>,
+    ) {
+        let start = self.range.start;
+        let lane_w = self.range.len();
+        for local in tick_range {
+            let count = self.ticks_seen + u64::try_from(local).unwrap_or(0);
+            let enter = &values[local * width + start..local * width + start + lane_w];
+            for (prev, &val) in self.vals_a.iter_mut().zip(enter) {
+                let (_, next) =
+                    next_ewma(count, *prev, Some(val), alpha, cumulative).unwrap_or((count, val));
+                *prev = next;
+                out.push(next);
+            }
+        }
+    }
+
+    fn eval_diff_ewma(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        ticks: usize,
+        left: (f64, bool),
+        right: (f64, bool),
+        out: &mut Vec<f64>,
+    ) {
+        let start = self.range.start;
+        let lane_w = self.range.len();
+        for local in 0..ticks {
+            let count = self.ticks_seen + u64::try_from(local).unwrap_or(0);
+            let enter = &values[local * width + start..local * width + start + lane_w];
+            for (j, &val) in enter.iter().enumerate() {
+                let (_, lnext) = next_ewma(count, self.vals_a[j], Some(val), left.0, left.1)
+                    .unwrap_or((count, val));
+                let (_, rnext) = next_ewma(count, self.vals_b[j], Some(val), right.0, right.1)
+                    .unwrap_or((count, val));
+                self.vals_a[j] = lnext;
+                self.vals_b[j] = rnext;
+                out.push(lnext - rnext);
+            }
+        }
+    }
+
+    fn eval_partial_ewma(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        full_ticks: usize,
+        partial: usize,
+        out: &mut Vec<f64>,
+    ) {
+        let start = self.range.start;
+        let count = self.ticks_seen + u64::try_from(full_ticks).unwrap_or(0);
+        let enter = &values[full_ticks * width + start..][..partial];
+        match self.op {
+            BatchOp::Ewma {
+                alpha, cumulative, ..
+            } => {
+                for (j, &val) in enter.iter().enumerate() {
+                    let (_, next) = next_ewma(count, self.vals_a[j], Some(val), alpha, cumulative)
+                        .unwrap_or((count, val));
+                    self.vals_a[j] = next;
+                    out.push(next);
+                }
+            }
+            BatchOp::EwmaDiff {
+                left_alpha,
+                left_cum,
+                right_alpha,
+                right_cum,
+                ..
+            } => {
+                for (j, &val) in enter.iter().enumerate() {
+                    let (_, ln) = next_ewma(count, self.vals_a[j], Some(val), left_alpha, left_cum)
+                        .unwrap_or((count, val));
+                    let (_, rn) =
+                        next_ewma(count, self.vals_b[j], Some(val), right_alpha, right_cum)
+                            .unwrap_or((count, val));
+                    self.vals_a[j] = ln;
+                    self.vals_b[j] = rn;
+                    out.push(ln - rn);
+                }
+            }
+            BatchOp::SingleMean { .. } | BatchOp::DualMeanDiff { .. } => {}
+        }
+    }
+}
+
+fn interleave_ewma_batch(
+    lane_batches: &[Vec<Vec<f64>>],
+    lane_ranges: &[Range<usize>],
+    local_idx: usize,
+    rows: usize,
+    width: usize,
+) -> Vec<f64> {
+    let full_ticks = rows / width;
+    let rem = rows % width;
+    let mut out = Vec::with_capacity(rows);
+    for tick in 0..full_ticks {
+        for (lane_data, range) in lane_batches.iter().zip(lane_ranges) {
+            let w = range.len();
+            let slice = &lane_data[local_idx];
+            out.extend_from_slice(&slice[tick * w..(tick + 1) * w]);
+        }
+    }
+    if rem > 0 {
+        for (lane_data, range) in lane_batches.iter().zip(lane_ranges) {
+            let take = rem.saturating_sub(range.start).min(range.len());
+            if take > 0 {
+                let slice = &lane_data[local_idx];
+                out.extend_from_slice(&slice[slice.len() - take..]);
+            }
+        }
+    }
+    out
+}
+
+fn execute_ewma_serial(
+    batches: &[RecordBatch],
+    width: usize,
+    op_plan: PeriodicOpPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
+    let mut state = EwmaLaneState::new(0..width, op_plan.op);
+    let mut out = Vec::with_capacity(batches.len());
+    let mut cur_tick = 0_usize;
+    let min_periods = op_plan.op.min_periods();
+    for batch in batches {
+        let vals = state.eval_batch(batch_values(batch, op_plan.input_index), width);
+        let nulls = build_nulls(cur_tick, width, min_periods, batch.num_rows());
+        out.push(append_column(batch, vals, nulls, output_schema, node_id)?);
+        cur_tick += batch.num_rows() / width;
+    }
+    Ok(out)
+}
+
+fn ewma_parallel_lanes(batches: &[RecordBatch], width: usize, workers: usize) -> usize {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows < MIN_PARALLEL_ROWS || width < 2 || workers <= 1 {
+        1
+    } else {
+        workers.min(width)
+    }
+}
+
+fn execute_ewma_parallel(
+    batches: &[RecordBatch],
+    width: usize,
+    op_plan: PeriodicOpPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    workers: usize,
+) -> Result<Vec<RecordBatch>> {
+    let lanes = ewma_parallel_lanes(batches, width, workers);
+    if lanes <= 1 {
+        return execute_ewma_serial(batches, width, op_plan, output_schema, node_id);
+    }
+    let lane_ranges = split_ranges(width, lanes);
+    let mut states: Vec<EwmaLaneState> = lane_ranges
+        .iter()
+        .map(|range| EwmaLaneState::new(range.clone(), op_plan.op))
+        .collect();
+    let mut out = Vec::with_capacity(batches.len());
+    let mut base_tick = 0_usize;
+    for group in batches.chunks(SUPER_BATCH_COUNT) {
+        let lane_outs = eval_ewma_group(&mut states, group, op_plan.input_index, width);
+        let offsets = tick_offsets(group, width);
+        let meta = EwmaGroupMeta {
+            group,
+            lane_outs: &lane_outs,
+            lane_ranges: &lane_ranges,
+            offsets: &offsets,
+            base_tick,
+            width,
+            min_periods: op_plan.op.min_periods(),
+            output_schema,
+            node_id,
+        };
+        out.extend(interleave_ewma_group(&meta, lanes)?);
+        base_tick += group.iter().map(|b| b.num_rows() / width).sum::<usize>();
+    }
+    Ok(out)
+}
+
+fn eval_ewma_group(
+    states: &mut [EwmaLaneState],
+    group: &[RecordBatch],
+    input_index: usize,
+    width: usize,
+) -> Vec<Vec<Vec<f64>>> {
+    std::thread::scope(|scope| {
+        let handles = states
+            .iter_mut()
+            .map(|state| {
+                scope.spawn(move || {
+                    group
+                        .iter()
+                        .map(|batch| state.eval_batch(batch_values(batch, input_index), width))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("ewma lane worker panicked"))
+            .collect()
+    })
+}
+
+struct EwmaGroupMeta<'a> {
+    group: &'a [RecordBatch],
+    lane_outs: &'a [Vec<Vec<f64>>],
+    lane_ranges: &'a [Range<usize>],
+    offsets: &'a [usize],
+    base_tick: usize,
+    width: usize,
+    min_periods: usize,
+    output_schema: &'a SchemaRef,
+    node_id: &'a str,
+}
+
+fn interleave_ewma_slice(
+    meta: &EwmaGroupMeta<'_>,
+    range: Range<usize>,
+) -> Result<Vec<RecordBatch>> {
+    let mut out = Vec::with_capacity(range.len());
+    for local_idx in range {
+        let batch = &meta.group[local_idx];
+        let vals = interleave_ewma_batch(
+            meta.lane_outs,
+            meta.lane_ranges,
+            local_idx,
+            batch.num_rows(),
+            meta.width,
+        );
+        let cur_tick = meta.base_tick + meta.offsets[local_idx];
+        let nulls = build_nulls(cur_tick, meta.width, meta.min_periods, batch.num_rows());
+        out.push(append_column(
+            batch,
+            vals,
+            nulls,
+            meta.output_schema,
+            meta.node_id,
+        )?);
+    }
+    Ok(out)
+}
+
+fn interleave_ewma_group(meta: &EwmaGroupMeta<'_>, lanes: usize) -> Result<Vec<RecordBatch>> {
+    let ranges = split_ranges(meta.group.len(), lanes.min(meta.group.len().max(1)));
+    let parts = std::thread::scope(|scope| {
+        let handles = ranges
+            .into_iter()
+            .map(|range| scope.spawn(move || interleave_ewma_slice(meta, range)))
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(super::internal_error("ewma interleave lane panicked")))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    Ok(parts.into_iter().flatten().collect())
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "conservative upper bound for exact binary64 summation"
+)]
+fn exact_sum_limit(op: BatchOp) -> Option<f64> {
+    if !op.needs_exact_sum() {
+        return None;
+    }
+    let max_terms = op.max_window().saturating_add(1);
+    Some((MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms as f64)
+}
+
+fn prepare_periodic_batches(
+    table: &TableBatch,
+    key_col: usize,
+) -> Option<(Vec<RecordBatch>, usize)> {
+    let first = table.batches().iter().find(|b| b.num_rows() != 0)?;
+    let width = detect_period(first, key_col)?;
+    let chunk_rows = (CHUNK_ROWS / width).max(1) * width;
+    let batches = slice_batches(table, chunk_rows);
+    (!batches.is_empty()).then_some((batches, width))
+}
+
+fn validated_periodic_plan(
+    batches: &[RecordBatch],
+    plan: &RollingKernelPlan,
+    op_plan: PeriodicOpPlan,
+    width: usize,
+    workers: usize,
+) -> bool {
+    let Some(first_keys) = batches[0]
+        .column(plan.partition_columns[0])
+        .as_any()
+        .downcast_ref::<StringArray>()
+    else {
+        return false;
+    };
+    let pattern = KeyPattern::from_prefix(first_keys, width);
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let val_lanes = if total_rows < MIN_PARALLEL_ROWS || batches.len() < 2 {
+        1
+    } else {
+        workers.min(batches.len())
+    };
+    let spec = ValidationSpec {
+        plan,
+        op_plan,
+        pattern: &pattern,
+        width,
+        total_batches: batches.len(),
+        exact_max_abs: exact_sum_limit(op_plan.op),
+    };
+    validate_all_batches(batches, &spec, val_lanes)
+}
+
+fn execute_periodic_op(
+    batches: &[RecordBatch],
+    width: usize,
+    op_plan: PeriodicOpPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    workers: usize,
+) -> Result<Vec<RecordBatch>> {
+    if op_plan.op.needs_exact_sum() {
+        execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers)
+    } else {
+        execute_ewma_parallel(batches, width, op_plan, output_schema, node_id, workers)
+    }
+}
+
+/// Evaluates periodic canonical-order batch rolling queries directly over input
+/// `RecordBatch` slices without `concat_batches` or Arrow row encoding.
+pub(in crate::operator::rolling) fn build_periodic_batch_output(
+    table: &TableBatch,
+    plan: &RollingKernelPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    budget: StateBudget,
+) -> Result<Option<Vec<RecordBatch>>> {
+    if budget != StateBudget::default() {
+        return Ok(None);
+    }
+    let Some(op_plan) = match_periodic_op(plan) else {
+        return Ok(None);
+    };
+    let Some((batches, width)) = prepare_periodic_batches(table, plan.partition_columns[0]) else {
+        return Ok(None);
+    };
+    let workers = runtime_workers();
+    if !validated_periodic_plan(&batches, plan, op_plan, width, workers) {
+        return Ok(None);
+    }
+    execute_periodic_op(&batches, width, op_plan, output_schema, node_id, workers).map(Some)
+}
