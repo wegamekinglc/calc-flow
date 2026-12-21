@@ -271,6 +271,145 @@ async fn test_columnar_checkpoint_restores_partial_prefix_and_continues() {
     assert_eq!(restored.next_output_sequence, 3);
 }
 
+fn parallel_asof_fixture(
+    rows: usize,
+    period: usize,
+) -> (SchemaRef, StreamAsofJoinSpec, Batch, Batch) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("symbol", DataType::Utf8, false),
+        Field::new(
+            "event_time",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("sequence", DataType::Int64, false),
+        Field::new("price", DataType::Float64, false),
+    ]));
+    let side = |prefix: &str| {
+        AsofJoinSide::new(
+            vec!["symbol".into()],
+            "event_time".into(),
+            vec!["sequence".into()],
+            prefix.into(),
+        )
+        .unwrap()
+    };
+    let spec = StreamAsofJoinSpec::new(
+        side("left"),
+        side("right"),
+        Duration::from_micros(15),
+        AsofStateLimits::new((2 * rows) as u64, 128 << 20).unwrap(),
+    )
+    .unwrap();
+    let make_batch = |shift: i32| {
+        Batch::table(
+            vec![
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(StringArray::from_iter_values(
+                            (0..rows).map(|row| format!("sym_{:03}", row % period)),
+                        )),
+                        Arc::new(
+                            TimestampMicrosecondArray::from_iter_values((0..rows).map(|row| {
+                                i64::try_from(row / period).unwrap() * 20 + i64::from(shift)
+                            }))
+                            .with_timezone("UTC"),
+                        ),
+                        Arc::new(Int64Array::from_iter_values(
+                            0..i64::try_from(rows).unwrap(),
+                        )),
+                        Arc::new(datafusion::arrow::array::Float64Array::from_iter_values(
+                            (0..rows).map(|row| {
+                                f64::from(u32::try_from(row).unwrap()) * 1.25 + f64::from(shift)
+                            }),
+                        )),
+                    ],
+                )
+                .unwrap(),
+            ],
+            BatchMetadata::default(),
+        )
+        .unwrap()
+    };
+    let right = make_batch(10);
+    let left = make_batch(5);
+    (schema, spec, right, left)
+}
+
+async fn drain_asof_fixture(
+    operator: &mut StreamAsofJoinOperator,
+    right: Batch,
+    left: Batch,
+    context: &StreamOperatorContext<'_>,
+) -> RecordBatch {
+    let mut output = EdgeCollector::new(operator.output_ports().to_vec());
+    operator
+        .process_data("right", right, context, &mut output)
+        .await
+        .unwrap();
+    operator
+        .process_data("left", left, context, &mut output)
+        .await
+        .unwrap();
+    operator.on_end(context, &mut output).await.unwrap();
+    let batches = output
+        .drain("output")
+        .into_iter()
+        .flat_map(|msg| {
+            msg.as_data()
+                .unwrap()
+                .table_payload()
+                .unwrap()
+                .batches()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    concat_batches(&batches[0].schema(), &batches).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_non_aligned_asof_matches_serial_bit_exact() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+    use std::sync::atomic::AtomicU64;
+
+    const ROWS: usize = 40_960;
+    let (schema, spec, right, left) = parallel_asof_fixture(ROWS, 64);
+
+    let mut serial_op =
+        StreamAsofJoinOperator::new("asof-serial", schema.clone(), schema.clone(), spec.clone())
+            .unwrap();
+    let serial_job =
+        StreamJobContext::new(1, "asof", JsonMap::new(), None, CancellationToken::new());
+    let serial_ctx = StreamOperatorContext::new(&serial_job, "asof-serial", None);
+    let serial_full =
+        drain_asof_fixture(&mut serial_op, right.clone(), left.clone(), &serial_ctx).await;
+
+    let morsels = JobMorselOwner::new(2, 4, Arc::new(AtomicU64::new(0)));
+    let par_job = StreamJobContext::new(2, "asof", JsonMap::new(), None, CancellationToken::new())
+        .with_morsel_owner(morsels.clone());
+    let par_ctx = StreamOperatorContext::for_task(
+        &par_job,
+        "asof-par",
+        None,
+        IngressProgressSnapshot::default(),
+        EdgeBudget {
+            max_rows: ROWS,
+            max_bytes: 64 << 20,
+        },
+        Arc::new(LateMetrics),
+    );
+    let mut par_op = StreamAsofJoinOperator::new("asof-par", schema.clone(), schema, spec).unwrap();
+    let par_full = drain_asof_fixture(&mut par_op, right, left, &par_ctx).await;
+    let started_workers = morsels.started_workers();
+    morsels.close_and_drain().await.unwrap();
+    assert_eq!(par_full, serial_full);
+    assert!(
+        started_workers >= 2,
+        "non-aligned 40K ASOF with 4 workers should launch parallel morsels, got {started_workers}"
+    );
+}
+
 #[tokio::test]
 async fn test_columnar_multirecord_late_drop_restores_payload_only_history() {
     let (template, _) = fixture();

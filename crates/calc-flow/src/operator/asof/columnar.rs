@@ -3,10 +3,13 @@
 mod checkpoint;
 mod compact;
 mod materialize;
+mod parallel;
+mod positions;
 mod run;
 mod state;
 
 pub(super) use materialize::OutputPlan;
+pub(super) use parallel::select_prefix_parallel;
 use run::RowLocator;
 pub(super) use run::{logical_filtered_record_charge, logical_record_selection_charge};
 #[cfg(test)]

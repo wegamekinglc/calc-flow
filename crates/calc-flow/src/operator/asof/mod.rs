@@ -98,7 +98,8 @@ impl StreamAsofJoinOperator {
             }
             None => None,
         };
-        let validated = self.validate_admission_with_facts(ingress, batch, prepared)?;
+        let (validated, periodic_hint) =
+            self.validate_admission_with_facts(ingress, batch, prepared)?;
         let batches = batch.table_payload()?.batches();
         if batches.is_empty() {
             return Ok(());
@@ -112,7 +113,9 @@ impl StreamAsofJoinOperator {
         let next_accepted = checked(&self.name, accepted_rows, validated.accepted)?;
         let admitted = self
             .state
-            .admit(record, validated, &mut || context.check_cancelled());
+            .admit_with_hint(record, validated, periodic_hint, &mut || {
+                context.check_cancelled()
+            });
         if let Err(error) = admitted {
             if matches!(
                 error,

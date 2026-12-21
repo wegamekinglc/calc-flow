@@ -1143,7 +1143,10 @@ fn route_string_groups(keys: StringArray) -> (Vec<usize>, usize) {
     admit(&mut state, 0, &input).unwrap();
     let run = state.left_runs.values().next().unwrap();
     (
-        run.groups().iter().map(|group| group.index()).collect(),
+        run.groups()
+            .iter()
+            .map(crate::operator::keyed::GroupId::index)
+            .collect(),
         hash_calls(),
     )
 }

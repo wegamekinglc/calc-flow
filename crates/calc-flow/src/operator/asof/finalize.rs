@@ -1,6 +1,8 @@
 use super::{
     StreamAsofJoinOperator, StreamAsofJoinStatus, SweepStamp, checked,
-    columnar::{AlignedRuns, ColumnarState, OutputPlan, Progress, Selection},
+    columnar::{
+        AlignedRuns, ColumnarState, OutputPlan, Progress, Selection, select_prefix_parallel,
+    },
     reason,
 };
 use crate::operator::asof::kernel::KernelContext;
@@ -77,7 +79,7 @@ impl StreamAsofJoinOperator {
     ) -> Result<()> {
         loop {
             context.check_cancelled()?;
-            let Some(prepared) = self.prepare_output(frontier, ended, context)? else {
+            let Some(prepared) = self.prepare_output(frontier, ended, context).await? else {
                 break;
             };
             let rows = prepared.selection.len();
@@ -100,7 +102,7 @@ impl StreamAsofJoinOperator {
         self.finish_progress(frontier, ended)
     }
 
-    fn prepare_output(
+    async fn prepare_output(
         &self,
         frontier: Option<i64>,
         ended: bool,
@@ -111,7 +113,7 @@ impl StreamAsofJoinOperator {
                 .finalizable_len(frontier, ended, context.output_budget().max_rows);
         while count > 0 {
             context.check_cancelled()?;
-            match self.prepare_selected_output(count, context) {
+            match self.prepare_selected_output(count, context).await {
                 Ok(output) => return Ok(Some(output)),
                 Err(error) if count > 1 && retryable(&error) => count /= 2,
                 Err(error) => return Err(error),
@@ -120,7 +122,20 @@ impl StreamAsofJoinOperator {
         Ok(None)
     }
 
-    fn prepare_selected_output(
+    async fn select_or_align(
+        &self,
+        count: usize,
+        context: &dyn KernelContext,
+    ) -> Result<PreparedSelection> {
+        match self.state.complete_alignment(count) {
+            Some(runs) => Ok(PreparedSelection::Aligned(runs)),
+            None => Ok(PreparedSelection::Rows(
+                select_prefix_parallel(&self.state, count, context).await?,
+            )),
+        }
+    }
+
+    async fn prepare_selected_output(
         &self,
         count: usize,
         context: &dyn KernelContext,
@@ -134,16 +149,18 @@ impl StreamAsofJoinOperator {
             u64::try_from(self.state.selection_scratch_charge(count, columns))
                 .expect("ASOF selection charge fits u64"),
         )?;
-        let selection = self.state.complete_alignment(count).map_or_else(
-            || PreparedSelection::Rows(self.state.select_prefix(count)),
-            PreparedSelection::Aligned,
-        );
+        let selection = self.select_or_align(count, context).await?;
         let plan = selection.plan(&self.state, self.output_projection.as_deref())?;
         let workspace = self
             .reserve_workspace(u64::try_from(plan.charge).expect("ASOF output charge fits u64"))?;
         #[cfg(test)]
         MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
-        let record = plan.materialize(self.outputs[0].schema().expect("exact ASOF output"))?;
+        let record = plan
+            .materialize_async(
+                self.outputs[0].schema().expect("exact ASOF output"),
+                context,
+            )
+            .await?;
         let batch =
             self.prepare_output_batch(selection.len(), record, context.output_budget().max_bytes)?;
         Ok(PreparedOutput {

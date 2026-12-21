@@ -159,6 +159,17 @@ impl ColumnarState {
         columns: &(impl Iterator<Item = usize> + Clone),
         overhead: usize,
     ) -> Result<usize> {
+        if let Some(charge) =
+            self.single_run_indexed_charge(side, locators, validity, columns, overhead)?
+        {
+            return Ok(charge);
+        }
+        if columns
+            .clone()
+            .all(|col| !is_variable_width(self.schemas[side].field(col).data_type()))
+        {
+            return self.fixed_width_multi_run_charge(side, locators, validity, columns, overhead);
+        }
         selected_rows(locators, validity)
             .into_iter()
             .try_fold(overhead, |charge, (run, rows)| {
@@ -177,6 +188,73 @@ impl ColumnarState {
                     })
                     .try_fold(charge, add_charge)
             })
+    }
+
+    fn fixed_width_multi_run_charge(
+        &self,
+        side: usize,
+        locators: &[RowLocator],
+        validity: Option<&BooleanBuffer>,
+        columns: &(impl Iterator<Item = usize> + Clone),
+        overhead: usize,
+    ) -> Result<usize> {
+        selected_run_counts(locators, validity)
+            .into_iter()
+            .try_fold(overhead, |charge, (run, count)| {
+                let record = self
+                    .run(side, run)
+                    .payload_record()
+                    .expect("selected live ASOF payload");
+                columns
+                    .clone()
+                    .map(|column| {
+                        logical_array_indices_charge(
+                            record.column(column),
+                            count,
+                            std::iter::empty(),
+                        )
+                    })
+                    .try_fold(charge, add_charge)
+            })
+    }
+
+    fn single_run_indexed_charge(
+        &self,
+        side: usize,
+        locators: &[RowLocator],
+        validity: Option<&BooleanBuffer>,
+        columns: &(impl Iterator<Item = usize> + Clone),
+        overhead: usize,
+    ) -> Result<Option<usize>> {
+        let runs = self.runs(side);
+        if runs.len() != 1 {
+            return Ok(None);
+        }
+        let matched = validity.map_or(locators.len(), BooleanBuffer::count_set_bits);
+        if matched == 0 {
+            return Ok(Some(overhead));
+        }
+        let record = runs
+            .first_key_value()
+            .expect("single run")
+            .1
+            .payload_record()
+            .expect("selected live ASOF payload");
+        let charge = columns.clone().try_fold(overhead, |total, column| {
+            let array = record.column(column);
+            let bytes = if is_variable_width(array.data_type()) {
+                let rows = locators.iter().enumerate().filter_map(|(index, locator)| {
+                    validity
+                        .is_none_or(|bits| bits.value(index))
+                        .then_some(locator.row as usize)
+                });
+                logical_array_indices_charge(array, matched, rows)
+            } else {
+                logical_array_indices_charge(array, matched, std::iter::empty())
+            };
+            add_charge(total, bytes)
+        })?;
+        Ok(Some(charge))
     }
 
     fn column_overhead(
@@ -222,6 +300,35 @@ fn complete_record_charge(
         .try_fold(charge, add_charge)
 }
 
+fn selected_run_counts(
+    locators: &[RowLocator],
+    validity: Option<&BooleanBuffer>,
+) -> Vec<(u64, usize)> {
+    let mut counts: Vec<(u64, usize)> = Vec::new();
+    let mut last = None::<(u64, usize)>;
+    for (index, locator) in locators.iter().enumerate() {
+        if validity.is_some_and(|bits| !bits.value(index)) {
+            continue;
+        }
+        if let Some((run_id, pos)) = last
+            && run_id == locator.run
+        {
+            counts[pos].1 += 1;
+            continue;
+        }
+        let pos = if let Some(pos) = counts.iter().position(|&(run_id, _)| run_id == locator.run) {
+            counts[pos].1 += 1;
+            pos
+        } else {
+            let pos = counts.len();
+            counts.push((locator.run, 1));
+            pos
+        };
+        last = Some((locator.run, pos));
+    }
+    counts
+}
+
 fn selected_rows(
     locators: &[RowLocator],
     validity: Option<&BooleanBuffer>,
@@ -235,6 +342,16 @@ fn selected_rows(
         }
     }
     rows
+}
+
+fn is_variable_width(data_type: &datafusion::arrow::datatypes::DataType) -> bool {
+    matches!(
+        data_type,
+        datafusion::arrow::datatypes::DataType::Utf8
+            | datafusion::arrow::datatypes::DataType::LargeUtf8
+            | datafusion::arrow::datatypes::DataType::Binary
+            | datafusion::arrow::datatypes::DataType::LargeBinary
+    )
 }
 
 fn add_charge(total: usize, bytes: usize) -> Result<usize> {

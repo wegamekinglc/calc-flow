@@ -1,3 +1,4 @@
+use super::positions::LocatorSlice;
 use crate::Result;
 use crate::operator::asof::{
     AsofJoinSide,
@@ -8,10 +9,10 @@ use crate::operator::keyed::GroupId;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, BinaryArray, Int64Array, LargeBinaryArray, LargeBinaryBuilder,
-        LargeStringArray, StringArray, UInt64Array,
+        Array, ArrayRef, BinaryArray, BooleanArray, Int64Array, LargeBinaryArray,
+        LargeBinaryBuilder, LargeStringArray, StringArray, UInt64Array,
     },
-    buffer::{Buffer, OffsetBuffer, ScalarBuffer},
+    buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer},
     datatypes::{DataType, Field, Schema, SchemaRef},
     record_batch::RecordBatch,
     row::{RowConverter, Rows, SortField},
@@ -507,14 +508,9 @@ fn retained_payload_charge(record: &RecordBatch) -> usize {
         .saturating_add(256)
 }
 
-fn retained_identity_charge(
-    groups: &[GroupId],
-    times: &[i64],
-    sequences: &SequenceColumn,
-) -> usize {
+fn retained_identity_charge(group_rows: usize, times: &[i64], sequences: &SequenceColumn) -> usize {
     let rows = times.len();
-    groups
-        .len()
+    group_rows
         .saturating_mul(size_of::<GroupId>())
         .saturating_add(times.len().saturating_mul(size_of::<i64>()))
         .saturating_add(sequences.logical_charge())
@@ -526,13 +522,213 @@ fn retained_identity_charge(
         ))))
 }
 
+/// Compact per-run group storage avoiding O(N) buffers on periodic UTF-8 keys.
+#[derive(Clone)]
+pub(super) enum RunGroups {
+    Dense(Arc<[GroupId]>),
+    Periodic {
+        cycle: Arc<[GroupId]>,
+        rows: usize,
+        all_distinct: bool,
+    },
+}
+
+impl RunGroups {
+    pub(super) fn dense(groups: Vec<GroupId>) -> Self {
+        Self::Dense(Arc::from(groups))
+    }
+
+    pub(super) fn periodic(cycle: Vec<GroupId>, rows: usize) -> Self {
+        let mut sorted = cycle.iter().map(|group| group.index()).collect::<Vec<_>>();
+        sorted.sort_unstable();
+        let all_distinct = sorted.windows(2).all(|pair| pair[0] != pair[1]);
+        Self::Periodic {
+            cycle: Arc::from(cycle),
+            rows,
+            all_distinct,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Dense(groups) => groups.len(),
+            Self::Periodic { rows, .. } => *rows,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, row: usize) -> GroupId {
+        match self {
+            Self::Dense(groups) => groups[row],
+            Self::Periodic { cycle, .. } => cycle[row % cycle.len()],
+        }
+    }
+
+    #[inline]
+    pub(super) fn periodic_cycle(&self) -> Option<(&[GroupId], bool)> {
+        match self {
+            Self::Dense(_) => None,
+            Self::Periodic {
+                cycle,
+                all_distinct,
+                ..
+            } => Some((cycle.as_ref(), *all_distinct)),
+        }
+    }
+
+    pub(super) fn unique_candidates(&self) -> &[GroupId] {
+        match self {
+            Self::Dense(groups) => groups.as_ref(),
+            Self::Periodic { cycle, .. } => cycle.as_ref(),
+        }
+    }
+
+    pub(super) fn equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Periodic {
+                    cycle: left,
+                    rows: left_rows,
+                    ..
+                },
+                Self::Periodic {
+                    cycle: right,
+                    rows: right_rows,
+                    ..
+                },
+            ) => left_rows == right_rows && left.as_ref() == right.as_ref(),
+            (Self::Dense(left), Self::Dense(right)) => left.as_ref() == right.as_ref(),
+            _ => self.len() == other.len() && self.iter().eq(other.iter()),
+        }
+    }
+
+    pub(super) fn iter(&self) -> RunGroupsIter<'_> {
+        RunGroupsIter {
+            groups: self,
+            cursor: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RunGroupsIter<'a> {
+    groups: &'a RunGroups,
+    cursor: usize,
+}
+
+impl Iterator for RunGroupsIter<'_> {
+    type Item = GroupId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor >= self.groups.len() {
+            return None;
+        }
+        let item = self.groups.get(self.cursor);
+        self.cursor += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.groups.len() - self.cursor;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for RunGroupsIter<'_> {}
+
+/// Lazy liveness mask avoiding O(N) bool allocations on fresh runs.
+pub(super) enum LiveMask {
+    AllLive(usize),
+    AllDead(usize),
+    PerRow(Vec<bool>),
+}
+
+impl LiveMask {
+    fn all_live(rows: usize) -> Self {
+        Self::AllLive(rows)
+    }
+
+    fn from_vec(flags: Vec<bool>) -> (Self, usize) {
+        let live = flags.iter().filter(|flag| **flag).count();
+        let mask = if live == flags.len() {
+            Self::AllLive(flags.len())
+        } else if live == 0 {
+            Self::AllDead(flags.len())
+        } else {
+            Self::PerRow(flags)
+        };
+        (mask, live)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::AllLive(len) | Self::AllDead(len) => *len,
+            Self::PerRow(flags) => flags.len(),
+        }
+    }
+
+    fn is_live(&self, row: usize) -> bool {
+        match self {
+            Self::AllLive(_) => true,
+            Self::AllDead(_) => false,
+            Self::PerRow(flags) => flags[row],
+        }
+    }
+
+    fn drop_row(&mut self, row: usize) -> bool {
+        match self {
+            Self::AllDead(_) => false,
+            Self::AllLive(len) => {
+                let mut flags = vec![true; *len];
+                flags[row] = false;
+                *self = Self::PerRow(flags);
+                true
+            }
+            Self::PerRow(flags) => std::mem::take(&mut flags[row]),
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::AllDead(self.len());
+    }
+
+    pub(super) fn to_boolean_array(&self) -> ArrayRef {
+        match self {
+            Self::AllLive(len) => Arc::new(BooleanArray::new(BooleanBuffer::new_set(*len), None)),
+            Self::AllDead(len) => Arc::new(BooleanArray::new(BooleanBuffer::new_unset(*len), None)),
+            Self::PerRow(flags) => {
+                let bits = BooleanBuffer::collect_bool(flags.len(), |index| flags[index]);
+                Arc::new(BooleanArray::new(bits, None))
+            }
+        }
+    }
+
+    pub(super) fn live_locators(&self, run_id: u64) -> Vec<RowLocator> {
+        match self {
+            Self::AllLive(len) => Run::fresh_locators(run_id, *len).collect(),
+            Self::AllDead(_) => Vec::new(),
+            Self::PerRow(flags) => flags
+                .iter()
+                .enumerate()
+                .filter(|(_, live)| **live)
+                .map(|(row, _)| Run::locator(run_id, row))
+                .collect(),
+        }
+    }
+}
+
 pub(super) struct Run {
     pub(super) payload: Option<Arc<RecordBatch>>,
-    pub(super) groups: Vec<GroupId>,
+    pub(super) groups: RunGroups,
     pub(super) times: ScalarBuffer<i64>,
     pub(super) sequences: SequenceColumn,
-    payload_live: Vec<bool>,
-    identity_live: Vec<bool>,
+    max_time: i64,
+    periodic_times_follow_cycles: bool,
+    unique_key_times: bool,
+    payload_live: LiveMask,
+    identity_live: LiveMask,
     payload_rows: usize,
     identity_rows: usize,
     payload_charge: usize,
@@ -542,9 +738,10 @@ pub(super) struct Run {
 impl Run {
     pub(super) fn new(
         record: RecordBatch,
-        groups: Vec<GroupId>,
+        groups: RunGroups,
         declaration: &AsofJoinSide,
         sequences: SequenceColumn,
+        precomputed_times_follow_cycles: Option<bool>,
     ) -> Self {
         let payload_rows = record.num_rows();
         debug_assert_ne!(payload_rows, 0);
@@ -556,15 +753,32 @@ impl Run {
         } else {
             values.to_vec().into()
         };
+        let (periodic_times_follow_cycles, unique_key_times) = match groups.periodic_cycle() {
+            Some((cycle, all_distinct)) => {
+                let follows = precomputed_times_follow_cycles.unwrap_or_else(|| {
+                    crate::operator::periodic_utf8::times_follow_cycles(&times, cycle.len())
+                });
+                (follows, all_distinct && follows)
+            }
+            None => (false, false),
+        };
+        let max_time = if periodic_times_follow_cycles {
+            *times.last().expect("non-empty ASOF run")
+        } else {
+            times.iter().copied().max().expect("non-empty ASOF run")
+        };
         let payload_charge = retained_payload_charge(&record);
-        let identity_charge = retained_identity_charge(&groups, &times, &sequences);
+        let identity_charge = retained_identity_charge(groups.len(), &times, &sequences);
         Self {
             payload: Some(Arc::new(record)),
             groups,
             times,
             sequences,
-            payload_live: vec![true; payload_rows],
-            identity_live: vec![true; payload_rows],
+            max_time,
+            periodic_times_follow_cycles,
+            unique_key_times,
+            payload_live: LiveMask::all_live(payload_rows),
+            identity_live: LiveMask::all_live(payload_rows),
             payload_rows,
             identity_rows: payload_rows,
             payload_charge,
@@ -586,12 +800,19 @@ impl Run {
         (0..rows).map(move |row| Self::locator(run, row))
     }
 
+    #[inline]
     pub(super) fn time(&self, locator: RowLocator) -> i64 {
         self.times[locator.row as usize]
     }
 
+    #[inline]
     pub(super) fn group(&self, locator: RowLocator) -> GroupId {
-        self.groups[locator.row as usize]
+        self.groups.get(locator.row as usize)
+    }
+
+    pub(super) fn periodic_distinct_follows_cycles(&self) -> Option<&[GroupId]> {
+        self.unique_key_times
+            .then(|| self.groups.periodic_cycle().expect("periodic run").0)
     }
 
     pub(super) fn compare_sequence(
@@ -613,28 +834,52 @@ impl Run {
     ) -> Ordering {
         self.times[left]
             .cmp(&other.times[right])
-            .then_with(|| key_order(self.groups[left]).cmp(&key_order(other.groups[right])))
+            .then_with(|| key_order(self.groups.get(left)).cmp(&key_order(other.groups.get(right))))
             .then_with(|| self.sequences.compare(left, &other.sequences, right))
     }
 
     pub(super) fn strictly_ordered_left<K: Ord>(&self, key_order: impl Fn(GroupId) -> K) -> bool {
+        if self.periodic_times_follow_cycles
+            && let Some((cycle, _)) = self.groups.periodic_cycle()
+            && (1..cycle.len()).all(|index| key_order(cycle[index - 1]) < key_order(cycle[index]))
+        {
+            return true;
+        }
         (1..self.rows()).all(|row| {
             self.compare_left_rows(row - 1, self, row, &key_order)
                 .is_lt()
         })
     }
 
-    pub(super) fn has_unique_aligned_times(&self, right: &Self, pending: &[RowLocator]) -> bool {
-        if pending.len() != self.rows()
-            || self.times() != right.times()
-            || self.groups() != right.groups()
-        {
+    pub(super) fn has_unique_aligned_match(
+        &self,
+        right: &Self,
+        pending: LocatorSlice<'_>,
+        tolerance: u64,
+    ) -> bool {
+        if pending.len() != self.rows() || !self.groups.equals(&right.groups) {
             return false;
         }
-        // Pending covers the whole run in time/key/sequence order, so equal key-time pairs are adjacent.
-        !pending.windows(2).any(|pair| {
-            self.group(pair[0]) == self.group(pair[1]) && self.time(pair[0]) == self.time(pair[1])
-        })
+        if times_equal(self.times(), right.times()) {
+            return self.unique_key_times || !has_adjacent_key_time_tie(self, pending);
+        }
+        if self.unique_key_times && right.unique_key_times {
+            let period = self.groups.periodic_cycle().expect("periodic run").0.len();
+            return shifted_periodic_aligned(self.times(), right.times(), period, tolerance);
+        }
+        false
+    }
+
+    pub(super) fn max_time(&self) -> i64 {
+        self.max_time
+    }
+
+    pub(super) fn all_payloads_live(&self) -> bool {
+        self.payload_rows == self.rows()
+    }
+
+    pub(super) fn has_unique_key_times(&self) -> bool {
+        self.unique_key_times
     }
 
     pub(super) fn same_identity(&self, left: RowLocator, right: RowLocator) -> bool {
@@ -644,11 +889,11 @@ impl Run {
     }
 
     pub(super) fn has_payload(&self, locator: RowLocator) -> bool {
-        self.payload_live[locator.row as usize]
+        self.payload_live.is_live(locator.row as usize)
     }
 
     pub(super) fn has_identity(&self, locator: RowLocator) -> bool {
-        self.identity_live[locator.row as usize]
+        self.identity_live.is_live(locator.row as usize)
     }
 
     pub(super) fn is_live(&self) -> bool {
@@ -677,7 +922,7 @@ impl Run {
         let actual_payload_charge = payload
             .as_ref()
             .map_or(0, |record| retained_payload_charge(record));
-        let actual_identity_charge = retained_identity_charge(&groups, &times, &sequences);
+        let actual_identity_charge = retained_identity_charge(groups.len(), &times, &sequences);
         if charges != (actual_payload_charge, actual_identity_charge) {
             return Err(crate::CalcFlowError::CheckpointMismatch {
                 message: format!(
@@ -685,13 +930,17 @@ impl Run {
                 ),
             });
         }
-        let payload_rows = payload_live.iter().filter(|live| **live).count();
-        let identity_rows = identity_live.iter().filter(|live| **live).count();
+        let (payload_live, payload_rows) = LiveMask::from_vec(payload_live);
+        let (identity_live, identity_rows) = LiveMask::from_vec(identity_live);
+        let max_time = times.iter().copied().max().unwrap_or(i64::MIN);
         Ok(Self {
             payload,
-            groups,
+            groups: RunGroups::dense(groups),
             times: times.into(),
             sequences,
+            max_time,
+            periodic_times_follow_cycles: false,
+            unique_key_times: false,
             payload_live,
             identity_live,
             payload_rows,
@@ -709,15 +958,23 @@ impl Run {
         self.payload.as_deref()
     }
 
-    pub(super) fn payload_liveness(&self) -> &[bool] {
-        &self.payload_live
+    pub(super) fn payload_liveness_array(&self) -> ArrayRef {
+        self.payload_live.to_boolean_array()
     }
 
-    pub(super) fn identity_liveness(&self) -> &[bool] {
-        &self.identity_live
+    pub(super) fn identity_liveness_array(&self) -> ArrayRef {
+        self.identity_live.to_boolean_array()
     }
 
-    pub(super) fn groups(&self) -> &[GroupId] {
+    pub(super) fn live_payload_locators(&self, run_id: u64) -> Vec<RowLocator> {
+        self.payload_live.live_locators(run_id)
+    }
+
+    pub(super) fn live_identity_locators(&self, run_id: u64) -> Vec<RowLocator> {
+        self.identity_live.live_locators(run_id)
+    }
+
+    pub(super) fn groups(&self) -> &RunGroups {
         &self.groups
     }
 
@@ -734,12 +991,12 @@ impl Run {
     }
 
     pub(super) fn drop_payload(&mut self, locator: RowLocator) -> bool {
-        let row = locator.row as usize;
-        if !std::mem::take(&mut self.payload_live[row]) {
+        if !self.payload_live.drop_row(locator.row as usize) {
             return false;
         }
         self.payload_rows -= 1;
         if self.payload_rows == 0 {
+            self.payload_live.clear();
             // An identity-only run must fit its reservation during subsequent checkpoint capture.
             if self.identity_rows != 0 {
                 self.sequences.detach_from_payload();
@@ -755,17 +1012,45 @@ impl Run {
 
     pub(super) fn clear_identities(&mut self) {
         if self.identity_rows != 0 {
-            self.identity_live.fill(false);
+            self.identity_live.clear();
             self.identity_rows = 0;
         }
     }
 
     pub(super) fn drop_identity(&mut self, locator: RowLocator) -> bool {
-        let row = locator.row as usize;
-        if !std::mem::take(&mut self.identity_live[row]) {
+        if !self.identity_live.drop_row(locator.row as usize) {
             return false;
         }
         self.identity_rows -= 1;
+        if self.identity_rows == 0 {
+            self.identity_live.clear();
+        }
         true
     }
+}
+
+fn times_equal(left: &[i64], right: &[i64]) -> bool {
+    (std::ptr::eq(left.as_ptr(), right.as_ptr()) && left.len() == right.len()) || left == right
+}
+
+fn has_adjacent_key_time_tie(run: &Run, pending: LocatorSlice<'_>) -> bool {
+    // Pending covers the whole run in time/key/sequence order, so equal key-time pairs are adjacent.
+    (1..pending.len()).any(|index| {
+        let left_loc = pending.index(index - 1);
+        let right_loc = pending.index(index);
+        run.group(left_loc) == run.group(right_loc) && run.time(left_loc) == run.time(right_loc)
+    })
+}
+
+fn shifted_periodic_aligned(left: &[i64], right: &[i64], period: usize, tolerance: u64) -> bool {
+    let tol = i128::from(tolerance);
+    let bounded = left
+        .iter()
+        .zip(right)
+        .all(|(&lt, &rt)| rt <= lt && i128::from(lt) - i128::from(rt) <= tol);
+    bounded
+        && left[..left.len().saturating_sub(period)]
+            .iter()
+            .zip(&right[period..])
+            .all(|(&lt, &next_rt)| next_rt > lt)
 }

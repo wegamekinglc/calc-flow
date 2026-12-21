@@ -2,10 +2,10 @@ use super::{
     AsofJoinSide, AsofLatePolicy, StreamAsofJoinOperator, StreamAsofJoinSideStatus,
     StreamAsofJoinSpec, columnar, reason,
 };
-use crate::operator::keyed::{KeySchema, MORSEL_ROWS, hash_rows};
+use crate::operator::keyed::{KeySchema, MORSEL_ROWS, VARIABLE_STEP_BYTES, hash_rows};
 use crate::{Batch, Result, StreamingFailureReason};
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BooleanArray, TimestampMicrosecondArray},
+    array::{Array, ArrayRef, BooleanArray, StringArray, TimestampMicrosecondArray},
     compute::interleave_record_batch,
     datatypes::Field,
     record_batch::RecordBatch,
@@ -59,15 +59,28 @@ impl AcceptedRows {
     }
 }
 
+const PREPARE_CHUNK_ROWS: usize = 65_536;
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::operator::asof) struct PeriodicHint {
+    pub(in crate::operator::asof) period: usize,
+    pub(in crate::operator::asof) times_follow_cycles: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct IngressFacts {
     watermark: Option<crate::EventTime>,
     late: u64,
+    periodic: Option<PeriodicHint>,
 }
 
 impl IngressFacts {
     pub(in crate::operator) fn watermark(&self) -> Option<i64> {
         self.watermark.map(crate::EventTime::as_micros)
+    }
+
+    pub(in crate::operator::asof) fn periodic(&self) -> Option<PeriodicHint> {
+        self.periodic
     }
 }
 
@@ -76,6 +89,81 @@ pub(crate) struct IngressPlan {
     ingress: String,
     port: crate::Port,
     side: AsofJoinSide,
+}
+
+pub(in crate::operator::asof) fn periodic_utf8_within_step_budget(
+    strings: &StringArray,
+    period: usize,
+) -> bool {
+    let offsets = strings.value_offsets();
+    let cycle_bytes = usize::try_from(offsets[period] - offsets[0]).unwrap_or(usize::MAX);
+    cycle_bytes.saturating_mul(MORSEL_ROWS.div_ceil(period)) <= VARIABLE_STEP_BYTES
+}
+
+fn detect_periodic_hint(record: &RecordBatch, side: &AsofJoinSide) -> Option<PeriodicHint> {
+    let [key_name] = side.keys() else {
+        return None;
+    };
+    let index = record.schema().index_of(key_name).ok()?;
+    let strings = record
+        .column(index)
+        .as_any()
+        .downcast_ref::<StringArray>()?;
+    let period = crate::operator::periodic_utf8::repeated_utf8_period(strings)?;
+    if !periodic_utf8_within_step_budget(strings, period) {
+        return None;
+    }
+    let times_follow_cycles =
+        crate::operator::periodic_utf8::times_follow_cycles(times(record, side).values(), period);
+    Some(PeriodicHint {
+        period,
+        times_follow_cycles,
+    })
+}
+
+async fn count_late_rows(
+    batches: &[RecordBatch],
+    side: &AsofJoinSide,
+    watermark: crate::EventTime,
+) -> u64 {
+    let cutoff = watermark.as_micros();
+    let mut late = 0u64;
+    let mut chunk_index = 0usize;
+    for record in batches {
+        for values in times(record, side).values().chunks(PREPARE_CHUNK_ROWS) {
+            if chunk_index > 0 {
+                tokio::task::yield_now().await;
+            }
+            late += values
+                .iter()
+                .map(|&time| u64::from(time < cutoff))
+                .sum::<u64>();
+            chunk_index += 1;
+        }
+    }
+    late
+}
+
+async fn count_optional_late(
+    batches: &[RecordBatch],
+    side: &AsofJoinSide,
+    watermark: Option<crate::EventTime>,
+) -> u64 {
+    match watermark {
+        Some(watermark) => count_late_rows(batches, side, watermark).await,
+        None => 0,
+    }
+}
+
+fn single_batch_periodic_hint(
+    batches: &[RecordBatch],
+    side: &AsofJoinSide,
+    late: u64,
+) -> Option<PeriodicHint> {
+    if late != 0 || batches.len() != 1 {
+        return None;
+    }
+    detect_periodic_hint(&batches[0], side)
 }
 
 impl IngressPlan {
@@ -87,19 +175,13 @@ impl IngressPlan {
         self.port.validate(batch, &self.ingress)?;
         let batches = batch.table_payload()?.batches();
         validate_nulls(batches, &self.side, &self.node, &self.ingress)?;
-        let mut late = 0;
-        for record in batches {
-            for values in times(record, &self.side).values().chunks(4096) {
-                if let Some(watermark) = watermark {
-                    late += values
-                        .iter()
-                        .filter(|time| **time < watermark.as_micros())
-                        .count() as u64;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-        Ok(IngressFacts { watermark, late })
+        let late = count_optional_late(batches, &self.side, watermark).await;
+        let periodic = single_batch_periodic_hint(batches, &self.side, late);
+        Ok(IngressFacts {
+            watermark,
+            late,
+            periodic,
+        })
     }
 }
 
@@ -124,15 +206,18 @@ impl StreamAsofJoinOperator {
         ingress: &str,
         batch: &Batch,
         prepared: Option<Result<IngressFacts>>,
-    ) -> Result<ValidatedInput> {
+    ) -> Result<(ValidatedInput, Option<PeriodicHint>)> {
         let input = self.admission_input(ingress, batch)?;
         let batches = batch.table_payload()?.batches();
-        let late = self.admission_late_count(batches, input, ingress, prepared)?;
+        let (late, periodic) = self.admission_late_count(batches, input, ingress, prepared)?;
         self.validate_late_count(late, input)?;
         let accepted = u64::try_from(batch.num_rows())
             .expect("Arrow row count fits the ASOF counter domain")
             - late;
-        Ok(ValidatedInput { accepted, ..input })
+        let hint = (late == 0 && batches.len() == 1)
+            .then_some(periodic)
+            .flatten();
+        Ok((ValidatedInput { accepted, ..input }, hint))
     }
 
     fn admission_input(&mut self, ingress: &str, batch: &Batch) -> Result<ValidatedInput> {
@@ -165,15 +250,14 @@ impl StreamAsofJoinOperator {
         input: ValidatedInput,
         ingress: &str,
         prepared: Option<Result<IngressFacts>>,
-    ) -> Result<u64> {
-        if let Some(facts) = prepared
-            .transpose()?
-            .filter(|facts| facts.watermark() == input.watermark)
-        {
-            return Ok(facts.late);
+    ) -> Result<(u64, Option<PeriodicHint>)> {
+        let facts = prepared.transpose()?;
+        let periodic = facts.and_then(|facts| facts.periodic());
+        if let Some(facts) = facts.filter(|facts| facts.watermark() == input.watermark) {
+            return Ok((facts.late, periodic));
         }
         validate_nulls(batches, input.side(&self.spec), &self.name, ingress)?;
-        Ok(batches
+        let late = batches
             .iter()
             .map(|batch| {
                 times(batch, input.side(&self.spec))
@@ -182,7 +266,8 @@ impl StreamAsofJoinOperator {
                     .filter(|time| input.is_late(**time))
                     .count() as u64
             })
-            .sum())
+            .sum();
+        Ok((late, periodic))
     }
 
     fn validate_late_count(&mut self, late: u64, input: ValidatedInput) -> Result<()> {

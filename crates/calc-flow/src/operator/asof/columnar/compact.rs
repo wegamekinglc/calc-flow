@@ -23,33 +23,85 @@ pub(super) fn compact_accepted(
     let full = selected_rows == record.num_rows()
         && u32::try_from(selected_rows.saturating_sub(1)).is_ok()
         && record.columns().iter().all(can_copy_full_column);
+    if full && record.columns().iter().all(is_exact_compact_column) {
+        return Ok(record.clone());
+    }
     let columns = if full {
         record
             .columns()
             .iter()
-            .map(|column| copy_full_column(column.as_ref()))
+            .map(copy_full_column)
             .collect::<Result<_>>()?
     } else {
-        let rows = (0..record.num_rows())
-            .filter(|&row| accepted.mask.as_ref().is_none_or(|mask| mask[row]))
-            .map(|row| {
-                u32::try_from(row).map_err(|_| {
-                    arrow_error(&ArrowError::InvalidArgumentError(
-                        "ASOF accepted row exceeds UInt32".into(),
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let indices = UInt32Array::from(rows);
-        record
-            .columns()
-            .iter()
-            .map(|column| {
-                take(column.as_ref(), &indices, None).map_err(|error| arrow_error(&error))
-            })
-            .collect::<Result<_>>()?
+        copy_selected_rows(record, accepted)?
     };
     RecordBatch::try_new(record.schema(), columns).map_err(|error| arrow_error(&error))
+}
+
+fn copy_selected_rows(record: &RecordBatch, accepted: &AcceptedRows) -> Result<Vec<ArrayRef>> {
+    let rows = (0..record.num_rows())
+        .filter(|&row| accepted.mask.as_ref().is_none_or(|mask| mask[row]))
+        .map(|row| {
+            u32::try_from(row).map_err(|_| {
+                arrow_error(&ArrowError::InvalidArgumentError(
+                    "ASOF accepted row exceeds UInt32".into(),
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let indices = UInt32Array::from(rows);
+    record
+        .columns()
+        .iter()
+        .map(|column| take(column.as_ref(), &indices, None).map_err(|error| arrow_error(&error)))
+        .collect()
+}
+
+const COMPACT_VALUE_PADDING_BYTES: usize = 64;
+
+fn exact_buffer_is_compact(buffer: &Buffer, logical_bytes: usize) -> bool {
+    buffer.len() == logical_bytes && buffer.capacity() == logical_bytes
+}
+
+fn value_buffer_is_compact(buffer: &Buffer, logical_bytes: usize) -> bool {
+    let max_capacity = logical_bytes
+        .saturating_mul(2)
+        .saturating_add(COMPACT_VALUE_PADDING_BYTES);
+    buffer.len() == logical_bytes && buffer.capacity() <= max_capacity
+}
+
+fn byte_column_is_compact<T: ByteArrayType>(array: &GenericByteArray<T>) -> bool {
+    let offsets = array.value_offsets();
+    if offsets[0].as_usize() != 0 {
+        return false;
+    }
+    let data = array.to_data();
+    let logical_offsets = (array.len() + 1) * size_of::<T::Offset>();
+    let logical_bytes = offsets[array.len()].as_usize();
+    value_buffer_is_compact(&data.buffers()[0], logical_offsets)
+        && value_buffer_is_compact(&data.buffers()[1], logical_bytes)
+}
+
+fn is_exact_compact_bytes(column: &ArrayRef) -> bool {
+    match column.data_type() {
+        DataType::Utf8 => byte_column_is_compact(column.as_string::<i32>()),
+        DataType::LargeUtf8 => byte_column_is_compact(column.as_string::<i64>()),
+        DataType::Binary => byte_column_is_compact(column.as_binary::<i32>()),
+        DataType::LargeBinary => byte_column_is_compact(column.as_binary::<i64>()),
+        _ => false,
+    }
+}
+
+fn is_exact_compact_column(column: &ArrayRef) -> bool {
+    if column.null_count() != 0 || column.offset() != 0 {
+        return false;
+    }
+    if let Some(width) = column.data_type().primitive_width() {
+        let data = column.to_data();
+        return data.buffers().len() == 1
+            && exact_buffer_is_compact(&data.buffers()[0], column.len().saturating_mul(width));
+    }
+    is_exact_compact_bytes(column)
 }
 
 fn can_copy_full_column(column: &ArrayRef) -> bool {
@@ -61,7 +113,11 @@ fn can_copy_full_column(column: &ArrayRef) -> bool {
             ))
 }
 
-fn copy_full_column(column: &dyn Array) -> Result<ArrayRef> {
+fn copy_full_column(column: &ArrayRef) -> Result<ArrayRef> {
+    if is_exact_compact_column(column) {
+        return Ok(Arc::clone(column));
+    }
+    let column = column.as_ref();
     downcast_primitive_array!(
         column => Ok(copy_primitive(column)),
         DataType::Utf8 => copy_bytes(column.as_string::<i32>()),
