@@ -676,6 +676,49 @@ impl NumericLane {
             && spec.right_min <= right_max
     }
 
+    fn run_dual_mean_dense_lane(
+        &mut self,
+        spec: DualMeanSpec,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let windows = [self.windows[0], self.windows[1]];
+        let total_ticks = self.values.len() / self.width;
+        if !self.warmup_dual_mean_diff(windows, spec, out, on_null, rows_done, check)? {
+            return self.finish_dual_mean_diff_ring(
+                self.max_window,
+                spec,
+                out,
+                on_null,
+                rows_done,
+                check,
+            );
+        }
+        let slice = DenseSlice {
+            data: self.values.values(),
+            width: self.width,
+            start: self.start,
+            first_tick: self.max_window,
+            end_tick: total_ticks,
+        };
+        let stopped =
+            run_dual_mean_diff_dense(&mut self.pages, slice, spec, windows, out, rows_done, check)?;
+        self.install_lane_rings(stopped.unwrap_or(total_ticks));
+        if let Some(resume_tick) = stopped {
+            return self.finish_dual_mean_diff_ring(
+                resume_tick,
+                spec,
+                out,
+                on_null,
+                rows_done,
+                check,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn evaluate_dual_mean_difference(
         &mut self,
         spec: DualMeanSpec,
@@ -698,44 +741,7 @@ impl NumericLane {
         if !self.can_dense_dual_mean(windows, total_ticks, spec) {
             return self.finish_dual_mean_diff_ring(1, spec, out, on_null, &mut rows_done, check);
         }
-        if !self.warmup_dual_mean_diff(windows, spec, out, on_null, &mut rows_done, check)? {
-            return self.finish_dual_mean_diff_ring(
-                self.max_window,
-                spec,
-                out,
-                on_null,
-                &mut rows_done,
-                check,
-            );
-        }
-        let slice = DenseSlice {
-            data: self.values.values(),
-            width: self.width,
-            start: self.start,
-            first_tick: self.max_window,
-            end_tick: total_ticks,
-        };
-        let stopped = run_dual_mean_diff_dense(
-            &mut self.pages,
-            slice,
-            spec,
-            windows,
-            out,
-            &mut rows_done,
-            check,
-        )?;
-        self.install_lane_rings(stopped.unwrap_or(total_ticks));
-        if let Some(resume_tick) = stopped {
-            return self.finish_dual_mean_diff_ring(
-                resume_tick,
-                spec,
-                out,
-                on_null,
-                &mut rows_done,
-                check,
-            );
-        }
-        Ok(())
+        self.run_dual_mean_dense_lane(spec, out, on_null, &mut rows_done, check)
     }
 
     fn finish_single_window_ring(
@@ -837,6 +843,27 @@ impl NumericLane {
         self.values.null_count() == 0 && total_ticks / 2 >= self.max_window
     }
 
+    fn run_single_window_dense_lane(
+        &mut self,
+        total_ticks: usize,
+        rows_done: &mut usize,
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+        emit: &mut impl FnMut(&NumericAccumulator),
+    ) -> Result<()> {
+        let tick0_finite = self.tick0_is_finite();
+        let warmup_finite =
+            self.finish_single_window_ring(1, self.max_window, rows_done, check, emit)?;
+        let resume = if tick0_finite && warmup_finite {
+            self.run_single_window_dense(total_ticks, rows_done, check, emit)?
+        } else {
+            Some(self.max_window)
+        };
+        if let Some(start_tick) = resume {
+            self.finish_single_window_ring(start_tick, total_ticks, rows_done, check, emit)?;
+        }
+        Ok(())
+    }
+
     // The first tick has already detached each private ring page. One
     // accumulator per page can use the same scalar transition as serial Rows.
     pub(crate) fn evaluate_single_window(
@@ -855,29 +882,7 @@ impl NumericLane {
             self.finish_single_window_ring(1, total_ticks, &mut rows_done, &mut check, &mut emit)?;
             return Ok(());
         }
-        let tick0_finite = self.tick0_is_finite();
-        let warmup_finite = self.finish_single_window_ring(
-            1,
-            self.max_window,
-            &mut rows_done,
-            &mut check,
-            &mut emit,
-        )?;
-        let resume = if tick0_finite && warmup_finite {
-            self.run_single_window_dense(total_ticks, &mut rows_done, &mut check, &mut emit)?
-        } else {
-            Some(self.max_window)
-        };
-        if let Some(start_tick) = resume {
-            self.finish_single_window_ring(
-                start_tick,
-                total_ticks,
-                &mut rows_done,
-                &mut check,
-                &mut emit,
-            )?;
-        }
-        Ok(())
+        self.run_single_window_dense_lane(total_ticks, &mut rows_done, &mut check, &mut emit)
     }
 
     pub(crate) fn evaluate(
