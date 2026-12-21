@@ -29,7 +29,9 @@ impl Plan {
         output: &Sender,
     ) -> Result<()> {
         match (self, output) {
-            (Self::Join(plan), Sender::Join(output)) => plan.prepare(batch, output).await,
+            (Self::Join(plan), Sender::JoinStream(output)) => {
+                plan.prepare_stream(batch, output).await
+            }
             (Self::Asof(plan), Sender::Asof(output)) => {
                 let facts = plan.prepare(batch, watermark).await?;
                 let _ = output.send(Ok(facts)).await;
@@ -43,7 +45,7 @@ impl Plan {
 
     fn channel(&self) -> (Sender, Preparation) {
         match self {
-            Self::Join(_) => Preparation::join_channel(),
+            Self::Join(_) => Preparation::join_stream_channel(),
             Self::Asof(_) => Preparation::asof_channel(),
         }
     }

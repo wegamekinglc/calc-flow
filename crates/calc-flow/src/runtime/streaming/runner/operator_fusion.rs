@@ -107,36 +107,39 @@ fn eligible_link(
         && eligible_pair(first, second)
 }
 
-pub(super) fn eligible_pair(first: &RuntimeStreamNode, second: &RuntimeStreamNode) -> bool {
-    let CompiledStreamOperator::Expression(expression) = &second.operator else {
-        return false;
-    };
-    let head_schema = match &first.operator {
+fn expression_projection_schema(
+    first: &RuntimeStreamNode,
+    operator: &crate::ExpressionOperator,
+) -> Option<datafusion::arrow::datatypes::SchemaRef> {
+    let input = first.input_ports.get("input")?.schema()?;
+    let output = first.output_ports.get("output")?.schema()?;
+    operator
+        .is_exact_column_projection(input, Some(output))
+        .then(|| output.clone())
+}
+
+fn fused_head_schema(first: &RuntimeStreamNode) -> Option<datafusion::arrow::datatypes::SchemaRef> {
+    match &first.operator {
         CompiledStreamOperator::Rolling(operator) => operator.output_ports()[0].schema().cloned(),
         CompiledStreamOperator::StreamAsofJoin(operator) => {
             operator.output_ports()[0].schema().cloned()
         }
-        CompiledStreamOperator::Expression(operator) => {
-            let Some(input) = first
-                .input_ports
-                .get("input")
-                .and_then(|port| port.schema())
-            else {
-                return false;
-            };
-            let Some(output) = first
-                .output_ports
-                .get("output")
-                .and_then(|port| port.schema())
-            else {
-                return false;
-            };
-            if !operator.is_exact_column_projection(input, Some(output)) {
-                return false;
-            }
-            Some(output.clone())
+        CompiledStreamOperator::StreamJoin(operator) => {
+            operator.output_ports()[0].schema().cloned()
         }
-        _ => return false,
+        CompiledStreamOperator::Expression(operator) => {
+            expression_projection_schema(first, operator)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn eligible_pair(first: &RuntimeStreamNode, second: &RuntimeStreamNode) -> bool {
+    let CompiledStreamOperator::Expression(expression) = &second.operator else {
+        return false;
+    };
+    let Some(head_schema) = fused_head_schema(first) else {
+        return false;
     };
     if !directly_connected(first, second) {
         return false;
@@ -151,7 +154,7 @@ pub(super) fn eligible_pair(first: &RuntimeStreamNode, second: &RuntimeStreamNod
     let Some(output) = second.output_ports.get("output") else {
         return false;
     };
-    head_schema.as_ref() == Some(input)
+    head_schema == *input
         && second
             .input_ports
             .get("input")
@@ -160,12 +163,19 @@ pub(super) fn eligible_pair(first: &RuntimeStreamNode, second: &RuntimeStreamNod
         && expression.is_exact_column_projection(input, output.schema())
 }
 
-fn directly_connected(first: &RuntimeStreamNode, second: &RuntimeStreamNode) -> bool {
-    let head_inputs = if matches!(first.operator, CompiledStreamOperator::StreamAsofJoin(_)) {
+fn expected_head_inputs(operator: &CompiledStreamOperator) -> usize {
+    if matches!(
+        operator,
+        CompiledStreamOperator::StreamAsofJoin(_) | CompiledStreamOperator::StreamJoin(_)
+    ) {
         2
     } else {
         1
-    };
+    }
+}
+
+fn directly_connected(first: &RuntimeStreamNode, second: &RuntimeStreamNode) -> bool {
+    let head_inputs = expected_head_inputs(&first.operator);
     if first.input_ports.len() != head_inputs
         || first.ingress_edges.len() != head_inputs
         || first.output_ports.len() != 1
@@ -324,6 +334,63 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["rolling", "project"]
         );
+        assert!(eligible_pair(&parts.nodes[0], &parts.nodes[1]));
+    }
+
+    #[test]
+    fn exact_stream_join_projection_pair_is_eligible() {
+        use crate::{JoinStateLimits, JoinTimeBounds, StreamJoinOperator, StreamJoinSpec};
+        let left_schema = input_schema();
+        let right_schema = input_schema();
+        let spec = StreamJoinSpec::inner(
+            ["symbol"],
+            ["symbol"],
+            "ts",
+            "ts",
+            JoinTimeBounds::from_micros(0, 0).unwrap(),
+            JoinStateLimits::new(128, 1 << 20, 128).unwrap(),
+        )
+        .unwrap();
+        let join = StreamJoinOperator::new("join", left_schema, right_schema, spec).unwrap();
+        let join_out = join.output_ports()[0].schema().unwrap().clone();
+        let out_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                join_out.field_with_name("left__sequence").unwrap().clone(),
+                join_out.field_with_name("right__price").unwrap().clone(),
+            ],
+            join_out.metadata().clone(),
+        ));
+        let project = ExpressionOperator::new(
+            "project",
+            "",
+            vec!["left__sequence".into(), "right__price".into()],
+            None,
+            vec![],
+        )
+        .unwrap()
+        .with_ports(
+            Port::with_schema_ref("input", BatchKind::Table, true, Some(join_out)).unwrap(),
+            Port::with_schema_ref("output", BatchKind::Table, false, Some(out_schema)).unwrap(),
+        )
+        .unwrap();
+        let parts = PipelineBuilder::new("join-fusion")
+            .unwrap()
+            .add_node("join", join)
+            .unwrap()
+            .add_node("project", Box::new(project))
+            .unwrap()
+            .connect(Edge::new(
+                PortEndpoint::new("join", "output").unwrap(),
+                PortEndpoint::new("project", "input").unwrap(),
+            ))
+            .unwrap()
+            .compile_stream(
+                &UdfRegistry::new().snapshot(),
+                &StreamRequirements::default(),
+            )
+            .unwrap()
+            .into_runtime_parts(EdgeBudget::default())
+            .unwrap();
         assert!(eligible_pair(&parts.nodes[0], &parts.nodes[1]));
     }
 

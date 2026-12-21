@@ -1397,7 +1397,64 @@ pub(super) struct RunState {
     dirty: DirtyLineage,
 }
 
+pub(super) struct DenseDimensionRun<'a> {
+    pub(super) id: RunId,
+    pub(super) payload: &'a RecordBatch,
+    pub(super) min_covered: i64,
+    pub(super) max_covered: i64,
+}
+
+fn is_dense_dimension_live_run(live: &LiveRun) -> bool {
+    let run = &live.run;
+    live.head == 0
+        && (1..=4096).contains(&run.len())
+        && run
+            .groups
+            .iter()
+            .enumerate()
+            .all(|(row, group)| group.index() == row)
+}
+
 impl RunState {
+    pub(super) fn dense_dimension_right_run(&self) -> Option<DenseDimensionRun<'_>> {
+        let right = &self.sides[JoinSide::Right.index()];
+        if right.runs.len() != 1 {
+            return None;
+        }
+        let (&id, live) = right.runs.first_key_value()?;
+        if !is_dense_dimension_live_run(live) {
+            return None;
+        }
+        let run = &live.run;
+        let (&first, &last) = (run.order.first()?, run.order.last()?);
+        let earliest = EventTime::from_micros(run.times[first]);
+        let latest = EventTime::from_micros(run.times[last]);
+        let start = super::native_lookup::time_range(self.bounds, false, latest).0;
+        let end = super::native_lookup::time_range(self.bounds, false, earliest).1;
+        Some(DenseDimensionRun {
+            id,
+            payload: &run.payload,
+            min_covered: start.as_micros(),
+            max_covered: end.as_micros(),
+        })
+    }
+
+    pub(super) fn advance_transient_left(
+        &mut self,
+        rows: usize,
+        emitted_batches: usize,
+    ) -> Result<()> {
+        let rows_u64 = u64::try_from(rows).map_err(|_| run_error("left row count overflowed"))?;
+        let next_row_id = self.sides[JoinSide::Left.index()]
+            .next_row_id
+            .checked_add(rows_u64)
+            .ok_or_else(|| run_error("left row-ID frontier overflowed"))?;
+        let next_output = next_output_sequence(self.next_output, emitted_batches)?;
+        self.sides[JoinSide::Left.index()].next_row_id = next_row_id;
+        self.next_output = next_output;
+        Ok(())
+    }
+
     pub(super) fn new(
         name: impl Into<String>,
         limits: JoinStateLimits,
@@ -2552,7 +2609,7 @@ fn merge(left: &[LocatorEntry], right: &[LocatorEntry]) -> Vec<LocatorEntry> {
     merged
 }
 
-fn fixed_output_row_bytes(schema: &SchemaRef, allow_nullable: bool) -> Option<usize> {
+pub(super) fn fixed_output_row_bytes(schema: &SchemaRef, allow_nullable: bool) -> Option<usize> {
     schema.fields().iter().try_fold(0usize, |total, field| {
         if (field.is_nullable() && !allow_nullable)
             || crate::operator::row_cost::terminal_offset_width(field.data_type()) != 0

@@ -30,6 +30,7 @@ pub(super) struct RunCore {
     keys: KeyStore,
     pages: NativePageCache,
     key_page: Option<(usize, NativePage)>,
+    dimension_cache: Option<Arc<super::dimension_parallel::DimensionLookup>>,
     #[cfg(test)]
     key_reuses: usize,
     #[cfg(test)]
@@ -64,6 +65,7 @@ impl RunCore {
             keys,
             pages: NativePageCache::new(operator.spec.join_type == super::StreamJoinType::Inner),
             key_page: None,
+            dimension_cache: None,
             #[cfg(test)]
             key_reuses: 0,
             #[cfg(test)]
@@ -501,10 +503,34 @@ impl RunCore {
                 .join_cpu_trace()
                 .stage(&operator.name, "run_admit", batch.num_rows());
         let plan = operator.begin_batch(ingress, batch)?;
+        let mut drained = if matches!(self.deferred_left, DeferredLeft::Disabled) {
+            match super::dimension_parallel::try_execute(
+                &mut self.state,
+                &mut self.dimension_cache,
+                operator,
+                (ingress, batch, &plan),
+                context,
+                output,
+            )
+            .await?
+            {
+                super::dimension_parallel::DimensionAttempt::Handled => return Ok(()),
+                super::dimension_parallel::DimensionAttempt::Fallback(drained) => drained,
+            }
+        } else {
+            std::collections::VecDeque::new()
+        };
         let mut bundle = operator.admission_bundle(&plan, batch)?;
         bundle.quantum = super::columnar_quantum::Quantum::bulk();
         operator
-            .admit_batch_records(ingress, batch, &plan, context, &mut bundle)
+            .admit_batch_records_with_drained(
+                ingress,
+                batch,
+                &plan,
+                context,
+                &mut bundle,
+                &mut drained,
+            )
             .await?;
         bundle.finish(&operator.name)?;
         #[cfg(test)]

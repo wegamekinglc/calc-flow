@@ -61,6 +61,24 @@ impl<T: Copy + Default, const N: usize> Values<T, N> {
             }
         }
     }
+    pub(super) fn extend_from_slice(&mut self, values: &[T]) {
+        match self {
+            Self::Inline {
+                values: target,
+                len,
+            } => {
+                target[*len..*len + values.len()].copy_from_slice(values);
+                *len += values.len();
+            }
+            Self::Heap(target) => {
+                assert!(
+                    values.len() <= target.capacity() - target.len(),
+                    "prepaid admission capacity"
+                );
+                target.extend_from_slice(values);
+            }
+        }
+    }
     pub(super) fn as_slice(&self) -> &[T] {
         match self {
             Self::Inline { values, len } => &values[..*len],
@@ -143,6 +161,27 @@ impl RetainBits {
             }
         }
         self.len += length;
+    }
+    pub(super) fn extend_constant(&mut self, retain: bool, mut length: usize) {
+        if length == 0 {
+            return;
+        }
+        let word = if retain { u64::MAX } else { 0 };
+        let offset = self.len % 64;
+        if offset != 0 {
+            let take = (64 - offset).min(length);
+            self.extend_bits(word, take);
+            length -= take;
+        }
+        let full_words = length / 64;
+        for _ in 0..full_words {
+            self.words.push(word);
+        }
+        self.len += full_words * 64;
+        let tail = length % 64;
+        if tail != 0 {
+            self.extend_bits(word, tail);
+        }
     }
     pub(super) fn get(&self, index: usize) -> bool {
         assert!(index < self.len);
