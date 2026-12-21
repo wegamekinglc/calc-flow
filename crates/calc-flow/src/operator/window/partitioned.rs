@@ -506,7 +506,9 @@ impl WindowKeySharding {
         // Establish the input geometry on borrowed arrays before creating replicas.
         if matches!(self.mode, WindowShardMode::Probe) {
             let mut lanes = PartitionedWindow::new(&self.serial, &self.request);
-            if !self.serial.state.accumulators.is_empty() {
+            if self.serial.live_row_count() > 0 {
+                self.serial
+                    .materialize_periodic_slab(context.job().checkpointing());
                 lanes.restore_reference_map(mem::take(&mut self.serial.state.accumulators));
             }
             self.mode = WindowShardMode::Sharded(lanes);
@@ -582,6 +584,8 @@ impl WindowKeySharding {
             .serial
             .process_data(ingress, batch, context, output)
             .await;
+        self.serial
+            .materialize_periodic_slab(context.job().checkpointing());
         lanes.restore_reference_map(mem::take(&mut self.serial.state.accumulators));
         result
     }
@@ -735,13 +739,9 @@ impl PartitionedWindow {
         // Keep ownership in each lane until the entire delivery succeeds.
         // The same merge drives byte preflight and Arrow materialization.
         let entries = || ordered_entries(prefixes.each_ref());
-        if let Some(chunks) = super::sum_output::plan(
-            serial,
-            entries().map(|(_, entry)| entry),
-            context.output_budget(),
-        ) {
+        if let Some(plan) = super::sum_output::plan(serial, entries(), context.output_budget()) {
             if let Err(error) = serial
-                .deliver_sum_chunks(chunks, entries(), context.operator_id(), output)
+                .deliver_sum_chunks(plan.chunks, entries(), context.operator_id(), output)
                 .await
             {
                 for (lane, prefix) in prefixes.into_iter().enumerate() {

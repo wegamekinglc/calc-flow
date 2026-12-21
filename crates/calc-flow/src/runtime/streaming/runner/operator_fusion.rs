@@ -127,6 +127,7 @@ fn fused_head_schema(first: &RuntimeStreamNode) -> Option<datafusion::arrow::dat
         CompiledStreamOperator::StreamJoin(operator) => {
             operator.output_ports()[0].schema().cloned()
         }
+        CompiledStreamOperator::Window(operator) => operator.output_ports()[0].schema().cloned(),
         CompiledStreamOperator::Expression(operator) => {
             expression_projection_schema(first, operator)
         }
@@ -381,6 +382,62 @@ mod tests {
             .unwrap()
             .connect(Edge::new(
                 PortEndpoint::new("join", "output").unwrap(),
+                PortEndpoint::new("project", "input").unwrap(),
+            ))
+            .unwrap()
+            .compile_stream(
+                &UdfRegistry::new().snapshot(),
+                &StreamRequirements::default(),
+            )
+            .unwrap()
+            .into_runtime_parts(EdgeBudget::default())
+            .unwrap();
+        assert!(eligible_pair(&parts.nodes[0], &parts.nodes[1]));
+    }
+
+    #[test]
+    fn exact_window_projection_pair_is_eligible() {
+        use std::time::Duration;
+
+        use crate::{AggregateFunction, WindowAggregateOperator, WindowSpec};
+        let schema = input_schema();
+        let spec = WindowSpec::tumbling("ts", Duration::from_secs(10))
+            .unwrap()
+            .group_by(["symbol"])
+            .unwrap()
+            .aggregate(AggregateFunction::Sum, "price", "value")
+            .unwrap();
+        let window = WindowAggregateOperator::new("window", schema, spec).unwrap();
+        let window_out = window.output_ports()[0].schema().unwrap().clone();
+        let out_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                window_out.field_with_name("symbol").unwrap().clone(),
+                window_out.field_with_name("window_start").unwrap().clone(),
+                window_out.field_with_name("value").unwrap().clone(),
+            ],
+            window_out.metadata().clone(),
+        ));
+        let project = ExpressionOperator::new(
+            "project",
+            "",
+            vec!["symbol".into(), "window_start".into(), "value".into()],
+            None,
+            vec![],
+        )
+        .unwrap()
+        .with_ports(
+            Port::with_schema_ref("input", BatchKind::Table, true, Some(window_out)).unwrap(),
+            Port::with_schema_ref("output", BatchKind::Table, false, Some(out_schema)).unwrap(),
+        )
+        .unwrap();
+        let parts = PipelineBuilder::new("window-fusion")
+            .unwrap()
+            .add_node("window", window)
+            .unwrap()
+            .add_node("project", Box::new(project))
+            .unwrap()
+            .connect(Edge::new(
+                PortEndpoint::new("window", "output").unwrap(),
                 PortEndpoint::new("project", "input").unwrap(),
             ))
             .unwrap()
