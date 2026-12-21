@@ -18,8 +18,11 @@ use super::{
     regression_residual_pairs, statistic_transform,
 };
 
+mod parallel;
 #[cfg(test)]
 mod tests;
+
+pub(super) use parallel::build_records_async;
 
 pub(super) fn supports_payload(schema: &Schema) -> bool {
     // Only flat scalar columns have a bounded future row representation
@@ -172,6 +175,25 @@ fn canonical_record(
     }
 }
 
+pub(super) async fn ordered_record_async(
+    records: &[RecordBatch],
+    compiled: &CompiledCrossSectionSpec,
+    watermark: Option<EventTime>,
+    context: &crate::StreamOperatorContext<'_>,
+) -> Result<Option<RecordBatch>> {
+    if let Some(canonical) =
+        parallel::try_canonical_parallel(records, compiled, watermark, context).await?
+    {
+        return Ok(Some(canonical));
+    }
+    if let Some(reordered) =
+        parallel::try_reorder_periodic_parallel(records, compiled, watermark, context).await?
+    {
+        return Ok(Some(reordered));
+    }
+    Ok(ordered_record(records, compiled, watermark))
+}
+
 pub(super) fn ordered_record(
     records: &[RecordBatch],
     compiled: &CompiledCrossSectionSpec,
@@ -227,7 +249,7 @@ fn complete_time_cycles(times: &[i64], period: usize) -> bool {
 }
 
 // Unique keys make the permutation independent of the sequence column.
-fn repeated_permutation(keys: &Keys<'_>) -> Option<UInt64Array> {
+fn repeated_permutation_order(keys: &Keys<'_>) -> Option<Vec<usize>> {
     let period = repeated_utf8_period(keys.entities)?;
     let times = keys.times.values();
     if period < 2 || !complete_time_cycles(times, period) {
@@ -242,17 +264,13 @@ fn repeated_permutation(keys: &Keys<'_>) -> Option<UInt64Array> {
     {
         return None;
     }
-    let mut indices = Vec::with_capacity(times.len());
-    for start in (0..times.len()).step_by(period) {
-        indices.extend(order.iter().map(|&row| (start + row) as u64));
-    }
-    Some(UInt64Array::from(indices))
+    Some(order)
 }
 
 fn reorder_ties(record: &RecordBatch, compiled: &CompiledCrossSectionSpec) -> Option<RecordBatch> {
     let keys = Keys::read(record, compiled);
-    if let Some(indices) = repeated_permutation(&keys) {
-        return take_record_batch(record, &indices).ok();
+    if let Some(order) = repeated_permutation_order(&keys) {
+        return parallel::reorder_periodic_record(record, &keys, &order, compiled);
     }
     let indexed_tie = |&index: &u64| {
         keys.tie_at(usize::try_from(index).expect("permutation contains original row indices"))
@@ -474,37 +492,7 @@ fn float_column(input: &RecordBatch, index: usize) -> &Float64Array {
 }
 
 fn mean_column(input: &RecordBatch, times: &[i64], index: usize, min_samples: u64) -> ArrayRef {
-    let values = float_column(input, index);
-    let means = match values.nulls() {
-        Some(validity) => grouped_means(values.values(), times, min_samples, |row| {
-            validity.is_valid(row)
-        }),
-        None => grouped_means(values.values(), times, min_samples, |_| true),
-    };
-    Arc::new(means)
-}
-
-fn grouped_means(
-    values: &[f64],
-    times: &[i64],
-    min_samples: u64,
-    is_valid: impl Fn(usize) -> bool,
-) -> Float64Array {
-    let mut means = Float64Builder::with_capacity(times.len());
-    for group in groups(times) {
-        let mut accumulator = StatisticAccumulator::default();
-        for (offset, &value) in values[group.clone()].iter().enumerate() {
-            if is_valid(group.start + offset) && !value.is_nan() {
-                accumulator.add::<false>(value);
-            }
-        }
-        if accumulator.count >= min_samples {
-            means.append_value_n(accumulator.classified_mean(), group.len());
-        } else {
-            means.append_nulls(group.len());
-        }
-    }
-    means.finish()
+    parallel::mean_column_fast(input, times, index, min_samples)
 }
 
 fn prepare_float_column(

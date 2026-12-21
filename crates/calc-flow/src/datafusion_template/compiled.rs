@@ -25,6 +25,7 @@ use super::memory_scan;
 mod parallel;
 mod predicate;
 mod scale;
+mod scale_parallel;
 mod selection;
 use predicate::Predicate;
 use scale::ScaledProjection;
@@ -98,6 +99,24 @@ impl CompiledExpression {
         &self.schema
     }
 
+    pub(crate) fn supports_parallel(&self) -> bool {
+        self.is_simple_filter() || self.simple_scaled_projection().is_some()
+    }
+
+    pub(crate) async fn try_parallel(
+        &self,
+        input: &Batch,
+        node_id: &str,
+        job: &crate::StreamJobContext,
+        task: Option<crate::runtime::streaming::TaskId>,
+    ) -> Result<Option<Batch>> {
+        if let Some(output) = self.try_parallel_filter(input, node_id, job, task).await? {
+            return Ok(Some(output));
+        }
+        self.try_parallel_projection(input, node_id, job, task)
+            .await
+    }
+
     pub(crate) async fn evaluate(
         &self,
         input: &Batch,
@@ -105,7 +124,7 @@ impl CompiledExpression {
         context: &StreamOperatorContext<'_>,
     ) -> Result<Batch> {
         if let Some(output) = self
-            .try_parallel_filter(input, node_id, context.job(), context.task_id())
+            .try_parallel(input, node_id, context.job(), context.task_id())
             .await?
         {
             return Ok(output);
