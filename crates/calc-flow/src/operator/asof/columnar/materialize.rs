@@ -1,8 +1,8 @@
 mod charge;
 
-use super::{AlignedRuns, ColumnarState, RowLocator, Selection};
+use super::{AlignedRuns, ColumnarState, RowLocator, Selection, parallel};
 use crate::Result;
-use crate::operator::asof::arrow_error;
+use crate::operator::asof::{arrow_error, kernel::KernelContext};
 use datafusion::arrow::{
     array::{Array, ArrayRef, UInt32Array, new_null_array},
     buffer::{BooleanBuffer, NullBuffer},
@@ -155,6 +155,7 @@ impl<'a> SideLayout<'a> {
 }
 
 impl OutputPlan<'_> {
+    #[cfg(test)]
     pub(in crate::operator::asof) fn materialize(self, schema: &SchemaRef) -> Result<RecordBatch> {
         let Self {
             state,
@@ -166,18 +167,7 @@ impl OutputPlan<'_> {
         if rows == 0 {
             return Ok(RecordBatch::new_empty(schema.clone()));
         }
-        let requests = projection.map_or_else(
-            || {
-                (0..state.column_count(0))
-                    .map(|column| (0, column))
-                    .chain((0..state.column_count(1)).map(|column| (1, column)))
-                    .collect()
-            },
-            <[(usize, usize)]>::to_vec,
-        );
-        if requests.len() != schema.fields().len() {
-            return Err(invalid("ASOF projection and output schema lengths differ"));
-        }
+        let requests = output_requests(state, projection, schema)?;
         let sources = sources.sides(state);
         let columns = requests
             .iter()
@@ -189,6 +179,113 @@ impl OutputPlan<'_> {
             .collect::<Result<Vec<_>>>()?;
         RecordBatch::try_new(schema.clone(), columns).map_err(|error| arrow_error(&error))
     }
+
+    pub(in crate::operator::asof) async fn materialize_async(
+        self,
+        schema: &SchemaRef,
+        context: &dyn KernelContext,
+    ) -> Result<RecordBatch> {
+        let Self {
+            state,
+            projection,
+            sources,
+            ..
+        } = self;
+        let rows = sources.len();
+        if rows == 0 {
+            return Ok(RecordBatch::new_empty(schema.clone()));
+        }
+        let requests = output_requests(state, projection, schema)?;
+        let sources = sources.sides(state);
+        let mut columns = Vec::with_capacity(requests.len());
+        for (ordinal, &(side, column)) in requests.iter().enumerate() {
+            let data_type = schema.field(ordinal).data_type();
+            let array = materialize_column_async(
+                state,
+                side,
+                &sources[side],
+                column,
+                data_type,
+                rows,
+                context,
+            )
+            .await?;
+            columns.push(array);
+        }
+        RecordBatch::try_new(schema.clone(), columns).map_err(|error| arrow_error(&error))
+    }
+}
+
+async fn materialize_column_async(
+    state: &ColumnarState,
+    side: usize,
+    source: &SideSources<'_>,
+    column: usize,
+    data_type: &DataType,
+    rows: usize,
+    context: &dyn KernelContext,
+) -> Result<ArrayRef> {
+    match source {
+        SideSources::Take { record, indices } => {
+            parallel::take_column_parallel(&state.name, record.column(column), indices, context)
+                .await
+        }
+        SideSources::Interleave {
+            runs,
+            positions,
+            has_nulls,
+        } => {
+            let arrays = interleave_source_arrays(state, side, runs, *has_nulls, column, data_type);
+            parallel::interleave_column_parallel(&state.name, arrays, positions, context).await
+        }
+        other => state.materialize_side(side, other, column, data_type, rows),
+    }
+}
+
+fn interleave_source_arrays(
+    state: &ColumnarState,
+    side: usize,
+    runs: &[u64],
+    has_nulls: bool,
+    column: usize,
+    data_type: &DataType,
+) -> Vec<ArrayRef> {
+    let mut arrays = Vec::with_capacity(runs.len() + usize::from(has_nulls));
+    if has_nulls {
+        arrays.push(new_null_array(data_type, 1));
+    }
+    for &run in runs {
+        arrays.push(
+            state
+                .run(side, run)
+                .payload
+                .as_ref()
+                .expect("selected live ASOF payload")
+                .column(column)
+                .clone(),
+        );
+    }
+    arrays
+}
+
+fn output_requests(
+    state: &ColumnarState,
+    projection: Option<&[(usize, usize)]>,
+    schema: &SchemaRef,
+) -> Result<Vec<(usize, usize)>> {
+    let requests = projection.map_or_else(
+        || {
+            (0..state.column_count(0))
+                .map(|column| (0, column))
+                .chain((0..state.column_count(1)).map(|column| (1, column)))
+                .collect()
+        },
+        <[(usize, usize)]>::to_vec,
+    );
+    if requests.len() != schema.fields().len() {
+        return Err(invalid("ASOF projection and output schema lengths differ"));
+    }
+    Ok(requests)
 }
 
 impl ColumnarState {
@@ -200,18 +297,10 @@ impl ColumnarState {
     ) -> SideSources<'_> {
         #[cfg(test)]
         INDEXED_OUTPUT_ROWS.set(INDEXED_OUTPUT_ROWS.get() + locators.len());
-        let mut by_run = HashMap::new();
-        let mut runs = Vec::new();
-        for (index, locator) in locators.iter().copied().enumerate() {
-            if nulls.is_some_and(|validity| !validity.value(index)) {
-                continue;
-            }
-            let next = runs.len();
-            by_run.entry(locator.run).or_insert_with(|| {
-                runs.push(locator.run);
-                next
-            });
+        if let Some(single) = self.single_run_indexed_sources(side, locators, nulls) {
+            return single;
         }
+        let (runs, by_run) = collect_indexed_runs(locators, nulls);
         if runs.is_empty() {
             return SideSources::AllNull;
         }
@@ -225,24 +314,36 @@ impl ColumnarState {
             }
         }
         let has_nulls = nulls.is_some();
-        let offset = usize::from(has_nulls);
-        let positions = locators
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, locator)| {
-                if nulls.is_some_and(|validity| !validity.value(index)) {
-                    (0, 0)
-                } else {
-                    (by_run[&locator.run] + offset, locator.row as usize)
-                }
-            })
-            .collect();
+        let positions =
+            build_interleave_positions(locators, nulls, &by_run, usize::from(has_nulls));
         SideSources::Interleave {
             runs,
             positions,
             has_nulls,
         }
+    }
+
+    fn single_run_indexed_sources(
+        &self,
+        side: usize,
+        locators: &[RowLocator],
+        nulls: Option<&BooleanBuffer>,
+    ) -> Option<SideSources<'_>> {
+        let runs = self.runs(side);
+        if runs.len() != 1 {
+            return None;
+        }
+        let matched = nulls.map_or(locators.len(), BooleanBuffer::count_set_bits);
+        if matched == 0 {
+            return Some(SideSources::AllNull);
+        }
+        let record = runs
+            .first_key_value()?
+            .1
+            .payload_record()
+            .expect("selected live ASOF payload");
+        let indices = single_run_indices(locators, nulls, record.num_rows())?;
+        Some(SideSources::Take { record, indices })
     }
 
     fn complete_run_payload(
@@ -371,6 +472,55 @@ impl ColumnarState {
             .collect::<Vec<&dyn Array>>();
         interleave(&arrays, positions).map_err(|error| arrow_error(&error))
     }
+}
+
+fn collect_indexed_runs(
+    locators: &[RowLocator],
+    nulls: Option<&BooleanBuffer>,
+) -> (Vec<u64>, HashMap<u64, usize>) {
+    let mut by_run = HashMap::new();
+    let mut runs = Vec::new();
+    let mut cached = None::<u64>;
+    for (index, locator) in locators.iter().copied().enumerate() {
+        if nulls.is_some_and(|validity| !validity.value(index)) || cached == Some(locator.run) {
+            continue;
+        }
+        let next = runs.len();
+        by_run.entry(locator.run).or_insert_with(|| {
+            runs.push(locator.run);
+            next
+        });
+        cached = Some(locator.run);
+    }
+    (runs, by_run)
+}
+
+fn build_interleave_positions(
+    locators: &[RowLocator],
+    nulls: Option<&BooleanBuffer>,
+    by_run: &HashMap<u64, usize>,
+    offset: usize,
+) -> Vec<(usize, usize)> {
+    let mut last = None::<(u64, usize)>;
+    locators
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, locator)| {
+            if nulls.is_some_and(|validity| !validity.value(index)) {
+                return (0, 0);
+            }
+            let slot = match last {
+                Some((run_id, slot)) if run_id == locator.run => slot,
+                _ => {
+                    let slot = by_run[&locator.run] + offset;
+                    last = Some((locator.run, slot));
+                    slot
+                }
+            };
+            (slot, locator.row as usize)
+        })
+        .collect()
 }
 
 fn invalid(message: &str) -> crate::CalcFlowError {

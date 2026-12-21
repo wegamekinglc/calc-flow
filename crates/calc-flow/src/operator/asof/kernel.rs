@@ -1,11 +1,15 @@
 //! Cancellation and bounded output shared by finite calls and stream callbacks.
-use crate::{CancellationToken, EdgeBudget, Result, RunContext, StreamOperatorContext};
+use crate::{
+    CancellationToken, EdgeBudget, Result, RunContext, StreamJobContext, StreamOperatorContext,
+    runtime::streaming::TaskId,
+};
 
 pub(super) trait KernelContext: Sync {
     fn check_cancelled(&self) -> Result<()>;
     fn cancellation(&self) -> &CancellationToken;
     fn ingress_preparation(&self) -> Option<&crate::operator::ingress::Preparation>;
     fn output_budget(&self) -> EdgeBudget;
+    fn morsel_context(&self) -> Option<(&StreamJobContext, Option<TaskId>)>;
 }
 
 impl KernelContext for StreamOperatorContext<'_> {
@@ -23,6 +27,10 @@ impl KernelContext for StreamOperatorContext<'_> {
 
     fn output_budget(&self) -> EdgeBudget {
         self.output_budget()
+    }
+
+    fn morsel_context(&self) -> Option<(&StreamJobContext, Option<TaskId>)> {
+        Some((self.job(), self.task_id()))
     }
 }
 
@@ -59,5 +67,9 @@ impl KernelContext for FiniteContext<'_> {
 
     fn output_budget(&self) -> EdgeBudget {
         self.output
+    }
+
+    fn morsel_context(&self) -> Option<(&StreamJobContext, Option<TaskId>)> {
+        None
     }
 }

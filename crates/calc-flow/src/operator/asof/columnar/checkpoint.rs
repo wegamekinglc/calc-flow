@@ -6,7 +6,6 @@ use crate::operator::keyed::{GroupId, MORSEL_ROWS};
 use crate::{Result, StateSegment};
 use datafusion::arrow::{
     array::{Array, BooleanArray, Int64Array, UInt32Array},
-    buffer::BooleanBuffer,
     datatypes::{Schema, SchemaRef},
     record_batch::RecordBatch,
 };
@@ -178,6 +177,7 @@ impl ColumnarState {
             let run = decode_run(&identity, payload, descriptor)?;
             if run
                 .groups()
+                .unique_candidates()
                 .iter()
                 .any(|group| group.index() >= state.keys.len())
             {
@@ -340,7 +340,7 @@ fn validate_payload(
                 .route_with_limit(&arrays, usize::MAX, &mut || Ok(()))
                 .map_err(|error| mismatch(&error.to_string()))?;
             for (offset, group) in groups.into_iter().enumerate() {
-                if group != run.groups()[start + offset] {
+                if group != run.groups().get(start + offset) {
                     return Err(mismatch("payload key differs from its run group"));
                 }
             }
@@ -357,16 +357,12 @@ fn identity_record(run: &Run, large_sequence: bool) -> Result<RecordBatch> {
         .iter()
         .map(|group| u32::try_from(group.index()).expect("GroupId is backed by u32"))
         .collect::<Vec<_>>();
-    let live = |flags: &[bool]| {
-        let bits = BooleanBuffer::collect_bool(flags.len(), |index| flags[index]);
-        Arc::new(BooleanArray::new(bits, None))
-    };
     let columns = vec![
         Arc::new(UInt32Array::from(groups)) as _,
         Arc::new(Int64Array::new(run.times.clone(), None)) as _,
         run.sequences().array(),
-        live(run.payload_liveness()),
-        live(run.identity_liveness()),
+        run.payload_liveness_array(),
+        run.identity_liveness_array(),
     ];
     RecordBatch::try_new(identity_schema(large_sequence), columns)
         .map_err(|error| super::super::arrow_error(&error))

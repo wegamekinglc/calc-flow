@@ -1,7 +1,15 @@
 use super::{
-    AlignedRuns, RowLocator, Selection, compact::compact_accepted, run::Run, run::SequenceColumn,
+    AlignedRuns, RowLocator, Selection,
+    compact::compact_accepted,
+    parallel::{LeftProbeRun, ProbeSnapshot},
+    positions::{LocatorColumn, LocatorSlice, Positions, StridedRun},
+    run::{Run, RunGroups, SequenceColumn},
 };
-use crate::operator::asof::{AsofJoinSide, StreamAsofJoinSpec, admission, arrow_error, reason};
+use crate::operator::asof::{
+    AsofJoinSide, StreamAsofJoinSpec,
+    admission::{self, PeriodicHint},
+    arrow_error, reason,
+};
 use crate::operator::keyed::{GroupId, KeySchema, KeyStore, MORSEL_ROWS, VARIABLE_STEP_BYTES};
 use crate::{Result, StreamingFailureReason};
 use datafusion::arrow::{
@@ -52,6 +60,11 @@ pub(in crate::operator::asof) fn take_finality_probes() -> usize {
 #[cfg(test)]
 pub(in crate::operator::asof) fn take_selections() -> usize {
     SELECTIONS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn record_selection() {
+    SELECTIONS.with(|count| count.set(count.get() + 1));
 }
 
 #[cfg(test)]
@@ -111,131 +124,6 @@ pub(super) struct IndexCapacities {
     pub(super) right_identities: Vec<u64>,
 }
 
-// Left positions and independently restored columns need no reference count.
-// Shared right columns advance their own heads over one immutable allocation.
-enum Positions {
-    Owned(Vec<RowLocator>),
-    Shared(Arc<Vec<RowLocator>>),
-}
-
-impl Default for Positions {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-impl Positions {
-    fn values(&self) -> &Vec<RowLocator> {
-        match self {
-            Self::Owned(values) => values,
-            Self::Shared(values) => values,
-        }
-    }
-
-    fn into_owned(self) -> Vec<RowLocator> {
-        match self {
-            Self::Owned(values) => values,
-            Self::Shared(values) => Arc::unwrap_or_clone(values),
-        }
-    }
-}
-
-#[derive(Default)]
-struct LocatorColumn {
-    positions: Positions,
-    head: usize,
-}
-
-impl LocatorColumn {
-    fn len(&self) -> usize {
-        self.positions.values().len() - self.head
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn rows(&self) -> &[RowLocator] {
-        &self.positions.values()[self.head..]
-    }
-
-    fn first(&self) -> Option<RowLocator> {
-        self.rows().first().copied()
-    }
-
-    fn capacity_bytes(&self) -> usize {
-        self.positions.values().capacity() * size_of::<RowLocator>()
-    }
-
-    fn spare_bytes(&self) -> usize {
-        (self.positions.values().capacity() - self.len()) * size_of::<RowLocator>()
-    }
-
-    fn drop_prefix(&mut self, count: usize) -> (usize, usize) {
-        let before = self.capacity_bytes();
-        assert!(count <= self.len());
-        self.head += count;
-        if self.is_empty() {
-            self.positions = Positions::default();
-            self.head = 0;
-        }
-        (before, self.capacity_bytes())
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(RowLocator) -> bool) -> (usize, usize) {
-        let before = self.capacity_bytes();
-        let mut values = std::mem::take(&mut self.positions).into_owned();
-        values.drain(..self.head);
-        values.retain(|&locator| keep(locator));
-        self.positions = Positions::Owned(values.into_boxed_slice().into_vec());
-        self.head = 0;
-        (before, self.capacity_bytes())
-    }
-
-    fn merge(
-        &mut self,
-        mut incoming: Vec<RowLocator>,
-        incoming_sorted: bool,
-        mut compare: impl FnMut(RowLocator, RowLocator) -> Ordering,
-    ) -> (usize, usize) {
-        let before = self.capacity_bytes();
-        if incoming.is_empty() {
-            return (before, before);
-        }
-        if !incoming_sorted {
-            incoming.sort_unstable_by(|left, right| compare(*left, *right));
-        }
-        if self.is_empty() {
-            // Projection charges the live length, excluding staging vector spare capacity.
-            self.positions = Positions::Owned(incoming.into_boxed_slice().into_vec());
-            self.head = 0;
-            return (before, self.capacity_bytes());
-        }
-        let existing = self.rows();
-        let mut merged = Vec::with_capacity(existing.len() + incoming.len());
-        let mut left = 0;
-        let mut right = 0;
-        if compare(existing[existing.len() - 1], incoming[0]) != Ordering::Greater {
-            merged.extend_from_slice(existing);
-            left = existing.len();
-        }
-        while left < existing.len() && right < incoming.len() {
-            if compare(existing[left], incoming[right]) == Ordering::Greater {
-                merged.push(incoming[right]);
-                right += 1;
-            } else {
-                merged.push(existing[left]);
-                left += 1;
-            }
-        }
-        merged.extend_from_slice(&existing[left..]);
-        merged.extend_from_slice(&incoming[right..]);
-        self.positions = Positions::Owned(merged);
-        self.head = 0;
-        (before, self.capacity_bytes())
-    }
-}
-
 enum IncomingIndexRows<'a> {
     Fresh,
     Restored {
@@ -257,7 +145,7 @@ impl IncomingIndexRows<'_> {
         };
         match self {
             Self::Fresh => {
-                for &group in run.groups() {
+                for group in run.groups().iter() {
                     count(group, 0);
                 }
             }
@@ -308,7 +196,14 @@ impl RightBucket {
             return incoming >= 4;
         }
         // A watermark may have retired different prefixes of the same array.
-        std::ptr::eq(self.payloads.rows(), self.identities.rows())
+        self.payloads.shares_storage(&self.identities)
+    }
+
+    fn set_strided(&mut self, run: StridedRun) -> (usize, usize) {
+        debug_assert!(self.payloads.is_empty() && self.identities.is_empty());
+        let (before_p, after_p) = self.payloads.set_strided(run);
+        let (before_i, after_i) = self.identities.set_strided(run);
+        (before_p + before_i, after_p + after_i)
     }
 
     fn merge_fresh(
@@ -336,7 +231,7 @@ impl RightBucket {
 }
 
 const SELECTION_ROW_BYTES: usize = 72;
-const MIN_PROBES_PER_GROUP: usize = 4;
+pub(super) const MIN_PROBES_PER_GROUP: usize = 4;
 // While probing, only the two locator columns, validity bytes, and group bounds are live.
 const _: () = assert!(
     2 * size_of::<RowLocator>()
@@ -353,46 +248,60 @@ struct ProbeBounds {
 }
 
 impl ProbeBounds {
-    fn winner(self, rows: &[RowLocator]) -> Option<(RowLocator, i64)> {
-        self.winner_time.map(|time| (rows[self.end - 1], time))
+    fn winner(self, rows: LocatorSlice<'_>) -> Option<(RowLocator, i64)> {
+        self.winner_time
+            .map(|time| (rows.index(self.end - 1), time))
     }
 
-    fn advance(&mut self, rows: &[RowLocator], time: i64, right_time: &impl Fn(RowLocator) -> i64) {
+    fn advance(
+        &mut self,
+        rows: LocatorSlice<'_>,
+        time: i64,
+        right_time: &impl Fn(RowLocator) -> i64,
+    ) {
         let Some(crossed) = self.next_time.filter(|next| *next <= time) else {
             return;
         };
         self.end += 1;
         self.winner_time = Some(crossed);
-        self.next_time = rows.get(self.end).copied().map(right_time);
+        self.next_time = rows.get(self.end).map(right_time);
         if self.next_time.is_some_and(|next| next <= time) {
             // Bound the search when a time jump or a long tie crosses several rows.
-            self.end += 1 + visible_right_rows(&rows[self.end + 1..], time, right_time);
-            self.winner_time = Some(right_time(rows[self.end - 1]));
-            self.next_time = rows.get(self.end).copied().map(right_time);
+            self.end +=
+                1 + visible_right_rows(rows.slice(self.end + 1..rows.len()), time, right_time);
+            self.winner_time = Some(right_time(rows.index(self.end - 1)));
+            self.next_time = rows.get(self.end).map(right_time);
         }
     }
 }
 
 fn visible_right_rows(
-    rows: &[RowLocator],
+    rows: LocatorSlice<'_>,
     time: i64,
     right_time: &impl Fn(RowLocator) -> i64,
 ) -> usize {
     #[cfg(test)]
     LATEST_BINARY_SEARCHES.with(|count| count.set(count.get() + 1));
-    rows.partition_point(|row| right_time(*row) <= time)
+    rows.partition_point(|row| right_time(row) <= time)
 }
 
-struct ProbeCursors {
+pub(super) struct ProbeCursors {
     groups: usize,
     bounds: Vec<Option<ProbeBounds>>,
 }
 
 impl ProbeCursors {
-    fn predecessor(
+    pub(super) fn new(groups: usize) -> Self {
+        Self {
+            groups,
+            bounds: Vec::new(),
+        }
+    }
+
+    pub(super) fn predecessor(
         &mut self,
         group: usize,
-        rows: &[RowLocator],
+        rows: LocatorSlice<'_>,
         time: i64,
         check_tail: bool,
         right_time: impl Fn(RowLocator) -> i64,
@@ -402,7 +311,7 @@ impl ProbeCursors {
             bounds.advance(rows, time, &right_time);
             return bounds.winner(rows);
         }
-        let &last = rows.last()?;
+        let last = rows.last()?;
         if check_tail {
             let last_time = right_time(last);
             if last_time <= time {
@@ -411,7 +320,9 @@ impl ProbeCursors {
         }
         if self.groups == 0 || rows.len() < MIN_PROBES_PER_GROUP {
             let end = visible_right_rows(rows, time, &right_time);
-            return end.checked_sub(1).map(|i| (rows[i], right_time(rows[i])));
+            return end
+                .checked_sub(1)
+                .map(|i| (rows.index(i), right_time(rows.index(i))));
         }
         if self.bounds.is_empty() {
             self.bounds.resize(self.groups, None);
@@ -419,7 +330,7 @@ impl ProbeCursors {
         let mut bounds = ProbeBounds {
             end: 0,
             winner_time: None,
-            next_time: Some(right_time(rows[0])),
+            next_time: Some(right_time(rows.index(0))),
         };
         bounds.advance(rows, time, &right_time);
         self.bounds[group] = Some(bounds);
@@ -473,19 +384,19 @@ fn group_locators(run: &Run, key_count: usize, locators: &[RowLocator]) -> Vec<V
     by_key
 }
 
-fn group_fresh_right(run: &Run, run_id: u64, key_count: usize) -> Vec<Vec<RowLocator>> {
+fn group_fresh_run(run: &Run, run_id: u64, key_count: usize) -> Vec<Vec<RowLocator>> {
     // Fresh runs index every row. Avoid a full position vector and repeated
     // bucket growth, without allocating counts for a sparse update.
     let mut by_key = if key_count <= run.rows() {
         let mut counts = vec![0; key_count];
-        for &group in run.groups() {
+        for group in run.groups().iter() {
             counts[group.index()] += 1;
         }
         counts.into_iter().map(Vec::with_capacity).collect()
     } else {
         vec![Vec::new(); key_count]
     };
-    for (row, &group) in run.groups().iter().enumerate() {
+    for (row, group) in run.groups().iter().enumerate() {
         by_key[group.index()].push(Run::locator(run_id, row));
     }
     by_key
@@ -690,7 +601,7 @@ impl ColumnarState {
             .filter(|&group| self.group_spare_bytes(side, group) != 0)
             .count();
         let mut reclaimed = BTreeSet::new();
-        for &group in run.groups() {
+        for &group in run.groups().unique_candidates() {
             if remaining == 0 {
                 break;
             }
@@ -778,19 +689,33 @@ impl ColumnarState {
         self.schemas[side].fields().len()
     }
 
-    pub(super) fn run(&self, side: usize, id: u64) -> &Run {
-        let runs = if side == 0 {
+    pub(super) fn runs(&self, side: usize) -> &BTreeMap<u64, Run> {
+        if side == 0 {
             &self.left_runs
         } else {
             &self.right_runs
-        };
-        &runs[&id]
+        }
     }
 
+    pub(super) fn run(&self, side: usize, id: u64) -> &Run {
+        &self.runs(side)[&id]
+    }
+
+    #[cfg(test)]
     pub(in crate::operator::asof) fn admit(
         &mut self,
         record: admission::PreparedRecord<'_>,
         input: admission::ValidatedInput,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.admit_with_hint(record, input, None, check)
+    }
+
+    pub(in crate::operator::asof) fn admit_with_hint(
+        &mut self,
+        record: admission::PreparedRecord<'_>,
+        input: admission::ValidatedInput,
+        periodic_hint: Option<PeriodicHint>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         check()?;
@@ -801,7 +726,7 @@ impl ColumnarState {
         let reserved = self.reservation.size();
         let declaration = input.side(&self.spec).clone();
         let installed = self
-            .prepare_run(record, &declaration, input, check)
+            .prepare_run(record, &declaration, input, periodic_hint, check)
             .and_then(|run| self.install_prepared_run(input.index, run));
         match installed {
             Ok(()) => Ok(()),
@@ -820,6 +745,7 @@ impl ColumnarState {
         prepared: admission::PreparedRecord<'_>,
         declaration: &AsofJoinSide,
         input: admission::ValidatedInput,
+        periodic_hint: Option<PeriodicHint>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PreparedRun> {
         let (record, reservation) = match prepared {
@@ -831,25 +757,10 @@ impl ColumnarState {
             }
         };
         let accepted = admission::AcceptedRows::for_record(record.as_ref(), declaration, input);
-        let selected_rows = accepted.count;
-        let (sequence_charge, encoded_extent) =
-            declaration
-                .sequence_by()
-                .iter()
-                .fold((0usize, 0usize), |(charge, extent), name| {
-                    let index = record.schema().index_of(name).expect("validated sequence");
-                    let selected =
-                        super::run::logical_array_selection_charge(record.column(index), &accepted);
-                    (
-                        charge.saturating_add(selected),
-                        extent.saturating_add(selected.saturating_add(selected_rows * 64)),
-                    )
-                });
-        let preflight = super::run::logical_record_selection_charge(record.as_ref(), &accepted)
-            .saturating_add(
-                sequence_charge
-                    .saturating_mul(super::run::sequence_tuple_copy_count([encoded_extent])),
-            );
+        let hint = (accepted.count == record.num_rows())
+            .then_some(periodic_hint)
+            .flatten();
+        let preflight = admission_preflight_charge(record.as_ref(), declaration, &accepted);
         let workspace = self.preflight_admission(
             record.as_ref(),
             declaration,
@@ -863,18 +774,13 @@ impl ColumnarState {
             Cow::Owned(record) => record,
         };
         let sequences = SequenceColumn::from_names(&record, declaration.sequence_by())?;
-        let key_arrays = declaration
-            .keys()
-            .iter()
-            .map(|name| {
-                record
-                    .schema()
-                    .index_of(name)
-                    .map(|index| record.column(index).clone())
-                    .map_err(|error| arrow_error(&error))
-            })
-            .collect::<Result<Vec<ArrayRef>>>()?;
-        let groups = self.route_run_keys(&key_arrays, record.num_rows(), check)?;
+        let key_arrays = extract_key_arrays(&record, declaration)?;
+        let groups = self.route_run_keys(
+            &key_arrays,
+            record.num_rows(),
+            hint.map(|hint| hint.period),
+            check,
+        )?;
         let run_id = self.next_run;
         let next_run = self.next_run.checked_add(1).ok_or_else(|| {
             reason(
@@ -883,7 +789,13 @@ impl ColumnarState {
                 "ASOF run identifier space is exhausted",
             )
         })?;
-        let run = Run::new(record, groups, declaration, sequences);
+        let run = Run::new(
+            record,
+            groups,
+            declaration,
+            sequences,
+            hint.map(|hint| hint.times_follow_cycles),
+        );
         Ok(PreparedRun {
             run,
             workspace,
@@ -892,41 +804,77 @@ impl ColumnarState {
         })
     }
 
+    fn try_route_periodic_utf8(
+        &mut self,
+        strings: Option<&StringArray>,
+        rows: usize,
+        periodic_hint: Option<usize>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<RunGroups>> {
+        let Some(strings) = strings else {
+            return Ok(None);
+        };
+        let Some(period) = periodic_hint.or_else(|| {
+            crate::operator::periodic_utf8::repeated_utf8_period(strings)
+                .filter(|&period| admission::periodic_utf8_within_step_budget(strings, period))
+        }) else {
+            return Ok(None);
+        };
+        let slice = [Arc::new(strings.slice(0, period)) as ArrayRef];
+        let cycle = self
+            .keys
+            .route_with_limit(&slice, usize::MAX, check)
+            .map_err(|error| self.keyed_admission_error(error))?;
+        check()?;
+        Ok(Some(RunGroups::periodic(cycle, rows)))
+    }
+
+    fn route_morsel_keys(
+        &mut self,
+        keys: &[ArrayRef],
+        strings: Option<&StringArray>,
+        start: usize,
+        len: usize,
+        groups: &mut Vec<GroupId>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if start >= MORSEL_ROWS
+            && strings.is_some_and(|keys| repeats_string_morsel(keys, start, len))
+        {
+            let previous = start - MORSEL_ROWS;
+            groups.extend_from_within(previous..previous + len);
+            return Ok(());
+        }
+        let arrays = keys
+            .iter()
+            .map(|array| array.slice(start, len))
+            .collect::<Vec<_>>();
+        groups.extend(
+            self.keys
+                .route_with_limit(&arrays, usize::MAX, check)
+                .map_err(|error| self.keyed_admission_error(error))?,
+        );
+        Ok(())
+    }
+
     fn route_run_keys(
         &mut self,
         keys: &[ArrayRef],
         rows: usize,
+        periodic_hint: Option<usize>,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Vec<GroupId>> {
-        let strings = match keys {
-            [key] => key
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .filter(|keys| keys.null_count() == 0),
-            _ => None,
-        };
+    ) -> Result<RunGroups> {
+        let strings = single_non_null_string_key(keys);
+        if let Some(periodic) = self.try_route_periodic_utf8(strings, rows, periodic_hint, check)? {
+            return Ok(periodic);
+        }
         let mut groups = Vec::with_capacity(rows);
         for start in (0..rows).step_by(MORSEL_ROWS) {
             let len = MORSEL_ROWS.min(rows - start);
-            if start >= MORSEL_ROWS
-                && strings.is_some_and(|keys| repeats_string_morsel(keys, start, len))
-            {
-                let previous = start - MORSEL_ROWS;
-                groups.extend_from_within(previous..previous + len);
-            } else {
-                let arrays = keys
-                    .iter()
-                    .map(|array| array.slice(start, len))
-                    .collect::<Vec<_>>();
-                groups.extend(
-                    self.keys
-                        .route_with_limit(&arrays, usize::MAX, check)
-                        .map_err(|error| self.keyed_admission_error(error))?,
-                );
-            }
+            self.route_morsel_keys(keys, strings, start, len, &mut groups, check)?;
             check()?;
         }
-        Ok(groups)
+        Ok(RunGroups::dense(groups))
     }
 
     fn install_prepared_run(&mut self, side: usize, prepared: PreparedRun) -> Result<()> {
@@ -938,8 +886,8 @@ impl ColumnarState {
         } = prepared;
         let locators = Run::fresh_locators(run_id, run.rows());
         let left_order = self.left_append_order(side, &run);
-        let ordered_by_key =
-            left_order.is_some() || self.validate_new_identities(side, &run, locators.clone())?;
+        let ordered_by_key = left_order.is_some()
+            || self.validate_new_identities(side, &run, Some(run_id), locators.clone())?;
         let _workspace = self.admission_workspace(
             run.payload_record().expect("new run payload"),
             run.sequences(),
@@ -969,7 +917,7 @@ impl ColumnarState {
             self.left_runs.insert(run_id, run);
             let pending_sorted =
                 left_order.is_some_and(|order| order.matches_ranks(&self.key_ranks));
-            self.install_left(run_id, locators.collect(), ordered_by_key, pending_sorted);
+            self.install_left_fresh(run_id, ordered_by_key, pending_sorted);
         } else {
             self.right_rows += locators.len();
             self.right_payloads += locators.len();
@@ -1037,19 +985,18 @@ impl ColumnarState {
                 continue;
             };
             let time = times.value(row);
-            let start = resident
-                .rows()
-                .partition_point(|locator| runs[&locator.run].time(*locator) < time);
-            let end = resident
-                .rows()
-                .partition_point(|locator| runs[&locator.run].time(*locator) <= time);
+            let resident_view = resident.view();
+            let start =
+                resident_view.partition_point(|locator| runs[&locator.run].time(locator) < time);
+            let end =
+                resident_view.partition_point(|locator| runs[&locator.run].time(locator) <= time);
             if start == end {
                 continue;
             }
             let current =
                 SequenceColumn::from_names(&record.slice(row, 1), declaration.sequence_by())?;
             check()?;
-            if resident.rows()[start..end].iter().any(|locator| {
+            if resident_view.slice(start..end).iter().any(|locator| {
                 runs[&locator.run]
                     .sequences()
                     .compare(locator.row as usize, &current, 0)
@@ -1146,9 +1093,9 @@ impl ColumnarState {
         if side != 0
             || self
                 .pending
-                .rows()
+                .view()
                 .last()
-                .is_some_and(|&last| self.left_runs[&last.run].time(last) >= run.times()[0])
+                .is_some_and(|last| self.left_runs[&last.run].time(last) >= run.times()[0])
         {
             return None;
         }
@@ -1162,7 +1109,43 @@ impl ColumnarState {
         }
     }
 
+    fn strictly_appends_periodic(
+        &self,
+        side: usize,
+        run: &Run,
+        run_id: u64,
+        cycle: &[GroupId],
+    ) -> bool {
+        let count = run.rows().min(cycle.len());
+        (0..count).all(|row| {
+            let group = cycle[row].index();
+            let Some(last) = self
+                .resident_identities(side, group)
+                .and_then(|column| column.view().last())
+            else {
+                return true;
+            };
+            let first = Run::locator(run_id, row);
+            admission_identity_order(self.run(side, last.run), last, run, first) == Ordering::Less
+        })
+    }
+
     fn strictly_appends_identities(
+        &self,
+        side: usize,
+        run: &Run,
+        fresh_run_id: Option<u64>,
+        locators: impl ExactSizeIterator<Item = RowLocator>,
+    ) -> bool {
+        if let Some(run_id) = fresh_run_id
+            && let Some(cycle) = run.periodic_distinct_follows_cycles()
+        {
+            return self.strictly_appends_periodic(side, run, run_id, cycle);
+        }
+        self.strictly_appends_general(side, run, locators)
+    }
+
+    fn strictly_appends_general(
         &self,
         side: usize,
         run: &Run,
@@ -1175,13 +1158,7 @@ impl ColumnarState {
         for locator in locators {
             let group = run.group(locator).index();
             // The first row for this key must also follow its last resident identity.
-            let previous = match last_rows[group].replace(locator.row) {
-                Some(row) => Some((run, RowLocator { row, ..locator })),
-                None => self
-                    .resident_identities(side, group)
-                    .and_then(|column| column.rows().last())
-                    .map(|&last| (self.run(side, last.run), last)),
-            };
+            let previous = self.previous_group_identity(side, run, locator, &mut last_rows[group]);
             if let Some((previous_run, previous)) = previous
                 && admission_identity_order(previous_run, previous, run, locator) != Ordering::Less
             {
@@ -1191,14 +1168,31 @@ impl ColumnarState {
         true
     }
 
+    fn previous_group_identity<'a>(
+        &'a self,
+        side: usize,
+        run: &'a Run,
+        locator: RowLocator,
+        last_row: &mut Option<u32>,
+    ) -> Option<(&'a Run, RowLocator)> {
+        match last_row.replace(locator.row) {
+            Some(row) => Some((run, RowLocator { row, ..locator })),
+            None => self
+                .resident_identities(side, run.group(locator).index())
+                .and_then(|column| column.view().last())
+                .map(|last| (self.run(side, last.run), last)),
+        }
+    }
+
     /// Returns whether each key's input is already in strictly increasing identity order.
     fn validate_new_identities(
         &self,
         side: usize,
         run: &Run,
+        fresh_run_id: Option<u64>,
         locators: impl ExactSizeIterator<Item = RowLocator> + Clone,
     ) -> Result<bool> {
-        if self.strictly_appends_identities(side, run, locators.clone()) {
+        if self.strictly_appends_identities(side, run, fresh_run_id, locators.clone()) {
             return Ok(true);
         }
         let mut sorted = locators.clone().collect::<Vec<_>>();
@@ -1222,9 +1216,9 @@ impl ColumnarState {
                 continue;
             };
             let duplicate = resident
-                .rows()
+                .view()
                 .binary_search_by(|existing| {
-                    admission_identity_order(self.run(side, existing.run), *existing, run, locator)
+                    admission_identity_order(self.run(side, existing.run), existing, run, locator)
                 })
                 .is_ok();
             if duplicate {
@@ -1279,20 +1273,8 @@ impl ColumnarState {
                 "ASOF snapshot repeats a run identifier",
             ));
         }
-        let payloads = run
-            .payload_liveness()
-            .iter()
-            .enumerate()
-            .filter(|(_, live)| **live)
-            .map(|(row, _)| Run::locator(run_id, row))
-            .collect::<Vec<_>>();
-        let identities = run
-            .identity_liveness()
-            .iter()
-            .enumerate()
-            .filter(|(_, live)| **live)
-            .map(|(row, _)| Run::locator(run_id, row))
-            .collect::<Vec<_>>();
+        let payloads = run.live_payload_locators(run_id);
+        let identities = run.live_identity_locators(run_id);
         if identities.is_empty() && payloads.is_empty() {
             return Err(reason(
                 &self.name,
@@ -1319,7 +1301,7 @@ impl ColumnarState {
             return Err(self.state_limit());
         }
         let ordered_by_key =
-            self.validate_new_identities(side, &run, identities.iter().copied())?;
+            self.validate_new_identities(side, &run, None, identities.iter().copied())?;
         let projected = self.projected_charge(
             side,
             &run,
@@ -1394,6 +1376,69 @@ impl ColumnarState {
         pending_sorted: bool,
     ) {
         let by_key = group_locators(&self.left_runs[&run_id], self.keys.len(), &locators);
+        self.merge_left_by_key(by_key, ordered_by_key);
+        let (before, after) = {
+            let runs = &self.left_runs;
+            let key_ranks = &self.key_ranks;
+            self.pending.merge(locators, pending_sorted, |left, right| {
+                compare_left(runs, key_ranks, left, right)
+            })
+        };
+        self.adjust_index(before, after);
+    }
+
+    fn install_left_fresh(&mut self, run_id: u64, ordered_by_key: bool, pending_sorted: bool) {
+        let rows = self.left_runs[&run_id].rows();
+        if ordered_by_key
+            && let Some((cycle, true)) = self.left_runs[&run_id].groups().periodic_cycle()
+        {
+            let cycle = cycle.to_vec();
+            self.install_left_periodic_keys(run_id, &cycle, rows);
+        } else {
+            let by_key = group_fresh_run(&self.left_runs[&run_id], run_id, self.keys.len());
+            self.merge_left_by_key(by_key, ordered_by_key);
+        }
+        if pending_sorted && self.pending.is_empty() {
+            let (before, after) = self
+                .pending
+                .set_strided(StridedRun::new(run_id, 0, 1, rows));
+            self.adjust_index(before, after);
+            return;
+        }
+        let locators = if pending_sorted {
+            Run::fresh_locators(run_id, rows).collect()
+        } else {
+            sort_fresh_left_locators(&self.left_runs[&run_id], run_id, &self.key_ranks)
+        };
+        let (before, after) = {
+            let runs = &self.left_runs;
+            let key_ranks = &self.key_ranks;
+            self.pending.merge(locators, true, |left, right| {
+                compare_left(runs, key_ranks, left, right)
+            })
+        };
+        self.adjust_index(before, after);
+    }
+
+    fn install_left_periodic_keys(&mut self, run_id: u64, cycle: &[GroupId], rows: usize) {
+        let period = cycle.len();
+        for (pos, &group) in cycle.iter().enumerate().take(rows) {
+            let count = (rows - 1 - pos) / period + 1;
+            let strided = StridedRun::new(run_id, pos, period, count);
+            let column = &mut self.left_by_key[group.index()];
+            let (before, after) = if column.is_empty() {
+                column.set_strided(strided)
+            } else {
+                let runs = &self.left_runs;
+                column.merge(strided.to_vec(), true, |left, right| {
+                    compare_identity(runs, left, right)
+                })
+            };
+            self.adjust_index(before, after);
+        }
+    }
+
+    fn merge_left_by_key(&mut self, by_key: Vec<Vec<RowLocator>>, ordered_by_key: bool) {
         for (group, rows) in by_key.into_iter().enumerate() {
             if rows.is_empty() {
                 continue;
@@ -1406,18 +1451,18 @@ impl ColumnarState {
             };
             self.adjust_index(before, after);
         }
-        let (before, after) = {
-            let runs = &self.left_runs;
-            let key_ranks = &self.key_ranks;
-            self.pending.merge(locators, pending_sorted, |left, right| {
-                compare_left(runs, key_ranks, left, right)
-            })
-        };
-        self.adjust_index(before, after);
     }
 
     fn install_right(&mut self, run_id: u64, ordered_by_key: bool) {
-        let by_key = group_fresh_right(&self.right_runs[&run_id], run_id, self.keys.len());
+        if ordered_by_key
+            && let Some((cycle, true)) = self.right_runs[&run_id].groups().periodic_cycle()
+        {
+            let cycle = cycle.to_vec();
+            let rows = self.right_runs[&run_id].rows();
+            self.install_right_periodic_keys(run_id, &cycle, rows);
+            return;
+        }
+        let by_key = group_fresh_run(&self.right_runs[&run_id], run_id, self.keys.len());
         for (group, rows) in by_key.into_iter().enumerate() {
             if rows.is_empty() {
                 continue;
@@ -1427,6 +1472,24 @@ impl ColumnarState {
                 self.right_by_key[group].merge_fresh(rows, ordered_by_key, |left, right| {
                     compare_identity(runs, left, right)
                 });
+            self.adjust_index(before, after);
+        }
+    }
+
+    fn install_right_periodic_keys(&mut self, run_id: u64, cycle: &[GroupId], rows: usize) {
+        let period = cycle.len();
+        for (pos, &group) in cycle.iter().enumerate().take(rows) {
+            let count = (rows - 1 - pos) / period + 1;
+            let strided = StridedRun::new(run_id, pos, period, count);
+            let bucket = &mut self.right_by_key[group.index()];
+            let (before, after) = if bucket.payloads.is_empty() && bucket.identities.is_empty() {
+                bucket.set_strided(strided)
+            } else {
+                let runs = &self.right_runs;
+                bucket.merge_fresh(strided.to_vec(), true, |left, right| {
+                    compare_identity(runs, left, right)
+                })
+            };
             self.adjust_index(before, after);
         }
     }
@@ -1466,7 +1529,7 @@ impl ColumnarState {
         ended: bool,
         limit: usize,
     ) -> usize {
-        let pending = self.pending.rows();
+        let pending = self.pending.view();
         let count = pending.len().min(limit);
         if ended || count == 0 {
             return count;
@@ -1475,17 +1538,17 @@ impl ColumnarState {
             return 0;
         };
         // Pending rows are ordered by event time before key rank and sequence.
-        let ready = |locator: &RowLocator| {
+        let ready = |locator: RowLocator| {
             #[cfg(test)]
             FINALITY_PROBES.set(FINALITY_PROBES.get() + 1);
-            self.left_runs[&locator.run].time(*locator) < frontier
+            self.left_runs[&locator.run].time(locator) < frontier
         };
-        if !ready(&pending[0]) {
+        if !ready(pending.index(0)) {
             0
-        } else if count == 1 || ready(&pending[count - 1]) {
+        } else if count == 1 || ready(pending.index(count - 1)) {
             count
         } else {
-            1 + pending[1..count - 1].partition_point(ready)
+            1 + pending.slice(1..count - 1).partition_point(ready)
         }
     }
 
@@ -1500,41 +1563,111 @@ impl ColumnarState {
             .saturating_add(4096)
     }
 
+    fn alignment_runs_eligible(
+        &self,
+        count: usize,
+        left_run: &Run,
+        right_id: u64,
+        right_run: &Run,
+    ) -> bool {
+        let same_rows =
+            left_run.rows() == count && right_run.rows() == count && right_run.all_payloads_live();
+        same_rows
+            && (self.right_runs.len() == 1 || self.older_right_runs_precede(right_id, right_run))
+    }
+
     fn alignment_candidates(&self, count: usize) -> Option<([u64; 2], [&Run; 2])> {
         #[cfg(feature = "benchmark-internals")]
         if self.legacy_latest_lookup {
             return None;
         }
-        if count != self.right_payloads || self.left_runs.len() != 1 || self.right_runs.len() != 1 {
+        if self.left_runs.len() != 1 || self.right_runs.is_empty() {
             return None;
         }
         let (&left, left_run) = self.left_runs.first_key_value()?;
-        let (&right, right_run) = self.right_runs.first_key_value()?;
-        Some(([left, right], [left_run, right_run]))
+        let (&right, right_run) = self.right_runs.last_key_value()?;
+        self.alignment_runs_eligible(count, left_run, right, right_run)
+            .then_some(([left, right], [left_run, right_run]))
     }
 
-    fn aligned_right_run(&self, pending: &[RowLocator]) -> Option<u64> {
+    fn older_right_runs_precede(&self, newest_id: u64, newest_run: &Run) -> bool {
+        if !newest_run.has_unique_key_times() {
+            return false;
+        }
+        let first_time = newest_run.times()[0];
+        self.right_runs
+            .iter()
+            .filter(|&(&id, _)| id != newest_id)
+            .all(|(_, run)| run.max_time() < first_time)
+    }
+
+    fn aligned_right_run(&self, pending: LocatorSlice<'_>) -> Option<u64> {
         let ([_, right], [left_run, right_run]) = self.alignment_candidates(pending.len())?;
         left_run
-            .has_unique_aligned_times(right_run, pending)
+            .has_unique_aligned_match(right_run, pending, self.spec.tolerance_micros())
             .then_some(right)
+    }
+
+    pub(super) fn has_aligned_right_prefix(&self, count: usize) -> bool {
+        self.aligned_right_run(self.pending.view().slice(0..count))
+            .is_some()
+    }
+
+    pub(super) fn pending_prefix(&self, count: usize) -> LocatorSlice<'_> {
+        self.pending.view().slice(0..count)
+    }
+
+    pub(super) fn probe_snapshot(&self) -> ProbeSnapshot {
+        #[cfg(feature = "benchmark-internals")]
+        let check_tail = !self.legacy_latest_lookup;
+        #[cfg(not(feature = "benchmark-internals"))]
+        let check_tail = true;
+        #[cfg(feature = "benchmark-internals")]
+        let reuse_cursors = !self.legacy_latest_lookup;
+        #[cfg(not(feature = "benchmark-internals"))]
+        let reuse_cursors = true;
+        ProbeSnapshot {
+            left_runs: self
+                .left_runs
+                .iter()
+                .map(|(&id, run)| {
+                    (
+                        id,
+                        LeftProbeRun {
+                            times: run.times.clone(),
+                            groups: run.groups().clone(),
+                        },
+                    )
+                })
+                .collect(),
+            right_runs: self
+                .right_runs
+                .iter()
+                .map(|(&id, run)| (id, run.times.clone()))
+                .collect(),
+            right_by_key: self
+                .right_by_key
+                .iter()
+                .map(|bucket| bucket.payloads.probe_snapshot())
+                .collect(),
+            tolerance_micros: self.spec.tolerance_micros(),
+            check_tail,
+            reuse_cursors,
+        }
     }
 
     pub(in crate::operator::asof) fn complete_alignment(
         &self,
         count: usize,
     ) -> Option<AlignedRuns> {
-        let pending = self.pending.rows();
+        let pending = self.pending.view();
         if pending.len() != count {
             return None;
         }
         let ([left, right], [left_run, right_run]) = self.alignment_candidates(count)?;
         if left.min(right) < self.first_fresh_run
-            || !pending
-                .iter()
-                .enumerate()
-                .all(|(row, locator)| locator.run == left && locator.row as usize == row)
-            || !left_run.has_unique_aligned_times(right_run, pending)
+            || !pending.is_contiguous_from_zero(left, count)
+            || !left_run.has_unique_aligned_match(right_run, pending, self.spec.tolerance_micros())
         {
             return None;
         }
@@ -1550,9 +1683,10 @@ impl ColumnarState {
     /// Builds a selection for an already verified pending prefix.
     pub(in crate::operator::asof) fn select_prefix(&self, count: usize) -> Selection {
         #[cfg(test)]
-        SELECTIONS.with(|count| count.set(count.get() + 1));
-        let left = self.pending.rows()[..count].to_vec();
-        if let Some(run) = self.aligned_right_run(&left) {
+        record_selection();
+        let pending = self.pending.view().slice(0..count);
+        let left = pending.to_vec();
+        if let Some(run) = self.aligned_right_run(LocatorSlice::Slice(&left)) {
             let right = left
                 .iter()
                 .map(|row| RowLocator { run, row: row.row })
@@ -1569,10 +1703,7 @@ impl ColumnarState {
         let reuse = groups <= count / MIN_PROBES_PER_GROUP;
         #[cfg(feature = "benchmark-internals")]
         let reuse = reuse && !self.legacy_latest_lookup;
-        let mut cursors = ProbeCursors {
-            groups: if reuse { groups } else { 0 },
-            bounds: Vec::new(),
-        };
+        let mut cursors = ProbeCursors::new(if reuse { groups } else { 0 });
         for locator in left.iter().copied() {
             let run = &self.left_runs[&locator.run];
             let group = run.group(locator).index();
@@ -1668,7 +1799,7 @@ impl ColumnarState {
         for bucket in &mut self.right_by_key {
             #[cfg(test)]
             count_prefix_bucket_visit(0);
-            let rows = bucket.identities.rows();
+            let rows = bucket.identities.view();
             let identity_count = identity_prefix_len(rows, bound, &mut minimum, |locator| {
                 self.right_runs[&locator.run].time(locator)
             });
@@ -1677,25 +1808,14 @@ impl ColumnarState {
             }
             #[cfg(test)]
             RETIRED_IDENTITY_LOCATORS.set(RETIRED_IDENTITY_LOCATORS.get() + identity_count);
-            for span in rows[..identity_count].chunk_by(|a, b| a.run == b.run) {
-                retire_from_run(
-                    &mut self.right_runs,
-                    &mut self.run_bytes,
-                    span[0].run,
-                    |run| {
-                        for &locator in span {
-                            let has_payload = run.has_payload(locator);
-                            if run.drop_identity(locator) {
-                                retired += 1;
-                                if !has_payload {
-                                    self.right_rows -= 1;
-                                    self.right_identity_only -= 1;
-                                }
-                            }
-                        }
-                    },
-                );
-            }
+            retire_identity_slice(
+                &mut self.right_runs,
+                &mut self.run_bytes,
+                &mut self.right_rows,
+                &mut self.right_identity_only,
+                rows.slice(0..identity_count),
+                &mut retired,
+            );
             let (before, after) = bucket.identities.drop_prefix(identity_count);
             self.index_bytes = self.index_bytes - before + after;
         }
@@ -1713,7 +1833,7 @@ impl ColumnarState {
         for bucket in &mut self.right_by_key {
             #[cfg(test)]
             count_prefix_bucket_visit(1);
-            let rows = bucket.payloads.rows();
+            let rows = bucket.payloads.view();
             let payload_count =
                 payload_prefix_len(rows, threshold, tolerance, &mut minimum, |locator| {
                     self.right_runs[&locator.run].time(locator)
@@ -1721,27 +1841,15 @@ impl ColumnarState {
             if payload_count == 0 && !rows.is_empty() {
                 continue;
             }
-            for span in rows[..payload_count].chunk_by(|a, b| a.run == b.run) {
-                retire_from_run(
-                    &mut self.right_runs,
-                    &mut self.run_bytes,
-                    span[0].run,
-                    |run| {
-                        for &locator in span {
-                            let has_identity = run.has_identity(locator);
-                            if run.drop_payload(locator) {
-                                retired += 1;
-                                self.right_payloads -= 1;
-                                if has_identity {
-                                    self.right_identity_only += 1;
-                                } else {
-                                    self.right_rows -= 1;
-                                }
-                            }
-                        }
-                    },
-                );
-            }
+            retire_payload_slice(
+                &mut self.right_runs,
+                &mut self.run_bytes,
+                &mut self.right_rows,
+                &mut self.right_payloads,
+                &mut self.right_identity_only,
+                rows.slice(0..payload_count),
+                &mut retired,
+            );
             let (before, after) = bucket.payloads.drop_prefix(payload_count);
             self.index_bytes = self.index_bytes - before + after;
         }
@@ -1757,9 +1865,9 @@ impl ColumnarState {
     // Per-key columns are in event-time order, including after restore.
     fn column_before(&self, column: &LocatorColumn, bound: i128) -> bool {
         column
-            .rows()
+            .view()
             .last()
-            .is_none_or(|locator| i128::from(self.right_runs[&locator.run].time(*locator)) < bound)
+            .is_none_or(|locator| i128::from(self.right_runs[&locator.run].time(locator)) < bound)
     }
 
     fn try_retire_right_identities(&mut self, bound: i128) -> Option<EvictionSummary> {
@@ -1830,7 +1938,7 @@ impl ColumnarState {
     }
 
     pub(in crate::operator::asof) fn commit(&mut self, selection: &Selection) -> Result<()> {
-        if !self.pending.rows().starts_with(&selection.left) {
+        if !self.pending.view().starts_with(&selection.left) {
             return Err(reason(
                 &self.name,
                 StreamingFailureReason::AsofProtocolError,
@@ -1927,7 +2035,7 @@ impl ColumnarState {
             CANDIDATE_TIME_READS.set(CANDIDATE_TIME_READS.get() + 1);
             self.right_runs[&locator.run].time(locator)
         };
-        let rows = self.right_by_key.get(group)?.payloads.rows();
+        let rows = self.right_by_key.get(group)?.payloads.view();
         #[cfg(feature = "benchmark-internals")]
         let check_tail = !self.legacy_latest_lookup;
         #[cfg(not(feature = "benchmark-internals"))]
@@ -1963,9 +2071,9 @@ impl ColumnarState {
 
     pub(in crate::operator::asof) fn pending_times(&self) -> impl Iterator<Item = i64> + '_ {
         self.pending
-            .rows()
+            .view()
             .iter()
-            .map(|locator| self.left_runs[&locator.run].time(*locator))
+            .map(|locator| self.left_runs[&locator.run].time(locator))
     }
 
     pub(in crate::operator::asof) fn right_identities(
@@ -1973,20 +2081,19 @@ impl ColumnarState {
         threshold: i128,
     ) -> impl Iterator<Item = (i64, bool, bool)> + '_ {
         self.right_by_key.iter().flat_map(move |bucket| {
-            let witness = bucket
-                .payloads
-                .rows()
+            let payloads = bucket.payloads.view();
+            let witness = payloads
                 .partition_point(|locator| {
-                    i128::from(self.right_runs[&locator.run].time(*locator)) <= threshold
+                    i128::from(self.right_runs[&locator.run].time(locator)) <= threshold
                 })
                 .checked_sub(1)
-                .and_then(|index| bucket.payloads.rows().get(index).copied());
-            bucket.identities.rows().iter().map(move |locator| {
+                .and_then(|index| payloads.get(index));
+            bucket.identities.view().iter().map(move |locator| {
                 let run = &self.right_runs[&locator.run];
                 let dominated = witness.is_some_and(|witness| {
-                    compare_identity(&self.right_runs, witness, *locator) == Ordering::Greater
+                    compare_identity(&self.right_runs, witness, locator) == Ordering::Greater
                 });
-                (run.time(*locator), run.has_payload(*locator), dominated)
+                (run.time(locator), run.has_payload(locator), dominated)
             })
         })
     }
@@ -2034,10 +2141,11 @@ impl ColumnarState {
                 .try_grow(target - self.index_bytes)
                 .map_err(|_| self.state_limit())?;
         }
-        restore_locator_capacity(&mut self.pending, capacities.pending)
+        self.pending
+            .restore_capacity(capacities.pending)
             .ok_or_else(|| self.state_limit())?;
         for (column, bytes) in self.left_by_key.iter_mut().zip(&capacities.left) {
-            if restore_locator_capacity(column, *bytes).is_none() {
+            if column.restore_capacity(*bytes).is_none() {
                 return Err(self.state_limit());
             }
         }
@@ -2048,10 +2156,10 @@ impl ColumnarState {
             .zip(&capacities.right_payloads)
             .zip(&capacities.right_identities)
         {
-            if restore_locator_capacity(&mut bucket.payloads, *payloads).is_none() {
+            if bucket.payloads.restore_capacity(*payloads).is_none() {
                 return Err(self.state_limit());
             }
-            if restore_locator_capacity(&mut bucket.identities, *identities).is_none() {
+            if bucket.identities.restore_capacity(*identities).is_none() {
                 return Err(self.state_limit());
             }
         }
@@ -2066,15 +2174,15 @@ impl ColumnarState {
 }
 
 fn identity_prefix_len(
-    rows: &[RowLocator],
+    rows: LocatorSlice<'_>,
     bound: i128,
     minimum: &mut SingletonMinimum,
     time: impl Fn(RowLocator) -> i64,
 ) -> usize {
-    match rows {
-        [] => 0,
-        [only] => {
-            let time = time(*only);
+    match rows.len() {
+        0 => 0,
+        1 => {
+            let time = time(rows.index(0));
             let expired = i128::from(time) < bound;
             if !expired {
                 minimum.earliest = minimum.earliest.min(time);
@@ -2083,23 +2191,23 @@ fn identity_prefix_len(
         }
         _ => {
             minimum.multiple_rows = true;
-            rows.partition_point(|locator| i128::from(time(*locator)) < bound)
+            rows.partition_point(|locator| i128::from(time(locator)) < bound)
         }
     }
 }
 
 fn payload_prefix_len(
-    rows: &[RowLocator],
+    rows: LocatorSlice<'_>,
     threshold: i128,
     tolerance: u64,
     minimum: &mut SingletonMinimum,
     time: impl Fn(RowLocator) -> i64,
 ) -> usize {
     let tolerance = i128::from(tolerance);
-    match rows {
-        [] => 0,
-        [only] => {
-            let time = time(*only);
+    match rows.len() {
+        0 => 0,
+        1 => {
+            let time = time(rows.index(0));
             let expired = i128::from(time) + tolerance < threshold;
             if !expired {
                 minimum.earliest = minimum.earliest.min(time);
@@ -2108,12 +2216,132 @@ fn payload_prefix_len(
         }
         _ => {
             minimum.multiple_rows = true;
-            let visible = rows.partition_point(|locator| i128::from(time(*locator)) <= threshold);
+            let visible = rows.partition_point(|locator| i128::from(time(locator)) <= threshold);
             let Some(last) = visible.checked_sub(1) else {
                 return 0;
             };
             // Domination leaves the last visible row, which also expires last.
-            last + usize::from(i128::from(time(rows[last])) + tolerance < threshold)
+            last + usize::from(i128::from(time(rows.index(last))) + tolerance < threshold)
+        }
+    }
+}
+
+fn retire_identity_slice(
+    right_runs: &mut BTreeMap<u64, Run>,
+    run_bytes: &mut usize,
+    right_rows: &mut usize,
+    right_identity_only: &mut usize,
+    rows: LocatorSlice<'_>,
+    retired: &mut u64,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    match rows {
+        LocatorSlice::Strided(strided) => {
+            retire_from_run(right_runs, run_bytes, strided.run, |run| {
+                for offset in 0..strided.len() {
+                    retire_one_identity(
+                        run,
+                        strided.index(offset),
+                        right_rows,
+                        right_identity_only,
+                        retired,
+                    );
+                }
+            });
+        }
+        LocatorSlice::Slice(slice) => {
+            for span in slice.chunk_by(|a, b| a.run == b.run) {
+                retire_from_run(right_runs, run_bytes, span[0].run, |run| {
+                    for &locator in span {
+                        retire_one_identity(run, locator, right_rows, right_identity_only, retired);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn retire_one_identity(
+    run: &mut Run,
+    locator: RowLocator,
+    right_rows: &mut usize,
+    right_identity_only: &mut usize,
+    retired: &mut u64,
+) {
+    let has_payload = run.has_payload(locator);
+    if run.drop_identity(locator) {
+        *retired += 1;
+        if !has_payload {
+            *right_rows -= 1;
+            *right_identity_only -= 1;
+        }
+    }
+}
+
+fn retire_payload_slice(
+    right_runs: &mut BTreeMap<u64, Run>,
+    run_bytes: &mut usize,
+    right_rows: &mut usize,
+    right_payloads: &mut usize,
+    right_identity_only: &mut usize,
+    rows: LocatorSlice<'_>,
+    retired: &mut u64,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    match rows {
+        LocatorSlice::Strided(strided) => {
+            retire_from_run(right_runs, run_bytes, strided.run, |run| {
+                for offset in 0..strided.len() {
+                    retire_one_payload(
+                        run,
+                        strided.index(offset),
+                        right_rows,
+                        right_payloads,
+                        right_identity_only,
+                        retired,
+                    );
+                }
+            });
+        }
+        LocatorSlice::Slice(slice) => {
+            for span in slice.chunk_by(|a, b| a.run == b.run) {
+                retire_from_run(right_runs, run_bytes, span[0].run, |run| {
+                    for &locator in span {
+                        retire_one_payload(
+                            run,
+                            locator,
+                            right_rows,
+                            right_payloads,
+                            right_identity_only,
+                            retired,
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn retire_one_payload(
+    run: &mut Run,
+    locator: RowLocator,
+    right_rows: &mut usize,
+    right_payloads: &mut usize,
+    right_identity_only: &mut usize,
+    retired: &mut u64,
+) {
+    let has_identity = run.has_identity(locator);
+    if run.drop_payload(locator) {
+        *retired += 1;
+        *right_payloads -= 1;
+        if has_identity {
+            *right_identity_only += 1;
+        } else {
+            *right_rows -= 1;
         }
     }
 }
@@ -2138,20 +2366,77 @@ fn retire_from_run(
     }
 }
 
-fn restore_locator_capacity(column: &mut LocatorColumn, bytes: u64) -> Option<()> {
-    let capacity = usize::try_from(bytes).ok()?;
-    if !capacity.is_multiple_of(size_of::<RowLocator>()) {
-        return None;
+fn sort_fresh_left_locators(run: &Run, run_id: u64, key_ranks: &[u32]) -> Vec<RowLocator> {
+    let mut locators = Run::fresh_locators(run_id, run.rows()).collect::<Vec<_>>();
+    let times = run.times();
+    if times.is_sorted() {
+        let mut offset = 0usize;
+        for span in times.chunk_by(|a, b| a == b) {
+            let end = offset + span.len();
+            if span.len() > 1 {
+                locators[offset..end].sort_unstable_by(|left, right| {
+                    key_ranks[run.group(*left).index()]
+                        .cmp(&key_ranks[run.group(*right).index()])
+                        .then_with(|| run.compare_sequence(*left, run, *right))
+                });
+            }
+            offset = end;
+        }
+        return locators;
     }
-    let capacity = capacity / size_of::<RowLocator>();
-    if capacity < column.len() {
+    locators.sort_unstable_by(|left, right| {
+        run.compare_left_rows(left.row as usize, run, right.row as usize, |group| {
+            key_ranks[group.index()]
+        })
+    });
+    locators
+}
+
+fn single_non_null_string_key(keys: &[ArrayRef]) -> Option<&StringArray> {
+    let [key] = keys else {
         return None;
-    }
-    let mut values = Vec::with_capacity(capacity);
-    values.extend_from_slice(column.rows());
-    column.positions = Positions::Owned(values);
-    column.head = 0;
-    Some(())
+    };
+    key.as_any()
+        .downcast_ref::<StringArray>()
+        .filter(|strings| strings.null_count() == 0)
+}
+
+fn admission_preflight_charge(
+    record: &RecordBatch,
+    declaration: &AsofJoinSide,
+    accepted: &admission::AcceptedRows,
+) -> usize {
+    let selected_rows = accepted.count;
+    let (sequence_charge, encoded_extent) =
+        declaration
+            .sequence_by()
+            .iter()
+            .fold((0usize, 0usize), |(charge, extent), name| {
+                let index = record.schema().index_of(name).expect("validated sequence");
+                let selected =
+                    super::run::logical_array_selection_charge(record.column(index), accepted);
+                (
+                    charge.saturating_add(selected),
+                    extent.saturating_add(selected.saturating_add(selected_rows * 64)),
+                )
+            });
+    super::run::logical_record_selection_charge(record, accepted).saturating_add(
+        sequence_charge.saturating_mul(super::run::sequence_tuple_copy_count([encoded_extent])),
+    )
+}
+
+fn extract_key_arrays(record: &RecordBatch, declaration: &AsofJoinSide) -> Result<Vec<ArrayRef>> {
+    declaration
+        .keys()
+        .iter()
+        .map(|name| {
+            record
+                .schema()
+                .index_of(name)
+                .map(|index| record.column(index).clone())
+                .map_err(|error| arrow_error(&error))
+        })
+        .collect()
 }
 
 fn replace_projected_column(
@@ -2171,7 +2456,7 @@ fn replace_projected_column(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{admit, record, spec, state};
-    use super::{RowLocator, Run, SingletonMinimum, admission, payload_prefix_len};
+    use super::{LocatorSlice, RowLocator, Run, SingletonMinimum, admission, payload_prefix_len};
     use std::cell::Cell;
 
     #[test]
@@ -2197,6 +2482,7 @@ mod tests {
                     accepted: ROWS as u64,
                     watermark: None,
                 },
+                None,
                 &mut || Ok(()),
             )
             .unwrap();
@@ -2273,10 +2559,16 @@ mod tests {
         let reads = Cell::new(0);
         let rows = Run::fresh_locators(0, times.len()).collect::<Vec<_>>();
         let mut minimum = SingletonMinimum::EMPTY;
-        let prefix = payload_prefix_len(&rows, threshold, tolerance, &mut minimum, |locator| {
-            reads.set(reads.get() + 1);
-            times[locator.row as usize]
-        });
+        let prefix = payload_prefix_len(
+            LocatorSlice::Slice(&rows),
+            threshold,
+            tolerance,
+            &mut minimum,
+            |locator| {
+                reads.set(reads.get() + 1);
+                times[locator.row as usize]
+            },
+        );
         assert_eq!(prefix, reference_prefix(times, threshold, tolerance));
         reads.get()
     }
@@ -2320,5 +2612,188 @@ mod tests {
     fn test_payload_prefix_reads_singleton_once() {
         assert_eq!(measure_prefix(&[7], 14, 7), 1);
         assert_eq!(measure_prefix(&[7], 15, 7), 1);
+    }
+
+    fn periodic_utf8_fixture(
+        rows: usize,
+        period: usize,
+    ) -> (
+        datafusion::arrow::datatypes::SchemaRef,
+        crate::operator::asof::StreamAsofJoinSpec,
+        datafusion::arrow::record_batch::RecordBatch,
+    ) {
+        use crate::operator::asof::{AsofJoinSide, AsofStateLimits, StreamAsofJoinSpec};
+        use datafusion::arrow::{
+            array::{Float64Array, Int64Array, StringArray, TimestampMicrosecondArray},
+            datatypes::{DataType, Field, Schema, TimeUnit},
+            record_batch::RecordBatch,
+        };
+        use std::{sync::Arc, time::Duration};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("sequence", DataType::Int64, false),
+            Field::new("price", DataType::Float64, false),
+        ]));
+        let side = |prefix: &str| {
+            AsofJoinSide::new(
+                vec!["symbol".into()],
+                "event_time".into(),
+                vec!["sequence".into()],
+                prefix.into(),
+            )
+            .unwrap()
+        };
+        let declaration = StreamAsofJoinSpec::new(
+            side("left"),
+            side("right"),
+            Duration::from_micros(5),
+            AsofStateLimits::new((2 * rows) as u64, 64 << 20).unwrap(),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|row| format!("sym_{:03}", row % period)),
+                )),
+                Arc::new(
+                    TimestampMicrosecondArray::from_iter_values(
+                        (0..rows).map(|row| i64::try_from(row / period).unwrap() * 10),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from_iter_values(
+                    0..i64::try_from(rows).unwrap(),
+                )),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..rows).map(|row| f64::from(u32::try_from(row).unwrap()) * 0.5),
+                )),
+            ],
+        )
+        .unwrap();
+        (schema, declaration, batch)
+    }
+
+    #[test]
+    fn periodic_utf8_runs_use_zero_alloc_strided_indexes_with_exact_checkpoint_parity() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        const ROWS: usize = 16_384;
+        const PERIOD: usize = 64;
+        let (schema, declaration, batch) = periodic_utf8_fixture(ROWS, PERIOD);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut state = super::ColumnarState::new(
+            "asof-strided",
+            &declaration,
+            [schema.clone(), schema.clone()],
+            &pool,
+        )
+        .unwrap();
+        let locator_vec_bytes = (ROWS * size_of::<RowLocator>()) as u64;
+        for index in [1, 0] {
+            let alloc = allocation_counter::measure(|| {
+                state
+                    .admit(
+                        admission::PreparedRecord::Input(&batch),
+                        admission::ValidatedInput {
+                            index,
+                            accepted: ROWS as u64,
+                            watermark: None,
+                        },
+                        &mut || Ok(()),
+                    )
+                    .unwrap();
+            });
+            assert!(
+                alloc.bytes_max < locator_vec_bytes / 2,
+                "periodic side {index} admission allocated too much: {alloc:?}"
+            );
+        }
+        let segments = state.capture(64 << 20).unwrap();
+        let restored = super::ColumnarState::restore(
+            "asof-strided",
+            &declaration,
+            &[schema.clone(), schema],
+            &pool,
+            &segments,
+        )
+        .unwrap();
+        assert_eq!(restored.persistent_bytes(), state.persistent_bytes());
+        assert!(state.complete_alignment(ROWS).is_some());
+    }
+
+    #[test]
+    fn shifted_periodic_alignment_succeeds_even_with_strictly_earlier_right_history() {
+        use datafusion::arrow::array::{
+            Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+        };
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        const ROWS: usize = 2_048;
+        const PERIOD: usize = 64;
+        let (schema, declaration, _) = periodic_utf8_fixture(ROWS + 128, PERIOD);
+        let make = |base: i64, rows: usize| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(
+                        (0..rows).map(|row| format!("sym_{:03}", row % PERIOD)),
+                    )),
+                    Arc::new(
+                        TimestampMicrosecondArray::from_iter_values(
+                            (0..rows).map(|row| base + i64::try_from(row / PERIOD).unwrap() * 10),
+                        )
+                        .with_timezone("UTC"),
+                    ),
+                    Arc::new(Int64Array::from_iter_values(
+                        0..i64::try_from(rows).unwrap(),
+                    )),
+                    Arc::new(Float64Array::from_iter_values(
+                        (0..rows).map(|row| f64::from(u32::try_from(row).unwrap())),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut state = super::ColumnarState::new(
+            "asof-shifted-align",
+            &declaration,
+            [schema.clone(), schema.clone()],
+            &pool,
+        )
+        .unwrap();
+        // Earlier retained right history at t = 0..20, then shifted chunk at t = 100..410 vs left 103..413.
+        for (side, batch) in [
+            (1, make(0, 128)),
+            (1, make(100, ROWS)),
+            (0, make(103, ROWS)),
+        ] {
+            state
+                .admit(
+                    admission::PreparedRecord::Input(&batch),
+                    admission::ValidatedInput {
+                        index: side,
+                        accepted: batch.num_rows() as u64,
+                        watermark: None,
+                    },
+                    &mut || Ok(()),
+                )
+                .unwrap();
+        }
+        let aligned = state.complete_alignment(ROWS).expect("shifted alignment");
+        let selection = state.select_prefix(ROWS);
+        assert_eq!(aligned.rows, selection.len());
+        assert_eq!(selection.matched(), ROWS);
+        assert!(selection.right.iter().all(|loc| loc.run == aligned.right));
     }
 }

@@ -99,3 +99,53 @@ fn nullable_and_partial_admission_preserve_selected_values() {
     let expected = StringArray::from(vec![None, Some("z")]);
     assert_eq!(some.column(0).to_data(), expected.to_data());
 }
+
+#[test]
+fn exact_compact_unsliced_full_batch_is_retained_zero_copy() {
+    use datafusion::arrow::array::{Float64Array, StringArray, TimestampMicrosecondArray};
+
+    const ROWS: usize = 8_192;
+    let keys = Arc::new(StringArray::from_iter_values(
+        (0..ROWS).map(|row| format!("sym_{:03}", row % 64)),
+    ));
+    let times = Arc::new(
+        TimestampMicrosecondArray::from_iter_values(0..i64::try_from(ROWS).unwrap())
+            .with_timezone("UTC"),
+    );
+    let values = Arc::new(Float64Array::from_iter_values(
+        (0..ROWS).map(|row| f64::from(u32::try_from(row).unwrap())),
+    ));
+    let input = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new(
+                "event_time",
+                DataType::Timestamp(
+                    datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                    Some("UTC".into()),
+                ),
+                false,
+            ),
+            Field::new("price", DataType::Float64, false),
+        ])),
+        vec![keys, times, values],
+    )
+    .unwrap();
+    let accepted = AcceptedRows::all(ROWS);
+    let mut retained = None;
+    let memory = allocation_counter::measure(|| {
+        retained = Some(compact_accepted(&input, &accepted).unwrap());
+    });
+    let retained = retained.unwrap();
+    assert_eq!(retained, input);
+    for (expected, actual) in input.columns().iter().zip(retained.columns()) {
+        assert!(
+            Arc::ptr_eq(expected, actual),
+            "exact-compact unsliced column should be reused zero-copy"
+        );
+    }
+    assert!(
+        memory.bytes_total < 4096,
+        "exact-compact full admission should not copy buffers: {memory:?}"
+    );
+}

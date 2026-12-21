@@ -38,7 +38,7 @@ fn ordered_period_candidate(entities: &StringArray) -> Option<usize> {
     ordered.then_some(period)
 }
 
-fn times_follow_cycles(times: &[i64], period: usize) -> bool {
+pub(super) fn times_follow_cycles(times: &[i64], period: usize) -> bool {
     let mut previous = None;
     for tick in times.chunks(period) {
         if previous.is_some_and(|last| last >= tick[0]) || !tick.is_sorted() {
