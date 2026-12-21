@@ -419,6 +419,73 @@ fn lane_mask_bytes(rows: usize, first: usize, lanes: usize) -> Option<usize> {
     lanes.checked_mul(mask_bytes(per_lane)?)
 }
 
+fn interleave_small_2(
+    values: &mut Vec<f64>,
+    dst: &mut [f64],
+    l0: &[f64],
+    l1: &[f64],
+    stride: usize,
+) {
+    for (c0, c1) in l0.chunks_exact(stride).zip(l1.chunks_exact(stride)) {
+        dst[..stride].copy_from_slice(c0);
+        dst[stride..].copy_from_slice(c1);
+        values.extend_from_slice(dst);
+    }
+}
+
+fn interleave_small_4(values: &mut Vec<f64>, dst: &mut [f64], lanes: [&[f64]; 4], stride: usize) {
+    let ticks = lanes[0].len() / stride;
+    let [l0, l1, l2, l3] = lanes;
+    let (s2, s3, width) = (stride * 2, stride * 3, dst.len());
+    for tick in 0..ticks {
+        let s = tick * stride;
+        let e = s + stride;
+        dst[..stride].copy_from_slice(&l0[s..e]);
+        dst[stride..s2].copy_from_slice(&l1[s..e]);
+        dst[s2..s3].copy_from_slice(&l2[s..e]);
+        dst[s3..width].copy_from_slice(&l3[s..e]);
+        values.extend_from_slice(dst);
+    }
+}
+
+fn interleave_small_8(values: &mut Vec<f64>, dst: &mut [f64], lanes: [&[f64]; 8], stride: usize) {
+    let ticks = lanes[0].len() / stride;
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = lanes;
+    let (s2, s3, s4) = (stride * 2, stride * 3, stride * 4);
+    let (s5, s6, s7, width) = (stride * 5, stride * 6, stride * 7, dst.len());
+    for tick in 0..ticks {
+        let s = tick * stride;
+        let e = s + stride;
+        dst[..stride].copy_from_slice(&l0[s..e]);
+        dst[stride..s2].copy_from_slice(&l1[s..e]);
+        dst[s2..s3].copy_from_slice(&l2[s..e]);
+        dst[s3..s4].copy_from_slice(&l3[s..e]);
+        dst[s4..s5].copy_from_slice(&l4[s..e]);
+        dst[s5..s6].copy_from_slice(&l5[s..e]);
+        dst[s6..s7].copy_from_slice(&l6[s..e]);
+        dst[s7..width].copy_from_slice(&l7[s..e]);
+        values.extend_from_slice(dst);
+    }
+}
+
+fn interleave_small_generic(
+    values: &mut Vec<f64>,
+    dst: &mut [f64],
+    slices: &[&[f64]],
+    stride: usize,
+) {
+    let ticks = slices[0].len() / stride;
+    for tick in 0..ticks {
+        let s = tick * stride;
+        let e = s + stride;
+        for (lane_index, src) in slices.iter().enumerate() {
+            let base = lane_index * stride;
+            dst[base..base + stride].copy_from_slice(&src[s..e]);
+        }
+        values.extend_from_slice(dst);
+    }
+}
+
 fn interleave_dense_suffix_small(
     values: &mut Vec<f64>,
     lanes: &[&[f64]],
@@ -427,60 +494,18 @@ fn interleave_dense_suffix_small(
 ) {
     let mut tick_buf = [0.0_f64; 64];
     let dst = &mut tick_buf[..width];
-    let ticks = lanes[0].len() / stride;
     match lanes {
-        [l0, l1] => {
-            for (c0, c1) in l0.chunks_exact(stride).zip(l1.chunks_exact(stride)) {
-                dst[..stride].copy_from_slice(c0);
-                dst[stride..].copy_from_slice(c1);
-                values.extend_from_slice(dst);
-            }
-        }
-        [l0, l1, l2, l3] => {
-            let s2 = stride * 2;
-            let s3 = stride * 3;
-            for tick in 0..ticks {
-                let s = tick * stride;
-                let e = s + stride;
-                dst[..stride].copy_from_slice(&l0[s..e]);
-                dst[stride..s2].copy_from_slice(&l1[s..e]);
-                dst[s2..s3].copy_from_slice(&l2[s..e]);
-                dst[s3..width].copy_from_slice(&l3[s..e]);
-                values.extend_from_slice(dst);
-            }
-        }
+        [l0, l1] => interleave_small_2(values, dst, l0, l1, stride),
+        [l0, l1, l2, l3] => interleave_small_4(values, dst, [*l0, *l1, *l2, *l3], stride),
         [l0, l1, l2, l3, l4, l5, l6, l7] => {
-            let s2 = stride * 2;
-            let s3 = stride * 3;
-            let s4 = stride * 4;
-            let s5 = stride * 5;
-            let s6 = stride * 6;
-            let s7 = stride * 7;
-            for tick in 0..ticks {
-                let s = tick * stride;
-                let e = s + stride;
-                dst[..stride].copy_from_slice(&l0[s..e]);
-                dst[stride..s2].copy_from_slice(&l1[s..e]);
-                dst[s2..s3].copy_from_slice(&l2[s..e]);
-                dst[s3..s4].copy_from_slice(&l3[s..e]);
-                dst[s4..s5].copy_from_slice(&l4[s..e]);
-                dst[s5..s6].copy_from_slice(&l5[s..e]);
-                dst[s6..s7].copy_from_slice(&l6[s..e]);
-                dst[s7..width].copy_from_slice(&l7[s..e]);
-                values.extend_from_slice(dst);
-            }
+            interleave_small_8(
+                values,
+                dst,
+                [*l0, *l1, *l2, *l3, *l4, *l5, *l6, *l7],
+                stride,
+            );
         }
-        slices => {
-            for tick in 0..ticks {
-                let s = tick * stride;
-                let e = s + stride;
-                for (lane_index, src) in slices.iter().enumerate() {
-                    let base = lane_index * stride;
-                    dst[base..base + stride].copy_from_slice(&src[s..e]);
-                }
-                values.extend_from_slice(dst);
-            }
-        }
+        slices => interleave_small_generic(values, dst, slices, stride),
     }
 }
 
@@ -495,6 +520,25 @@ fn interleave_dense_suffix(values: &mut Vec<f64>, lanes: &[&[f64]], stride: usiz
         let e = s + stride;
         for src in lanes {
             values.extend_from_slice(&src[s..e]);
+        }
+    }
+}
+
+fn interleave_nullable_prefix(
+    values: &mut Vec<f64>,
+    validity: &mut Option<BooleanBufferBuilder>,
+    results: &[Lane],
+    index: usize,
+    stride: usize,
+    null_prefix: usize,
+) {
+    for start in (0..null_prefix).step_by(stride) {
+        for lane in results {
+            let column = &lane.columns[index];
+            values.extend_from_slice(&column.values[start..start + stride]);
+            if let Some(mask) = validity {
+                mask.append_packed_range(start..start + stride, column.valid.as_slice());
+            }
         }
     }
 }
@@ -522,15 +566,14 @@ fn interleave(
         mask.append_packed_range(0..width, first.valid.as_slice());
     }
     let null_prefix = end.div_ceil(stride) * stride;
-    for start in (0..null_prefix).step_by(stride) {
-        for lane in results.iter() {
-            let column = &lane.columns[index];
-            values.extend_from_slice(&column.values[start..start + stride]);
-            if let Some(mask) = &mut validity {
-                mask.append_packed_range(start..start + stride, column.valid.as_slice());
-            }
-        }
-    }
+    interleave_nullable_prefix(
+        &mut values,
+        &mut validity,
+        results,
+        index,
+        stride,
+        null_prefix,
+    );
     if null_prefix < lane_len {
         let slices = results
             .iter()

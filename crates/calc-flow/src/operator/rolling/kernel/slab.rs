@@ -349,6 +349,17 @@ impl SlabBuilder {
         }
     }
 
+    fn dispersion_readout(accumulator: &NumericAccumulator, ddof: u8, stddev: bool) -> Option<f64> {
+        if accumulator.valid_count <= u64::from(ddof) {
+            return None;
+        }
+        Some(if stddev {
+            accumulator.stddev(ddof)
+        } else {
+            accumulator.variance(ddof)
+        })
+    }
+
     pub(super) fn readout_float(
         accumulators: &[NumericAccumulator],
         readout: TypedFloatReadout,
@@ -363,12 +374,12 @@ impl SlabBuilder {
             TypedFloatReadoutKind::Mean => {
                 Ok((accumulator.valid_count > 0).then(|| accumulator.mean()))
             }
-            TypedFloatReadoutKind::Variance => Ok((accumulator.valid_count
-                > u64::from(readout.ddof))
-            .then(|| accumulator.variance(readout.ddof))),
-            TypedFloatReadoutKind::Stddev => Ok((accumulator.valid_count
-                > u64::from(readout.ddof))
-            .then(|| accumulator.stddev(readout.ddof))),
+            TypedFloatReadoutKind::Variance => {
+                Ok(Self::dispersion_readout(accumulator, readout.ddof, false))
+            }
+            TypedFloatReadoutKind::Stddev => {
+                Ok(Self::dispersion_readout(accumulator, readout.ddof, true))
+            }
             TypedFloatReadoutKind::Ewma => Err(internal_error(
                 "rolling slab EWMA difference readout is unsupported",
             )),
@@ -872,6 +883,29 @@ impl RollingKernelPlan {
         }
     }
 
+    fn dual_mean_fast_spec(groups_len: usize, output: &TypedOutputPlan) -> Option<DualMeanSpec> {
+        let TypedOutputKind::Difference { left, right } = output.kind else {
+            return None;
+        };
+        let valid_groups =
+            groups_len == 2 && left.group != right.group && left.group < 2 && right.group < 2;
+        let both_means =
+            left.kind == TypedFloatReadoutKind::Mean && right.kind == TypedFloatReadoutKind::Mean;
+        (valid_groups && both_means).then_some(DualMeanSpec {
+            left_group: left.group,
+            left_min: left.min_periods.max(1),
+            right_group: right.group,
+            right_min: right.min_periods.max(1),
+        })
+    }
+
+    fn single_mean_fast_min(groups_len: usize, output: &TypedOutputPlan) -> Option<u64> {
+        let is_single = groups_len == 1
+            && output.group == 0
+            && output.kind == TypedOutputKind::Statistic(Statistic::Mean);
+        is_single.then_some(output.min_periods.max(1))
+    }
+
     fn try_fill_numeric_fast(
         &self,
         table: &mut StateTable,
@@ -888,43 +922,27 @@ impl RollingKernelPlan {
         let [output] = self.outputs.as_slice() else {
             return Ok(None);
         };
-        match output.kind {
-            TypedOutputKind::Statistic(Statistic::Mean)
-                if output.group == 0 && self.groups.len() == 1 =>
-            {
-                table.write_numeric_single_mean_fast(
-                    0,
-                    resolved,
-                    locals,
-                    values,
-                    self.nan_as_value,
-                    output.min_periods.max(1),
-                )
-            }
-            TypedOutputKind::Difference { left, right }
-                if self.groups.len() == 2
-                    && left.kind == TypedFloatReadoutKind::Mean
-                    && right.kind == TypedFloatReadoutKind::Mean
-                    && left.group != right.group
-                    && left.group < 2
-                    && right.group < 2 =>
-            {
-                table.write_numeric_dual_mean_diff_fast(
-                    0,
-                    resolved,
-                    locals,
-                    values,
-                    self.nan_as_value,
-                    DualMeanSpec {
-                        left_group: left.group,
-                        left_min: left.min_periods.max(1),
-                        right_group: right.group,
-                        right_min: right.min_periods.max(1),
-                    },
-                )
-            }
-            _ => Ok(None),
+        if let Some(minimum) = Self::single_mean_fast_min(self.groups.len(), output) {
+            return table.write_numeric_single_mean_fast(
+                0,
+                resolved,
+                locals,
+                values,
+                self.nan_as_value,
+                minimum,
+            );
         }
+        if let Some(spec) = Self::dual_mean_fast_spec(self.groups.len(), output) {
+            return table.write_numeric_dual_mean_diff_fast(
+                0,
+                resolved,
+                locals,
+                values,
+                self.nan_as_value,
+                spec,
+            );
+        }
+        Ok(None)
     }
 
     fn append_slab_row(

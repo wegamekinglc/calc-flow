@@ -86,7 +86,7 @@ pub(super) fn supports_plan(groups: &[TypedGroupPlan], outputs: &[TypedOutputPla
         && !outputs.is_empty()
         && outputs
             .iter()
-            .all(|output| output_supported(groups, output))
+            .all(|output| plan_output_supported(groups, output))
 }
 
 fn numeric_readout_supported(groups: &[TypedGroupPlan], readout: TypedFloatReadout) -> bool {
@@ -101,15 +101,27 @@ fn numeric_readout_supported(groups: &[TypedGroupPlan], readout: TypedFloatReado
     )
 }
 
-fn output_supported(groups: &[TypedGroupPlan], output: &TypedOutputPlan) -> bool {
+fn difference_output_supported(
+    groups: &[TypedGroupPlan],
+    storage: OutputStorage,
+    left: TypedFloatReadout,
+    right: TypedFloatReadout,
+) -> bool {
+    storage == OutputStorage::Float64
+        && numeric_readout_supported(groups, left)
+        && numeric_readout_supported(groups, right)
+}
+
+fn plan_output_supported(groups: &[TypedGroupPlan], output: &TypedOutputPlan) -> bool {
     if let TypedOutputKind::Difference { left, right } = output.kind {
-        return output.storage == OutputStorage::Float64
-            && numeric_readout_supported(groups, left)
-            && numeric_readout_supported(groups, right);
+        return difference_output_supported(groups, output.storage, left, right);
     }
-    let Some(group) = groups.get(output.group) else {
-        return false;
-    };
+    groups
+        .get(output.group)
+        .is_some_and(|group| output_supported(group, output))
+}
+
+fn output_supported(group: &TypedGroupPlan, output: &TypedOutputPlan) -> bool {
     match group {
         TypedGroupPlan::Numeric { .. } => match output.kind {
             TypedOutputKind::Statistic(Statistic::Count) => output.storage == OutputStorage::Count,

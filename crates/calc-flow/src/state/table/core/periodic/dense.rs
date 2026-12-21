@@ -244,6 +244,94 @@ fn advance_single_scalar_tick<P: RingPageSlot>(
     Ok(())
 }
 
+struct SingleBurstScratch {
+    sum_val: FloatBuf,
+    sum_err: FloatBuf,
+    tick_out: FloatBuf,
+}
+
+impl SingleBurstScratch {
+    fn new(stride: usize) -> Self {
+        Self {
+            sum_val: FloatBuf::new(stride),
+            sum_err: FloatBuf::new(stride),
+            tick_out: FloatBuf::new(stride),
+        }
+    }
+}
+
+fn run_single_mean_burst<P: RingPageSlot>(
+    pages: &mut [P],
+    slice: DenseSlice<'_>,
+    window: usize,
+    tick: &mut usize,
+    burst_end: usize,
+    scratch: &mut SingleBurstScratch,
+    out: &mut Vec<f64>,
+) -> bool {
+    let stride = pages.len();
+    load_sum_parts(
+        pages,
+        0,
+        scratch.sum_val.as_mut_slice(),
+        scratch.sum_err.as_mut_slice(),
+    );
+    let mut done_in_burst = 0_u32;
+    while *tick < burst_end {
+        let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
+        if !enter.iter().all(|value| value.is_finite()) {
+            flush_sum_parts(
+                pages,
+                0,
+                scratch.sum_val.as_slice(),
+                scratch.sum_err.as_slice(),
+                done_in_burst,
+            );
+            return false;
+        }
+        let leave = &slice.data[(*tick - window) * slice.width + slice.start..][..stride];
+        let dst = scratch.tick_out.as_mut_slice();
+        let ok = step_single_mean_tick(
+            scratch.sum_val.as_mut_slice(),
+            scratch.sum_err.as_mut_slice(),
+            enter,
+            leave,
+            dst,
+            window,
+        );
+        done_in_burst += 1;
+        if !ok {
+            flush_sum_parts(
+                pages,
+                0,
+                scratch.sum_val.as_slice(),
+                scratch.sum_err.as_slice(),
+                done_in_burst,
+            );
+            repair_single_overflow(
+                pages,
+                slice,
+                *tick,
+                window,
+                scratch.sum_val.as_mut_slice(),
+                scratch.sum_err.as_mut_slice(),
+                dst,
+            );
+            done_in_burst = 0;
+        }
+        out.extend_from_slice(dst);
+        *tick += 1;
+    }
+    flush_sum_parts(
+        pages,
+        0,
+        scratch.sum_val.as_slice(),
+        scratch.sum_err.as_slice(),
+        done_in_burst,
+    );
+    true
+}
+
 /// Runs single-window mean over `slice.first_tick..slice.end_tick` without ring writes.
 /// Appends one tick of `pages.len()` floats per step into `out` (pre-reserved capacity).
 /// Returns `Ok(None)` if all ticks stayed finite, or `Ok(Some(tick))` at the first
@@ -258,9 +346,7 @@ pub(super) fn run_single_mean_dense<P: RingPageSlot>(
 ) -> Result<Option<usize>> {
     let stride = pages.len();
     let ticks_per_check = (1024 / stride).max(1);
-    let mut sum_val = FloatBuf::new(stride);
-    let mut sum_err = FloatBuf::new(stride);
-    let mut tick_out = FloatBuf::new(stride);
+    let mut scratch = SingleBurstScratch::new(stride);
     let mut tick = slice.first_tick;
     let mut since_check = 0_usize;
 
@@ -277,7 +363,7 @@ pub(super) fn run_single_mean_dense<P: RingPageSlot>(
             if !enter.iter().all(|value| value.is_finite()) {
                 return Ok(Some(tick));
             }
-            let dst = tick_out.as_mut_slice();
+            let dst = scratch.tick_out.as_mut_slice();
             advance_single_scalar_tick(pages, slice, tick, window, dst)?;
             out.extend_from_slice(dst);
             tick += 1;
@@ -285,63 +371,22 @@ pub(super) fn run_single_mean_dense<P: RingPageSlot>(
             since_check += stride;
             continue;
         }
-        load_sum_parts(pages, 0, sum_val.as_mut_slice(), sum_err.as_mut_slice());
-        let mut done_in_burst = 0_u32;
-        let burst_end = tick + burst;
-        while tick < burst_end {
-            let enter = &slice.data[tick * slice.width + slice.start..][..stride];
-            if !enter.iter().all(|value| value.is_finite()) {
-                flush_sum_parts(
-                    pages,
-                    0,
-                    sum_val.as_slice(),
-                    sum_err.as_slice(),
-                    done_in_burst,
-                );
-                return Ok(Some(tick));
-            }
-            let leave = &slice.data[(tick - window) * slice.width + slice.start..][..stride];
-            let dst = tick_out.as_mut_slice();
-            let ok = step_single_mean_tick(
-                sum_val.as_mut_slice(),
-                sum_err.as_mut_slice(),
-                enter,
-                leave,
-                dst,
-                window,
-            );
-            done_in_burst += 1;
-            if !ok {
-                flush_sum_parts(
-                    pages,
-                    0,
-                    sum_val.as_slice(),
-                    sum_err.as_slice(),
-                    done_in_burst,
-                );
-                repair_single_overflow(
-                    pages,
-                    slice,
-                    tick,
-                    window,
-                    sum_val.as_mut_slice(),
-                    sum_err.as_mut_slice(),
-                    dst,
-                );
-                done_in_burst = 0;
-            }
-            out.extend_from_slice(dst);
-            tick += 1;
-            *rows_done += stride;
-            since_check += stride;
-        }
-        flush_sum_parts(
+        let start_tick = tick;
+        let finished = run_single_mean_burst(
             pages,
-            0,
-            sum_val.as_slice(),
-            sum_err.as_slice(),
-            done_in_burst,
+            slice,
+            window,
+            &mut tick,
+            start_tick + burst,
+            &mut scratch,
+            out,
         );
+        let delta = (tick - start_tick) * stride;
+        *rows_done += delta;
+        since_check += delta;
+        if !finished {
+            return Ok(Some(tick));
+        }
     }
     Ok(None)
 }
@@ -446,6 +491,33 @@ fn step_dual_mean_diff_tick(
     ok
 }
 
+fn rebuild_group_sum(
+    acc: &mut NumericAccumulator,
+    slice: DenseSlice<'_>,
+    tick: usize,
+    entity: usize,
+    window: usize,
+    val: &mut f64,
+    err: &mut f64,
+) {
+    let hist_start = (tick + 1 - window) * slice.width + entity;
+    let hist_end = tick * slice.width + entity;
+    acc.rebuild_finite_sum(
+        slice.data[hist_start..=hist_end]
+            .iter()
+            .step_by(slice.width)
+            .copied(),
+    );
+    let (v, e) = acc.raw_sum_parts();
+    *val = v;
+    *err = e;
+}
+
+#[inline]
+fn pair_finite(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite()
+}
+
 fn repair_dual_overflow<P: RingPageSlot>(
     pages: &mut [P],
     slice: DenseSlice<'_>,
@@ -460,39 +532,34 @@ fn repair_dual_overflow<P: RingPageSlot>(
     let val1 = bufs.val1.as_mut_slice();
     let err1 = bufs.err1.as_mut_slice();
     for (offset, (slot, dst)) in pages.iter_mut().zip(out.iter_mut()).enumerate() {
-        let bad0 = !val0[offset].is_finite() || !err0[offset].is_finite();
-        let bad1 = !val1[offset].is_finite() || !err1[offset].is_finite();
-        if !bad0 && !bad1 {
+        let bad0 = !pair_finite(val0[offset], err0[offset]);
+        let bad1 = !pair_finite(val1[offset], err1[offset]);
+        if !(bad0 || bad1) {
             continue;
         }
         let entity = slice.start + offset;
-        let hist_end = tick * slice.width + entity;
         let numeric = slot.page_mut().numeric.as_mut().expect("numeric group");
         if bad0 {
-            let hist_start = (tick + 1 - windows[0]) * slice.width + entity;
-            let acc = &mut numeric[spec.left_group];
-            acc.rebuild_finite_sum(
-                slice.data[hist_start..=hist_end]
-                    .iter()
-                    .step_by(slice.width)
-                    .copied(),
+            rebuild_group_sum(
+                &mut numeric[spec.left_group],
+                slice,
+                tick,
+                entity,
+                windows[0],
+                &mut val0[offset],
+                &mut err0[offset],
             );
-            let (v, e) = acc.raw_sum_parts();
-            val0[offset] = v;
-            err0[offset] = e;
         }
         if bad1 {
-            let hist_start = (tick + 1 - windows[1]) * slice.width + entity;
-            let acc = &mut numeric[spec.right_group];
-            acc.rebuild_finite_sum(
-                slice.data[hist_start..=hist_end]
-                    .iter()
-                    .step_by(slice.width)
-                    .copied(),
+            rebuild_group_sum(
+                &mut numeric[spec.right_group],
+                slice,
+                tick,
+                entity,
+                windows[1],
+                &mut val1[offset],
+                &mut err1[offset],
             );
-            let (v, e) = acc.raw_sum_parts();
-            val1[offset] = v;
-            err1[offset] = e;
         }
         *dst = numeric[spec.left_group].mean() - numeric[spec.right_group].mean();
     }
@@ -537,6 +604,64 @@ fn advance_dual_scalar_tick<P: RingPageSlot>(
     Ok(())
 }
 
+struct DualBurstState {
+    bufs: DualSumBufs,
+    tick_out: FloatBuf,
+    spec: DualMeanSpec,
+    lr_windows: [usize; 2],
+}
+
+fn run_dual_mean_diff_burst<P: RingPageSlot>(
+    pages: &mut [P],
+    slice: DenseSlice<'_>,
+    tick: &mut usize,
+    burst_end: usize,
+    state: &mut DualBurstState,
+    out: &mut Vec<f64>,
+) -> bool {
+    let stride = pages.len();
+    state.bufs.load(pages, state.spec);
+    let mut done_in_burst = 0_u32;
+    while *tick < burst_end {
+        let enter = &slice.data[*tick * slice.width + slice.start..][..stride];
+        if !enter.iter().all(|value| value.is_finite()) {
+            state.bufs.flush(pages, state.spec, done_in_burst);
+            return false;
+        }
+        let leave_left =
+            &slice.data[(*tick - state.lr_windows[0]) * slice.width + slice.start..][..stride];
+        let leave_right =
+            &slice.data[(*tick - state.lr_windows[1]) * slice.width + slice.start..][..stride];
+        let dst = state.tick_out.as_mut_slice();
+        let ok = step_dual_mean_diff_tick(
+            &mut state.bufs,
+            enter,
+            leave_left,
+            leave_right,
+            dst,
+            state.lr_windows,
+        );
+        done_in_burst += 1;
+        if !ok {
+            state.bufs.flush(pages, state.spec, done_in_burst);
+            repair_dual_overflow(
+                pages,
+                slice,
+                *tick,
+                state.spec,
+                state.lr_windows,
+                &mut state.bufs,
+                dst,
+            );
+            done_in_burst = 0;
+        }
+        out.extend_from_slice(dst);
+        *tick += 1;
+    }
+    state.bufs.flush(pages, state.spec, done_in_burst);
+    true
+}
+
 /// Runs two-window rolling mean difference over `slice.first_tick..slice.end_tick`
 /// without ring writes, appending each tick into `out`.
 /// Returns `Ok(Some(tick))` if a non-finite sample is seen.
@@ -555,8 +680,12 @@ pub(super) fn run_dual_mean_diff_dense<P: RingPageSlot>(
         group_windows[spec.left_group],
         group_windows[spec.right_group],
     ];
-    let mut bufs = DualSumBufs::new(stride);
-    let mut tick_out = FloatBuf::new(stride);
+    let mut state = DualBurstState {
+        bufs: DualSumBufs::new(stride),
+        tick_out: FloatBuf::new(stride),
+        spec,
+        lr_windows,
+    };
     let mut tick = slice.first_tick;
     let mut since_check = 0_usize;
 
@@ -574,7 +703,7 @@ pub(super) fn run_dual_mean_diff_dense<P: RingPageSlot>(
             if !enter.iter().all(|value| value.is_finite()) {
                 return Ok(Some(tick));
             }
-            let dst = tick_out.as_mut_slice();
+            let dst = state.tick_out.as_mut_slice();
             advance_dual_scalar_tick(pages, slice, tick, spec, group_windows, dst)?;
             out.extend_from_slice(dst);
             tick += 1;
@@ -582,40 +711,15 @@ pub(super) fn run_dual_mean_diff_dense<P: RingPageSlot>(
             since_check += stride;
             continue;
         }
-        bufs.load(pages, spec);
-        let mut done_in_burst = 0_u32;
-        let burst_end = tick + burst;
-        while tick < burst_end {
-            let enter = &slice.data[tick * slice.width + slice.start..][..stride];
-            if !enter.iter().all(|value| value.is_finite()) {
-                bufs.flush(pages, spec, done_in_burst);
-                return Ok(Some(tick));
-            }
-            let leave_left =
-                &slice.data[(tick - lr_windows[0]) * slice.width + slice.start..][..stride];
-            let leave_right =
-                &slice.data[(tick - lr_windows[1]) * slice.width + slice.start..][..stride];
-            let dst = tick_out.as_mut_slice();
-            let ok = step_dual_mean_diff_tick(
-                &mut bufs,
-                enter,
-                leave_left,
-                leave_right,
-                dst,
-                lr_windows,
-            );
-            done_in_burst += 1;
-            if !ok {
-                bufs.flush(pages, spec, done_in_burst);
-                repair_dual_overflow(pages, slice, tick, spec, lr_windows, &mut bufs, dst);
-                done_in_burst = 0;
-            }
-            out.extend_from_slice(dst);
-            tick += 1;
-            *rows_done += stride;
-            since_check += stride;
+        let start_tick = tick;
+        let finished =
+            run_dual_mean_diff_burst(pages, slice, &mut tick, start_tick + burst, &mut state, out);
+        let delta = (tick - start_tick) * stride;
+        *rows_done += delta;
+        since_check += delta;
+        if !finished {
+            return Ok(Some(tick));
         }
-        bufs.flush(pages, spec, done_in_burst);
     }
     Ok(None)
 }
