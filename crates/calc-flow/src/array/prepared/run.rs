@@ -32,6 +32,94 @@ pub(super) fn execute(plan: &PreparedPlan, inputs: &[&NativeArray]) -> Result<Ve
     publish(plan, inputs, &mut slots, &memory)
 }
 
+fn try_reuse_unary(
+    step: &Step,
+    inputs: &[&NativeArray],
+    slots: &mut Slots,
+    memory: &mut Memory,
+    limits: &ArrayExecutionOptions,
+) -> Result<Option<Results>> {
+    let Operation::Unary {
+        owned: Some(owned), ..
+    } = &step.operation
+    else {
+        return Ok(None);
+    };
+    let arg = step.arguments[0];
+    if !step.release.contains(&arg)
+        || operand(inputs, slots, arg).dtype() != crate::array::ArrayDType::Float64
+    {
+        return Ok(None);
+    }
+    let index = arg - inputs.len();
+    let value = slots[index].take().expect("unary operand is available");
+    let footprint = Footprint::new(&value);
+    match value.try_take_f64() {
+        Ok(values) => {
+            let output = owned(values, limits)?;
+            memory.remove(&footprint);
+            #[cfg(test)]
+            assert_eq!(footprint.values, buffer_key(output.value_buffer()));
+            Ok(Some(smallvec![output]))
+        }
+        Err(value) => {
+            slots[index] = Some(value);
+            Ok(None)
+        }
+    }
+}
+
+fn can_reuse_binary_slot(
+    step: &Step,
+    inputs: &[&NativeArray],
+    slots: &Slots,
+    left: usize,
+    right: usize,
+) -> bool {
+    left != right
+        && step.release.contains(&left)
+        && elementwise::can_reuse_left(
+            operand(inputs, slots, left).view(),
+            operand(inputs, slots, right).view(),
+        )
+}
+
+fn try_reuse_binary(
+    step: &Step,
+    inputs: &[&NativeArray],
+    slots: &mut Slots,
+    memory: &mut Memory,
+    limits: &ArrayExecutionOptions,
+) -> Result<Option<Results>> {
+    let Operation::Binary {
+        owned: Some(owned), ..
+    } = &step.operation
+    else {
+        return Ok(None);
+    };
+    let left = step.arguments[0];
+    let right = step.arguments[1];
+    if !can_reuse_binary_slot(step, inputs, slots, left, right) {
+        return Ok(None);
+    }
+    let index = left - inputs.len();
+    let value = slots[index].take().expect("left operand is available");
+    let footprint = Footprint::new(&value);
+    match value.try_take_f64() {
+        Ok(values) => {
+            let output = owned(values, operand(inputs, slots, right).view(), limits)?;
+            memory.remove(&footprint);
+            #[cfg(test)]
+            assert_eq!(footprint.values, buffer_key(output.value_buffer()));
+            Ok(Some(smallvec![output]))
+        }
+        Err(value) => {
+            slots[index] = Some(value);
+            Ok(None)
+        }
+    }
+}
+
 fn evaluate(
     step: &Step,
     inputs: &[&NativeArray],
@@ -39,33 +127,11 @@ fn evaluate(
     memory: &mut Memory,
     limits: &ArrayExecutionOptions,
 ) -> Result<Results> {
-    if let Operation::Binary {
-        owned: Some(owned), ..
-    } = &step.operation
-    {
-        let left = step.arguments[0];
-        let right = step.arguments[1];
-        if left != right
-            && step.release.contains(&left)
-            && elementwise::can_reuse_left(
-                operand(inputs, slots, left).view(),
-                operand(inputs, slots, right).view(),
-            )
-        {
-            let index = left - inputs.len();
-            let value = slots[index].take().expect("left operand is available");
-            let footprint = Footprint::new(&value);
-            match value.try_take_f64() {
-                Ok(values) => {
-                    let output = owned(values, operand(inputs, slots, right).view(), limits)?;
-                    memory.remove(&footprint);
-                    #[cfg(test)]
-                    assert_eq!(footprint.values, buffer_key(output.value_buffer()));
-                    return Ok(smallvec![output]);
-                }
-                Err(value) => slots[index] = Some(value),
-            }
-        }
+    if let Some(reused) = try_reuse_unary(step, inputs, slots, memory, limits)? {
+        return Ok(reused);
+    }
+    if let Some(reused) = try_reuse_binary(step, inputs, slots, memory, limits)? {
+        return Ok(reused);
     }
     let args = step
         .arguments

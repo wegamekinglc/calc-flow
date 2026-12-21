@@ -19,6 +19,8 @@ use super::{
 use crate::array::provider::shape::Shape;
 
 type Unary = fn(ArrayView<'_>, &ArrayExecutionOptions) -> Result<NativeArray>;
+pub(super) type OwnedUnary =
+    fn(elementwise::OwnedF64, &ArrayExecutionOptions) -> Result<NativeArray>;
 type Binary = fn(ArrayView<'_>, ArrayView<'_>, &ArrayExecutionOptions) -> Result<NativeArray>;
 pub(super) type OwnedBinary =
     fn(elementwise::OwnedF64, ArrayView<'_>, &ArrayExecutionOptions) -> Result<NativeArray>;
@@ -27,7 +29,10 @@ pub(super) type Results = SmallVec<[NativeArray; 3]>;
 
 pub(super) enum Operation {
     Literal(Scalar),
-    Unary(Unary),
+    Unary {
+        normal: Unary,
+        owned: Option<OwnedUnary>,
+    },
     Binary {
         normal: Binary,
         owned: Option<OwnedBinary>,
@@ -116,13 +121,13 @@ impl Operation {
     }
 
     fn pointwise(kind: Kind) -> Option<Self> {
-        const UNARY: [(Kind, Unary); 6] = [
-            (Kind::Neg, array::neg),
-            (Kind::Abs, array::abs),
-            (Kind::Sqrt, array::sqrt),
-            (Kind::Log, array::log),
-            (Kind::Exp, array::exp),
-            (Kind::LogicalNot, array::logical_not),
+        const UNARY: [(Kind, Unary, Option<OwnedUnary>); 6] = [
+            (Kind::Neg, array::neg, Some(elementwise::neg_owned)),
+            (Kind::Abs, array::abs, Some(elementwise::abs_owned)),
+            (Kind::Sqrt, array::sqrt, Some(elementwise::sqrt_owned)),
+            (Kind::Log, array::log, Some(elementwise::log_owned)),
+            (Kind::Exp, array::exp, Some(elementwise::exp_owned)),
+            (Kind::LogicalNot, array::logical_not, None),
         ];
         const BINARY: [(Kind, Binary, Option<OwnedBinary>); 14] = [
             (Kind::Add, array::add, Some(elementwise::add_owned)),
@@ -153,7 +158,9 @@ impl Operation {
 
         UNARY
             .iter()
-            .find_map(|&(candidate, kernel)| matches_kind(candidate).then_some(Self::Unary(kernel)))
+            .find_map(|&(candidate, normal, owned)| {
+                matches_kind(candidate).then_some(Self::Unary { normal, owned })
+            })
             .or_else(|| {
                 BINARY.iter().find_map(|&(candidate, normal, owned)| {
                     matches_kind(candidate).then_some(Self::Binary { normal, owned })
@@ -165,7 +172,7 @@ impl Operation {
     pub(super) const fn arity(&self) -> usize {
         match self {
             Self::Literal(_) => 0,
-            Self::Unary(_)
+            Self::Unary { .. }
             | Self::Sma(_)
             | Self::Bbands(_)
             | Self::Stochrsi(_)
@@ -183,7 +190,7 @@ impl Operation {
     ) -> Result<Results> {
         let result = match self {
             Self::Literal(value) => value.array(limits),
-            Self::Unary(f) => f(args[0].view(), limits),
+            Self::Unary { normal, .. } => normal(args[0].view(), limits),
             Self::Binary { normal, .. } => normal(args[0].view(), args[1].view(), limits),
             Self::Where => array::where_(args[0].view(), args[1].view(), args[2].view(), limits),
             Self::Bop => ta::Bop::new(*limits).run(args[0], args[1], args[2], args[3]),

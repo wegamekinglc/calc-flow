@@ -5,7 +5,7 @@ use calc_flow::array::{
 };
 use datafusion::arrow::{
     array::{Array, BooleanArray, PrimitiveArray, cast::AsArray},
-    buffer::BooleanBuffer,
+    buffer::{BooleanBuffer, Buffer},
     datatypes::{ArrowPrimitiveType, Float32Type, Float64Type, Int32Type},
 };
 use numpy::{PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
@@ -254,14 +254,39 @@ fn int32_numpy_snapshot(
     NativeArray::from_i32(values, shape, None).map_err(crate::error::to_py_err)
 }
 
+fn pack_bool_slice(values: &[bool]) -> BooleanBuffer {
+    let (groups, tail) = values.as_chunks::<8>();
+    let mut bytes = Vec::with_capacity(values.len().div_ceil(8));
+    for group in groups {
+        let mut byte = 0_u8;
+        for (bit, &flag) in group.iter().enumerate() {
+            byte |= u8::from(flag) << bit;
+        }
+        bytes.push(byte);
+    }
+    if !tail.is_empty() {
+        let mut byte = 0_u8;
+        for (bit, &flag) in tail.iter().enumerate() {
+            byte |= u8::from(flag) << bit;
+        }
+        bytes.push(byte);
+    }
+    BooleanBuffer::new(Buffer::from_vec(bytes), 0, values.len())
+}
+
 fn boolean_numpy_snapshot(values: &Bound<'_, PyAny>) -> PyResult<NativeArray> {
-    let (values, shape) = copy_numpy::<bool>(values)?;
-    NativeArray::from_boolean(
-        BooleanBuffer::collect_bool(values.len(), |index| values[index]),
-        shape,
-        None,
-    )
-    .map_err(crate::error::to_py_err)
+    let array = values
+        .cast::<PyArrayDyn<bool>>()
+        .map_err(|_| invalid("input.dtype", "expected a typed NumPy ndarray"))?;
+    let shape = array.shape().to_vec();
+    let readonly = array.readonly();
+    let bits = if let Ok(slice) = readonly.as_slice() {
+        pack_bool_slice(slice)
+    } else {
+        let copied: Vec<bool> = readonly.as_array().iter().copied().collect();
+        pack_bool_slice(&copied)
+    };
+    NativeArray::from_boolean(bits, shape, None).map_err(crate::error::to_py_err)
 }
 
 fn f32_numpy_snapshot(values: &Bound<'_, PyAny>) -> PyResult<NativeArray> {
@@ -281,7 +306,12 @@ fn copy_numpy<T: numpy::Element + Copy>(
         .cast::<PyArrayDyn<T>>()
         .map_err(|_| invalid("input.dtype", "expected a typed NumPy ndarray"))?;
     let shape = array.shape().to_vec();
-    let copied = array.readonly().as_array().iter().copied().collect();
+    let readonly = array.readonly();
+    let copied = if let Ok(slice) = readonly.as_slice() {
+        slice.to_vec()
+    } else {
+        readonly.as_array().iter().copied().collect()
+    };
     Ok((copied, shape))
 }
 
@@ -410,6 +440,11 @@ fn invalid(field: &str, message: &str) -> PyErr {
         field: field.into(),
         message: message.into(),
     })
+}
+
+#[pyfunction]
+fn _native_array_from_numpy(values: &Bound<'_, PyAny>) -> PyResult<PyNativeArray> {
+    numpy_snapshot(values).map(PyNativeArray::from_inner)
 }
 
 #[pyfunction]
@@ -783,9 +818,14 @@ fn _native_array_transpose(
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNativeArray>()?;
-    module.add_function(wrap_pyfunction!(_native_array_from_bytes, module)?)?;
-    module.add_function(wrap_pyfunction!(_native_array_from_arrow, module)?)?;
+    register_ingestion(module)?;
     register_calculations(module)
+}
+
+fn register_ingestion(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(_native_array_from_numpy, module)?)?;
+    module.add_function(wrap_pyfunction!(_native_array_from_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(_native_array_from_arrow, module)?)
 }
 
 fn register_calculations(module: &Bound<'_, PyModule>) -> PyResult<()> {

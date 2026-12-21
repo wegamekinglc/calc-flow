@@ -7,6 +7,7 @@ use datafusion::common::float_semantics::normalize_float;
 use super::{ArrayDType, ArrayExecutionOptions, NativeArray, control, invalid};
 use crate::Result;
 
+mod packed;
 mod view;
 
 pub use view::ArrayView;
@@ -304,23 +305,150 @@ fn primitive_output<T: PrimitiveOutput>(
     Ok(result)
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches &mut dyn FnMut() -> Result<()> fallback signature"
+)]
+fn noop_check() -> Result<()> {
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct EvalLayout<'a> {
+    dtype: ArrayDType,
+    shape: Shape,
+    nullable: bool,
+    execution: &'a ArrayExecutionOptions,
+}
+
 fn numeric_unary(
     input: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
-    check: &mut dyn FnMut() -> Result<()>,
+    heavy: bool,
     operation32: Option<fn(f32) -> f32>,
-    mut operation64: impl FnMut(f64) -> f64,
+    operation64: impl Fn(f64) -> f64 + Sync,
 ) -> Result<NativeArray> {
     let dtype = numeric_dtype(input, "inputs.input.dtype")?;
     let shape = resolve_shape(&[(input, "inputs.input.shape")])?;
     if let (ArrayDType::Float32, Some(operation32)) = (dtype, operation32) {
-        primitive_output(shape, input.has_nulls(), execution, check, |index| {
+        if let Some(fast) = packed::try_unary_f32(input, shape, execution, None, operation32) {
+            return fast;
+        }
+        return primitive_output(
+            shape,
+            input.has_nulls(),
+            execution,
+            &mut noop_check,
+            |index| input.number32(index).map(operation32),
+        );
+    }
+    if let Some(fast) = packed::try_unary_f64(input, shape, execution, None, heavy, &operation64) {
+        return fast;
+    }
+    primitive_output(
+        shape,
+        input.has_nulls(),
+        execution,
+        &mut noop_check,
+        |index| input.number64(index).map(&operation64),
+    )
+}
+
+fn numeric_unary_checked(
+    input: ArrayView<'_>,
+    execution: &ArrayExecutionOptions,
+    check: &mut dyn FnMut() -> Result<()>,
+    heavy: bool,
+    operation32: Option<fn(f32) -> f32>,
+    operation64: impl Fn(f64) -> f64 + Sync,
+) -> Result<NativeArray> {
+    let dtype = numeric_dtype(input, "inputs.input.dtype")?;
+    let shape = resolve_shape(&[(input, "inputs.input.shape")])?;
+    if let (ArrayDType::Float32, Some(operation32)) = (dtype, operation32) {
+        if let Some(fast) = packed::try_unary_f32(input, shape, execution, Some(check), operation32)
+        {
+            return fast;
+        }
+        return primitive_output(shape, input.has_nulls(), execution, check, |index| {
             input.number32(index).map(operation32)
-        })
-    } else {
-        primitive_output(shape, input.has_nulls(), execution, check, |index| {
-            input.number64(index).map(&mut operation64)
-        })
+        });
+    }
+    if let Some(fast) =
+        packed::try_unary_f64(input, shape, execution, Some(check), heavy, &operation64)
+    {
+        return fast;
+    }
+    primitive_output(shape, input.has_nulls(), execution, check, |index| {
+        input.number64(index).map(&operation64)
+    })
+}
+
+fn numeric_binary_fallback(
+    layout: EvalLayout<'_>,
+    left: ArrayView<'_>,
+    right: ArrayView<'_>,
+    check: &mut dyn FnMut() -> Result<()>,
+    operation32: impl Fn(f32, f32) -> f32,
+    operation64: impl Fn(f64, f64) -> f64,
+) -> Result<NativeArray> {
+    let left = BroadcastView::new(left, layout.shape);
+    let right = BroadcastView::new(right, layout.shape);
+    match layout.dtype {
+        ArrayDType::Float32 => primitive_output(
+            layout.shape,
+            layout.nullable,
+            layout.execution,
+            check,
+            |index| {
+                left.number32(index)
+                    .zip(right.number32(index))
+                    .map(|(l, r)| operation32(l, r))
+            },
+        ),
+        ArrayDType::Float64 => primitive_output(
+            layout.shape,
+            layout.nullable,
+            layout.execution,
+            check,
+            |index| {
+                left.number64(index)
+                    .zip(right.number64(index))
+                    .map(|(l, r)| operation64(l, r))
+            },
+        ),
+        ArrayDType::Boolean | ArrayDType::Int32 => unreachable!("floating dtype was validated"),
+    }
+}
+
+fn try_binary_packed(
+    layout: EvalLayout<'_>,
+    left: ArrayView<'_>,
+    right: ArrayView<'_>,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+    heavy: bool,
+    operation32: &(impl Fn(f32, f32) -> f32 + Sync),
+    operation64: &(impl Fn(f64, f64) -> f64 + Sync),
+) -> Option<Result<NativeArray>> {
+    match layout.dtype {
+        ArrayDType::Float32 => packed::try_binary_f32(
+            left,
+            right,
+            layout.shape,
+            layout.execution,
+            check,
+            heavy,
+            operation32,
+        ),
+        ArrayDType::Float64 => packed::try_binary_f64(
+            left,
+            right,
+            layout.shape,
+            layout.execution,
+            check,
+            heavy,
+            operation64,
+        ),
+        ArrayDType::Boolean | ArrayDType::Int32 => None,
     }
 }
 
@@ -328,28 +456,62 @@ fn numeric_binary(
     left: ArrayView<'_>,
     right: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
-    check: &mut dyn FnMut() -> Result<()>,
-    mut operation32: impl FnMut(f32, f32) -> f32,
-    mut operation64: impl FnMut(f64, f64) -> f64,
+    heavy: bool,
+    operation32: impl Fn(f32, f32) -> f32 + Sync,
+    operation64: impl Fn(f64, f64) -> f64 + Sync,
 ) -> Result<NativeArray> {
     let dtype = numeric_promotion(left, right)?;
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
-    let nullable = left.has_nulls() || right.has_nulls();
-    let left = BroadcastView::new(left, shape);
-    let right = BroadcastView::new(right, shape);
-    match dtype {
-        ArrayDType::Float32 => primitive_output(shape, nullable, execution, check, |index| {
-            left.number32(index)
-                .zip(right.number32(index))
-                .map(|(left, right)| operation32(left, right))
-        }),
-        ArrayDType::Float64 => primitive_output(shape, nullable, execution, check, |index| {
-            left.number64(index)
-                .zip(right.number64(index))
-                .map(|(left, right)| operation64(left, right))
-        }),
-        ArrayDType::Boolean | ArrayDType::Int32 => unreachable!("floating dtype was validated"),
+    let layout = EvalLayout {
+        dtype,
+        shape,
+        nullable: left.has_nulls() || right.has_nulls(),
+        execution,
+    };
+    if let Some(fast) =
+        try_binary_packed(layout, left, right, None, heavy, &operation32, &operation64)
+    {
+        return fast;
     }
+    numeric_binary_fallback(
+        layout,
+        left,
+        right,
+        &mut noop_check,
+        operation32,
+        operation64,
+    )
+}
+
+fn numeric_binary_checked(
+    left: ArrayView<'_>,
+    right: ArrayView<'_>,
+    execution: &ArrayExecutionOptions,
+    check: &mut dyn FnMut() -> Result<()>,
+    heavy: bool,
+    operation32: impl Fn(f32, f32) -> f32 + Sync,
+    operation64: impl Fn(f64, f64) -> f64 + Sync,
+) -> Result<NativeArray> {
+    let dtype = numeric_promotion(left, right)?;
+    let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
+    let layout = EvalLayout {
+        dtype,
+        shape,
+        nullable: left.has_nulls() || right.has_nulls(),
+        execution,
+    };
+    if let Some(fast) = try_binary_packed(
+        layout,
+        left,
+        right,
+        Some(check),
+        heavy,
+        &operation32,
+        &operation64,
+    ) {
+        return fast;
+    }
+    numeric_binary_fallback(layout, left, right, check, operation32, operation64)
 }
 
 pub(super) struct OwnedF64 {
@@ -362,7 +524,7 @@ fn numeric_owned(
     left: OwnedF64,
     right: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
-    mut operation: impl FnMut(f64, f64) -> f64,
+    operation: impl Fn(f64, f64) -> f64 + Sync,
 ) -> Result<NativeArray> {
     let OwnedF64 {
         mut values,
@@ -385,13 +547,7 @@ fn numeric_owned(
         - size_of_val(values.as_slice())
         - size_of_val(shape.as_ref());
     execution.validate_allocation(len, bytes, 0)?;
-    if !nullable
-        && right.shape() == shape.as_ref()
-        && let Some(right) = right.packed_f64()
-    {
-        for (left, &right) in values.iter_mut().zip(right) {
-            *left = operation(*left, right);
-        }
+    if !nullable && packed::apply_owned_binary_dense(&mut values, &shape, right, &operation) {
         return NativeArray::from_f64(values, shape.into_vec(), None);
     }
     let validity = update_broadcast_values(
@@ -432,14 +588,17 @@ pub(super) fn can_reuse_left(left: ArrayView<'_>, right: ArrayView<'_>) -> bool 
 }
 
 macro_rules! unary {
-    ($name:ident, $checked:ident, $doc:literal, $f32:expr, $f64:expr) => {
+    ($name:ident, $checked:ident, $owned:ident, $heavy:expr, $doc:literal, $f32:expr, $f64:expr) => {
         #[doc = $doc]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for non-floating input or exceeded output limits."]
         pub fn $name(input: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
-            $checked(input, execution, &mut || Ok(()))
+            numeric_unary(input, execution, $heavy, $f32, $f64)
         }
         pub(super) fn $checked(input: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
-            numeric_unary(input, execution, check, $f32, $f64)
+            numeric_unary_checked(input, execution, check, $heavy, $f32, $f64)
+        }
+        pub(super) fn $owned(left: OwnedF64, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
+            packed::unary_owned_f64(left, execution, $heavy, $f64)
         }
     };
 }
@@ -447,6 +606,8 @@ macro_rules! unary {
 unary!(
     neg,
     neg_checked,
+    neg_owned,
+    false,
     "Negates floating values, propagating nulls.",
     Some(|value| -value),
     |value| -value
@@ -454,6 +615,8 @@ unary!(
 unary!(
     abs,
     abs_checked,
+    abs_owned,
+    false,
     "Returns floating absolute values, propagating nulls.",
     Some(f32::abs),
     f64::abs
@@ -461,6 +624,8 @@ unary!(
 unary!(
     sqrt,
     sqrt_checked,
+    sqrt_owned,
+    true,
     "Returns Float64 square roots. Negative finite values yield valid NaNs.",
     None,
     f64::sqrt
@@ -468,6 +633,8 @@ unary!(
 unary!(
     log,
     log_checked,
+    log_owned,
+    true,
     "Returns Float64 natural logarithms with valid IEEE special values.",
     None,
     f64::ln
@@ -475,6 +642,8 @@ unary!(
 unary!(
     exp,
     exp_checked,
+    exp_owned,
+    true,
     "Returns Float64 exponentials with valid IEEE special values.",
     None,
     f64::exp
@@ -485,10 +654,10 @@ macro_rules! binary {
         #[doc = $doc]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
-            $checked(left, right, execution, &mut || Ok(()))
+            numeric_binary(left, right, execution, false, |left, right| left $operator right, |left, right| left $operator right)
         }
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
-            numeric_binary(left, right, execution, check, |left, right| left $operator right, |left, right| left $operator right)
+            numeric_binary_checked(left, right, execution, check, false, |left, right| left $operator right, |left, right| left $operator right)
         }
         pub(super) fn $owned(left: OwnedF64, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             numeric_owned(left, right, execution, |left, right| left $operator right)
@@ -512,15 +681,11 @@ pub fn pow(
     right: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    pow_checked(left, right, execution, &mut || Ok(()))
+    validate_pow_inputs(left, right)?;
+    numeric_binary(left, right, execution, true, f32::powf, f64::powf)
 }
 
-pub(super) fn pow_checked(
-    left: ArrayView<'_>,
-    right: ArrayView<'_>,
-    execution: &ArrayExecutionOptions,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<NativeArray> {
+fn validate_pow_inputs(left: ArrayView<'_>, right: ArrayView<'_>) -> Result<()> {
     numeric_dtype(left, "inputs.left.dtype")?;
     numeric_dtype(right, "inputs.right.dtype")?;
     if !right.is_scalar() {
@@ -533,7 +698,17 @@ pub(super) fn pow_checked(
             "requires a finite non-null scalar exponent with magnitude at most 64",
         ));
     }
-    numeric_binary(left, right, execution, check, f32::powf, f64::powf)
+    Ok(())
+}
+
+pub(super) fn pow_checked(
+    left: ArrayView<'_>,
+    right: ArrayView<'_>,
+    execution: &ArrayExecutionOptions,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<NativeArray> {
+    validate_pow_inputs(left, right)?;
+    numeric_binary_checked(left, right, execution, check, true, f32::powf, f64::powf)
 }
 
 fn boolean_dtype(input: ArrayView<'_>, field: &str) -> Result<()> {
@@ -590,93 +765,131 @@ fn packed_scalar_f64<'a>(
     Some((vector.packed_f64()?, scalar, scalar_on_left))
 }
 
-fn compare_packed_f64(
-    values: &[f64],
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
+fn compare_dtype(left: ArrayView<'_>, right: ArrayView<'_>) -> Result<ArrayDType> {
+    if left.dtype() == ArrayDType::Int32 && right.dtype() == ArrayDType::Int32 {
+        Ok(ArrayDType::Int32)
+    } else {
+        numeric_promotion(left, right)
+    }
+}
+
+fn compare_int_fallback(
+    layout: EvalLayout<'_>,
+    left: BroadcastView<'_>,
+    right: BroadcastView<'_>,
     check: &mut dyn FnMut() -> Result<()>,
-    mut predicate: impl FnMut(f64) -> bool,
+    mut compare_integer: impl FnMut(i32, i32) -> bool,
 ) -> Result<NativeArray> {
-    check()?;
-    validate_output(ArrayDType::Boolean, shape, false, execution)?;
-    let (groups, tail) = values.as_chunks::<8>();
-    let mut mask = Vec::with_capacity(shape.len.div_ceil(8));
-    for block in groups.chunks(control::CHECK_INTERVAL / 8) {
-        check()?;
-        mask.extend(block.iter().map(|group| {
-            group.iter().enumerate().fold(0, |byte, (bit, &value)| {
-                byte | (u8::from(predicate(value)) << bit)
-            })
-        }));
-    }
-    if !tail.is_empty() {
-        control::checkpoint(groups.len() * 8, check)?;
-        mask.push(tail.iter().enumerate().fold(0, |byte, (bit, &value)| {
-            byte | (u8::from(predicate(value)) << bit)
-        }));
-    }
-    control::finish(
-        NativeArray::from_boolean(
-            BooleanBuffer::new(Buffer::from_vec(mask), 0, shape.len),
-            shape.owned(),
-            None,
-        ),
+    boolean_output(
+        layout.shape,
+        layout.nullable,
+        layout.execution,
         check,
+        |index| Some(compare_integer(left.int32(index)?, right.int32(index)?)),
     )
 }
 
-fn compare(
-    left: ArrayView<'_>,
-    right: ArrayView<'_>,
-    execution: &ArrayExecutionOptions,
+fn compare_f32_fallback(
+    layout: EvalLayout<'_>,
+    left: BroadcastView<'_>,
+    right: BroadcastView<'_>,
     check: &mut dyn FnMut() -> Result<()>,
     mut compare_f32: impl FnMut(f32, f32) -> bool,
-    mut compare_f64: impl FnMut(f64, f64) -> bool,
-    mut compare_integer: impl FnMut(i32, i32) -> bool,
 ) -> Result<NativeArray> {
-    let dtype = if left.dtype() == ArrayDType::Int32 && right.dtype() == ArrayDType::Int32 {
-        ArrayDType::Int32
-    } else {
-        numeric_promotion(left, right)?
-    };
+    boolean_output(
+        layout.shape,
+        layout.nullable,
+        layout.execution,
+        check,
+        |index| {
+            Some(compare_f32(
+                normalize_float(left.number32(index)?),
+                normalize_float(right.number32(index)?),
+            ))
+        },
+    )
+}
+
+fn compare_f64_fallback(
+    layout: EvalLayout<'_>,
+    left: BroadcastView<'_>,
+    right: BroadcastView<'_>,
+    check: &mut dyn FnMut() -> Result<()>,
+    mut compare_f64: impl FnMut(f64, f64) -> bool,
+) -> Result<NativeArray> {
+    boolean_output(
+        layout.shape,
+        layout.nullable,
+        layout.execution,
+        check,
+        |index| {
+            Some(compare_f64(
+                normalize_float(left.number64(index)?),
+                normalize_float(right.number64(index)?),
+            ))
+        },
+    )
+}
+
+fn compare_fallback(
+    layout: EvalLayout<'_>,
+    left: BroadcastView<'_>,
+    right: BroadcastView<'_>,
+    check: &mut dyn FnMut() -> Result<()>,
+    compare_f32: impl FnMut(f32, f32) -> bool,
+    compare_f64: impl FnMut(f64, f64) -> bool,
+    compare_integer: impl FnMut(i32, i32) -> bool,
+) -> Result<NativeArray> {
+    match layout.dtype {
+        ArrayDType::Int32 => compare_int_fallback(layout, left, right, check, compare_integer),
+        ArrayDType::Float32 => compare_f32_fallback(layout, left, right, check, compare_f32),
+        ArrayDType::Float64 => compare_f64_fallback(layout, left, right, check, compare_f64),
+        ArrayDType::Boolean => unreachable!("numeric comparisons require numeric operands"),
+    }
+}
+
+fn compare(
+    (left, right): (ArrayView<'_>, ArrayView<'_>),
+    execution: &ArrayExecutionOptions,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+    op: packed::CmpOp,
+    compare_f32: impl FnMut(f32, f32) -> bool,
+    compare_f64: impl FnMut(f64, f64) -> bool,
+    compare_integer: impl FnMut(i32, i32) -> bool,
+) -> Result<NativeArray> {
+    let dtype = compare_dtype(left, right)?;
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
     let nullable = left.has_nulls() || right.has_nulls();
     if dtype == ArrayDType::Float64
         && !nullable
         && let Some((values, scalar, scalar_on_left)) = packed_scalar_f64(left, right, shape)
     {
-        let scalar = normalize_float(scalar.number64(0).expect("non-null comparison scalar"));
-        return if scalar_on_left {
-            compare_packed_f64(values, shape, execution, check, |value| {
-                compare_f64(scalar, normalize_float(value))
-            })
-        } else {
-            compare_packed_f64(values, shape, execution, check, |value| {
-                compare_f64(normalize_float(value), scalar)
-            })
-        };
+        let scalar = scalar.number64(0).expect("non-null comparison scalar");
+        return packed::compare_f64_scalar(
+            values,
+            scalar,
+            scalar_on_left,
+            op,
+            shape,
+            execution,
+            check,
+        );
     }
-    let left = BroadcastView::new(left, shape);
-    let right = BroadcastView::new(right, shape);
-    match dtype {
-        ArrayDType::Int32 => boolean_output(shape, nullable, execution, check, |index| {
-            Some(compare_integer(left.int32(index)?, right.int32(index)?))
-        }),
-        // Match DataFusion comparisons without normalizing or widening the input buffers.
-        ArrayDType::Float32 => boolean_output(shape, nullable, execution, check, |index| {
-            Some(compare_f32(
-                normalize_float(left.number32(index)?),
-                normalize_float(right.number32(index)?),
-            ))
-        }),
-        ArrayDType::Float64 => boolean_output(shape, nullable, execution, check, |index| {
-            Some(compare_f64(
-                normalize_float(left.number64(index)?),
-                normalize_float(right.number64(index)?),
-            ))
-        }),
-        ArrayDType::Boolean => unreachable!("numeric comparisons require numeric operands"),
-    }
+    let layout = EvalLayout {
+        dtype,
+        shape,
+        nullable,
+        execution,
+    };
+    compare_fallback(
+        layout,
+        BroadcastView::new(left, shape),
+        BroadcastView::new(right, shape),
+        check.unwrap_or(&mut noop_check),
+        compare_f32,
+        compare_f64,
+        compare_integer,
+    )
 }
 
 fn boolean_binary(
@@ -698,44 +911,48 @@ fn boolean_binary(
 }
 
 macro_rules! ordered {
-    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident) => {
+    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident, $cmp_op:ident) => {
         #[doc = concat!("Compares floating or Int32 operands using `", stringify!($operator), "`, propagating nulls.")]
         #[doc = "\nFloating comparisons use IEEE total order with signed zeros treated as equal."]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible floating or Int32 operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
-            $checked(left, right, execution, &mut || Ok(()))
+            compare((left, right), execution, None, packed::CmpOp::$cmp_op, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
         }
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
-            compare(left, right, execution, check, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
+            compare((left, right), execution, Some(check), packed::CmpOp::$cmp_op, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
         }
     };
 }
 
-ordered!(less, less_checked, <, is_lt);
-ordered!(less_equal, less_equal_checked, <=, is_le);
-ordered!(greater, greater_checked, >, is_gt);
-ordered!(greater_equal, greater_equal_checked, >=, is_ge);
+ordered!(less, less_checked, <, is_lt, Lt);
+ordered!(less_equal, less_equal_checked, <=, is_le, Le);
+ordered!(greater, greater_checked, >, is_gt, Gt);
+ordered!(greater_equal, greater_equal_checked, >=, is_ge, Ge);
 
 macro_rules! equality {
-    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident) => {
+    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident, $cmp_op:ident) => {
         #[doc = concat!("Compares floating, Int32 or Boolean operands using `", stringify!($operator), "`, propagating nulls.")]
         #[doc = "\nFloating comparisons use IEEE total order with signed zeros treated as equal."]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible operand types or shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
-            $checked(left, right, execution, &mut || Ok(()))
+            if left.dtype() == ArrayDType::Boolean {
+                boolean_binary(left, right, execution, &mut || Ok(()), |left, right| Some(left? $operator right?))
+            } else {
+                compare((left, right), execution, None, packed::CmpOp::$cmp_op, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
+            }
         }
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
             if left.dtype() == ArrayDType::Boolean {
                 boolean_binary(left, right, execution, check, |left, right| Some(left? $operator right?))
             } else {
-                compare(left, right, execution, check, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
+                compare((left, right), execution, Some(check), packed::CmpOp::$cmp_op, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
             }
         }
     };
 }
 
-equality!(equal, equal_checked, ==, is_eq);
-equality!(not_equal, not_equal_checked, !=, is_ne);
+equality!(equal, equal_checked, ==, is_eq, Eq);
+equality!(not_equal, not_equal_checked, !=, is_ne, Ne);
 
 /// Negates Boolean values, propagating nulls.
 ///
@@ -888,33 +1105,7 @@ pub fn where_(
     if_false: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    where_checked(condition, if_true, if_false, execution, &mut || Ok(()))
-}
-
-fn where_packed_f64(
-    condition: &BooleanBuffer,
-    (values, scalar, scalar_on_true): (&[f64], ArrayView<'_>, bool),
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<NativeArray> {
-    check()?;
-    validate_output(ArrayDType::Float64, shape, false, execution)?;
-    let mut result = Vec::with_capacity(shape.len);
-    let mut bits = condition.iter();
-    let mut scalar_value = None;
-    for block in values.chunks(control::CHECK_INTERVAL) {
-        check()?;
-        result.extend(block.iter().zip(bits.by_ref()).map(|(value, bit)| {
-            if bit == scalar_on_true {
-                *scalar_value
-                    .get_or_insert_with(|| scalar.number64(0).expect("non-null selection scalar"))
-            } else {
-                *value
-            }
-        }));
-    }
-    control::finish(NativeArray::from_f64(result, shape.owned(), None), check)
+    where_impl(condition, if_true, if_false, execution, None)
 }
 
 pub(super) fn where_checked(
@@ -924,55 +1115,135 @@ pub(super) fn where_checked(
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
+    where_impl(condition, if_true, if_false, execution, Some(check))
+}
+
+enum DenseWhere<'a> {
+    Scalar(&'a BooleanBuffer, (&'a [f64], ArrayView<'a>, bool)),
+    Pair(&'a BooleanBuffer, &'a [f64], &'a [f64]),
+}
+
+fn classify_where_f64<'a>(
+    condition: ArrayView<'a>,
+    if_true: ArrayView<'a>,
+    if_false: ArrayView<'a>,
+    shape: Shape,
+) -> Option<DenseWhere<'a>> {
+    if condition.has_nulls() || condition.len() != shape.len {
+        return None;
+    }
+    let bits = condition.packed_boolean()?;
+    if let Some(operands) = packed_scalar_f64(if_true, if_false, shape) {
+        return Some(DenseWhere::Scalar(bits, operands));
+    }
+    if if_true.len() == shape.len && if_false.len() == shape.len {
+        let (lhs, rhs) = if_true.packed_f64().zip(if_false.packed_f64())?;
+        return Some(DenseWhere::Pair(bits, lhs, rhs));
+    }
+    None
+}
+
+fn where_fallback(
+    layout: EvalLayout<'_>,
+    condition: BroadcastView<'_>,
+    if_true: BroadcastView<'_>,
+    if_false: BroadcastView<'_>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<NativeArray> {
+    match layout.dtype {
+        ArrayDType::Float32 => primitive_output(
+            layout.shape,
+            layout.nullable,
+            layout.execution,
+            check,
+            |index| {
+                select(
+                    condition.boolean(index),
+                    if_true,
+                    if_false,
+                    index,
+                    BroadcastView::number32,
+                )
+            },
+        ),
+        ArrayDType::Float64 => primitive_output(
+            layout.shape,
+            layout.nullable,
+            layout.execution,
+            check,
+            |index| {
+                select(
+                    condition.boolean(index),
+                    if_true,
+                    if_false,
+                    index,
+                    BroadcastView::number64,
+                )
+            },
+        ),
+        ArrayDType::Int32 => primitive_output(
+            layout.shape,
+            layout.nullable,
+            layout.execution,
+            check,
+            |index| {
+                select(
+                    condition.boolean(index),
+                    if_true,
+                    if_false,
+                    index,
+                    BroadcastView::int32,
+                )
+            },
+        ),
+        ArrayDType::Boolean => boolean_output(
+            layout.shape,
+            layout.nullable,
+            layout.execution,
+            check,
+            |index| {
+                select(
+                    condition.boolean(index),
+                    if_true,
+                    if_false,
+                    index,
+                    BroadcastView::boolean,
+                )
+            },
+        ),
+    }
+}
+
+fn where_impl(
+    condition: ArrayView<'_>,
+    if_true: ArrayView<'_>,
+    if_false: ArrayView<'_>,
+    execution: &ArrayExecutionOptions,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<NativeArray> {
     let (dtype, shape, nullable) = selection_layout(condition, if_true, if_false)?;
-    if dtype == ArrayDType::Float64
-        && !nullable
-        && !condition.has_nulls()
-        && condition.len() == shape.len
-        && let Some(bits) = condition.packed_boolean()
-        && let Some(operands) = packed_scalar_f64(if_true, if_false, shape)
-    {
-        return where_packed_f64(bits, operands, shape, execution, check);
+    if dtype == ArrayDType::Float64 && !nullable {
+        match classify_where_f64(condition, if_true, if_false, shape) {
+            Some(DenseWhere::Scalar(bits, operands)) => {
+                return packed::where_f64_scalar(bits, operands, shape, execution, check);
+            }
+            Some(DenseWhere::Pair(bits, lhs, rhs)) => {
+                return packed::where_f64_pair(bits, lhs, rhs, shape, execution, check);
+            }
+            None => {}
+        }
     }
-    let condition = BroadcastView::new(condition, shape);
-    let if_true = BroadcastView::new(if_true, shape);
-    let if_false = BroadcastView::new(if_false, shape);
-    match dtype {
-        ArrayDType::Float32 => primitive_output(shape, nullable, execution, check, |index| {
-            select(
-                condition.boolean(index),
-                if_true,
-                if_false,
-                index,
-                BroadcastView::number32,
-            )
-        }),
-        ArrayDType::Float64 => primitive_output(shape, nullable, execution, check, |index| {
-            select(
-                condition.boolean(index),
-                if_true,
-                if_false,
-                index,
-                BroadcastView::number64,
-            )
-        }),
-        ArrayDType::Int32 => primitive_output(shape, nullable, execution, check, |index| {
-            select(
-                condition.boolean(index),
-                if_true,
-                if_false,
-                index,
-                BroadcastView::int32,
-            )
-        }),
-        ArrayDType::Boolean => boolean_output(shape, nullable, execution, check, |index| {
-            select(
-                condition.boolean(index),
-                if_true,
-                if_false,
-                index,
-                BroadcastView::boolean,
-            )
-        }),
-    }
+    let layout = EvalLayout {
+        dtype,
+        shape,
+        nullable,
+        execution,
+    };
+    where_fallback(
+        layout,
+        BroadcastView::new(condition, shape),
+        BroadcastView::new(if_true, shape),
+        BroadcastView::new(if_false, shape),
+        check.unwrap_or(&mut noop_check),
+    )
 }

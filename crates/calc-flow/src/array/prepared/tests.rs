@@ -534,3 +534,42 @@ fn fanout_keeps_a_shared_operand_until_its_second_branch() {
         expected.as_arrow().as_ref()
     );
 }
+
+#[test]
+fn unary_float64_reuses_last_use_buffer_in_place() {
+    let len = 256;
+    let input = NativeArray::from_f64(
+        (0..len)
+            .map(|i| f64::from(u32::try_from(i).unwrap()) * 0.25 + 1.0)
+            .collect(),
+        vec![len],
+        None,
+    )
+    .unwrap();
+    let vector_bytes = len * size_of::<f64>() + size_of::<usize>();
+    // One vector buffer + one 8-byte Float64 literal (scalar shape is 0 bytes):
+    // multiply(x, x) allocates 1 vector, add(tmp, 1.0) reuses it in-place,
+    // and sqrt(tmp) reuses it in-place.
+    let limit = vector_bytes + size_of::<f64>();
+    let plan = PreparedPlan::from_json(
+        r#"{
+          "inputs": [{"name":"x","dtype":"float64","shape":[null]}],
+          "nodes": [
+            {"op":"literal","inputs":[],"dtype":"float64","value":1.0},
+            {"op":"multiply","inputs":[{"node":0,"port":0},{"node":0,"port":0}]},
+            {"op":"add","inputs":[{"node":2,"port":0},{"node":1,"port":0}]},
+            {"op":"sqrt","inputs":[{"node":3,"port":0}]}
+          ],
+          "outputs": [{"node":4,"port":0}]
+        }"#,
+        ArrayExecutionOptions::default().with_max_allocation_bytes(limit),
+    )
+    .unwrap();
+    let limits = ArrayExecutionOptions::default();
+    let one = NativeArray::from_f64(vec![1.0], vec![], None).unwrap();
+    let sq = crate::array::multiply(input.view(), input.view(), &limits).unwrap();
+    let shifted = crate::array::add(sq.view(), one.view(), &limits).unwrap();
+    let expected = crate::array::sqrt(shifted.view(), &limits).unwrap();
+    let actual = plan.run(&[&input]).unwrap();
+    assert_eq!(actual[0].as_arrow().as_ref(), expected.as_arrow().as_ref());
+}
