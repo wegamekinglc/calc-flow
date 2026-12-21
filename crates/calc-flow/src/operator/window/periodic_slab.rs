@@ -998,33 +998,43 @@ struct SlabHeader {
 }
 
 impl WindowAggregateOperator {
+    fn supports_slab_columns(&self, columns: &RecordColumns<'_>) -> bool {
+        !self.use_rowwise_kernel()
+            && matches!(self.spec.geometry, WindowGeometry::Tumbling { .. })
+            && columns.event_time.unit == TimeUnit::Microsecond
+            && columns.event_time.nulls.is_none()
+            && self
+                .spec
+                .aggregates
+                .first()
+                .is_some_and(|agg| agg.function == AggregateFunction::Sum)
+    }
+
     fn slab_sum_columns<'a>(
         &self,
         columns: &RecordColumns<'a>,
     ) -> Option<(&'a StringArray, &'a Float64Array)> {
-        if self.use_rowwise_kernel()
-            || !matches!(self.spec.geometry, WindowGeometry::Tumbling { .. })
-            || columns.event_time.unit != TimeUnit::Microsecond
-            || columns.event_time.nulls.is_some()
-        {
+        if !self.supports_slab_columns(columns) {
             return None;
         }
-        let [(operand, _)] = columns.aggregates.as_slice() else {
-            return None;
-        };
-        let [(group_col, _)] = columns.groups.as_slice() else {
-            return None;
-        };
-        let TypedValues::Utf8(keys) = group_col.values else {
-            return None;
-        };
-        let TypedValues::Float64(prices) = operand.values else {
-            return None;
-        };
-        (self.spec.aggregates[0].function == AggregateFunction::Sum
-            && keys.null_count() == 0
-            && prices.null_count() == 0)
-            .then_some((keys, prices))
+        match (columns.groups.as_slice(), columns.aggregates.as_slice()) {
+            ([(group_col, _)], [(operand, _)]) => match (group_col.values, operand.values) {
+                (TypedValues::Utf8(keys), TypedValues::Float64(prices))
+                    if keys.null_count() == 0 && prices.null_count() == 0 =>
+                {
+                    Some((keys, prices))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn periodic_key_span(keys: &StringArray) -> Option<(usize, i32)> {
+        let period = periodic_utf8::utf8_period_candidate(keys)?;
+        let offsets = keys.value_offsets();
+        let displacement = offsets[period] - offsets[0];
+        (keys.len().is_multiple_of(period) && displacement > 0).then_some((period, displacement))
     }
 
     fn inspect_slab_header(
@@ -1032,26 +1042,20 @@ impl WindowAggregateOperator {
         batch: &Batch,
         context: &StreamOperatorContext<'_>,
     ) -> Result<Option<SlabHeader>> {
-        if !self.state.accumulators.is_empty() {
-            return Ok(None);
-        }
         let [record] = batch.table_payload()?.batches() else {
             return Ok(None);
         };
-        let columns =
-            RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
-        let Some((keys, _)) = self.slab_sum_columns(&columns) else {
-            return Ok(None);
-        };
-        let Some(period) = periodic_utf8::utf8_period_candidate(keys) else {
-            return Ok(None);
-        };
-        let total_rows = keys.len();
-        let offsets = keys.value_offsets();
-        let displacement = offsets[period] - offsets[0];
-        if !total_rows.is_multiple_of(period) || displacement <= 0 {
+        if !self.state.accumulators.is_empty() {
             return Ok(None);
         }
+        let columns =
+            RecordColumns::new(record, &self.spec, &self.compiled, context.operator_id())?;
+        let Some((keys, (period, displacement))) = self
+            .slab_sum_columns(&columns)
+            .and_then(|(keys, _)| Self::periodic_key_span(keys).map(|span| (keys, span)))
+        else {
+            return Ok(None);
+        };
         let Some(groups) = build_sorted_groups(
             &columns,
             keys,
@@ -1254,6 +1258,30 @@ impl WindowAggregateOperator {
             .then_some(next_bytes)
     }
 
+    fn install_slab_computed(
+        &mut self,
+        groups: Vec<SlabGroup>,
+        runs: &[SlabRun],
+        computed: &[CompensatedSum],
+        has_continuation: bool,
+        next_bytes: u64,
+        context: &StreamOperatorContext<'_>,
+    ) -> Result<bool> {
+        let slab = if let Some(slab) = self.state.periodic_slab.as_mut() {
+            slab
+        } else {
+            let Some(fresh) = PeriodicSumSlab::new(groups) else {
+                return Ok(false);
+            };
+            self.state.periodic_slab.insert(fresh)
+        };
+        slab.append_computed(runs, computed, has_continuation);
+        context.record_window_metrics(0, None, 0)?;
+        self.install_context_identity(context);
+        self.state.accumulator_bytes = next_bytes;
+        Ok(true)
+    }
+
     pub(super) async fn try_periodic_slab_batch(
         &mut self,
         batch: &Batch,
@@ -1283,19 +1311,14 @@ impl WindowAggregateOperator {
         else {
             return Ok(false);
         };
-        let slab = if let Some(slab) = self.state.periodic_slab.as_mut() {
-            slab
-        } else {
-            let Some(fresh) = PeriodicSumSlab::new(header.groups) else {
-                return Ok(false);
-            };
-            self.state.periodic_slab.insert(fresh)
-        };
-        slab.append_computed(&runs, &computed, has_continuation);
-        context.record_window_metrics(0, None, 0)?;
-        self.install_context_identity(context);
-        self.state.accumulator_bytes = next_bytes;
-        Ok(true)
+        self.install_slab_computed(
+            header.groups,
+            &runs,
+            &computed,
+            has_continuation,
+            next_bytes,
+            context,
+        )
     }
 
     pub(super) async fn emit_slab_closed(
