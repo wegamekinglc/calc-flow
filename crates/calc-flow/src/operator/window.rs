@@ -58,6 +58,7 @@ const MAX_WINDOW_DELTA_SEGMENTS: usize = 32;
 #[path = "window/kernels.rs"]
 mod kernels;
 mod keys;
+mod periodic_slab;
 mod periodic_sum;
 #[path = "window/recovery.rs"]
 mod recovery;
@@ -344,6 +345,7 @@ type WindowMap = BTreeMap<WindowKey, AccumulatorRow>;
 #[derive(Default)]
 struct WindowState {
     accumulators: WindowMap,
+    periodic_slab: Option<periodic_slab::PeriodicSumSlab>,
     accumulator_bytes: u64,
     last_input_watermark: Option<EventTime>,
     next_output_sequence: u64,
@@ -1268,6 +1270,43 @@ impl WindowAggregateOperator {
         self.max_delta_segments = threshold;
     }
 
+    pub(super) fn live_row_count(&self) -> usize {
+        self.state.accumulators.len().saturating_add(
+            self.state
+                .periodic_slab
+                .as_ref()
+                .map_or(0, periodic_slab::PeriodicSumSlab::live_rows),
+        )
+    }
+
+    pub(super) fn materialize_periodic_slab(&mut self, checkpointing: bool) {
+        let Some(slab) = self.state.periodic_slab.take() else {
+            return;
+        };
+        let entries = slab.into_materialized();
+        if entries.is_empty() {
+            return;
+        }
+        if checkpointing {
+            self.state.checkpoint_marks.reserve(entries.len());
+            for (key, _) in &entries {
+                if let Some(mark) = self.state.checkpoint_marks.get_mut(key) {
+                    mark.closed_group_values = None;
+                } else {
+                    self.state.checkpoint_marks.insert(
+                        key.clone(),
+                        CheckpointMark {
+                            created: true,
+                            closed_group_values: None,
+                        },
+                    );
+                }
+            }
+        }
+        let batch: WindowMap = entries.into_iter().collect();
+        merge_accumulators(&mut self.state.accumulators, batch);
+    }
+
     /// Sets the logical row and byte limit for retained window accumulators.
     ///
     /// The default uses the JSON counter range without a smaller implicit
@@ -1291,7 +1330,7 @@ impl WindowAggregateOperator {
     /// ```
     pub fn set_state_budget(&mut self, budget: StateBudget) -> Result<()> {
         if !budget.allows(
-            u64::try_from(self.state.accumulators.len()).unwrap_or(u64::MAX),
+            u64::try_from(self.live_row_count()).unwrap_or(u64::MAX),
             self.state.accumulator_bytes,
         ) {
             return Err(invalid_argument(
@@ -1341,7 +1380,7 @@ impl WindowAggregateOperator {
     fn new_scratch<'a>(&self) -> BatchScratch<'a> {
         BatchScratch::new(
             WindowStateUsage {
-                rows: logical_length(self.state.accumulators.len()),
+                rows: logical_length(self.live_row_count()),
                 bytes: self.state.accumulator_bytes,
             },
             self.compiled.geometry.overlap,
@@ -1981,16 +2020,17 @@ impl WindowAggregateOperator {
         if closed.is_empty() {
             return Ok(closed);
         }
-        if let Err(error) = self.deliver_closed(&closed, context, output).await {
-            self.restore_closed_prefix(closed);
-            return Err(error);
-        }
+        let closed_bytes = match self.deliver_closed(&closed, context, output).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.restore_closed_prefix(closed);
+                return Err(error);
+            }
+        };
         // Keep the owned tree for the checkpoint and shard bookkeeping.
         // Moving every row into another full-size allocation is unnecessary.
-        self.state.accumulator_bytes = self
-            .state
-            .accumulator_bytes
-            .saturating_sub(window_state_usage(&closed).bytes);
+        let released = closed_bytes.unwrap_or_else(|| window_state_usage(&closed).bytes);
+        self.state.accumulator_bytes = self.state.accumulator_bytes.saturating_sub(released);
         Ok(closed)
     }
 
@@ -1999,20 +2039,21 @@ impl WindowAggregateOperator {
         closed: &BTreeMap<WindowKey, AccumulatorRow>,
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         let id = context.operator_id();
         let budget = context.output_budget();
-        if let Some(chunks) = sum_output::plan(self, closed.values(), budget) {
-            return self
-                .deliver_sum_chunks(chunks, closed.iter(), id, output)
-                .await;
+        if let Some(plan) = sum_output::plan(self, closed.iter(), budget) {
+            self.deliver_sum_chunks(plan.chunks, closed.iter(), id, output)
+                .await?;
+            return Ok(Some(plan.closed_bytes));
         }
         let schema = self.output_ports[0]
             .schema()
             .expect("window output always has an exact schema");
         let record = build_output_record(closed, &self.spec, &self.compiled, schema, id)?;
         let batches = chunk_output_record(&record, id, self.state.next_output_sequence, budget)?;
-        self.emit_chunks(batches, output).await
+        self.emit_chunks(batches, output).await?;
+        Ok(None)
     }
 
     async fn deliver_sum_chunks<'a>(
@@ -2166,6 +2207,16 @@ impl StreamOperator for WindowAggregateOperator {
         _output: &mut dyn StreamCollector,
     ) -> Result<()> {
         self.validate_process_input(ingress, &batch, context)?;
+        if self.state.ended {
+            return Err(operator_error(
+                context.operator_id(),
+                "received data after end-of-input",
+            ));
+        }
+        if self.try_periodic_slab_batch(&batch, context).await? {
+            return Ok(());
+        }
+        self.materialize_periodic_slab(context.job().checkpointing());
         let update = self.prepare_input_batch(&batch, context)?;
         let next_metrics = accumulate_late_metrics(self.state.metrics, update.metrics)?;
         context.record_window_metrics(
@@ -2194,6 +2245,21 @@ impl StreamOperator for WindowAggregateOperator {
                 "input watermark did not advance strictly",
             ));
         }
+        if self.state.periodic_slab.is_some() {
+            match self
+                .emit_slab_closed(Some(watermark), context, output)
+                .await?
+            {
+                periodic_slab::SlabEmitOutcome::Emitted => {
+                    self.install_context_identity(context);
+                    self.state.last_input_watermark = Some(watermark);
+                    return Ok(());
+                }
+                periodic_slab::SlabEmitOutcome::NeedsMaterialize => {
+                    self.materialize_periodic_slab(context.job().checkpointing());
+                }
+            }
+        }
         let closed = self.take_closed(watermark);
         let removed = self.emit_closed(closed, context, output).await?;
         if context.job().checkpointing() {
@@ -2217,6 +2283,18 @@ impl StreamOperator for WindowAggregateOperator {
         if self.state.ended {
             return Ok(());
         }
+        if self.state.periodic_slab.is_some() {
+            match self.emit_slab_closed(None, context, output).await? {
+                periodic_slab::SlabEmitOutcome::Emitted => {
+                    self.install_context_identity(context);
+                    self.state.ended = true;
+                    return Ok(());
+                }
+                periodic_slab::SlabEmitOutcome::NeedsMaterialize => {
+                    self.materialize_periodic_slab(context.job().checkpointing());
+                }
+            }
+        }
         let closed = std::mem::take(&mut self.state.accumulators);
         let removed = self.emit_closed(closed, context, output).await?;
         if context.job().checkpointing() {
@@ -2239,6 +2317,7 @@ impl StreamOperator for WindowAggregateOperator {
         if !context.job().checkpointing() {
             return Ok(());
         }
+        self.materialize_periodic_slab(true);
         self.install_context_identity(context);
         let Some(encoding) = self.plan_pending_encoding()? else {
             return Ok(());
@@ -2264,6 +2343,7 @@ impl StreamOperator for WindowAggregateOperator {
                 "window checkpoint epoch did not advance strictly",
             ));
         }
+        self.materialize_periodic_slab(true);
         self.prepare_pending_encoding_sync()?;
         let prepared = self.prepare_snapshot_segments(epoch)?;
         let retained_inventory = self.next_snapshot_inventory(prepared.descriptors)?;
@@ -2580,6 +2660,7 @@ impl WindowAggregateOperator {
         };
         self.state = WindowState {
             accumulators: decoded,
+            periodic_slab: None,
             accumulator_bytes: usage.bytes,
             last_input_watermark: metadata.last_input_watermark,
             next_output_sequence: metadata.next_output_sequence,

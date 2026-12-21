@@ -57,7 +57,7 @@ fn keys_repeat(entities: &StringArray, period: usize) -> bool {
         && utf8_byte_lag_matches(entities, displacement) == Some(true)
 }
 
-fn utf8_period_candidate(entities: &StringArray) -> Option<usize> {
+pub(super) fn utf8_period_candidate(entities: &StringArray) -> Option<usize> {
     if entities.len() < REPEATED_UTF8_MIN_ROWS || entities.null_count() != 0 {
         return None;
     }
@@ -72,6 +72,81 @@ pub(super) fn repeated_utf8_period(entities: &StringArray) -> Option<usize> {
     let repeated = utf8_byte_lag_matches(entities, displacement)?
         && utf8_offset_lag_matches(offsets, period, displacement);
     repeated.then_some(period)
+}
+
+/// Verifies that a cycle-aligned slice `row_range` repeats the exact byte and
+/// offset template of `entities[0..period]` without scanning outside the slice.
+pub(super) fn verify_utf8_period_slice(
+    entities: &StringArray,
+    period: usize,
+    displacement: i32,
+    row_range: std::ops::Range<usize>,
+) -> bool {
+    let Some(lag) = usize::try_from(displacement).ok().filter(|&lag| lag != 0) else {
+        return false;
+    };
+    if row_range.is_empty()
+        || !row_range.start.is_multiple_of(period)
+        || !row_range.end.is_multiple_of(period)
+        || row_range.end > entities.len()
+    {
+        return false;
+    }
+    let offsets = entities.value_offsets();
+    if !slice_offsets_match(offsets, period, displacement, &row_range) {
+        return false;
+    }
+    slice_bytes_match(entities, offsets, lag, &row_range)
+}
+
+fn slice_offsets_match(
+    offsets: &[i32],
+    period: usize,
+    displacement: i32,
+    row_range: &std::ops::Range<usize>,
+) -> bool {
+    let base = offsets[0];
+    let start_offset = offsets[row_range.start];
+    let expected_shift = i64::try_from(row_range.start / period)
+        .ok()
+        .and_then(|cycles| cycles.checked_mul(i64::from(displacement)));
+    if expected_shift != Some(i64::from(start_offset) - i64::from(base)) {
+        return false;
+    }
+    let first_cycle_ok =
+        (0..=period).all(|i| offsets[row_range.start + i] - start_offset == offsets[i] - base);
+    first_cycle_ok
+        && utf8_offset_lag_matches(
+            &offsets[row_range.start..=row_range.end],
+            period,
+            displacement,
+        )
+}
+
+fn slice_bytes_match(
+    entities: &StringArray,
+    offsets: &[i32],
+    lag: usize,
+    row_range: &std::ops::Range<usize>,
+) -> bool {
+    let (Ok(base_start), Ok(slice_start), Ok(slice_end)) = (
+        usize::try_from(offsets[0]),
+        usize::try_from(offsets[row_range.start]),
+        usize::try_from(offsets[row_range.end]),
+    ) else {
+        return false;
+    };
+    let bytes = entities.value_data();
+    let (Some(template), Some(slice)) = (
+        bytes.get(base_start..base_start.saturating_add(lag)),
+        bytes.get(slice_start..slice_end),
+    ) else {
+        return false;
+    };
+    let Some(prefix) = slice.len().checked_sub(lag) else {
+        return false;
+    };
+    slice.get(..lag) == Some(template) && slice[lag..] == slice[..prefix]
 }
 
 fn utf8_offset_lag_matches(offsets: &[i32], period: usize, displacement: i32) -> bool {
@@ -108,7 +183,9 @@ fn utf8_byte_lag_matches(entities: &StringArray, displacement: i32) -> Option<bo
 
 #[cfg(test)]
 mod tests {
-    use super::utf8_offset_lag_matches;
+    use datafusion::arrow::array::StringArray;
+
+    use super::{utf8_offset_lag_matches, utf8_period_candidate, verify_utf8_period_slice};
 
     #[test]
     fn periodic_offsets_check_every_block_position_and_tail() {
@@ -120,5 +197,38 @@ mod tests {
             assert!(!utf8_offset_lag_matches(&offsets, 4, 12), "offset {index}");
             offsets[index] -= 1;
         }
+    }
+
+    #[test]
+    fn verify_utf8_period_slice_catches_mid_slice_byte_and_offset_mismatches() {
+        let base = ["aa", "bbb", "c", "dddd"];
+        let rows = 1_024;
+        let valid = StringArray::from_iter_values(base.into_iter().cycle().take(rows));
+        let period = utf8_period_candidate(&valid).unwrap();
+        let disp = valid.value_offsets()[period] - valid.value_offsets()[0];
+        assert!(verify_utf8_period_slice(&valid, period, disp, 0..512));
+        assert!(verify_utf8_period_slice(&valid, period, disp, 512..1_024));
+        assert!(!verify_utf8_period_slice(&valid, period, disp, 1..512));
+
+        let mut bad_byte: Vec<&str> = base.into_iter().cycle().take(rows).collect();
+        bad_byte[700] = "zz";
+        let arr_byte = StringArray::from_iter_values(bad_byte);
+        assert!(!verify_utf8_period_slice(
+            &arr_byte,
+            period,
+            disp,
+            512..1_024
+        ));
+
+        let mut bad_offset: Vec<&str> = base.into_iter().cycle().take(rows).collect();
+        bad_offset[512] = "aab";
+        bad_offset[513] = "bb";
+        let arr_off = StringArray::from_iter_values(bad_offset);
+        assert!(!verify_utf8_period_slice(
+            &arr_off,
+            period,
+            disp,
+            512..1_024
+        ));
     }
 }

@@ -1164,3 +1164,287 @@ fn periodic_sum_replays_budget_errors_without_installing_partial_windows() {
         assert!(fast.state.accumulators.is_empty());
     }
 }
+
+fn collect_output_batches(collector: &mut crate::EdgeCollector) -> Vec<RecordBatch> {
+    collector
+        .drain("output")
+        .into_iter()
+        .filter_map(crate::StreamMessage::into_data)
+        .flat_map(|batch| batch.table_payload().unwrap().batches().to_vec())
+        .collect()
+}
+
+#[tokio::test]
+async fn periodic_slab_avoids_btree_and_checkpoint_marks_and_matches_reference() {
+    let rows = 4_096;
+    let keys = ["sym_z", "sym_a", "sym_m", "sym_b"];
+    let groups: Vec<&str> = keys.into_iter().cycle().take(rows).collect();
+    let values: Vec<Option<f64>> = (0..rows)
+        .map(|row| Some([1e16, 1.0, -1e16, -0.0][row / 4 % 4]))
+        .collect();
+    let make_batch = |offset: i64| {
+        periodic_input(
+            &groups,
+            (0..rows)
+                .map(|i| i64::try_from(i / 4).unwrap() + offset)
+                .collect(),
+            values.clone(),
+        )
+    };
+    let batch_one = make_batch(0);
+    let batch_two = make_batch(1_015);
+    let schema = batch_one.table_payload().unwrap().batches()[0].schema();
+    let window_spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let (mut fast, mut reference) = operator_pair(schema.clone(), window_spec.clone());
+    let job = equivalence_job();
+    let context = StreamOperatorContext::new(&job, "window", None);
+    let mut fast_out = crate::EdgeCollector::new(fast.output_ports().to_vec());
+    let mut ref_out = crate::EdgeCollector::new(reference.output_ports().to_vec());
+
+    fast.process_data("input", batch_one.clone(), &context, &mut fast_out)
+        .await
+        .unwrap();
+    reference
+        .process_data("input", batch_one, &context, &mut ref_out)
+        .await
+        .unwrap();
+    assert!(
+        fast.state.accumulators.is_empty(),
+        "periodic slab should avoid materializing BTreeMap accumulators"
+    );
+    assert!(
+        fast.state.checkpoint_marks.is_empty(),
+        "periodic slab should avoid per-key checkpoint mark churn"
+    );
+    assert_eq!(
+        fast.state.accumulator_bytes,
+        reference.state.accumulator_bytes
+    );
+
+    let wm1 = EventTime::from_micros(500);
+    fast.on_watermark(wm1, &context, &mut fast_out)
+        .await
+        .unwrap();
+    reference
+        .on_watermark(wm1, &context, &mut ref_out)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_output_batches(&mut fast_out),
+        collect_output_batches(&mut ref_out)
+    );
+    assert_eq!(
+        fast.state.accumulator_bytes,
+        reference.state.accumulator_bytes
+    );
+
+    let context2 = StreamOperatorContext::new(&job, "window", Some(wm1));
+    fast.process_data("input", batch_two.clone(), &context2, &mut fast_out)
+        .await
+        .unwrap();
+    reference
+        .process_data("input", batch_two, &context2, &mut ref_out)
+        .await
+        .unwrap();
+    assert_eq!(
+        fast.state.accumulator_bytes,
+        reference.state.accumulator_bytes
+    );
+
+    fast.prepare_checkpoint_async(&context2).await.unwrap();
+    reference.prepare_checkpoint_async(&context2).await.unwrap();
+    let snap_fast = fast.checkpoint(crate::Epoch::INITIAL).unwrap();
+    let snap_ref = reference.checkpoint(crate::Epoch::INITIAL).unwrap();
+    let mut restored_fast =
+        WindowAggregateOperator::new("window", schema.clone(), window_spec.clone()).unwrap();
+    let mut restored_ref = WindowAggregateOperator::new("window", schema, window_spec).unwrap();
+    restored_fast.restore(&snap_fast).unwrap();
+    restored_ref.restore(&snap_ref).unwrap();
+
+    restored_fast
+        .on_end(&context2, &mut fast_out)
+        .await
+        .unwrap();
+    restored_ref.on_end(&context2, &mut ref_out).await.unwrap();
+    assert_eq!(
+        collect_output_batches(&mut fast_out),
+        collect_output_batches(&mut ref_out)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_slab_parallel_modes_use_morsel_workers_and_match_reference() {
+    use crate::runtime::streaming::morsel_pool::JobMorselOwner;
+
+    let width = 32;
+    let rows = 65_536;
+    let names: Vec<String> = (0..width).map(|i| format!("SYM_{i:03}")).collect();
+    let groups: Vec<&str> = (0..rows).map(|i| names[i % width].as_str()).collect();
+    let values: Vec<Option<f64>> = (0..rows)
+        .map(|i| {
+            if i == 1_000 {
+                Some(f64::INFINITY)
+            } else if i == 2_000 {
+                Some(f64::NAN)
+            } else {
+                Some(
+                    [1e16, 1.0, -1e16, -0.0][i / width % 4]
+                        + f64::from(u32::try_from(i % 7).unwrap()) * 0.25,
+                )
+            }
+        })
+        .collect();
+
+    for (single_window, size_micros) in [(false, 100_u64), (true, 1_000_000_000_u64)] {
+        let times: Vec<i64> = (0..rows)
+            .map(|i| i64::try_from(i / width).unwrap() * 10)
+            .collect();
+        let batch = periodic_input(&groups, times, values.clone());
+        let schema = batch.table_payload().unwrap().batches()[0].schema();
+        let window_spec = WindowSpec::tumbling("time", Duration::from_micros(size_micros))
+            .unwrap()
+            .group_by(["group"])
+            .unwrap()
+            .aggregate(AggregateFunction::Sum, "value", "sum")
+            .unwrap();
+        let (mut fast, mut reference) = operator_pair(schema, window_spec);
+        let morsels = JobMorselOwner::new(11, 4, Arc::default());
+        let job = equivalence_job().with_morsel_owner(morsels.clone());
+        let context = StreamOperatorContext::new(&job, "window", None);
+        let mut fast_out = crate::EdgeCollector::new(fast.output_ports().to_vec());
+        let mut ref_out = crate::EdgeCollector::new(reference.output_ports().to_vec());
+
+        fast.process_data("input", batch.clone(), &context, &mut fast_out)
+            .await
+            .unwrap();
+        reference
+            .process_data("input", batch, &context, &mut ref_out)
+            .await
+            .unwrap();
+        assert!(
+            morsels.started_workers() >= 2,
+            "single_window={single_window} should launch morsel workers, got {}",
+            morsels.started_workers()
+        );
+        fast.on_end(&context, &mut fast_out).await.unwrap();
+        reference.on_end(&context, &mut ref_out).await.unwrap();
+        assert_eq!(
+            collect_output_batches(&mut fast_out),
+            collect_output_batches(&mut ref_out),
+            "single_window={single_window} output mismatch"
+        );
+        let _ = morsels.close_and_drain().await;
+    }
+}
+
+#[tokio::test]
+async fn periodic_slab_handles_retry_rollback_subwindow_budget_fallback_and_cache_reuse() {
+    use super::group_tests::RejectSecond;
+
+    let rows = 2_048;
+    let keys = ["sym_b", "sym_a", "sym_d", "sym_c"];
+    let groups: Vec<&str> = keys.into_iter().cycle().take(rows).collect();
+    let times: Vec<i64> = (0..rows).map(|i| i64::try_from(i / 4).unwrap()).collect();
+    let values: Vec<Option<f64>> = (0..rows)
+        .map(|i| Some(f64::from(u32::try_from(i % 17).unwrap()) + 0.5))
+        .collect();
+    let batch1 = periodic_input(&groups, times.clone(), values.clone());
+    let batch2 = periodic_input(
+        &groups,
+        times.iter().map(|t| t + 600).collect(),
+        values.clone(),
+    );
+    let schema = batch1.table_payload().unwrap().batches()[0].schema();
+    let window_spec = spec(&[AggregateFunction::Sum]).group_by(["group"]).unwrap();
+    let (mut fast, mut reference) = operator_pair(schema, window_spec);
+    let job = equivalence_job();
+    let tight_chunk_budget = crate::EdgeBudget::new(40, 64 << 10).unwrap();
+    let ctx1 =
+        StreamOperatorContext::new(&job, "window", None).with_output_budget(tight_chunk_budget);
+    let mut fast_out = crate::EdgeCollector::new(fast.output_ports().to_vec());
+    let mut ref_out = crate::EdgeCollector::new(reference.output_ports().to_vec());
+
+    fast.process_data("input", batch1.clone(), &ctx1, &mut fast_out)
+        .await
+        .unwrap();
+    reference
+        .process_data("input", batch1, &ctx1, &mut ref_out)
+        .await
+        .unwrap();
+
+    // Reject second chunk: state must roll back atomically while sequence advances by 1.
+    let wm1 = EventTime::from_micros(250);
+    let bytes_before = fast.state.accumulator_bytes;
+    let err = fast
+        .on_watermark(wm1, &ctx1, &mut RejectSecond::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("second chunk rejected"));
+    assert_eq!(fast.state.accumulator_bytes, bytes_before);
+    assert_eq!(fast.state.next_output_sequence, 1);
+
+    // Retry succeeds and matches reference values; also caches repeated StringArray template.
+    reference.state.next_output_sequence = 1;
+    fast.on_watermark(wm1, &ctx1, &mut fast_out).await.unwrap();
+    reference
+        .on_watermark(wm1, &ctx1, &mut ref_out)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_output_batches(&mut fast_out),
+        collect_output_batches(&mut ref_out)
+    );
+
+    // Second watermark reuses cached key template (same and smaller chunk sizes).
+    let wm2 = EventTime::from_micros(450);
+    fast.on_watermark(wm2, &ctx1, &mut fast_out).await.unwrap();
+    reference
+        .on_watermark(wm2, &ctx1, &mut ref_out)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_output_batches(&mut fast_out),
+        collect_output_batches(&mut ref_out)
+    );
+
+    // Tiny sub-window budget forces clean materialization fallback.
+    let subwindow_ctx = StreamOperatorContext::new(&job, "window", Some(wm2))
+        .with_output_budget(crate::EdgeBudget::new(2, 64 << 10).unwrap());
+    fast.process_data("input", batch2.clone(), &subwindow_ctx, &mut fast_out)
+        .await
+        .unwrap();
+    reference
+        .process_data("input", batch2, &subwindow_ctx, &mut ref_out)
+        .await
+        .unwrap();
+    let wm3 = EventTime::from_micros(800);
+    fast.on_watermark(wm3, &subwindow_ctx, &mut fast_out)
+        .await
+        .unwrap();
+    reference
+        .on_watermark(wm3, &subwindow_ctx, &mut ref_out)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_output_batches(&mut fast_out),
+        collect_output_batches(&mut ref_out)
+    );
+
+    // Non-periodic tail batch after slab closes identically on on_end.
+    let tail = periodic_input(&["x", "y"], vec![1_200, 1_200], vec![Some(3.0), Some(4.0)]);
+    let ctx_tail = StreamOperatorContext::new(&job, "window", Some(wm3));
+    fast.process_data("input", tail.clone(), &ctx_tail, &mut fast_out)
+        .await
+        .unwrap();
+    reference
+        .process_data("input", tail, &ctx_tail, &mut ref_out)
+        .await
+        .unwrap();
+    fast.on_end(&ctx_tail, &mut fast_out).await.unwrap();
+    reference.on_end(&ctx_tail, &mut ref_out).await.unwrap();
+    assert_eq!(
+        collect_output_batches(&mut fast_out),
+        collect_output_batches(&mut ref_out)
+    );
+    assert_eq!(fast.state.accumulator_bytes, 0);
+}
