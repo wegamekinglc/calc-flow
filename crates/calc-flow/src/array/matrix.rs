@@ -17,6 +17,11 @@ use crate::Result;
 
 type Check<'a> = &'a mut dyn FnMut() -> Result<()>;
 
+#[path = "matrix/matmul.rs"]
+mod matmul_fast;
+#[path = "matrix/transpose.rs"]
+mod transpose_fast;
+
 /// Multiplies packed rank-2 floating operands in increasing inner-index order.
 ///
 /// Each product and addition uses the promoted dtype, starting from positive
@@ -42,7 +47,7 @@ pub fn matmul(
     right: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    matmul_checked(left, right, execution, &mut || Ok(()))
+    matmul_impl(left, right, execution, None)
 }
 
 pub(super) fn matmul_checked(
@@ -52,35 +57,44 @@ pub(super) fn matmul_checked(
     check: Check<'_>,
 ) -> Result<NativeArray> {
     check()?;
+    let result = matmul_impl(left, right, execution, Some(check));
+    control::finish(result, check)
+}
+
+fn matmul_impl(
+    left: ArrayView<'_>,
+    right: ArrayView<'_>,
+    execution: &ArrayExecutionOptions,
+    check: Option<Check<'_>>,
+) -> Result<NativeArray> {
     let plan = Product::new(left, right)?;
     let bytes = elementwise::required_shape_bytes(plan.dtype, plan.len, 2, false)?;
     execution.validate_allocation(plan.len, bytes, 0)?;
     let left = left.packed_float().expect("validated floating matrix");
     let right = right.packed_float().expect("validated floating matrix");
-    let result = match (left, right) {
+    match (left, right) {
         (FloatValues::Float32(a), FloatValues::Float32(b)) => {
-            product::<f32, _, _>(a, b, plan, check)
+            matmul_fast::matmul_dense::<f32, _, _>(a, b, plan, check)
         }
         (FloatValues::Float64(a), FloatValues::Float32(b)) => {
-            product::<f64, _, _>(a, b, plan, check)
+            matmul_fast::matmul_dense::<f64, _, _>(a, b, plan, check)
         }
         (FloatValues::Float32(a), FloatValues::Float64(b)) => {
-            product::<f64, _, _>(a, b, plan, check)
+            matmul_fast::matmul_dense::<f64, _, _>(a, b, plan, check)
         }
         (FloatValues::Float64(a), FloatValues::Float64(b)) => {
-            product::<f64, _, _>(a, b, plan, check)
+            matmul_fast::matmul_dense::<f64, _, _>(a, b, plan, check)
         }
-    };
-    control::finish(result, check)
+    }
 }
 
 #[derive(Clone, Copy)]
-struct Product {
-    rows: usize,
-    inner: usize,
-    columns: usize,
-    len: usize,
-    dtype: ArrayDType,
+pub(super) struct Product {
+    pub(super) rows: usize,
+    pub(super) inner: usize,
+    pub(super) columns: usize,
+    pub(super) len: usize,
+    pub(super) dtype: ArrayDType,
 }
 
 impl Product {
@@ -137,7 +151,7 @@ fn matrix_operand(input: ArrayView<'_>, field: &str) -> Result<[usize; 2]> {
     Ok([*rows, *columns])
 }
 
-trait Numeric: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
+pub(super) trait Numeric: Copy + Default + Add<Output = Self> + Mul<Output = Self> {
     fn wrap(
         values: Vec<Self>,
         shape: Vec<usize>,
@@ -165,7 +179,7 @@ impl Numeric for f64 {
     }
 }
 
-fn empty_product<T: Numeric>(plan: Product, check: Check<'_>) -> Result<NativeArray> {
+pub(super) fn empty_product<T: Numeric>(plan: Product, check: Check<'_>) -> Result<NativeArray> {
     let mut values = Vec::with_capacity(plan.len);
     for start in (0..plan.len).step_by(control::CHECK_INTERVAL) {
         check()?;
@@ -173,52 +187,6 @@ fn empty_product<T: Numeric>(plan: Product, check: Check<'_>) -> Result<NativeAr
             (start + control::CHECK_INTERVAL).min(plan.len),
             T::default(),
         );
-    }
-    T::wrap(values, vec![plan.rows, plan.columns], None)
-}
-
-#[inline]
-fn add_scaled<T: Numeric + From<R>, R: Copy>(totals: &mut [T], factor: T, values: &[R]) {
-    for (total, &element) in totals.iter_mut().zip(values) {
-        *total = *total + factor * T::from(element);
-    }
-}
-
-fn product<T, L: Copy, R: Copy>(
-    left: &[L],
-    right: &[R],
-    plan: Product,
-    check: Check<'_>,
-) -> Result<NativeArray>
-where
-    T: Numeric + From<L> + From<R>,
-{
-    // Each output is the accumulator for its own column. No scratch matrix
-    // or conversion buffer is needed, including for mixed operand types.
-    const COLUMNS: usize = 32;
-    if plan.inner == 0 {
-        return empty_product::<T>(plan, check);
-    }
-    let mut values = Vec::with_capacity(plan.len);
-    let mut remaining = 0;
-    for row in left.chunks_exact(plan.inner) {
-        for start in (0..plan.columns).step_by(COLUMNS) {
-            let width = COLUMNS.min(plan.columns - start);
-            let offset = values.len();
-            values.resize(offset + width, T::default());
-            for (&value, rhs) in row.iter().zip(right.chunks_exact(plan.columns)) {
-                if remaining < width {
-                    check()?;
-                    remaining = control::CHECK_INTERVAL;
-                }
-                remaining -= width;
-                add_scaled(
-                    &mut values[offset..],
-                    T::from(value),
-                    &rhs[start..start + width],
-                );
-            }
-        }
     }
     T::wrap(values, vec![plan.rows, plan.columns], None)
 }
@@ -262,7 +230,34 @@ pub(super) fn reshape_checked(
 ///
 /// Returns `InvalidArgument` if result elements or new buffers exceed limits.
 pub fn transpose(input: &NativeArray, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
+    let [rows, columns] = input.shape() else {
+        return reshape(input, input.shape(), execution);
+    };
+    if transpose_alias(input) {
+        return reshape(input, &[*columns, *rows], execution);
+    }
+    if input.as_arrow().nulls().is_none() && input.dtype() != ArrayDType::Boolean {
+        return transpose_dense_unchecked(input, execution);
+    }
     transpose_checked(input, execution, &mut || Ok(()))
+}
+
+fn transpose_dense_unchecked(
+    input: &NativeArray,
+    execution: &ArrayExecutionOptions,
+) -> Result<NativeArray> {
+    let bytes = elementwise::required_shape_bytes(input.dtype(), input.element_count(), 2, false)?;
+    execution.validate_allocation(input.element_count(), bytes, 0)?;
+    match input.dtype() {
+        ArrayDType::Float32 => {
+            transpose_fast::transpose_primitive_dense::<Float32Type>(input, None)
+        }
+        ArrayDType::Float64 => {
+            transpose_fast::transpose_primitive_dense::<Float64Type>(input, None)
+        }
+        ArrayDType::Int32 => transpose_fast::transpose_primitive_dense::<Int32Type>(input, None),
+        ArrayDType::Boolean => unreachable!("boolean routed to checked copy"),
+    }
 }
 
 pub(super) fn transpose_checked(
@@ -352,7 +347,13 @@ fn transpose_source(input: &NativeArray, output: usize) -> usize {
 fn transpose_primitive<T: ArrowPrimitiveType>(
     input: &NativeArray,
     check: Check<'_>,
-) -> Result<NativeArray> {
+) -> Result<NativeArray>
+where
+    T::Native: Copy + Default + Send + Sync,
+{
+    if input.as_arrow().nulls().is_none() {
+        return transpose_fast::transpose_primitive_dense::<T>(input, Some(check));
+    }
     let mut values = Vec::with_capacity(input.element_count());
     let mut validity = ValidityCopy::new(input);
     let source = input.as_arrow().as_primitive::<T>().values();
@@ -387,4 +388,77 @@ fn transpose_boolean(input: &NativeArray, check: Check<'_>) -> Result<NativeArra
         vec![input.shape()[1], input.shape()[0]],
         validity.finish(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_matmul_f64(
+        left: &[f64],
+        right: &[f64],
+        rows: usize,
+        inner: usize,
+        cols: usize,
+    ) -> Vec<f64> {
+        let mut out = vec![0.0_f64; rows * cols];
+        for i in 0..rows {
+            for k in 0..inner {
+                let a = left[i * inner + k];
+                for j in 0..cols {
+                    out[i * cols + j] += a * right[k * cols + j];
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn matmul_fast_matches_reference_bits_on_non_multiple_and_parallel_shapes() {
+        let exec = ArrayExecutionOptions::default();
+        for (rows, inner, cols) in [(71_usize, 83_usize, 67_usize), (131, 137, 129)] {
+            let left: Vec<f64> = (0..rows * inner)
+                .map(|i| (f64::from(u32::try_from(i % 29).unwrap()) - 14.0) * 0.125)
+                .collect();
+            let right: Vec<f64> = (0..inner * cols)
+                .map(|i| (f64::from(u32::try_from(i % 23).unwrap()) - 11.0) * 0.25)
+                .collect();
+            let a = NativeArray::from_f64(left.clone(), vec![rows, inner], None).unwrap();
+            let b = NativeArray::from_f64(right.clone(), vec![inner, cols], None).unwrap();
+            let actual = matmul(a.view(), b.view(), &exec).unwrap();
+            let checked = matmul_checked(a.view(), b.view(), &exec, &mut || Ok(())).unwrap();
+            let expected = ref_matmul_f64(&left, &right, rows, inner, cols);
+            let act_vals = actual.as_arrow().as_primitive::<Float64Type>().values();
+            let chk_vals = checked.as_arrow().as_primitive::<Float64Type>().values();
+            for (i, &exp) in expected.iter().enumerate() {
+                assert_eq!(act_vals[i].to_bits(), exp.to_bits(), "matmul idx={i}");
+                assert_eq!(chk_vals[i].to_bits(), exp.to_bits(), "checked idx={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn transpose_tiled_preserves_raw_bits_on_non_multiple_and_parallel_shapes() {
+        let exec = ArrayExecutionOptions::default();
+        for (rows, cols) in [(71_usize, 83_usize), (401, 353)] {
+            let mut data: Vec<f64> = (0..rows * cols)
+                .map(|i| f64::from(u32::try_from(i).unwrap()) * 0.5)
+                .collect();
+            data[0] = -0.0;
+            data[17] = f64::from_bits(0x7ff8_0000_0000_0123);
+            let input = NativeArray::from_f64(data.clone(), vec![rows, cols], None).unwrap();
+            let actual = transpose(&input, &exec).unwrap();
+            let checked = transpose_checked(&input, &exec, &mut || Ok(())).unwrap();
+            assert_eq!(actual.shape(), &[cols, rows]);
+            let act_vals = actual.as_arrow().as_primitive::<Float64Type>().values();
+            let chk_vals = checked.as_arrow().as_primitive::<Float64Type>().values();
+            for c in 0..cols {
+                for r in 0..rows {
+                    let expected = data[r * cols + c].to_bits();
+                    assert_eq!(act_vals[c * rows + r].to_bits(), expected);
+                    assert_eq!(chk_vals[c * rows + r].to_bits(), expected);
+                }
+            }
+        }
+    }
 }

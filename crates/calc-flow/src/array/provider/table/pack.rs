@@ -29,6 +29,9 @@ fn floating<T: Floating>(
     packing: Packing,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
+    if !packing.nullable {
+        return floating_dense::<T>(input, columns, packing, check);
+    }
     check()?;
     let mut output = Packed::<T> {
         values: vec![T::Native::default(); packing.len],
@@ -42,6 +45,109 @@ fn floating<T: Floating>(
         .map(|bits| NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(bits), 0, packing.len)));
     check()?;
     T::wrap(output.values, vec![packing.rows, packing.width], validity)
+}
+
+fn floating_dense<T: Floating>(
+    input: &Batch,
+    columns: &[usize],
+    packing: Packing,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<NativeArray> {
+    check()?;
+    let mut values = vec![T::Native::default(); packing.len];
+    let mut offset = 0_usize;
+    let mut chunks = 0_usize;
+    let mut work = 0_usize;
+    for record in input.table_payload()?.batches() {
+        control::step(&mut chunks, check)?;
+        let rows = record.num_rows();
+        if rows == 0 {
+            continue;
+        }
+        pack_dense_record::<T>(
+            record,
+            columns,
+            &mut values[offset * packing.width..(offset + rows) * packing.width],
+            &mut work,
+            check,
+        )?;
+        offset += rows;
+    }
+    check()?;
+    T::wrap(values, vec![packing.rows, packing.width], None)
+}
+
+fn pack_dense_record<T: Floating>(
+    record: &RecordBatch,
+    columns: &[usize],
+    dst: &mut [T::Native],
+    work: &mut usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let cols: Vec<&[T::Native]> = columns
+        .iter()
+        .map(|&idx| {
+            record
+                .column(idx)
+                .as_any()
+                .downcast_ref::<PrimitiveArray<T>>()
+                .expect("selected dtype was validated")
+                .values()
+                .as_ref()
+        })
+        .collect();
+    let width = cols.len();
+    if width == 1 {
+        return copy_single_column(cols[0], dst, work, check);
+    }
+    pack_multi_columns(&cols, dst, work, check)
+}
+
+fn copy_single_column<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    work: &mut usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for (s, d) in src
+        .chunks(control::CHECK_INTERVAL)
+        .zip(dst.chunks_mut(control::CHECK_INTERVAL))
+    {
+        if *work == 0 || *work + s.len() >= control::CHECK_INTERVAL {
+            check()?;
+            *work = 0;
+        }
+        *work += s.len();
+        d.copy_from_slice(s);
+    }
+    Ok(())
+}
+
+fn pack_multi_columns<T: Copy>(
+    cols: &[&[T]],
+    dst: &mut [T],
+    work: &mut usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    const ROW_TILE: usize = 64;
+    let width = cols.len();
+    let rows = cols[0].len();
+    for r0 in (0..rows).step_by(ROW_TILE) {
+        let r_end = (r0 + ROW_TILE).min(rows);
+        let cells = (r_end - r0) * width;
+        if *work == 0 || *work + cells >= control::CHECK_INTERVAL {
+            check()?;
+            *work = 0;
+        }
+        *work += cells;
+        for row in r0..r_end {
+            let base = row * width;
+            for (c, col) in cols.iter().enumerate() {
+                dst[base + c] = col[row];
+            }
+        }
+    }
+    Ok(())
 }
 struct Packed<T: Floating> {
     values: Vec<T::Native>,

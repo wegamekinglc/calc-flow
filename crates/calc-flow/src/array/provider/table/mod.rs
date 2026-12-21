@@ -13,6 +13,7 @@ use async_trait::async_trait;
 
 mod attachment;
 mod document;
+mod fused;
 mod lineage;
 mod outlet;
 mod pack;
