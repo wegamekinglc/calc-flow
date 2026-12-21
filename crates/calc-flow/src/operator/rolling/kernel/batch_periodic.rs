@@ -9,15 +9,18 @@ use std::{cmp::Ordering, ops::Range, sync::Arc};
 
 use ahash::RandomState;
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BooleanBufferBuilder, Float64Array, StringArray},
+    array::{Array, ArrayRef, BooleanBufferBuilder, Float64Array, StringArray, UInt64Array},
     buffer::NullBuffer,
     datatypes::{ArrowNativeType, SchemaRef},
     record_batch::RecordBatch,
 };
 use hashbrown::HashSet;
 
+mod stateful_ops;
+mod window_ops;
+
 use super::{
-    DirectOrderColumns, KernelSelection, OutputStorage, RollingKernelPlan, Statistic,
+    DirectOrderColumns, KernelSelection, OutputStorage, RollingKernelPlan, ScanKind, Statistic,
     TypedFloatReadout, TypedFloatReadoutKind, TypedFrame, TypedGroupPlan, TypedOutputKind,
 };
 use crate::{Result, TableBatch, array::rolling::next_ewma, operator::StateBudget};
@@ -34,6 +37,10 @@ const MAX_EXACT_SCALED_SUM: f64 = 4_503_599_627_370_496.0;
 #[derive(Clone, Copy, Debug)]
 enum BatchOp {
     SingleMean {
+        window: usize,
+        min_periods: usize,
+    },
+    SingleSum {
         window: usize,
         min_periods: usize,
     },
@@ -54,21 +61,25 @@ enum BatchOp {
         right_cum: bool,
         min_periods: usize,
     },
+    Window(window_ops::WindowOp),
+    Stateful(stateful_ops::StatefulOp),
 }
 
 impl BatchOp {
     const fn min_periods(self) -> usize {
         match self {
             Self::SingleMean { min_periods, .. }
+            | Self::SingleSum { min_periods, .. }
             | Self::DualMeanDiff { min_periods, .. }
             | Self::Ewma { min_periods, .. }
             | Self::EwmaDiff { min_periods, .. } => min_periods,
+            Self::Window(_) | Self::Stateful(_) => 1,
         }
     }
 
     const fn max_window(self) -> usize {
         match self {
-            Self::SingleMean { window, .. } => window,
+            Self::SingleMean { window, .. } | Self::SingleSum { window, .. } => window,
             Self::DualMeanDiff {
                 left_w, right_w, ..
             } => {
@@ -78,19 +89,33 @@ impl BatchOp {
                     right_w
                 }
             }
-            Self::Ewma { .. } | Self::EwmaDiff { .. } => 0,
+            Self::Ewma { .. } | Self::EwmaDiff { .. } | Self::Window(_) | Self::Stateful(_) => 0,
         }
     }
 
     const fn needs_exact_sum(self) -> bool {
-        matches!(self, Self::SingleMean { .. } | Self::DualMeanDiff { .. })
+        matches!(
+            self,
+            Self::SingleMean { .. } | Self::SingleSum { .. } | Self::DualMeanDiff { .. }
+        )
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PeriodicOpPlan {
     input_index: usize,
+    extra_input: Option<usize>,
     op: BatchOp,
+}
+
+impl PeriodicOpPlan {
+    const fn single(input_index: usize, op: BatchOp) -> Self {
+        Self {
+            input_index,
+            extra_input: None,
+            op,
+        }
+    }
 }
 
 fn match_mean_readout(
@@ -141,50 +166,218 @@ fn match_difference_op(
         match_mean_readout(plan, left),
         match_mean_readout(plan, right),
     ) {
-        return (li == ri).then_some(PeriodicOpPlan {
-            input_index: li,
-            op: BatchOp::DualMeanDiff {
+        return (li == ri).then_some(PeriodicOpPlan::single(
+            li,
+            BatchOp::DualMeanDiff {
                 left_w: lw,
                 right_w: rw,
                 min_periods: lm.max(rm),
             },
-        });
+        ));
     }
     let (li, la, lc, lm) = match_ewma_readout(plan, left)?;
     let (ri, ra, rc, rm) = match_ewma_readout(plan, right)?;
-    (li == ri).then_some(PeriodicOpPlan {
-        input_index: li,
-        op: BatchOp::EwmaDiff {
+    (li == ri).then_some(PeriodicOpPlan::single(
+        li,
+        BatchOp::EwmaDiff {
             left_alpha: la,
             left_cum: lc,
             right_alpha: ra,
             right_cum: rc,
             min_periods: lm.max(rm),
         },
-    })
+    ))
 }
 
-fn match_output_kind(
+fn numeric_stat_op(
+    stat: Statistic,
+    window: usize,
+    min_periods: usize,
+    ddof: u8,
+) -> Option<BatchOp> {
+    match stat {
+        Statistic::Mean => Some(BatchOp::SingleMean {
+            window,
+            min_periods,
+        }),
+        Statistic::Sum => Some(BatchOp::SingleSum {
+            window,
+            min_periods,
+        }),
+        Statistic::Variance | Statistic::Stddev => {
+            Some(BatchOp::Stateful(stateful_ops::StatefulOp::Dispersion {
+                window,
+                min_periods,
+                ddof,
+                is_stddev: stat == Statistic::Stddev,
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn match_numeric_stat(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+    stat: Statistic,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 {
+        return None;
+    }
+    let TypedGroupPlan::Numeric {
+        input_index,
+        frame: TypedFrame::Rows(window),
+        ..
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let min_periods = usize::try_from(output.min_periods).ok()?;
+    if !(1..=MAX_WINDOW).contains(&window) || !(1..=window).contains(&min_periods) {
+        return None;
+    }
+    let op = numeric_stat_op(stat, window, min_periods, output.ddof)?;
+    Some(PeriodicOpPlan::single(input_index, op))
+}
+
+fn match_extrema_stat(
     plan: &RollingKernelPlan,
     output: &super::TypedOutputPlan,
 ) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 {
+        return None;
+    }
+    let TypedGroupPlan::Extrema {
+        input_index,
+        frame: TypedFrame::Rows(window),
+        descending,
+        storage: OutputStorage::Float64,
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let min_periods = usize::try_from(output.min_periods).ok()?;
+    let valid = (1..=MAX_WINDOW).contains(&window) && (1..=window).contains(&min_periods);
+    valid.then_some(PeriodicOpPlan::single(
+        input_index,
+        BatchOp::Window(window_ops::WindowOp::Extrema {
+            window,
+            min_periods,
+            descending,
+        }),
+    ))
+}
+
+fn match_arg_scan(
+    kind: ScanKind,
+    storage: OutputStorage,
+    window: usize,
+    min_periods: usize,
+) -> Option<window_ops::WindowOp> {
+    let valid = storage == OutputStorage::Count && (1..=MAX_WINDOW).contains(&window);
+    valid.then_some(window_ops::WindowOp::ArgExtrema {
+        window,
+        min_periods,
+        descending: kind == ScanKind::Argmax,
+    })
+}
+
+fn match_rank_scan(
+    kind: ScanKind,
+    storage: OutputStorage,
+    window: usize,
+    min_periods: usize,
+) -> Option<window_ops::WindowOp> {
+    if !(2..=window_ops::MAX_RANK_WINDOW).contains(&window) {
+        return None;
+    }
+    let quantile = kind == ScanKind::Quantile;
+    let expected = if quantile {
+        OutputStorage::Float64
+    } else {
+        OutputStorage::Count
+    };
+    (storage == expected).then_some(window_ops::WindowOp::Rank {
+        window,
+        min_periods,
+        quantile,
+    })
+}
+
+fn scan_window_op(
+    kind: ScanKind,
+    storage: OutputStorage,
+    window: usize,
+    min_periods: usize,
+) -> Option<window_ops::WindowOp> {
+    match kind {
+        ScanKind::Argmax | ScanKind::Argmin => match_arg_scan(kind, storage, window, min_periods),
+        ScanKind::Rank | ScanKind::Quantile => match_rank_scan(kind, storage, window, min_periods),
+        _ => None,
+    }
+}
+
+fn match_scan_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+    kind: ScanKind,
+) -> Option<PeriodicOpPlan> {
+    let TypedGroupPlan::Scan {
+        input_index,
+        kind: group_kind,
+        window,
+        storage: OutputStorage::Float64,
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let min_periods = usize::try_from(output.min_periods).ok()?;
+    if group_kind != kind || !(1..=window).contains(&min_periods) {
+        return None;
+    }
+    let op = scan_window_op(kind, output.storage, window, min_periods)?;
+    Some(PeriodicOpPlan::single(input_index, BatchOp::Window(op)))
+}
+
+fn match_pair_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+    is_corr: bool,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 {
+        return None;
+    }
+    let TypedGroupPlan::Pair {
+        left_index,
+        right_index,
+        frame: TypedFrame::Rows(window),
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let min_periods = usize::try_from(output.min_periods).ok()?;
+    let valid = (2..=MAX_WINDOW).contains(&window) && (1..=window).contains(&min_periods);
+    valid.then_some(PeriodicOpPlan {
+        input_index: left_index,
+        extra_input: Some(right_index),
+        op: BatchOp::Stateful(stateful_ops::StatefulOp::Pair {
+            right_index,
+            window,
+            min_periods,
+            ddof: output.ddof,
+            is_corr,
+        }),
+    })
+}
+
+fn match_ewma_or_diff(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 {
+        return None;
+    }
     match output.kind {
-        TypedOutputKind::Statistic(Statistic::Mean) => {
-            let readout = TypedFloatReadout {
-                group: output.group,
-                kind: TypedFloatReadoutKind::Mean,
-                min_periods: output.min_periods,
-                ddof: output.ddof,
-            };
-            let (input_index, window, min_periods) = match_mean_readout(plan, readout)?;
-            Some(PeriodicOpPlan {
-                input_index,
-                op: BatchOp::SingleMean {
-                    window,
-                    min_periods,
-                },
-            })
-        }
         TypedOutputKind::Ewma => {
             let readout = TypedFloatReadout {
                 group: output.group,
@@ -193,16 +386,37 @@ fn match_output_kind(
                 ddof: output.ddof,
             };
             let (input_index, alpha, cumulative, min_periods) = match_ewma_readout(plan, readout)?;
-            Some(PeriodicOpPlan {
+            Some(PeriodicOpPlan::single(
                 input_index,
-                op: BatchOp::Ewma {
+                BatchOp::Ewma {
                     alpha,
                     cumulative,
                     min_periods,
                 },
-            })
+            ))
         }
         TypedOutputKind::Difference { left, right } => match_difference_op(plan, left, right),
+        _ => None,
+    }
+}
+
+fn match_output_kind(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    match output.kind {
+        TypedOutputKind::Statistic(
+            stat @ (Statistic::Mean | Statistic::Sum | Statistic::Variance | Statistic::Stddev),
+        ) => match_numeric_stat(plan, output, stat),
+        TypedOutputKind::Statistic(Statistic::Min | Statistic::Max) => {
+            match_extrema_stat(plan, output)
+        }
+        TypedOutputKind::Scan(kind) => match_scan_output(plan, output, kind),
+        TypedOutputKind::Correlation => match_pair_output(plan, output, true),
+        TypedOutputKind::Covariance => match_pair_output(plan, output, false),
+        TypedOutputKind::Ewma | TypedOutputKind::Difference { .. } => {
+            match_ewma_or_diff(plan, output)
+        }
         _ => None,
     }
 }
@@ -213,7 +427,12 @@ fn match_periodic_op(plan: &RollingKernelPlan) -> Option<PeriodicOpPlan> {
     let [output] = plan.outputs.as_slice() else {
         return None;
     };
-    if !eligible || output.storage != OutputStorage::Float64 {
+    if !eligible
+        || !matches!(
+            output.storage,
+            OutputStorage::Float64 | OutputStorage::Count
+        )
+    {
         return None;
     }
     match_output_kind(plan, output)
@@ -376,6 +595,14 @@ struct ValidationSpec<'a> {
     exact_max_abs: Option<f64>,
 }
 
+fn validate_column(batch: &RecordBatch, col_index: usize, exact_max_abs: Option<f64>) -> bool {
+    batch
+        .column(col_index)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .is_some_and(|values| validate_values(values, exact_max_abs))
+}
+
 fn validate_one_batch(batch: &RecordBatch, spec: &ValidationSpec<'_>, is_last: bool) -> bool {
     let rows = batch.num_rows();
     if !is_last && !rows.is_multiple_of(spec.width) {
@@ -384,14 +611,13 @@ fn validate_one_batch(batch: &RecordBatch, spec: &ValidationSpec<'_>, is_last: b
     let Some(direct) = DirectOrderColumns::new(spec.plan, batch) else {
         return false;
     };
-    let Some(values) = batch
-        .column(spec.op_plan.input_index)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-    else {
-        return false;
-    };
-    validate_values(values, spec.exact_max_abs)
+    let primary_ok = validate_column(batch, spec.op_plan.input_index, spec.exact_max_abs);
+    let extra_ok = spec
+        .op_plan
+        .extra_input
+        .is_none_or(|idx| validate_column(batch, idx, None));
+    primary_ok
+        && extra_ok
         && pattern_matches_all(direct.entities, spec.pattern, spec.width)
         && batch_order_strict(&direct, spec.pattern, spec.width)
 }
@@ -523,6 +749,23 @@ fn append_column(
     })
 }
 
+fn append_u64_column(
+    batch: &RecordBatch,
+    values: Vec<u64>,
+    nulls: Option<NullBuffer>,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(UInt64Array::new(values.into(), nulls)) as ArrayRef);
+    RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
+        super::operator_error(
+            node_id,
+            &format!("periodic batch rolling output record is invalid: {error}"),
+        )
+    })
+}
+
 struct MeanWindowState {
     width: usize,
     op: BatchOp,
@@ -591,7 +834,7 @@ impl MeanWindowState {
 
     fn seed_sums(&mut self) {
         match self.op {
-            BatchOp::SingleMean { window, .. } => {
+            BatchOp::SingleMean { window, .. } | BatchOp::SingleSum { window, .. } => {
                 sum_tail_suffix(
                     &self.tail,
                     self.tail_ticks,
@@ -618,7 +861,10 @@ impl MeanWindowState {
                     &mut self.sums_b,
                 );
             }
-            BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {}
+            BatchOp::Ewma { .. }
+            | BatchOp::EwmaDiff { .. }
+            | BatchOp::Window(_)
+            | BatchOp::Stateful(_) => {}
         }
     }
 
@@ -631,12 +877,18 @@ impl MeanWindowState {
             BatchOp::SingleMean { window, .. } => {
                 self.eval_single(values, full_ticks, window, &mut out);
             }
+            BatchOp::SingleSum { window, .. } => {
+                self.eval_single_sum(values, full_ticks, window, &mut out);
+            }
             BatchOp::DualMeanDiff {
                 left_w, right_w, ..
             } => {
                 self.eval_diff(values, full_ticks, left_w, right_w, &mut out);
             }
-            BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {}
+            BatchOp::Ewma { .. }
+            | BatchOp::EwmaDiff { .. }
+            | BatchOp::Window(_)
+            | BatchOp::Stateful(_) => {}
         }
         if rem > 0 {
             self.eval_partial(values, full_ticks, rem, &mut out);
@@ -644,6 +896,43 @@ impl MeanWindowState {
         self.update_tail(values, full_ticks);
         self.ticks_seen += full_ticks;
         out
+    }
+
+    fn eval_single_sum(&mut self, values: &[f64], ticks: usize, window: usize, out: &mut Vec<f64>) {
+        let width = self.width;
+        let prefix = ticks.min(window);
+        for local in 0..prefix {
+            self.step_sum_prefix(values, local, window, out);
+        }
+        for local in prefix..ticks {
+            let enter = &values[local * width..(local + 1) * width];
+            let leave = &values[(local - window) * width..(local - window + 1) * width];
+            for j in 0..width {
+                let sum = (self.sums_a[j] + enter[j]) - leave[j];
+                self.sums_a[j] = sum;
+                out.push(sum);
+            }
+        }
+    }
+
+    fn step_sum_prefix(&mut self, values: &[f64], local: usize, window: usize, out: &mut Vec<f64>) {
+        let width = self.width;
+        let global = self.ticks_seen + local;
+        let enter = &values[local * width..(local + 1) * width];
+        let leave = leave_row(
+            values,
+            &self.tail,
+            self.tail_ticks,
+            width,
+            local,
+            global,
+            window,
+        );
+        for j in 0..width {
+            let sum = advance_sum(self.sums_a[j], enter[j], leave.map(|s| s[j]));
+            self.sums_a[j] = sum;
+            out.push(sum);
+        }
     }
 
     #[allow(clippy::cast_precision_loss, reason = "window count to Float64 mean")]
@@ -821,7 +1110,26 @@ impl MeanWindowState {
                     out.push(sl / ld - sr / rd);
                 }
             }
-            BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {}
+            BatchOp::SingleSum { window, .. } => {
+                let leave = leave_row(
+                    values,
+                    &self.tail,
+                    self.tail_ticks,
+                    width,
+                    full_ticks,
+                    global,
+                    window,
+                );
+                for (j, &val) in enter.iter().enumerate() {
+                    let sum = advance_sum(self.sums_a[j], val, leave.map(|s| s[j]));
+                    self.sums_a[j] = sum;
+                    out.push(sum);
+                }
+            }
+            BatchOp::Ewma { .. }
+            | BatchOp::EwmaDiff { .. }
+            | BatchOp::Window(_)
+            | BatchOp::Stateful(_) => {}
         }
     }
 
@@ -1020,13 +1328,67 @@ impl EwmaLaneState {
                 (right_alpha, right_cum),
                 &mut out,
             ),
-            BatchOp::SingleMean { .. } | BatchOp::DualMeanDiff { .. } => {}
+            BatchOp::SingleMean { .. }
+            | BatchOp::SingleSum { .. }
+            | BatchOp::DualMeanDiff { .. }
+            | BatchOp::Window(_)
+            | BatchOp::Stateful(_) => {}
         }
         if partial > 0 {
             self.eval_partial_ewma(values, width, full_ticks, partial, &mut out);
         }
         self.ticks_seen += u64::try_from(full_ticks).unwrap_or(0);
         out
+    }
+
+    fn eval_single_ewma_fast(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        tick_range: Range<usize>,
+        alpha: f64,
+        out: &mut Vec<f64>,
+    ) {
+        let start = self.range.start;
+        let lane_w = self.range.len();
+        for local in tick_range {
+            let enter = &values[local * width + start..local * width + start + lane_w];
+            for (prev, &val) in self.vals_a.iter_mut().zip(enter) {
+                let next = *prev + alpha * (val - *prev);
+                *prev = next;
+                out.push(next);
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "cumulative mean uses the released Float64 sample count conversion"
+    )]
+    fn eval_single_cum(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        tick_range: Range<usize>,
+        out: &mut Vec<f64>,
+    ) {
+        let start = self.range.start;
+        let lane_w = self.range.len();
+        for local in tick_range {
+            let denom = (self.ticks_seen + u64::try_from(local).unwrap_or(0) + 1) as f64;
+            let enter = &values[local * width + start..local * width + start + lane_w];
+            for (prev, &val) in self.vals_a.iter_mut().zip(enter) {
+                let diff = val - *prev;
+                let next = if diff.is_finite() {
+                    *prev + diff / denom
+                } else {
+                    let w = 1.0 / denom;
+                    *prev * (1.0 - w) + val * w
+                };
+                *prev = next;
+                out.push(next);
+            }
+        }
     }
 
     fn eval_single_ewma(
@@ -1047,14 +1409,11 @@ impl EwmaLaneState {
             out.extend_from_slice(enter);
             tick = 1;
         }
-        if !cumulative && alpha.to_bits() != 1.0_f64.to_bits() {
-            for local in tick..ticks {
-                let enter = &values[local * width + start..local * width + start + lane_w];
-                for (prev, &val) in self.vals_a.iter_mut().zip(enter) {
-                    let next = *prev + alpha * (val - *prev);
-                    *prev = next;
-                    out.push(next);
-                }
+        if alpha.to_bits() != 1.0_f64.to_bits() {
+            if cumulative {
+                self.eval_single_cum(values, width, tick..ticks, out);
+            } else {
+                self.eval_single_ewma_fast(values, width, tick..ticks, alpha, out);
             }
             return;
         }
@@ -1084,7 +1443,29 @@ impl EwmaLaneState {
         }
     }
 
-    fn eval_diff_ewma(
+    fn eval_diff_ewma_fast(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        tick_range: Range<usize>,
+        alphas: (f64, f64),
+        out: &mut Vec<f64>,
+    ) {
+        let start = self.range.start;
+        let lane_w = self.range.len();
+        for local in tick_range {
+            let enter = &values[local * width + start..local * width + start + lane_w];
+            for ((la, ra), &val) in self.vals_a.iter_mut().zip(&mut self.vals_b).zip(enter) {
+                let ln = *la + alphas.0 * (val - *la);
+                let rn = *ra + alphas.1 * (val - *ra);
+                *la = ln;
+                *ra = rn;
+                out.push(ln - rn);
+            }
+        }
+    }
+
+    fn eval_diff_ewma_general(
         &mut self,
         values: &[f64],
         width: usize,
@@ -1107,6 +1488,32 @@ impl EwmaLaneState {
                 self.vals_b[j] = rnext;
                 out.push(lnext - rnext);
             }
+        }
+    }
+
+    fn eval_diff_ewma(
+        &mut self,
+        values: &[f64],
+        width: usize,
+        ticks: usize,
+        left: (f64, bool),
+        right: (f64, bool),
+        out: &mut Vec<f64>,
+    ) {
+        if is_fast_diff_ewma(left, right) {
+            let mut tick = 0_usize;
+            if self.ticks_seen == 0 && ticks > 0 {
+                let start = self.range.start;
+                let lane_w = self.range.len();
+                let enter = &values[start..start + lane_w];
+                self.vals_a.copy_from_slice(enter);
+                self.vals_b.copy_from_slice(enter);
+                out.extend(std::iter::repeat_n(0.0, lane_w));
+                tick = 1;
+            }
+            self.eval_diff_ewma_fast(values, width, tick..ticks, (left.0, right.0), out);
+        } else {
+            self.eval_diff_ewma_general(values, width, ticks, left, right, out);
         }
     }
 
@@ -1150,9 +1557,20 @@ impl EwmaLaneState {
                     out.push(ln - rn);
                 }
             }
-            BatchOp::SingleMean { .. } | BatchOp::DualMeanDiff { .. } => {}
+            BatchOp::SingleMean { .. }
+            | BatchOp::SingleSum { .. }
+            | BatchOp::DualMeanDiff { .. }
+            | BatchOp::Window(_)
+            | BatchOp::Stateful(_) => {}
         }
     }
+}
+
+fn is_fast_diff_ewma(left: (f64, bool), right: (f64, bool)) -> bool {
+    !left.1
+        && !right.1
+        && left.0.to_bits() != 1.0_f64.to_bits()
+        && right.0.to_bits() != 1.0_f64.to_bits()
 }
 
 fn interleave_ewma_batch(
@@ -1398,10 +1816,35 @@ fn execute_periodic_op(
     node_id: &str,
     workers: usize,
 ) -> Result<Vec<RecordBatch>> {
-    if op_plan.op.needs_exact_sum() {
-        execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers)
-    } else {
-        execute_ewma_parallel(batches, width, op_plan, output_schema, node_id, workers)
+    match op_plan.op {
+        BatchOp::SingleMean { .. } | BatchOp::SingleSum { .. } | BatchOp::DualMeanDiff { .. } => {
+            execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers)
+        }
+        BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {
+            execute_ewma_parallel(batches, width, op_plan, output_schema, node_id, workers)
+        }
+        BatchOp::Window(op) => window_ops::execute_window_parallel(
+            window_ops::WindowRunCtx {
+                batches,
+                input_index: op_plan.input_index,
+                width,
+                op,
+                output_schema,
+                node_id,
+            },
+            workers,
+        ),
+        BatchOp::Stateful(op) => stateful_ops::execute_stateful_parallel(
+            stateful_ops::StatefulRunCtx {
+                batches,
+                input_index: op_plan.input_index,
+                width,
+                op,
+                output_schema,
+                node_id,
+            },
+            workers,
+        ),
     }
 }
 
