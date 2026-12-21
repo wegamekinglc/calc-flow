@@ -8,6 +8,9 @@ use super::{
 };
 use crate::Result;
 
+#[path = "rolling_mean/fast.rs"]
+pub(super) mod fast;
+
 /// Parameters for an ordered, single-sequence row-window mean.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
@@ -96,6 +99,9 @@ pub fn rolling_mean(
     options: RollingMeanOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
+    if let Some(result) = fast::try_rolling_mean_dense_f64(input, options, execution, None) {
+        return result;
+    }
     rolling_mean_checked(input, options, execution, &mut || Ok(()))
 }
 
@@ -105,6 +111,9 @@ pub(super) fn rolling_mean_checked(
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
+    if let Some(result) = fast::try_rolling_mean_dense_f64(input, options, execution, Some(check)) {
+        return result;
+    }
     check()?;
     let (window, capacity) = allocation_plan(input.len(), options, execution)?;
     if input.is_empty() {
@@ -685,5 +694,26 @@ mod tests {
             allocation_plan(usize::MAX, options, &unlimited),
             Err(crate::CalcFlowError::InvalidArgument { field, .. }) if field == "outputs.output.bytes"
         ));
+    }
+
+    #[test]
+    fn dense_rolling_mean_checked_uses_block_cadence_instead_of_per_row_checks() {
+        let len = 100_000_usize;
+        let values: Vec<f64> = (0..len)
+            .map(|i| f64::from(u32::try_from(i % 97).unwrap()) * 0.125 + 16.0)
+            .collect();
+        let view = FloatView::from_f64(&values);
+        let options = RollingMeanOptions::new(20).unwrap();
+        let exec = ArrayExecutionOptions::default();
+        let mut checks = 0_usize;
+        let _ = rolling_mean_checked(view, options, &exec, &mut || {
+            checks += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            checks <= 64,
+            "dense rolling_mean_checked should check on CHECK_INTERVAL cadence, not per row: got {checks}"
+        );
     }
 }

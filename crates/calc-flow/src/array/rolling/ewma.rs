@@ -95,6 +95,10 @@ pub fn ewma(
     options: EwmaOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
+    let alpha = 2.0 / (options.span as f64 + 1.0);
+    if let Some(fast) = try_ewma_dense_f64(input, alpha, options.min_periods, execution, None) {
+        return fast;
+    }
     ewma_checked(input, options, execution, &mut || Ok(()))
 }
 
@@ -108,11 +112,16 @@ pub(in crate::array) fn ewma_checked(
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
+    let alpha = 2.0 / (options.span as f64 + 1.0);
+    if let Some(fast) =
+        try_ewma_dense_f64(input, alpha, options.min_periods, execution, Some(check))
+    {
+        return fast;
+    }
     check()?;
     let len = input.len();
     let (output_bytes, scratch_bytes) = required_bytes(len)?;
     execution.validate_allocation(len, output_bytes, scratch_bytes)?;
-    let alpha = 2.0 / (options.span as f64 + 1.0);
     match input.values() {
         FloatValues::Float32(values) => calculate(
             values.iter().map(|&value| f64::from(value)),
@@ -133,6 +142,233 @@ pub(in crate::array) fn ewma_checked(
             check,
         ),
     }
+}
+
+const EWMA_TILE: usize = 1024;
+
+fn try_ewma_dense_f64(
+    input: FloatView<'_>,
+    alpha: f64,
+    min_periods: u64,
+    execution: &ArrayExecutionOptions,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Option<Result<NativeArray>> {
+    if input.is_empty()
+        || alpha.to_bits() == 1.0_f64.to_bits()
+        || input.validity().is_some_and(|v| v.null_count() != 0)
+    {
+        return None;
+    }
+    let FloatValues::Float64(values) = input.values() else {
+        return None;
+    };
+    Some(calculate_dense_f64(
+        values,
+        alpha,
+        min_periods,
+        execution,
+        check,
+    ))
+}
+
+fn allocate_dense_values(len: usize, execution: &ArrayExecutionOptions) -> Result<Vec<f64>> {
+    let (output_bytes, scratch_bytes) = required_bytes(len)?;
+    execution.validate_allocation(len, output_bytes, scratch_bytes)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|error| super::super::invalid("outputs.output.bytes", error.to_string()))?;
+    let allocated = values
+        .capacity()
+        .checked_mul(size_of::<f64>())
+        .and_then(|bytes| bytes.checked_add(len.div_ceil(8)))
+        .and_then(|bytes| bytes.checked_add(size_of::<usize>()))
+        .ok_or_else(|| {
+            super::super::invalid("outputs.output.bytes", "byte count overflowed usize")
+        })?;
+    execution.validate_allocation(len, allocated, size_of::<(u64, f64)>())?;
+    Ok(values)
+}
+
+fn step_optional_check(check: &mut Option<&mut dyn FnMut() -> Result<()>>) -> Result<()> {
+    if let Some(cb) = check.as_deref_mut() {
+        cb()?;
+    }
+    Ok(())
+}
+
+fn finish_dense_f64(
+    out: Vec<f64>,
+    len: usize,
+    valid_from: usize,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<NativeArray> {
+    let validity = super::super::rolling_mean::fast::prefix_null_validity(len, valid_from);
+    let result = NativeArray::from_f64(out, vec![len], Some(validity));
+    if let Some(cb) = check {
+        control::finish(result, cb)
+    } else {
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EwmaFallback {
+    start: usize,
+    valid_from: usize,
+    state: f64,
+    alpha: f64,
+    min_periods: u64,
+}
+
+fn finish_ewma_result(
+    out: Vec<f64>,
+    bitmap: Vec<u8>,
+    len: usize,
+    check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<NativeArray> {
+    let validity = NullBuffer::new(BooleanBuffer::new(Buffer::from(bitmap), 0, len));
+    let result = NativeArray::from_f64(out, vec![len], Some(validity));
+    if let Some(cb) = check {
+        control::finish(result, cb)
+    } else {
+        result
+    }
+}
+
+fn finish_ewma_with_nan_fallback(
+    input: &[f64],
+    mut out: Vec<f64>,
+    fallback: EwmaFallback,
+    mut check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<NativeArray> {
+    let len = input.len();
+    let mut bitmap = vec![0_u8; len.div_ceil(8)];
+    super::super::sequence::mark_bitmap_range(&mut bitmap, fallback.valid_from, fallback.start);
+    let mut kernel = EwmaKernel::from_parts(fallback.start as u64, fallback.state);
+    for (offset, &sample) in input[fallback.start..].iter().enumerate() {
+        let index = fallback.start + offset;
+        if index.is_multiple_of(control::CHECK_INTERVAL) && offset > 0 {
+            step_optional_check(&mut check)?;
+        }
+        let sample = (!sample.is_nan()).then_some(sample);
+        if let Some(value) = kernel.push(sample, fallback.alpha, fallback.min_periods)? {
+            out.push(value);
+            bitmap[index / 8] |= 1 << (index % 8);
+        } else {
+            out.push(0.0);
+        }
+    }
+    finish_ewma_result(out, bitmap, len, check)
+}
+
+fn calculate_dense_f64(
+    input: &[f64],
+    alpha: f64,
+    min_periods: u64,
+    execution: &ArrayExecutionOptions,
+    mut check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<NativeArray> {
+    step_optional_check(&mut check)?;
+    let len = input.len();
+    let mut out = allocate_dense_values(len, execution)?;
+    let valid_from = usize::try_from(min_periods)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(1)
+        .min(len);
+    let mut state = 0.0_f64;
+    let mut tile = [0.0_f64; EWMA_TILE];
+    for block_start in (0..len).step_by(control::CHECK_INTERVAL) {
+        step_optional_check(&mut check)?;
+        let block_end = (block_start + control::CHECK_INTERVAL).min(len);
+        if let Some(nan_at) = eval_ewma_dense_block(
+            input,
+            block_start..block_end,
+            valid_from,
+            alpha,
+            &mut state,
+            &mut tile,
+            &mut out,
+        ) {
+            let fallback = EwmaFallback {
+                start: nan_at,
+                valid_from,
+                state,
+                alpha,
+                min_periods,
+            };
+            return finish_ewma_with_nan_fallback(input, out, fallback, check);
+        }
+    }
+    finish_dense_f64(out, len, valid_from, check)
+}
+
+fn eval_ewma_steady_tile(
+    src: &[f64],
+    alpha: f64,
+    state: &mut f64,
+    tile: &mut [f64; EWMA_TILE],
+) -> bool {
+    if src.iter().any(|v| v.is_nan()) {
+        return false;
+    }
+    let mut s = *state;
+    for (dst, &sample) in tile[..src.len()].iter_mut().zip(src) {
+        s += alpha * (sample - s);
+        *dst = s;
+    }
+    *state = s;
+    true
+}
+
+fn eval_ewma_prefix_tile(
+    src: &[f64],
+    tile_start: usize,
+    valid_from: usize,
+    alpha: f64,
+    state: &mut f64,
+    tile: &mut [f64; EWMA_TILE],
+) -> bool {
+    if src.iter().any(|v| v.is_nan()) {
+        return false;
+    }
+    let mut s = *state;
+    for (offset, (dst, &sample)) in tile[..src.len()].iter_mut().zip(src).enumerate() {
+        let index = tile_start + offset;
+        s = if index == 0 {
+            sample
+        } else {
+            s + alpha * (sample - s)
+        };
+        *dst = if index >= valid_from { s } else { 0.0 };
+    }
+    *state = s;
+    true
+}
+
+fn eval_ewma_dense_block(
+    input: &[f64],
+    range: std::ops::Range<usize>,
+    valid_from: usize,
+    alpha: f64,
+    state: &mut f64,
+    tile: &mut [f64; EWMA_TILE],
+    out: &mut Vec<f64>,
+) -> Option<usize> {
+    for tile_start in range.clone().step_by(EWMA_TILE) {
+        let tile_end = (tile_start + EWMA_TILE).min(range.end);
+        let src = &input[tile_start..tile_end];
+        let ok = if tile_start > 0 && tile_start >= valid_from {
+            eval_ewma_steady_tile(src, alpha, state, tile)
+        } else {
+            eval_ewma_prefix_tile(src, tile_start, valid_from, alpha, state, tile)
+        };
+        if !ok {
+            return Some(tile_start);
+        }
+        out.extend_from_slice(&tile[..src.len()]);
+    }
+    None
 }
 
 pub(in crate::array) fn required_bytes(len: usize) -> Result<(usize, usize)> {

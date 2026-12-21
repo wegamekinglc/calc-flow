@@ -159,3 +159,61 @@ fn test_empty_candidate_checks_final_cancellation_and_keeps_counts() -> Result<(
     assert_eq!(parts(&state.kernel), [0; 7]);
     Ok(())
 }
+
+fn assert_macd_matches_scalar(prices: &[f64], options: MacdOptions) {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::Float64Type;
+
+    let exec = ArrayExecutionOptions::default();
+    let mut state = MacdState::new(options, ArrayStateOptions::default()).unwrap();
+    let actual = state.process(view(prices), &exec).unwrap();
+    let line = actual.line().as_arrow().as_primitive::<Float64Type>();
+    let sig = actual.signal().as_arrow().as_primitive::<Float64Type>();
+    let hist = actual.histogram().as_arrow().as_primitive::<Float64Type>();
+    let params = MacdParameters::new(options);
+    let mut ref_kernel = MacdKernel::default();
+    for (i, &price) in prices.iter().enumerate() {
+        let expected = ref_kernel.push(Some(price), &params).unwrap();
+        for (arr, exp, name) in [
+            (line, expected[0], "line"),
+            (sig, expected[1], "signal"),
+            (hist, expected[2], "histogram"),
+        ] {
+            assert_eq!(arr.is_valid(i), exp.is_some(), "{name} valid row={i}");
+            if let Some(val) = exp {
+                if val.is_nan() {
+                    assert!(arr.value(i).is_nan(), "{name} nan row={i}");
+                } else {
+                    assert_eq!(arr.value(i).to_bits(), val.to_bits(), "{name} bits row={i}");
+                }
+            }
+        }
+    }
+    assert_eq!(parts(&state.kernel), parts(&ref_kernel));
+}
+
+#[test]
+fn dense_macd_matches_scalar_kernel_bits_across_steady_nan_carry_and_overflow() -> Result<()> {
+    let len = 10_000_usize;
+    let prices: Vec<f64> = (0..len)
+        .map(|i| f64::from(u32::try_from(i % 97).unwrap()) * 0.125 + 16.0)
+        .collect();
+    assert_macd_matches_scalar(&prices, MacdOptions::default());
+    assert_macd_matches_scalar(&prices, MacdOptions::new(1, 3, 3)?);
+    assert_macd_matches_scalar(
+        &prices,
+        MacdOptions::default()
+            .with_min_periods(10)?
+            .with_signal_min_periods(7)?,
+    );
+
+    let mut with_nan = prices.clone();
+    with_nan[5_000] = f64::NAN;
+    assert_macd_matches_scalar(&with_nan, MacdOptions::default());
+
+    let mut with_ovf = prices.clone();
+    with_ovf[4_500] = 1.0e308;
+    with_ovf[4_501] = -1.0e308;
+    assert_macd_matches_scalar(&with_ovf, MacdOptions::default());
+    Ok(())
+}

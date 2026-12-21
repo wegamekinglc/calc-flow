@@ -111,6 +111,14 @@ impl MacdParameters {
             ],
         }
     }
+
+    pub(crate) const fn options(&self) -> MacdOptions {
+        self.options
+    }
+
+    pub(crate) const fn alphas(&self) -> [f64; 3] {
+        self.alpha
+    }
 }
 #[allow(
     clippy::cast_precision_loss,
