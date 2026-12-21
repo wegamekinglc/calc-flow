@@ -43,6 +43,14 @@ impl Buffers {
             output.push(value);
         }
     }
+    pub(super) fn outputs_mut(&mut self) -> &mut [Output; 3] {
+        &mut self.0
+    }
+    pub(super) fn mark_valid_range(&mut self, start: usize, end: usize) {
+        for output in &mut self.0 {
+            output.mark_valid_range(start, end);
+        }
+    }
     pub(super) fn finish(self) -> Result<MacdOutputs> {
         let [line, signal, histogram] = self.0;
         Ok(MacdOutputs {

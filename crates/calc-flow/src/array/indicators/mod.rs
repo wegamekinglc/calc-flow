@@ -8,7 +8,7 @@ pub use macd::MacdOptions;
 pub(crate) use macd::{MacdKernel, MacdParameters};
 
 pub(crate) use atr::{AtrKernel, samples as validate_atr_samples};
-pub(crate) use rsi::{RsiKernel, checked_sample as validate_rsi_sample};
+pub(crate) use rsi::{RsiKernel, checked_sample as validate_rsi_sample, strength as rsi_strength};
 
 use crate::Result;
 

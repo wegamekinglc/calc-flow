@@ -59,7 +59,8 @@ impl RsiKernel {
     }
 }
 
-fn strength(gain: f64, loss: f64) -> f64 {
+#[inline]
+pub(crate) fn strength(gain: f64, loss: f64) -> f64 {
     if gain == 0.0 && loss == 0.0 {
         50.0
     } else if loss == 0.0 {

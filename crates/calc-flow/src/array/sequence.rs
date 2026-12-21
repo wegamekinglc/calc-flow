@@ -184,14 +184,15 @@ impl Output {
         values: usize,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<u8>> {
+        let bytes = budget.len.div_ceil(8);
         let mut bitmap = Vec::new();
         bitmap
-            .try_reserve_exact(budget.len.div_ceil(8))
+            .try_reserve_exact(bytes)
             .map_err(|error| invalid("outputs.output.bytes", error.to_string()))?;
         budget.admit(Self::allocated_bytes(values, bitmap.capacity())?)?;
-        for index in 0..budget.len.div_ceil(8) {
-            control::checkpoint(index, check)?;
-            bitmap.push(0);
+        for start in (0..bytes).step_by(control::CHECK_INTERVAL) {
+            check()?;
+            bitmap.resize((start + control::CHECK_INTERVAL).min(bytes), 0);
         }
         Ok(bitmap)
     }
@@ -202,6 +203,10 @@ impl Output {
         if value.is_some() {
             self.bitmap[index / 8] |= 1 << (index % 8);
         }
+    }
+
+    fn mark_valid_range(&mut self, start: usize, end: usize) {
+        mark_bitmap_range(&mut self.bitmap, start, end);
     }
 
     fn finish(self, nullable_empty: bool) -> Result<NativeArray> {
@@ -217,6 +222,28 @@ impl Output {
         };
         NativeArray::from_f64(self.values, vec![len], validity)
     }
+}
+
+pub(in crate::array) fn mark_bitmap_range(bitmap: &mut [u8], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let first_byte = start / 8;
+    let last_byte = (end - 1) / 8;
+    let start_mask = 0xff_u8 << (start % 8);
+    let end_rem = end % 8;
+    let end_mask = if end_rem == 0 {
+        0xff_u8
+    } else {
+        (1_u8 << end_rem) - 1
+    };
+    if first_byte == last_byte {
+        bitmap[first_byte] |= start_mask & end_mask;
+        return;
+    }
+    bitmap[first_byte] |= start_mask;
+    bitmap[first_byte + 1..last_byte].fill(0xff);
+    bitmap[last_byte] |= end_mask;
 }
 
 fn next_positions(old: u64, len: usize) -> Result<u64> {
