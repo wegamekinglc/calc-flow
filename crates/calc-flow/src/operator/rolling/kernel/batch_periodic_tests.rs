@@ -449,35 +449,9 @@ fn uint_bits(batch: &RecordBatch, name: &str) -> Vec<Option<u64>> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn batch_rolling_periodic_covers_sum_extrema_rank_dispersion_and_pair_bit_exact() {
-    let input = pair_periodic_table(17_001, 64, 3_200, true);
-    let single = Batch::table(
-        vec![
-            concat_batches(
-                input.table_payload().unwrap().schema(),
-                input.table_payload().unwrap().batches(),
-            )
-            .unwrap(),
-        ],
-        BatchMetadata::default(),
-    )
-    .unwrap();
-    let sum_input = pair_periodic_table(17_001, 64, 3_200, false);
-    let sum_single = Batch::table(
-        vec![
-            concat_batches(
-                sum_input.table_payload().unwrap().schema(),
-                sum_input.table_payload().unwrap().batches(),
-            )
-            .unwrap(),
-        ],
-        BatchMetadata::default(),
-    )
-    .unwrap();
-    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+fn longtail_periodic_specs() -> Vec<(&'static str, RollingOutputSpec, u32, bool, bool)> {
     let f20 = RollingFrameSpec::Rows { size: 20 };
-    let specs: Vec<(&str, RollingOutputSpec, u32, bool, bool)> = vec![
+    vec![
         (
             "sum20",
             RollingOutputSpec::Sum {
@@ -627,9 +601,38 @@ async fn batch_rolling_periodic_covers_sum_extrema_rank_dispersion_and_pair_bit_
             true,
             true,
         ),
-    ];
+    ]
+}
 
-    for (label, spec, layout_ver, is_float, use_neg_zero) in specs {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_rolling_periodic_covers_sum_extrema_rank_dispersion_and_pair_bit_exact() {
+    let input = pair_periodic_table(17_001, 64, 3_200, true);
+    let single = Batch::table(
+        vec![
+            concat_batches(
+                input.table_payload().unwrap().schema(),
+                input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let sum_input = pair_periodic_table(17_001, 64, 3_200, false);
+    let sum_single = Batch::table(
+        vec![
+            concat_batches(
+                sum_input.table_payload().unwrap().schema(),
+                sum_input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+
+    for (label, spec, layout_ver, is_float, use_neg_zero) in longtail_periodic_specs() {
         let cur_in = if use_neg_zero { &input } else { &sum_input };
         let cur_single = if use_neg_zero { &single } else { &sum_single };
         let mut op = build_pair_rolling_op(spec.clone(), layout_ver);

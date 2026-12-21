@@ -304,6 +304,19 @@ fn match_rank_scan(
     })
 }
 
+fn scan_window_op(
+    kind: ScanKind,
+    storage: OutputStorage,
+    window: usize,
+    min_periods: usize,
+) -> Option<window_ops::WindowOp> {
+    match kind {
+        ScanKind::Argmax | ScanKind::Argmin => match_arg_scan(kind, storage, window, min_periods),
+        ScanKind::Rank | ScanKind::Quantile => match_rank_scan(kind, storage, window, min_periods),
+        _ => None,
+    }
+}
+
 fn match_scan_output(
     plan: &RollingKernelPlan,
     output: &super::TypedOutputPlan,
@@ -322,15 +335,7 @@ fn match_scan_output(
     if group_kind != kind || !(1..=window).contains(&min_periods) {
         return None;
     }
-    let op = match kind {
-        ScanKind::Argmax | ScanKind::Argmin => {
-            match_arg_scan(kind, output.storage, window, min_periods)?
-        }
-        ScanKind::Rank | ScanKind::Quantile => {
-            match_rank_scan(kind, output.storage, window, min_periods)?
-        }
-        _ => return None,
-    };
+    let op = scan_window_op(kind, output.storage, window, min_periods)?;
     Some(PeriodicOpPlan::single(input_index, BatchOp::Window(op)))
 }
 
