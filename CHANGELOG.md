@@ -9,6 +9,12 @@ measurements. Use the current guides for supported behavior.
 
 ## 2026-12
 
+- 2026-12-22 — Prepare `calc-flow` and the portable `calc-flow-python`
+  distribution for version `2026.12.22`. This release speeds up rolling
+  means, ordered SQL windows, and native array operations. Eligible
+  streaming jobs can now run join probes, tumbling window sums, projections,
+  and cross-section means in parallel.
+
 - 2026-12-20 — Prepare `calc-flow` and the portable `calc-flow-python`
   distribution for version `2026.12.20`. This release adds cross-section
   calculations to stream sessions and supports replay of complete timestamp
