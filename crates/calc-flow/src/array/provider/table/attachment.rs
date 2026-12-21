@@ -72,10 +72,61 @@ fn columns(
     if layout.width == 1 {
         return Ok(vec![Arc::clone(value.as_arrow())]);
     }
+    if value.as_arrow().nulls().is_none() {
+        match value.dtype() {
+            ArrayDType::Float32 => {
+                return unpack_dense_floating::<Float32Type>(value, layout, check);
+            }
+            ArrayDType::Float64 => {
+                return unpack_dense_floating::<Float64Type>(value, layout, check);
+            }
+            ArrayDType::Boolean | ArrayDType::Int32 => {}
+        }
+    }
     let mut work = 0;
     (0..layout.width)
         .map(|column| copy_column(value, column, layout, &mut work, check))
         .collect()
+}
+
+fn unpack_dense_floating<T: ArrowPrimitiveType>(
+    value: &NativeArray,
+    layout: Layout,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<ArrayRef>>
+where
+    T::Native: Copy + Default,
+{
+    const ROW_TILE: usize = 1024;
+    let src = value
+        .as_arrow()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .expect("validated floating attachment dtype")
+        .values();
+    let mut cols: Vec<Vec<T::Native>> = (0..layout.width)
+        .map(|_| vec![T::Native::default(); layout.rows])
+        .collect();
+    let mut work = 0_usize;
+    for r0 in (0..layout.rows).step_by(ROW_TILE) {
+        let r_end = (r0 + ROW_TILE).min(layout.rows);
+        let cells = (r_end - r0) * layout.width;
+        if work == 0 || work + cells >= control::CHECK_INTERVAL {
+            check()?;
+            work = 0;
+        }
+        work += cells;
+        for row in r0..r_end {
+            let row_slice = &src[row * layout.width..row * layout.width + layout.width];
+            for (dst, &cell) in cols.iter_mut().zip(row_slice) {
+                dst[row] = cell;
+            }
+        }
+    }
+    Ok(cols
+        .into_iter()
+        .map(|buf| Arc::new(PrimitiveArray::<T>::new(buf.into(), None)) as ArrayRef)
+        .collect())
 }
 fn copy_column(
     value: &NativeArray,

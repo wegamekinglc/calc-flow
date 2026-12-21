@@ -5,6 +5,11 @@ use crate::{
     array::{NativeArray, invalid},
 };
 use std::{collections::BTreeMap, sync::Arc};
+
+#[cfg(test)]
+pub(super) static FUSED_MATMUL_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) fn execute(
     plan: &TablePlan,
     inputs: &BTreeMap<String, Batch>,
@@ -14,6 +19,9 @@ pub(super) fn execute(
     check()?;
     let input = &inputs[&plan.table];
     let prepared = prepare(plan, inputs, static_bytes, check)?;
+    if let Some(result) = super::fused::try_execute_matmul(plan, inputs, prepared.packing, check) {
+        return result;
+    }
     let inputs = pack_inputs(plan, inputs, &prepared, check)?;
     let outputs = execute::run(&prepared.numeric, &inputs, &prepared.execution, check)?;
     let outputs = publish(plan, input, &outputs, prepared.attachment, check)?;

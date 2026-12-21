@@ -166,3 +166,99 @@ fn test_table_packing_observes_cancellation_across_empty_chunks() {
     assert!(matches!(result, Err(CalcFlowError::Cancelled { .. })));
     assert_eq!(checks, 4);
 }
+
+#[test]
+fn test_fused_table_matmul_skips_packed_intermediate_and_matches_exact_order() {
+    use crate::array::NativeArray;
+    use datafusion::arrow::array::Float64Array;
+    use std::collections::BTreeMap;
+
+    let delta = 2.0_f64.powi(-27);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("f0", DataType::Float64, false),
+        Field::new("f1", DataType::Float64, false),
+        Field::new("f2", DataType::Float64, false),
+    ]));
+    let batch1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Float64Array::from(vec![1e16, 1.0, 2.0])),
+            Arc::new(Float64Array::from(vec![1.0, 1.0 + delta, 3.0])),
+            Arc::new(Float64Array::from(vec![-1e16, 0.0, 4.0])),
+        ],
+    )
+    .unwrap();
+    let batch2 = batch1.slice(1, 2);
+    let table_batch = Batch::table(vec![batch1, batch2], BatchMetadata::default()).unwrap();
+    let weights = NativeArray::from_f64(
+        vec![1.0, -1.0, 1.0, 1.0 - delta, 1.0, 0.5],
+        vec![3, 2],
+        None,
+    )
+    .unwrap();
+    let weights_batch = Batch::external(Arc::new(weights), BatchMetadata::default()).unwrap();
+    let options: crate::JsonMap = serde_json::from_value(json!({
+        "ir_version": 2,
+        "inputs": [
+            {"name": "features", "kind": "table", "columns": ["f0", "f1", "f2"]},
+            {"name": "weights", "kind": "array", "binding": "static", "dtype": "float64", "shape": [3, 2]}
+        ],
+        "nodes": [
+            {"id": "x", "op": "input", "name": "features"},
+            {"id": "w", "op": "input", "name": "weights"},
+            {"id": "y", "op": "matmul", "left": "x", "right": "w"}
+        ],
+        "outputs": [
+            {"name": "out", "kind": "table", "node": "y", "attach_to": "features", "names": ["p0", "p1"]}
+        ]
+    }))
+    .unwrap();
+    let mut out_fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    out_fields.push(Field::new("p0", DataType::Float64, true));
+    out_fields.push(Field::new("p1", DataType::Float64, true));
+    let plan = super::plan::build(
+        &options,
+        &[
+            Port::new(
+                "features",
+                BatchKind::Table,
+                true,
+                Some(schema.fields().iter().map(|f| f.as_ref().clone()).collect()),
+            )
+            .unwrap(),
+            Port::new("weights", BatchKind::Array, true, None).unwrap(),
+        ],
+        &[Port::new("out", BatchKind::Table, true, Some(out_fields)).unwrap()],
+    )
+    .unwrap();
+    let before = super::run::FUSED_MATMUL_HITS.load(std::sync::atomic::Ordering::SeqCst);
+    let result = super::run::execute(
+        &plan,
+        &BTreeMap::from([
+            ("features".into(), table_batch),
+            ("weights".into(), weights_batch),
+        ]),
+        0,
+        &mut || Ok(()),
+    )
+    .unwrap();
+    let after = super::run::FUSED_MATMUL_HITS.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        after > before,
+        "expected fused columnar matmul path to execute (before={before}, after={after})"
+    );
+    let out_table = result["out"].table_payload().unwrap();
+    assert_eq!(out_table.batches().len(), 2);
+    let p0_b0 = out_table.batches()[0]
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let p1_b0 = out_table.batches()[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(p0_b0.value(0).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(p1_b0.value(1).to_bits(), 0.0_f64.to_bits());
+}
