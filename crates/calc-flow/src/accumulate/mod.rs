@@ -508,6 +508,38 @@ impl NumericAccumulator {
         true
     }
 
+    /// Consecutive finite mean-only replacements allowed before the next cadence rebuild.
+    #[inline]
+    pub(crate) fn mean_fast_steps_remaining(&self, window: usize) -> usize {
+        if !self.can_replace_finite_mean()
+            || self.nan_count > 0
+            || self.pos_inf > 0
+            || self.neg_inf > 0
+        {
+            return 0;
+        }
+        let cadence = Self::rows_cadence(window);
+        let current = u64::from(self.since_rebuild);
+        if current.saturating_add(1) >= cadence {
+            0
+        } else {
+            usize::try_from(cadence - 1 - current).unwrap_or(usize::MAX)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply_fast_mean_parts(&mut self, value: f64, error: f64, steps: u32) {
+        self.sum.set_raw_parts(value, error);
+        self.since_rebuild = self
+            .since_rebuild
+            .checked_add(steps)
+            .expect("fast mean steps remain below cadence");
+    }
+
+    pub(crate) fn rebuild_finite_sum(&mut self, samples: impl Iterator<Item = f64>) {
+        self.sum.rebuild(samples);
+    }
+
     /// A finite replacement changes neither counter. Update the moments
     /// in place and run the same cadence and precision checks as scalar rows.
     #[inline]

@@ -257,12 +257,76 @@ async fn managed_native_dual_sma_registers_two_owned_morsels() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
+fn session_dual_sma_reference(
+    input: RecordBatch,
+    count: usize,
+    final_watermark: i64,
+    config: StreamRuntimeConfig,
+    session_dir: std::path::PathBuf,
+) -> RecordBatch {
+    let plan = sma_plan("price", &json!({"kind": "error", "scope": "envelope"}));
+    std::thread::spawn(move || {
+        let watermarks = BTreeMap::from([("input".to_owned(), SessionWatermark::Explicit)]);
+        let mut session = StreamSession::new_with_checkpoints(
+            plan,
+            &config,
+            watermarks,
+            crate::ManagedCheckpointRuntime::new(session_dir).unwrap(),
+        )
+        .unwrap();
+        let mut records = Vec::new();
+        let preload_batch =
+            Batch::table(vec![input.slice(0, PRELOAD)], BatchMetadata::default()).unwrap();
+        let output = session
+            .push("input", preload_batch, Some(EventTime::from_micros(19)))
+            .unwrap();
+        for batch in output.batches("output") {
+            records.extend(batch.table_payload().unwrap().batches().iter().cloned());
+        }
+        for start in (PRELOAD..PRELOAD + count).step_by(ROWS) {
+            let len = ROWS.min(PRELOAD + count - start);
+            let watermark =
+                (start + len == PRELOAD + count).then_some(EventTime::from_micros(final_watermark));
+            let batch =
+                Batch::table(vec![input.slice(start, len)], BatchMetadata::default()).unwrap();
+            let output = session.push("input", batch, watermark).unwrap();
+            for batch in output.batches("output") {
+                records.extend(batch.table_payload().unwrap().batches().iter().cloned());
+            }
+        }
+        assert!(session.finish().unwrap().is_empty());
+        concat_batches(&records[0].schema(), records.iter()).unwrap()
+    })
+    .join()
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpointed_shared_dual_sma_uses_owned_lanes_and_matches_caller_session() {
-    let input = input();
+    const COUNT: usize = 262_144;
+    let input = input_rows(PRELOAD + COUNT);
     let plan = || sma_plan("price", &json!({"kind": "error", "scope": "envelope"}));
     let records = Arc::new(Mutex::new(Vec::new()));
-    let spec = job_spec(plan(), &input, Arc::clone(&records));
+    let mut spec = job_spec(plan(), &input, Arc::clone(&records));
+    let mut events = VecDeque::from([
+        SourceEvent::Data {
+            batch: Batch::table(vec![input.slice(0, PRELOAD)], BatchMetadata::default()).unwrap(),
+            cursor: Cursor::unbound(vec![0], JsonMap::new()).unwrap(),
+        },
+        SourceEvent::Watermark(EventTime::from_micros(19)),
+    ]);
+    for start in (PRELOAD..PRELOAD + COUNT).step_by(ROWS) {
+        let slice = input.slice(start, ROWS.min(PRELOAD + COUNT - start));
+        events.push_back(SourceEvent::Data {
+            batch: Batch::table(vec![slice], BatchMetadata::default()).unwrap(),
+            cursor: Cursor::unbound(start.to_be_bytes().to_vec(), JsonMap::new()).unwrap(),
+        });
+    }
+    let final_watermark = i64::try_from((PRELOAD + COUNT - 1) / ENTITIES).unwrap();
+    events.push_back(SourceEvent::Watermark(EventTime::from_micros(
+        final_watermark,
+    )));
+    spec.sources[0].binding = SourceBinding::new(Box::new(Source(events)), None, 0).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let config = StreamRuntimeConfig {
         checkpointing: true,
@@ -303,35 +367,71 @@ async fn checkpointed_shared_dual_sma_uses_owned_lanes_and_matches_caller_sessio
         let records = records.lock();
         concat_batches(&records[0].schema(), records.iter()).unwrap()
     };
-    let expected = std::thread::spawn(move || {
-        let watermarks = BTreeMap::from([("input".to_owned(), SessionWatermark::Explicit)]);
-        let mut session = StreamSession::new_with_checkpoints(
-            plan(),
-            &config,
-            watermarks,
-            crate::ManagedCheckpointRuntime::new(directory.path().join("session")).unwrap(),
-        )
-        .unwrap();
-        let mut records = Vec::new();
-        for (offset, rows, watermark) in [(0, PRELOAD, 19), (PRELOAD, ROWS, 1019)] {
-            let batch =
-                Batch::table(vec![input.slice(offset, rows)], BatchMetadata::default()).unwrap();
-            let output = session
-                .push("input", batch, Some(EventTime::from_micros(watermark)))
-                .unwrap();
-            for batch in output.batches("output") {
-                records.extend(batch.table_payload().unwrap().batches().iter().cloned());
-            }
-        }
-        assert!(session.finish().unwrap().is_empty());
-        concat_batches(&records[0].schema(), records.iter()).unwrap()
-    })
-    .join()
+    let expected = session_dual_sma_reference(
+        input,
+        COUNT,
+        final_watermark,
+        config,
+        directory.path().join("session"),
+    );
+    assert_eq!(actual.num_rows(), PRELOAD + COUNT);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        launched, 2,
+        "shared dual SMA should use the owned slab lanes"
+    );
+    assert_eq!(parallel_rows, u64::try_from(COUNT - ENTITIES).unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn single_thread_checkpointed_shared_dual_sma_stays_serial_and_matches_session() {
+    let input = input();
+    let plan = || sma_plan("price", &json!({"kind": "error", "scope": "envelope"}));
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let spec = job_spec(plan(), &input, Arc::clone(&records));
+    let directory = tempfile::tempdir().unwrap();
+    let config = StreamRuntimeConfig {
+        checkpointing: true,
+        edge_budget: spec.edge_budget,
+        ..StreamRuntimeConfig::default()
+    };
+    let checkpoint = CheckpointRuntimeSpec::managed(
+        ManagedCheckpointRuntime::new(directory.path().join("runner")).unwrap(),
+        config,
+    )
     .unwrap();
+    let mut runner = ContinuousRunner::new();
+    let start = runner.start_checkpointed(spec, checkpoint);
+    start
+        .core
+        .as_ref()
+        .unwrap()
+        .morsels
+        .set_worker_limit_for_test(2);
+    let job = start.await.unwrap();
+    let outcome = job.wait().await;
+    assert_eq!(
+        outcome.state,
+        ContinuousJobState::Completed,
+        "{:?}",
+        outcome.errors
+    );
+    let launched = job.core.owned_lane_launches.load(Ordering::SeqCst);
+    drop(job);
+    runner.shutdown().await.unwrap();
+
+    let actual = {
+        let records = records.lock();
+        concat_batches(&records[0].schema(), records.iter()).unwrap()
+    };
+    let expected =
+        session_dual_sma_reference(input, ROWS, 1019, config, directory.path().join("session"));
     assert_eq!(actual.num_rows(), TOTAL);
     assert_eq!(actual, expected);
-    assert_eq!(launched, 2, "shared dual SMA should use the owned lanes");
-    assert_eq!(parallel_rows, ROWS as u64);
+    assert_eq!(
+        launched, 0,
+        "1T runtime should stay on serial slab execution"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

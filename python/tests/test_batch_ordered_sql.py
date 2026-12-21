@@ -111,6 +111,123 @@ def test_average_preserves_prefix_rounding_and_overflow(values, expected):
     assert [x.hex() for x in actual.to_pylist()] == [x.hex() for x in expected]
 
 
+def _periodic_rolling_table(rows: int, entities: int) -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+            pa.field("seq", pa.uint64(), nullable=False),
+            pa.field("code", pa.string(), nullable=False),
+            pa.field("x", pa.float64(), nullable=False),
+        ]
+    )
+    return pa.table(
+        {
+            "ts": [i // entities * 1_000_000 for i in range(rows)],
+            "seq": list(range(rows)),
+            "code": [f"S{i % entities:02d}" for i in range(rows)],
+            "x": [100.0 + (i % 19) * 0.25 for i in range(rows)],
+        },
+        schema=schema,
+    )
+
+
+def _hex_values(values: list[float | None]) -> list[str | None]:
+    return [None if v is None else v.hex() for v in values]
+
+
+def test_ordered_cs_mean_and_rolling_windows_emit_expected_telemetry_and_values():
+    cs_sql = "SELECT seq, AVG(x) OVER (PARTITION BY ts) AS value FROM input"
+    sma_sql = (
+        "SELECT ts, seq, code, x, "
+        "CASE WHEN COUNT(x) OVER w = 3 THEN AVG(x) OVER w END AS value "
+        "FROM input WINDOW w AS (PARTITION BY code ORDER BY ts, seq "
+        "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"
+    )
+    dual_sql = (
+        "SELECT ts, seq, code, x, "
+        "CASE WHEN COUNT(x) OVER slow = 3 "
+        "THEN AVG(x) OVER fast - AVG(x) OVER slow END AS value "
+        "FROM input WINDOW slow AS (PARTITION BY code ORDER BY ts, seq "
+        "ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), "
+        "fast AS (PARTITION BY code ORDER BY ts, seq "
+        "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"
+    )
+    data = _batch(
+        [1, 1, 2, 2, 3, 3, 4, 4],
+        ["A", "B", "A", "B", "A", "B", "A", "B"],
+        [1.0, 3.0, 2.0, 6.0, 3.0, 9.0, 4.0, 12.0],
+        chunk=4,
+    )
+    cs_res = (
+        cf.PipelineBuilder("cs")
+        .sql("q", cs_sql)
+        .compile_batch()
+        .execute({"input": data})
+    )
+    cs_metric = cs_res.datafusion_metrics[0]
+    assert "CalcFlowOrderedCsMeanExec" in cs_metric["physical_plan"]
+    assert cs_metric["sort_operator_count"] == 0
+    assert cs_metric["rolling_rewritten_windows"] == 1
+    assert cs_res.outputs["output"].to_pyarrow().sort_by("seq")[
+        "value"
+    ].to_pylist() == [
+        2.0,
+        2.0,
+        4.0,
+        4.0,
+        6.0,
+        6.0,
+        8.0,
+        8.0,
+    ]
+
+    sma_res = (
+        cf.PipelineBuilder("sma")
+        .sql("q", sma_sql)
+        .compile_batch()
+        .execute({"input": data})
+    )
+    sma_metric = sma_res.datafusion_metrics[0]
+    assert "CalcFlowOrderedRollingExec" in sma_metric["physical_plan"]
+    assert sma_metric["sort_operator_count"] == 0
+    assert sma_metric["rolling_rewritten_windows"] == 2
+    assert sma_res.outputs["output"].to_pyarrow().sort_by("seq")[
+        "value"
+    ].to_pylist() == [
+        None,
+        None,
+        None,
+        None,
+        2.0,
+        6.0,
+        3.0,
+        9.0,
+    ]
+
+    dual_res = (
+        cf.PipelineBuilder("dual")
+        .sql("q", dual_sql)
+        .compile_batch()
+        .execute({"input": data})
+    )
+    dual_metric = dual_res.datafusion_metrics[0]
+    assert "CalcFlowOrderedRollingExec" in dual_metric["physical_plan"]
+    assert dual_metric["sort_operator_count"] == 0
+    assert dual_metric["rolling_rewritten_windows"] == 3
+    assert dual_res.outputs["output"].to_pyarrow().sort_by("seq")[
+        "value"
+    ].to_pylist() == [
+        None,
+        None,
+        None,
+        None,
+        0.5,
+        1.5,
+        0.5,
+        1.5,
+    ]
+
+
 def test_program_batch_sql_routes_through_ordered_avg():
     data = _batch(
         [1, 1, 2, 2, 3, 3],
@@ -143,25 +260,7 @@ def test_program_batch_sql_routes_through_ordered_avg():
 
 
 def test_program_batch_symbolic_rolling_periodic_parity():
-    entities = 8
-    rows = 259
-    schema = pa.schema(
-        [
-            pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
-            pa.field("seq", pa.uint64(), nullable=False),
-            pa.field("code", pa.string(), nullable=False),
-            pa.field("x", pa.float64(), nullable=False),
-        ]
-    )
-    table = pa.table(
-        {
-            "ts": [i // entities * 1_000_000 for i in range(rows)],
-            "seq": list(range(rows)),
-            "code": [f"S{i % entities:02d}" for i in range(rows)],
-            "x": [100.0 + (i % 19) * 0.25 for i in range(rows)],
-        },
-        schema=schema,
-    )
+    table = _periodic_rolling_table(259, 8)
     chunked = pa.Table.from_batches(table.to_batches(max_chunksize=32))
     quotes = cf.table_input(
         "input",
@@ -191,6 +290,4 @@ def test_program_batch_symbolic_rolling_periodic_parity():
             .sort_by("seq")["v"]
             .to_pylist()
         )
-        assert [None if v is None else v.hex() for v in actual] == [
-            None if v is None else v.hex() for v in expected
-        ]
+        assert _hex_values(actual) == _hex_values(expected)

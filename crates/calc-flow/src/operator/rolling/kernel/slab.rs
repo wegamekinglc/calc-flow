@@ -16,13 +16,13 @@ use super::{
     DerivedBuilder, EntityRouting, LagValue, OutputStorage, Result, RollingKernelExecution,
     RollingKernelMetrics, RollingKernelPlan, RollingKernelState, RollingMetricsRecorder,
     RollingStage, RollingWork, StateCharge, Statistic, StreamKernelUpdate, TypedEwmaState,
-    TypedFrame, TypedGroupInput, TypedGroupPlan, TypedOutputKind, TypedOutputPlan,
-    TypedWindowState, direct_entity_column, direct_entity_routing, internal_error, nanos,
-    operator_error,
+    TypedFloatReadout, TypedFloatReadoutKind, TypedFrame, TypedGroupInput, TypedGroupPlan,
+    TypedOutputKind, TypedOutputPlan, TypedWindowState, direct_entity_column,
+    direct_entity_routing, internal_error, nanos, operator_error,
 };
 use crate::{
     accumulate::NumericAccumulator,
-    state::{EntityId, EntityKey, StateTable, ValueKind},
+    state::{DualMeanSpec, EntityId, EntityKey, StateTable, ValueKind},
 };
 
 /// Numeric slabs retain just the first cycle for verified periodic input.
@@ -153,6 +153,22 @@ impl SlabBuilder {
         readouts: &indicator::RowReadouts<'_>,
         node_id: &str,
     ) -> Result<()> {
+        if let TypedOutputKind::Difference { left, right } = output.kind {
+            let numeric = TypedOutputPlan {
+                kind: TypedOutputKind::Difference {
+                    left: TypedFloatReadout {
+                        group: indicator::numeric_ordinal(groups, left.group),
+                        ..left
+                    },
+                    right: TypedFloatReadout {
+                        group: indicator::numeric_ordinal(groups, right.group),
+                        ..right
+                    },
+                },
+                ..*output
+            };
+            return self.append(readouts.accumulators, &numeric);
+        }
         if matches!(groups[output.group], TypedGroupPlan::Cumulative { .. }) {
             let summary = readouts
                 .cumulative
@@ -301,6 +317,15 @@ impl SlabBuilder {
         accumulators: &[NumericAccumulator],
         output: &TypedOutputPlan,
     ) -> Result<()> {
+        if let TypedOutputKind::Difference { left, right } = output.kind {
+            let Self::Float(builder) = self else {
+                return Err(internal_error("rolling slab output storage mismatch"));
+            };
+            let left = Self::readout_float(accumulators, left)?;
+            let right = Self::readout_float(accumulators, right)?;
+            builder.append_option(left.zip(right).map(|(l, r)| l - r));
+            return Ok(());
+        }
         let accumulator = accumulators
             .get(output.group)
             .ok_or_else(|| internal_error("rolling slab output group is absent"))?;
@@ -321,6 +346,43 @@ impl SlabBuilder {
                 Ok(())
             }
             Self::Derived(_) => Err(internal_error("rolling slab output kind mismatch")),
+        }
+    }
+
+    fn dispersion_readout(accumulator: &NumericAccumulator, ddof: u8, stddev: bool) -> Option<f64> {
+        if accumulator.valid_count <= u64::from(ddof) {
+            return None;
+        }
+        Some(if stddev {
+            accumulator.stddev(ddof)
+        } else {
+            accumulator.variance(ddof)
+        })
+    }
+
+    pub(super) fn readout_float(
+        accumulators: &[NumericAccumulator],
+        readout: TypedFloatReadout,
+    ) -> Result<Option<f64>> {
+        let accumulator = accumulators
+            .get(readout.group)
+            .ok_or_else(|| internal_error("rolling slab readout group is absent"))?;
+        if accumulator.valid_count < readout.min_periods {
+            return Ok(None);
+        }
+        match readout.kind {
+            TypedFloatReadoutKind::Mean => {
+                Ok((accumulator.valid_count > 0).then(|| accumulator.mean()))
+            }
+            TypedFloatReadoutKind::Variance => {
+                Ok(Self::dispersion_readout(accumulator, readout.ddof, false))
+            }
+            TypedFloatReadoutKind::Stddev => {
+                Ok(Self::dispersion_readout(accumulator, readout.ddof, true))
+            }
+            TypedFloatReadoutKind::Ewma => Err(internal_error(
+                "rolling slab EWMA difference readout is unsupported",
+            )),
         }
     }
 
@@ -750,7 +812,12 @@ impl RollingKernelPlan {
             return Err(internal_error("rolling numeric slab input mismatch"));
         };
         let single = match self.outputs.as_slice() {
-            [output] if output.group == 0 => Some((output.kind, output.min_periods, output.ddof)),
+            [output]
+                if output.group == 0
+                    || matches!(output.kind, TypedOutputKind::Difference { .. }) =>
+            {
+                Some((output.kind, output.min_periods, output.ddof))
+            }
             _ => None,
         };
         match (builders, single) {
@@ -764,6 +831,30 @@ impl RollingKernelPlan {
                 values,
                 Self::single_readout(builder, minimum.max(1), NumericAccumulator::mean),
             ),
+            (
+                [SlabBuilder::Float(builder)],
+                Some((TypedOutputKind::Difference { left, right }, _, _)),
+            ) if left.kind == TypedFloatReadoutKind::Mean
+                && right.kind == TypedFloatReadoutKind::Mean =>
+            {
+                let left_group = left.group;
+                let right_group = right.group;
+                let left_min = left.min_periods.max(1);
+                let right_min = right.min_periods.max(1);
+                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+                    let left_acc = accumulators
+                        .get(left_group)
+                        .ok_or_else(|| internal_error("rolling slab readout group is absent"))?;
+                    let right_acc = accumulators
+                        .get(right_group)
+                        .ok_or_else(|| internal_error("rolling slab readout group is absent"))?;
+                    let value = (left_acc.valid_count >= left_min
+                        && right_acc.valid_count >= right_min)
+                        .then(|| left_acc.mean() - right_acc.mean());
+                    builder.append_option(value);
+                    Ok(())
+                })
+            }
             (
                 [SlabBuilder::Count(builder)],
                 Some((TypedOutputKind::Statistic(Statistic::Count), minimum, _)),
@@ -790,6 +881,68 @@ impl RollingKernelPlan {
                 })
             }
         }
+    }
+
+    fn dual_mean_fast_spec(groups_len: usize, output: &TypedOutputPlan) -> Option<DualMeanSpec> {
+        let TypedOutputKind::Difference { left, right } = output.kind else {
+            return None;
+        };
+        let valid_groups =
+            groups_len == 2 && left.group != right.group && left.group < 2 && right.group < 2;
+        let both_means =
+            left.kind == TypedFloatReadoutKind::Mean && right.kind == TypedFloatReadoutKind::Mean;
+        (valid_groups && both_means).then_some(DualMeanSpec {
+            left_group: left.group,
+            left_min: left.min_periods.max(1),
+            right_group: right.group,
+            right_min: right.min_periods.max(1),
+        })
+    }
+
+    fn single_mean_fast_min(groups_len: usize, output: &TypedOutputPlan) -> Option<u64> {
+        let is_single = groups_len == 1
+            && output.group == 0
+            && output.kind == TypedOutputKind::Statistic(Statistic::Mean);
+        is_single.then_some(output.min_periods.max(1))
+    }
+
+    fn try_fill_numeric_fast(
+        &self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        locals: &[usize],
+        inputs: &[TypedGroupInput],
+    ) -> Result<Option<ArrayRef>> {
+        if !indicator::numeric_only(&self.groups) {
+            return Ok(None);
+        }
+        let Some(TypedGroupInput::Single(values)) = inputs.first() else {
+            return Ok(None);
+        };
+        let [output] = self.outputs.as_slice() else {
+            return Ok(None);
+        };
+        if let Some(minimum) = Self::single_mean_fast_min(self.groups.len(), output) {
+            return table.write_numeric_single_mean_fast(
+                0,
+                resolved,
+                locals,
+                values,
+                self.nan_as_value,
+                minimum,
+            );
+        }
+        if let Some(spec) = Self::dual_mean_fast_spec(self.groups.len(), output) {
+            return table.write_numeric_dual_mean_diff_fast(
+                0,
+                resolved,
+                locals,
+                values,
+                self.nan_as_value,
+                spec,
+            );
+        }
+        Ok(None)
     }
 
     fn append_slab_row(
@@ -860,13 +1013,20 @@ impl RollingKernelPlan {
         });
         let (resolved, mut positions) =
             Self::prepare_slab_entities(table, routing, node_id, track_positions)?;
+        let locals = &routing.entity_ids;
+        let _stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
+        if let Some(array) = self.try_fill_numeric_fast(table, &resolved, locals, inputs)? {
+            if let Some(recorder) = observer {
+                recorder.add(RollingWork::NumericRows, input_rows);
+                recorder.add(RollingWork::NumericSerialCalls, 1);
+            }
+            return Ok(vec![array]);
+        }
         let mut builders = self
             .outputs
             .iter()
             .map(|output| SlabBuilder::new(output, input_rows))
             .collect::<Result<Vec<_>>>()?;
-        let _stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
-        let locals = &routing.entity_ids;
         if !self.write_slab_ticks(table, &resolved, locals, inputs, node_id, &mut builders)? {
             for (row, &local) in row_ids(locals, input_rows).iter().enumerate() {
                 let ordered_position = positions.get_mut(local).map_or(0, |position| {
@@ -1712,5 +1872,176 @@ mod tests {
             assert_eq!(means.value(1).to_bits(), 10.0_f64.to_bits());
             update.commit(&mut restored);
         }
+    }
+
+    #[test]
+    fn dual_mean_difference_uses_slab_and_skips_generic_readouts() {
+        use super::super::{TypedFloatReadout, TypedFloatReadoutKind};
+
+        let mut plan = plan();
+        plan.groups = vec![
+            TypedGroupPlan::Numeric {
+                input_index: 2,
+                frame: TypedFrame::Rows(5),
+                dispersion: false,
+            },
+            TypedGroupPlan::Numeric {
+                input_index: 2,
+                frame: TypedFrame::Rows(20),
+                dispersion: false,
+            },
+        ];
+        plan.outputs = vec![TypedOutputPlan {
+            group: 0,
+            kind: TypedOutputKind::Difference {
+                left: TypedFloatReadout {
+                    group: 0,
+                    kind: TypedFloatReadoutKind::Mean,
+                    min_periods: 5,
+                    ddof: 0,
+                },
+                right: TypedFloatReadout {
+                    group: 1,
+                    kind: TypedFloatReadoutKind::Mean,
+                    min_periods: 20,
+                    ddof: 0,
+                },
+            },
+            storage: OutputStorage::Float64,
+            min_periods: 0,
+            ddof: 0,
+        }];
+        assert!(plan.supports_slab());
+
+        let entities = 4;
+        let rows = 400;
+        let times = (0..i64::try_from(rows).unwrap()).collect::<Vec<_>>();
+        let values = (0..rows)
+            .map(|row| Some(100.0 + f64::from(u32::try_from(row % 37).unwrap()) / 4.0))
+            .collect::<Vec<_>>();
+        let base = input(&times, &values);
+        let mut columns = base.columns().to_vec();
+        columns[1] = Arc::new(StringArray::from_iter_values(
+            ["a", "b", "c", "d"].into_iter().cycle().take(rows),
+        ));
+        let batch = RecordBatch::try_new(base.schema(), columns).unwrap();
+
+        let reference = plan
+            .prepare_ordered_stream(&RollingKernelState::default(), &batch, "r", None)
+            .unwrap();
+        let expected = reference.execution.columns[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+
+        let mut state = RollingKernelState::default();
+        super::GENERIC_SLAB_READOUTS.set(0);
+        let mut update = plan
+            .prepare_slab_ordered_stream(&mut state, &batch, "r", None)
+            .unwrap();
+        let actual_cols = update.take_columns();
+        let actual = actual_cols[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(
+            actual
+                .iter()
+                .map(|v| v.map(f64::to_bits))
+                .eq(expected.iter().map(|v| v.map(f64::to_bits)))
+        );
+        assert_eq!(super::GENERIC_SLAB_READOUTS.get(), 0);
+        update.commit(&mut state);
+        let encoded = RollingKernelPlan::encode_slab_state(&state).unwrap();
+        let restored = plan
+            .decode_slab_state(&encoded, RollingKernelPlan::slab_last_identity(&state))
+            .unwrap();
+        assert_eq!(
+            restored.canonical_state_for_test(),
+            state.canonical_state_for_test()
+        );
+        assert_eq!(
+            RollingKernelPlan::slab_window_count_for_test(&state),
+            Some(2)
+        );
+        assert_eq!(entities, 4);
+    }
+
+    #[test]
+    fn difference_variance_and_stddev_respect_ddof_and_min_periods_in_slab() {
+        use super::super::{TypedFloatReadout, TypedFloatReadoutKind};
+
+        let mut plan = plan();
+        plan.groups = vec![
+            TypedGroupPlan::Numeric {
+                input_index: 2,
+                frame: TypedFrame::Rows(3),
+                dispersion: true,
+            },
+            TypedGroupPlan::Numeric {
+                input_index: 2,
+                frame: TypedFrame::Rows(6),
+                dispersion: true,
+            },
+        ];
+        plan.outputs = vec![TypedOutputPlan {
+            group: 0,
+            kind: TypedOutputKind::Difference {
+                left: TypedFloatReadout {
+                    group: 0,
+                    kind: TypedFloatReadoutKind::Variance,
+                    min_periods: 1,
+                    ddof: 1,
+                },
+                right: TypedFloatReadout {
+                    group: 1,
+                    kind: TypedFloatReadoutKind::Stddev,
+                    min_periods: 1,
+                    ddof: 1,
+                },
+            },
+            storage: OutputStorage::Float64,
+            min_periods: 0,
+            ddof: 0,
+        }];
+        assert!(plan.supports_slab());
+
+        let batch = input(
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[
+                Some(2.0),
+                None,
+                Some(4.0),
+                Some(f64::NAN),
+                Some(8.0),
+                Some(10.0),
+                Some(12.0),
+                Some(16.0),
+            ],
+        );
+        let reference = plan
+            .prepare_ordered_stream(&RollingKernelState::default(), &batch, "r", None)
+            .unwrap();
+        let expected = reference.execution.columns[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let mut state = RollingKernelState::default();
+        let mut update = plan
+            .prepare_slab_ordered_stream(&mut state, &batch, "r", None)
+            .unwrap();
+        let actual_cols = update.take_columns();
+        let actual = actual_cols[0]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(
+            actual
+                .iter()
+                .map(|v| v.map(f64::to_bits))
+                .eq(expected.iter().map(|v| v.map(f64::to_bits)))
+        );
+        update.rollback(&mut state);
+        assert!(state.slab.is_none());
     }
 }

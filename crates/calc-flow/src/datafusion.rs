@@ -1304,7 +1304,10 @@ fn physical_plan_statistics(
     let name = plan.name();
     let is_window = name.contains("WindowAggExec")
         || name.contains("CalcFlowRollingExec")
-        || name == "CalcFlowOrderedAvgExec";
+        || matches!(
+            name,
+            "CalcFlowOrderedAvgExec" | "CalcFlowOrderedCsMeanExec" | "CalcFlowOrderedRollingExec"
+        );
     let is_repartition = name.contains("RepartitionExec");
     let is_sort = name.contains("SortExec");
     statistics.window_operator_count = usize::from(is_window);

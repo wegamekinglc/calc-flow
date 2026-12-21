@@ -17,6 +17,8 @@ use crate::{CalcFlowError, Result, StreamJobContext};
 
 const MAX_JOB_MORSEL_ROWS: usize = 64 * 1024 * 1024;
 const MAX_JOB_MORSEL_BYTES: usize = 4 << 30;
+const MAX_NUMERIC_SCRATCH_BYTES: usize = 16 << 20;
+const MAX_NUMERIC_SCRATCH_BUFFERS: usize = 32;
 
 #[derive(Clone)]
 pub(crate) struct JobMorselOwner {
@@ -44,6 +46,7 @@ struct JobMorselState {
     numeric: Weak<NumericReservation>,
     pool: Option<MorselPool>,
     filter_buffers: Option<FilterBuffers>,
+    numeric_scratch: Vec<Vec<f64>>,
     abandoned: Vec<BoxFuture<'static, Vec<TaskFailure>>>,
     #[cfg(test)]
     client: Option<MorselClient>,
@@ -75,6 +78,7 @@ impl JobMorselOwner {
                     numeric: Weak::new(),
                     pool: None,
                     filter_buffers: None,
+                    numeric_scratch: Vec::new(),
                     abandoned: Vec::new(),
                     #[cfg(test)]
                     client: None,
@@ -259,13 +263,59 @@ impl JobMorselOwner {
         available.min(self.inner.config.workers)
     }
 
+    pub(crate) fn take_numeric_scratch(&self, rows: usize) -> Vec<f64> {
+        let mut state = lock(&self.inner.state);
+        if !state.closed
+            && let Some(index) = state
+                .numeric_scratch
+                .iter()
+                .position(|buf| buf.capacity() >= rows && buf.capacity() <= rows.saturating_mul(2))
+        {
+            let mut buf = state.numeric_scratch.swap_remove(index);
+            buf.clear();
+            return buf;
+        }
+        drop(state);
+        Vec::with_capacity(rows)
+    }
+
+    pub(crate) fn return_numeric_scratch(&self, mut buf: Vec<f64>) {
+        let bytes = buf.capacity().saturating_mul(size_of::<f64>());
+        if bytes == 0 || bytes > MAX_NUMERIC_SCRATCH_BYTES {
+            return;
+        }
+        buf.clear();
+        let mut state = lock(&self.inner.state);
+        if state.closed || state.numeric_scratch.len() >= MAX_NUMERIC_SCRATCH_BUFFERS {
+            drop(state);
+            drop(buf);
+            return;
+        }
+        let current_bytes: usize = state
+            .numeric_scratch
+            .iter()
+            .map(|existing| existing.capacity().saturating_mul(size_of::<f64>()))
+            .sum();
+        if current_bytes.saturating_add(bytes) <= MAX_NUMERIC_SCRATCH_BYTES {
+            state.numeric_scratch.push(buf);
+        } else {
+            drop(state);
+            drop(buf);
+        }
+    }
+
     pub(crate) async fn close_and_drain(&self) -> Result<()> {
-        let (pool, buffers) = {
+        let (pool, buffers, scratch) = {
             let mut state = lock(&self.inner.state);
             state.closed = true;
-            (state.pool.take(), state.filter_buffers.take())
+            (
+                state.pool.take(),
+                state.filter_buffers.take(),
+                std::mem::take(&mut state.numeric_scratch),
+            )
         };
         drop(buffers);
+        drop(scratch);
         let Some(mut pool) = pool else {
             return Ok(());
         };

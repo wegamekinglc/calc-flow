@@ -1,5 +1,5 @@
 mod periodic;
-pub(crate) use periodic::NumericLane;
+pub(crate) use periodic::{DualMeanSpec, NumericLane};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -2209,6 +2209,18 @@ impl StateTable {
             && u32::try_from(window).is_ok()
     }
 
+    fn dual_window_rotation(
+        schema: &RingColumn,
+        max_window: usize,
+        ticks: usize,
+    ) -> Option<[usize; 2]> {
+        let [w0, w1] = schema.numeric_windows.as_slice() else {
+            return None;
+        };
+        (max_window >= 8 && ticks > max_window && u32::try_from(max_window).is_ok())
+            .then_some([*w0, *w1])
+    }
+
     fn write_numeric_recurrent_ticks(
         &mut self,
         column: usize,
@@ -2236,6 +2248,20 @@ impl StateTable {
                 transaction,
                 &mut pages[start..start + order.len()],
                 max_window,
+                row_count,
+                values,
+                nan_as_value,
+                emit,
+            );
+        }
+        if contiguous
+            && let Some(windows) =
+                Self::dual_window_rotation(schema, max_window, row_count / order.len())
+        {
+            return periodic::write_dual_window(
+                transaction,
+                &mut pages[start..start + order.len()],
+                windows,
                 row_count,
                 values,
                 nan_as_value,
