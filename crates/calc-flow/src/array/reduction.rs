@@ -4,8 +4,9 @@ use crate::Result;
 mod axis;
 pub(super) mod dispersion;
 mod exact;
+mod exact_fast;
 
-pub(super) use axis::reduce_checked;
+pub(super) use axis::{reduce_checked, reduce_unchecked};
 
 pub(super) fn reduction_requirements(
     dtype: ArrayDType,
@@ -136,7 +137,7 @@ pub fn reduce(
     options: ReductionOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    reduce_checked(input, operation, options, execution, &mut || Ok(()))
+    reduce_unchecked(input, operation, options, execution)
 }
 
 /// Sums valid values exactly before one float64 ties-to-even rounding.
@@ -171,9 +172,15 @@ pub fn sum(
     options: ReductionOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    sum_checked(input, options, execution, &mut || Ok(()))
+    reduce_unchecked(
+        ArrayView::from_float(input),
+        Reduction::Sum,
+        options,
+        execution,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn sum_checked(
     input: FloatView<'_>,
     options: ReductionOptions,
@@ -204,21 +211,11 @@ pub fn mean(
     options: ReductionOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    mean_checked(input, options, execution, &mut || Ok(()))
-}
-
-pub(super) fn mean_checked(
-    input: FloatView<'_>,
-    options: ReductionOptions,
-    execution: &ArrayExecutionOptions,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<NativeArray> {
-    reduce_checked(
+    reduce_unchecked(
         ArrayView::from_float(input),
         Reduction::Mean,
         options,
         execution,
-        check,
     )
 }
 

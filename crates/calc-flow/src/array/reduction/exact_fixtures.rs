@@ -1,5 +1,5 @@
 // Reference values generated with Python Fraction.from_float; seed 64120261108.
-pub(super) const CASES: &[(&[u64], u64, u64)] = &[
+pub(in crate::array::reduction) const CASES: &[(&[u64], u64, u64)] = &[
     (
         &[0x3ff0_0000_0000_0000, 0x3ca0_0000_0000_0000],
         0x3ff0_0000_0000_0000,

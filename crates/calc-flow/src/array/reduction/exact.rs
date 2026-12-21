@@ -1,10 +1,10 @@
 use std::cmp::Ordering;
 
-const LIMBS: usize = (2098 + usize::BITS as usize).div_ceil(64);
+pub(super) const LIMBS: usize = (2098 + usize::BITS as usize).div_ceil(64);
 const FRACTION_MASK: u64 = (1_u64 << 52) - 1;
-const POSITIVE_INFINITY: u8 = 1;
-const NEGATIVE_INFINITY: u8 = 2;
-const NAN: u8 = 4;
+pub(super) const POSITIVE_INFINITY: u8 = 1;
+pub(super) const NEGATIVE_INFINITY: u8 = 2;
+pub(super) const NAN: u8 = 4;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CountOverflow;
@@ -28,6 +28,20 @@ impl ExactSum {
             negative: [0; LIMBS],
             count: 0,
             nonfinite: 0,
+        }
+    }
+
+    pub(super) const fn from_fast_parts(
+        positive: &[u64; LIMBS],
+        negative: &[u64; LIMBS],
+        count: usize,
+        nonfinite: u8,
+    ) -> Self {
+        Self {
+            positive: *positive,
+            negative: *negative,
+            count,
+            nonfinite,
         }
     }
 
@@ -214,7 +228,7 @@ fn any_below(words: &[u64; LIMBS], bits: usize) -> bool {
 
 #[cfg(test)]
 #[path = "exact_fixtures.rs"]
-mod fixtures;
+pub(super) mod fixtures;
 
 #[cfg(test)]
 mod tests {
