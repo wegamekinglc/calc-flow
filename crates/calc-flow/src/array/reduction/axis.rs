@@ -15,6 +15,22 @@ use crate::{
 
 type Check<'a> = &'a mut dyn FnMut() -> Result<()>;
 
+#[cfg(test)]
+pub(super) static FAST_EXACT_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(in crate::array) fn reduce_unchecked(
+    input: ArrayView<'_>,
+    operation: Reduction,
+    options: ReductionOptions,
+    execution: &ArrayExecutionOptions,
+) -> Result<NativeArray> {
+    if let Some(fast) = try_dense_exact(input, operation, options, execution, None) {
+        return fast;
+    }
+    reduce_checked(input, operation, options, execution, &mut || Ok(()))
+}
+
 pub(in crate::array) fn reduce_checked(
     input: ArrayView<'_>,
     operation: Reduction,
@@ -23,6 +39,19 @@ pub(in crate::array) fn reduce_checked(
     check: Check<'_>,
 ) -> Result<NativeArray> {
     check()?;
+    if let Some(fast) = try_dense_exact(input, operation, options, execution, Some(check)) {
+        return fast;
+    }
+    reduce_fallback(input, operation, options, execution, check)
+}
+
+fn reduce_fallback(
+    input: ArrayView<'_>,
+    operation: Reduction,
+    options: ReductionOptions,
+    execution: &ArrayExecutionOptions,
+    check: Check<'_>,
+) -> Result<NativeArray> {
     validate_dtype(input.dtype())?;
     let plan = Lanes::new(input, options)?;
     match operation {
@@ -47,6 +76,52 @@ pub(in crate::array) fn reduce_checked(
             execute_lanes::<f64>(input, plan, options, operation, execution, check, read)
         }
     }
+}
+
+fn eligible_dense_exact(
+    input: ArrayView<'_>,
+    operation: Reduction,
+) -> Option<crate::array::FloatValues<'_>> {
+    if !matches!(operation, Reduction::Sum | Reduction::Mean) || input.has_nulls() {
+        return None;
+    }
+    input.packed_float()
+}
+
+fn try_dense_exact(
+    input: ArrayView<'_>,
+    operation: Reduction,
+    options: ReductionOptions,
+    execution: &ArrayExecutionOptions,
+    check: Option<Check<'_>>,
+) -> Option<Result<NativeArray>> {
+    let packed = eligible_dense_exact(input, operation)?;
+    let plan = match Lanes::new(input, options) {
+        Ok(plan) => plan,
+        Err(err) => return Some(Err(err)),
+    };
+    if plan.count == 0 || plan.len == 0 {
+        return None;
+    }
+    Some(run_dense_exact_admitted(
+        input, packed, plan, operation, options, execution, check,
+    ))
+}
+
+fn run_dense_exact_admitted(
+    input: ArrayView<'_>,
+    packed: crate::array::FloatValues<'_>,
+    plan: Lanes,
+    operation: Reduction,
+    options: ReductionOptions,
+    execution: &ArrayExecutionOptions,
+    check: Option<Check<'_>>,
+) -> Result<NativeArray> {
+    let (count, bytes, predicted_scratch) =
+        super::reduction_requirements(input.dtype(), input.shape(), false, operation, options)?;
+    let scratch = scratch_bytes(plan, false, predicted_scratch);
+    execution.validate_allocation(count, bytes, scratch)?;
+    super::exact_fast::reduce_dense_exact(packed, plan, operation, check)
 }
 
 fn validate_dtype(dtype: ArrayDType) -> Result<()> {
@@ -113,13 +188,13 @@ fn lane_mode(operation: Reduction) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Lanes {
-    shape: [usize; 2],
-    rank: usize,
-    count: usize,
-    len: usize,
-    stride: usize,
-    base_stride: usize,
+pub(super) struct Lanes {
+    pub(super) shape: [usize; 2],
+    pub(super) rank: usize,
+    pub(super) count: usize,
+    pub(super) len: usize,
+    pub(super) stride: usize,
+    pub(super) base_stride: usize,
 }
 
 impl Lanes {
@@ -429,5 +504,98 @@ impl Validity {
                 NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(bits), 0, self.len))
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::Float64Type;
+
+    use super::*;
+    use crate::array::{FloatView, reduce, sum};
+
+    #[test]
+    fn dense_exact_sum_and_axis_reductions_use_fast_superaccumulator_bit_exact() {
+        let exec = ArrayExecutionOptions::default();
+        let len = 140_000_usize;
+        let mut values: Vec<f64> = (0..len)
+            .map(|i| (f64::from(u32::try_from(i % 97).unwrap()) - 48.0) * 0.125 + 16.0)
+            .collect();
+        values[10] = 1e308;
+        values[11] = 1.0;
+        values[len - 5] = -1e308;
+
+        let mut expected = ExactSum::new();
+        for &v in &values {
+            expected.push(v).unwrap();
+        }
+        let before = FAST_EXACT_HITS.load(Ordering::SeqCst);
+        let actual = sum(
+            FloatView::from_f64(&values),
+            ReductionOptions::default(),
+            &exec,
+        )
+        .unwrap();
+        let after = FAST_EXACT_HITS.load(Ordering::SeqCst);
+        assert!(after > before, "expected fast exact sum path to execute");
+        let got = actual.as_arrow().as_primitive::<Float64Type>().value(0);
+        assert_eq!(got.to_bits(), expected.sum().unwrap().to_bits());
+
+        let rows = 64_usize;
+        let cols = 73_usize;
+        let mat: Vec<f64> = (0..rows * cols)
+            .map(|i| (f64::from(u32::try_from(i % 29).unwrap()) - 14.0) * 0.25)
+            .collect();
+        let arr = NativeArray::from_f64(mat.clone(), vec![rows, cols], None).unwrap();
+        let row_means = reduce(
+            arr.view(),
+            Reduction::Mean,
+            ReductionOptions::default().with_axis(Some(1)),
+            &exec,
+        )
+        .unwrap();
+        let row_vals = row_means.as_arrow().as_primitive::<Float64Type>().values();
+        for r in 0..rows {
+            let mut ref_sum = ExactSum::new();
+            for c in 0..cols {
+                ref_sum.push(mat[r * cols + c]).unwrap();
+            }
+            assert_eq!(row_vals[r].to_bits(), ref_sum.mean().unwrap().to_bits());
+        }
+
+        let col_sums = reduce(
+            arr.view(),
+            Reduction::Sum,
+            ReductionOptions::default().with_axis(Some(0)),
+            &exec,
+        )
+        .unwrap();
+        let col_vals = col_sums.as_arrow().as_primitive::<Float64Type>().values();
+        for c in 0..cols {
+            let mut ref_sum = ExactSum::new();
+            for r in 0..rows {
+                ref_sum.push(mat[r * cols + c]).unwrap();
+            }
+            assert_eq!(col_vals[c].to_bits(), ref_sum.sum().unwrap().to_bits());
+        }
+
+        let f32_vals = vec![f32::MAX, f32::from_bits(1), -f32::MAX];
+        let f32_sum = sum(
+            FloatView::from_f32(&f32_vals),
+            ReductionOptions::default(),
+            &exec,
+        )
+        .unwrap();
+        assert_eq!(
+            f32_sum
+                .as_arrow()
+                .as_primitive::<Float64Type>()
+                .value(0)
+                .to_bits(),
+            f64::from(f32::from_bits(1)).to_bits()
+        );
     }
 }
