@@ -387,6 +387,20 @@ impl AdmittedBatch {
         self.len += length;
     }
 
+    pub(super) fn push_clean_bulk(&mut self, index: usize, times: &[i64], retain: bool) {
+        let length = times.len();
+        if length == 0 {
+            return;
+        }
+        let segment = self.segments.get_mut(index);
+        assert!(segment.range.is_empty() && segment.sparse_start.is_none());
+        segment.first = 0;
+        segment.range.end += length;
+        self.retained.extend_constant(retain, length);
+        self.times.extend_from_slice(times);
+        self.len += length;
+    }
+
     #[inline]
     fn segment_index(&self, position: usize) -> usize {
         assert!(position < self.len);

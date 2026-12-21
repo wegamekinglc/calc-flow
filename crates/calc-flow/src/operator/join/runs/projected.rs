@@ -169,18 +169,28 @@ impl Prepared {
         range: &Range<usize>,
     ) -> Option<Vec<ArrayRef>> {
         // One hit per input row, so the output range also selects the input.
-        let mut columns = ProjectedColumns::new(range.len(), false);
-        columns
-            .sequence
-            .extend_from_slice(&incoming.sequence?[range.clone()]);
         let prices = &incoming.price[range.clone()];
-        for (&price, group) in prices.iter().zip(&self.incoming.groups[range.clone()]) {
-            let factor = factors[group.index()];
-            if price.is_nan() && factor.is_nan() {
-                return None;
+        let groups = &self.incoming.groups[range.clone()];
+        let values = if factors.iter().any(|factor| factor.is_nan()) {
+            let mut out = Vec::with_capacity(range.len());
+            for (&price, group) in prices.iter().zip(groups) {
+                let factor = factors[group.index()];
+                if price.is_nan() && factor.is_nan() {
+                    return None;
+                }
+                out.push(price * factor);
             }
-            columns.values.push(price * factor);
-        }
-        Some(columns.into_columns())
+            out
+        } else {
+            let mut out = Vec::with_capacity(range.len());
+            for (&price, group) in prices.iter().zip(groups) {
+                out.push(price * factors[group.index()]);
+            }
+            out
+        };
+        let sequence = Arc::new(UInt64Array::from(
+            incoming.sequence?[range.clone()].to_vec(),
+        ));
+        Some(vec![sequence, Arc::new(Float64Array::from(values))])
     }
 }

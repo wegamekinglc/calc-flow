@@ -64,12 +64,60 @@ const MASKS_PER_CHUNK: usize = 16;
 
 pub(crate) struct PureMasksChunk(Vec<PureMasks>);
 
+/// Whole-record summary for non-null microsecond records without per-64-row copies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CleanRecordFacts {
+    pub(crate) rows: usize,
+    pub(crate) min_time: i64,
+    pub(crate) max_time: i64,
+}
+
+/// One ingress admission item streamed from a Join prepare task.
+pub(crate) enum JoinIngressItem {
+    CleanMicros(CleanRecordFacts),
+    Masks(PureMasksChunk),
+}
+
+pub(super) fn clean_record_facts(
+    record: &RecordBatch,
+    key_indices: &[usize],
+    times: &BatchEventTimes<'_>,
+) -> Option<CleanRecordFacts> {
+    if times.unit != TimeUnit::Microsecond || times.array.null_count() != 0 {
+        return None;
+    }
+    if key_indices
+        .iter()
+        .any(|&col| record.column(col).null_count() != 0)
+    {
+        return None;
+    }
+    let (min_time, max_time) = times
+        .values
+        .iter()
+        .copied()
+        .fold((i64::MAX, i64::MIN), |(lo, hi), value| {
+            (lo.min(value), hi.max(value))
+        });
+    Some(CleanRecordFacts {
+        rows: record.num_rows(),
+        min_time,
+        max_time,
+    })
+}
+
 #[derive(Default)]
 pub(super) struct PreparedMasks {
     current: std::vec::IntoIter<PureMasks>,
 }
 
 impl PreparedMasks {
+    pub(super) fn from_chunk(chunk: PureMasksChunk) -> Self {
+        Self {
+            current: chunk.0.into_iter(),
+        }
+    }
+
     async fn next(
         &mut self,
         preparation: &crate::operator::ingress::Preparation,
@@ -78,7 +126,7 @@ impl PreparedMasks {
             return Ok(mask);
         }
         self.current = Vec::new().into_iter();
-        self.current = preparation.join().await?.0.into_iter();
+        self.current = preparation.join_mask_chunk().await?.0.into_iter();
         self.current
             .next()
             .ok_or_else(|| crate::CalcFlowError::Internal {
@@ -107,6 +155,7 @@ impl StreamJoinOperator {
 }
 
 impl IngressPlan {
+    #[cfg(test)]
     pub(crate) async fn prepare(
         &self,
         batch: &Batch,
@@ -142,8 +191,95 @@ impl IngressPlan {
         }
         Ok(())
     }
+
+    pub(crate) async fn prepare_stream(
+        &self,
+        batch: &Batch,
+        output: &tokio::sync::mpsc::Sender<Result<JoinIngressItem>>,
+    ) -> Result<()> {
+        self.port.validate(batch, &self.ingress)?;
+        let mut blocks = 0;
+        for record in batch.table_payload()?.batches() {
+            if !self
+                .prepare_stream_record(record, output, &mut blocks)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_stream_record(
+        &self,
+        record: &RecordBatch,
+        output: &tokio::sync::mpsc::Sender<Result<JoinIngressItem>>,
+        blocks: &mut usize,
+    ) -> Result<bool> {
+        let times = BatchEventTimes::new(
+            record.column(self.plan.event_time_index).as_ref(),
+            &self.name,
+            &self.ingress,
+        )?;
+        if let Some(clean) = clean_record_facts(record, &self.plan.key_indices, &times) {
+            return Ok(output
+                .send(Ok(JoinIngressItem::CleanMicros(clean)))
+                .await
+                .is_ok());
+        }
+        Ok(self
+            .send_record_mask_items(record, &times, output, blocks)
+            .await)
+    }
+
+    async fn send_record_mask_items(
+        &self,
+        record: &RecordBatch,
+        times: &BatchEventTimes<'_>,
+        output: &tokio::sync::mpsc::Sender<Result<JoinIngressItem>>,
+        blocks: &mut usize,
+    ) -> bool {
+        let mut masks = Vec::with_capacity(MASKS_PER_CHUNK);
+        for start in (0..record.num_rows()).step_by(64) {
+            masks.push(PureMasks::new(
+                record,
+                &self.plan.key_indices,
+                times,
+                start,
+                (record.num_rows() - start).min(64),
+            ));
+            if masks.len() == MASKS_PER_CHUNK {
+                if !send_stream_masks(output, masks, blocks).await {
+                    return false;
+                }
+                masks = Vec::with_capacity(MASKS_PER_CHUNK);
+            }
+        }
+        masks.is_empty() || send_stream_masks(output, masks, blocks).await
+    }
 }
 
+async fn send_stream_masks(
+    output: &tokio::sync::mpsc::Sender<Result<JoinIngressItem>>,
+    masks: Vec<PureMasks>,
+    blocks: &mut usize,
+) -> bool {
+    *blocks += masks.len();
+    if output
+        .send(Ok(JoinIngressItem::Masks(PureMasksChunk(masks))))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if *blocks >= 64 {
+        *blocks %= 64;
+        tokio::task::yield_now().await;
+    }
+    true
+}
+
+#[cfg(test)]
 async fn send_masks(
     output: &tokio::sync::mpsc::Sender<Result<PureMasksChunk>>,
     masks: Vec<PureMasks>,
@@ -160,6 +296,41 @@ async fn send_masks(
     true
 }
 
+pub(super) fn watermark_for(config: &AdmissionMaskContext<'_>) -> i128 {
+    config
+        .side_progress
+        .and_then(IngressProgress::watermark)
+        .map_or(i128::MIN, |time| i128::from(time.as_micros()))
+}
+
+pub(super) fn retain_threshold_for(config: &AdmissionMaskContext<'_>) -> i128 {
+    retain_threshold(config)
+}
+
+async fn read_pure_masks(
+    config: &AdmissionMaskContext<'_>,
+    times: &BatchEventTimes<'_>,
+    slice: (usize, usize),
+    context: &StreamOperatorContext<'_>,
+    source: Option<(&crate::operator::ingress::Preparation, &mut PreparedMasks)>,
+) -> Result<PureMasks> {
+    let (start, length) = slice;
+    match source {
+        Some((preparation, prepared)) => {
+            let facts = prepared.next(preparation).await;
+            context.check_cancelled()?;
+            facts
+        }
+        None => Ok(PureMasks::new(
+            config.record,
+            &config.plan.key_indices,
+            times,
+            start,
+            length,
+        )),
+    }
+}
+
 impl AdmissionMasks {
     pub(super) async fn new(
         config: &AdmissionMaskContext<'_>,
@@ -170,11 +341,39 @@ impl AdmissionMasks {
         quantum: &mut columnar_quantum::Quantum,
         prepared: &mut PreparedMasks,
     ) -> Result<Self> {
+        Self::new_with_source(
+            config,
+            times,
+            (start, length),
+            context,
+            quantum,
+            context.ingress_preparation().map(|prep| (prep, prepared)),
+        )
+        .await
+    }
+
+    pub(super) async fn new_inline(
+        config: &AdmissionMaskContext<'_>,
+        times: &BatchEventTimes<'_>,
+        start: usize,
+        length: usize,
+        context: &StreamOperatorContext<'_>,
+        quantum: &mut columnar_quantum::Quantum,
+    ) -> Result<Self> {
+        Self::new_with_source(config, times, (start, length), context, quantum, None).await
+    }
+
+    async fn new_with_source(
+        config: &AdmissionMaskContext<'_>,
+        times: &BatchEventTimes<'_>,
+        slice: (usize, usize),
+        context: &StreamOperatorContext<'_>,
+        quantum: &mut columnar_quantum::Quantum,
+        source: Option<(&crate::operator::ingress::Preparation, &mut PreparedMasks)>,
+    ) -> Result<Self> {
+        let (_, length) = slice;
         debug_assert!(length <= 64);
-        let watermark = config
-            .side_progress
-            .and_then(IngressProgress::watermark)
-            .map_or(i128::MIN, |time| i128::from(time.as_micros()));
+        let watermark = watermark_for(config);
         let threshold = retain_threshold(config);
         quantum
             .step(context, mask_visits(times.unit, watermark, threshold), 512)
@@ -184,20 +383,7 @@ impl AdmissionMasks {
         for _ in &config.plan.key_indices {
             quantum.step(context, 1, 0).await?;
         }
-        let pure = match context.ingress_preparation() {
-            Some(preparation) => {
-                let facts = prepared.next(preparation).await;
-                context.check_cancelled()?;
-                facts?
-            }
-            None => PureMasks::new(
-                config.record,
-                &config.plan.key_indices,
-                times,
-                start,
-                length,
-            ),
-        };
+        let pure = read_pure_masks(config, times, slice, context, source).await?;
         let (late, retain) = temporal_masks(
             &pure.times,
             low_bits(length) & !pure.null_time & !pure.conversion_error,

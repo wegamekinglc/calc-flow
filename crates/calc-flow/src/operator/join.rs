@@ -4823,6 +4823,9 @@ mod admission_charge;
 mod admission_flat;
 pub(crate) mod admission_masks;
 mod admitted;
+mod dimension_parallel;
+#[cfg(test)]
+mod dimension_parallel_tests;
 mod finite;
 #[cfg(test)]
 use admitted::AdmittedRows;
@@ -5245,6 +5248,7 @@ impl StreamJoinOperator {
             .await
     }
 
+    #[cfg(test)]
     async fn admit_batch_records(
         &mut self,
         ingress: &str,
@@ -5253,10 +5257,34 @@ impl StreamJoinOperator {
         context: &StreamOperatorContext<'_>,
         bundle: &mut AdmissionBundle,
     ) -> Result<()> {
+        let mut empty = std::collections::VecDeque::new();
+        self.admit_batch_records_with_drained(ingress, batch, plan, context, bundle, &mut empty)
+            .await
+    }
+
+    async fn admit_batch_records_with_drained(
+        &mut self,
+        ingress: &str,
+        batch: &Batch,
+        plan: &SidePlan,
+        context: &StreamOperatorContext<'_>,
+        bundle: &mut AdmissionBundle,
+        drained: &mut std::collections::VecDeque<admission_masks::JoinIngressItem>,
+    ) -> Result<()> {
         let mut source_row_base = 0_usize;
         for record in batch.table_payload()?.batches() {
-            self.admit_record(record, plan, ingress, context, bundle, source_row_base)
-                .await?;
+            let mut quantum = std::mem::take(&mut bundle.quantum);
+            let result = self
+                .admit_record_with_drained(
+                    (record, plan, ingress, source_row_base),
+                    context,
+                    bundle,
+                    &mut quantum,
+                    drained,
+                )
+                .await;
+            bundle.quantum = quantum;
+            result?;
             source_row_base += record.num_rows();
         }
         Ok(())
@@ -5456,6 +5484,7 @@ impl StreamJoinOperator {
         })
     }
 
+    #[cfg(test)]
     async fn admit_record(
         &mut self,
         record: &RecordBatch,
@@ -5466,24 +5495,27 @@ impl StreamJoinOperator {
         source_row_base: usize,
     ) -> Result<()> {
         let mut quantum = std::mem::take(&mut bundle.quantum);
+        let mut empty = std::collections::VecDeque::new();
         let result = self
-            .admit_record_with_quantum(
+            .admit_record_with_drained(
                 (record, plan, ingress, source_row_base),
                 context,
                 bundle,
                 &mut quantum,
+                &mut empty,
             )
             .await;
         bundle.quantum = quantum;
         result
     }
 
-    async fn admit_record_with_quantum(
+    async fn admit_record_with_drained(
         &mut self,
         source: (&RecordBatch, &SidePlan, &str, usize),
         context: &StreamOperatorContext<'_>,
         bundle: &mut AdmissionBundle,
         quantum: &mut columnar_quantum::Quantum,
+        drained: &mut std::collections::VecDeque<admission_masks::JoinIngressItem>,
     ) -> Result<()> {
         let (record, plan, ingress, source_row_base) = source;
         let index = bundle
@@ -5493,8 +5525,14 @@ impl StreamJoinOperator {
         let copy = self
             .can_copy_admitted_payload(record, plan, context, quantum)
             .await?;
-        self.admit_legacy_record((record, plan, ingress, index), context, bundle, quantum)
-            .await?;
+        self.admit_legacy_record_with_drained(
+            (record, plan, ingress, index),
+            context,
+            bundle,
+            quantum,
+            drained,
+        )
+        .await?;
         #[cfg(test)]
         {
             let range = bundle.admitted.group_range(index);
@@ -5550,41 +5588,158 @@ impl StreamJoinOperator {
         Ok((row_id, admission))
     }
 
-    async fn admit_legacy_record(
+    async fn next_ingress_item(
+        context: &StreamOperatorContext<'_>,
+        drained: &mut std::collections::VecDeque<admission_masks::JoinIngressItem>,
+    ) -> Result<Option<admission_masks::JoinIngressItem>> {
+        if let Some(item) = drained.pop_front() {
+            return Ok(Some(item));
+        }
+        let Some(prep) = context
+            .ingress_preparation()
+            .filter(|prep| prep.is_join_stream())
+        else {
+            return Ok(None);
+        };
+        let item = prep.join_stream().await?;
+        context.check_cancelled()?;
+        Ok(Some(item))
+    }
+
+    async fn admit_masked_blocks(
+        &self,
+        args: (
+            &admission_masks::AdmissionMaskContext<'_>,
+            &BatchEventTimes<'_>,
+            (&RecordBatch, &SidePlan, &str, usize),
+        ),
+        context: &StreamOperatorContext<'_>,
+        bundle: &mut AdmissionBundle,
+        quantum: &mut columnar_quantum::Quantum,
+        prepared: &mut admission_masks::PreparedMasks,
+    ) -> Result<()> {
+        let (config, times, source) = args;
+        let (record, _, _, _) = source;
+        for start in (0..record.num_rows()).step_by(64) {
+            let length = (record.num_rows() - start).min(64);
+            let masks = admission_masks::AdmissionMasks::new(
+                config, times, start, length, context, quantum, prepared,
+            )
+            .await?;
+            self.append_masked_rows(source, (start, length, &masks), context, bundle, quantum)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn admit_legacy_record_with_drained(
         &self,
         source: (&RecordBatch, &SidePlan, &str, usize),
         context: &StreamOperatorContext<'_>,
         bundle: &mut AdmissionBundle,
         quantum: &mut columnar_quantum::Quantum,
+        drained: &mut std::collections::VecDeque<admission_masks::JoinIngressItem>,
     ) -> Result<()> {
-        let (record, plan, ingress, source_row_base) = source;
+        let (record, plan, ingress, _) = source;
         let times = BatchEventTimes::new(
             record.column(plan.event_time_index).as_ref(),
             &self.name,
             ingress,
         )?;
         let config = self.admission_mask_context((record, plan, ingress), context);
-        let mut prepared = admission_masks::PreparedMasks::default();
+        let mut prepared = match Self::next_ingress_item(context, drained).await? {
+            Some(admission_masks::JoinIngressItem::CleanMicros(facts)) => {
+                return self
+                    .admit_clean_micros_record(
+                        (&config, &times, source, facts),
+                        context,
+                        bundle,
+                        quantum,
+                    )
+                    .await;
+            }
+            Some(admission_masks::JoinIngressItem::Masks(chunk)) => {
+                admission_masks::PreparedMasks::from_chunk(chunk)
+            }
+            None => admission_masks::PreparedMasks::default(),
+        };
+        self.admit_masked_blocks(
+            (&config, &times, source),
+            context,
+            bundle,
+            quantum,
+            &mut prepared,
+        )
+        .await
+    }
+
+    fn uniform_clean_retain(
+        config: &admission_masks::AdmissionMaskContext<'_>,
+        facts: admission_masks::CleanRecordFacts,
+    ) -> Option<bool> {
+        let watermark = admission_masks::watermark_for(config);
+        if i128::from(facts.min_time) < watermark {
+            return None;
+        }
+        let threshold = admission_masks::retain_threshold_for(config);
+        if i128::from(facts.min_time) >= threshold {
+            Some(true)
+        } else if i128::from(facts.max_time) < threshold {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn try_push_clean_bulk(
+        config: &admission_masks::AdmissionMaskContext<'_>,
+        times: &BatchEventTimes<'_>,
+        record_index: usize,
+        facts: admission_masks::CleanRecordFacts,
+        bundle: &mut AdmissionBundle,
+    ) -> bool {
+        let Some(retain_all) = Self::uniform_clean_retain(config, facts) else {
+            return false;
+        };
+        let Some(next_id) = bundle.next_row_id.checked_add(facts.rows as u64) else {
+            return false;
+        };
+        bundle.next_row_id = next_id;
+        bundle
+            .admitted
+            .push_clean_bulk(record_index, times.values, retain_all);
+        true
+    }
+
+    async fn admit_clean_micros_record(
+        &self,
+        args: (
+            &admission_masks::AdmissionMaskContext<'_>,
+            &BatchEventTimes<'_>,
+            (&RecordBatch, &SidePlan, &str, usize),
+            admission_masks::CleanRecordFacts,
+        ),
+        context: &StreamOperatorContext<'_>,
+        bundle: &mut AdmissionBundle,
+        quantum: &mut columnar_quantum::Quantum,
+    ) -> Result<()> {
+        let (config, times, source, facts) = args;
+        let (record, _, _, record_index) = source;
+        if facts.rows == 0 {
+            return Ok(());
+        }
+        context.check_cancelled()?;
+        if Self::try_push_clean_bulk(config, times, record_index, facts, bundle) {
+            return Ok(());
+        }
         for start in (0..record.num_rows()).step_by(64) {
             let length = (record.num_rows() - start).min(64);
-            let masks = admission_masks::AdmissionMasks::new(
-                &config,
-                &times,
-                start,
-                length,
-                context,
-                quantum,
-                &mut prepared,
+            let masks = admission_masks::AdmissionMasks::new_inline(
+                config, times, start, length, context, quantum,
             )
             .await?;
-            self.append_masked_rows(
-                (record, plan, ingress, source_row_base),
-                (start, length, &masks),
-                context,
-                bundle,
-                quantum,
-            )
-            .await?;
+            self.append_masked_rows(source, (start, length, &masks), context, bundle, quantum)
+                .await?;
         }
         Ok(())
     }
