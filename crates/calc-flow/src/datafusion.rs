@@ -825,7 +825,7 @@ impl DataFusionRuntime {
         // any worker. Unsupported shapes execute the plan we already built.
         if let (QueryExecution::RowLocal(stream), Some(node)) = (execution, node_id)
             && let Some(compiled) = self.cached_expression(query, tables)
-            && compiled.is_simple_filter()
+            && compiled.supports_parallel()
         {
             drop(planned);
             drop(query_guard);

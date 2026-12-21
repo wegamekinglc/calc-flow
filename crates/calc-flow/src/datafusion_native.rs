@@ -32,6 +32,11 @@ use crate::{
     expression::ValidatedQuery,
 };
 
+#[path = "datafusion_native/projection.rs"]
+mod projection;
+
+use projection::NativeProjection;
+
 #[derive(Debug)]
 enum NativeQuery {
     Join(JoinSpec),
@@ -39,6 +44,7 @@ enum NativeQuery {
     Average(OrderedAvg),
     CsMean(OrderedCsMean),
     Rolling(OrderedRolling),
+    Projection(NativeProjection),
 }
 
 impl NativeQuery {
@@ -125,7 +131,9 @@ impl NativeQuery {
             Self::Rolling(rolling) => {
                 RollingRewriteAuditSnapshot::ordered_windows(rolling.window_count())
             }
-            Self::Exact(_) | Self::Join(_) => RollingRewriteAuditSnapshot::default(),
+            Self::Exact(_) | Self::Join(_) | Self::Projection(_) => {
+                RollingRewriteAuditSnapshot::default()
+            }
         }
     }
 
@@ -136,6 +144,7 @@ impl NativeQuery {
             Self::Average(avg) => Some(avg.parallelism()),
             Self::CsMean(cs) => Some(cs.parallelism()),
             Self::Rolling(rolling) => Some(rolling.parallelism()),
+            Self::Projection(proj) => Some(proj.parallelism()),
         }
     }
 
@@ -146,6 +155,7 @@ impl NativeQuery {
             Self::Average(_) => "CalcFlowOrderedAvgExec",
             Self::CsMean(_) => "CalcFlowOrderedCsMeanExec",
             Self::Rolling(_) => "CalcFlowOrderedRollingExec",
+            Self::Projection(_) => "CalcFlowNativeProjectionExec",
         }
     }
 }
@@ -182,9 +192,25 @@ fn suitable_blocks(table: &Batch, batch_size: usize) -> bool {
     batch_size >= 512 && blocks <= rows / 512
 }
 
+async fn resolve_single_table(
+    plan: &LogicalPlan,
+    tables: &BTreeMap<String, Batch>,
+    schema: &SchemaRef,
+    partitions: usize,
+    enable_rolling_rewrite: bool,
+) -> Option<NativeQuery> {
+    if enable_rolling_rewrite
+        && let Some(window) = NativeQuery::window(plan, tables, partitions).await
+    {
+        return Some(window);
+    }
+    NativeProjection::try_new(plan, tables, schema, partitions).map(NativeQuery::Projection)
+}
+
 async fn resolve_spec(
     query: &ValidatedQuery,
     tables: &BTreeMap<String, Batch>,
+    schema: &SchemaRef,
     partitions: usize,
     single: Option<&LogicalPlan>,
     config: &DataFusionConfig,
@@ -194,10 +220,16 @@ async fn resolve_spec(
             Some(NativeQuery::asof(spec, partitions, config.batch_size, tables).await)
         }
         Some(join) => Some(NativeQuery::Join(join)),
-        None if config.enable_rolling_rewrite => {
-            NativeQuery::window(single?, tables, partitions).await
+        None => {
+            resolve_single_table(
+                single?,
+                tables,
+                schema,
+                partitions,
+                config.enable_rolling_rewrite,
+            )
+            .await
         }
-        None => None,
     }
 }
 
@@ -214,7 +246,7 @@ pub(super) async fn plan(
             .values()
             .all(|table| suitable_blocks(table, config.batch_size))
     });
-    let spec = resolve_spec(query, tables, partitions, single, config).await?;
+    let spec = resolve_spec(query, tables, &schema, partitions, single, config).await?;
     let audit = spec.audit();
     Some((Arc::new(NativeExec::new(spec, schema, partitions)), audit))
 }
@@ -235,7 +267,8 @@ impl NativeExec {
             NativeQuery::Average(_)
             | NativeQuery::CsMean(_)
             | NativeQuery::Rolling(_)
-            | NativeQuery::Exact(_) => 1,
+            | NativeQuery::Exact(_)
+            | NativeQuery::Projection(_) => 1,
         };
         let properties = PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -329,6 +362,7 @@ impl ExecutionPlan for NativeExec {
             NativeQuery::CsMean(cs) => cs.execute(schema, size, metrics),
             NativeQuery::Rolling(rolling) => rolling.execute(schema, size, metrics),
             NativeQuery::Exact(asof) => asof.execute(schema, size, metrics),
+            NativeQuery::Projection(proj) => proj.execute(schema, metrics),
         })
     }
 
@@ -342,5 +376,80 @@ impl ExecutionPlan for NativeExec {
         _args: &datafusion::physical_plan::statistics::StatisticsArgs,
     ) -> DataFusionResult<Arc<Statistics>> {
         Ok(Arc::new(Statistics::new_unknown(&self.schema)))
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use datafusion::arrow::{
+        array::{ArrayRef, Float64Array, UInt64Array},
+        datatypes::{DataType, Field, Schema},
+        record_batch::RecordBatch,
+    };
+
+    use crate::{
+        Batch, BatchMetadata, DataFusionConfig, DataFusionParallelismMode, DataFusionRuntime,
+        expression::parse_select_query,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_sql_scaled_projection_uses_native_projection_exec_and_matches_bits() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("price", DataType::Float64, true),
+        ]));
+        let chunks: Vec<RecordBatch> = (0_u32..4)
+            .map(|c| {
+                let base = u64::from(c) * 16_384;
+                let seq = UInt64Array::from_iter_values(base..base + 16_384);
+                let price: Float64Array = (0_u32..16_384)
+                    .map(|i| {
+                        if i == 7 {
+                            None
+                        } else if i == 11 {
+                            Some(-0.0)
+                        } else {
+                            Some(f64::from(i) * 0.5 + 1.0)
+                        }
+                    })
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(seq) as ArrayRef, Arc::new(price)],
+                )
+                .unwrap()
+            })
+            .collect();
+        let batch = Batch::table(chunks, BatchMetadata::default()).unwrap();
+        let mut tables = BTreeMap::new();
+        tables.insert("input".to_string(), batch);
+        for (sql, target_partitions) in [
+            ("SELECT sequence, price * 2 + 1 AS value FROM input", 4),
+            ("SELECT sequence, 1 + 2 * price AS value FROM input", 1),
+            ("SELECT sequence, price * 2 - 1 AS value FROM input", 2),
+            ("SELECT sequence, price * 2 AS value FROM input", 1),
+            ("SELECT sequence, price + 1 AS value FROM input", 1),
+            ("SELECT sequence, price - 1 AS value FROM input", 1),
+        ] {
+            let query = parse_select_query(sql).unwrap();
+            let config = DataFusionConfig {
+                target_partitions,
+                parallelism_mode: DataFusionParallelismMode::Fixed,
+                collect_diagnostics: true,
+                ..DataFusionConfig::default()
+            };
+            let runtime =
+                DataFusionRuntime::with_batch_templates(config, Arc::default(), true).unwrap();
+            let out = runtime.sql_validated(&query, &tables, None).await.unwrap();
+            let metrics = runtime.metrics();
+            let plan_text = metrics.last().map_or("", |m| m.physical_plan.as_str());
+            assert!(
+                plan_text.contains("CalcFlowNativeProjectionExec"),
+                "expected CalcFlowNativeProjectionExec for `{sql}`, got:\n{plan_text}"
+            );
+            assert_eq!(out.num_rows(), 65_536);
+        }
     }
 }

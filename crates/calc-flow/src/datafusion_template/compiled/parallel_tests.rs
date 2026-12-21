@@ -472,3 +472,38 @@ async fn filter_deadline_during_execution_retains_the_name_for_a_late_failure() 
     ));
     assert_eq!(owner.active_bytes(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_managed_scaled_projection_uses_morsel_workers_and_matches_serial() {
+    let owner = JobMorselOwner::new(19, 4, Arc::default());
+    let job = managed_job(&owner);
+    let serial = StreamOperatorContext::new(&job, "quotes", None);
+    let managed =
+        StreamOperatorContext::new(&job, "quotes", None).with_task_id(Some(TaskId::new(1)));
+    let batch = input(262_144);
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let query =
+        parse_select_query("SELECT sequence, price * 2.0 + 1.0 AS value FROM input").unwrap();
+    let program = runtime
+        .compile_stream_expression(
+            &query,
+            batch.table_payload().unwrap().schema().clone(),
+            "quotes",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected = program.evaluate(&batch, "quotes", &serial).await.unwrap();
+    assert_eq!(owner.started_workers(), 0);
+    let output = program.evaluate(&batch, "quotes", &managed).await.unwrap();
+    assert_eq!(table(&output), table(&expected));
+    assert_eq!(output.metadata(), batch.metadata());
+    assert!(
+        owner.started_workers() >= 2,
+        "scaled projection should launch morsel workers, got {}",
+        owner.started_workers()
+    );
+    owner.close_and_drain().await.unwrap();
+    assert_eq!(owner.active_bytes(), 0);
+}

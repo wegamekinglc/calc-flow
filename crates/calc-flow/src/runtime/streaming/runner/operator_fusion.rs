@@ -128,6 +128,9 @@ fn fused_head_schema(first: &RuntimeStreamNode) -> Option<datafusion::arrow::dat
             operator.output_ports()[0].schema().cloned()
         }
         CompiledStreamOperator::Window(operator) => operator.output_ports()[0].schema().cloned(),
+        CompiledStreamOperator::CrossSection(operator) => {
+            operator.output_ports()[0].schema().cloned()
+        }
         CompiledStreamOperator::Expression(operator) => {
             expression_projection_schema(first, operator)
         }
@@ -438,6 +441,60 @@ mod tests {
             .unwrap()
             .connect(Edge::new(
                 PortEndpoint::new("window", "output").unwrap(),
+                PortEndpoint::new("project", "input").unwrap(),
+            ))
+            .unwrap()
+            .compile_stream(
+                &UdfRegistry::new().snapshot(),
+                &StreamRequirements::default(),
+            )
+            .unwrap()
+            .into_runtime_parts(EdgeBudget::default())
+            .unwrap();
+        assert!(eligible_pair(&parts.nodes[0], &parts.nodes[1]));
+    }
+
+    #[test]
+    fn exact_cross_section_projection_pair_is_eligible() {
+        let spec = serde_json::from_value(serde_json::json!({
+            "configuration_version": 1, "state_layout_version": 1,
+            "event_time": "ts", "entity_by": ["symbol"], "sequence_by": ["sequence"],
+            "partition_by": [], "grouping": {"kind": "exact_time"},
+            "outputs": [{"kind": "mean", "primitive_version": 1, "input": "price", "output": "avg", "min_samples": 1}],
+            "allowed_lateness_micros": 0, "late_policy": {"kind": "error", "scope": "envelope"},
+            "value_policy": "nan_exclude_preserve_v1"
+        }))
+        .unwrap();
+        let cs = crate::CrossSectionOperator::new("cs", input_schema(), spec).unwrap();
+        let cs_out = cs.output_ports()[0].schema().unwrap().clone();
+        let out_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                cs_out.field_with_name("sequence").unwrap().clone(),
+                cs_out.field_with_name("avg").unwrap().clone(),
+            ],
+            cs_out.metadata().clone(),
+        ));
+        let project = ExpressionOperator::new(
+            "project",
+            "",
+            vec!["sequence".into(), "avg".into()],
+            None,
+            vec![],
+        )
+        .unwrap()
+        .with_ports(
+            Port::with_schema_ref("input", BatchKind::Table, true, Some(cs_out)).unwrap(),
+            Port::with_schema_ref("output", BatchKind::Table, false, Some(out_schema)).unwrap(),
+        )
+        .unwrap();
+        let parts = PipelineBuilder::new("cs-fusion")
+            .unwrap()
+            .add_node("cs", cs)
+            .unwrap()
+            .add_node("project", Box::new(project))
+            .unwrap()
+            .connect(Edge::new(
+                PortEndpoint::new("cs", "output").unwrap(),
                 PortEndpoint::new("project", "input").unwrap(),
             ))
             .unwrap()

@@ -906,7 +906,7 @@ impl CrossSectionOperator {
         Ok((accepted, metrics, next_metrics))
     }
 
-    fn try_buffer_columnar(
+    async fn try_buffer_columnar(
         &mut self,
         ingress: &str,
         batch: &Batch,
@@ -919,11 +919,14 @@ impl CrossSectionOperator {
             return Ok(false);
         }
         self.validate_stream_data(ingress, batch, context)?;
-        let Some(incoming) = columnar::ordered_record(
+        let Some(incoming) = columnar::ordered_record_async(
             batch.table_payload()?.batches(),
             &self.compiled,
             context.input_watermark(),
-        ) else {
+            context,
+        )
+        .await?
+        else {
             return Ok(false);
         };
         let Some(incoming_charge) =
@@ -1080,7 +1083,7 @@ impl StreamOperator for CrossSectionOperator {
                 .process_late_data(&batch, watermark, context, output)
                 .await;
         }
-        if self.try_buffer_columnar(ingress, &batch, context)? {
+        if self.try_buffer_columnar(ingress, &batch, context).await? {
             return Ok(());
         }
         let pending = self.state.pending_columnar.clone();
@@ -1560,13 +1563,44 @@ impl CrossSectionOperator {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
-        let record = columnar::build_record(
-            input,
-            &self.compiled,
-            self.output_schema(),
-            context.operator_id(),
-        )?;
-        self.emit_record(record, context, output).await
+        let records =
+            columnar::build_records_async(input, &self.compiled, self.output_schema(), context)
+                .await?;
+        if records.len() == 1 {
+            let record = records.into_iter().next().expect("single record");
+            return self.emit_record(record, context, output).await;
+        }
+        self.emit_sliced_records(records, context, output).await
+    }
+
+    async fn emit_sliced_records(
+        &mut self,
+        records: Vec<RecordBatch>,
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
+        let id = context.operator_id();
+        let budget = context.output_budget();
+        let total_rows: usize = records.iter().map(RecordBatch::num_rows).sum();
+        if total_rows <= budget.max_rows {
+            let next_sequence = self
+                .state
+                .next_output_sequence
+                .checked_add(1)
+                .ok_or_else(|| operator_error(id, "output sequence overflowed before emission"))?;
+            let metadata =
+                BatchMetadata::new(id, self.state.next_output_sequence, BTreeMap::new())?;
+            let combined = Batch::table(records.clone(), metadata)?;
+            if combined.estimated_bytes()? <= budget.max_bytes {
+                output.emit("output", combined).await?;
+                self.state.next_output_sequence = next_sequence;
+                return Ok(());
+            }
+        }
+        for record in records {
+            self.emit_record(record, context, output).await?;
+        }
+        Ok(())
     }
 
     async fn emit_record(

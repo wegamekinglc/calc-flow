@@ -117,7 +117,7 @@ pub(super) async fn data(
     if let CompiledStreamOperator::SyncExpression(node) = &mut inputs.operator
         && let Some(program) = node.operator().compiled_expression()
         && let Some(output) = program
-            .try_parallel_filter(
+            .try_parallel(
                 &batch,
                 &inputs.node_id,
                 inputs.context.job(),

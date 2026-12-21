@@ -1,10 +1,11 @@
 //! Compute a Float64 scale followed by an offset without a temporary array.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use datafusion::{
     arrow::{
-        array::{ArrayRef, AsArray, Float64Array},
+        array::{Array, ArrayRef, AsArray, Float64Array},
+        buffer::ScalarBuffer,
         datatypes::{DataType, Float64Type, Schema, SchemaRef},
         record_batch::RecordBatch,
     },
@@ -17,11 +18,13 @@ use datafusion::{
     },
 };
 
+#[derive(Clone)]
 pub(super) struct ScaledProjection {
     schema: SchemaRef,
     columns: Vec<OutputColumn>,
 }
 
+#[derive(Clone, Copy)]
 enum OutputColumn {
     Input(usize),
     Scaled {
@@ -47,11 +50,38 @@ impl ScaledProjection {
             })
     }
 
+    pub(super) fn compose_leading_columns(&self, indices: &[usize]) -> Option<Self> {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| column.remap(indices))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            schema: Arc::clone(&self.schema),
+            columns,
+        })
+    }
+
+    pub(super) fn scaled_column_count(&self) -> usize {
+        self.columns
+            .iter()
+            .filter(|column| matches!(column, OutputColumn::Scaled { .. }))
+            .count()
+    }
+
     pub(super) fn project(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        self.project_slice(batch, 0..batch.num_rows())
+    }
+
+    pub(super) fn project_slice(
+        &self,
+        batch: &RecordBatch,
+        range: Range<usize>,
+    ) -> Result<RecordBatch> {
         let arrays = self
             .columns
             .iter()
-            .map(|column| column.evaluate(batch))
+            .map(|column| column.evaluate_slice(batch, &range))
             .collect();
         Ok(RecordBatch::try_new(Arc::clone(&self.schema), arrays)?)
     }
@@ -72,21 +102,61 @@ impl OutputColumn {
         })
     }
 
-    fn evaluate(&self, batch: &RecordBatch) -> ArrayRef {
-        match *self {
-            Self::Input(index) => Arc::clone(batch.column(index)),
+    fn remap(self, indices: &[usize]) -> Option<Self> {
+        match self {
+            Self::Input(index) => Some(Self::Input(*indices.get(index)?)),
             Self::Scaled {
                 index,
                 factor,
                 offset,
-            } => {
-                let source = batch.column(index).as_primitive::<Float64Type>();
-                // Preserve the rounding of the two original operations.
-                let output: Float64Array = source.unary(|value| value * factor + offset);
-                Arc::new(output)
-            }
+            } => Some(Self::Scaled {
+                index: *indices.get(index)?,
+                factor,
+                offset,
+            }),
         }
     }
+
+    fn evaluate_slice(&self, batch: &RecordBatch, range: &Range<usize>) -> ArrayRef {
+        match *self {
+            Self::Input(index) => {
+                let col = batch.column(index);
+                if range.start == 0 && range.end == batch.num_rows() {
+                    Arc::clone(col)
+                } else {
+                    col.slice(range.start, range.len())
+                }
+            }
+            Self::Scaled {
+                index,
+                factor,
+                offset,
+            } => eval_scaled_slice(
+                batch.column(index).as_primitive::<Float64Type>(),
+                range,
+                factor,
+                offset,
+            ),
+        }
+    }
+}
+
+fn eval_scaled_slice(
+    source: &Float64Array,
+    range: &Range<usize>,
+    factor: f64,
+    offset: f64,
+) -> ArrayRef {
+    // Preserve the exact IEEE-754 rounding of the two original operations.
+    let values = &source.values()[range.clone()];
+    let out: Vec<f64> = values
+        .iter()
+        .map(|&value| value * factor + offset)
+        .collect();
+    let nulls = source
+        .nulls()
+        .map(|nulls| nulls.slice(range.start, range.len()));
+    Arc::new(Float64Array::new(ScalarBuffer::from(out), nulls))
 }
 
 fn with_literal(expr: &dyn PhysicalExpr, op: Operator) -> Option<(&dyn PhysicalExpr, f64)> {
