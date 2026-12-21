@@ -22,6 +22,7 @@ mod elementwise;
 mod execution;
 pub(crate) mod indicators;
 mod matrix;
+mod parallel;
 pub mod prepared;
 mod provider;
 pub(crate) use provider::{

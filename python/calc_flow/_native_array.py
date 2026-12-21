@@ -84,9 +84,7 @@ def _snapshot_numpy(values: object) -> NativeArray:
         )
     if values.ndim > 2:
         raise _native.ConfigError("input.shape: expected rank at most two")
-    return _native._native_array_from_bytes(
-        values.tobytes(order="C"), str(values.dtype), list(values.shape)
-    )
+    return _native._native_array_from_numpy(values)
 
 
 def _numpy_view(values: object) -> np.ndarray:
