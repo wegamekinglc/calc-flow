@@ -278,20 +278,16 @@ pub(super) fn write_single_window(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors write_single_window with the shared two-window schedule"
-)]
 pub(super) fn write_dual_window(
     transaction: &mut Transaction,
     pages: &mut [Option<Page<RingPage>>],
     windows: [usize; 2],
-    max_window: usize,
     row_count: usize,
     values: &Float64Array,
     nan_as_value: bool,
     mut emit: impl FnMut(usize, &[NumericAccumulator]) -> Result<()>,
 ) -> Result<()> {
+    let max_window = windows[0].max(windows[1]);
     let width = pages.len();
     transaction.undo.reserve(width);
     let mut duals = pages
@@ -1384,10 +1380,6 @@ impl StateTable {
     }
 
     /// Direct-slice 1T fast path for two-window rolling mean difference on dense periodic cycles.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "mirrors write_numeric_single_mean_fast for two-window mean differences"
-    )]
     pub(crate) fn write_numeric_dual_mean_diff_fast(
         &mut self,
         column: usize,

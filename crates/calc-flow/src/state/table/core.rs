@@ -2262,7 +2262,6 @@ impl StateTable {
                 transaction,
                 &mut pages[start..start + order.len()],
                 windows,
-                max_window,
                 row_count,
                 values,
                 nan_as_value,
