@@ -30,7 +30,8 @@ time.sleep(60)
 def worker_live(pid):
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Reaping can remove the stat file before open or cause ESRCH during read.
         return False
     return state not in ("Z", "X")
 
@@ -73,6 +74,21 @@ class BoundedBenchmarkTest(unittest.TestCase):
         if value and worker_live(pid := int(value)):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
+
+    def test_worker_exit_during_stat_read_counts_as_settled(self):
+        with patch.object(Path, "read_text", side_effect=ProcessLookupError):
+            assert_settled(123)
+
+    def test_sleeping_worker_is_live(self):
+        with patch.object(Path, "read_text", return_value="123 (test-worker) S"):
+            self.assertTrue(worker_live(123))
+
+    def test_worker_stat_permission_error_propagates(self):
+        with (
+            patch.object(Path, "read_text", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            assert_settled(123)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux groups")
     def test_timeout_kills_a_worker_that_ignores_sigterm(self):
