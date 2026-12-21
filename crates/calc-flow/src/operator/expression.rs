@@ -412,6 +412,12 @@ impl ExpressionOperator {
         }
     }
 
+    pub(crate) fn is_pure_column_projection(&self) -> bool {
+        self.input_ports[0].schema().is_some_and(|input| {
+            self.is_exact_column_projection(input, self.output_ports[0].schema())
+        })
+    }
+
     pub(crate) fn can_prepare_computed_chain_stage(&self) -> bool {
         self.column_projection.is_none()
             && !self.has_stream_udfs()

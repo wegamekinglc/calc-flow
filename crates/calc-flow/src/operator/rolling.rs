@@ -1600,14 +1600,21 @@ impl BatchOperator for RollingOperator {
         let output_schema = self.output_ports[0]
             .schema()
             .expect("rolling output always has an exact schema");
-        let record = if let Some(record) = build_typed_batch_output(
+        let batches = if let Some(batches) = self.compiled.kernel_plan.build_periodic_batch_output(
+            table,
+            output_schema,
+            &self.name,
+            self.state_budget,
+        )? {
+            batches
+        } else if let Some(record) = build_typed_batch_output(
             table,
             &self.compiled,
             output_schema,
             &self.name,
             self.state_budget,
         )? {
-            record
+            vec![record]
         } else {
             let rows = read_buffered_rows(table, &self.compiled, &self.name)?;
             if !self.compiled.indicator_groups.is_empty() {
@@ -1633,10 +1640,15 @@ impl BatchOperator for RollingOperator {
                 &self.compiled,
                 &self.name,
             )?;
-            build_output_record(&ordered, computed.columns, output_schema, &self.name)?
+            vec![build_output_record(
+                &ordered,
+                computed.columns,
+                output_schema,
+                &self.name,
+            )?]
         };
         let metadata = BatchMetadata::new(&self.name, 0, BTreeMap::new())?;
-        let batch = Batch::table(vec![record], metadata)?;
+        let batch = Batch::table(batches, metadata)?;
         Ok(BTreeMap::from([("output".into(), batch)]))
     }
 }

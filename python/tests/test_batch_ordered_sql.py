@@ -111,6 +111,30 @@ def test_average_preserves_prefix_rounding_and_overflow(values, expected):
     assert [x.hex() for x in actual.to_pylist()] == [x.hex() for x in expected]
 
 
+def _periodic_rolling_table(rows: int, entities: int) -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False),
+            pa.field("seq", pa.uint64(), nullable=False),
+            pa.field("code", pa.string(), nullable=False),
+            pa.field("x", pa.float64(), nullable=False),
+        ]
+    )
+    return pa.table(
+        {
+            "ts": [i // entities * 1_000_000 for i in range(rows)],
+            "seq": list(range(rows)),
+            "code": [f"S{i % entities:02d}" for i in range(rows)],
+            "x": [100.0 + (i % 19) * 0.25 for i in range(rows)],
+        },
+        schema=schema,
+    )
+
+
+def _hex_values(values: list[float | None]) -> list[str | None]:
+    return [None if v is None else v.hex() for v in values]
+
+
 def test_ordered_cs_mean_and_rolling_windows_emit_expected_telemetry_and_values():
     cs_sql = "SELECT seq, AVG(x) OVER (PARTITION BY ts) AS value FROM input"
     sma_sql = (
@@ -202,3 +226,68 @@ def test_ordered_cs_mean_and_rolling_windows_emit_expected_telemetry_and_values(
         0.5,
         1.5,
     ]
+
+
+def test_program_batch_sql_routes_through_ordered_avg():
+    data = _batch(
+        [1, 1, 2, 2, 3, 3],
+        ["A", "B", "A", "B", "A", "B"],
+        [1.0, 4.0, 3.0, 8.0, 5.0, 12.0],
+    )
+    table = data.to_pyarrow()
+    quotes = cf.table_input(
+        "input",
+        schema=table.schema,
+        entity_by=("code",),
+        event_time="ts",
+        sequence_by=("seq",),
+    )
+    prog = cf.Program(
+        "prog-avg",
+        mode="batch",
+        inputs=(quotes,),
+        outputs=(("out", cf.sql(_AVG, input=quotes)),),
+    )
+    plan = prog.compile_batch()
+    (in_key,) = plan.external_inputs
+    (out_key,) = plan.external_outputs
+    result = plan.execute({in_key: data})
+    metric = result.datafusion_metrics[0]
+    assert "CalcFlowOrderedAvgExec" in metric["physical_plan"]
+    assert metric["sort_operator_count"] == 0
+    out = result.outputs[out_key].to_pyarrow().sort_by("seq")["mean"].to_pylist()
+    assert out == [1.0, 4.0, 2.0, 6.0, 3.0, 8.0]
+
+
+def test_program_batch_symbolic_rolling_periodic_parity():
+    table = _periodic_rolling_table(259, 8)
+    chunked = pa.Table.from_batches(table.to_batches(max_chunksize=32))
+    quotes = cf.table_input(
+        "input",
+        schema=table.schema,
+        entity_by=("code",),
+        event_time="ts",
+        sequence_by=("seq",),
+    )
+    exprs = [
+        quotes.with_columns(
+            v=cf.ts.mean(quotes["x"], window=cf.rows(5), min_periods=5)
+        ),
+        quotes.with_columns(
+            v=cf.ts.mean(quotes["x"], window=cf.rows(3), min_periods=3)
+            - cf.ts.mean(quotes["x"], window=cf.rows(7), min_periods=7)
+        ),
+        quotes.with_columns(v=cf.ts.ewma(quotes["x"], span=5, min_periods=1)),
+        quotes.select("seq", v=cf.ts.average(quotes["x"])),
+    ]
+    for idx, expr in enumerate(exprs):
+        prog = cf.Program(
+            f"sym-{idx}", mode="batch", inputs=(quotes,), outputs=(("out", expr),)
+        )
+        actual = prog.collect({"input": chunked})["out"].sort_by("seq")["v"].to_pylist()
+        expected = (
+            prog.collect({"input": table.combine_chunks()})["out"]
+            .sort_by("seq")["v"]
+            .to_pylist()
+        )
+        assert _hex_values(actual) == _hex_values(expected)

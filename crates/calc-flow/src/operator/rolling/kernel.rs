@@ -55,6 +55,9 @@ use crate::{
     },
 };
 
+mod batch_periodic;
+#[cfg(test)]
+mod batch_periodic_tests;
 mod cumulative;
 mod decay;
 mod duration;
@@ -1400,6 +1403,16 @@ impl RollingKernelPlan {
         }))
     }
 
+    pub(in crate::operator::rolling) fn build_periodic_batch_output(
+        &self,
+        table: &crate::TableBatch,
+        output_schema: &datafusion::arrow::datatypes::SchemaRef,
+        node_id: &str,
+        budget: crate::operator::StateBudget,
+    ) -> Result<Option<Vec<RecordBatch>>> {
+        batch_periodic::build_periodic_batch_output(table, self, output_schema, node_id, budget)
+    }
+
     fn resolve_batch_entities(
         &self,
         state: &RollingKernelState,
@@ -1407,13 +1420,19 @@ impl RollingKernelPlan {
         node_id: &str,
     ) -> Result<ResolvedEntities> {
         let started = Instant::now();
-        let rows = encode_rows(input, &self.partition_columns, node_id)?;
-        let keys = encoded_keys(&rows, input.num_rows());
         let mut state = state.clone();
         state
             .kernel_fingerprint
             .get_or_insert_with(|| self.fingerprint.clone());
-        let entity_ids = state.resolve_entities(keys, &self.groups);
+        let entity_ids = if let Some(entities) = direct_entity_column(self, input) {
+            let expected = state.states.len().max(16);
+            let routing = direct_entity_routing(entities, expected, node_id, false)?;
+            state.resolve_direct_entities(routing, &self.groups)
+        } else {
+            let rows = encode_rows(input, &self.partition_columns, node_id)?;
+            let keys = encoded_keys(&rows, input.num_rows());
+            state.resolve_entities(keys, &self.groups)
+        };
         Ok(ResolvedEntities {
             state,
             entity_ids,
@@ -2091,6 +2110,58 @@ impl RollingKernelState {
             entity_ids,
             rows,
         )
+    }
+
+    fn ensure_direct_entity(
+        &mut self,
+        key: Vec<u8>,
+        row_count: usize,
+        groups: &[TypedGroupPlan],
+    ) -> usize {
+        if let Some(&entity_id) = self.entities.get(key.as_slice()) {
+            return entity_id;
+        }
+        let entity_id = self.states.len();
+        self.entities.insert(key, entity_id);
+        self.states
+            .push(Arc::new(TypedEntityState::with_duration_storage(
+                groups,
+                row_count,
+                self.share_durations,
+            )));
+        entity_id
+    }
+
+    fn resolve_direct_entities(
+        &mut self,
+        routing: EntityRouting,
+        groups: &[TypedGroupPlan],
+    ) -> Vec<usize> {
+        if self.states.is_empty() {
+            self.entities.reserve(routing.keys.len());
+            self.states.reserve(routing.keys.len());
+            for (entity_id, (key, row)) in routing.keys.into_iter().zip(routing.rows).enumerate() {
+                self.entities.insert(key, entity_id);
+                self.states
+                    .push(Arc::new(TypedEntityState::with_duration_storage(
+                        groups,
+                        row.count,
+                        self.share_durations,
+                    )));
+            }
+            return routing.entity_ids;
+        }
+        let mapping: Vec<usize> = routing
+            .keys
+            .into_iter()
+            .zip(routing.rows)
+            .map(|(key, row)| self.ensure_direct_entity(key, row.count, groups))
+            .collect();
+        routing
+            .entity_ids
+            .into_iter()
+            .map(|id| mapping[id])
+            .collect()
     }
 
     fn resolve_entities<'a>(
@@ -7053,6 +7124,25 @@ mod tests {
             large <= small + dense_ids + 256,
             "small={small}, large={large}"
         );
+    }
+
+    #[test]
+    fn batch_entity_resolution_uses_direct_routing_per_distinct_key() {
+        let rows = (0..1024_usize)
+            .map(|row| {
+                let index = i64::try_from(row).unwrap();
+                let key = ["alpha", "beta", "gamma", "delta"][row % 4];
+                (index / 4, Some(key), u64::try_from(row).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let input = order_rows(&rows);
+        let plan = stream_order_plan();
+        let state = RollingKernelState::default();
+        let _ = take_direct_entity_key_encodings();
+        let resolved = plan.resolve_batch_entities(&state, &input, "r").unwrap();
+        let encoded = take_direct_entity_key_encodings();
+        assert_eq!(resolved.entity_ids.len(), rows.len());
+        assert_eq!(encoded, 4);
     }
 
     #[test]
