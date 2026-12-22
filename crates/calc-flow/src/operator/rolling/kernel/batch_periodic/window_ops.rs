@@ -71,7 +71,7 @@ pub(super) struct WindowRunCtx<'a> {
     pub(super) node_id: &'a str,
 }
 
-fn collect_tail_slices(
+pub(super) fn collect_tail_slices(
     batches: &[RecordBatch],
     start_batch: usize,
     width: usize,
