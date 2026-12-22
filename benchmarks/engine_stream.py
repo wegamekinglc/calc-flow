@@ -330,6 +330,19 @@ def stream_plan(
     ).compile_stream(Runtime())
 
 
+def _interval_checkpoint_table(part: pa.Table) -> pa.Table:
+    # A checkpoint between watermarks can retain every Join run on one side.
+    # Capture charges each run for its full backing buffers. Copy each Join
+    # morsel into independent buffers without splitting the source message.
+    run_rows = 4_096
+    batches = []
+    for start in range(0, part.num_rows, run_rows):
+        chunk = part.slice(start, run_rows)
+        columns = [pa.concat_arrays(column.chunks) for column in chunk.columns]
+        batches.append(pa.record_batch(columns, schema=part.schema))
+    return pa.Table.from_batches(batches)
+
+
 def stream_events(
     table: pa.Table,
     entities: int,
@@ -337,6 +350,7 @@ def stream_events(
     close_windows: bool = False,
     batch_rows: int | None = None,
     checkpoint_split: bool = False,
+    interval_join: bool = False,
 ) -> tuple:
     batch_rows = BATCH_ROWS if batch_rows is None else batch_rows
     # Never finalize half an entity tick before the next data batch.
@@ -351,7 +365,9 @@ def stream_events(
     for position, start in enumerate(starts):
         end = starts[position + 1] if position + 1 < len(starts) else table.num_rows
         part = table.slice(start, end - start)
-        if batch_rows == BATCH_ROWS:
+        if interval_join and checkpoint_split and batch_rows == BATCH_ROWS:
+            part = _interval_checkpoint_table(part)
+        elif batch_rows == BATCH_ROWS:
             part = part.combine_chunks()
         end = start + part.num_rows
         events.append(

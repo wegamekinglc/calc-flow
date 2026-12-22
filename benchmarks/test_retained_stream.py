@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from functools import partial
 
 import pyarrow as pa
 import pytest
@@ -283,6 +284,51 @@ def test_interval_small_batches_cover_pipeline_skew_and_recovery(tmp_path, check
             assert 0 < evidence["rows_before_checkpoint"] < case["rows"]
             latest = evidence["resumed_last_completed_epoch"]
             assert type(latest) is int and latest >= evidence["nonterminal_epochs"][0]
+    finally:
+        runner.close()
+
+
+def test_interval_recovery_can_checkpoint_between_watermarks(monkeypatch, tmp_path):
+    # Scale down the capture budget with the fixture to exercise a large
+    # retained side without materializing the million-row benchmark in CI.
+    monkeypatch.setattr(
+        engine_stream,
+        "StreamRuntimeConfig",
+        partial(
+            engine_stream.StreamRuntimeConfig, checkpoint_inflight_max_bytes=40 << 20
+        ),
+    )
+    case = next(
+        case
+        for case in stream_variant_cases(100_000, backend="calc-flow-stream-1t")
+        if case["scenario"] == "interval_join" and case["batch_rows"] == 1_000_000
+    )
+    runner = EngineCase(case, tmp_path)
+    measure = engine_stream._measure_ready
+
+    async def checkpoint_before_right_watermark(sources, sink, streams, job):
+        pending = {**streams, "right": streams["right"][:-1]}
+        result = await measure(sources, sink, pending, job)
+        await asyncio.wait_for(
+            engine_stream._interval_observation(job, {"left": runner.events}), 30
+        )
+        await job.trigger_checkpoint_async()
+        await sources["right"].push(streams["right"][-1])
+        return result
+
+    monkeypatch.setattr(
+        engine_stream, "_measure_ready", checkpoint_before_right_watermark
+    )
+    try:
+        assert len(runner.events) == 5  # Two data/watermark pairs and EOF.
+        sample = runner.sample()
+        assert sample["correctness"]["passed"]
+        evidence = sample["stream_evidence"]
+        assert evidence["recovery"] == "verified"
+        assert (
+            evidence["resumed_last_completed_epoch"] > evidence["nonterminal_epochs"][0]
+        )
+        _assert_bounded_interval_state(evidence, case["batch_rows"])
     finally:
         runner.close()
 
