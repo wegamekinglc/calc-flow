@@ -18,11 +18,12 @@ use super::{
     regression_residual_pairs, statistic_transform,
 };
 
+mod fast_ops;
 mod parallel;
 #[cfg(test)]
 mod tests;
 
-pub(super) use parallel::build_records_async;
+pub(super) use parallel::{build_records_async, build_records_batch};
 
 pub(super) fn supports_payload(schema: &Schema) -> bool {
     // Only flat scalar columns have a bounded future row representation
@@ -192,6 +193,14 @@ pub(super) async fn ordered_record_async(
         return Ok(Some(reordered));
     }
     Ok(ordered_record(records, compiled, watermark))
+}
+
+pub(super) fn ordered_record_batch(
+    records: &[RecordBatch],
+    compiled: &CompiledCrossSectionSpec,
+) -> Option<RecordBatch> {
+    parallel::try_canonical_batch_parallel(records, compiled)
+        .or_else(|| ordered_record(records, compiled, None))
 }
 
 pub(super) fn ordered_record(
@@ -391,13 +400,7 @@ pub(super) fn build_record(
     node_id: &str,
 ) -> Result<RecordBatch> {
     let times = times(input, compiled).values();
-    let derived = if let [output] = compiled.outputs.as_slice()
-        && let CompiledEvaluation::Mean { min_samples } = output.evaluation
-    {
-        vec![mean_column(input, times, output.input_index, min_samples)]
-    } else {
-        grouped_columns(input, groups(times), compiled)
-    };
+    let derived = fast_ops::eval_slice_columns(input, times, 0..times.len(), compiled, &|| Ok(()))?;
     let columns = input.columns().iter().cloned().chain(derived).collect();
     RecordBatch::try_new(Arc::clone(output_schema), columns)
         .map_err(|error| operator_error(node_id, &error.to_string()))
@@ -489,10 +492,6 @@ fn float_column(input: &RecordBatch, index: usize) -> &Float64Array {
         .as_any()
         .downcast_ref()
         .expect("columnar cross-section operands are Float64")
-}
-
-fn mean_column(input: &RecordBatch, times: &[i64], index: usize, min_samples: u64) -> ArrayRef {
-    parallel::mean_column_fast(input, times, index, min_samples)
 }
 
 fn prepare_float_column(
