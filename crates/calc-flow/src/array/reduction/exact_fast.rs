@@ -41,10 +41,14 @@ impl FastExactAcc {
         }
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.chunks.fill(0);
         self.count = 0;
         self.nonfinite = 0;
+    }
+
+    pub(super) fn add_count(&mut self, delta: usize) {
+        self.count += delta;
     }
 
     #[inline]
@@ -64,7 +68,7 @@ impl FastExactAcc {
     }
 
     #[inline]
-    fn carry_propagate(&mut self) {
+    pub(super) fn carry_propagate(&mut self) {
         carry_propagate_chunks(&mut self.chunks);
     }
 
@@ -133,7 +137,7 @@ impl FastExactAcc {
         }
     }
 
-    fn merge(&mut self, other: &Self) {
+    pub(super) fn merge(&mut self, other: &Self) {
         for (dst, &src) in self.chunks.iter_mut().zip(&other.chunks) {
             *dst += src;
         }
@@ -397,7 +401,7 @@ fn reduce_axis1_checked(
 }
 
 #[inline]
-fn add_row_f64(accs: &mut [FastExactAcc], row: &[f64]) {
+pub(super) fn add_row_f64(accs: &mut [FastExactAcc], row: &[f64]) {
     if all_finite_f64(row) {
         for (acc, &value) in accs.iter_mut().zip(row) {
             acc.add_finite(value);
@@ -414,7 +418,7 @@ fn add_row_f64(accs: &mut [FastExactAcc], row: &[f64]) {
 }
 
 #[inline]
-fn add_row_f32(accs: &mut [FastExactAcc], row: &[f32]) {
+pub(super) fn add_row_f32(accs: &mut [FastExactAcc], row: &[f32]) {
     for (acc, &raw) in accs.iter_mut().zip(row) {
         let value = f64::from(raw);
         if value.is_finite() {

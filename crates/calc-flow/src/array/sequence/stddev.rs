@@ -214,6 +214,17 @@ impl RollingStdState {
         })
     }
 
+    pub(super) fn validate_dense_budget(
+        &self,
+        len: usize,
+        execution: &ArrayExecutionOptions,
+    ) -> Result<()> {
+        self.kernel.validate_positions(len)?;
+        let capacity = self.kernel.next_capacity(len, self.options.window());
+        let _ = self.output_budget(len, capacity, 0, execution)?;
+        Ok(())
+    }
+
     fn admit_candidate(&self, budget: &Budget<'_>) -> Result<()> {
         self.limits.validate(budget.candidate)?;
         budget.admit(Output::required_bytes(budget.len)?)
@@ -340,6 +351,11 @@ pub fn rolling_std(
     options: RollingStdOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
+    if let Some(fast) =
+        super::stddev_fast::try_rolling_std_dense_f64(input, options, execution, None)
+    {
+        return fast;
+    }
     rolling_std_checked(input, options, execution, &mut || Ok(()))
 }
 
@@ -349,6 +365,11 @@ pub(in crate::array) fn rolling_std_checked(
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
+    if let Some(fast) =
+        super::stddev_fast::try_rolling_std_dense_f64(input, options, execution, Some(check))
+    {
+        return fast;
+    }
     let state = RollingStdState::new(
         options,
         ArrayStateOptions::default().with_max_state_bytes(execution.max_allocation_bytes()),
@@ -373,4 +394,93 @@ pub(in crate::array) fn required_bytes(
             .ok_or_else(|| invalid("state.peak_bytes", "live byte count overflowed usize"))?
     };
     Ok((Output::required_bytes(len)?, scratch))
+}
+
+#[cfg(test)]
+pub(super) static FAST_ROLLING_STD_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::Float64Type;
+
+    use super::*;
+    use crate::array::FloatView;
+
+    #[test]
+    fn parallel_dense_rolling_std_matches_scalar_state_bit_exact() {
+        let len = 150_017_usize;
+        let mut values: Vec<f64> = (0..len)
+            .map(|i| f64::from(u32::try_from(i % 97).unwrap()) * 0.125 + 16.0)
+            .collect();
+        // Include a constant run, a cancellation plateau, and -0.0/0.0.
+        values[200..250].fill(42.0);
+        values[400..430].fill(1e9);
+        values[415] = 1e9 + 0.125;
+        values[600] = -0.0;
+        values[601] = 0.0;
+        let view = ArrayView::from_float(FloatView::from_f64(&values));
+        let exec = ArrayExecutionOptions::default();
+
+        let before = FAST_ROLLING_STD_HITS.load(Ordering::SeqCst);
+        for (window, min_periods, ddof) in
+            [(20_u64, 1_u64, 0_u8), (20, 10, 1), (64, 2, 1), (100, 50, 0)]
+        {
+            let opts = RollingStdOptions::new(window, min_periods, ddof).unwrap();
+            let actual = rolling_std(view, opts, &exec).unwrap();
+            let state = RollingStdState::new(
+                opts,
+                ArrayStateOptions::default().with_max_state_bytes(exec.max_allocation_bytes()),
+            )
+            .unwrap();
+            let expected = state
+                .prepare_checked(view, &exec, 0, &mut || Ok(()))
+                .unwrap()
+                .output;
+            let a = actual.as_arrow().as_primitive::<Float64Type>();
+            let b = expected.as_arrow().as_primitive::<Float64Type>();
+            assert_eq!(a.nulls(), b.nulls());
+            for i in 0..len {
+                if b.is_valid(i) {
+                    assert_eq!(
+                        a.value(i).to_bits(),
+                        b.value(i).to_bits(),
+                        "w={window} mp={min_periods} ddof={ddof} at {i}"
+                    );
+                }
+            }
+        }
+        assert!(
+            FAST_ROLLING_STD_HITS.load(Ordering::SeqCst) > before,
+            "expected fast rolling_std path to execute"
+        );
+
+        let small_opts = RollingStdOptions::new(8, 2, 1).unwrap();
+        let small = ArrayView::from_float(FloatView::from_f64(&values[..512]));
+        let checked = rolling_std_checked(small, small_opts, &exec, &mut || Ok(())).unwrap();
+        let serial = rolling_std(small, small_opts, &exec).unwrap();
+        assert_eq!(checked.as_arrow().as_ref(), serial.as_arrow().as_ref());
+
+        let mut with_nan = values[..140_000].to_vec();
+        with_nan[100_000] = f64::NAN;
+        let nan_view = ArrayView::from_float(FloatView::from_f64(&with_nan));
+        let nan_opts = RollingStdOptions::new(20, 2, 1).unwrap();
+        let nan_actual = rolling_std(nan_view, nan_opts, &exec).unwrap();
+        let nan_state = RollingStdState::new(
+            nan_opts,
+            ArrayStateOptions::default().with_max_state_bytes(exec.max_allocation_bytes()),
+        )
+        .unwrap();
+        let nan_expected = nan_state
+            .prepare_checked(nan_view, &exec, 0, &mut || Ok(()))
+            .unwrap()
+            .output;
+        assert_eq!(
+            nan_actual.as_arrow().as_ref(),
+            nan_expected.as_arrow().as_ref()
+        );
+    }
 }
