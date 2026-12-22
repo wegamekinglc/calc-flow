@@ -225,13 +225,9 @@ def _validated_fingerprint(
         "original_sha256": identity["workload_identity"][bench],
         "build_output": str(output.resolve()),
     }
-    if (
-        any(record.get(key) != value for key, value in expected.items())
-        or record.get("harness_git_sha") != _clean_revision(ROOT)
-        or record.get("measured_sha256") != sha256_file(ROOT / bench)
-        or record.get("support_files", {}) != _support_files(target)
-        or not _owned_build_path(record.get("build_source"), output, target)
-    ):
+    if any(
+        record.get(key) != value for key, value in expected.items()
+    ) or not _matches_harness_build(record, target, bench, output):
         raise ValueError("invalid common Rust harness attestation")
     declaration = _declaration(
         target, record["original_sha256"], record["measured_sha256"]
@@ -241,6 +237,15 @@ def _validated_fingerprint(
         raise ValueError("invalid common Rust harness attestation")
     return fingerprint_json(
         {bench: record["measured_sha256"], **record.get("support_files", {})}
+    )
+
+
+def _matches_harness_build(record: dict, target: str, bench: str, output: Path) -> bool:
+    return (
+        record.get("harness_git_sha") == _clean_revision(ROOT)
+        and record.get("measured_sha256") == sha256_file(ROOT / bench)
+        and record.get("support_files", {}) == _support_files(target)
+        and _owned_build_path(record.get("build_source"), output, target)
     )
 
 
