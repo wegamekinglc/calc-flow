@@ -162,7 +162,7 @@ class ReleaseRustBuildTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("scripts.benchmark_suite.rust.command", side_effect=run),
                 patch(
-                    "scripts.benchmark_suite.rust.common_join_harness",
+                    "scripts.benchmark_suite.rust.common_harness",
                     side_effect=lambda source, *_args: nullcontext(source),
                 ) as harness,
             ):

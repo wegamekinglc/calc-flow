@@ -11,6 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.benchmark_suite import dependency_migrations, rust_harness
 from scripts.benchmark_suite.__main__ import parse_args, run_shard
 from scripts.benchmark_suite.aggregate import (
     collect,
@@ -24,10 +25,23 @@ from scripts.benchmark_suite.catalog import (
     shard_cases,
     worker_thread_count,
 )
+from scripts.benchmark_suite.legacy import combine_blocks
+from scripts.benchmark_suite.migrations import declared_migrations, load_migrations
 from scripts.benchmark_suite.provenance import harness_sha256
 from scripts.benchmark_suite.report import build_report
+from scripts.benchmark_suite.rust import _stamp_fingerprints
 from scripts.benchmark_suite.validation import _validate_catalog_cases
+from scripts.test_benchmark_dependency_migrations import blocks
+from scripts.test_benchmark_rust import provenance_side
+from scripts.test_benchmark_rust_harness import (
+    SQL,
+    SQL_BENCH,
+    checkout,
+    digest,
+    registry,
+)
 from scripts.test_benchmark_suite import measured_case
+from scripts.toolkit import fingerprint_json
 
 BASE, HEAD, RUST = "a" * 40, "b" * 40, "c" * 40
 TAG = "calc-flow-python-v2026.10.13"
@@ -81,6 +95,41 @@ def rust_fragment():
         },
         "cases": [case],
         "errors": [],
+    }
+
+
+def paired_sql_fragment(root: Path) -> dict:
+    report = rust_fragment()
+    identities = {}
+    candidate = root / "candidate"
+    registry(candidate, b"old SQL", b"new SQL", target=SQL)
+    for side, sql in (("candidate", b"new SQL"), ("baseline", b"old SQL")):
+        source = root / side
+        sha = checkout(source, b"join", sql=sql)
+        workload = {SQL_BENCH.as_posix(): digest(sql)}
+        lock = digest((source / "Cargo.lock").read_bytes())
+        report["releases"][side].update(git_sha=sha, cargo_lock_sha256=lock)
+        identity = {
+            **provenance_side({SQL: fingerprint_json(workload)}),
+            "git_sha": sha,
+            "tracked_worktree_clean": True,
+            "machine_fingerprint": digest(b"runner"),
+            "dependency_identity": {"cargo_lock_sha256": lock},
+            "workload_identity": workload,
+        }
+        output = root / "build" / side
+        with rust_harness.common_harness(source, output, SQL):
+            identities[side] = rust_harness.with_measured_harness(identity, output)
+    applied = declared_migrations(identities, load_migrations(candidate))
+    cases = combine_blocks(
+        report["shard"], blocks(_stamp_fingerprints(identities, applied))
+    )
+    return {
+        **report,
+        "provenance": identities,
+        "dependency_migrations": [],
+        "cases": cases,
+        "expected_case_ids": [case["id"] for case in cases],
     }
 
 
@@ -227,6 +276,44 @@ class BenchmarkAggregateTests(unittest.TestCase):
         validate_fragment(report, BASE, HEAD, RUST)
         with self.assertRaisesRegex(ValueError, "not a clean release build"):
             validate_fragment(report, BASE, HEAD)
+
+    def test_equal_dependencies_still_bind_each_sql_harness_to_its_product(self):
+        with (
+            tempfile.TemporaryDirectory() as raw,
+            patch.object(rust_harness, "ROOT", Path(raw) / "candidate"),
+            patch.object(dependency_migrations, "ROOT", Path(raw) / "candidate"),
+        ):
+            report = paired_sql_fragment(Path(raw))
+            base, head = (
+                report["provenance"][side] for side in ("baseline", "candidate")
+            )
+            self.assertNotEqual(base["git_sha"], head["git_sha"])
+            self.assertEqual(
+                base["compiled_dependency_identity"],
+                head["compiled_dependency_identity"],
+            )
+            self.assertEqual(report["cases"][0]["status"], "ok")
+            validate_fragment(report, base["git_sha"], head["git_sha"])
+
+            stale = base["scoped_workload_fingerprints"][SQL]
+            for side, other in (("baseline", head), ("candidate", base)):
+                copied = copy.deepcopy(report)
+                copied["provenance"][side]["measured_harnesses"] = other[
+                    "measured_harnesses"
+                ]
+                expired = copy.deepcopy(report)
+                expired["provenance"][side]["measured_workload_fingerprints"][SQL] = (
+                    stale
+                )
+                if side == "candidate":
+                    # A row mismatch must not mask the stale proof.
+                    expired["cases"][0]["metadata"]["workload_fingerprint"] = stale
+                for problem, invalid in (("copied", copied), ("stale", expired)):
+                    with (
+                        self.subTest(side=side, problem=problem),
+                        self.assertRaisesRegex(ValueError, "harness attestation"),
+                    ):
+                        validate_fragment(invalid, base["git_sha"], head["git_sha"])
 
     def test_engines_fragments_stay_anchored_at_the_release_baseline(self):
         validate_fragment(fragment(), BASE, HEAD, RUST)

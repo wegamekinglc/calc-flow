@@ -129,6 +129,27 @@
     },
     {
       "target": "sql_datafusion_performance",
+      "baseline_sha256": "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f",
+      "candidate_sha256": "7d3e187bc05e12774d136b3786e642581bb27369e80bd4c0f8f21fe8f4c09dba",
+      "reason": "Both products run the same SQL harness. The projection aliases its input to keep price * 2 + 1 on matching DataFusion physical plans. The build captures the product lock before mirror cleanup. All seven workloads retain their fixtures, sample counts, timing boundaries and evidence checks.",
+      "reference": "DAL-663 / Complete benchmark suite 50909471129"
+    },
+    {
+      "target": "sql_datafusion_performance",
+      "baseline_sha256": "edeac3050279be916529bcddb23e039afba1be2afd3bfaf005cc1b973c86083b",
+      "candidate_sha256": "7d3e187bc05e12774d136b3786e642581bb27369e80bd4c0f8f21fe8f4c09dba",
+      "reason": "Includes the fixed 1T/4T profiles and auto_rows and auto_plan metadata already declared through PR #549. The new asof_join case checks AsOfJoinExec and validates every left row during warmup. It has its own case ID and no historical samples. This six-case DataFusion 55 baseline keeps its own harness. The candidate aliases the projection input to preserve the same DataFusion arithmetic and captures the build lock. Dependency checks remain independent.",
+      "reference": "DAL-607 / 07dc169e to 55017044 / DAL-663"
+    },
+    {
+      "target": "sql_datafusion_performance",
+      "baseline_sha256": "0e0a25159e20e4a1a28d5851fe15e8221c26c1e83140cc528e2bcfc7ec486579",
+      "candidate_sha256": "7d3e187bc05e12774d136b3786e642581bb27369e80bd4c0f8f21fe8f4c09dba",
+      "reason": "The new asof_join case checks AsOfJoinExec and validates every left row during warmup. It has its own case ID and no historical samples. The original six queries retain their fixtures and sampling boundaries. This six-case DataFusion 55 baseline keeps its own harness. The candidate aliases the projection input to preserve the same DataFusion arithmetic and captures the build lock. Dependency checks remain independent.",
+      "reference": "DAL-607 / calc-flow-python-v2026.12.1 to 55017044 / DAL-663"
+    },
+    {
+      "target": "sql_datafusion_performance",
       "baseline_sha256": "edeac3050279be916529bcddb23e039afba1be2afd3bfaf005cc1b973c86083b",
       "candidate_sha256": "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f",
       "reason": "Includes the fixed 1T/4T profiles and auto_rows and auto_plan metadata already declared through PR #549. The new asof_join case checks AsOfJoinExec and validates every left row during warmup. It has its own case ID and no historical samples.",

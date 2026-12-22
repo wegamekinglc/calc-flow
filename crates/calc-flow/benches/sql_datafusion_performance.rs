@@ -473,16 +473,18 @@ fn workloads() -> [Workload; 7] {
                 average(20)
             ),
         },
-        // The operator scenarios keep the paired engines on identical physical
-        // plans: `filter` uses a float predicate because the Calc Flow-only
-        // UInt64 modulo specialization would diverge the normalized plan hash.
+        // Keep both engines on the same DataFusion physical plan. A table
+        // alias keeps the affine projection off Calc Flow's bare-scan native
+        // path without changing the arithmetic. A float predicate likewise
+        // avoids the native UInt64 modulo specialization in the filter.
         Workload {
             name: "projection",
             window: 0,
             output_column: "value",
             identity: RowIdentity::Row,
             dimension: false,
-            sql: "SELECT event_time, sequence, symbol, price * 2 + 1 AS value FROM input"
+            sql: "SELECT event_time, sequence, symbol, prices.price * 2 + 1 AS value \
+                  FROM input AS prices"
                 .to_owned(),
         },
         Workload {
@@ -1944,8 +1946,9 @@ fn environment(args: &Args, cases: &[CaseEvidence]) -> BenchResult<Environment> 
     .is_empty();
     let machine_fingerprint =
         sha256(format!("{os}|{arch}|{cpu_model}|{available_parallelism}").as_bytes());
-    let workspace_root = workspace_root()?;
-    let cargo_lock = fs::read(workspace_root.join("Cargo.lock"))?;
+    // The suite removes its per-product build mirror before running the binary.
+    // Capture the lock from that exact build, independent of the runtime cwd.
+    let cargo_lock = include_bytes!("../../../Cargo.lock");
     let dependency_fingerprint = sha256(
         [
             cargo_lock.as_slice(),
@@ -2177,6 +2180,14 @@ async fn operator_workload_case_is_valid(
         )
         .into());
     }
+    for engine in [&case.calc_flow, &case.raw_datafusion] {
+        if engine.effective_partitions != args.partitions
+            || engine.partition_rows.len() != engine.effective_partitions
+            || engine.partition_rows.iter().sum::<usize>() != case.output_rows
+        {
+            return Err(format!("incomplete partition rows for {:?}", workload.name).into());
+        }
+    }
     if !operator_output_rows_are_expected(workload.name, case.output_rows, args) {
         return Err(format!(
             "operator workload {:?} recorded unexpected output rows {}",
@@ -2210,7 +2221,22 @@ async fn run_operator_workload_tests() -> BenchResult<()> {
     for workload in workloads().iter().filter(|workload| workload.window == 0) {
         operator_workload_case_is_valid(&args, workload, &batch).await?;
     }
-    Ok(())
+
+    // Exercise all four partitions at the scheduled projection boundary.
+    let args = Args {
+        profile: Profile::MatchedAdaptive,
+        partitions: 4,
+        rows: 4 * MIN_ROWS_PER_PARTITION,
+        batch_size: DEFAULT_BATCH_SIZE,
+        ..args
+    };
+    let records = input_batches(args.rows, args.entities, args.batch_size)?;
+    let batch = benchmark_batch(records, args.entities)?;
+    let projection = workloads()
+        .into_iter()
+        .find(|workload| workload.name == "projection")
+        .ok_or("missing projection workload")?;
+    operator_workload_case_is_valid(&args, &projection, &batch).await
 }
 
 #[cfg(test)]
