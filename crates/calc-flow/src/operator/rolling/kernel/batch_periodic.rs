@@ -9,13 +9,17 @@ use std::{cmp::Ordering, ops::Range, sync::Arc};
 
 use ahash::RandomState;
 use datafusion::arrow::{
-    array::{Array, ArrayRef, BooleanBufferBuilder, Float64Array, StringArray, UInt64Array},
+    array::{
+        Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, StringArray, UInt64Array,
+    },
     buffer::NullBuffer,
     datatypes::{ArrowNativeType, SchemaRef},
     record_batch::RecordBatch,
 };
 use hashbrown::HashSet;
 
+mod extra_chunk;
+mod indicator_ops;
 mod stateful_ops;
 mod window_ops;
 
@@ -63,6 +67,8 @@ enum BatchOp {
     },
     Window(window_ops::WindowOp),
     Stateful(stateful_ops::StatefulOp),
+    ExtraChunk(extra_chunk::ExtraChunkOp),
+    Indicator(indicator_ops::IndicatorOp),
 }
 
 impl BatchOp {
@@ -73,7 +79,7 @@ impl BatchOp {
             | Self::DualMeanDiff { min_periods, .. }
             | Self::Ewma { min_periods, .. }
             | Self::EwmaDiff { min_periods, .. } => min_periods,
-            Self::Window(_) | Self::Stateful(_) => 1,
+            _ => 1,
         }
     }
 
@@ -89,7 +95,7 @@ impl BatchOp {
                     right_w
                 }
             }
-            Self::Ewma { .. } | Self::EwmaDiff { .. } | Self::Window(_) | Self::Stateful(_) => 0,
+            _ => 0,
         }
     }
 
@@ -102,9 +108,28 @@ impl BatchOp {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum InputValidation {
+    Float {
+        max_abs: Option<f64>,
+        exact: bool,
+    },
+    FloatOrInt,
+    Int64 {
+        max_abs: u64,
+    },
+    PairFloat {
+        right_index: usize,
+    },
+    AtrTriple {
+        low_index: usize,
+        close_index: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
 struct PeriodicOpPlan {
     input_index: usize,
-    extra_input: Option<usize>,
+    validation: InputValidation,
     op: BatchOp,
 }
 
@@ -112,7 +137,10 @@ impl PeriodicOpPlan {
     const fn single(input_index: usize, op: BatchOp) -> Self {
         Self {
             input_index,
-            extra_input: None,
+            validation: InputValidation::Float {
+                max_abs: None,
+                exact: false,
+            },
             op,
         }
     }
@@ -304,6 +332,127 @@ fn match_rank_scan(
     })
 }
 
+fn match_signed_sum(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Int64 {
+        return None;
+    }
+    let TypedGroupPlan::Signed {
+        input_index,
+        frame: TypedFrame::Rows(window),
+        dispersion: false,
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let min_periods = usize::try_from(output.min_periods).ok()?;
+    if !(1..=MAX_WINDOW).contains(&window) || !(1..=window).contains(&min_periods) {
+        return None;
+    }
+    let max_abs = u64::try_from(i64::MAX).expect("i64::MAX fits u64")
+        / u64::try_from(window.saturating_add(2)).unwrap_or(u64::MAX);
+    Some(PeriodicOpPlan {
+        input_index,
+        validation: InputValidation::Int64 { max_abs },
+        op: BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::SignedSum {
+            window,
+            min_periods,
+        }),
+    })
+}
+
+fn count_group_input(group: &TypedGroupPlan) -> Option<(usize, usize)> {
+    match *group {
+        TypedGroupPlan::Count {
+            input_index,
+            frame: TypedFrame::Rows(window),
+        }
+        | TypedGroupPlan::Numeric {
+            input_index,
+            frame: TypedFrame::Rows(window),
+            ..
+        }
+        | TypedGroupPlan::Signed {
+            input_index,
+            frame: TypedFrame::Rows(window),
+            ..
+        }
+        | TypedGroupPlan::Unsigned {
+            input_index,
+            frame: TypedFrame::Rows(window),
+            ..
+        } => Some((input_index, window)),
+        _ => None,
+    }
+}
+
+fn match_count_stat(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Count {
+        return None;
+    }
+    let (input_index, window) = count_group_input(&plan.groups[output.group])?;
+    let min_periods = usize::try_from(output.min_periods).ok()?;
+    let valid = (1..=MAX_WINDOW).contains(&window) && (1..=window).contains(&min_periods);
+    valid.then_some(PeriodicOpPlan {
+        input_index,
+        validation: InputValidation::FloatOrInt,
+        op: BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::Count {
+            window,
+            min_periods,
+        }),
+    })
+}
+
+fn match_decay_scan(
+    storage: OutputStorage,
+    window: usize,
+    min_periods: usize,
+    input_index: usize,
+) -> Option<PeriodicOpPlan> {
+    if storage != OutputStorage::Float64 || !(1..=MAX_WINDOW).contains(&window) {
+        return None;
+    }
+    let max_terms = window.saturating_mul(window.saturating_add(3)) / 2;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "conservative upper bound for exact binary64 decay summation"
+    )]
+    let limit = (MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms as f64;
+    Some(PeriodicOpPlan {
+        input_index,
+        validation: InputValidation::Float {
+            max_abs: Some(limit),
+            exact: true,
+        },
+        op: BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::Decay {
+            window,
+            min_periods,
+        }),
+    })
+}
+
+fn match_unique_scan(
+    storage: OutputStorage,
+    window: usize,
+    min_periods: usize,
+    input_index: usize,
+) -> Option<PeriodicOpPlan> {
+    let valid =
+        storage == OutputStorage::Count && (1..=window_ops::MAX_RANK_WINDOW).contains(&window);
+    valid.then_some(PeriodicOpPlan::single(
+        input_index,
+        BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::UniqueCount {
+            window,
+            min_periods,
+        }),
+    ))
+}
+
 fn scan_window_op(
     kind: ScanKind,
     storage: OutputStorage,
@@ -335,8 +484,99 @@ fn match_scan_output(
     if group_kind != kind || !(1..=window).contains(&min_periods) {
         return None;
     }
+    if kind == ScanKind::Decay {
+        return match_decay_scan(output.storage, window, min_periods, input_index);
+    }
+    if kind == ScanKind::UniqueCount {
+        return match_unique_scan(output.storage, window, min_periods, input_index);
+    }
     let op = scan_window_op(kind, output.storage, window, min_periods)?;
     Some(PeriodicOpPlan::single(input_index, BatchOp::Window(op)))
+}
+
+fn match_lag_or_delta(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+    is_delta: bool,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 {
+        return None;
+    }
+    let TypedGroupPlan::Lag {
+        input_index,
+        periods,
+        storage: OutputStorage::Float64,
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    if !(1..=MAX_WINDOW).contains(&periods) {
+        return None;
+    }
+    let op = if is_delta {
+        extra_chunk::ExtraChunkOp::Delta { periods }
+    } else {
+        extra_chunk::ExtraChunkOp::Lag { periods }
+    };
+    Some(PeriodicOpPlan::single(input_index, BatchOp::ExtraChunk(op)))
+}
+
+fn match_rsi_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 {
+        return None;
+    }
+    let TypedGroupPlan::Rsi {
+        input_index,
+        period,
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let period = usize::try_from(period).ok()?;
+    (1..=MAX_WINDOW)
+        .contains(&period)
+        .then_some(PeriodicOpPlan {
+            input_index,
+            validation: InputValidation::Float {
+                max_abs: Some(indicator_ops::INDICATOR_MAX_ABS),
+                exact: false,
+            },
+            op: BatchOp::Indicator(indicator_ops::IndicatorOp::Rsi { period }),
+        })
+}
+
+fn match_atr_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 {
+        return None;
+    }
+    let TypedGroupPlan::Atr {
+        inputs: [high_index, low_index, close_index],
+        period,
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let period = usize::try_from(period).ok()?;
+    (1..=MAX_WINDOW)
+        .contains(&period)
+        .then_some(PeriodicOpPlan {
+            input_index: high_index,
+            validation: InputValidation::AtrTriple {
+                low_index,
+                close_index,
+            },
+            op: BatchOp::Indicator(indicator_ops::IndicatorOp::Atr {
+                low_index,
+                close_index,
+                period,
+            }),
+        })
 }
 
 fn match_pair_output(
@@ -359,7 +599,7 @@ fn match_pair_output(
     let valid = (2..=MAX_WINDOW).contains(&window) && (1..=window).contains(&min_periods);
     valid.then_some(PeriodicOpPlan {
         input_index: left_index,
-        extra_input: Some(right_index),
+        validation: InputValidation::PairFloat { right_index },
         op: BatchOp::Stateful(stateful_ops::StatefulOp::Pair {
             right_index,
             window,
@@ -400,24 +640,58 @@ fn match_ewma_or_diff(
     }
 }
 
+fn match_sum_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    if output.storage == OutputStorage::Int64 {
+        match_signed_sum(plan, output)
+    } else {
+        match_numeric_stat(plan, output, Statistic::Sum)
+    }
+}
+
+fn match_stat_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+    stat: Statistic,
+) -> Option<PeriodicOpPlan> {
+    match stat {
+        Statistic::Sum => match_sum_output(plan, output),
+        Statistic::Mean | Statistic::Variance | Statistic::Stddev => {
+            match_numeric_stat(plan, output, stat)
+        }
+        Statistic::Min | Statistic::Max => match_extrema_stat(plan, output),
+        Statistic::Count => match_count_stat(plan, output),
+    }
+}
+
+fn match_aux_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    match output.kind {
+        TypedOutputKind::Lag => match_lag_or_delta(plan, output, false),
+        TypedOutputKind::Delta => match_lag_or_delta(plan, output, true),
+        TypedOutputKind::Rsi => match_rsi_output(plan, output),
+        TypedOutputKind::Atr => match_atr_output(plan, output),
+        TypedOutputKind::Ewma | TypedOutputKind::Difference { .. } => {
+            match_ewma_or_diff(plan, output)
+        }
+        _ => None,
+    }
+}
+
 fn match_output_kind(
     plan: &RollingKernelPlan,
     output: &super::TypedOutputPlan,
 ) -> Option<PeriodicOpPlan> {
     match output.kind {
-        TypedOutputKind::Statistic(
-            stat @ (Statistic::Mean | Statistic::Sum | Statistic::Variance | Statistic::Stddev),
-        ) => match_numeric_stat(plan, output, stat),
-        TypedOutputKind::Statistic(Statistic::Min | Statistic::Max) => {
-            match_extrema_stat(plan, output)
-        }
+        TypedOutputKind::Statistic(stat) => match_stat_output(plan, output, stat),
         TypedOutputKind::Scan(kind) => match_scan_output(plan, output, kind),
         TypedOutputKind::Correlation => match_pair_output(plan, output, true),
         TypedOutputKind::Covariance => match_pair_output(plan, output, false),
-        TypedOutputKind::Ewma | TypedOutputKind::Difference { .. } => {
-            match_ewma_or_diff(plan, output)
-        }
-        _ => None,
+        _ => match_aux_output(plan, output),
     }
 }
 
@@ -430,7 +704,7 @@ fn match_periodic_op(plan: &RollingKernelPlan) -> Option<PeriodicOpPlan> {
     if !eligible
         || !matches!(
             output.storage,
-            OutputStorage::Float64 | OutputStorage::Count
+            OutputStorage::Float64 | OutputStorage::Count | OutputStorage::Int64
         )
     {
         return None;
@@ -572,7 +846,7 @@ fn pattern_matches_all(keys: &StringArray, pattern: &KeyPattern<'_>, width: usiz
     rem == 0 || pattern.matches(keys, full * width, rem)
 }
 
-fn validate_values(values: &Float64Array, exact_max_abs: Option<f64>) -> bool {
+fn validate_values(values: &Float64Array, max_abs: Option<f64>, exact: bool) -> bool {
     if values.null_count() != 0 {
         return false;
     }
@@ -580,9 +854,10 @@ fn validate_values(values: &Float64Array, exact_max_abs: Option<f64>) -> bool {
     if !slice.iter().all(|v| v.is_finite()) {
         return false;
     }
-    match exact_max_abs {
-        Some(limit) => slice.iter().all(|&v| is_exact_value(v, limit)),
-        None => true,
+    match (max_abs, exact) {
+        (Some(limit), true) => slice.iter().all(|&v| is_exact_value(v, limit)),
+        (Some(limit), false) => slice.iter().all(|&v| v.abs() <= limit),
+        (None, _) => true,
     }
 }
 
@@ -595,12 +870,80 @@ struct ValidationSpec<'a> {
     exact_max_abs: Option<f64>,
 }
 
-fn validate_column(batch: &RecordBatch, col_index: usize, exact_max_abs: Option<f64>) -> bool {
+fn validate_float_col(
+    batch: &RecordBatch,
+    col_index: usize,
+    max_abs: Option<f64>,
+    exact: bool,
+) -> bool {
     batch
         .column(col_index)
         .as_any()
         .downcast_ref::<Float64Array>()
-        .is_some_and(|values| validate_values(values, exact_max_abs))
+        .is_some_and(|values| validate_values(values, max_abs, exact))
+}
+
+fn validate_i64_col(batch: &RecordBatch, col_index: usize, max_abs: u64) -> bool {
+    batch
+        .column(col_index)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .is_some_and(|values| {
+            values.null_count() == 0 && values.values().iter().all(|&v| v.unsigned_abs() <= max_abs)
+        })
+}
+
+fn validate_atr_cols(batch: &RecordBatch, high: usize, low: usize, close: usize) -> bool {
+    let limit = Some(indicator_ops::INDICATOR_MAX_ABS);
+    if !validate_float_col(batch, high, limit, false)
+        || !validate_float_col(batch, low, limit, false)
+        || !validate_float_col(batch, close, limit, false)
+    {
+        return false;
+    }
+    let h = batch_values(batch, high);
+    let l = batch_values(batch, low);
+    h.iter().zip(l).all(|(&hv, &lv)| hv >= lv)
+}
+
+fn validate_float_input(
+    batch: &RecordBatch,
+    col_index: usize,
+    max_abs: Option<f64>,
+    exact: bool,
+    override_exact: Option<f64>,
+) -> bool {
+    let (limit, is_exact) = if override_exact.is_some() {
+        (override_exact, true)
+    } else {
+        (max_abs, exact)
+    };
+    validate_float_col(batch, col_index, limit, is_exact)
+}
+
+fn validate_pair_float(batch: &RecordBatch, left: usize, right: usize) -> bool {
+    validate_float_col(batch, left, None, false) && validate_float_col(batch, right, None, false)
+}
+
+fn validate_float_or_int(batch: &RecordBatch, col_index: usize) -> bool {
+    validate_float_col(batch, col_index, None, false)
+        || validate_i64_col(batch, col_index, u64::MAX)
+}
+
+fn validate_inputs(batch: &RecordBatch, spec: &ValidationSpec<'_>) -> bool {
+    let idx = spec.op_plan.input_index;
+    match spec.op_plan.validation {
+        InputValidation::Float { max_abs, exact } => {
+            validate_float_input(batch, idx, max_abs, exact, spec.exact_max_abs)
+        }
+        InputValidation::FloatOrInt => validate_float_or_int(batch, idx),
+        InputValidation::Int64 { max_abs } => validate_i64_col(batch, idx, max_abs),
+        InputValidation::PairFloat { right_index } => validate_pair_float(batch, idx, right_index),
+        InputValidation::AtrTriple {
+            low_index,
+            close_index,
+        } => validate_atr_cols(batch, idx, low_index, close_index),
+    }
 }
 
 fn validate_one_batch(batch: &RecordBatch, spec: &ValidationSpec<'_>, is_last: bool) -> bool {
@@ -611,13 +954,7 @@ fn validate_one_batch(batch: &RecordBatch, spec: &ValidationSpec<'_>, is_last: b
     let Some(direct) = DirectOrderColumns::new(spec.plan, batch) else {
         return false;
     };
-    let primary_ok = validate_column(batch, spec.op_plan.input_index, spec.exact_max_abs);
-    let extra_ok = spec
-        .op_plan
-        .extra_input
-        .is_none_or(|idx| validate_column(batch, idx, None));
-    primary_ok
-        && extra_ok
+    validate_inputs(batch, spec)
         && pattern_matches_all(direct.entities, spec.pattern, spec.width)
         && batch_order_strict(&direct, spec.pattern, spec.width)
 }
@@ -766,6 +1103,23 @@ fn append_u64_column(
     })
 }
 
+fn append_i64_column(
+    batch: &RecordBatch,
+    values: Vec<i64>,
+    nulls: Option<NullBuffer>,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(Int64Array::new(values.into(), nulls)) as ArrayRef);
+    RecordBatch::try_new(Arc::clone(output_schema), columns).map_err(|error| {
+        super::operator_error(
+            node_id,
+            &format!("periodic batch rolling output record is invalid: {error}"),
+        )
+    })
+}
+
 struct MeanWindowState {
     width: usize,
     op: BatchOp,
@@ -861,10 +1215,7 @@ impl MeanWindowState {
                     &mut self.sums_b,
                 );
             }
-            BatchOp::Ewma { .. }
-            | BatchOp::EwmaDiff { .. }
-            | BatchOp::Window(_)
-            | BatchOp::Stateful(_) => {}
+            _ => {}
         }
     }
 
@@ -888,7 +1239,9 @@ impl MeanWindowState {
             BatchOp::Ewma { .. }
             | BatchOp::EwmaDiff { .. }
             | BatchOp::Window(_)
-            | BatchOp::Stateful(_) => {}
+            | BatchOp::Stateful(_)
+            | BatchOp::ExtraChunk(_)
+            | BatchOp::Indicator(_) => {}
         }
         if rem > 0 {
             self.eval_partial(values, full_ticks, rem, &mut out);
@@ -1129,7 +1482,9 @@ impl MeanWindowState {
             BatchOp::Ewma { .. }
             | BatchOp::EwmaDiff { .. }
             | BatchOp::Window(_)
-            | BatchOp::Stateful(_) => {}
+            | BatchOp::Stateful(_)
+            | BatchOp::ExtraChunk(_)
+            | BatchOp::Indicator(_) => {}
         }
     }
 
@@ -1332,7 +1687,9 @@ impl EwmaLaneState {
             | BatchOp::SingleSum { .. }
             | BatchOp::DualMeanDiff { .. }
             | BatchOp::Window(_)
-            | BatchOp::Stateful(_) => {}
+            | BatchOp::Stateful(_)
+            | BatchOp::ExtraChunk(_)
+            | BatchOp::Indicator(_) => {}
         }
         if partial > 0 {
             self.eval_partial_ewma(values, width, full_ticks, partial, &mut out);
@@ -1557,11 +1914,7 @@ impl EwmaLaneState {
                     out.push(ln - rn);
                 }
             }
-            BatchOp::SingleMean { .. }
-            | BatchOp::SingleSum { .. }
-            | BatchOp::DualMeanDiff { .. }
-            | BatchOp::Window(_)
-            | BatchOp::Stateful(_) => {}
+            _ => {}
         }
     }
 }
@@ -1808,6 +2161,22 @@ fn validated_periodic_plan(
     validate_all_batches(batches, &spec, val_lanes)
 }
 
+fn execute_core_periodic_op(
+    batches: &[RecordBatch],
+    width: usize,
+    op_plan: PeriodicOpPlan,
+    output_schema: &SchemaRef,
+    node_id: &str,
+    workers: usize,
+) -> Result<Vec<RecordBatch>> {
+    match op_plan.op {
+        BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {
+            execute_ewma_parallel(batches, width, op_plan, output_schema, node_id, workers)
+        }
+        _ => execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers),
+    }
+}
+
 fn execute_periodic_op(
     batches: &[RecordBatch],
     width: usize,
@@ -1817,12 +2186,6 @@ fn execute_periodic_op(
     workers: usize,
 ) -> Result<Vec<RecordBatch>> {
     match op_plan.op {
-        BatchOp::SingleMean { .. } | BatchOp::SingleSum { .. } | BatchOp::DualMeanDiff { .. } => {
-            execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers)
-        }
-        BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {
-            execute_ewma_parallel(batches, width, op_plan, output_schema, node_id, workers)
-        }
         BatchOp::Window(op) => window_ops::execute_window_parallel(
             window_ops::WindowRunCtx {
                 batches,
@@ -1845,6 +2208,29 @@ fn execute_periodic_op(
             },
             workers,
         ),
+        BatchOp::ExtraChunk(op) => extra_chunk::execute_extra_chunk_parallel(
+            extra_chunk::ExtraChunkCtx {
+                batches,
+                input_index: op_plan.input_index,
+                width,
+                op,
+                output_schema,
+                node_id,
+            },
+            workers,
+        ),
+        BatchOp::Indicator(op) => indicator_ops::execute_indicator_parallel(
+            indicator_ops::IndicatorRunCtx {
+                batches,
+                input_index: op_plan.input_index,
+                width,
+                op,
+                output_schema,
+                node_id,
+            },
+            workers,
+        ),
+        _ => execute_core_periodic_op(batches, width, op_plan, output_schema, node_id, workers),
     }
 }
 
