@@ -116,31 +116,188 @@ impl<'a> Cycle<'a> {
         builder: &mut DerivedBuilder,
         observer: Option<&RollingMetricsRecorder>,
     ) -> Result<bool> {
+        let lanes = super::batch_periodic::stream_rolling_lanes(self.values.len(), self.width);
         let result = match (kind, builder) {
             (ScanKind::Rank, DerivedBuilder::Count(builder)) => {
-                let start = builder.values_slice().len();
-                builder.append_value_n(0, self.values.len());
-                let out = &mut builder.values_slice_mut()[start..];
-                self.fill(states, observer, |row, rank, _| out[row] = u64::from(rank))
+                self.write_rank(states, builder, observer, lanes)
             }
             (ScanKind::Quantile, DerivedBuilder::Float(builder, OutputStorage::Float64)) => {
-                let start = builder.values_slice().len();
-                // Only the first tick of a cold entity can have no denominator.
-                for entity in states.iter() {
-                    builder
-                        .append_option((typed_valid_count(&entity.groups[0]) != 0).then_some(0.0));
-                }
-                builder.append_value_n(0.0, self.values.len() - self.width);
-                let out = &mut builder.values_slice_mut()[start..];
-                self.fill(states, observer, |row, rank, count| {
-                    if count > 1 {
-                        out[row] = f64::from(rank) / f64::from(count - 1);
-                    }
-                })
+                self.write_quantile(states, builder, observer, lanes)
             }
             _ => return Ok(false),
         };
         result.map(|()| true)
+    }
+
+    fn write_rank(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        builder: &mut super::UInt64Builder,
+        observer: Option<&RollingMetricsRecorder>,
+        lanes: usize,
+    ) -> Result<()> {
+        let start = builder.values_slice().len();
+        builder.append_value_n(0, self.values.len());
+        let out = &mut builder.values_slice_mut()[start..];
+        if lanes > 1 {
+            self.fill_rank_parallel(states, out, observer, lanes)
+        } else {
+            self.fill(states, observer, |row, rank, _| out[row] = u64::from(rank))
+        }
+    }
+
+    fn write_quantile(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        builder: &mut super::Float64Builder,
+        observer: Option<&RollingMetricsRecorder>,
+        lanes: usize,
+    ) -> Result<()> {
+        let start = builder.values_slice().len();
+        // Only the first tick of a cold entity can have no denominator.
+        for entity in states.iter() {
+            builder.append_option((typed_valid_count(&entity.groups[0]) != 0).then_some(0.0));
+        }
+        builder.append_value_n(0.0, self.values.len() - self.width);
+        let out = &mut builder.values_slice_mut()[start..];
+        if lanes > 1 {
+            self.fill_quantile_parallel(states, out, observer, lanes)
+        } else {
+            self.fill(states, observer, |row, rank, count| {
+                if count > 1 {
+                    out[row] = f64::from(rank) / f64::from(count - 1);
+                }
+            })
+        }
+    }
+
+    fn fill_rank_parallel(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        out: &mut [u64],
+        observer: Option<&RollingMetricsRecorder>,
+        lanes: usize,
+    ) -> Result<()> {
+        let ticks = usize::try_from(self.ticks).expect("ticks fits usize");
+        let chunk = self.width.div_ceil(lanes);
+        let (first_states, rest_states) = states.split_at_mut(chunk.min(states.len()));
+        let parts = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(lanes.saturating_sub(1));
+            for (idx, lane_states) in rest_states.chunks_mut(chunk).enumerate() {
+                let id_start = (idx + 1) * chunk;
+                handles.push(scope.spawn(move || self.run_rank_lane(id_start, lane_states, ticks)));
+            }
+            let first = self.run_rank_lane(0, first_states, ticks)?;
+            let mut all = Vec::with_capacity(handles.len() + 1);
+            all.push(first);
+            for handle in handles {
+                all.push(handle.join().expect("rank lane worker panicked")?);
+            }
+            Result::Ok(all)
+        })?;
+        let copied = scatter_lanes(self.width, ticks, parts, out);
+        self.record_metrics(observer, copied);
+        Ok(())
+    }
+
+    fn run_rank_lane(
+        &self,
+        id_start: usize,
+        lane_states: &mut [Arc<TypedEntityState>],
+        ticks: usize,
+    ) -> Result<LanePart<u64>> {
+        let lane_w = lane_states.len();
+        let mut buf = vec![0_u64; ticks * lane_w];
+        let mut copied = 0;
+        for (local, entity) in lane_states.iter_mut().enumerate() {
+            copied += usize::from(Arc::strong_count(entity) > 1);
+            let entity = Arc::make_mut(entity);
+            entity.transition_count += self.ticks;
+            let TypedWindowState::Scan(state) = &mut entity.groups[0] else {
+                return Err(internal_error("typed rolling rank state mismatch"));
+            };
+            let mut tick = 0;
+            self.column(id_start + local, state, &mut |_, rank, _| {
+                buf[tick * lane_w + local] = u64::from(rank);
+                tick += 1;
+            });
+        }
+        Ok(LanePart {
+            id_start,
+            lane_w,
+            copied,
+            buf,
+        })
+    }
+
+    fn fill_quantile_parallel(
+        &self,
+        states: &mut [Arc<TypedEntityState>],
+        out: &mut [f64],
+        observer: Option<&RollingMetricsRecorder>,
+        lanes: usize,
+    ) -> Result<()> {
+        let ticks = usize::try_from(self.ticks).expect("ticks fits usize");
+        let chunk = self.width.div_ceil(lanes);
+        let (first_states, rest_states) = states.split_at_mut(chunk.min(states.len()));
+        let parts = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(lanes.saturating_sub(1));
+            for (idx, lane_states) in rest_states.chunks_mut(chunk).enumerate() {
+                let id_start = (idx + 1) * chunk;
+                handles.push(
+                    scope.spawn(move || self.run_quantile_lane(id_start, lane_states, ticks)),
+                );
+            }
+            let first = self.run_quantile_lane(0, first_states, ticks)?;
+            let mut all = Vec::with_capacity(handles.len() + 1);
+            all.push(first);
+            for handle in handles {
+                all.push(handle.join().expect("quantile lane worker panicked")?);
+            }
+            Result::Ok(all)
+        })?;
+        let copied = scatter_lanes(self.width, ticks, parts, out);
+        self.record_metrics(observer, copied);
+        Ok(())
+    }
+
+    fn run_quantile_lane(
+        &self,
+        id_start: usize,
+        lane_states: &mut [Arc<TypedEntityState>],
+        ticks: usize,
+    ) -> Result<LanePart<f64>> {
+        let lane_w = lane_states.len();
+        let mut buf = vec![0.0_f64; ticks * lane_w];
+        let mut copied = 0;
+        for (local, entity) in lane_states.iter_mut().enumerate() {
+            copied += usize::from(Arc::strong_count(entity) > 1);
+            let entity = Arc::make_mut(entity);
+            entity.transition_count += self.ticks;
+            let TypedWindowState::Scan(state) = &mut entity.groups[0] else {
+                return Err(internal_error("typed rolling rank state mismatch"));
+            };
+            let mut tick = 0;
+            self.column(id_start + local, state, &mut |_, rank, count| {
+                if count > 1 {
+                    buf[tick * lane_w + local] = f64::from(rank) / f64::from(count - 1);
+                }
+                tick += 1;
+            });
+        }
+        Ok(LanePart {
+            id_start,
+            lane_w,
+            copied,
+            buf,
+        })
+    }
+
+    fn record_metrics(&self, observer: Option<&RollingMetricsRecorder>, copied: usize) {
+        if let Some(recorder) = observer {
+            recorder.add(RollingWork::CopiedEntities, copied);
+            recorder.add(RollingWork::NumericRows, self.values.len());
+        }
     }
 
     fn fill(
@@ -159,10 +316,7 @@ impl<'a> Cycle<'a> {
             };
             self.column(id, state, &mut put);
         }
-        if let Some(recorder) = observer {
-            recorder.add(RollingWork::CopiedEntities, copied);
-            recorder.add(RollingWork::NumericRows, self.values.len());
-        }
+        self.record_metrics(observer, copied);
         Ok(())
     }
 
@@ -210,6 +364,31 @@ fn sample_value(sample: &TypedScanSample) -> f64 {
         unreachable!("rank window was checked before the first write");
     };
     value
+}
+
+struct LanePart<T> {
+    id_start: usize,
+    lane_w: usize,
+    copied: usize,
+    buf: Vec<T>,
+}
+
+fn scatter_lanes<T: Copy>(
+    width: usize,
+    ticks: usize,
+    parts: Vec<LanePart<T>>,
+    out: &mut [T],
+) -> usize {
+    let mut copied = 0;
+    for part in parts {
+        copied += part.copied;
+        for tick in 0..ticks {
+            let dst = tick * width + part.id_start;
+            let src = tick * part.lane_w;
+            out[dst..dst + part.lane_w].copy_from_slice(&part.buf[src..src + part.lane_w]);
+        }
+    }
+    copied
 }
 
 // Strict lower bounds tie equal values, including positive and negative zero.

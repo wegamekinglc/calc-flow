@@ -179,7 +179,7 @@ async fn batch_rolling_periodic_avoids_concat_and_matches_scalar_oracle() {
         // that exercises the general typed kernel.
         let mut ref_op = build_rolling_op(output_spec, layout_ver);
         ref_op
-            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
             .unwrap();
         let expected_batch = ref_op
             .process(
@@ -273,7 +273,7 @@ async fn batch_rolling_periodic_covers_ewma_diff_small_chunks_and_fallbacks() {
 
         let mut ref_op = build_rolling_op(spec, layout_ver);
         ref_op
-            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
             .unwrap();
         let expected = ref_op
             .process(
@@ -671,7 +671,7 @@ async fn batch_rolling_periodic_covers_sum_extrema_rank_dispersion_and_pair_bit_
 
         let mut ref_op = build_pair_rolling_op(spec, layout_ver);
         ref_op
-            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
             .unwrap();
         let expected = ref_op
             .process(
@@ -800,7 +800,7 @@ async fn batch_rolling_periodic_covers_serial_dispersion_pair_window_and_cum_pat
 
         let mut ref_op = build_pair_rolling_op(spec, layout_ver);
         ref_op
-            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
             .unwrap();
         let expected = ref_op
             .process(
@@ -1114,7 +1114,7 @@ async fn batch_rolling_periodic_covers_decay_lag_delta_count_signed_unique_rsi_a
 
         let mut ref_op = build_phase5_op(spec, layout_ver);
         ref_op
-            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
             .unwrap();
         let expected = ref_op
             .process(
@@ -1128,6 +1128,390 @@ async fn batch_rolling_periodic_covers_decay_lag_delta_count_signed_unique_rsi_a
         let exp_payload = expected.table_payload().unwrap();
         let exp_rec = concat_batches(exp_payload.schema(), exp_payload.batches()).unwrap();
         assert_col_equal(label, kind, &combined, &exp_rec);
+    }
+}
+
+fn build_multi_phase5_op(
+    outputs: Vec<RollingOutputSpec>,
+    state_layout_version: u32,
+) -> RollingOperator {
+    let spec = RollingSpec {
+        configuration_version: ROLLING_CONFIGURATION_VERSION,
+        state_layout_version,
+        partition_by: vec!["symbol".into()],
+        event_time: "event_time".into(),
+        sequence_by: vec!["sequence".into()],
+        outputs,
+        allowed_lateness_micros: 0,
+        late_policy: LatePolicySpec::Error {
+            scope: LateErrorScope::Envelope,
+        },
+        value_policy: RollingValuePolicy::StatefulNumericV1,
+    };
+    RollingOperator::new("roll", phase5_schema(), spec).unwrap()
+}
+
+fn assert_multi_cols_equal(
+    label: &str,
+    cols: &[(&str, ColKind)],
+    actual: &RecordBatch,
+    expected: &RecordBatch,
+) {
+    for &(name, kind) in cols {
+        match kind {
+            ColKind::F64 => assert_eq!(
+                float_bits(actual, name),
+                float_bits(expected, name),
+                "{label}.{name}: float mismatch"
+            ),
+            ColKind::U64 => assert_eq!(
+                uint_bits(actual, name),
+                uint_bits(expected, name),
+                "{label}.{name}: u64 mismatch"
+            ),
+            ColKind::I64 => assert_eq!(
+                int_bits(actual, name),
+                int_bits(expected, name),
+                "{label}.{name}: i64 mismatch"
+            ),
+        }
+    }
+}
+
+type MultiPhase5Case = (
+    &'static str,
+    Vec<RollingOutputSpec>,
+    u32,
+    Vec<(&'static str, ColKind)>,
+);
+
+fn multi_factor_five_case() -> MultiPhase5Case {
+    let f20 = RollingFrameSpec::Rows { size: 20 };
+    (
+        "multi_factor_5",
+        vec![
+            RollingOutputSpec::Mean {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "ma".into(),
+                frame: f20,
+                min_periods: 1,
+            },
+            RollingOutputSpec::Stddev {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "sd".into(),
+                frame: f20,
+                min_periods: 2,
+                ddof: 1,
+            },
+            RollingOutputSpec::Max {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "mx".into(),
+                frame: f20,
+                min_periods: 1,
+            },
+            RollingOutputSpec::Rank {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "rk".into(),
+                frame: f20,
+                min_periods: 1,
+            },
+            RollingOutputSpec::Decay {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "dc".into(),
+                frame: f20,
+                min_periods: 1,
+            },
+        ],
+        ROLLING_STATE_LAYOUT_VERSION,
+        vec![
+            ("ma", ColKind::F64),
+            ("sd", ColKind::F64),
+            ("mx", ColKind::F64),
+            ("rk", ColKind::U64),
+            ("dc", ColKind::F64),
+        ],
+    )
+}
+
+fn multi_indicator_three_case() -> MultiPhase5Case {
+    (
+        "multi_indicator_3",
+        vec![
+            RollingOutputSpec::Ewma {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "ema".into(),
+                span: 20,
+                min_periods: 1,
+            },
+            RollingOutputSpec::Rsi {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "rsi".into(),
+                period: 20,
+            },
+            RollingOutputSpec::Atr {
+                primitive_version: 1,
+                high: "high".into(),
+                low: "low".into(),
+                close: "price".into(),
+                output: "atr".into(),
+                period: 14,
+            },
+        ],
+        ROLLING_INDICATOR_STATE_LAYOUT_VERSION,
+        vec![
+            ("ema", ColKind::F64),
+            ("rsi", ColKind::F64),
+            ("atr", ColKind::F64),
+        ],
+    )
+}
+
+fn multi_output_phase54_cases() -> Vec<MultiPhase5Case> {
+    let f20 = RollingFrameSpec::Rows { size: 20 };
+    vec![
+        (
+            "all_true_shape",
+            vec![
+                RollingOutputSpec::Sum {
+                    primitive_version: 1,
+                    input: "flag_i64".into(),
+                    output: "sum_flag".into(),
+                    frame: f20,
+                    min_periods: 1,
+                },
+                RollingOutputSpec::Count {
+                    primitive_version: 1,
+                    input: "flag_i64".into(),
+                    output: "cnt_flag".into(),
+                    frame: f20,
+                    min_periods: 1,
+                },
+            ],
+            ROLLING_STATE_LAYOUT_VERSION,
+            vec![("sum_flag", ColKind::I64), ("cnt_flag", ColKind::U64)],
+        ),
+        (
+            "mean_positive_shape",
+            vec![
+                RollingOutputSpec::Sum {
+                    primitive_version: 1,
+                    input: "flag_i64".into(),
+                    output: "pos_cnt".into(),
+                    frame: f20,
+                    min_periods: 1,
+                },
+                RollingOutputSpec::Sum {
+                    primitive_version: 1,
+                    input: "price".into(),
+                    output: "pos_sum".into(),
+                    frame: f20,
+                    min_periods: 1,
+                },
+            ],
+            ROLLING_STATE_LAYOUT_VERSION,
+            vec![("pos_cnt", ColKind::I64), ("pos_sum", ColKind::F64)],
+        ),
+        multi_factor_five_case(),
+        multi_indicator_three_case(),
+    ]
+}
+
+async fn verify_multi_output_batch_cases(input: &Batch, single: &Batch) {
+    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+    for (label, outputs, layout_ver, cols) in multi_output_phase54_cases() {
+        let mut op = build_multi_phase5_op(outputs.clone(), layout_ver);
+        let actual = op
+            .process(
+                &BTreeMap::from([("input".into(), input.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let payload = actual.table_payload().unwrap();
+        assert!(
+            payload.batches().len() > 1,
+            "{label}: expected multi-output periodic path without concat, got {} batch(es)",
+            payload.batches().len()
+        );
+        let combined = concat_batches(payload.schema(), payload.batches()).unwrap();
+
+        let mut ref_op = build_multi_phase5_op(outputs, layout_ver);
+        ref_op
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
+            .unwrap();
+        let expected = ref_op
+            .process(
+                &BTreeMap::from([("input".into(), single.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let exp_payload = expected.table_payload().unwrap();
+        let exp_rec = concat_batches(exp_payload.schema(), exp_payload.batches()).unwrap();
+        assert_multi_cols_equal(label, &cols, &combined, &exp_rec);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_rolling_periodic_covers_multi_output_plans_bit_exact() {
+    let input = phase5_periodic_table(17_001, 64, 3_200, false);
+    let single = Batch::table(
+        vec![
+            concat_batches(
+                input.table_payload().unwrap().schema(),
+                input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    verify_multi_output_batch_cases(&input, &single).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn batch_rolling_periodic_covers_serial_multi_output_plans_bit_exact() {
+    let input = phase5_periodic_table(325, 4, 80, false);
+    let single = Batch::table(
+        vec![
+            concat_batches(
+                input.table_payload().unwrap().schema(),
+                input.table_payload().unwrap().batches(),
+            )
+            .unwrap(),
+        ],
+        BatchMetadata::default(),
+    )
+    .unwrap();
+    verify_multi_output_batch_cases(&input, &single).await;
+}
+
+fn stream_parallel_specs() -> Vec<(&'static str, RollingOutputSpec, ColKind)> {
+    let f20 = RollingFrameSpec::Rows { size: 20 };
+    vec![
+        (
+            "stream_rank20",
+            RollingOutputSpec::Rank {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20,
+                min_periods: 1,
+            },
+            ColKind::U64,
+        ),
+        (
+            "stream_quantile20",
+            RollingOutputSpec::Quantile {
+                primitive_version: 1,
+                input: "price".into(),
+                output: "value".into(),
+                frame: f20,
+                min_periods: 1,
+            },
+            ColKind::F64,
+        ),
+        (
+            "stream_corr20",
+            RollingOutputSpec::Correlation {
+                primitive_version: 1,
+                left: "price".into(),
+                right: "high".into(),
+                output: "value".into(),
+                frame: f20,
+                min_periods: 1,
+                ddof: 1,
+            },
+            ColKind::F64,
+        ),
+        (
+            "stream_cov20",
+            RollingOutputSpec::Covariance {
+                primitive_version: 1,
+                left: "price".into(),
+                right: "low".into(),
+                output: "value".into(),
+                frame: f20,
+                min_periods: 2,
+                ddof: 1,
+            },
+            ColKind::F64,
+        ),
+    ]
+}
+
+async fn run_stream_rolling_two_chunks(
+    spec: RollingOutputSpec,
+    chunk_a: Batch,
+    chunk_b: Batch,
+) -> RecordBatch {
+    use crate::{
+        EdgeCollector, JsonMap, OperatorMetadata, StreamJobContext, StreamOperator,
+        StreamOperatorContext,
+    };
+
+    let mut op = build_phase5_op(spec, ROLLING_STATE_LAYOUT_VERSION);
+    let job = StreamJobContext::new(
+        71,
+        "stream-roll-par",
+        JsonMap::new(),
+        None,
+        CancellationToken::new(),
+    );
+    let ctx = StreamOperatorContext::new(&job, "roll", None);
+    let mut collector = EdgeCollector::new(op.output_ports().to_vec());
+    op.process_data("input", chunk_a, &ctx, &mut collector)
+        .await
+        .unwrap();
+    op.process_data("input", chunk_b, &ctx, &mut collector)
+        .await
+        .unwrap();
+    op.on_end(&ctx, &mut collector).await.unwrap();
+    let batches: Vec<RecordBatch> = collector
+        .drain("output")
+        .into_iter()
+        .filter_map(crate::StreamMessage::into_data)
+        .flat_map(|b| b.table_payload().unwrap().batches().to_vec())
+        .collect();
+    let schema = op.output_ports()[0].schema().unwrap();
+    concat_batches(schema, &batches).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_rolling_entity_lanes_parallel_match_batch_oracle_bit_exact() {
+    let table = phase5_periodic_table(73_728, 64, 36_864, false);
+    let chunks = table.table_payload().unwrap().batches();
+    let chunk_a = Batch::table(vec![chunks[0].clone()], BatchMetadata::default()).unwrap();
+    let chunk_b = Batch::table(vec![chunks[1].clone()], BatchMetadata::default()).unwrap();
+    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+
+    for (label, spec, kind) in stream_parallel_specs() {
+        let actual =
+            run_stream_rolling_two_chunks(spec.clone(), chunk_a.clone(), chunk_b.clone()).await;
+        let mut ref_op = build_phase5_op(spec, ROLLING_STATE_LAYOUT_VERSION);
+        let expected_batch = ref_op
+            .process(
+                &BTreeMap::from([("input".into(), table.clone())]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let exp_payload = expected_batch.table_payload().unwrap();
+        let exp_rec = concat_batches(exp_payload.schema(), exp_payload.batches()).unwrap();
+        assert_col_equal(label, kind, &actual, &exp_rec);
     }
 }
 
@@ -1163,7 +1547,7 @@ async fn batch_rolling_periodic_covers_serial_phase5_extra_and_indicator_paths()
 
         let mut ref_op = build_phase5_op(spec, layout_ver);
         ref_op
-            .set_state_budget(crate::StateBudget::new(100_000, 100_000_000).unwrap())
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
             .unwrap();
         let expected = ref_op
             .process(

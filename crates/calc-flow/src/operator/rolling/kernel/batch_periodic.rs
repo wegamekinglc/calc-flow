@@ -13,7 +13,7 @@ use datafusion::arrow::{
         Array, ArrayRef, BooleanBufferBuilder, Float64Array, Int64Array, StringArray, UInt64Array,
     },
     buffer::NullBuffer,
-    datatypes::{ArrowNativeType, SchemaRef},
+    datatypes::{ArrowNativeType, Schema, SchemaRef},
     record_batch::RecordBatch,
 };
 use hashbrown::HashSet;
@@ -695,21 +695,30 @@ fn match_output_kind(
     }
 }
 
-fn match_periodic_op(plan: &RollingKernelPlan) -> Option<PeriodicOpPlan> {
-    let eligible =
-        plan.selection == KernelSelection::OrderedPrimitive && plan.partition_columns.len() == 1;
-    let [output] = plan.outputs.as_slice() else {
-        return None;
-    };
-    if !eligible
-        || !matches!(
-            output.storage,
-            OutputStorage::Float64 | OutputStorage::Count | OutputStorage::Int64
-        )
-    {
+fn match_one_periodic_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    if !matches!(
+        output.storage,
+        OutputStorage::Float64 | OutputStorage::Count | OutputStorage::Int64
+    ) {
         return None;
     }
     match_output_kind(plan, output)
+}
+
+fn match_periodic_ops(plan: &RollingKernelPlan) -> Option<Vec<PeriodicOpPlan>> {
+    if plan.selection != KernelSelection::OrderedPrimitive
+        || plan.partition_columns.len() != 1
+        || plan.outputs.is_empty()
+    {
+        return None;
+    }
+    plan.outputs
+        .iter()
+        .map(|output| match_one_periodic_output(plan, output))
+        .collect()
 }
 
 struct KeyPattern<'a> {
@@ -803,6 +812,17 @@ fn runtime_workers() -> usize {
         .clamp(1, MAX_LANES)
 }
 
+/// Returns parallel entity-lane count for large multi-entity streaming batches.
+pub(super) fn stream_rolling_lanes(rows: usize, width: usize) -> usize {
+    const STREAM_MIN_ROWS: usize = 32_768;
+    const STREAM_MIN_ENTITIES: usize = 8;
+    if rows < STREAM_MIN_ROWS || width < STREAM_MIN_ENTITIES {
+        return 1;
+    }
+    let workers = runtime_workers();
+    if workers < 2 { 1 } else { workers.min(width) }
+}
+
 #[inline]
 fn is_exact_value(value: f64, max_abs: f64) -> bool {
     if value.abs() > max_abs || value.to_bits() == (-0.0_f64).to_bits() {
@@ -863,11 +883,10 @@ fn validate_values(values: &Float64Array, max_abs: Option<f64>, exact: bool) -> 
 
 struct ValidationSpec<'a> {
     plan: &'a RollingKernelPlan,
-    op_plan: PeriodicOpPlan,
+    ops: &'a [(PeriodicOpPlan, Option<f64>)],
     pattern: &'a KeyPattern<'a>,
     width: usize,
     total_batches: usize,
-    exact_max_abs: Option<f64>,
 }
 
 fn validate_float_col(
@@ -930,11 +949,15 @@ fn validate_float_or_int(batch: &RecordBatch, col_index: usize) -> bool {
         || validate_i64_col(batch, col_index, u64::MAX)
 }
 
-fn validate_inputs(batch: &RecordBatch, spec: &ValidationSpec<'_>) -> bool {
-    let idx = spec.op_plan.input_index;
-    match spec.op_plan.validation {
+fn validate_one_op_inputs(
+    batch: &RecordBatch,
+    op_plan: PeriodicOpPlan,
+    exact_max_abs: Option<f64>,
+) -> bool {
+    let idx = op_plan.input_index;
+    match op_plan.validation {
         InputValidation::Float { max_abs, exact } => {
-            validate_float_input(batch, idx, max_abs, exact, spec.exact_max_abs)
+            validate_float_input(batch, idx, max_abs, exact, exact_max_abs)
         }
         InputValidation::FloatOrInt => validate_float_or_int(batch, idx),
         InputValidation::Int64 { max_abs } => validate_i64_col(batch, idx, max_abs),
@@ -944,6 +967,12 @@ fn validate_inputs(batch: &RecordBatch, spec: &ValidationSpec<'_>) -> bool {
             close_index,
         } => validate_atr_cols(batch, idx, low_index, close_index),
     }
+}
+
+fn validate_inputs(batch: &RecordBatch, spec: &ValidationSpec<'_>) -> bool {
+    spec.ops
+        .iter()
+        .all(|&(op_plan, exact_max)| validate_one_op_inputs(batch, op_plan, exact_max))
 }
 
 fn validate_one_batch(batch: &RecordBatch, spec: &ValidationSpec<'_>, is_last: bool) -> bool {
@@ -2132,7 +2161,7 @@ fn prepare_periodic_batches(
 fn validated_periodic_plan(
     batches: &[RecordBatch],
     plan: &RollingKernelPlan,
-    op_plan: PeriodicOpPlan,
+    ops: &[PeriodicOpPlan],
     width: usize,
     workers: usize,
 ) -> bool {
@@ -2150,13 +2179,16 @@ fn validated_periodic_plan(
     } else {
         workers.min(batches.len())
     };
+    let op_specs: Vec<(PeriodicOpPlan, Option<f64>)> = ops
+        .iter()
+        .map(|&op_plan| (op_plan, exact_sum_limit(op_plan.op)))
+        .collect();
     let spec = ValidationSpec {
         plan,
-        op_plan,
+        ops: &op_specs,
         pattern: &pattern,
         width,
         total_batches: batches.len(),
-        exact_max_abs: exact_sum_limit(op_plan.op),
     };
     validate_all_batches(batches, &spec, val_lanes)
 }
@@ -2234,6 +2266,45 @@ fn execute_periodic_op(
     }
 }
 
+fn execute_multi_periodic_ops(
+    batches: &[RecordBatch],
+    width: usize,
+    ops: &[PeriodicOpPlan],
+    output_schema: &SchemaRef,
+    node_id: &str,
+    workers: usize,
+) -> Result<Vec<RecordBatch>> {
+    let in_cols = batches[0].num_columns();
+    let base_fields = batches[0].schema();
+    let mut derived_per_batch: Vec<Vec<ArrayRef>> = (0..batches.len())
+        .map(|_| Vec::with_capacity(ops.len()))
+        .collect();
+    for (out_idx, &op_plan) in ops.iter().enumerate() {
+        let mut fields = base_fields.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::clone(&output_schema.fields()[in_cols + out_idx]));
+        let sub_schema: SchemaRef = Arc::new(Schema::new(fields));
+        let produced = execute_periodic_op(batches, width, op_plan, &sub_schema, node_id, workers)?;
+        for (dst, rec) in derived_per_batch.iter_mut().zip(produced) {
+            dst.push(Arc::clone(rec.column(in_cols)));
+        }
+    }
+    batches
+        .iter()
+        .zip(derived_per_batch)
+        .map(|(batch, derived)| {
+            let mut cols = Vec::with_capacity(in_cols + derived.len());
+            cols.extend(batch.columns().iter().cloned());
+            cols.extend(derived);
+            RecordBatch::try_new(Arc::clone(output_schema), cols).map_err(|error| {
+                super::operator_error(
+                    node_id,
+                    &format!("periodic multi-output rolling record is invalid: {error}"),
+                )
+            })
+        })
+        .collect()
+}
+
 /// Evaluates periodic canonical-order batch rolling queries directly over input
 /// `RecordBatch` slices without `concat_batches` or Arrow row encoding.
 pub(in crate::operator::rolling) fn build_periodic_batch_output(
@@ -2246,15 +2317,19 @@ pub(in crate::operator::rolling) fn build_periodic_batch_output(
     if budget != StateBudget::default() {
         return Ok(None);
     }
-    let Some(op_plan) = match_periodic_op(plan) else {
+    let Some(ops) = match_periodic_ops(plan) else {
         return Ok(None);
     };
     let Some((batches, width)) = prepare_periodic_batches(table, plan.partition_columns[0]) else {
         return Ok(None);
     };
     let workers = runtime_workers();
-    if !validated_periodic_plan(&batches, plan, op_plan, width, workers) {
+    if !validated_periodic_plan(&batches, plan, &ops, width, workers) {
         return Ok(None);
     }
-    execute_periodic_op(&batches, width, op_plan, output_schema, node_id, workers).map(Some)
+    if let [single] = ops.as_slice() {
+        return execute_periodic_op(&batches, width, *single, output_schema, node_id, workers)
+            .map(Some);
+    }
+    execute_multi_periodic_ops(&batches, width, &ops, output_schema, node_id, workers).map(Some)
 }
