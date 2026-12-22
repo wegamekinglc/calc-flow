@@ -1590,23 +1590,27 @@ impl BatchOperator for RollingOperator {
         self.input_ports[0].validate(input, &format!("{}.input", self.name))?;
         context.run.check_cancelled()?;
         let table = input.table_payload()?;
-        if self.indicator_resources.is_some() {
+        let output_schema = self.output_ports[0]
+            .schema()
+            .expect("rolling output always has an exact schema");
+        let indicator_cancelled = self
+            .indicator_resources
+            .as_ref()
+            .is_some_and(|resources| resources.work_control().is_cancelled());
+        let batches = if !indicator_cancelled
+            && let Some(batches) = self.compiled.kernel_plan.build_periodic_batch_output(
+                table,
+                output_schema,
+                &self.name,
+                self.state_budget,
+            )? {
+            batches
+        } else if self.indicator_resources.is_some() {
             return Ok(BTreeMap::from([(
                 "output".into(),
                 self.process_indicator_finite(input.clone(), context)
                     .await?,
             )]));
-        }
-        let output_schema = self.output_ports[0]
-            .schema()
-            .expect("rolling output always has an exact schema");
-        let batches = if let Some(batches) = self.compiled.kernel_plan.build_periodic_batch_output(
-            table,
-            output_schema,
-            &self.name,
-            self.state_budget,
-        )? {
-            batches
         } else if let Some(record) = build_typed_batch_output(
             table,
             &self.compiled,
