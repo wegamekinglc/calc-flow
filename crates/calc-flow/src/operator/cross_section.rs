@@ -618,19 +618,19 @@ impl OperatorMetadata for CrossSectionOperator {
 }
 
 impl CrossSectionOperator {
-    fn batch_record(
+    fn batch_records(
         &self,
         inputs: &BTreeMap<String, Batch>,
         context: &BatchOperatorContext<'_>,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<RecordBatch>> {
         let input = required_input(inputs, "input", &self.name, None)?;
         self.input_ports[0].validate(input, &format!("{}.input", self.name))?;
         context.run.check_cancelled()?;
         let table = input.table_payload()?;
         if self.supports_columnar_input()
-            && let Some(record) = columnar::ordered_record(table.batches(), &self.compiled, None)
+            && let Some(record) = columnar::ordered_record_batch(table.batches(), &self.compiled)
         {
-            return columnar::build_record(
+            return columnar::build_records_batch(
                 &record,
                 &self.compiled,
                 self.output_schema(),
@@ -640,7 +640,7 @@ impl CrossSectionOperator {
         if let [partition] = self.compiled.partition_columns.as_slice()
             && self.supports_flat_input()
             && table.schema().field(partition.index).data_type() == &DataType::Utf8
-            && let Some(record) = columnar::ordered_record(table.batches(), &self.compiled, None)
+            && let Some(record) = columnar::ordered_record_batch(table.batches(), &self.compiled)
         {
             return columnar::build_partitioned(
                 record,
@@ -648,11 +648,27 @@ impl CrossSectionOperator {
                 &self.compiled,
                 self.output_schema(),
                 &self.name,
-            );
+            )
+            .map(|r| vec![r]);
         }
         let rows = read_rows(table, &self.compiled, &self.name)?;
         let groups = self.assemble(rows, &self.name)?;
         build_grouped_record(&groups, &self.compiled, self.output_schema(), &self.name)
+            .map(|r| vec![r])
+    }
+
+    #[cfg(test)]
+    fn batch_record(
+        &self,
+        inputs: &BTreeMap<String, Batch>,
+        context: &BatchOperatorContext<'_>,
+    ) -> Result<RecordBatch> {
+        let records = self.batch_records(inputs, context)?;
+        if records.len() == 1 {
+            return Ok(records.into_iter().next().expect("single record"));
+        }
+        datafusion::arrow::compute::concat_batches(self.output_schema(), &records)
+            .map_err(|error| operator_error(&self.name, &error.to_string()))
     }
 
     fn output_schema(&self) -> &SchemaRef {
@@ -673,9 +689,9 @@ impl BatchOperator for CrossSectionOperator {
         context: &BatchOperatorContext<'_>,
     ) -> Result<BTreeMap<String, Batch>> {
         reject_batch_mode(self.spec.late_policy, &self.name)?;
-        let record = self.batch_record(inputs, context)?;
+        let records = self.batch_records(inputs, context)?;
         let metadata = BatchMetadata::new(&self.name, 0, BTreeMap::new())?;
-        let batch = Batch::table(vec![record], metadata)?;
+        let batch = Batch::table(records, metadata)?;
         Ok(BTreeMap::from([("output".into(), batch)]))
     }
 }

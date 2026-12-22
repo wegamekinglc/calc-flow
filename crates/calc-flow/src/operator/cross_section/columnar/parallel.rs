@@ -15,7 +15,7 @@ use datafusion::arrow::{
 };
 use futures::future::try_join_all;
 
-use super::{CompiledCrossSectionSpec, CompiledEvaluation, EventTime, Keys, groups};
+use super::{CompiledCrossSectionSpec, EventTime, Keys, groups};
 use crate::{
     CalcFlowError, Result, StreamOperatorContext,
     operator::{
@@ -28,9 +28,11 @@ use crate::{
 };
 
 const MIN_PARALLEL_ROWS: usize = 65_536;
+const MIN_BATCH_PARALLEL_ROWS: usize = 32_768;
+const MIN_MEAN_BATCH_PARALLEL_ROWS: usize = 131_072;
 const MIN_PERIODIC_VERIFY_ROWS: usize = 131_072;
 const MAX_LANES: usize = 8;
-const GROUP_BATCH: usize = 8;
+pub(super) const GROUP_BATCH: usize = 8;
 
 fn cs_parallel_lanes(rows: usize, min_rows: usize, context: &StreamOperatorContext<'_>) -> usize {
     if rows < min_rows {
@@ -66,7 +68,7 @@ fn map_worker_error(node_id: &str, error: CalcFlowError) -> CalcFlowError {
     clippy::cast_precision_loss,
     reason = "matches StatisticAccumulator::add exact Float64 count conversion"
 )]
-fn west_mean_batch<const N: usize>(slices: [&[f64]; N], len: usize) -> Option<[f64; N]> {
+pub(super) fn west_mean_batch<const N: usize>(slices: [&[f64]; N], len: usize) -> Option<[f64; N]> {
     let mut means = [0.0_f64; N];
     for k in 0..len {
         let count = (k + 1) as f64;
@@ -78,7 +80,7 @@ fn west_mean_batch<const N: usize>(slices: [&[f64]; N], len: usize) -> Option<[f
     means.iter().all(|mean| mean.is_finite()).then_some(means)
 }
 
-fn scalar_group_mean_nullable(
+pub(super) fn scalar_group_mean_nullable(
     values: &[f64],
     validity: &NullBuffer,
     range: &Range<usize>,
@@ -111,27 +113,27 @@ fn scalar_group_mean(
     (acc.count >= min_samples).then(|| acc.classified_mean())
 }
 
-struct MeanSink {
+pub(super) struct MeanSink {
     out: Vec<f64>,
     nulls: Option<NullBufferBuilder>,
 }
 
 impl MeanSink {
-    fn with_capacity(rows: usize) -> Self {
+    pub(super) fn with_capacity(rows: usize) -> Self {
         Self {
             out: Vec::with_capacity(rows),
             nulls: None,
         }
     }
 
-    fn push_value(&mut self, value: f64, len: usize) {
+    pub(super) fn push_value(&mut self, value: f64, len: usize) {
         if let Some(builder) = &mut self.nulls {
             builder.append_n_non_nulls(len);
         }
         self.out.resize(self.out.len() + len, value);
     }
 
-    fn push_nulls(&mut self, len: usize) {
+    pub(super) fn push_nulls(&mut self, len: usize) {
         let filled = self.out.len();
         let builder = self.nulls.get_or_insert_with(|| {
             let mut b = NullBufferBuilder::new(self.out.capacity());
@@ -142,14 +144,42 @@ impl MeanSink {
         self.out.resize(filled + len, 0.0);
     }
 
-    fn push_option(&mut self, value: Option<f64>, len: usize) {
+    pub(super) fn push_option(&mut self, value: Option<f64>, len: usize) {
         match value {
             Some(mean) => self.push_value(mean, len),
             None => self.push_nulls(len),
         }
     }
 
-    fn finish(mut self) -> (Vec<f64>, Option<NullBuffer>) {
+    pub(super) fn push_slice_mapped(&mut self, slice: &[f64], map: impl Fn(f64) -> f64) {
+        if let Some(builder) = &mut self.nulls {
+            builder.append_n_non_nulls(slice.len());
+        }
+        self.out.extend(slice.iter().map(|&v| map(v)));
+    }
+
+    pub(super) fn push_zip_mapped(
+        &mut self,
+        xs: &[f64],
+        ys: &[f64],
+        map: impl Fn(f64, f64) -> f64,
+    ) {
+        if let Some(builder) = &mut self.nulls {
+            builder.append_n_non_nulls(xs.len());
+        }
+        self.out.extend(xs.iter().zip(ys).map(|(&x, &y)| map(x, y)));
+    }
+
+    pub(super) fn alloc_dense_slice(&mut self, len: usize) -> &mut [f64] {
+        if let Some(builder) = &mut self.nulls {
+            builder.append_n_non_nulls(len);
+        }
+        let start = self.out.len();
+        self.out.resize(start + len, 0.0);
+        &mut self.out[start..start + len]
+    }
+
+    pub(super) fn finish(mut self) -> (Vec<f64>, Option<NullBuffer>) {
         let nulls = self.nulls.as_mut().and_then(NullBufferBuilder::finish);
         (self.out, nulls)
     }
@@ -255,7 +285,7 @@ fn fill_non_null_group_means(
     Ok(sink.finish())
 }
 
-fn fill_group_means_slice(
+pub(super) fn fill_group_means_slice(
     values: &[f64],
     nulls: Option<&NullBuffer>,
     times: &[i64],
@@ -269,30 +299,6 @@ fn fill_group_means_slice(
         return fill_nullable_group_means(values, validity, times, &range, min_samples, check);
     }
     fill_non_null_group_means(values, times, range, min_samples, check)
-}
-
-/// Fast SIMD-friendly single-threaded mean column used by both serial and batch paths.
-pub(super) fn mean_column_fast(
-    input: &RecordBatch,
-    times: &[i64],
-    index: usize,
-    min_samples: u64,
-) -> ArrayRef {
-    let column = input
-        .column(index)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .expect("columnar cross-section operands are Float64");
-    let (values, nulls) = fill_group_means_slice(
-        column.values(),
-        column.nulls(),
-        times,
-        0..times.len(),
-        min_samples,
-        &|| Ok(()),
-    )
-    .expect("infallible serial check");
-    Arc::new(Float64Array::new(ScalarBuffer::from(values), nulls))
 }
 
 fn plan_time_group_cuts(times: &[i64], lanes: usize) -> Option<Vec<usize>> {
@@ -313,71 +319,181 @@ fn plan_time_group_cuts(times: &[i64], lanes: usize) -> Option<Vec<usize>> {
     (cuts.len() >= 3).then_some(cuts)
 }
 
-struct MeanSliceWork {
+struct ColumnarSliceWork {
     input: RecordBatch,
+    compiled: Arc<CompiledCrossSectionSpec>,
     output_schema: SchemaRef,
-    time_col: usize,
-    value_col: usize,
     range: Range<usize>,
-    min_samples: u64,
     operator_id: Arc<str>,
 }
 
-impl MeanSliceWork {
+impl ColumnarSliceWork {
     fn run(self, lease: &MorselLease) -> Result<RecordBatch> {
-        let times = self
-            .input
-            .column(self.time_col)
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .expect("validated TimestampMicrosecond column")
-            .values();
-        let values = self
-            .input
-            .column(self.value_col)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("validated Float64 operand column");
-        let (means, nulls) = fill_group_means_slice(
-            values.values(),
-            values.nulls(),
+        let times = super::times(&self.input, &self.compiled).values();
+        let derived = super::fast_ops::eval_slice_columns(
+            &self.input,
             times,
             self.range.clone(),
-            self.min_samples,
+            &self.compiled,
             &|| lease.check(),
         )?;
-        let derived: ArrayRef = Arc::new(Float64Array::new(ScalarBuffer::from(means), nulls));
-        let start = self.range.start;
-        let len = self.range.len();
-        let columns: Vec<ArrayRef> = self
-            .input
-            .columns()
-            .iter()
-            .map(|col| col.slice(start, len))
-            .chain(std::iter::once(derived))
-            .collect();
-        RecordBatch::try_new(self.output_schema, columns)
-            .map_err(|error| operator_error(&self.operator_id, &error.to_string()))
+        assemble_slice_record(
+            &self.input,
+            &self.range,
+            derived,
+            &self.output_schema,
+            &self.operator_id,
+        )
     }
 }
 
-fn plan_parallel_mean_cuts(
+fn assemble_slice_record(
+    input: &RecordBatch,
+    range: &Range<usize>,
+    derived: Vec<ArrayRef>,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<RecordBatch> {
+    let start = range.start;
+    let len = range.len();
+    let columns: Vec<ArrayRef> = input
+        .columns()
+        .iter()
+        .map(|col| col.slice(start, len))
+        .chain(derived)
+        .collect();
+    RecordBatch::try_new(Arc::clone(output_schema), columns)
+        .map_err(|error| operator_error(node_id, &error.to_string()))
+}
+
+fn plan_parallel_columnar_cuts(
     input: &RecordBatch,
     compiled: &CompiledCrossSectionSpec,
     context: &StreamOperatorContext<'_>,
-) -> Option<(usize, u64, Vec<usize>)> {
-    let [output] = compiled.outputs.as_slice() else {
-        return None;
-    };
-    let CompiledEvaluation::Mean { min_samples } = output.evaluation else {
-        return None;
-    };
+) -> Option<Vec<usize>> {
     let times = super::times(input, compiled).values();
     let lanes = cs_parallel_lanes(times.len(), MIN_PARALLEL_ROWS, context);
-    let cuts = (lanes >= 2)
+    (lanes >= 2)
         .then(|| plan_time_group_cuts(times, lanes))
-        .flatten()?;
-    Some((output.input_index, min_samples, cuts))
+        .flatten()
+}
+
+fn batch_workers() -> usize {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .map_or(1, |handle| handle.metrics().num_workers())
+        .clamp(1, MAX_LANES)
+}
+
+fn batch_min_parallel_rows(compiled: &CompiledCrossSectionSpec) -> usize {
+    if let [output] = compiled.outputs.as_slice()
+        && matches!(output.evaluation, super::CompiledEvaluation::Mean { .. })
+    {
+        MIN_MEAN_BATCH_PARALLEL_ROWS
+    } else {
+        MIN_BATCH_PARALLEL_ROWS
+    }
+}
+
+fn run_batch_slice(
+    input: &RecordBatch,
+    times: &[i64],
+    range: Range<usize>,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<RecordBatch> {
+    let derived =
+        super::fast_ops::eval_slice_columns(input, times, range.clone(), compiled, &|| Ok(()))?;
+    assemble_slice_record(input, &range, derived, output_schema, node_id)
+}
+
+/// Evaluates all columnar cross-section outputs across timestamp-aligned batch
+/// slices in parallel without concatenating output buffers.
+pub(in super::super) fn build_records_batch(
+    input: &RecordBatch,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
+    let times = super::times(input, compiled).values();
+    let workers = batch_workers();
+    let min_rows = batch_min_parallel_rows(compiled);
+    let cuts = (workers >= 2 && times.len() >= min_rows)
+        .then(|| plan_time_group_cuts(times, workers))
+        .flatten();
+    let Some(cuts) = cuts else {
+        return Ok(vec![super::build_record(
+            input,
+            compiled,
+            output_schema,
+            node_id,
+        )?]);
+    };
+    let mut ranges = cuts.windows(2).map(|w| w[0]..w[1]);
+    let first = ranges.next().expect("cuts has at least one range");
+    std::thread::scope(|scope| {
+        let handles = ranges
+            .map(|range| {
+                scope.spawn(move || {
+                    run_batch_slice(input, times, range, compiled, output_schema, node_id)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut out = Vec::with_capacity(handles.len() + 1);
+        out.push(run_batch_slice(
+            input,
+            times,
+            first,
+            compiled,
+            output_schema,
+            node_id,
+        )?);
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                Err(operator_error(node_id, "cross-section batch lane panicked"))
+            })?);
+        }
+        Ok(out)
+    })
+}
+
+/// Parallel canonical periodic check for a single large batch-mode record.
+pub(super) fn try_canonical_batch_parallel(
+    records: &[RecordBatch],
+    compiled: &CompiledCrossSectionSpec,
+) -> Option<RecordBatch> {
+    let [record] = records else {
+        return None;
+    };
+    let workers = batch_workers();
+    if workers < 2 {
+        return None;
+    }
+    let keys = Keys::read(record, compiled);
+    let times = keys.times.values();
+    if keys.times.null_count() != 0 || keys.sequences.null_count() != 0 {
+        return None;
+    }
+    let (period, displacement) = candidate_ordered_period(times, keys.entities)?;
+    let rows = record.num_rows();
+    let total_cycles = rows.div_ceil(period);
+    let entities = keys.entities;
+    let ok = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .filter_map(|lane| {
+                let start = (lane * total_cycles / workers) * period;
+                let end = (((lane + 1) * total_cycles / workers) * period).min(rows);
+                (start < end).then(|| {
+                    scope.spawn(move || {
+                        verify_periodic_slice(times, entities, period, displacement, start..end)
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().all(|h| h.join().unwrap_or(false))
+    });
+    ok.then(|| record.clone())
 }
 
 /// Builds output record batches for `emit_columnar`, keeping parallel lane
@@ -388,8 +504,7 @@ pub(in super::super) async fn build_records_async(
     output_schema: &SchemaRef,
     context: &StreamOperatorContext<'_>,
 ) -> Result<Vec<RecordBatch>> {
-    let Some((value_col, min_samples, cuts)) = plan_parallel_mean_cuts(input, compiled, context)
-    else {
+    let Some(cuts) = plan_parallel_columnar_cuts(input, compiled, context) else {
         return Ok(vec![super::build_record(
             input,
             compiled,
@@ -400,26 +515,27 @@ pub(in super::super) async fn build_records_async(
     let runner = ManagedMorselRunner::new(context.job(), Some(cuts.len() - 1))?;
     let operator_id = context.operator_id();
     let shared_id: Arc<str> = operator_id.into();
+    let shared_compiled = Arc::new(compiled.clone());
     let task_id = context.task_id();
     let mut futures = Vec::with_capacity(cuts.len() - 1);
     for pair in cuts.windows(2) {
         let range = pair[0]..pair[1];
         let rows = range.len();
-        let work = MeanSliceWork {
+        let work = ColumnarSliceWork {
             input: input.clone(),
+            compiled: Arc::clone(&shared_compiled),
             output_schema: Arc::clone(output_schema),
-            time_col: compiled.event_time_index,
-            value_col,
             range,
-            min_samples,
             operator_id: Arc::clone(&shared_id),
         };
         let cost = MorselCost {
             rows,
-            scratch_bytes: 4_096,
-            output_bytes: rows.saturating_mul(size_of::<f64>()),
+            scratch_bytes: 8_192,
+            output_bytes: rows
+                .saturating_mul(size_of::<f64>())
+                .saturating_mul(compiled.outputs.len().max(1)),
         };
-        let morsel = ManagedMorsel::new(work, cost, MeanSliceWork::run);
+        let morsel = ManagedMorsel::new(work, cost, ColumnarSliceWork::run);
         futures.push(runner.execute(operator_id, task_id, morsel, |error| {
             map_worker_error(operator_id, error)
         }));
