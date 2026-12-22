@@ -35,14 +35,16 @@ use sha2::{Digest as _, Sha256};
 use crate::arrow_schema::schema_from_spec;
 use crate::csv::CsvCodec;
 use crate::json_lines::JsonLinesCodec;
-use crate::options::{required_string, u64_option};
+use crate::options::{bool_option, required_string, u64_option};
 use crate::protobuf::{self, ProtobufCodec};
 
 mod avro;
 mod finite;
 mod ready_batch;
+mod sink_producer;
 
 use ready_batch::{MESSAGE_LIMIT_OPTION, ReadyBatching, message_limit};
+use sink_producer::PipelinedKafkaProducer;
 
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
@@ -51,10 +53,28 @@ pub const IDENTITY_VERSION: &str = "2.0.0";
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
 
 // Ranges match the corresponding librdkafka consumer properties.
-const FETCH_QUEUE_OPTIONS: [(&str, u64, u64); 2] = [
+const FETCH_QUEUE_OPTIONS: [(&str, u64, u64); 8] = [
     ("fetch.queue.backoff.ms", 0, 300_000),
     ("queued.max.messages.kbytes", 1, i32::MAX as u64 / 1024),
+    ("queued.min.messages", 1, 10_000_000),
+    ("fetch.min.bytes", 1, 100_000_000),
+    ("fetch.wait.max.ms", 0, 300_000),
+    ("max.partition.fetch.bytes", 1_024, 1_073_741_824),
+    ("fetch.max.bytes", 1_024, i32::MAX as u64),
+    ("socket.receive.buffer.bytes", 0, 100_000_000),
 ];
+const PRODUCER_U64_OPTIONS: [(&str, u64, u64); 7] = [
+    ("linger.ms", 0, 900_000),
+    ("batch.size", 1, i32::MAX as u64),
+    ("batch.num.messages", 1, 1_000_000),
+    ("queue.buffering.max.messages", 1, 10_000_000),
+    ("queue.buffering.max.kbytes", 1, i32::MAX as u64 / 1024),
+    ("message.max.bytes", 1_000, 1_000_000_000),
+    ("socket.send.buffer.bytes", 0, 100_000_000),
+];
+const TRANSACTIONAL_OPTION: &str = "transactional";
+const COMPRESSION_CODEC_OPTION: &str = "compression.codec";
+const ACKS_OPTION: &str = "acks";
 const FIXED_JSON_SCHEMA_OPTION: &str = "fixed_json_schema";
 
 fn connector_identity() -> ConnectorIdentity {
@@ -1022,7 +1042,10 @@ impl KafkaSource {
             .expect("ordinary Kafka source has its synchronous decoder")
     }
 
-    fn ordinary_event(&mut self, message: &rdkafka::message::OwnedMessage) -> Result<SourceEvent> {
+    fn ordinary_event(
+        &mut self,
+        message: &rdkafka::message::BorrowedMessage<'_>,
+    ) -> Result<SourceEvent> {
         let partition = message.partition();
         let offset = message.offset();
         let payload = message.payload().unwrap_or_default();
@@ -1066,7 +1089,8 @@ impl KafkaSource {
         if self.avro.is_some() {
             return self.avro_event().await;
         }
-        match poll_ordinary_message(&self.consumer).await? {
+        let consumer = Arc::clone(&self.consumer);
+        match poll_borrowed_message(&consumer).await? {
             Some(message) => self.ordinary_event(&message),
             None => Ok(SourceEvent::Idle),
         }
@@ -1076,7 +1100,7 @@ impl KafkaSource {
         let next = offset
             .checked_add(1)
             .ok_or_else(|| fail("poll", "Kafka offset exhausted i64"))?;
-        if self.config.partitions.len() == 1 {
+        if self.config.partitions.len() == 1 && self.offsets.is_empty() {
             self.refresh_assigned_positions()?;
         }
         self.offsets.insert(partition, next);
@@ -1232,14 +1256,6 @@ fn kafka_cursor(offsets: &BTreeMap<i32, i64>, sequence: u64) -> Result<Cursor> {
             ("sequence".into(), Value::from(sequence)),
         ]),
     )
-}
-
-async fn poll_ordinary_message(
-    consumer: &StreamConsumer,
-) -> Result<Option<rdkafka::message::OwnedMessage>> {
-    poll_borrowed_message(consumer)
-        .await
-        .map(|message| message.map(|message| message.detach()))
 }
 
 async fn poll_borrowed_message(
@@ -1409,6 +1425,135 @@ pub struct KafkaSinkConfig {
     pub max_epoch_bytes: u64,
 }
 
+struct KafkaSinkSettings {
+    config: KafkaSinkConfig,
+    transactional: bool,
+    producer_options: Vec<(&'static str, String)>,
+}
+
+fn parse_producer_u64_options(options: &JsonMap) -> Result<Vec<(&'static str, String)>> {
+    let mut parsed = Vec::new();
+    for (key, min, max) in PRODUCER_U64_OPTIONS {
+        if let Some(value) = u64_option(options, key)? {
+            if !(min..=max).contains(&value) {
+                return Err(CalcFlowError::InvalidArgument {
+                    field: key.into(),
+                    message: format!("option must be an integer from {min} through {max}"),
+                });
+            }
+            parsed.push((key, value.to_string()));
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_producer_str_option(
+    options: &JsonMap,
+    key: &'static str,
+    allowed: &[&str],
+) -> Result<Option<String>> {
+    let Some(value) = options.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(CalcFlowError::InvalidArgument {
+            field: key.into(),
+            message: "option must be a string".into(),
+        });
+    };
+    if !allowed.contains(&text) {
+        return Err(CalcFlowError::InvalidArgument {
+            field: key.into(),
+            message: format!("option must be one of {}", allowed.join(", ")),
+        });
+    }
+    Ok(Some(text.to_owned()))
+}
+
+fn parse_producer_options(
+    options: &JsonMap,
+    transactional: bool,
+) -> Result<Vec<(&'static str, String)>> {
+    let mut parsed = parse_producer_u64_options(options)?;
+    if let Some(codec) = parse_producer_str_option(
+        options,
+        COMPRESSION_CODEC_OPTION,
+        &["none", "gzip", "snappy", "lz4"],
+    )? {
+        parsed.push((COMPRESSION_CODEC_OPTION, codec));
+    }
+    if let Some(acks) = parse_producer_str_option(options, ACKS_OPTION, &["0", "1", "all"])? {
+        if transactional && acks != "all" {
+            return Err(CalcFlowError::InvalidArgument {
+                field: ACKS_OPTION.into(),
+                message: "transactional Kafka sinks require acks=all".into(),
+            });
+        }
+        parsed.push((ACKS_OPTION, acks));
+    }
+    Ok(parsed)
+}
+
+impl KafkaSinkSettings {
+    fn from_options(options: &JsonMap) -> Result<Self> {
+        reject_source_only_sink_options(options)?;
+        let transactional = bool_option(options, TRANSACTIONAL_OPTION)?.unwrap_or(true);
+        let producer_options = parse_producer_options(options, transactional)?;
+        let (ledger_topic, tid) = if transactional {
+            let pipeline = required_string(options, "pipeline")?;
+            let output = required_string(options, "output")?;
+            (
+                required_string(options, "ledger_topic")?,
+                transactional_id(&pipeline, &output),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let config = KafkaSinkConfig {
+            bootstrap_servers: required_string(options, "bootstrap_servers")?,
+            security: KafkaSecurityConfig::from_options(options)?,
+            topic: required_string(options, "topic")?,
+            ledger_topic,
+            transactional_id: tid,
+            format: parse_sink_format(options)?,
+            max_epoch_rows: positive_kafka_option(options, "max_epoch_rows", 1_000_000)?,
+            max_epoch_bytes: positive_kafka_option(options, "max_epoch_bytes", 256 * 1024 * 1024)?,
+        };
+        Ok(Self {
+            config,
+            transactional,
+            producer_options,
+        })
+    }
+}
+
+fn reject_source_only_sink_options(options: &JsonMap) -> Result<()> {
+    for (key, _, _) in FETCH_QUEUE_OPTIONS {
+        if options.contains_key(key) {
+            return Err(CalcFlowError::InvalidArgument {
+                field: key.into(),
+                message: "option is available for Kafka sources only".into(),
+            });
+        }
+    }
+    if options.contains_key(MESSAGE_LIMIT_OPTION) {
+        return Err(CalcFlowError::InvalidArgument {
+            field: MESSAGE_LIMIT_OPTION.into(),
+            message: "option is available for Kafka sources only".into(),
+        });
+    }
+    if options.contains_key("transactional_id") {
+        return Err(CalcFlowError::InvalidArgument {
+            field: "transactional_id".into(),
+            message: "transactional IDs are derived from pipeline and output identity".into(),
+        });
+    }
+    Ok(())
+}
+
 impl KafkaSinkConfig {
     /// Parses the sink configuration from connector options.
     ///
@@ -1417,38 +1562,7 @@ impl KafkaSinkConfig {
     /// Returns [`CalcFlowError::InvalidArgument`] naming the offending
     /// option for a missing or malformed value.
     pub fn from_options(options: &JsonMap) -> Result<Self> {
-        for (key, _, _) in FETCH_QUEUE_OPTIONS {
-            if options.contains_key(key) {
-                return Err(CalcFlowError::InvalidArgument {
-                    field: key.into(),
-                    message: "option is available for Kafka sources only".into(),
-                });
-            }
-        }
-        if options.contains_key(MESSAGE_LIMIT_OPTION) {
-            return Err(CalcFlowError::InvalidArgument {
-                field: MESSAGE_LIMIT_OPTION.into(),
-                message: "option is available for Kafka sources only".into(),
-            });
-        }
-        if options.contains_key("transactional_id") {
-            return Err(CalcFlowError::InvalidArgument {
-                field: "transactional_id".into(),
-                message: "transactional IDs are derived from pipeline and output identity".into(),
-            });
-        }
-        let pipeline = required_string(options, "pipeline")?;
-        let output = required_string(options, "output")?;
-        Ok(Self {
-            bootstrap_servers: required_string(options, "bootstrap_servers")?,
-            security: KafkaSecurityConfig::from_options(options)?,
-            topic: required_string(options, "topic")?,
-            ledger_topic: required_string(options, "ledger_topic")?,
-            transactional_id: transactional_id(&pipeline, &output),
-            format: parse_sink_format(options)?,
-            max_epoch_rows: positive_kafka_option(options, "max_epoch_rows", 1_000_000)?,
-            max_epoch_bytes: positive_kafka_option(options, "max_epoch_bytes", 256 * 1024 * 1024)?,
-        })
+        KafkaSinkSettings::from_options(options).map(|settings| settings.config)
     }
 }
 
@@ -1750,6 +1864,7 @@ pub struct TransactionalKafkaSink {
     pending_records: Vec<Vec<u8>>,
     pending_bytes: u64,
     pending_schema_hash: Option<String>,
+    cached_schema_hash: Option<(SchemaRef, String)>,
     deliveries: TransactionDeliveries,
 }
 
@@ -1874,10 +1989,14 @@ impl TransactionalKafkaSink {
     ///
     /// Returns the connector error when the producer cannot be created.
     pub fn new(config: KafkaSinkConfig) -> Result<Self> {
-        Self::new_with_password(config, None)
+        Self::new_with_options(config, None, &[])
     }
 
-    fn new_with_password(config: KafkaSinkConfig, password: Option<SecretHandle>) -> Result<Self> {
+    fn new_with_options(
+        config: KafkaSinkConfig,
+        password: Option<SecretHandle>,
+        producer_options: &[(&'static str, String)],
+    ) -> Result<Self> {
         let mut client = kafka_client_config(
             &config.bootstrap_servers,
             &config.security,
@@ -1887,6 +2006,9 @@ impl TransactionalKafkaSink {
         client.set("enable.idempotence", "true");
         client.set("message.timeout.ms", "30000");
         client.set("transaction.timeout.ms", "60000");
+        for (key, value) in producer_options {
+            client.set(*key, value);
+        }
         let producer: FutureProducer = client
             .create()
             .map_err(|error| fail("open", &error.to_string()))?;
@@ -1901,8 +2023,20 @@ impl TransactionalKafkaSink {
             pending_records: Vec::new(),
             pending_bytes: 0,
             pending_schema_hash: None,
+            cached_schema_hash: None,
             deliveries: TransactionDeliveries::default(),
         })
+    }
+
+    fn schema_hash_for(&mut self, schema: &SchemaRef) -> String {
+        if let Some((cached, hash)) = &self.cached_schema_hash
+            && Arc::ptr_eq(cached, schema)
+        {
+            return hash.clone();
+        }
+        let hash = kafka_schema_hash(self.config.format, Some(schema.as_ref()));
+        self.cached_schema_hash = Some((Arc::clone(schema), hash.clone()));
+        hash
     }
 
     async fn write_ledger_marker(&self, epoch: calc_flow::Epoch, evidence: &JsonMap) -> Result<()> {
@@ -2002,11 +2136,16 @@ impl TransactionalKafkaSink {
     // transactional producer can publish user data.
     // #lizard forgives
     async fn preflight_ledger(&self) -> Result<()> {
-        let metadata = self
-            .producer
-            .client()
-            .fetch_metadata(Some(&self.config.ledger_topic), Duration::from_secs(10))
-            .map_err(|error| fail("open", &error.to_string()))?;
+        let producer = self.producer.clone();
+        let ledger_topic = self.config.ledger_topic.clone();
+        let metadata = tokio::task::spawn_blocking(move || {
+            producer
+                .client()
+                .fetch_metadata(Some(&ledger_topic), Duration::from_secs(10))
+        })
+        .await
+        .map_err(|error| fail("open", &format!("Kafka metadata worker failed: {error}")))?
+        .map_err(|error| fail("open", &error.to_string()))?;
         let topic = metadata
             .topics()
             .iter()
@@ -2326,7 +2465,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         let table = batch
             .table_payload()
             .map_err(|_| fail("write", "the Kafka sink writes table batches only"))?;
-        let schema_hash = kafka_schema_hash(self.config.format, Some(table.schema().as_ref()));
+        let schema_hash = self.schema_hash_for(table.schema());
         if self
             .pending_schema_hash
             .as_ref()
@@ -2530,36 +2669,45 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
     }
 }
 
-/// Ordinary at-least-once Kafka sink for non-transactional plans.
+/// Ordinary pipelined at-least-once Kafka sink for non-transactional plans.
 pub struct OrdinaryKafkaSink {
     config: KafkaSinkConfig,
-    producer: FutureProducer,
-    lifecycle: OnceLock<ProducerLifecycle>,
+    producer: PipelinedKafkaProducer,
     sequence: u64,
 }
 
 impl OrdinaryKafkaSink {
-    /// Builds the idempotent producer.
+    /// Builds the pipelined producer.
     ///
     /// # Errors
     ///
     /// Returns the connector error when the producer cannot be created.
     pub fn new(config: KafkaSinkConfig) -> Result<Self> {
-        Self::new_with_password(config, None)
+        Self::new_with_options(config, None, &[])
     }
 
-    fn new_with_password(config: KafkaSinkConfig, password: Option<&SecretHandle>) -> Result<Self> {
+    fn new_with_options(
+        config: KafkaSinkConfig,
+        password: Option<&SecretHandle>,
+        producer_options: &[(&'static str, String)],
+    ) -> Result<Self> {
         let mut client =
             kafka_client_config(&config.bootstrap_servers, &config.security, password)?;
-        client.set("enable.idempotence", "true");
+        let acks_override = producer_options
+            .iter()
+            .find(|(k, _)| *k == ACKS_OPTION)
+            .map(|(_, v)| v.as_str());
+        if acks_override.is_none_or(|acks| acks == "all") {
+            client.set("enable.idempotence", "true");
+        }
         client.set("message.timeout.ms", "30000");
-        let producer: FutureProducer = client
-            .create()
-            .map_err(|error| fail("open", &error.to_string()))?;
+        for (key, value) in producer_options {
+            client.set(*key, value);
+        }
+        let producer = PipelinedKafkaProducer::new(&client)?;
         Ok(Self {
             config,
             producer,
-            lifecycle: OnceLock::new(),
             sequence: 0,
         })
     }
@@ -2574,20 +2722,11 @@ impl StreamSink for OrdinaryKafkaSink {
     async fn write(&mut self, batch: &Batch) -> Result<()> {
         let payload = encode_kafka_payload(self.config.format, batch)?;
         self.sequence += 1;
-        let record = FutureRecord::<Vec<u8>, Vec<u8>>::to(&self.config.topic).payload(&payload);
-        self.producer
-            .send(record, Duration::from_secs(10))
-            .await
-            .map_err(|(error, _message)| fail("write", &error.to_string()))?;
-        Ok(())
+        self.producer.enqueue(&self.config.topic, &payload).await
     }
 
     async fn close(&mut self) -> Result<()> {
-        blocking_producer_call(&self.producer, &self.lifecycle, "close", |producer| {
-            producer.flush(Duration::from_secs(30))
-        })
-        .await?;
-        Ok(())
+        self.producer.flush(Duration::from_secs(30), "close").await
     }
 }
 
@@ -2788,6 +2927,16 @@ const SINK_ONLY_OPTIONS: &[&str] = &[
     "output",
     "max_epoch_rows",
     "max_epoch_bytes",
+    TRANSACTIONAL_OPTION,
+    "linger.ms",
+    "batch.size",
+    "batch.num.messages",
+    "queue.buffering.max.messages",
+    "queue.buffering.max.kbytes",
+    "message.max.bytes",
+    "socket.send.buffer.bytes",
+    COMPRESSION_CODEC_OPTION,
+    ACKS_OPTION,
 ];
 
 #[async_trait]
@@ -2929,7 +3078,16 @@ impl ConnectorSinkFactory for KafkaSinkFactory {
     }
 
     fn validate(&self, options: &JsonMap) -> Result<()> {
-        KafkaSinkConfig::from_options(options).map(drop)
+        KafkaSinkSettings::from_options(options).map(drop)
+    }
+
+    fn capabilities(&self, options: &JsonMap) -> Result<ConnectorCapabilities> {
+        let settings = KafkaSinkSettings::from_options(options)?;
+        let mut capabilities = self.descriptor.capabilities;
+        if !settings.transactional {
+            capabilities.transaction = TransactionSupport::None;
+        }
+        Ok(capabilities)
     }
 
     async fn open(
@@ -2938,11 +3096,12 @@ impl ConnectorSinkFactory for KafkaSinkFactory {
         secrets: &dyn SecretResolver,
     ) -> Result<Box<dyn StreamSink>> {
         avro::reject_secret(secrets)?;
-        let config = KafkaSinkConfig::from_options(options)?;
-        let password = config.security.resolve_password(secrets)?;
-        Ok(Box::new(OrdinaryKafkaSink::new_with_password(
-            config,
+        let settings = KafkaSinkSettings::from_options(options)?;
+        let password = settings.config.security.resolve_password(secrets)?;
+        Ok(Box::new(OrdinaryKafkaSink::new_with_options(
+            settings.config,
             password.as_ref(),
+            &settings.producer_options,
         )?))
     }
 
@@ -2952,10 +3111,15 @@ impl ConnectorSinkFactory for KafkaSinkFactory {
         secrets: &dyn SecretResolver,
     ) -> Result<Option<Box<dyn TransactionalStreamSink>>> {
         avro::reject_secret(secrets)?;
-        let config = KafkaSinkConfig::from_options(options)?;
-        let password = config.security.resolve_password(secrets)?;
-        Ok(Some(Box::new(TransactionalKafkaSink::new_with_password(
-            config, password,
+        let settings = KafkaSinkSettings::from_options(options)?;
+        if !settings.transactional {
+            return Ok(None);
+        }
+        let password = settings.config.security.resolve_password(secrets)?;
+        Ok(Some(Box::new(TransactionalKafkaSink::new_with_options(
+            settings.config,
+            password,
+            &settings.producer_options,
         )?)))
     }
 }
@@ -3011,11 +3175,45 @@ fn kafka_connector_descriptor() -> ConnectorDescriptor {
                 "queued.max.messages.kbytes".into(),
                 serde_json::json!("u64"),
             ),
+            ("queued.min.messages".into(), serde_json::json!("u64")),
+            ("fetch.min.bytes".into(), serde_json::json!("u64")),
+            ("fetch.wait.max.ms".into(), serde_json::json!("u64")),
+            ("max.partition.fetch.bytes".into(), serde_json::json!("u64")),
+            ("fetch.max.bytes".into(), serde_json::json!("u64")),
+            (
+                "socket.receive.buffer.bytes".into(),
+                serde_json::json!("u64"),
+            ),
             ("ledger_topic".to_string(), serde_json::json!("string")),
             ("pipeline".to_string(), serde_json::json!("string")),
             ("output".to_string(), serde_json::json!("string")),
             ("max_epoch_rows".to_string(), serde_json::json!("u64")),
             ("max_epoch_bytes".to_string(), serde_json::json!("u64")),
+            (
+                TRANSACTIONAL_OPTION.to_string(),
+                serde_json::json!("boolean"),
+            ),
+            ("linger.ms".to_string(), serde_json::json!("u64")),
+            ("batch.size".to_string(), serde_json::json!("u64")),
+            ("batch.num.messages".to_string(), serde_json::json!("u64")),
+            (
+                "queue.buffering.max.messages".to_string(),
+                serde_json::json!("u64"),
+            ),
+            (
+                "queue.buffering.max.kbytes".to_string(),
+                serde_json::json!("u64"),
+            ),
+            ("message.max.bytes".to_string(), serde_json::json!("u64")),
+            (
+                "socket.send.buffer.bytes".to_string(),
+                serde_json::json!("u64"),
+            ),
+            (
+                COMPRESSION_CODEC_OPTION.to_string(),
+                serde_json::json!("string"),
+            ),
+            (ACKS_OPTION.to_string(), serde_json::json!("string")),
         ]),
         secret_slots: ["sasl_password".to_string(), avro::SECRET_SLOT.to_string()]
             .into_iter()
@@ -4143,6 +4341,71 @@ mod tests {
         assert_eq!(
             capabilities.native_watermarks,
             calc_flow::NativeWatermarkCapability::NeverEmits
+        );
+    }
+
+    #[tokio::test]
+    async fn kafka_non_transactional_sink_and_tuning_options_configure_clients() {
+        let mut src_opts = source_options("json");
+        src_opts.insert("fetch.min.bytes".into(), Value::from(65_536));
+        src_opts.insert("fetch.wait.max.ms".into(), Value::from(20));
+        src_opts.insert("max.partition.fetch.bytes".into(), Value::from(4_194_304));
+        src_opts.insert("fetch.max.bytes".into(), Value::from(67_108_864));
+        src_opts.insert("queued.min.messages".into(), Value::from(200_000));
+        src_opts.insert("socket.receive.buffer.bytes".into(), Value::from(1_048_576));
+        calc_flow::validate_connector_options(
+            &KafkaSourceFactory::new().read_descriptor(),
+            &src_opts,
+        )
+        .expect("source tuning options are declared");
+        let parsed = KafkaSourceFactory::parse_source_options(&src_opts)
+            .expect("source tuning options parse");
+        let client = parsed.client_config(None).unwrap();
+        assert_eq!(client.get("fetch.min.bytes"), Some("65536"));
+        assert_eq!(client.get("max.partition.fetch.bytes"), Some("4194304"));
+
+        let mut sink_opts = JsonMap::from([
+            (
+                "bootstrap_servers".into(),
+                Value::String("localhost:1".into()),
+            ),
+            ("topic".into(), Value::String("out".into())),
+            ("format".into(), Value::String("json".into())),
+            ("transactional".into(), Value::Bool(false)),
+            ("linger.ms".into(), Value::from(2)),
+            ("batch.size".into(), Value::from(524_288)),
+            ("batch.num.messages".into(), Value::from(20_000)),
+            ("queue.buffering.max.messages".into(), Value::from(500_000)),
+            ("queue.buffering.max.kbytes".into(), Value::from(524_288)),
+            ("message.max.bytes".into(), Value::from(4_194_304)),
+            ("socket.send.buffer.bytes".into(), Value::from(1_048_576)),
+            ("compression.codec".into(), Value::String("lz4".into())),
+            ("acks".into(), Value::String("1".into())),
+        ]);
+        let sink_factory = KafkaSinkFactory::new();
+        calc_flow::validate_connector_options(&sink_factory.write_descriptor(), &sink_opts)
+            .expect("ordinary sink tuning options are declared");
+        let caps = sink_factory.capabilities(&sink_opts).unwrap();
+        assert_eq!(caps.transaction, TransactionSupport::None);
+        assert!(
+            sink_factory
+                .open_transactional(&sink_opts, &NoSecrets)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sink_factory
+            .open(&sink_opts, &NoSecrets)
+            .await
+            .expect("ordinary pipelined Kafka sink opens without ledger_topic");
+
+        sink_opts.insert("transactional".into(), Value::Bool(true));
+        sink_opts.insert("ledger_topic".into(), Value::String("ledger".into()));
+        sink_opts.insert("pipeline".into(), Value::String("pipe".into()));
+        sink_opts.insert("output".into(), Value::String("out".into()));
+        assert!(
+            KafkaSinkConfig::from_options(&sink_opts).is_err(),
+            "transactional sinks must reject acks != all"
         );
     }
 }
