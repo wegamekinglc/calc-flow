@@ -645,7 +645,7 @@ class EngineCase:
             self.events = stream_events(
                 self.data.table,
                 self.data.entities,
-                close_windows=scenario == "window_sum",
+                scenario=scenario,
                 batch_rows=case.get("batch_rows", BATCH_ROWS),
                 checkpoint_split=case.get("checkpoint_interval_millis") is not None,
             )
