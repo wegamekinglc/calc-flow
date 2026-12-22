@@ -713,7 +713,7 @@ class CommonJoinReleaseTests(unittest.IsolatedAsyncioTestCase):
         from types import ModuleType
         from unittest.mock import Mock
 
-        from scripts.benchmark_suite.rust_harness import common_join_harness
+        from scripts.benchmark_suite.rust_harness import common_harness
         from scripts.release_performance import prepare, rust_identities
         from scripts.test_benchmark_rust_harness import (
             BENCH,
@@ -742,7 +742,7 @@ class CommonJoinReleaseTests(unittest.IsolatedAsyncioTestCase):
 
             async def build(source, output, _shared, *, targets):
                 self.assertEqual(targets, (TARGET,))
-                with common_join_harness(source, output, TARGET) as mirror:
+                with common_harness(source, output, TARGET) as mirror:
                     messages = [
                         artifact(mirror, dependency=True),
                         artifact(mirror, dependency=False),
@@ -792,7 +792,7 @@ class CommonJoinReleaseTests(unittest.IsolatedAsyncioTestCase):
 
     def test_persisted_join_provenance_rejects_equal_tampered_effective_hashes(self):
         from scripts.benchmark_suite.rust_harness import (
-            common_join_harness,
+            common_harness,
             with_measured_harness,
         )
         from scripts.release_performance import _verify_rust_provenance
@@ -819,7 +819,7 @@ class CommonJoinReleaseTests(unittest.IsolatedAsyncioTestCase):
             ):
                 for side, source in (("baseline", baseline), ("candidate", candidate)):
                     output = root / "output" / "rust-builds" / side
-                    with common_join_harness(source, output, TARGET):
+                    with common_harness(source, output, TARGET):
                         pass
                     identity = with_measured_harness(
                         build_provenance(source, [BENCH]), output
@@ -839,7 +839,7 @@ class CommonJoinReleaseTests(unittest.IsolatedAsyncioTestCase):
 
     def test_same_old_products_use_effective_harness_bytes_and_migration(self):
         from scripts.benchmark_suite.rust_harness import (
-            common_join_harness,
+            common_harness,
             with_measured_harness,
         )
         from scripts.release_performance import rust_identities
@@ -865,7 +865,7 @@ class CommonJoinReleaseTests(unittest.IsolatedAsyncioTestCase):
                     source = root / side
                     checkout(source, b"old")
                     output = root / "output" / side
-                    with common_join_harness(source, output, TARGET):
+                    with common_harness(source, output, TARGET):
                         pass
                     identity = with_measured_harness(
                         build_provenance(source, [BENCH]), output

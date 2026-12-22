@@ -844,9 +844,16 @@ A declaration also retires cases its candidate source removed: when the
 candidate measured that target, a case only the baseline blocks still report
 is dropped instead of failing as a missing block. Without a declaration, a
 removed case still fails.
-The common Join harness requires an exact migration declaration when run
-against a supported baseline with different benchmark source. Both products
-run the same five-case inventory.
+The Join and SQL/DataFusion targets each compile a common harness against
+both product revisions. Each requires its own exact migration declaration
+when the baseline benchmark source differs. Join retains its five cases.
+The seven SQL cases use the same queries on both sides, including a table
+alias that keeps the arithmetic projection on matching DataFusion plans.
+The SQL binary reads its product's lock at build time so the dependency
+fingerprint survives cleanup of the temporary build directory.
+Two pinned DataFusion 55 baselines retain their six-case SQL harness after
+the exact migration check. They predate native ASOF JOIN, so the seventh
+case remains new coverage against those baselines.
 
 ### Join/ASOF acquisition protocol
 

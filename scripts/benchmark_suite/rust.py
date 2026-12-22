@@ -20,15 +20,18 @@ from scripts.benchmark_suite.dependency_migrations import (
 )
 from scripts.benchmark_suite.join_materialization import materialization_rows
 from scripts.benchmark_suite.legacy import combine_blocks
-from scripts.benchmark_suite.migrations import declared_migrations, load_migrations
+from scripts.benchmark_suite.migrations import (
+    BENCH_SOURCE,
+    declared_migrations,
+    load_migrations,
+)
 from scripts.benchmark_suite.normalize import criterion_rows, read_json
 from scripts.benchmark_suite.process import ROOT, child_environment, command
 from scripts.benchmark_suite.provenance import harness_sha256
 from scripts.benchmark_suite.rust_harness import (
-    TARGET as JOIN_HARNESS_TARGET,
-)
-from scripts.benchmark_suite.rust_harness import (
-    common_join_harness,
+    COMMON_HARNESSES,
+    common_harness,
+    frozen_sql,
     with_harness_migrations,
     with_measured_harness,
 )
@@ -135,7 +138,7 @@ async def build_binaries(
                 "--message-format=json",
             ]
         )
-        with common_join_harness(source, output, target) as build_source:
+        with common_harness(source, output, target) as build_source:
             await command(
                 argv,
                 cwd=build_source,
@@ -647,7 +650,9 @@ def _require_common_harness(provenance: dict) -> None:
     candidate = candidate_identity.get("measured_harnesses", {})
     baseline_targets = baseline_identity.get("scoped_workload_fingerprints", {})
     candidate_targets = candidate_identity["scoped_workload_fingerprints"]
-    shared = baseline_targets.keys() & candidate_targets.keys() & {JOIN_HARNESS_TARGET}
+    shared = (
+        baseline_targets.keys() & candidate_targets.keys() & COMMON_HARNESSES.keys()
+    )
     for target in baseline.keys() | candidate.keys() | shared:
         if _candidate_only_harness(target, baseline_identity, candidate_identity):
             continue
@@ -665,9 +670,16 @@ def _require_common_harness(provenance: dict) -> None:
 
 
 def _candidate_only_harness(target: str, baseline: dict, candidate: dict) -> bool:
+    original = baseline.get("workload_identity", {}).get(
+        BENCH_SOURCE.format(target=target)
+    )
     return (
-        target not in baseline.get("scoped_workload_fingerprints", {})
+        (
+            target not in baseline.get("scoped_workload_fingerprints", {})
+            or frozen_sql(target, original)
+        )
         and target in candidate["scoped_workload_fingerprints"]
+        and target in candidate.get("measured_harnesses", {})
         and target not in baseline.get("measured_harnesses", {})
     )
 

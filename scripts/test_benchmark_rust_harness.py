@@ -12,7 +12,7 @@ from scripts.benchmark_suite import rust_harness
 from scripts.benchmark_suite.migrations import declared_migrations
 from scripts.benchmark_suite.rust import _stamp_fingerprints, build_binaries
 from scripts.benchmark_suite.rust_harness import (
-    common_join_harness,
+    common_harness,
     with_measured_harness,
 )
 from scripts.benchmark_suite.rust_provenance import compiled_dependencies
@@ -21,16 +21,22 @@ from scripts.toolkit import command_output, fingerprint_json
 
 TARGET = "stream_join_perf"
 BENCH = Path(f"crates/calc-flow/benches/{TARGET}.rs")
+SQL = "sql_datafusion_performance"
+SQL_BENCH = BENCH.with_name(f"{SQL}.rs")
 
 
 def digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def checkout(root: Path, contents: bytes, lock: str = "product lock") -> str:
+def checkout(
+    root: Path, contents: bytes, lock: str = "product lock", *, sql: bytes | None = None
+) -> str:
     path = root / BENCH
     path.parent.mkdir(parents=True)
     path.write_bytes(contents)
+    if sql is not None:
+        (root / SQL_BENCH).write_bytes(sql)
     (root / "Cargo.lock").write_text(lock, encoding="utf-8")
     for argv in (
         ["git", "init", "-q", str(root)],
@@ -50,7 +56,9 @@ def checkout(root: Path, contents: bytes, lock: str = "product lock") -> str:
     return command_output(["git", "rev-parse", "HEAD"], cwd=root)
 
 
-def registry(root: Path, baseline: bytes, candidate: bytes) -> None:
+def registry(
+    root: Path, baseline: bytes, candidate: bytes, *, target: str = TARGET
+) -> None:
     path = root / "benchmarks/rust-workload-migrations.json"
     path.parent.mkdir(parents=True)
     path.write_text(
@@ -59,10 +67,10 @@ def registry(root: Path, baseline: bytes, candidate: bytes) -> None:
                 "schema": "calc-flow.rust-workload-migrations.v1",
                 "migrations": [
                     {
-                        "target": TARGET,
+                        "target": target,
                         "baseline_sha256": digest(baseline),
                         "candidate_sha256": digest(candidate),
-                        "reason": "Prepare checkpoint before handler on both products",
+                        "reason": "Run the same benchmark on both products",
                         "reference": "benchmark followup",
                     }
                 ],
@@ -72,12 +80,105 @@ def registry(root: Path, baseline: bytes, candidate: bytes) -> None:
     )
 
 
+class CommonSqlHarnessTests(unittest.TestCase):
+    def test_only_declared_pre_asof_sql_uses_the_frozen_baseline(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            baseline, candidate = root / "baseline", root / "candidate"
+            checkout(baseline, b"join", sql=b"six cases")
+            checkout(candidate, b"join", sql=b"seven cases")
+            registry(candidate, b"six cases", b"seven cases", target=SQL)
+            output = root / "output"
+            frozen = digest(b"six cases")
+            identity = {
+                "scoped_workload_fingerprints": {SQL: "legacy"},
+                "workload_identity": {SQL_BENCH.as_posix(): frozen},
+                "machine_fingerprint": "machine",
+            }
+            current = {
+                "scoped_workload_fingerprints": {SQL: "current"},
+                "measured_harnesses": {
+                    SQL: {"measured_sha256": digest(b"seven cases")}
+                },
+                "machine_fingerprint": "machine",
+            }
+            with (
+                patch.object(rust_harness, "ROOT", candidate),
+                patch.object(rust_harness, "PRE_ASOF_SQL", {frozen}),
+                patch("scripts.benchmark_suite.rust.target_dependency_fingerprint"),
+            ):
+                with common_harness(baseline, output, SQL) as source:
+                    self.assertEqual(source, baseline)
+                self.assertEqual(with_measured_harness(identity, output), identity)
+                pair = {"baseline": identity, "candidate": current}
+                stamps = _stamp_fingerprints(
+                    pair, {SQL: {"reference": "benchmark followup"}}
+                )
+                self.assertEqual(stamps["baseline"][SQL], stamps["candidate"][SQL])
+                with (
+                    patch.object(rust_harness, "load_migrations", return_value=[]),
+                    self.assertRaisesRegex(ValueError, "declared.*migration"),
+                    common_harness(baseline, output, SQL),
+                ):
+                    self.fail("frozen SQL entered a build without a migration")
+                identity["workload_identity"][SQL_BENCH.as_posix()] = digest(b"unknown")
+                with self.assertRaisesRegex(ValueError, "common.*harness"):
+                    _stamp_fingerprints(pair, {})
+
+    def test_projection_migration_is_pinned_to_the_published_harness(self):
+        original = "5f27dab38bb1aece7ed27d2ad219c0c1f2342fa410e25499d61de654299ab87f"
+        measured = digest((rust_harness.ROOT / SQL_BENCH).read_bytes())
+        for source in (original, *rust_harness.PRE_ASOF_SQL):
+            with self.subTest(source=source):
+                migration = rust_harness._declaration(SQL, source, measured)
+                self.assertIsNotNone(migration)
+                self.assertEqual(migration["target"], SQL)
+
+    def test_sql_and_join_use_independent_attestations_on_the_same_product(self):
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            baseline, candidate = root / "baseline", root / "candidate"
+            product = checkout(baseline, b"join", sql=b"old SQL")
+            checkout(candidate, b"join", sql=b"new SQL")
+            registry(candidate, b"old SQL", b"new SQL", target=SQL)
+            output = root / "output"
+            identity = {
+                "git_sha": product,
+                "scoped_workload_fingerprints": {TARGET: "join", SQL: "sql"},
+                "workload_identity": {
+                    BENCH.as_posix(): digest(b"join"),
+                    SQL_BENCH.as_posix(): digest(b"old SQL"),
+                },
+            }
+            with patch.object(rust_harness, "ROOT", candidate):
+                for target in (TARGET, SQL):
+                    with common_harness(baseline, output, target) as mirror:
+                        expected = b"new SQL" if target == SQL else b"old SQL"
+                        self.assertEqual((mirror / SQL_BENCH).read_bytes(), expected)
+                        self.assertEqual(
+                            (baseline / SQL_BENCH).read_bytes(), b"old SQL"
+                        )
+                measured = with_measured_harness(identity, output)
+                records = measured["measured_harnesses"]
+                self.assertEqual(set(records), {TARGET, SQL})
+                self.assertEqual(records[SQL]["support_files"], {})
+                self.assertEqual(records[SQL]["measured_sha256"], digest(b"new SQL"))
+                self.assertEqual(records[SQL]["original_sha256"], digest(b"old SQL"))
+                self.assertIsNone(records[TARGET]["migration_reference"])
+                self.assertEqual(
+                    rust_harness.revalidate_measured_harness(measured), measured
+                )
+                records[SQL]["measured_sha256"] = digest(b"old SQL")
+                with self.assertRaisesRegex(ValueError, "attestation"):
+                    rust_harness.revalidate_measured_harness(measured)
+
+
 class CommonJoinHarnessTests(unittest.TestCase):
     def test_published_release_join_accepts_the_declared_common_harness(self):
         # Published 61a81f20 source; other byte pairs still require declarations.
         original = "2533de442d20cc252c0fbef406777d6d080ae901fb1a5e247078d807a771213b"
         measured = digest((rust_harness.ROOT / BENCH).read_bytes())
-        declaration = rust_harness._declaration(original, measured)
+        declaration = rust_harness._declaration(TARGET, original, measured)
         self.assertIsNotNone(declaration)
         self.assertEqual(declaration["target"], TARGET)
         self.assertEqual(declaration["baseline_sha256"], original)
@@ -121,7 +222,7 @@ class CommonJoinHarnessTests(unittest.TestCase):
             registry(candidate, original, measured)
             output = root / "output"
             with patch("scripts.benchmark_suite.rust_harness.ROOT", candidate):
-                with common_join_harness(baseline, output, TARGET) as mirror:
+                with common_harness(baseline, output, TARGET) as mirror:
                     for support, contents in supports.items():
                         self.assertEqual((mirror / support).read_bytes(), contents)
                         self.assertFalse((baseline / support).exists())
@@ -239,7 +340,7 @@ class CommonJoinHarnessTests(unittest.TestCase):
                 original = (source / BENCH).read_bytes()
                 output = root / "output" / side
                 with patch("scripts.benchmark_suite.rust_harness.ROOT", candidate):
-                    with common_join_harness(source, output, TARGET) as build_source:
+                    with common_harness(source, output, TARGET) as build_source:
                         self.assertNotEqual(build_source, source)
                         self.assertEqual((build_source / BENCH).read_bytes(), current)
                         self.assertEqual((source / BENCH).read_bytes(), original)
@@ -280,7 +381,7 @@ class CommonJoinHarnessTests(unittest.TestCase):
                     with (
                         patch("scripts.benchmark_suite.rust_harness.ROOT", candidate),
                         self.assertRaises(type(exception)),
-                        common_join_harness(
+                        common_harness(
                             baseline, root / "output", TARGET
                         ) as build_source,
                     ):
@@ -302,7 +403,7 @@ class CommonJoinHarnessTests(unittest.TestCase):
             with (
                 patch("scripts.benchmark_suite.rust_harness.ROOT", candidate),
                 self.assertRaisesRegex(ValueError, "declared.*migration"),
-                common_join_harness(baseline, root / "output", TARGET),
+                common_harness(baseline, root / "output", TARGET),
             ):
                 self.fail("unknown workload entered a build")
             self.assertEqual((baseline / BENCH).read_bytes(), b"unknown")
@@ -318,7 +419,7 @@ class CommonJoinHarnessTests(unittest.TestCase):
             with (
                 patch("scripts.benchmark_suite.rust_harness.ROOT", candidate),
                 self.assertRaisesRegex(ValueError, "clean tracked worktree"),
-                common_join_harness(baseline, root / "output", TARGET),
+                common_harness(baseline, root / "output", TARGET),
             ):
                 self.fail("dirty product entered a build")
             self.assertEqual((baseline / BENCH).read_bytes(), b"old")
@@ -345,7 +446,7 @@ class CommonJoinHarnessTests(unittest.TestCase):
             registry(candidate, b"old", b"current")
             output = root / "output"
             with patch("scripts.benchmark_suite.rust_harness.ROOT", candidate):
-                with common_join_harness(baseline, output, TARGET):
+                with common_harness(baseline, output, TARGET):
                     pass
                 path = output / f"build-{TARGET}.harness.json"
                 original = json.loads(path.read_text())
@@ -469,11 +570,16 @@ class CommonJoinHarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "common.*harness"):
                 _stamp_fingerprints(provenance, {})
 
-    def test_shared_join_missing_both_attestations_fails_closed(self):
+    def test_shared_harness_missing_both_attestations_fails_closed(self):
+        for target in (TARGET, SQL):
+            with self.subTest(target=target):
+                self._assert_missing_attestations_rejected(target)
+
+    def _assert_missing_attestations_rejected(self, target):
         provenance = {
             side: {
                 "machine_fingerprint": "machine",
-                "scoped_workload_fingerprints": {TARGET: "shared"},
+                "scoped_workload_fingerprints": {target: "shared"},
             }
             for side in ("baseline", "candidate")
         }

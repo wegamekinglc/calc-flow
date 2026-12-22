@@ -293,10 +293,16 @@ def _requires_dependency_validation(report: dict) -> bool:
 def _report_dependency_stamps(report: dict) -> dict:
     from scripts.benchmark_suite.migrations import declared_migrations, load_migrations
     from scripts.benchmark_suite.rust import _stamp_fingerprints
-    from scripts.benchmark_suite.rust_harness import with_harness_migrations
+    from scripts.benchmark_suite.rust_harness import (
+        revalidate_measured_harness,
+        with_harness_migrations,
+    )
 
     provenance = report["provenance"]
     _validate_release_provenance(provenance, report)
+    # Matching dependencies do not establish which product ran the shared bench.
+    for identity in provenance.values():
+        revalidate_measured_harness(identity)
     migrations = load_migrations(ROOT)
     applied = with_harness_migrations(
         declared_migrations(provenance, migrations), provenance, migrations
