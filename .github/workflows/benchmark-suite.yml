@@ -386,8 +386,20 @@ jobs:
           KAFKA_HISTORY_CONTAINER: ${{ job.services.kafka.id }}
         run: |
           mkdir -p target/benchmark-results/kafka-history
-          timeout 2m sudo apt-get update -q -o Acquire::Retries=3
-          timeout 5m sudo apt-get install -y --no-install-recommends kcat libcurl4-openssl-dev
+          log=target/benchmark-results/kafka-history/prepare.log
+          apt=(sudo apt-get -o Acquire::Retries=3
+               -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          packages=(install -y --no-install-recommends kcat libcurl4-openssl-dev)
+          timeout 2m "${apt[@]}" update -q 2>&1 | tee "$log"
+          # Reuse cached archives after a slow mirror without retrying dpkg.
+          download_packages() {
+            timeout 5m "${apt[@]}" --download-only "${packages[@]}" 2>&1 | tee -a "$log"
+          }
+          download_packages || {
+            echo "Retrying Kafka dependency downloads once after exit $?" | tee -a "$log"
+            download_packages
+          }
+          timeout 5m sudo apt-get --no-download "${packages[@]}" 2>&1 | tee -a "$log"
           topic="cf-kafka-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           for attempt in {1..15}; do
             if timeout 10s docker exec "$KAFKA_HISTORY_CONTAINER" /opt/kafka/bin/kafka-topics.sh \
