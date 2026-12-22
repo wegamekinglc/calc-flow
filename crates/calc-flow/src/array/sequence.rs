@@ -10,6 +10,7 @@ mod indicator;
 mod macd;
 mod mean;
 pub(in crate::array) mod stddev;
+mod stddev_fast;
 
 #[cfg(test)]
 mod codec_tests;

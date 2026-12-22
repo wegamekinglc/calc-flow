@@ -226,13 +226,21 @@ impl DispersionFamily {
         if centered < 0.0 { 0.0 } else { centered }
     }
 
-    fn loses_dispersion(&self, count: u64) -> bool {
+    pub(crate) fn loses_dispersion(&self, count: u64) -> bool {
         loses_dispersion(self.offsets, self.squares, count)
     }
 
     #[inline]
-    fn is_non_finite(&self) -> bool {
+    pub(crate) fn is_non_finite(&self) -> bool {
         self.enabled && (self.offsets.is_non_finite() || self.squares.is_non_finite())
+    }
+
+    pub(crate) fn requires_scaling(&self) -> bool {
+        let offsets = self.offsets.read();
+        let squares = self.squares.read();
+        !squares.is_finite()
+            || !(offsets * offsets).is_finite()
+            || squares.abs() < f64::MIN_POSITIVE
     }
 
     #[cfg(test)]

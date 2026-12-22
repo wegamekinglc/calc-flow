@@ -3,8 +3,10 @@ use crate::Result;
 
 mod axis;
 pub(super) mod dispersion;
+mod dispersion_fast;
 mod exact;
 mod exact_fast;
+mod extrema_fast;
 
 pub(super) use axis::{reduce_checked, reduce_unchecked};
 

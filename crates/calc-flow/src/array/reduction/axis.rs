@@ -18,6 +18,12 @@ type Check<'a> = &'a mut dyn FnMut() -> Result<()>;
 #[cfg(test)]
 pub(super) static FAST_EXACT_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(super) static FAST_EXTREMA_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(super) static FAST_DISPERSION_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 pub(in crate::array) fn reduce_unchecked(
     input: ArrayView<'_>,
@@ -25,7 +31,7 @@ pub(in crate::array) fn reduce_unchecked(
     options: ReductionOptions,
     execution: &ArrayExecutionOptions,
 ) -> Result<NativeArray> {
-    if let Some(fast) = try_dense_exact(input, operation, options, execution, None) {
+    if let Some(fast) = try_dense_fast(input, operation, options, execution, None) {
         return fast;
     }
     reduce_checked(input, operation, options, execution, &mut || Ok(()))
@@ -39,7 +45,7 @@ pub(in crate::array) fn reduce_checked(
     check: Check<'_>,
 ) -> Result<NativeArray> {
     check()?;
-    if let Some(fast) = try_dense_exact(input, operation, options, execution, Some(check)) {
+    if let Some(fast) = try_dense_fast(input, operation, options, execution, Some(check)) {
         return fast;
     }
     reduce_fallback(input, operation, options, execution, check)
@@ -78,37 +84,44 @@ fn reduce_fallback(
     }
 }
 
-fn eligible_dense_exact(
+fn eligible_dense_fast(
     input: ArrayView<'_>,
     operation: Reduction,
 ) -> Option<crate::array::FloatValues<'_>> {
-    if !matches!(operation, Reduction::Sum | Reduction::Mean) || input.has_nulls() {
+    if input.has_nulls() {
+        return None;
+    }
+    if matches!(
+        operation,
+        Reduction::Variance { ddof } | Reduction::Stddev { ddof } if ddof > 1
+    ) {
         return None;
     }
     input.packed_float()
 }
 
-fn try_dense_exact(
+fn try_dense_fast(
     input: ArrayView<'_>,
     operation: Reduction,
     options: ReductionOptions,
     execution: &ArrayExecutionOptions,
     check: Option<Check<'_>>,
 ) -> Option<Result<NativeArray>> {
-    let packed = eligible_dense_exact(input, operation)?;
+    let packed = eligible_dense_fast(input, operation)?;
     let plan = match Lanes::new(input, options) {
         Ok(plan) => plan,
         Err(err) => return Some(Err(err)),
     };
-    if plan.count == 0 || plan.len == 0 {
+    let min_samples = operation.ddof().map_or(1, |d| usize::from(d) + 1);
+    if plan.count == 0 || plan.len < min_samples {
         return None;
     }
-    Some(run_dense_exact_admitted(
+    Some(run_dense_fast_admitted(
         input, packed, plan, operation, options, execution, check,
     ))
 }
 
-fn run_dense_exact_admitted(
+fn run_dense_fast_admitted(
     input: ArrayView<'_>,
     packed: crate::array::FloatValues<'_>,
     plan: Lanes,
@@ -121,7 +134,17 @@ fn run_dense_exact_admitted(
         super::reduction_requirements(input.dtype(), input.shape(), false, operation, options)?;
     let scratch = scratch_bytes(plan, false, predicted_scratch);
     execution.validate_allocation(count, bytes, scratch)?;
-    super::exact_fast::reduce_dense_exact(packed, plan, operation, check)
+    match operation {
+        Reduction::Sum | Reduction::Mean => {
+            super::exact_fast::reduce_dense_exact(packed, plan, operation, check)
+        }
+        Reduction::Min | Reduction::Max => {
+            super::extrema_fast::reduce_dense_extrema(packed, plan, operation, check)
+        }
+        Reduction::Variance { .. } | Reduction::Stddev { .. } => {
+            super::dispersion_fast::reduce_dense_dispersion(packed, plan, operation, check)
+        }
+    }
 }
 
 fn validate_dtype(dtype: ArrayDType) -> Result<()> {
@@ -597,5 +620,123 @@ mod tests {
                 .to_bits(),
             f64::from(f32::from_bits(1)).to_bits()
         );
+    }
+
+    fn assert_f64_bits_match(actual: &NativeArray, expected: &NativeArray) {
+        let a = actual.as_arrow().as_primitive::<Float64Type>().values();
+        let b = expected.as_arrow().as_primitive::<Float64Type>().values();
+        assert_eq!(
+            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    fn verify_f64_reduction(
+        view: ArrayView<'_>,
+        op: Reduction,
+        opts: ReductionOptions,
+        exec: &ArrayExecutionOptions,
+    ) {
+        let actual = reduce_unchecked(view, op, opts, exec).unwrap();
+        let checked = reduce_checked(view, op, opts, exec, &mut || Ok(())).unwrap();
+        let expected = reduce_fallback(view, op, opts, exec, &mut || Ok(())).unwrap();
+        assert_f64_bits_match(&actual, &expected);
+        assert_f64_bits_match(&checked, &expected);
+    }
+
+    fn verify_f32_extrema(
+        view: ArrayView<'_>,
+        op: Reduction,
+        opts: ReductionOptions,
+        exec: &ArrayExecutionOptions,
+    ) {
+        use datafusion::arrow::datatypes::Float32Type;
+
+        let actual = reduce_unchecked(view, op, opts, exec).unwrap();
+        let checked = reduce_checked(view, op, opts, exec, &mut || Ok(())).unwrap();
+        let expected = reduce_fallback(view, op, opts, exec, &mut || Ok(())).unwrap();
+        let b = expected.as_arrow().as_primitive::<Float32Type>().values();
+        let expected_bits: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+        for candidate in [&actual, &checked] {
+            let a = candidate.as_arrow().as_primitive::<Float32Type>().values();
+            let actual_bits: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits);
+        }
+    }
+
+    #[test]
+    fn dense_extrema_fast_path_matches_fallback_bit_exact() {
+        let exec = ArrayExecutionOptions::default();
+        let len = 140_000_usize;
+        let mut values: Vec<f64> = (0..len)
+            .map(|i| (f64::from(u32::try_from(i % 97).unwrap()) - 48.0) * 0.125 + 16.0)
+            .collect();
+        values[0] = -0.0;
+        values[1] = 0.0;
+        let arr = NativeArray::from_f64(values, vec![len], None).unwrap();
+
+        let ext_before = FAST_EXTREMA_HITS.load(Ordering::SeqCst);
+        for op in [Reduction::Min, Reduction::Max] {
+            verify_f64_reduction(arr.view(), op, ReductionOptions::default(), &exec);
+        }
+        assert!(
+            FAST_EXTREMA_HITS.load(Ordering::SeqCst) > ext_before,
+            "expected fast extrema path to execute"
+        );
+
+        let f32_vals: Vec<f32> = (0..70_000)
+            .map(|i| f32::from(u16::try_from(i % 251).unwrap()) * 0.25 - 30.0)
+            .collect();
+        let f32_arr = NativeArray::from_f32(f32_vals, vec![200, 350], None).unwrap();
+        for axis in [None, Some(0), Some(1)] {
+            let opts = ReductionOptions::default().with_axis(axis);
+            for op in [Reduction::Min, Reduction::Max] {
+                verify_f32_extrema(f32_arr.view(), op, opts, &exec);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_dispersion_fast_path_matches_fallback_bit_exact() {
+        let exec = ArrayExecutionOptions::default();
+        let len = 140_000_usize;
+        let values: Vec<f64> = (0..len)
+            .map(|i| (f64::from(u32::try_from(i % 97).unwrap()) - 48.0) * 0.125 + 16.0)
+            .collect();
+        let arr = NativeArray::from_f64(values, vec![len], None).unwrap();
+
+        let disp_before = FAST_DISPERSION_HITS.load(Ordering::SeqCst);
+        for op in [
+            Reduction::Variance { ddof: 0 },
+            Reduction::Variance { ddof: 1 },
+            Reduction::Stddev { ddof: 0 },
+            Reduction::Stddev { ddof: 1 },
+        ] {
+            verify_f64_reduction(arr.view(), op, ReductionOptions::default(), &exec);
+        }
+        assert!(
+            FAST_DISPERSION_HITS.load(Ordering::SeqCst) > disp_before,
+            "expected fast dispersion path to execute"
+        );
+
+        let rows = 64_usize;
+        let cols = 73_usize;
+        let mut mat: Vec<f64> = (0..rows * cols)
+            .map(|i| (f64::from(u32::try_from(i % 29).unwrap()) - 14.0) * 0.25)
+            .collect();
+        mat[0..cols].fill(7.0);
+        mat[cols] = f64::INFINITY;
+        let mat_arr = NativeArray::from_f64(mat, vec![rows, cols], None).unwrap();
+        let f32_mat: Vec<f32> = (0..rows * cols)
+            .map(|i| f32::from(u16::try_from(i % 29).unwrap()) * 0.25 - 3.0)
+            .collect();
+        let f32_arr = NativeArray::from_f32(f32_mat, vec![rows, cols], None).unwrap();
+        for target in [&mat_arr, &f32_arr] {
+            for axis in [None, Some(0), Some(1)] {
+                let opts = ReductionOptions::default().with_axis(axis);
+                verify_f64_reduction(target.view(), Reduction::Variance { ddof: 1 }, opts, &exec);
+                verify_f64_reduction(target.view(), Reduction::Stddev { ddof: 0 }, opts, &exec);
+            }
+        }
     }
 }
