@@ -347,10 +347,9 @@ def stream_events(
     table: pa.Table,
     entities: int,
     *,
-    close_windows: bool = False,
+    scenario: str | None = None,
     batch_rows: int | None = None,
     checkpoint_split: bool = False,
-    interval_join: bool = False,
 ) -> tuple:
     batch_rows = BATCH_ROWS if batch_rows is None else batch_rows
     # Never finalize half an entity tick before the next data batch.
@@ -365,10 +364,12 @@ def stream_events(
     for position, start in enumerate(starts):
         end = starts[position + 1] if position + 1 < len(starts) else table.num_rows
         part = table.slice(start, end - start)
-        if interval_join and checkpoint_split and batch_rows == BATCH_ROWS:
-            part = _interval_checkpoint_table(part)
-        elif batch_rows == BATCH_ROWS:
-            part = part.combine_chunks()
+        if batch_rows == BATCH_ROWS:
+            part = (
+                _interval_checkpoint_table(part)
+                if scenario == "interval_join" and checkpoint_split
+                else part.combine_chunks()
+            )
         end = start + part.num_rows
         events.append(
             Data(
@@ -387,7 +388,7 @@ def stream_events(
         events.append(
             Watermark(BASE + timedelta(microseconds=micros - int(BASE_MICROS)))
         )
-    if close_windows:
+    if scenario == "window_sum":
         # Close the final ten-second tumbling window before awaiting its output.
         final_tick = (table.num_rows - 1) // entities
         events.append(Watermark(BASE + timedelta(seconds=(final_tick // 10 + 1) * 10)))
