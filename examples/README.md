@@ -45,7 +45,7 @@ output, a Float64 band and Int32 maximum indices.
 ## Notebook
 
 Open the [DataFusion quickstart](notebooks/datafusion_quickstart.ipynb) in
-Jupyter with `calc-flow-python==2026.12.22` installed in that kernel's
+Jupyter with `calc-flow-python==2026.12.23` installed in that kernel's
 environment. It calculates gross order totals, filters them with SQL, and
 collects a named output from a reusable `Program`. It uses top-level `await`
 in the running IPython event loop. The synchronous script counterpart is

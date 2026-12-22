@@ -10,6 +10,13 @@ measurements. Use the current guides for supported behavior.
 ## 2026-12
 
 - 2026-12-22 — Prepare `calc-flow` and the portable `calc-flow-python`
+  distribution for version `2026.12.23`. Eligible batch queries can now
+  compute multiple rolling outputs and more cross-section operations in
+  parallel. Large streaming batches can compute rolling ranks, quantiles,
+  correlations, and covariances across entities in parallel. This release
+  also optimizes native array indicators, reductions, and matrix operations.
+
+- 2026-12-22 — Prepare `calc-flow` and the portable `calc-flow-python`
   distribution for version `2026.12.22`. This release speeds up rolling
   means, ordered SQL windows, and native array operations. Eligible
   streaming jobs can now run join probes, tumbling window sums, projections,
