@@ -205,4 +205,22 @@ mod tests {
         let err = tracker.check_failure("write").unwrap_err();
         assert!(err.to_string().contains("first error"), "{err}");
     }
+
+    #[tokio::test]
+    async fn delivery_tracker_wait_for_capacity_unblocks_on_release_and_error() {
+        let tracker = Arc::new(DeliveryTracker::new());
+        tracker.reserve(MAX_INFLIGHT_BYTES);
+        assert!(!tracker.has_capacity(1));
+        let releaser = Arc::clone(&tracker);
+        let handle = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            releaser.release(MAX_INFLIGHT_BYTES);
+        });
+        tracker.wait_for_capacity(1, "write").await.unwrap();
+        handle.await.unwrap();
+
+        tracker.record_failure("broker down".into());
+        let err = tracker.wait_for_capacity(1, "write").await.unwrap_err();
+        assert!(err.to_string().contains("broker down"), "{err}");
+    }
 }

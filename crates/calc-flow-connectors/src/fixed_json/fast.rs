@@ -643,27 +643,13 @@ impl<'a> JsonCursor<'a> {
         Err(FastError::Invalid(ERR_JSON))
     }
 
-    fn read_escaped_string<'s>(
-        &mut self,
-        start: usize,
-        scratch: &'s mut String,
-    ) -> Result<&'s str, FastError> {
-        scratch.clear();
-        push_utf8_segment(&self.bytes[start..self.pos], scratch)?;
-        let mut seg_start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                push_utf8_segment(&self.bytes[seg_start..self.pos], scratch)?;
+    fn scan_plain_str_chunk(&mut self, scratch: &mut String) -> Result<u8, FastError> {
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' || b == b'\\' {
+                push_utf8_segment(&self.bytes[start..self.pos], scratch)?;
                 self.pos += 1;
-                return Ok(scratch.as_str());
-            }
-            if b == b'\\' {
-                push_utf8_segment(&self.bytes[seg_start..self.pos], scratch)?;
-                self.pos += 1;
-                self.decode_escape(scratch)?;
-                seg_start = self.pos;
-                continue;
+                return Ok(b);
             }
             if b < 0x20 {
                 return Err(FastError::Invalid(ERR_JSON));
@@ -671,6 +657,21 @@ impl<'a> JsonCursor<'a> {
             self.pos += 1;
         }
         Err(FastError::Invalid(ERR_JSON))
+    }
+
+    fn read_escaped_string<'s>(
+        &mut self,
+        start: usize,
+        scratch: &'s mut String,
+    ) -> Result<&'s str, FastError> {
+        scratch.clear();
+        push_utf8_segment(&self.bytes[start..self.pos], scratch)?;
+        loop {
+            if self.scan_plain_str_chunk(scratch)? == b'"' {
+                return Ok(scratch.as_str());
+            }
+            self.decode_escape(scratch)?;
+        }
     }
 
     fn decode_escape(&mut self, scratch: &mut String) -> Result<(), FastError> {
@@ -932,4 +933,97 @@ fn parse_std_f64(slice: &[u8]) -> Result<f64, FastError> {
         .is_finite()
         .then_some(value)
         .ok_or(FastError::Invalid(ERR_SCHEMA))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::Schema;
+
+    fn all_types_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("i8", DataType::Int8, true),
+            Field::new("u8", DataType::UInt8, true),
+            Field::new("i64", DataType::Int64, false),
+            Field::new("u64", DataType::UInt64, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("ls", DataType::LargeUtf8, true),
+        ]))
+    }
+
+    #[test]
+    fn fast_decoder_rejects_malformed_numbers_strings_and_schema_violations() {
+        let schema = all_types_schema();
+        let bad_cases: &[&[u8]] = &[
+            b"",
+            b"   \n\t ",
+            b"[]",
+            b"{}",
+            br#"{"i64":null}"#,
+            br#"{"i64":1,"unknown":2}"#,
+            br#"{"i64":9223372036854775808}"#,
+            br#"{"i64":-9223372036854775809}"#,
+            br#"{"i64":1,"i8":200}"#,
+            br#"{"i64":1,"u8":-1}"#,
+            br#"{"i64":1,"u64":18446744073709551616}"#,
+            br#"{"i64":1,"u64":1e2}"#,
+            br#"{"i64":1,"f64":01}"#,
+            br#"{"i64":1,"f64":1.}"#,
+            br#"{"i64":1,"f64":1e}"#,
+            br#"{"i64":1,"f64":1e309}"#,
+            br#"{"i64":1,"f32":1e40}"#,
+            br#"{"i64":1,"b":yes}"#,
+            br#"{"i64":1,"s":"unterminated}"#,
+            b"{\"i64\":1,\"s\":\"ctrl\x01char\"}",
+            br#"{"i64":1,"s":"bad\qescape"}"#,
+            br#"{"i64":1,"s":"bad\u123"}"#,
+            br#"{"i64":1,"s":"bad\uZZZZ"}"#,
+            br#"{"i64":1,"s":"lone\uD83Dhi"}"#,
+            br#"{"i64":1,"s":"badlow\uD83D\u0041"}"#,
+            b"{\"i64\":1,\"s\":\"\xff\"}",
+            b"{\"i64\":1,\"s\":\"a\\n\xff\"}",
+            br#"{"i64":1,"s":"a\n"x}"#,
+        ];
+        for payload in bad_cases {
+            let err = decode_single(payload, &schema, 4, 65536).unwrap_err();
+            assert!(
+                matches!(err, FastError::Invalid(_)),
+                "{payload:?} -> {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_decoder_triggers_fallback_row_limit_byte_limit_and_reuses_reset_buffers() {
+        let schema = all_types_schema();
+        assert_eq!(
+            decode_single(br#"{"i64":1,"i64":2}"#, &schema, 4, 65536).unwrap_err(),
+            FastError::Fallback
+        );
+        assert_eq!(
+            decode_single(br#"{"i\u00364":1}"#, &schema, 4, 65536).unwrap_err(),
+            FastError::Fallback
+        );
+        assert_eq!(
+            decode_single(b"{\"i64\":1}\n{\"i64\":2}\n", &schema, 1, 65536).unwrap_err(),
+            FastError::RowLimit
+        );
+        assert_eq!(
+            decode_single(b"{\"i64\":1}", &schema, 4, 1).unwrap_err(),
+            FastError::Invalid(ERR_LIMITS)
+        );
+        let unsupported = Arc::new(Schema::new(vec![Field::new("bin", DataType::Binary, true)]));
+        assert!(FastGroupDecoder::new(&unsupported, 4).is_none());
+
+        let mut dec = FastGroupDecoder::new(&schema, 4).unwrap();
+        let row = br#"{"i64":7,"b":false,"f64":12345678901234567890.0,"f32":0.25,"s":"ok\t\r\b\f\/","ls":"a\nb"}"#;
+        assert_eq!(dec.push_payload(row, 4).unwrap(), 1);
+        assert_eq!(dec.flush().unwrap().num_rows(), 1);
+        // Second batch exercises needs_reset path across all FastCol impls.
+        assert_eq!(dec.push_payload(br#"{"i64":8}"#, 4).unwrap(), 1);
+        assert_eq!(dec.flush().unwrap().num_rows(), 1);
+    }
 }
