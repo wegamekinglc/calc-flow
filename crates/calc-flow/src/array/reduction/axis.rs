@@ -631,10 +631,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dense_extrema_fast_path_matches_fallback_bit_exact() {
+    fn verify_f64_reduction(
+        view: ArrayView<'_>,
+        op: Reduction,
+        opts: ReductionOptions,
+        exec: &ArrayExecutionOptions,
+    ) {
+        let actual = reduce_unchecked(view, op, opts, exec).unwrap();
+        let checked = reduce_checked(view, op, opts, exec, &mut || Ok(())).unwrap();
+        let expected = reduce_fallback(view, op, opts, exec, &mut || Ok(())).unwrap();
+        assert_f64_bits_match(&actual, &expected);
+        assert_f64_bits_match(&checked, &expected);
+    }
+
+    fn verify_f32_extrema(
+        view: ArrayView<'_>,
+        op: Reduction,
+        opts: ReductionOptions,
+        exec: &ArrayExecutionOptions,
+    ) {
         use datafusion::arrow::datatypes::Float32Type;
 
+        let actual = reduce_unchecked(view, op, opts, exec).unwrap();
+        let checked = reduce_checked(view, op, opts, exec, &mut || Ok(())).unwrap();
+        let expected = reduce_fallback(view, op, opts, exec, &mut || Ok(())).unwrap();
+        let b = expected.as_arrow().as_primitive::<Float32Type>().values();
+        let expected_bits: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+        for candidate in [&actual, &checked] {
+            let a = candidate.as_arrow().as_primitive::<Float32Type>().values();
+            let actual_bits: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits);
+        }
+    }
+
+    #[test]
+    fn dense_extrema_fast_path_matches_fallback_bit_exact() {
         let exec = ArrayExecutionOptions::default();
         let len = 140_000_usize;
         let mut values: Vec<f64> = (0..len)
@@ -646,26 +677,7 @@ mod tests {
 
         let ext_before = FAST_EXTREMA_HITS.load(Ordering::SeqCst);
         for op in [Reduction::Min, Reduction::Max] {
-            let actual =
-                reduce_unchecked(arr.view(), op, ReductionOptions::default(), &exec).unwrap();
-            let checked = reduce_checked(
-                arr.view(),
-                op,
-                ReductionOptions::default(),
-                &exec,
-                &mut || Ok(()),
-            )
-            .unwrap();
-            let expected = reduce_fallback(
-                arr.view(),
-                op,
-                ReductionOptions::default(),
-                &exec,
-                &mut || Ok(()),
-            )
-            .unwrap();
-            assert_f64_bits_match(&actual, &expected);
-            assert_f64_bits_match(&checked, &expected);
+            verify_f64_reduction(arr.view(), op, ReductionOptions::default(), &exec);
         }
         assert!(
             FAST_EXTREMA_HITS.load(Ordering::SeqCst) > ext_before,
@@ -679,19 +691,7 @@ mod tests {
         for axis in [None, Some(0), Some(1)] {
             let opts = ReductionOptions::default().with_axis(axis);
             for op in [Reduction::Min, Reduction::Max] {
-                let actual = reduce_unchecked(f32_arr.view(), op, opts, &exec).unwrap();
-                let checked =
-                    reduce_checked(f32_arr.view(), op, opts, &exec, &mut || Ok(())).unwrap();
-                let expected =
-                    reduce_fallback(f32_arr.view(), op, opts, &exec, &mut || Ok(())).unwrap();
-                for candidate in [&actual, &checked] {
-                    let a = candidate.as_arrow().as_primitive::<Float32Type>().values();
-                    let b = expected.as_arrow().as_primitive::<Float32Type>().values();
-                    assert_eq!(
-                        a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-                    );
-                }
+                verify_f32_extrema(f32_arr.view(), op, opts, &exec);
             }
         }
     }
@@ -712,26 +712,7 @@ mod tests {
             Reduction::Stddev { ddof: 0 },
             Reduction::Stddev { ddof: 1 },
         ] {
-            let actual =
-                reduce_unchecked(arr.view(), op, ReductionOptions::default(), &exec).unwrap();
-            let checked = reduce_checked(
-                arr.view(),
-                op,
-                ReductionOptions::default(),
-                &exec,
-                &mut || Ok(()),
-            )
-            .unwrap();
-            let expected = reduce_fallback(
-                arr.view(),
-                op,
-                ReductionOptions::default(),
-                &exec,
-                &mut || Ok(()),
-            )
-            .unwrap();
-            assert_f64_bits_match(&actual, &expected);
-            assert_f64_bits_match(&checked, &expected);
+            verify_f64_reduction(arr.view(), op, ReductionOptions::default(), &exec);
         }
         assert!(
             FAST_DISPERSION_HITS.load(Ordering::SeqCst) > disp_before,
@@ -753,18 +734,8 @@ mod tests {
         for target in [&mat_arr, &f32_arr] {
             for axis in [None, Some(0), Some(1)] {
                 let opts = ReductionOptions::default().with_axis(axis);
-                for op in [
-                    Reduction::Variance { ddof: 1 },
-                    Reduction::Stddev { ddof: 0 },
-                ] {
-                    let actual = reduce_unchecked(target.view(), op, opts, &exec).unwrap();
-                    let checked =
-                        reduce_checked(target.view(), op, opts, &exec, &mut || Ok(())).unwrap();
-                    let expected =
-                        reduce_fallback(target.view(), op, opts, &exec, &mut || Ok(())).unwrap();
-                    assert_f64_bits_match(&actual, &expected);
-                    assert_f64_bits_match(&checked, &expected);
-                }
+                verify_f64_reduction(target.view(), Reduction::Variance { ddof: 1 }, opts, &exec);
+                verify_f64_reduction(target.view(), Reduction::Stddev { ddof: 0 }, opts, &exec);
             }
         }
     }
