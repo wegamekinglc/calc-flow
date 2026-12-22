@@ -355,6 +355,23 @@ fn eval_moment_slice(
     Ok(finish_float_sink(sink))
 }
 
+fn emit_mean_fill_group(
+    values: &[f64],
+    validity: &NullBuffer,
+    range: &Range<usize>,
+    min_samples: u64,
+    sink: &mut MeanSink,
+) {
+    let fill = scalar_group_mean_nullable(values, validity, range, min_samples);
+    for (off, &v) in values[range.clone()].iter().enumerate() {
+        if validity.is_valid(range.start + off) {
+            sink.push_value(v, 1);
+        } else {
+            sink.push_option(fill, 1);
+        }
+    }
+}
+
 fn eval_mean_fill_slice(
     col_ref: &ArrayRef,
     column: &Float64Array,
@@ -378,14 +395,7 @@ fn eval_mean_fill_slice(
             check()?;
         }
         let abs = (range.start + rel.start)..(range.start + rel.end);
-        let fill = scalar_group_mean_nullable(values, validity, &abs, min_samples);
-        for (off, &v) in values[abs.clone()].iter().enumerate() {
-            if validity.is_valid(abs.start + off) {
-                sink.push_value(v, 1);
-            } else {
-                sink.push_option(fill, 1);
-            }
-        }
+        emit_mean_fill_group(values, validity, &abs, min_samples, &mut sink);
     }
     Ok(finish_float_sink(sink))
 }
@@ -668,6 +678,17 @@ fn eval_residual_slice(
     eval_residual_dense(x.values, y.values, times, range, min_samples, check)
 }
 
+fn interpolate_infinite(lower: f64, upper: f64) -> Option<f64> {
+    if lower == f64::NEG_INFINITY {
+        return Some(if upper == f64::INFINITY {
+            f64::NAN
+        } else {
+            f64::NEG_INFINITY
+        });
+    }
+    (upper == f64::INFINITY).then_some(f64::INFINITY)
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -678,13 +699,11 @@ fn interpolate_quantile(lower: f64, upper: f64, scaled: f64, lo_idx: usize, hi_i
     if lo_idx == hi_idx || lower.to_bits() == upper.to_bits() {
         return lower;
     }
-    let fraction = scaled - lo_idx as f64;
-    match (lower, upper) {
-        (v, _) if v == f64::NEG_INFINITY && upper == f64::INFINITY => f64::NAN,
-        (v, _) if v == f64::NEG_INFINITY => f64::NEG_INFINITY,
-        (_, v) if v == f64::INFINITY => f64::INFINITY,
-        _ => lower + fraction * (upper - lower),
+    if let Some(value) = interpolate_infinite(lower, upper) {
+        return value;
     }
+    let fraction = scaled - lo_idx as f64;
+    lower + fraction * (upper - lower)
 }
 
 #[allow(
