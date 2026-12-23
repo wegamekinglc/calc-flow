@@ -18,8 +18,11 @@ use datafusion::arrow::{
 };
 use hashbrown::HashSet;
 
+mod certified_decay;
+mod compensated_mean;
 mod extra_chunk;
 mod indicator_ops;
+mod macd_ops;
 mod stateful_ops;
 mod window_ops;
 
@@ -27,16 +30,23 @@ use super::{
     DirectOrderColumns, KernelSelection, OutputStorage, RollingKernelPlan, ScanKind, Statistic,
     TypedFloatReadout, TypedFloatReadoutKind, TypedFrame, TypedGroupPlan, TypedOutputKind,
 };
-use crate::{Result, TableBatch, array::rolling::next_ewma, operator::StateBudget};
+use crate::{
+    Result, TableBatch,
+    array::{MacdOptions, rolling::next_ewma},
+    operator::StateBudget,
+};
 
 const MAX_ENTITIES: usize = 4096;
 const MAX_WINDOW: usize = 4096;
 const CHUNK_ROWS: usize = 64_000;
+const HEAVY_MIN_CHUNK_ROWS: usize = 16_000;
 const MIN_PARALLEL_ROWS: usize = 16_384;
+const VAL_PARALLEL_ROWS: usize = 131_072;
 const SUPER_BATCH_COUNT: usize = 8;
 const MAX_LANES: usize = 8;
 const EXACT_SCALE: f64 = 1024.0;
 const MAX_EXACT_SCALED_SUM: f64 = 4_503_599_627_370_496.0;
+const GENERAL_FLOAT_MAX_ABS: f64 = 1e150;
 
 #[derive(Clone, Copy, Debug)]
 enum BatchOp {
@@ -69,6 +79,11 @@ enum BatchOp {
     Stateful(stateful_ops::StatefulOp),
     ExtraChunk(extra_chunk::ExtraChunkOp),
     Indicator(indicator_ops::IndicatorOp),
+    Macd {
+        group: usize,
+        options: MacdOptions,
+        component: usize,
+    },
 }
 
 impl BatchOp {
@@ -111,7 +126,10 @@ impl BatchOp {
 enum InputValidation {
     Float {
         max_abs: Option<f64>,
-        exact: bool,
+    },
+    FloatExactOrFinite {
+        exact_limit: f64,
+        finite_limit: f64,
     },
     FloatOrInt,
     Int64 {
@@ -137,10 +155,7 @@ impl PeriodicOpPlan {
     const fn single(input_index: usize, op: BatchOp) -> Self {
         Self {
             input_index,
-            validation: InputValidation::Float {
-                max_abs: None,
-                exact: false,
-            },
+            validation: InputValidation::Float { max_abs: None },
             op,
         }
     }
@@ -425,9 +440,9 @@ fn match_decay_scan(
     let limit = (MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms as f64;
     Some(PeriodicOpPlan {
         input_index,
-        validation: InputValidation::Float {
-            max_abs: Some(limit),
-            exact: true,
+        validation: InputValidation::FloatExactOrFinite {
+            exact_limit: limit,
+            finite_limit: GENERAL_FLOAT_MAX_ABS,
         },
         op: BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::Decay {
             window,
@@ -542,10 +557,40 @@ fn match_rsi_output(
             input_index,
             validation: InputValidation::Float {
                 max_abs: Some(indicator_ops::INDICATOR_MAX_ABS),
-                exact: false,
             },
             op: BatchOp::Indicator(indicator_ops::IndicatorOp::Rsi { period }),
         })
+}
+
+fn match_macd_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+    component: usize,
+) -> Option<PeriodicOpPlan> {
+    if output.storage != OutputStorage::Float64 || component >= 3 {
+        return None;
+    }
+    let TypedGroupPlan::Macd {
+        input_index,
+        options,
+    } = plan.groups[output.group]
+    else {
+        return None;
+    };
+    let min_p = usize::try_from(options.min_periods()).ok()?;
+    let sig_min = usize::try_from(options.signal_min_periods()).ok()?;
+    min_p.checked_add(sig_min)?.checked_sub(1)?;
+    Some(PeriodicOpPlan {
+        input_index,
+        validation: InputValidation::Float {
+            max_abs: Some(indicator_ops::INDICATOR_MAX_ABS),
+        },
+        op: BatchOp::Macd {
+            group: output.group,
+            options,
+            component,
+        },
+    })
 }
 
 fn match_atr_output(
@@ -666,6 +711,18 @@ fn match_stat_output(
     }
 }
 
+fn match_indicator_output(
+    plan: &RollingKernelPlan,
+    output: &super::TypedOutputPlan,
+) -> Option<PeriodicOpPlan> {
+    match output.kind {
+        TypedOutputKind::Rsi => match_rsi_output(plan, output),
+        TypedOutputKind::Atr => match_atr_output(plan, output),
+        TypedOutputKind::Macd(component) => match_macd_output(plan, output, component),
+        _ => None,
+    }
+}
+
 fn match_aux_output(
     plan: &RollingKernelPlan,
     output: &super::TypedOutputPlan,
@@ -673,12 +730,10 @@ fn match_aux_output(
     match output.kind {
         TypedOutputKind::Lag => match_lag_or_delta(plan, output, false),
         TypedOutputKind::Delta => match_lag_or_delta(plan, output, true),
-        TypedOutputKind::Rsi => match_rsi_output(plan, output),
-        TypedOutputKind::Atr => match_atr_output(plan, output),
         TypedOutputKind::Ewma | TypedOutputKind::Difference { .. } => {
             match_ewma_or_diff(plan, output)
         }
-        _ => None,
+        _ => match_indicator_output(plan, output),
     }
 }
 
@@ -866,7 +921,7 @@ fn pattern_matches_all(keys: &StringArray, pattern: &KeyPattern<'_>, width: usiz
     rem == 0 || pattern.matches(keys, full * width, rem)
 }
 
-fn validate_values(values: &Float64Array, max_abs: Option<f64>, exact: bool) -> bool {
+fn validate_values(values: &Float64Array, max_abs: Option<f64>) -> bool {
     if values.null_count() != 0 {
         return false;
     }
@@ -874,11 +929,30 @@ fn validate_values(values: &Float64Array, max_abs: Option<f64>, exact: bool) -> 
     if !slice.iter().all(|v| v.is_finite()) {
         return false;
     }
-    match (max_abs, exact) {
-        (Some(limit), true) => slice.iter().all(|&v| is_exact_value(v, limit)),
-        (Some(limit), false) => slice.iter().all(|&v| v.abs() <= limit),
-        (None, _) => true,
+    match max_abs {
+        Some(limit) => slice.iter().all(|&v| v.abs() <= limit),
+        None => true,
     }
+}
+
+fn validate_values_dual(
+    values: &Float64Array,
+    exact_limit: f64,
+    finite_limit: f64,
+) -> Option<bool> {
+    if values.null_count() != 0 {
+        return None;
+    }
+    let mut exact = true;
+    for &v in values.values() {
+        if !v.is_finite() || v.abs() > finite_limit {
+            return None;
+        }
+        if exact && !is_exact_value(v, exact_limit) {
+            exact = false;
+        }
+    }
+    Some(exact)
 }
 
 struct ValidationSpec<'a> {
@@ -889,17 +963,25 @@ struct ValidationSpec<'a> {
     total_batches: usize,
 }
 
-fn validate_float_col(
-    batch: &RecordBatch,
-    col_index: usize,
-    max_abs: Option<f64>,
-    exact: bool,
-) -> bool {
+fn validate_float_col(batch: &RecordBatch, col_index: usize, max_abs: Option<f64>) -> bool {
     batch
         .column(col_index)
         .as_any()
         .downcast_ref::<Float64Array>()
-        .is_some_and(|values| validate_values(values, max_abs, exact))
+        .is_some_and(|values| validate_values(values, max_abs))
+}
+
+fn validate_float_col_dual(
+    batch: &RecordBatch,
+    col_index: usize,
+    exact_limit: f64,
+    finite_limit: f64,
+) -> Option<bool> {
+    batch
+        .column(col_index)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .and_then(|values| validate_values_dual(values, exact_limit, finite_limit))
 }
 
 fn validate_i64_col(batch: &RecordBatch, col_index: usize, max_abs: u64) -> bool {
@@ -914,9 +996,9 @@ fn validate_i64_col(batch: &RecordBatch, col_index: usize, max_abs: u64) -> bool
 
 fn validate_atr_cols(batch: &RecordBatch, high: usize, low: usize, close: usize) -> bool {
     let limit = Some(indicator_ops::INDICATOR_MAX_ABS);
-    if !validate_float_col(batch, high, limit, false)
-        || !validate_float_col(batch, low, limit, false)
-        || !validate_float_col(batch, close, limit, false)
+    if !validate_float_col(batch, high, limit)
+        || !validate_float_col(batch, low, limit)
+        || !validate_float_col(batch, close, limit)
     {
         return false;
     }
@@ -925,67 +1007,73 @@ fn validate_atr_cols(batch: &RecordBatch, high: usize, low: usize, close: usize)
     h.iter().zip(l).all(|(&hv, &lv)| hv >= lv)
 }
 
-fn validate_float_input(
-    batch: &RecordBatch,
-    col_index: usize,
-    max_abs: Option<f64>,
-    exact: bool,
-    override_exact: Option<f64>,
-) -> bool {
-    let (limit, is_exact) = if override_exact.is_some() {
-        (override_exact, true)
-    } else {
-        (max_abs, exact)
-    };
-    validate_float_col(batch, col_index, limit, is_exact)
-}
-
 fn validate_pair_float(batch: &RecordBatch, left: usize, right: usize) -> bool {
-    validate_float_col(batch, left, None, false) && validate_float_col(batch, right, None, false)
+    validate_float_col(batch, left, None) && validate_float_col(batch, right, None)
 }
 
 fn validate_float_or_int(batch: &RecordBatch, col_index: usize) -> bool {
-    validate_float_col(batch, col_index, None, false)
-        || validate_i64_col(batch, col_index, u64::MAX)
+    validate_float_col(batch, col_index, None) || validate_i64_col(batch, col_index, u64::MAX)
+}
+
+fn validate_float_op(
+    batch: &RecordBatch,
+    idx: usize,
+    max_abs: Option<f64>,
+    exact_max_abs: Option<f64>,
+) -> Option<bool> {
+    match exact_max_abs {
+        Some(exact_limit) => {
+            validate_float_col_dual(batch, idx, exact_limit, GENERAL_FLOAT_MAX_ABS)
+        }
+        None => validate_float_col(batch, idx, max_abs).then_some(true),
+    }
 }
 
 fn validate_one_op_inputs(
     batch: &RecordBatch,
     op_plan: PeriodicOpPlan,
     exact_max_abs: Option<f64>,
-) -> bool {
+) -> Option<bool> {
     let idx = op_plan.input_index;
     match op_plan.validation {
-        InputValidation::Float { max_abs, exact } => {
-            validate_float_input(batch, idx, max_abs, exact, exact_max_abs)
+        InputValidation::Float { max_abs } => validate_float_op(batch, idx, max_abs, exact_max_abs),
+        InputValidation::FloatExactOrFinite {
+            exact_limit,
+            finite_limit,
+        } => validate_float_col_dual(batch, idx, exact_limit, finite_limit),
+        InputValidation::FloatOrInt => validate_float_or_int(batch, idx).then_some(true),
+        InputValidation::Int64 { max_abs } => validate_i64_col(batch, idx, max_abs).then_some(true),
+        InputValidation::PairFloat { right_index } => {
+            validate_pair_float(batch, idx, right_index).then_some(true)
         }
-        InputValidation::FloatOrInt => validate_float_or_int(batch, idx),
-        InputValidation::Int64 { max_abs } => validate_i64_col(batch, idx, max_abs),
-        InputValidation::PairFloat { right_index } => validate_pair_float(batch, idx, right_index),
         InputValidation::AtrTriple {
             low_index,
             close_index,
-        } => validate_atr_cols(batch, idx, low_index, close_index),
+        } => validate_atr_cols(batch, idx, low_index, close_index).then_some(true),
     }
 }
 
-fn validate_inputs(batch: &RecordBatch, spec: &ValidationSpec<'_>) -> bool {
+fn validate_inputs(batch: &RecordBatch, spec: &ValidationSpec<'_>) -> Option<Vec<bool>> {
     spec.ops
         .iter()
-        .all(|&(op_plan, exact_max)| validate_one_op_inputs(batch, op_plan, exact_max))
+        .map(|&(op_plan, exact_max)| validate_one_op_inputs(batch, op_plan, exact_max))
+        .collect()
 }
 
-fn validate_one_batch(batch: &RecordBatch, spec: &ValidationSpec<'_>, is_last: bool) -> bool {
+fn validate_one_batch(
+    batch: &RecordBatch,
+    spec: &ValidationSpec<'_>,
+    is_last: bool,
+) -> Option<Vec<bool>> {
     let rows = batch.num_rows();
     if !is_last && !rows.is_multiple_of(spec.width) {
-        return false;
+        return None;
     }
-    let Some(direct) = DirectOrderColumns::new(spec.plan, batch) else {
-        return false;
-    };
-    validate_inputs(batch, spec)
-        && pattern_matches_all(direct.entities, spec.pattern, spec.width)
-        && batch_order_strict(&direct, spec.pattern, spec.width)
+    let direct = DirectOrderColumns::new(spec.plan, batch)?;
+    let exact_flags = validate_inputs(batch, spec)?;
+    (pattern_matches_all(direct.entities, spec.pattern, spec.width)
+        && batch_order_strict(&direct, spec.pattern, spec.width))
+    .then_some(exact_flags)
 }
 
 fn boundary_strictly_ascending(
@@ -1027,39 +1115,61 @@ fn compare_boundary_seq(
     }
 }
 
-fn validate_all_batches(batches: &[RecordBatch], spec: &ValidationSpec<'_>, lanes: usize) -> bool {
-    let ok = if lanes <= 1 {
-        batches
-            .iter()
-            .enumerate()
-            .all(|(idx, batch)| validate_one_batch(batch, spec, idx + 1 == spec.total_batches))
+fn validate_batch_slice(
+    slice: &[RecordBatch],
+    offset: usize,
+    spec: &ValidationSpec<'_>,
+) -> Option<Vec<bool>> {
+    let mut exact_flags = vec![true; spec.ops.len()];
+    for (local, batch) in slice.iter().enumerate() {
+        let flags = validate_one_batch(batch, spec, offset + local + 1 == spec.total_batches)?;
+        for (dst, flag) in exact_flags.iter_mut().zip(flags) {
+            *dst &= flag;
+        }
+    }
+    Some(exact_flags)
+}
+
+fn merge_exact_flags(parts: Vec<Option<Vec<bool>>>, op_count: usize) -> Option<Vec<bool>> {
+    let mut merged = vec![true; op_count];
+    for part in parts {
+        let flags = part?;
+        for (dst, flag) in merged.iter_mut().zip(flags) {
+            *dst &= flag;
+        }
+    }
+    Some(merged)
+}
+
+fn validate_all_batches(
+    batches: &[RecordBatch],
+    spec: &ValidationSpec<'_>,
+    lanes: usize,
+) -> Option<Vec<bool>> {
+    let flags = if lanes <= 1 {
+        validate_batch_slice(batches, 0, spec)?
     } else {
         let ranges = split_ranges(batches.len(), lanes);
-        std::thread::scope(|scope| {
+        let parts = std::thread::scope(|scope| {
             let handles = ranges
                 .into_iter()
                 .map(|range| {
                     let slice = &batches[range.clone()];
                     let offset = range.start;
-                    scope.spawn(move || {
-                        slice.iter().enumerate().all(|(local, batch)| {
-                            validate_one_batch(
-                                batch,
-                                spec,
-                                offset + local + 1 == spec.total_batches,
-                            )
-                        })
-                    })
+                    scope.spawn(move || validate_batch_slice(slice, offset, spec))
                 })
                 .collect::<Vec<_>>();
             handles
                 .into_iter()
-                .all(|handle| handle.join().unwrap_or(false))
-        })
+                .map(|handle| handle.join().unwrap_or(None))
+                .collect::<Vec<_>>()
+        });
+        merge_exact_flags(parts, spec.ops.len())?
     };
-    ok && batches
+    batches
         .windows(2)
         .all(|pair| boundary_strictly_ascending(spec.plan, &pair[0], &pair[1]))
+        .then_some(flags)
 }
 
 fn batch_values(batch: &RecordBatch, col: usize) -> &[f64] {
@@ -1270,7 +1380,8 @@ impl MeanWindowState {
             | BatchOp::Window(_)
             | BatchOp::Stateful(_)
             | BatchOp::ExtraChunk(_)
-            | BatchOp::Indicator(_) => {}
+            | BatchOp::Indicator(_)
+            | BatchOp::Macd { .. } => {}
         }
         if rem > 0 {
             self.eval_partial(values, full_ticks, rem, &mut out);
@@ -1513,7 +1624,8 @@ impl MeanWindowState {
             | BatchOp::Window(_)
             | BatchOp::Stateful(_)
             | BatchOp::ExtraChunk(_)
-            | BatchOp::Indicator(_) => {}
+            | BatchOp::Indicator(_)
+            | BatchOp::Macd { .. } => {}
         }
     }
 
@@ -1718,7 +1830,8 @@ impl EwmaLaneState {
             | BatchOp::Window(_)
             | BatchOp::Stateful(_)
             | BatchOp::ExtraChunk(_)
-            | BatchOp::Indicator(_) => {}
+            | BatchOp::Indicator(_)
+            | BatchOp::Macd { .. } => {}
         }
         if partial > 0 {
             self.eval_partial_ewma(values, width, full_ticks, partial, &mut out);
@@ -2147,13 +2260,48 @@ fn exact_sum_limit(op: BatchOp) -> Option<f64> {
     Some((MAX_EXACT_SCALED_SUM / EXACT_SCALE) / max_terms as f64)
 }
 
+fn is_heavy_chunk_op(op: BatchOp) -> bool {
+    matches!(
+        op,
+        BatchOp::Window(window_ops::WindowOp::Rank { .. })
+            | BatchOp::ExtraChunk(
+                extra_chunk::ExtraChunkOp::UniqueCount { .. }
+                    | extra_chunk::ExtraChunkOp::Decay { .. }
+            )
+    )
+}
+
+fn adaptive_chunk_rows(
+    total_rows: usize,
+    width: usize,
+    workers: usize,
+    ops: &[PeriodicOpPlan],
+) -> usize {
+    let has_heavy = ops.iter().any(|p| is_heavy_chunk_op(p.op));
+    let target = if workers > 1 && has_heavy && total_rows >= HEAVY_MIN_CHUNK_ROWS * 2 {
+        total_rows
+            .div_ceil(workers)
+            .clamp(HEAVY_MIN_CHUNK_ROWS, CHUNK_ROWS)
+    } else if workers > 1 && total_rows > CHUNK_ROWS {
+        total_rows
+            .div_ceil(workers)
+            .clamp(CHUNK_ROWS / 2, CHUNK_ROWS)
+    } else {
+        CHUNK_ROWS
+    };
+    (target / width).max(1) * width
+}
+
 fn prepare_periodic_batches(
     table: &TableBatch,
     key_col: usize,
+    workers: usize,
+    ops: &[PeriodicOpPlan],
 ) -> Option<(Vec<RecordBatch>, usize)> {
     let first = table.batches().iter().find(|b| b.num_rows() != 0)?;
     let width = detect_period(first, key_col)?;
-    let chunk_rows = (CHUNK_ROWS / width).max(1) * width;
+    let total_rows: usize = table.batches().iter().map(RecordBatch::num_rows).sum();
+    let chunk_rows = adaptive_chunk_rows(total_rows, width, workers, ops);
     let batches = slice_batches(table, chunk_rows);
     (!batches.is_empty()).then_some((batches, width))
 }
@@ -2164,17 +2312,14 @@ fn validated_periodic_plan(
     ops: &[PeriodicOpPlan],
     width: usize,
     workers: usize,
-) -> bool {
-    let Some(first_keys) = batches[0]
+) -> Option<Vec<bool>> {
+    let first_keys = batches[0]
         .column(plan.partition_columns[0])
         .as_any()
-        .downcast_ref::<StringArray>()
-    else {
-        return false;
-    };
+        .downcast_ref::<StringArray>()?;
     let pattern = KeyPattern::from_prefix(first_keys, width);
     let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    let val_lanes = if total_rows < MIN_PARALLEL_ROWS || batches.len() < 2 {
+    let val_lanes = if total_rows < VAL_PARALLEL_ROWS || batches.len() < 2 {
         1
     } else {
         workers.min(batches.len())
@@ -2197,6 +2342,7 @@ fn execute_core_periodic_op(
     batches: &[RecordBatch],
     width: usize,
     op_plan: PeriodicOpPlan,
+    is_exact: bool,
     output_schema: &SchemaRef,
     node_id: &str,
     workers: usize,
@@ -2205,104 +2351,232 @@ fn execute_core_periodic_op(
         BatchOp::Ewma { .. } | BatchOp::EwmaDiff { .. } => {
             execute_ewma_parallel(batches, width, op_plan, output_schema, node_id, workers)
         }
-        _ => execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers),
+        _ if is_exact => {
+            execute_mean_parallel(batches, width, op_plan, output_schema, node_id, workers)
+        }
+        _ => compensated_mean::execute_compensated_mean_parallel(
+            batches,
+            width,
+            op_plan,
+            output_schema,
+            node_id,
+            workers,
+        ),
     }
 }
 
-fn execute_periodic_op(
-    batches: &[RecordBatch],
-    width: usize,
+fn execute_extra_or_decay(
+    ctx: &ExecCtx<'_>,
     op_plan: PeriodicOpPlan,
-    output_schema: &SchemaRef,
-    node_id: &str,
+    op: extra_chunk::ExtraChunkOp,
+    is_exact: bool,
+) -> Result<Vec<RecordBatch>> {
+    if !is_exact
+        && let extra_chunk::ExtraChunkOp::Decay {
+            window,
+            min_periods,
+        } = op
+    {
+        return certified_decay::execute_certified_decay_parallel(
+            certified_decay::CertifiedDecayCtx {
+                batches: ctx.batches,
+                input_index: op_plan.input_index,
+                width: ctx.width,
+                window,
+                min_periods,
+                output_schema: ctx.output_schema,
+                node_id: ctx.node_id,
+            },
+            ctx.workers,
+        );
+    }
+    extra_chunk::execute_extra_chunk_parallel(
+        extra_chunk::ExtraChunkCtx {
+            batches: ctx.batches,
+            input_index: op_plan.input_index,
+            width: ctx.width,
+            op,
+            output_schema: ctx.output_schema,
+            node_id: ctx.node_id,
+        },
+        ctx.workers,
+    )
+}
+
+struct ExecCtx<'a> {
+    batches: &'a [RecordBatch],
+    width: usize,
+    output_schema: &'a SchemaRef,
+    node_id: &'a str,
     workers: usize,
+}
+
+fn execute_periodic_op(
+    ctx: &ExecCtx<'_>,
+    op_plan: PeriodicOpPlan,
+    is_exact: bool,
 ) -> Result<Vec<RecordBatch>> {
     match op_plan.op {
         BatchOp::Window(op) => window_ops::execute_window_parallel(
             window_ops::WindowRunCtx {
-                batches,
+                batches: ctx.batches,
                 input_index: op_plan.input_index,
-                width,
+                width: ctx.width,
                 op,
-                output_schema,
-                node_id,
+                output_schema: ctx.output_schema,
+                node_id: ctx.node_id,
             },
-            workers,
+            ctx.workers,
         ),
         BatchOp::Stateful(op) => stateful_ops::execute_stateful_parallel(
             stateful_ops::StatefulRunCtx {
-                batches,
+                batches: ctx.batches,
                 input_index: op_plan.input_index,
-                width,
+                width: ctx.width,
                 op,
-                output_schema,
-                node_id,
+                output_schema: ctx.output_schema,
+                node_id: ctx.node_id,
             },
-            workers,
+            ctx.workers,
         ),
-        BatchOp::ExtraChunk(op) => extra_chunk::execute_extra_chunk_parallel(
-            extra_chunk::ExtraChunkCtx {
-                batches,
-                input_index: op_plan.input_index,
-                width,
-                op,
-                output_schema,
-                node_id,
-            },
-            workers,
-        ),
+        BatchOp::ExtraChunk(op) => execute_extra_or_decay(ctx, op_plan, op, is_exact),
         BatchOp::Indicator(op) => indicator_ops::execute_indicator_parallel(
             indicator_ops::IndicatorRunCtx {
-                batches,
+                batches: ctx.batches,
                 input_index: op_plan.input_index,
-                width,
+                width: ctx.width,
                 op,
-                output_schema,
-                node_id,
+                output_schema: ctx.output_schema,
+                node_id: ctx.node_id,
             },
-            workers,
+            ctx.workers,
         ),
-        _ => execute_core_periodic_op(batches, width, op_plan, output_schema, node_id, workers),
+        BatchOp::Macd {
+            options, component, ..
+        } => macd_ops::execute_macd_single(
+            macd_ops::MacdRunCtx {
+                batches: ctx.batches,
+                input_index: op_plan.input_index,
+                width: ctx.width,
+                options,
+                node_id: ctx.node_id,
+            },
+            component,
+            ctx.output_schema,
+            ctx.workers,
+        ),
+        _ => execute_core_periodic_op(
+            ctx.batches,
+            ctx.width,
+            op_plan,
+            is_exact,
+            ctx.output_schema,
+            ctx.node_id,
+            ctx.workers,
+        ),
     }
 }
 
-fn execute_multi_periodic_ops(
-    batches: &[RecordBatch],
-    width: usize,
+fn collect_macd_siblings(
     ops: &[PeriodicOpPlan],
-    output_schema: &SchemaRef,
-    node_id: &str,
-    workers: usize,
-) -> Result<Vec<RecordBatch>> {
-    let in_cols = batches[0].num_columns();
-    let base_fields = batches[0].schema();
-    let mut derived_per_batch: Vec<Vec<ArrayRef>> = (0..batches.len())
-        .map(|_| Vec::with_capacity(ops.len()))
-        .collect();
-    for (out_idx, &op_plan) in ops.iter().enumerate() {
-        let mut fields = base_fields.fields().iter().cloned().collect::<Vec<_>>();
-        fields.push(Arc::clone(&output_schema.fields()[in_cols + out_idx]));
-        let sub_schema: SchemaRef = Arc::new(Schema::new(fields));
-        let produced = execute_periodic_op(batches, width, op_plan, &sub_schema, node_id, workers)?;
-        for (dst, rec) in derived_per_batch.iter_mut().zip(produced) {
-            dst.push(Arc::clone(rec.column(in_cols)));
+    start: usize,
+    target_group: usize,
+) -> Vec<(usize, usize)> {
+    ops.iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(idx, op_plan)| match op_plan.op {
+            BatchOp::Macd {
+                group, component, ..
+            } if group == target_group => Some((idx, component)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn fill_macd_group_slots(
+    ctx: &ExecCtx<'_>,
+    ops: &[PeriodicOpPlan],
+    out_idx: usize,
+    group: usize,
+    options: MacdOptions,
+    slots: &mut [Vec<Option<ArrayRef>>],
+) {
+    let siblings = collect_macd_siblings(ops, out_idx, group);
+    let comps: Vec<usize> = siblings.iter().map(|&(_, c)| c).collect();
+    let macd_ctx = macd_ops::MacdRunCtx {
+        batches: ctx.batches,
+        input_index: ops[out_idx].input_index,
+        width: ctx.width,
+        options,
+        node_id: ctx.node_id,
+    };
+    let produced = macd_ops::execute_macd_arrays(macd_ctx, &comps, ctx.workers);
+    for (batch_slots, cols) in slots.iter_mut().zip(produced) {
+        for (&(slot_idx, _), arr) in siblings.iter().zip(cols) {
+            batch_slots[slot_idx] = Some(arr);
         }
     }
-    batches
+}
+
+fn assemble_multi_records(
+    ctx: &ExecCtx<'_>,
+    slots: Vec<Vec<Option<ArrayRef>>>,
+) -> Result<Vec<RecordBatch>> {
+    let in_cols = ctx.batches[0].num_columns();
+    ctx.batches
         .iter()
-        .zip(derived_per_batch)
+        .zip(slots)
         .map(|(batch, derived)| {
             let mut cols = Vec::with_capacity(in_cols + derived.len());
             cols.extend(batch.columns().iter().cloned());
-            cols.extend(derived);
-            RecordBatch::try_new(Arc::clone(output_schema), cols).map_err(|error| {
+            for item in derived {
+                cols.push(item.expect("all multi-output periodic slots filled"));
+            }
+            RecordBatch::try_new(Arc::clone(ctx.output_schema), cols).map_err(|error| {
                 super::operator_error(
-                    node_id,
+                    ctx.node_id,
                     &format!("periodic multi-output rolling record is invalid: {error}"),
                 )
             })
         })
         .collect()
+}
+
+fn execute_multi_periodic_ops(
+    ctx: &ExecCtx<'_>,
+    ops: &[PeriodicOpPlan],
+    exact_flags: &[bool],
+) -> Result<Vec<RecordBatch>> {
+    let in_cols = ctx.batches[0].num_columns();
+    let base_fields = ctx.batches[0].schema();
+    let mut slots: Vec<Vec<Option<ArrayRef>>> = (0..ctx.batches.len())
+        .map(|_| vec![None; ops.len()])
+        .collect();
+    for (out_idx, &op_plan) in ops.iter().enumerate() {
+        if slots[0][out_idx].is_some() {
+            continue;
+        }
+        if let BatchOp::Macd { group, options, .. } = op_plan.op {
+            fill_macd_group_slots(ctx, ops, out_idx, group, options, &mut slots);
+            continue;
+        }
+        let mut fields = base_fields.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::clone(&ctx.output_schema.fields()[in_cols + out_idx]));
+        let sub_schema: SchemaRef = Arc::new(Schema::new(fields));
+        let sub_ctx = ExecCtx {
+            batches: ctx.batches,
+            width: ctx.width,
+            output_schema: &sub_schema,
+            node_id: ctx.node_id,
+            workers: ctx.workers,
+        };
+        let produced = execute_periodic_op(&sub_ctx, op_plan, exact_flags[out_idx])?;
+        for (dst, rec) in slots.iter_mut().zip(produced) {
+            dst[out_idx] = Some(Arc::clone(rec.column(in_cols)));
+        }
+    }
+    assemble_multi_records(ctx, slots)
 }
 
 /// Evaluates periodic canonical-order batch rolling queries directly over input
@@ -2320,16 +2594,24 @@ pub(in crate::operator::rolling) fn build_periodic_batch_output(
     let Some(ops) = match_periodic_ops(plan) else {
         return Ok(None);
     };
-    let Some((batches, width)) = prepare_periodic_batches(table, plan.partition_columns[0]) else {
+    let workers = runtime_workers();
+    let Some((batches, width)) =
+        prepare_periodic_batches(table, plan.partition_columns[0], workers, &ops)
+    else {
         return Ok(None);
     };
-    let workers = runtime_workers();
-    if !validated_periodic_plan(&batches, plan, &ops, width, workers) {
+    let Some(exact_flags) = validated_periodic_plan(&batches, plan, &ops, width, workers) else {
         return Ok(None);
-    }
+    };
+    let ctx = ExecCtx {
+        batches: &batches,
+        width,
+        output_schema,
+        node_id,
+        workers,
+    };
     if let [single] = ops.as_slice() {
-        return execute_periodic_op(&batches, width, *single, output_schema, node_id, workers)
-            .map(Some);
+        return execute_periodic_op(&ctx, *single, exact_flags[0]).map(Some);
     }
-    execute_multi_periodic_ops(&batches, width, &ops, output_schema, node_id, workers).map(Some)
+    execute_multi_periodic_ops(&ctx, &ops, &exact_flags).map(Some)
 }
