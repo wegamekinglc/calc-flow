@@ -9,7 +9,7 @@ use super::{
     batch::{EventBatch, MAX_VALUE_BYTES, schema},
     config::{CdcConfig, Endpoint, MAX_EVENT_BYTES},
     cursor::{FIRST_BINLOG_OFFSET, Position},
-    decode::{Target, decode_transaction},
+    decode::{Target, TransactionDecoder},
     fail,
     transport::{Event, EventKind, Feed, FeedOptions, next_file},
 };
@@ -30,6 +30,7 @@ struct Reading {
     position: Position,
     feed: Option<Feed>,
     expects_payload: bool,
+    decoder: TransactionDecoder,
 }
 
 impl Source {
@@ -93,11 +94,13 @@ impl Source {
             (position, Some(initial))
         };
         let feed = Reading::connect(&self.config, &self.endpoint, &position).await?;
+        let decoder = TransactionDecoder::new()?;
         Ok((
             Reading {
                 position,
                 feed: Some(feed),
                 expects_payload: false,
+                decoder,
             },
             initial,
         ))
@@ -219,7 +222,7 @@ impl Reading {
             max_decoded_bytes: MAX_DECODED_BYTES,
             max_events: MAX_EVENTS,
         };
-        let changes = decode_transaction(&event.bytes, &target)?;
+        let changes = self.decoder.decode(&event.bytes, &target)?;
         let mut rows = EventBatch::for_changes(&changes);
         rows.append_changes(&changes, config)?;
         let mut next = self.position.clone();
@@ -300,6 +303,7 @@ mod tests {
                 position: position.clone(),
                 feed: None,
                 expects_payload: false,
+                decoder: TransactionDecoder::new().unwrap(),
             };
             reading.observe_control(kind).unwrap();
             assert!(reading.rotate(&body, true).is_err());

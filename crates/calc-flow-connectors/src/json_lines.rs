@@ -94,13 +94,12 @@ impl JsonLinesCodec {
 
 impl JsonLinesCodec {
     #[cfg(feature = "clickhouse")]
-    pub(crate) fn decode_explicit_schema(
+    pub(crate) fn decode_with_cached_schema(
         &self,
         bytes: &[u8],
         bounds: &DecodeBounds,
-        schema: &[ArrowFieldSpec],
+        arrow_schema: SchemaRef,
     ) -> Result<Batch> {
-        let arrow_schema = schema_from_spec(schema)?;
         self.decode_with_schema(bytes, bounds, arrow_schema)
     }
 

@@ -10,13 +10,25 @@ use arrow::datatypes::{
     DataType, Field, Int8Type, Int16Type, Int32Type, Int64Type, SchemaRef, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 const MAX_FAST_FIELDS: usize = 64;
 const ERR_JSON: &str = "invalid NDJSON";
 const ERR_SCHEMA: &str = "NDJSON does not conform to the declared schema";
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 const ERR_EMPTY: &str = "NDJSON frame must contain a record";
 const ERR_INT_RANGE: &str = "expected a JSON integer in the declared range";
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 const ERR_LIMITS: &str = "decoded frame exceeds batch row or byte limits";
 
 const POW10: [f64; 23] = [
@@ -94,6 +106,12 @@ fn find_str_special(bytes: &[u8], start: usize) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FastError {
     Invalid(&'static str),
+    #[cfg(any(
+        feature = "kafka",
+        feature = "http",
+        feature = "websocket",
+        feature = "jetstream"
+    ))]
     RowLimit,
     Fallback,
 }
@@ -354,10 +372,10 @@ fn col_ctor(dt: &DataType) -> Option<ColCtor> {
         .or_else(|| scalar_ctor(dt))
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 struct SkipSignedCol(i64, i64);
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 impl FastCol for SkipSignedCol {
     fn parse_value(
         &mut self,
@@ -380,10 +398,10 @@ impl FastCol for SkipSignedCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 struct SkipUnsignedCol(u64);
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 impl FastCol for SkipUnsignedCol {
     fn parse_value(
         &mut self,
@@ -406,10 +424,10 @@ impl FastCol for SkipUnsignedCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 struct SkipFloat32Col;
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 impl FastCol for SkipFloat32Col {
     fn parse_value(
         &mut self,
@@ -429,10 +447,10 @@ impl FastCol for SkipFloat32Col {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 struct SkipFloat64Col;
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 impl FastCol for SkipFloat64Col {
     fn parse_value(
         &mut self,
@@ -452,10 +470,10 @@ impl FastCol for SkipFloat64Col {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 struct SkipBoolCol;
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 impl FastCol for SkipBoolCol {
     fn parse_value(
         &mut self,
@@ -475,10 +493,10 @@ impl FastCol for SkipBoolCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 struct SkipStrCol;
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 impl FastCol for SkipStrCol {
     fn parse_value(
         &mut self,
@@ -497,10 +515,10 @@ impl FastCol for SkipStrCol {
     fn reset(&mut self, _cap: usize) {}
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 type SkipCtor = fn() -> Box<dyn FastCol>;
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 fn signed_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     match dt {
         DataType::Int8 => Some(|| Box::new(SkipSignedCol(i64::from(i8::MIN), i64::from(i8::MAX)))),
@@ -515,7 +533,7 @@ fn signed_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     }
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 fn unsigned_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     match dt {
         DataType::UInt8 => Some(|| Box::new(SkipUnsignedCol(u64::from(u8::MAX)))),
@@ -526,7 +544,7 @@ fn unsigned_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     }
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 fn scalar_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     match dt {
         DataType::Float32 => Some(|| Box::new(SkipFloat32Col)),
@@ -537,7 +555,7 @@ fn scalar_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     }
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(any(feature = "kafka", feature = "file"))]
 fn skip_ctor(dt: &DataType) -> Option<SkipCtor> {
     signed_skip_ctor(dt)
         .or_else(|| unsigned_skip_ctor(dt))
@@ -547,7 +565,7 @@ fn skip_ctor(dt: &DataType) -> Option<SkipCtor> {
 struct FastField {
     name: Box<[u8]>,
     ctor: ColCtor,
-    #[cfg(feature = "kafka")]
+    #[cfg(any(feature = "kafka", feature = "file"))]
     skip_ctor: SkipCtor,
     nullable: bool,
 }
@@ -560,13 +578,19 @@ fn compile_field(field: &Field) -> Option<FastField> {
     Some(FastField {
         name: name.to_vec().into_boxed_slice(),
         ctor: col_ctor(field.data_type())?,
-        #[cfg(feature = "kafka")]
+        #[cfg(any(feature = "kafka", feature = "file"))]
         skip_ctor: skip_ctor(field.data_type())?,
         nullable: field.is_nullable(),
     })
 }
 
 pub(super) struct FastSchema {
+    #[cfg(any(
+        feature = "kafka",
+        feature = "http",
+        feature = "websocket",
+        feature = "jetstream"
+    ))]
     schema: SchemaRef,
     fields: Box<[FastField]>,
     required_mask: u64,
@@ -594,6 +618,12 @@ impl FastSchema {
             (1_u64 << len) - 1
         };
         Some(Self {
+            #[cfg(any(
+                feature = "kafka",
+                feature = "http",
+                feature = "websocket",
+                feature = "jetstream"
+            ))]
             schema: Arc::clone(schema),
             fields: fields.into_boxed_slice(),
             required_mask,
@@ -626,6 +656,12 @@ pub(crate) struct FastGroupDecoder {
 }
 
 impl FastGroupDecoder {
+    #[cfg(any(
+        feature = "kafka",
+        feature = "http",
+        feature = "websocket",
+        feature = "jetstream"
+    ))]
     pub(super) fn new(schema: &SchemaRef, capacity: usize) -> Option<Self> {
         let fast_schema = FastSchema::compile(schema)?;
         let cap = capacity.clamp(1, 16_384);
@@ -642,7 +678,7 @@ impl FastGroupDecoder {
         })
     }
 
-    #[cfg(feature = "kafka")]
+    #[cfg(any(feature = "kafka", feature = "file"))]
     pub(super) fn new_projected(
         schema: &SchemaRef,
         projection: &[usize],
@@ -676,11 +712,58 @@ impl FastGroupDecoder {
         })
     }
 
+    #[cfg(feature = "file")]
+    pub(super) fn new_count_only(schema: &SchemaRef, projected: &SchemaRef) -> Option<Self> {
+        let fast_schema = FastSchema::compile(schema)?;
+        let builders = fast_schema.fields.iter().map(|f| (f.skip_ctor)()).collect();
+        Some(Self {
+            output_schema: Arc::clone(projected),
+            schema: fast_schema,
+            projection: Some(Box::new([])),
+            builders,
+            scratch: String::new(),
+            rows: 0,
+            capacity: 1,
+            needs_reset: false,
+        })
+    }
+
     #[cfg(feature = "kafka")]
     pub(super) fn rows(&self) -> usize {
         self.rows
     }
 
+    #[cfg(feature = "file")]
+    pub(super) fn discard_partial(&mut self) {
+        self.rows = 0;
+        self.needs_reset = true;
+    }
+
+    #[cfg(feature = "file")]
+    pub(super) fn push_single_object(&mut self, line: &[u8]) -> Result<(), FastError> {
+        if self.needs_reset {
+            for builder in &mut self.builders {
+                builder.reset(self.capacity);
+            }
+            self.needs_reset = false;
+        }
+        let mut cursor = JsonCursor::new(line);
+        cursor.skip_ws();
+        self.parse_object(&mut cursor)?;
+        cursor.skip_ws();
+        if !cursor.is_eof() {
+            return Err(FastError::Invalid(ERR_JSON));
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "kafka",
+        feature = "http",
+        feature = "websocket",
+        feature = "jetstream"
+    ))]
     pub(super) fn push_payload(
         &mut self,
         payload: &[u8],
@@ -711,19 +794,25 @@ impl FastGroupDecoder {
     }
 
     pub(super) fn flush(&mut self) -> Option<RecordBatch> {
-        if self.rows == 0 {
+        let rows = self.rows;
+        if rows == 0 {
             return None;
         }
         let cols: Vec<ArrayRef> = match &self.projection {
             Some(indices) => indices
                 .iter()
-                .map(|&idx| self.builders[idx].finish())
+                .map(|&idx| finish_bounded(&mut *self.builders[idx], rows))
                 .collect(),
-            None => self.builders.iter_mut().map(|b| b.finish()).collect(),
+            None => self
+                .builders
+                .iter_mut()
+                .map(|b| finish_bounded(&mut **b, rows))
+                .collect(),
         };
         self.rows = 0;
         self.needs_reset = true;
-        RecordBatch::try_new(Arc::clone(&self.output_schema), cols).ok()
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        RecordBatch::try_new_with_options(Arc::clone(&self.output_schema), cols, &options).ok()
     }
 
     fn parse_object(&mut self, cursor: &mut JsonCursor<'_>) -> Result<(), FastError> {
@@ -799,7 +888,16 @@ impl FastGroupDecoder {
     }
 }
 
-#[cfg(feature = "kafka")]
+fn finish_bounded(col: &mut dyn FastCol, rows: usize) -> ArrayRef {
+    let array = col.finish();
+    if array.len() > rows {
+        array.slice(0, rows)
+    } else {
+        array
+    }
+}
+
+#[cfg(any(feature = "kafka", feature = "file"))]
 fn validate_projection(projection: &[usize], num_fields: usize) -> Option<u64> {
     if projection.is_empty() {
         return None;
@@ -818,6 +916,12 @@ fn validate_projection(projection: &[usize], num_fields: usize) -> Option<u64> {
     Some(mask)
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 fn estimated_rows(payload: &[u8], max_rows: usize) -> usize {
     let cap = max_rows.clamp(1, 1024);
     if payload.len() <= 512 {
@@ -827,6 +931,12 @@ fn estimated_rows(payload: &[u8], max_rows: usize) -> usize {
     (payload.len() / 64).clamp(1, cap)
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 pub(super) fn decode_single(
     payload: &[u8],
     schema: &SchemaRef,
@@ -947,7 +1057,7 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    #[cfg(feature = "kafka")]
+    #[cfg(any(feature = "kafka", feature = "file"))]
     fn skip_string(&mut self, scratch: &mut String) -> Result<(), FastError> {
         self.expect_byte(b'"')?;
         let start = self.pos;
@@ -1275,6 +1385,12 @@ mod tests {
         ]))
     }
 
+    #[cfg(any(
+        feature = "kafka",
+        feature = "http",
+        feature = "websocket",
+        feature = "jetstream"
+    ))]
     #[test]
     fn fast_decoder_rejects_malformed_numbers_strings_and_schema_violations() {
         let schema = all_types_schema();
@@ -1317,6 +1433,12 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        feature = "kafka",
+        feature = "http",
+        feature = "websocket",
+        feature = "jetstream"
+    ))]
     #[test]
     fn fast_decoder_triggers_fallback_row_limit_byte_limit_and_reuses_reset_buffers() {
         let schema = all_types_schema();
@@ -1375,15 +1497,18 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "kafka")]
+    #[cfg(any(feature = "kafka", feature = "file"))]
     #[test]
     fn projected_decoder_skips_unused_columns_while_validating_strictly() {
         let schema = all_types_schema();
         // Project only [s, i64] (reordered!) while skipping all other 7 columns.
         let mut dec = FastGroupDecoder::new_projected(&schema, &[7, 2], 4).unwrap();
         let row = br#"{"i8":-5,"u8":10,"i64":42,"u64":99,"f32":1.5,"f64":2.5,"b":true,"s":"hi","ls":"ignored-long-ascii-payload-0123456789"}"#;
+        #[cfg(feature = "file")]
+        dec.push_single_object(row).unwrap();
+        #[cfg(not(feature = "file"))]
         assert_eq!(dec.push_payload(row, 4).unwrap(), 1);
-        assert_eq!(dec.rows(), 1);
+        assert_eq!(dec.rows, 1);
         let batch = dec.flush().unwrap();
         assert_eq!(batch.num_columns(), 2);
         assert_eq!(batch.schema().field(0).name(), "s");
@@ -1400,6 +1525,9 @@ mod tests {
             br#"{"i64":1,"ls":"ok\qbad"}"#,
         ] {
             let mut d = FastGroupDecoder::new_projected(&schema, &[2], 4).unwrap();
+            #[cfg(feature = "file")]
+            assert!(d.push_single_object(bad).is_err(), "{bad:?}");
+            #[cfg(not(feature = "file"))]
             assert!(d.push_payload(bad, 4).is_err(), "{bad:?}");
         }
         // Invalid/duplicate projections cleanly return None.

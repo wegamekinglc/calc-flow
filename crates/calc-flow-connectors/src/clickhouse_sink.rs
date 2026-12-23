@@ -6,8 +6,10 @@
 //! exactly-once.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::datatypes::SchemaRef;
 use arrow_json::LineDelimitedWriter;
 use async_trait::async_trait;
 use calc_flow::{
@@ -22,6 +24,7 @@ use crate::options::{required_string, u64_option};
 
 const PREPARED_SEGMENT_ID: &str = "insert-block";
 const PREFLIGHT_RESPONSE_LIMIT: usize = 64 * 1024;
+const RETAINED_BUF_CAP: usize = 1024 * 1024;
 
 /// Data-only configuration for one `ClickHouse` sink.
 #[derive(Clone, Debug)]
@@ -100,7 +103,10 @@ pub struct ClickHouseSink {
     config: ClickHouseSinkConfig,
     client: reqwest::Client,
     active_epoch: Option<Epoch>,
-    pending_rows: Vec<String>,
+    staged_bytes: Vec<u8>,
+    encode_buf: Vec<u8>,
+    cached_schema: Option<(SchemaRef, String)>,
+    prepared_sha256: Option<String>,
     schema_hash: Option<String>,
     rows: u64,
     pending_bytes: u64,
@@ -174,7 +180,10 @@ impl ClickHouseSink {
             config,
             client,
             active_epoch: None,
-            pending_rows: Vec::new(),
+            staged_bytes: Vec::new(),
+            encode_buf: Vec::new(),
+            cached_schema: None,
+            prepared_sha256: None,
             schema_hash: None,
             rows: 0,
             pending_bytes: 0,
@@ -185,6 +194,137 @@ impl ClickHouseSink {
     pub(crate) fn with_endpoint(mut self, endpoint_url: String) -> Self {
         self.endpoint_url = Some(endpoint_url);
         self
+    }
+
+    fn reset_epoch(&mut self) {
+        self.active_epoch = None;
+        self.staged_bytes.clear();
+        if self.staged_bytes.capacity() > RETAINED_BUF_CAP {
+            self.staged_bytes.shrink_to(RETAINED_BUF_CAP);
+        }
+        self.encode_buf.clear();
+        if self.encode_buf.capacity() > RETAINED_BUF_CAP {
+            self.encode_buf.shrink_to(RETAINED_BUF_CAP);
+        }
+        self.prepared_sha256 = None;
+        self.schema_hash = None;
+        self.rows = 0;
+        self.pending_bytes = 0;
+    }
+
+    fn resolve_schema_hash(&mut self, schema: &SchemaRef) -> String {
+        if let Some((cached, digest)) = &self.cached_schema
+            && Arc::ptr_eq(cached, schema)
+        {
+            return digest.clone();
+        }
+        let digest = schema_hash(schema.as_ref());
+        self.cached_schema = Some((Arc::clone(schema), digest.clone()));
+        digest
+    }
+
+    fn stage_record(&mut self, record: &arrow::record_batch::RecordBatch) -> Result<()> {
+        let digest = self.resolve_schema_hash(record.schema_ref());
+        if self
+            .schema_hash
+            .as_ref()
+            .is_some_and(|expected| expected != &digest)
+        {
+            return Err(fail(
+                "write",
+                "all batches in one epoch must use the same Arrow schema",
+            ));
+        }
+        self.schema_hash = Some(digest);
+        if record.num_rows() == 0 {
+            return Ok(());
+        }
+        self.encode_buf.clear();
+        let mut writer = LineDelimitedWriter::new(&mut self.encode_buf);
+        writer
+            .write(record)
+            .map_err(|error| fail("write", &error.to_string()))?;
+        drop(writer);
+        self.append_encoded_lines(record.num_rows())
+    }
+
+    fn append_encoded_lines(&mut self, expected_rows: usize) -> Result<()> {
+        let trimmed_len = validate_encoded_lines(&self.encode_buf, expected_rows)?.len();
+        self.prepared_sha256 = None;
+        if self.try_append_bulk(trimmed_len, expected_rows) {
+            return Ok(());
+        }
+        self.append_lines_bounded(trimmed_len)
+    }
+
+    fn try_append_bulk(&mut self, trimmed_len: usize, added_rows: usize) -> bool {
+        let sep = u64::from(!self.staged_bytes.is_empty());
+        let added = u64::try_from(added_rows).unwrap_or(u64::MAX);
+        let len = u64::try_from(trimmed_len).unwrap_or(u64::MAX);
+        let Some(next_rows) = self.rows.checked_add(added) else {
+            return false;
+        };
+        let Some(next_bytes) = self
+            .pending_bytes
+            .checked_add(len)
+            .and_then(|bytes| bytes.checked_add(sep))
+        else {
+            return false;
+        };
+        if next_rows > self.config.max_block_rows || next_bytes > self.config.max_block_bytes {
+            return false;
+        }
+        if !self.staged_bytes.is_empty() {
+            self.staged_bytes.push(b'\n');
+        }
+        self.staged_bytes
+            .extend_from_slice(&self.encode_buf[..trimmed_len]);
+        self.rows = next_rows;
+        self.pending_bytes = next_bytes;
+        true
+    }
+
+    fn append_lines_bounded(&mut self, trimmed_len: usize) -> Result<()> {
+        let mut start = 0;
+        while start <= trimmed_len {
+            let end = self.encode_buf[start..trimmed_len]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(trimmed_len, |offset| start + offset);
+            self.push_bounded_line(start, end)?;
+            start = end + 1;
+        }
+        Ok(())
+    }
+
+    fn push_bounded_line(&mut self, start: usize, end: usize) -> Result<()> {
+        let line_bytes = u64::try_from(end - start).unwrap_or(u64::MAX);
+        let sep = u64::from(!self.staged_bytes.is_empty());
+        let (next_rows, next_bytes) = self.next_line_totals(line_bytes, sep)?;
+        if !self.staged_bytes.is_empty() {
+            self.staged_bytes.push(b'\n');
+        }
+        self.staged_bytes
+            .extend_from_slice(&self.encode_buf[start..end]);
+        self.rows = next_rows;
+        self.pending_bytes = next_bytes;
+        Ok(())
+    }
+
+    fn next_line_totals(&self, line_bytes: u64, sep: u64) -> Result<(u64, u64)> {
+        let next_rows = self
+            .rows
+            .checked_add(1)
+            .ok_or_else(|| fail("write", "insert block row count exhausted"))?;
+        let next_bytes = self
+            .pending_bytes
+            .checked_add(line_bytes)
+            .and_then(|bytes| bytes.checked_add(sep))
+            .ok_or_else(|| fail("write", "insert block byte count exhausted"))?;
+        if next_rows > self.config.max_block_rows || next_bytes > self.config.max_block_bytes {
+            return Err(fail("write", "insert block exceeds configured bounds"));
+        }
+        Ok((next_rows, next_bytes))
     }
 
     /// Writes the staged rows with the epoch's dedup token.
@@ -200,53 +340,7 @@ impl ClickHouseSink {
             .table_payload()
             .map_err(|_| fail("write", "the clickhouse sink writes table batches only"))?;
         for record in payload.batches() {
-            let schema_hash = schema_hash(record.schema().as_ref());
-            if self
-                .schema_hash
-                .as_ref()
-                .is_some_and(|expected| expected != &schema_hash)
-            {
-                return Err(fail(
-                    "write",
-                    "all batches in one epoch must use the same Arrow schema",
-                ));
-            }
-            self.schema_hash = Some(schema_hash);
-            let mut writer = LineDelimitedWriter::new(Vec::<u8>::new());
-            writer
-                .write(record)
-                .map_err(|error| fail("write", &error.to_string()))?;
-            let encoded = String::from_utf8(writer.into_inner())
-                .map_err(|error| fail("write", &error.to_string()))?;
-            let lines = encoded.lines().collect::<Vec<_>>();
-            if lines.len() != record.num_rows() {
-                return Err(fail(
-                    "write",
-                    "Arrow JSON encoding did not preserve the record row count",
-                ));
-            }
-            for line in lines {
-                let line = line.to_string();
-                let line_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
-                let separator = u64::from(!self.pending_rows.is_empty());
-                let next_rows = self
-                    .rows
-                    .checked_add(1)
-                    .ok_or_else(|| fail("write", "insert block row count exhausted"))?;
-                let next_bytes = self
-                    .pending_bytes
-                    .checked_add(line_bytes)
-                    .and_then(|bytes| bytes.checked_add(separator))
-                    .ok_or_else(|| fail("write", "insert block byte count exhausted"))?;
-                if next_rows > self.config.max_block_rows
-                    || next_bytes > self.config.max_block_bytes
-                {
-                    return Err(fail("write", "insert block exceeds configured bounds"));
-                }
-                self.pending_rows.push(line);
-                self.rows = next_rows;
-                self.pending_bytes = next_bytes;
-            }
+            self.stage_record(record)?;
         }
         Ok(())
     }
@@ -263,13 +357,12 @@ impl ClickHouseSink {
     ) -> Result<()> {
         let url = resolve_clickhouse_url(secrets, "url")?;
         let token = dedup_token(&self.config.pipeline, &self.config.output, epoch.as_u64());
-        let body = self.pending_rows.join("\n");
-        let sql = format!("INSERT INTO {} FORMAT JSONEachRow", self.config.table);
+        let body = build_insert_body(&self.config.table, &self.staged_bytes);
         let response = self
             .client
             .post(&url)
             .header("insert_deduplication_token", &token)
-            .body(format!("{sql} {body}"))
+            .body(body)
             .send()
             .await
             .map_err(|error| fail("write", &redact_url_error(&error.to_string())))?;
@@ -279,16 +372,22 @@ impl ClickHouseSink {
                 &format!("ClickHouse returned status {}", response.status()),
             ));
         }
-        self.pending_rows.clear();
-        self.schema_hash = None;
-        self.rows = 0;
-        self.pending_bytes = 0;
+        self.reset_epoch();
         Ok(())
     }
 
-    fn prepared_evidence(&self, epoch: Epoch) -> JsonMap {
+    fn staged_sha256(&mut self) -> String {
+        if let Some(digest) = &self.prepared_sha256 {
+            return digest.clone();
+        }
+        let digest = hex::encode(Sha256::digest(&self.staged_bytes));
+        self.prepared_sha256 = Some(digest.clone());
+        digest
+    }
+
+    fn prepared_evidence(&mut self, epoch: Epoch) -> JsonMap {
         let token = dedup_token(&self.config.pipeline, &self.config.output, epoch.as_u64());
-        let insert_block = self.pending_rows.join("\n");
+        let segment_sha256 = self.staged_sha256();
         BTreeMap::from([
             (
                 "pipeline".to_string(),
@@ -311,12 +410,9 @@ impl ClickHouseSink {
             ),
             (
                 "segment_bytes".to_string(),
-                Value::from(u64::try_from(insert_block.len()).unwrap_or(u64::MAX)),
+                Value::from(u64::try_from(self.staged_bytes.len()).unwrap_or(u64::MAX)),
             ),
-            (
-                "segment_sha256".to_string(),
-                Value::String(hex::encode(Sha256::digest(insert_block.as_bytes()))),
-            ),
+            ("segment_sha256".to_string(), Value::String(segment_sha256)),
             (
                 "schema_hash".to_string(),
                 Value::String(
@@ -328,12 +424,7 @@ impl ClickHouseSink {
         ])
     }
 
-    fn validate_evidence(
-        &self,
-        epoch: Epoch,
-        evidence: &JsonMap,
-        insert_block: String,
-    ) -> Result<PreparedInsert> {
+    fn check_evidence_header(&self, epoch: Epoch, evidence: &JsonMap) -> Result<String> {
         let protocol = |message: String| fail("commit", &message);
         crate::evidence::check_identity(
             evidence,
@@ -349,8 +440,11 @@ impl ClickHouseSink {
             return Err(fail("commit", "pre-commit evidence has an invalid token"));
         }
         crate::evidence::check_segment_id(evidence, PREPARED_SEGMENT_ID).map_err(protocol)?;
-        crate::evidence::check_segment(evidence, insert_block.as_bytes()).map_err(protocol)?;
-        crate::evidence::check_schema_hash(evidence).map_err(protocol)?;
+        Ok(expected_token)
+    }
+
+    fn check_active_schema(&self, epoch: Epoch, evidence: &JsonMap) -> Result<()> {
+        crate::evidence::check_schema_hash(evidence).map_err(|msg| fail("commit", &msg))?;
         if self.active_epoch == Some(epoch) {
             let expected = self
                 .schema_hash
@@ -363,6 +457,33 @@ impl ClickHouseSink {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn validate_active_commit(
+        &mut self,
+        epoch: Epoch,
+        evidence: &JsonMap,
+    ) -> Result<(String, u64)> {
+        let token = self.check_evidence_header(epoch, evidence)?;
+        let expected_sha = self.staged_sha256();
+        let expected_bytes = u64::try_from(self.staged_bytes.len()).unwrap_or(u64::MAX);
+        check_cached_segment(evidence, expected_bytes, &expected_sha)?;
+        self.check_active_schema(epoch, evidence)?;
+        crate::evidence::check_rows(evidence, self.rows).map_err(|msg| fail("commit", &msg))?;
+        Ok((token, self.rows))
+    }
+
+    fn validate_evidence(
+        &self,
+        epoch: Epoch,
+        evidence: &JsonMap,
+        insert_block: String,
+    ) -> Result<PreparedInsert> {
+        let protocol = |message: String| fail("commit", &message);
+        let expected_token = self.check_evidence_header(epoch, evidence)?;
+        crate::evidence::check_segment(evidence, insert_block.as_bytes()).map_err(protocol)?;
+        self.check_active_schema(epoch, evidence)?;
         let actual_rows = if insert_block.is_empty() {
             0
         } else {
@@ -376,8 +497,14 @@ impl ClickHouseSink {
         })
     }
 
-    async fn send_prepared(&self, operation: &str, prepared: &PreparedInsert) -> Result<()> {
-        if prepared.rows == 0 {
+    async fn send_block(
+        &self,
+        operation: &str,
+        token: &str,
+        block: &[u8],
+        rows: u64,
+    ) -> Result<()> {
+        if rows == 0 {
             return Ok(());
         }
         let endpoint_url = self.endpoint_url.as_ref().ok_or_else(|| {
@@ -386,12 +513,12 @@ impl ClickHouseSink {
                 "the clickhouse sink was not opened through its trusted factory",
             )
         })?;
-        let sql = format!("INSERT INTO {} FORMAT JSONEachRow", self.config.table);
+        let body = build_insert_body(&self.config.table, block);
         let response = self
             .client
             .post(endpoint_url)
-            .header("insert_deduplication_token", &prepared.token)
-            .body(format!("{sql} {}", prepared.insert_block))
+            .header("insert_deduplication_token", token)
+            .body(body)
             .send()
             .await
             .map_err(|error| fail(operation, &redact_url_error(&error.to_string())))?;
@@ -485,11 +612,8 @@ impl TransactionalStreamSink for ClickHouseSink {
     }
 
     async fn begin_epoch(&mut self, epoch: Epoch) -> Result<()> {
+        self.reset_epoch();
         self.active_epoch = Some(epoch);
-        self.pending_rows.clear();
-        self.schema_hash = None;
-        self.rows = 0;
-        self.pending_bytes = 0;
         Ok(())
     }
 
@@ -513,27 +637,20 @@ impl TransactionalStreamSink for ClickHouseSink {
         }
         Ok(BTreeMap::from([(
             PREPARED_SEGMENT_ID.into(),
-            self.pending_rows.join("\n").into_bytes(),
+            self.staged_bytes.clone(),
         )]))
     }
 
     async fn commit(&mut self, epoch: Epoch, pre_commit: &JsonMap) -> Result<()> {
-        let prepared = self.validate_evidence(epoch, pre_commit, self.pending_rows.join("\n"))?;
-        self.send_prepared("commit", &prepared).await?;
-        self.active_epoch = None;
-        self.pending_rows.clear();
-        self.schema_hash = None;
-        self.rows = 0;
-        self.pending_bytes = 0;
+        let (token, rows) = self.validate_active_commit(epoch, pre_commit)?;
+        self.send_block("commit", &token, &self.staged_bytes, rows)
+            .await?;
+        self.reset_epoch();
         Ok(())
     }
 
     async fn abort(&mut self, _epoch: Epoch, _pre_commit: Option<&JsonMap>) -> Result<()> {
-        self.pending_rows.clear();
-        self.schema_hash = None;
-        self.active_epoch = None;
-        self.rows = 0;
-        self.pending_bytes = 0;
+        self.reset_epoch();
         Ok(())
     }
 
@@ -546,13 +663,65 @@ impl TransactionalStreamSink for ClickHouseSink {
             .map_err(|_| fail("recover", "prepared insert-block segment is not UTF-8"))?;
         let prepared =
             self.validate_evidence(recovery.epoch(), recovery.pre_commit(), insert_block)?;
-        self.send_prepared("recover", &prepared).await?;
+        self.send_block(
+            "recover",
+            &prepared.token,
+            prepared.insert_block.as_bytes(),
+            prepared.rows,
+        )
+        .await?;
         Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
         Ok(())
     }
+}
+
+fn validate_encoded_lines(encoded: &[u8], expected_rows: usize) -> Result<&[u8]> {
+    let text = std::str::from_utf8(encoded).map_err(|error| fail("write", &error.to_string()))?;
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let line_count = if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.split('\n').count()
+    };
+    if line_count != expected_rows {
+        return Err(fail(
+            "write",
+            "Arrow JSON encoding did not preserve the record row count",
+        ));
+    }
+    Ok(trimmed.as_bytes())
+}
+
+fn build_insert_body(table: &str, block: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(
+        "INSERT INTO ".len() + table.len() + " FORMAT JSONEachRow ".len() + block.len(),
+    );
+    body.extend_from_slice(b"INSERT INTO ");
+    body.extend_from_slice(table.as_bytes());
+    body.extend_from_slice(b" FORMAT JSONEachRow ");
+    body.extend_from_slice(block);
+    body
+}
+
+fn check_cached_segment(evidence: &JsonMap, expected_bytes: u64, expected_sha: &str) -> Result<()> {
+    let bytes = evidence
+        .get("segment_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| fail("commit", "pre-commit segment_bytes is missing"))?;
+    let sha = evidence
+        .get("segment_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fail("commit", "pre-commit segment_sha256 is missing"))?;
+    if bytes != expected_bytes || sha != expected_sha {
+        return Err(fail(
+            "commit",
+            "pre-commit segment does not match its evidence digest",
+        ));
+    }
+    Ok(())
 }
 
 fn schema_hash(schema: &arrow::datatypes::Schema) -> String {
@@ -694,5 +863,36 @@ mod tests {
         .unwrap();
         assert!(sink.write(&changed).await.is_err());
         assert_eq!(sink.rows, 1);
+    }
+
+    #[tokio::test]
+    async fn staged_bytes_bulk_bounded_and_cached_commit_validation_match_contract() {
+        let mut sink =
+            ClickHouseSink::new(ClickHouseSinkConfig::from_options(&options()).unwrap()).unwrap();
+        let epoch = Epoch::INITIAL;
+        sink.begin_epoch(epoch).await.unwrap();
+        let b1 = table_batch(&[10, 20]);
+        let b2 = table_batch(&[30]);
+        let empty = table_batch(&[]);
+        sink.write(&b1).await.unwrap();
+        sink.write(&b2).await.unwrap();
+        sink.write(&empty).await.unwrap();
+        let evidence = sink.pre_commit(epoch).await.unwrap();
+        let segments = sink.pre_commit_segments(epoch).await.unwrap();
+        let expected_block = b"{\"value\":10}\n{\"value\":20}\n{\"value\":30}";
+        assert_eq!(segments[PREPARED_SEGMENT_ID], expected_block);
+        assert_eq!(
+            build_insert_body("events", expected_block),
+            b"INSERT INTO events FORMAT JSONEachRow {\"value\":10}\n{\"value\":20}\n{\"value\":30}"
+        );
+        let (_, rows) = sink.validate_active_commit(epoch, &evidence).unwrap();
+        assert_eq!(rows, 3);
+
+        let mut bad_bytes = evidence.clone();
+        bad_bytes.insert("segment_bytes".into(), Value::from(1));
+        assert!(sink.validate_active_commit(epoch, &bad_bytes).is_err());
+        let mut bad_sha = evidence;
+        bad_sha.insert("segment_sha256".into(), Value::String("0".repeat(64)));
+        assert!(sink.validate_active_commit(epoch, &bad_sha).is_err());
     }
 }

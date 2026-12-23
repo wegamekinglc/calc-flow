@@ -195,13 +195,105 @@ fn typed_array<T: Array + 'static>(array: &ArrayRef) -> Result<&T> {
         .ok_or_else(|| fail("write", "Arrow type mismatch"))
 }
 
-pub(super) fn validate_cell(array: &ArrayRef, row: usize) -> Result<()> {
-    match array.data_type() {
-        DataType::Utf8 | DataType::Binary if !array.is_null(row) => {
-            bytes_cell(array, row).map(|_| ())
-        }
-        _ => cell(array, row).map(|_| ()),
+const MYSQL_MIN_DATE32: i32 = -354_285; // 1000-01-01
+const MYSQL_MAX_DATE32: i32 = 2_932_896; // 9999-12-31
+const MYSQL_MIN_TIMESTAMP_US: i64 = -30_610_224_000_000_000; // 1000-01-01T00:00:00.000000Z
+const MYSQL_MAX_TIMESTAMP_US: i64 = 253_402_300_799_999_999; // 9999-12-31T23:59:59.999999Z
+
+pub(super) fn validate_column(array: &ArrayRef) -> Result<()> {
+    validate_type(array.data_type())?;
+    if matches!(array.data_type(), DataType::Float32 | DataType::Float64) {
+        return validate_float_column(array);
     }
+    validate_temporal_column(array)
+}
+
+fn validate_float_column(array: &ArrayRef) -> Result<()> {
+    if array.data_type() == &DataType::Float32 {
+        return validate_f32_column(typed_array::<Float32Array>(array)?);
+    }
+    validate_f64_column(typed_array::<Float64Array>(array)?)
+}
+
+fn validate_temporal_column(array: &ArrayRef) -> Result<()> {
+    match array.data_type() {
+        DataType::Date32 => validate_date32_column(typed_array::<Date32Array>(array)?),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            validate_timestamp_column(typed_array::<TimestampMicrosecondArray>(array)?)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_f32_column(array: &Float32Array) -> Result<()> {
+    if array.null_count() == 0 {
+        return array
+            .values()
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(())
+            .ok_or_else(|| fail("write", "MySQL cannot store non-finite floats"));
+    }
+    for row in 0..array.len() {
+        if !array.is_null(row) && !array.value(row).is_finite() {
+            return Err(fail("write", "MySQL cannot store non-finite floats"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_f64_column(array: &Float64Array) -> Result<()> {
+    if array.null_count() == 0 {
+        return array
+            .values()
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(())
+            .ok_or_else(|| fail("write", "MySQL cannot store non-finite floats"));
+    }
+    for row in 0..array.len() {
+        if !array.is_null(row) && !array.value(row).is_finite() {
+            return Err(fail("write", "MySQL cannot store non-finite floats"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_date32_column(array: &Date32Array) -> Result<()> {
+    if array.null_count() == 0 {
+        return array
+            .values()
+            .iter()
+            .all(|v| (MYSQL_MIN_DATE32..=MYSQL_MAX_DATE32).contains(v))
+            .then_some(())
+            .ok_or_else(|| fail("write", "date outside MySQL range"));
+    }
+    for row in 0..array.len() {
+        if !array.is_null(row) && !(MYSQL_MIN_DATE32..=MYSQL_MAX_DATE32).contains(&array.value(row))
+        {
+            return Err(fail("write", "date outside MySQL range"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_timestamp_column(array: &TimestampMicrosecondArray) -> Result<()> {
+    if array.null_count() == 0 {
+        return array
+            .values()
+            .iter()
+            .all(|v| (MYSQL_MIN_TIMESTAMP_US..=MYSQL_MAX_TIMESTAMP_US).contains(v))
+            .then_some(())
+            .ok_or_else(|| fail("write", "date outside MySQL range"));
+    }
+    for row in 0..array.len() {
+        if !array.is_null(row)
+            && !(MYSQL_MIN_TIMESTAMP_US..=MYSQL_MAX_TIMESTAMP_US).contains(&array.value(row))
+        {
+            return Err(fail("write", "date outside MySQL range"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn cell(array: &ArrayRef, row: usize) -> Result<Value> {

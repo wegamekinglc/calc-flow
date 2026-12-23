@@ -258,3 +258,165 @@ async fn test_error_status_does_not_wait_for_a_response_body() {
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("an error status waited for its response body"),
     }
 }
+
+#[test]
+fn coalesced_fetch_planner_merges_close_gaps_preserves_order_and_respects_budget() {
+    use super::{COALESCE_GAP_BYTES, plan_coalesced_fetches, validate_ranges_budget};
+
+    // Out-of-order ranges: two within gap (should coalesce), one empty, one far away.
+    let far = 500_000_u64;
+    let ranges = vec![far..(far + 100), 100..200, 150..250, 300..300, 260..320];
+    validate_ranges_budget(&ranges, 1_000_000, 1024 * 1024).unwrap();
+    let plan = plan_coalesced_fetches(&ranges, 1024 * 1024);
+    assert_eq!(plan.len(), 3);
+    assert_eq!(plan[0].span, 100..320);
+    assert_eq!(plan[0].slices.len(), 3);
+    assert_eq!(plan[1].span, 300..300);
+    assert_eq!(plan[2].span, far..(far + 100));
+
+    // Gap exceeding COALESCE_GAP_BYTES or budget stays split.
+    let split_gap = 100 + COALESCE_GAP_BYTES + 1;
+    let split = plan_coalesced_fetches(&[0..100, split_gap..(split_gap + 100)], 1024 * 1024);
+    assert_eq!(split.len(), 2);
+
+    let tight = plan_coalesced_fetches(&[0..100, 200..300], 250);
+    assert_eq!(tight.len(), 2);
+    assert!(validate_ranges_budget(&[0..100, 200..300], 1000, 150).is_err());
+}
+
+#[derive(Debug)]
+struct CountingStore {
+    data: bytes::Bytes,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        _: &Path,
+        _: object_store::PutPayload,
+        _: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        unreachable!()
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        unreachable!()
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        use futures_util::stream::{self, StreamExt as _};
+
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let range = match options.range {
+            Some(object_store::GetRange::Bounded(r)) => r,
+            _ => 0..(self.data.len() as u64),
+        };
+        let start = usize::try_from(range.start).unwrap();
+        let end = usize::try_from(range.end).unwrap();
+        let slice = self.data.slice(start..end);
+        let meta = object_store::ObjectMeta {
+            location: location.clone(),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: self.data.len() as u64,
+            e_tag: Some("\"v1\"".into()),
+            version: Some("ver1".into()),
+        };
+        Ok(object_store::GetResult {
+            payload: object_store::GetResultPayload::Stream(
+                stream::once(async move { Ok(slice) }).boxed(),
+            ),
+            meta,
+            range,
+            attributes: object_store::Attributes::default(),
+            extensions: object_store::Extensions::default(),
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        _: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+        unreachable!()
+    }
+
+    fn list(
+        &self,
+        _: Option<&Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        unreachable!()
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        _: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        unreachable!()
+    }
+
+    async fn copy_opts(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn get_byte_ranges_coalesces_fetches_and_returns_exact_slices_in_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use parquet::arrow::async_reader::AsyncFileReader;
+
+    let data: Vec<u8> = (0..262_144_usize)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let store = Arc::new(CountingStore {
+        data: Bytes::from(data.clone()),
+        gets: AtomicUsize::new(0),
+    });
+    let mut reader = VersionedReader {
+        store: store.clone(),
+        key: Path::from("data.parquet"),
+        version: "ver1".into(),
+        length: data.len() as u64,
+        etag: "\"v1\"".into(),
+        byte_limit: 512 * 1024,
+    };
+    assert!(reader.get_byte_ranges(vec![]).await.unwrap().is_empty());
+    let single: Vec<std::ops::Range<u64>> = std::iter::once(10..20).collect();
+    assert_eq!(
+        reader.get_byte_ranges(single).await.unwrap()[0].as_ref(),
+        &data[10..20]
+    );
+
+    let reqs = vec![200_000..200_128, 100..228, 300..428, 500..500];
+    let before = store.gets.load(Ordering::Relaxed);
+    let out = reader.get_byte_ranges(reqs.clone()).await.unwrap();
+    // 100..228 and 300..428 coalesce into 1 GET, 200_000..200_128 is 1 GET, empty 500..500 does 0 GETs.
+    assert_eq!(store.gets.load(Ordering::Relaxed) - before, 2);
+    for (range, buf) in reqs.iter().zip(&out) {
+        let start = usize::try_from(range.start).unwrap();
+        let end = usize::try_from(range.end).unwrap();
+        assert_eq!(buf.as_ref(), &data[start..end]);
+    }
+}

@@ -32,6 +32,7 @@ use crate::options::{bool_option, required_string, u64_option};
 
 const PREPARED_SEGMENT_ID: &str = "prepared-rows";
 const TRANSACTION_STATEMENT_ROWS: usize = 256;
+const RETAINED_STAGED_JSON_CAP: usize = 1024 * 1024;
 
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
@@ -1279,6 +1280,31 @@ fn sink_schema_hash(schema: &arrow::datatypes::Schema) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn write_evidence_row_json(row: &[crate::database_types::PgValue], out: &mut Vec<u8>) {
+    out.push(b'[');
+    for (index, cell) in row.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        cell.write_evidence_json(out);
+    }
+    out.push(b']');
+}
+
+fn encode_evidence_rows_json(rows: &[Vec<crate::database_types::PgValue>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(64).saturating_add(2));
+    out.push(b'[');
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        write_evidence_row_json(row, &mut out);
+    }
+    out.push(b']');
+    out
+}
+
+#[cfg(test)]
 fn evidence_rows(rows: &[Vec<crate::database_types::PgValue>]) -> Value {
     Value::Array(
         rows.iter()
@@ -1427,23 +1453,35 @@ async fn write_single_rows(
     width: usize,
     records: &[arrow::record_batch::RecordBatch],
 ) -> Result<()> {
+    let has_rows = records.iter().any(|record| record.num_rows() > 0);
+    if !has_rows {
+        return Ok(());
+    }
+    let statement = transaction
+        .prepare(sql)
+        .await
+        .map_err(|error| fail("write", &error.to_string()))?;
+    let mut values = Vec::with_capacity(width);
     for record in records {
         for row in 0..record.num_rows() {
-            let values = (0..width)
-                .map(|column| crate::database_types::cell_value(record.column(column), row))
-                .collect::<Result<Vec<_>>>()?;
-            let params = values
-                .iter()
-                .map(|value| value as &(dyn ToSql + Sync))
-                .collect::<Vec<_>>();
+            values.clear();
+            for column in 0..width {
+                values.push(crate::database_types::cell_value(
+                    record.column(column),
+                    row,
+                )?);
+            }
+            let params = values.iter().map(|value| value as &(dyn ToSql + Sync));
             transaction
-                .execute(sql, &params)
+                .execute_raw(&statement, params)
                 .await
                 .map_err(|error| fail("write", &error.to_string()))?;
         }
     }
     Ok(())
 }
+
+type CachedPgSchema = (arrow::datatypes::SchemaRef, String, Vec<String>, String);
 
 /// The transactional `PostgreSQL` sink with the epoch ledger.
 pub struct TransactionalPostgresSink {
@@ -1457,6 +1495,11 @@ pub struct TransactionalPostgresSink {
     pending_sql: Option<String>,
     pending_columns: Vec<String>,
     pending_schema_hash: Option<String>,
+    staged_json: Vec<u8>,
+    staged_json_rows: usize,
+    staged_closed: bool,
+    prepared_sha256: Option<String>,
+    cached_schema: Option<CachedPgSchema>,
     active: Option<calc_flow::Epoch>,
     rows: u64,
     pending_bytes: u64,
@@ -1478,10 +1521,122 @@ impl TransactionalPostgresSink {
             pending_sql: None,
             pending_columns: Vec::new(),
             pending_schema_hash: None,
+            staged_json: Vec::new(),
+            staged_json_rows: 0,
+            staged_closed: false,
+            prepared_sha256: None,
+            cached_schema: None,
             active: None,
             rows: 0,
             pending_bytes: 2,
         })
+    }
+
+    fn reset_epoch(&mut self) {
+        self.pending_rows.clear();
+        self.pending_sql = None;
+        self.pending_columns.clear();
+        self.pending_schema_hash = None;
+        self.staged_json.clear();
+        if self.staged_json.capacity() > RETAINED_STAGED_JSON_CAP {
+            self.staged_json.shrink_to(RETAINED_STAGED_JSON_CAP);
+        }
+        self.staged_json_rows = 0;
+        self.staged_closed = false;
+        self.prepared_sha256 = None;
+        self.active = None;
+        self.rows = 0;
+        self.pending_bytes = 2;
+    }
+
+    fn ensure_staged_json(&mut self) -> (&[u8], &str) {
+        if self.staged_json_rows != self.pending_rows.len() {
+            self.staged_json = encode_evidence_rows_json(&self.pending_rows);
+            self.staged_json_rows = self.pending_rows.len();
+            self.staged_closed = true;
+            self.prepared_sha256 = None;
+        } else if !self.staged_closed {
+            if self.staged_json.is_empty() {
+                self.staged_json.push(b'[');
+            }
+            self.staged_json.push(b']');
+            self.staged_closed = true;
+        }
+        let sha = self
+            .prepared_sha256
+            .get_or_insert_with(|| hex::encode(Sha256::digest(&self.staged_json)));
+        (&self.staged_json, sha.as_str())
+    }
+
+    fn resolve_schema(
+        &mut self,
+        schema: &arrow::datatypes::SchemaRef,
+    ) -> Result<(String, Vec<String>, String)> {
+        if let Some((cached, hash, names, sql)) = &self.cached_schema
+            && std::sync::Arc::ptr_eq(cached, schema)
+        {
+            return Ok((hash.clone(), names.clone(), sql.clone()));
+        }
+        let names = schema
+            .fields()
+            .iter()
+            .map(|field| pg_identifier(field.name()))
+            .collect::<Result<Vec<_>>>()?;
+        let sql = compile_insert_sql(&self.config, &names)?;
+        let hash = sink_schema_hash(schema.as_ref());
+        self.cached_schema = Some((
+            std::sync::Arc::clone(schema),
+            hash.clone(),
+            names.clone(),
+            sql.clone(),
+        ));
+        Ok((hash, names, sql))
+    }
+
+    fn stage_row(&mut self, record: &arrow::record_batch::RecordBatch, row: usize) -> Result<()> {
+        let params = extract_pg_row(record, row, self.pending_columns.len())?;
+        let saved_len = self.begin_row_json();
+        write_evidence_row_json(&params, &mut self.staged_json);
+        let Ok((next_rows, next_bytes)) = self.check_row_bounds() else {
+            self.staged_json.truncate(saved_len);
+            return Err(fail("write", "epoch rows exceed configured bounds"));
+        };
+        self.pending_rows.push(params);
+        self.staged_json_rows = self.pending_rows.len();
+        self.prepared_sha256 = None;
+        self.rows = next_rows;
+        self.pending_bytes = next_bytes;
+        Ok(())
+    }
+
+    fn begin_row_json(&mut self) -> usize {
+        if self.staged_closed {
+            self.staged_json.pop();
+            self.staged_closed = false;
+        }
+        if self.staged_json.is_empty() {
+            self.staged_json.push(b'[');
+        }
+        let saved_len = self.staged_json.len();
+        if self.rows != 0 {
+            self.staged_json.push(b',');
+        }
+        saved_len
+    }
+
+    fn check_row_bounds(&self) -> Result<(u64, u64)> {
+        let next_rows = self
+            .rows
+            .checked_add(1)
+            .ok_or_else(|| fail("write", "epoch row count exhausted"))?;
+        let next_bytes = u64::try_from(self.staged_json.len())
+            .ok()
+            .and_then(|bytes| bytes.checked_add(1))
+            .ok_or_else(|| fail("write", "epoch byte count exhausted"))?;
+        if next_rows > self.config.max_epoch_rows || next_bytes > self.config.max_epoch_bytes {
+            return Err(fail("write", "epoch rows exceed configured bounds"));
+        }
+        Ok((next_rows, next_bytes))
     }
 
     /// Resolves the connection URL and stages it for `open`.
@@ -1545,10 +1700,15 @@ impl TransactionalPostgresSink {
         Ok(())
     }
 
-    fn prepared_evidence(&self, epoch: calc_flow::Epoch) -> Result<JsonMap> {
-        let prepared_rows = serde_json::to_vec(&evidence_rows(&self.pending_rows))
-            .map_err(|error| fail("pre_commit", &error.to_string()))?;
-        Ok(BTreeMap::from([
+    fn prepared_evidence(&mut self, epoch: calc_flow::Epoch) -> JsonMap {
+        let (segment_len, segment_sha256) = {
+            let (bytes, sha) = self.ensure_staged_json();
+            (
+                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                sha.to_owned(),
+            )
+        };
+        BTreeMap::from([
             (
                 "pipeline".to_string(),
                 Value::String(self.config.pipeline.clone()),
@@ -1567,14 +1727,8 @@ impl TransactionalPostgresSink {
                 "segment_id".to_string(),
                 Value::String(PREPARED_SEGMENT_ID.into()),
             ),
-            (
-                "segment_bytes".to_string(),
-                Value::from(u64::try_from(prepared_rows.len()).unwrap_or(u64::MAX)),
-            ),
-            (
-                "segment_sha256".to_string(),
-                Value::String(hex::encode(Sha256::digest(&prepared_rows))),
-            ),
+            ("segment_bytes".to_string(), Value::from(segment_len)),
+            ("segment_sha256".to_string(), Value::String(segment_sha256)),
             (
                 "columns".to_string(),
                 Value::Array(
@@ -1593,27 +1747,14 @@ impl TransactionalPostgresSink {
                         .unwrap_or_else(|| hex::encode(Sha256::digest([]))),
                 ),
             ),
-        ]))
+        ])
     }
 
-    // Durable evidence validation is an atomic trust boundary. All identity,
-    // epoch, schema, SQL, row, and checksum checks stay together and fail closed.
-    fn validate_evidence(
+    fn check_commit_columns(
         &self,
         epoch: calc_flow::Epoch,
         evidence: &JsonMap,
-        rows: Vec<Vec<crate::database_types::PgValue>>,
-    ) -> Result<PreparedPostgresCommit> {
-        let protocol = |message: String| fail("commit", &message);
-        crate::evidence::check_identity(
-            evidence,
-            &self.config.pipeline,
-            &self.config.output,
-            &self.config.table,
-        )
-        .map_err(protocol)?;
-        crate::evidence::check_epoch(evidence, epoch).map_err(protocol)?;
-        crate::evidence::check_segment_id(evidence, PREPARED_SEGMENT_ID).map_err(protocol)?;
+    ) -> Result<Vec<String>> {
         let columns = evidence
             .get("columns")
             .and_then(Value::as_array)
@@ -1632,6 +1773,11 @@ impl TransactionalPostgresSink {
                 "pre-commit columns differ from the active epoch",
             ));
         }
+        Ok(columns)
+    }
+
+    fn check_commit_schema(&self, epoch: calc_flow::Epoch, evidence: &JsonMap) -> Result<String> {
+        let protocol = |message: String| fail("commit", &message);
         crate::evidence::check_schema_hash(evidence).map_err(protocol)?;
         if self.active == Some(epoch) {
             let expected = self
@@ -1645,14 +1791,78 @@ impl TransactionalPostgresSink {
                 ));
             }
         }
+        crate::evidence::string_field(evidence, "schema_hash").map_err(protocol)
+    }
+
+    fn check_commit_envelope(
+        &self,
+        epoch: calc_flow::Epoch,
+        evidence: &JsonMap,
+    ) -> Result<(Vec<String>, String)> {
+        let protocol = |message: String| fail("commit", &message);
+        crate::evidence::check_identity(
+            evidence,
+            &self.config.pipeline,
+            &self.config.output,
+            &self.config.table,
+        )
+        .map_err(protocol)?;
+        crate::evidence::check_epoch(evidence, epoch).map_err(protocol)?;
+        crate::evidence::check_segment_id(evidence, PREPARED_SEGMENT_ID).map_err(protocol)?;
+        let columns = self.check_commit_columns(epoch, evidence)?;
+        let schema_hash = self.check_commit_schema(epoch, evidence)?;
+        Ok((columns, schema_hash))
+    }
+
+    fn validate_active_commit(
+        &mut self,
+        epoch: calc_flow::Epoch,
+        evidence: &JsonMap,
+    ) -> Result<(String, String)> {
+        let (columns, schema_hash) = self.check_commit_envelope(epoch, evidence)?;
+        if self
+            .pending_rows
+            .iter()
+            .any(|row| row.len() != columns.len())
+        {
+            return Err(fail(
+                "commit",
+                "pre-commit row width does not match its column list",
+            ));
+        }
+        let (expected_len, expected_sha) = {
+            let (bytes, sha) = self.ensure_staged_json();
+            (
+                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                sha.to_owned(),
+            )
+        };
+        check_pg_cached_segment(evidence, expected_len, &expected_sha)?;
+        crate::evidence::check_rows(
+            evidence,
+            u64::try_from(self.pending_rows.len()).unwrap_or(u64::MAX),
+        )
+        .map_err(|message| fail("commit", &message))?;
+        Ok((schema_hash, expected_sha))
+    }
+
+    // Durable evidence validation is an atomic trust boundary. All identity,
+    // epoch, schema, SQL, row, and checksum checks stay together and fail closed.
+    fn validate_evidence(
+        &self,
+        epoch: calc_flow::Epoch,
+        evidence: &JsonMap,
+        rows: Vec<Vec<crate::database_types::PgValue>>,
+    ) -> Result<PreparedPostgresCommit> {
+        let protocol = |message: String| fail("commit", &message);
+        let (columns, schema_hash) = self.check_commit_envelope(epoch, evidence)?;
         if rows.iter().any(|row| row.len() != columns.len()) {
             return Err(fail(
                 "commit",
                 "pre-commit row width does not match its column list",
             ));
         }
-        let prepared_rows = serde_json::to_vec(&evidence_rows(&rows))
-            .map_err(|error| fail("commit", &error.to_string()))?;
+        let prepared_rows = encode_evidence_rows_json(&rows);
         crate::evidence::check_segment(evidence, &prepared_rows).map_err(protocol)?;
         crate::evidence::check_rows(evidence, u64::try_from(rows.len()).unwrap_or(u64::MAX))
             .map_err(protocol)?;
@@ -1660,8 +1870,7 @@ impl TransactionalPostgresSink {
             columns,
             rows,
             target: self.config.table.clone(),
-            schema_hash: crate::evidence::string_field(evidence, "schema_hash")
-                .map_err(protocol)?,
+            schema_hash,
             segment_sha256: crate::evidence::string_field(evidence, "segment_sha256")
                 .map_err(protocol)?,
         })
@@ -1747,6 +1956,64 @@ impl TransactionalPostgresSink {
             .await
             .map_err(|error| fail("commit", &error.to_string()))
     }
+    fn bind_epoch_schema(&mut self, schema: &arrow::datatypes::SchemaRef) -> Result<()> {
+        let (schema_hash, names, sql) = self.resolve_schema(schema)?;
+        if self
+            .pending_sql
+            .as_ref()
+            .is_some_and(|expected| expected != &sql)
+            || self
+                .pending_schema_hash
+                .as_ref()
+                .is_some_and(|expected| expected != &schema_hash)
+        {
+            return Err(fail(
+                "write",
+                "all batches in one epoch must use the same Arrow schema",
+            ));
+        }
+        self.pending_sql = Some(sql);
+        self.pending_columns = names;
+        self.pending_schema_hash = Some(schema_hash);
+        Ok(())
+    }
+}
+
+fn extract_pg_row(
+    record: &arrow::record_batch::RecordBatch,
+    row: usize,
+    width: usize,
+) -> Result<Vec<crate::database_types::PgValue>> {
+    let mut params = Vec::with_capacity(width);
+    for column in 0..width {
+        params.push(crate::database_types::cell_value(
+            record.column(column),
+            row,
+        )?);
+    }
+    Ok(params)
+}
+
+fn check_pg_cached_segment(
+    evidence: &JsonMap,
+    expected_bytes: u64,
+    expected_sha: &str,
+) -> Result<()> {
+    let bytes = evidence
+        .get("segment_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| fail("commit", "pre-commit segment_bytes is missing"))?;
+    let sha = evidence
+        .get("segment_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fail("commit", "pre-commit segment_sha256 is missing"))?;
+    if bytes != expected_bytes || sha != expected_sha {
+        return Err(fail(
+            "commit",
+            "pre-commit segment does not match its evidence digest",
+        ));
+    }
+    Ok(())
 }
 
 struct PreparedPostgresCommit {
@@ -1776,13 +2043,8 @@ impl TransactionalStreamSink for TransactionalPostgresSink {
                 "begin_epoch before a resolved connection",
             ));
         }
-        self.pending_rows.clear();
-        self.pending_sql = None;
-        self.pending_columns.clear();
-        self.pending_schema_hash = None;
+        self.reset_epoch();
         self.active = Some(epoch);
-        self.rows = 0;
-        self.pending_bytes = 2;
         Ok(())
     }
 
@@ -1793,61 +2055,10 @@ impl TransactionalStreamSink for TransactionalPostgresSink {
         let payload = batch
             .table_payload()
             .map_err(|_| fail("write", "the postgresql sink writes table batches only"))?;
-        let schema = payload.schema();
-        let names = schema
-            .fields()
-            .iter()
-            .map(|field| pg_identifier(field.name()))
-            .collect::<Result<Vec<_>>>()?;
-        let sql = compile_insert_sql(&self.config, &names)?;
-        let schema_hash = sink_schema_hash(schema.as_ref());
-        if self
-            .pending_sql
-            .as_ref()
-            .is_some_and(|expected| expected != &sql)
-            || self
-                .pending_schema_hash
-                .as_ref()
-                .is_some_and(|expected| expected != &schema_hash)
-        {
-            return Err(fail(
-                "write",
-                "all batches in one epoch must use the same Arrow schema",
-            ));
-        }
-        self.pending_sql = Some(sql);
-        self.pending_columns.clone_from(&names);
-        self.pending_schema_hash = Some(schema_hash);
+        self.bind_epoch_schema(payload.schema())?;
         for record in payload.batches() {
             for row in 0..record.num_rows() {
-                let params = (0..names.len())
-                    .map(|column| crate::database_types::cell_value(record.column(column), row))
-                    .collect::<Result<Vec<_>>>()?;
-                let row_bytes = serde_json::to_vec(&Value::Array(
-                    params
-                        .iter()
-                        .map(crate::database_types::PgValue::to_evidence)
-                        .collect(),
-                ))
-                .map_err(|error| fail("write", &error.to_string()))?;
-                let next_rows = self
-                    .rows
-                    .checked_add(1)
-                    .ok_or_else(|| fail("write", "epoch row count exhausted"))?;
-                let separator = u64::from(self.rows != 0);
-                let next_bytes = self
-                    .pending_bytes
-                    .checked_add(u64::try_from(row_bytes.len()).unwrap_or(u64::MAX))
-                    .and_then(|bytes| bytes.checked_add(separator))
-                    .ok_or_else(|| fail("write", "epoch byte count exhausted"))?;
-                if next_rows > self.config.max_epoch_rows
-                    || next_bytes > self.config.max_epoch_bytes
-                {
-                    return Err(fail("write", "epoch rows exceed configured bounds"));
-                }
-                self.pending_rows.push(params);
-                self.rows = next_rows;
-                self.pending_bytes = next_bytes;
+                self.stage_row(record, row)?;
             }
         }
         Ok(())
@@ -1857,7 +2068,7 @@ impl TransactionalStreamSink for TransactionalPostgresSink {
         if self.active != Some(epoch) {
             return Err(fail("pre_commit", "pre_commit names an inactive epoch"));
         }
-        self.prepared_evidence(epoch)
+        Ok(self.prepared_evidence(epoch))
     }
 
     async fn pre_commit_segments(
@@ -1870,21 +2081,28 @@ impl TransactionalStreamSink for TransactionalPostgresSink {
                 "pre_commit segments name an inactive epoch",
             ));
         }
-        let bytes = serde_json::to_vec(&evidence_rows(&self.pending_rows))
-            .map_err(|error| fail("pre_commit", &error.to_string()))?;
+        let bytes = self.ensure_staged_json().0.to_vec();
         Ok(BTreeMap::from([(PREPARED_SEGMENT_ID.into(), bytes)]))
     }
 
     async fn commit(&mut self, epoch: calc_flow::Epoch, pre_commit: &JsonMap) -> Result<()> {
-        let prepared = self.validate_evidence(epoch, pre_commit, self.pending_rows.clone())?;
-        self.commit_prepared(epoch, &prepared).await?;
-        self.pending_rows.clear();
-        self.pending_sql = None;
-        self.pending_columns.clear();
-        self.pending_schema_hash = None;
-        self.active = None;
-        self.rows = 0;
-        self.pending_bytes = 2;
+        let (schema_hash, segment_sha256) = self.validate_active_commit(epoch, pre_commit)?;
+        let columns = std::mem::take(&mut self.pending_columns);
+        let rows = std::mem::take(&mut self.pending_rows);
+        let prepared = PreparedPostgresCommit {
+            columns,
+            rows,
+            target: self.config.table.clone(),
+            schema_hash,
+            segment_sha256,
+        };
+        let result = self.commit_prepared(epoch, &prepared).await;
+        if result.is_err() {
+            self.pending_columns = prepared.columns;
+            self.pending_rows = prepared.rows;
+            return result;
+        }
+        self.reset_epoch();
         Ok(())
     }
 
@@ -1893,13 +2111,7 @@ impl TransactionalStreamSink for TransactionalPostgresSink {
         _epoch: calc_flow::Epoch,
         _pre_commit: Option<&JsonMap>,
     ) -> Result<()> {
-        self.pending_rows.clear();
-        self.pending_sql = None;
-        self.pending_columns.clear();
-        self.pending_schema_hash = None;
-        self.active = None;
-        self.rows = 0;
-        self.pending_bytes = 2;
+        self.reset_epoch();
         Ok(())
     }
 
@@ -2286,7 +2498,7 @@ mod tests {
         sink.rows = 1;
         let epoch = calc_flow::Epoch::INITIAL;
         sink.active = Some(epoch);
-        let evidence = sink.prepared_evidence(epoch).unwrap();
+        let evidence = sink.prepared_evidence(epoch);
         let prepared = sink
             .validate_evidence(epoch, &evidence, sink.pending_rows.clone())
             .unwrap();
@@ -2324,7 +2536,7 @@ mod tests {
         let mut sink = TransactionalPostgresSink::new(config).unwrap();
         let epoch = calc_flow::Epoch::INITIAL;
         sink.active = Some(epoch);
-        let mut evidence = sink.prepared_evidence(epoch).unwrap();
+        let mut evidence = sink.prepared_evidence(epoch);
         evidence.insert("schema_hash".into(), Value::String("a".repeat(64)));
         assert!(
             sink.validate_evidence(epoch, &evidence, Vec::new())
@@ -2498,5 +2710,60 @@ mod tests {
         .expect("a clean driver settles");
 
         assert!(driver.is_none(), "the owner must not retain a joined task");
+    }
+
+    #[tokio::test]
+    async fn incremental_pg_staging_matches_evidence_rolls_back_and_detects_tampering() {
+        let mut opts = sink_options("transactional");
+        opts.insert("max_epoch_rows".into(), Value::from(2));
+        let config = PostgresSinkConfig::from_options(&opts).unwrap();
+        let mut sink = TransactionalPostgresSink::new(config).unwrap();
+        let epoch = calc_flow::Epoch::INITIAL;
+        sink.active = Some(epoch);
+
+        let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+            arrow::datatypes::Field::new("label", arrow::datatypes::DataType::Utf8, false),
+        ]));
+        let make_batch = |ids: Vec<i64>, labels: Vec<&str>| {
+            let rb = arrow::record_batch::RecordBatch::try_new(
+                std::sync::Arc::clone(&schema),
+                vec![
+                    std::sync::Arc::new(arrow::array::Int64Array::from(ids)),
+                    std::sync::Arc::new(arrow::array::StringArray::from(labels)),
+                ],
+            )
+            .unwrap();
+            Batch::table(vec![rb], BatchMetadata::default()).unwrap()
+        };
+
+        TransactionalStreamSink::write(&mut sink, &make_batch(vec![1], vec!["a"]))
+            .await
+            .unwrap();
+        // Second batch hits max_epoch_rows=2 on its second row and rolls back cleanly.
+        assert!(
+            TransactionalStreamSink::write(&mut sink, &make_batch(vec![2, 3], vec!["b", "c"]))
+                .await
+                .is_err()
+        );
+        assert_eq!(sink.rows, 2);
+        let evidence = TransactionalStreamSink::pre_commit(&mut sink, epoch)
+            .await
+            .unwrap();
+        let segments = TransactionalStreamSink::pre_commit_segments(&mut sink, epoch)
+            .await
+            .unwrap();
+        assert_eq!(
+            segments[PREPARED_SEGMENT_ID],
+            serde_json::to_vec(&evidence_rows(&sink.pending_rows)).unwrap()
+        );
+        sink.validate_active_commit(epoch, &evidence).unwrap();
+
+        let mut bad_sha = evidence.clone();
+        bad_sha.insert("segment_sha256".into(), Value::String("0".repeat(64)));
+        assert!(sink.validate_active_commit(epoch, &bad_sha).is_err());
+        let mut bad_bytes = evidence;
+        bad_bytes.insert("segment_bytes".into(), Value::from(1));
+        assert!(sink.validate_active_commit(epoch, &bad_bytes).is_err());
     }
 }

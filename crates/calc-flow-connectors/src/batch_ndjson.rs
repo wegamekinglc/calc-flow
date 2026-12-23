@@ -30,6 +30,8 @@ use crate::batch_file::{
 };
 
 const TAPE_BYTES_PER_FIELD: usize = 32;
+const NDJSON_READ_BUF_BYTES: usize = 64 * 1024;
+const NDJSON_CHANNEL_CAPACITY: usize = 8;
 
 type BatchSender = Sender<datafusion::common::Result<RecordBatch>>;
 
@@ -177,7 +179,10 @@ impl PartitionStream for NdjsonPartition {
     }
 
     fn execute(&self, _context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let mut builder = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 1);
+        let mut builder = RecordBatchReceiverStreamBuilder::new(
+            Arc::clone(&self.schema),
+            NDJSON_CHANNEL_CAPACITY,
+        );
         let sender = builder.tx();
         let scan = self.clone();
         builder.spawn_blocking(move || {
@@ -198,7 +203,7 @@ impl PartitionStream for NdjsonPartition {
 impl NdjsonPartition {
     fn read_file(&self, path: &Path, stamp: &FileStamp, sender: &BatchSender) -> Result<()> {
         let file = open_unchanged(path, stamp).map_err(|error| failure("read", error))?;
-        let mut input = BufReader::new(file);
+        let mut input = BufReader::with_capacity(NDJSON_READ_BUF_BYTES, file);
         let mut scan = NdjsonReader::new(&self.options, &self.schema)?;
         scan.read(&mut input, sender)?;
         if !sender.is_closed()
@@ -213,6 +218,7 @@ impl NdjsonPartition {
 struct NdjsonReader<'a> {
     line: Vec<u8>,
     projected: SchemaRef,
+    fast: Option<crate::fixed_json::FastNdjsonDecoder>,
     decoder: Option<Decoder>,
     layout: row::Layout<'a>,
     rows: usize,
@@ -223,17 +229,21 @@ struct NdjsonReader<'a> {
 
 impl<'a> NdjsonReader<'a> {
     fn new(options: &'a SourceOptions, projected: &SchemaRef) -> Result<Self> {
-        let decoder = (!projected.fields().is_empty())
-            .then(|| {
-                ReaderBuilder::new(Arc::clone(projected))
-                    .with_batch_size(options.batch_rows)
-                    .with_strict_mode(true)
-                    .build_decoder()
-                    .map_err(|error| failure("read", error))
-            })
+        let projection = projected_indices(&options.schema, projected);
+        let fast = projection.as_deref().and_then(|indices| {
+            crate::fixed_json::FastNdjsonDecoder::new_projected(
+                &options.schema,
+                projected,
+                indices,
+                options.batch_rows,
+            )
+        });
+        let decoder = (fast.is_none() && !projected.fields().is_empty())
+            .then(|| build_arrow_decoder(projected, options.batch_rows))
             .transpose()?;
         Ok(Self {
             line: Vec::new(),
+            fast,
             decoder,
             projected: Arc::clone(projected),
             layout: row::Layout::new(&options.schema, projected),
@@ -262,15 +272,53 @@ impl<'a> NdjsonReader<'a> {
         if self.batch_full() && !self.flush(sender)? {
             return Ok(false);
         }
-        self.push_line(line_number)?;
-        Ok(true)
+        self.push_line(line_number, sender)
     }
 
     fn batch_full(&self) -> bool {
         self.rows == self.batch_rows || self.line.len() > self.batch_bytes - self.bytes
     }
 
-    fn push_line(&mut self, line_number: usize) -> Result<()> {
+    fn push_line(&mut self, line_number: usize, sender: &BatchSender) -> Result<bool> {
+        if let Some(fast) = &mut self.fast {
+            if fast.push_single_object(&self.line) {
+                self.rows += 1;
+                self.bytes += self.line.len();
+                return Ok(true);
+            }
+            return self.push_line_fallback(line_number, sender);
+        }
+        self.push_line_arrow(line_number)?;
+        Ok(true)
+    }
+
+    fn push_line_fallback(&mut self, line_number: usize, sender: &BatchSender) -> Result<bool> {
+        if !self.flush_or_reset_fast(sender)? {
+            return Ok(false);
+        }
+        self.ensure_arrow_decoder()?;
+        self.push_line_arrow(line_number)?;
+        self.flush_arrow(sender)
+    }
+
+    fn flush_or_reset_fast(&mut self, sender: &BatchSender) -> Result<bool> {
+        if self.rows > 0 {
+            return self.flush(sender);
+        }
+        if let Some(fast) = &mut self.fast {
+            fast.discard_partial();
+        }
+        Ok(true)
+    }
+
+    fn ensure_arrow_decoder(&mut self) -> Result<()> {
+        if !self.projected.fields().is_empty() && self.decoder.is_none() {
+            self.decoder = Some(build_arrow_decoder(&self.projected, self.batch_rows)?);
+        }
+        Ok(())
+    }
+
+    fn push_line_arrow(&mut self, line_number: usize) -> Result<()> {
         let validated = self.layout.prepare(&self.line).map_err(|error| {
             failure(
                 "read",
@@ -297,6 +345,19 @@ impl<'a> NdjsonReader<'a> {
         if sender.is_closed() {
             return Ok(false);
         }
+        if let Some(fast) = &mut self.fast {
+            let batch = fast.flush();
+            self.rows = 0;
+            self.bytes = 0;
+            return self.emit_batch(batch, sender);
+        }
+        self.flush_arrow(sender)
+    }
+
+    fn flush_arrow(&mut self, sender: &BatchSender) -> Result<bool> {
+        if sender.is_closed() {
+            return Ok(false);
+        }
         let batch = if let Some(decoder) = &mut self.decoder {
             decoder.flush().map_err(|error| failure("read", error))?
         } else if self.rows == 0 {
@@ -311,6 +372,10 @@ impl<'a> NdjsonReader<'a> {
         };
         self.rows = 0;
         self.bytes = 0;
+        self.emit_batch(batch, sender)
+    }
+
+    fn emit_batch(&self, batch: Option<RecordBatch>, sender: &BatchSender) -> Result<bool> {
         match batch {
             Some(batch) if batch.get_array_memory_size() > self.batch_bytes => Err(failure(
                 "read",
@@ -320,6 +385,25 @@ impl<'a> NdjsonReader<'a> {
             None => Ok(true),
         }
     }
+}
+
+fn build_arrow_decoder(projected: &SchemaRef, batch_rows: usize) -> Result<Decoder> {
+    ReaderBuilder::new(Arc::clone(projected))
+        .with_batch_size(batch_rows)
+        .with_strict_mode(true)
+        .build_decoder()
+        .map_err(|error| failure("read", error))
+}
+
+fn projected_indices(
+    full: &arrow::datatypes::Schema,
+    projected: &arrow::datatypes::Schema,
+) -> Option<Vec<usize>> {
+    projected
+        .fields()
+        .iter()
+        .map(|field| full.index_of(field.name()).ok())
+        .collect()
 }
 
 fn blank_line(line: &[u8]) -> bool {
@@ -370,5 +454,72 @@ mod tests {
         assert!(read_line(&mut input, &mut line, 8).unwrap());
         assert_eq!(line, b"{\"a\":1}");
         assert!(!read_line(&mut input, &mut line, 8).unwrap());
+    }
+
+    #[test]
+    fn fast_ndjson_handles_projection_count_only_escaped_key_fallback_and_errors() {
+        use std::sync::Arc;
+
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("memo", DataType::Utf8, true),
+        ]));
+        let run = |bytes: &[u8], projection: &[usize]| -> super::Result<Vec<super::RecordBatch>> {
+            let options = super::SourceOptions {
+                path: super::PathBuf::from("test.ndjson"),
+                schema: Arc::clone(&schema),
+                batch_rows: 4,
+                batch_bytes: 64 * 1024,
+            };
+            let projected = Arc::new(schema.project(projection).unwrap());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let mut reader = super::NdjsonReader::new(&options, &projected)?;
+            let mut input = BufReader::new(Cursor::new(bytes));
+            reader.read(&mut input, &tx)?;
+            drop(tx);
+            let mut batches = Vec::new();
+            while let Ok(item) = rx.try_recv() {
+                batches.push(item.unwrap());
+            }
+            Ok(batches)
+        };
+
+        // Mix normal rows and escaped field name fallback in one stream.
+        let mixed = b"{\"id\":1,\"memo\":\"a\"}\n{\"\\u0069d\":2,\"memo\":\"b\"}\n{\"id\":3}\n";
+        let projected = run(mixed, &[0]).unwrap();
+        let ids: Vec<i64> = projected
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+
+        // Empty count-only projection validates all fields and preserves total row count.
+        let count_only = run(mixed, &[]).unwrap();
+        assert_eq!(
+            count_only
+                .iter()
+                .map(super::RecordBatch::num_rows)
+                .sum::<usize>(),
+            3
+        );
+
+        // Two objects on one line and unknown/duplicate fields still return exact error text.
+        let dup = run(b"{\"id\":1,\"id\":2}\n", &[0]).unwrap_err().to_string();
+        assert!(dup.contains("duplicate field"), "{dup}");
+        let two = run(b"{\"id\":1}{\"id\":2}\n", &[0])
+            .unwrap_err()
+            .to_string();
+        assert!(two.contains("invalid NDJSON"), "{two}");
     }
 }

@@ -18,7 +18,7 @@ use calc_flow::{
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use super::{IO_TIMEOUT, Settings, fail};
 
@@ -109,6 +109,7 @@ struct AckState {
 #[derive(Default)]
 struct Acknowledger {
     state: Mutex<Option<AckState>>,
+    cleared: Notify,
 }
 
 impl Acknowledger {
@@ -118,6 +119,17 @@ impl Acknowledger {
             .await
             .as_ref()
             .is_some_and(|state| state.pending.is_some())
+    }
+
+    async fn wait_if_pending(&self) -> bool {
+        let notified = self.cleared.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.has_pending().await {
+            return false;
+        }
+        let _ = tokio::time::timeout(PENDING_WAIT, notified).await;
+        self.has_pending().await
     }
 
     async fn hold(&self, sequence: u64, message: Message) -> Result<()> {
@@ -161,6 +173,8 @@ impl DurableCursorAcknowledger for Acknowledger {
             .map_err(|_| fail("ack", "JetStream ACK failed"))?;
         state.durable = sequence;
         state.pending = None;
+        drop(guard);
+        self.cleared.notify_waiters();
         Ok(())
     }
 }
@@ -295,8 +309,7 @@ impl StreamSource for Source {
     }
 
     async fn next(&mut self) -> Result<Option<SourceEvent>> {
-        if self.ack.has_pending().await {
-            tokio::time::sleep(PENDING_WAIT).await;
+        if self.ack.wait_if_pending().await {
             return Ok(Some(SourceEvent::Idle));
         }
         let active = self
@@ -547,4 +560,23 @@ fn next_sequence(sequence: u64) -> Result<u64> {
     sequence
         .checked_add(1)
         .ok_or_else(|| fail("cursor", "JetStream stream sequence overflow"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acknowledger_wait_returns_immediately_when_idle_or_notified() {
+        let ack = Arc::new(Acknowledger::default());
+        assert!(!ack.wait_if_pending().await);
+
+        let notified = ack.cleared.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        ack.cleared.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(5), notified)
+            .await
+            .expect("notify wakes immediately");
+    }
 }

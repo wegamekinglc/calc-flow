@@ -23,7 +23,10 @@ use calc_flow::{
     SecretResolver, SecretResolverKind, SourceCapabilities, SourceEvent, SourceSchema, StreamSink,
     StreamSource, TransactionSupport, TransactionalStreamSink, WatermarkSupport,
 };
+use serde::Deserializer;
+use serde::de::{DeserializeSeed, MapAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::task::{JoinError, JoinHandle};
 
 mod arrow_stream;
@@ -712,79 +715,92 @@ impl ClickHouseSource {
         let (sql, params) = self.build_query(self.config.max_batch_rows)?;
         match self.read_format {
             ChReadFormat::JsonEachRow => {
-                let rows = self.query_rows(url, &sql, &params).await?;
-                self.validate_json_decimals(&rows)?;
-                self.decode_json_page(&rows)
+                let bytes = self.query_body(url, &sql, &params).await?;
+                self.decode_raw_json_page(&bytes)
             }
             ChReadFormat::ArrowStream => self.fetch_arrow_page(url, &sql, &params).await,
         }
     }
 
+    #[cfg(test)]
     fn decode_json_page(&self, rows: &[Value]) -> Result<Option<SourcePage>> {
-        let Some(last) = rows.last() else {
-            return Ok(None);
-        };
-        let cursor = self.cursor_pair_from_json(
-            last,
-            &self.config.cursor_column,
-            &self.config.tie_breaker_column,
-        )?;
-        self.validate_json_fields(rows)?;
         let json = rows
             .iter()
             .map(serde_json::to_string)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|error| fail("read", &format!("could not encode JSON rows: {error}")))?
             .join("\n");
-        let decoded = crate::json_lines::JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?
-            .decode_explicit_schema(
-                json.as_bytes(),
-                &DecodeBounds::new(self.config.max_batch_rows, self.config.max_batch_bytes)?,
-                &self.config.columns,
-            )?;
-        Ok(Some(SourcePage {
-            records: decoded.table_payload()?.batches().to_vec(),
-            cursor,
-        }))
+        self.decode_raw_json_page(json.as_bytes())
     }
 
-    fn validate_json_fields(&self, rows: &[Value]) -> Result<()> {
-        let expected = self
-            .config
+    fn decode_raw_json_page(&self, bytes: &[u8]) -> Result<Option<SourcePage>> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| fail("read", "ClickHouse response is not UTF-8"))?;
+        let Some(last_line) = self.validate_raw_json_rows(text)? else {
+            return Ok(None);
+        };
+        let cursor = self.cursor_from_raw_line(last_line)?;
+        let records = self.decode_arrow_json_bytes(bytes)?;
+        Ok(Some(SourcePage { records, cursor }))
+    }
+
+    fn cursor_from_raw_line(&self, line: &str) -> Result<(String, String)> {
+        let last: Value = serde_json::from_str(line)
+            .map_err(|error| fail("read", &format!("invalid JSONEachRow: {error}")))?;
+        self.cursor_pair_from_json(
+            &last,
+            &self.config.cursor_column,
+            &self.config.tie_breaker_column,
+        )
+    }
+
+    fn decode_arrow_json_bytes(&self, bytes: &[u8]) -> Result<Vec<RecordBatch>> {
+        let arrow_schema = self.cached_arrow_schema()?;
+        let bounds = DecodeBounds::new(self.config.max_batch_rows, self.config.max_batch_bytes)?;
+        let codec = crate::json_lines::JsonLinesCodec::new(crate::json_lines::IDENTITY_VERSION)?;
+        let decoded = codec.decode_with_cached_schema(bytes, &bounds, arrow_schema)?;
+        Ok(decoded.table_payload()?.batches().to_vec())
+    }
+
+    fn cached_arrow_schema(&self) -> Result<SchemaRef> {
+        match &self.capabilities.schema {
+            SourceSchema::Exact(schema) => Ok(Arc::clone(schema)),
+            SourceSchema::DynamicOrUnknown => {
+                crate::arrow_schema::schema_from_spec(&self.config.columns)
+            }
+        }
+    }
+
+    fn validate_raw_json_rows<'a>(&self, text: &'a str) -> Result<Option<&'a str>> {
+        let spec = self.json_row_spec();
+        let mut seen = vec![false; spec.len()];
+        let mut last_line = None;
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            validate_raw_json_line(line, &spec, &mut seen)?;
+            last_line = Some(line);
+        }
+        Ok(last_line)
+    }
+
+    fn json_row_spec(&self) -> Vec<(&str, Option<(u8, i8)>)> {
+        let fields = match &self.capabilities.schema {
+            SourceSchema::Exact(schema) => schema.fields().as_ref(),
+            SourceSchema::DynamicOrUnknown => &[],
+        };
+        self.config
             .columns
             .iter()
-            .map(|column| column.name.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
-        for row in rows {
-            let Some(object) = row.as_object() else {
-                return Err(fail("read", "ClickHouse JSON rows must be objects"));
-            };
-            if object.len() != expected.len()
-                || !expected.iter().all(|name| object.contains_key(*name))
-            {
-                return Err(fail(
-                    "read",
-                    "payload fields do not match the explicit schema",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_json_decimals(&self, rows: &[Value]) -> Result<()> {
-        for (name, precision, scale) in self.decimal_columns() {
-            if rows.iter().any(|row| match row.get(name) {
-                Some(Value::Null) => false,
-                Some(Value::String(value)) => !decimal_text_fits(value, precision, scale),
-                _ => true,
-            }) {
-                return Err(fail(
-                    "read",
-                    &format!("ClickHouse column {name:?} is not an exact quoted decimal"),
-                ));
-            }
-        }
-        Ok(())
+            .enumerate()
+            .map(|(index, column)| {
+                let decimal = fields
+                    .get(index)
+                    .and_then(|field| match *field.data_type() {
+                        DataType::Decimal128(precision, scale) => Some((precision, scale)),
+                        _ => None,
+                    });
+                (column.name.as_str(), decimal)
+            })
+            .collect()
     }
 
     async fn fetch_arrow_page(
@@ -916,6 +932,173 @@ impl ClickHouseSource {
             );
         }
         Cursor::unbound(page.to_be_bytes().to_vec(), payload)
+    }
+}
+
+fn validate_raw_json_line(
+    line: &str,
+    spec: &[(&str, Option<(u8, i8)>)],
+    seen: &mut [bool],
+) -> Result<()> {
+    seen.fill(false);
+    let mut de = serde_json::Deserializer::from_str(line);
+    let mut bad_decimal: Option<&str> = None;
+    let mut bad_schema = false;
+    let mut not_object = false;
+    let outcome = de.deserialize_any(ChRowVisitor {
+        spec,
+        seen,
+        bad_decimal: &mut bad_decimal,
+        bad_schema: &mut bad_schema,
+        not_object: &mut not_object,
+    });
+    if let Err(error) = outcome.and_then(|()| de.end()) {
+        return Err(fail("read", &format!("invalid JSONEachRow: {error}")));
+    }
+    if not_object {
+        return Err(fail("read", "ClickHouse JSON rows must be objects"));
+    }
+    if let Some(name) = bad_decimal {
+        return Err(fail(
+            "read",
+            &format!("ClickHouse column {name:?} is not an exact quoted decimal"),
+        ));
+    }
+    if bad_schema || seen.iter().any(|found| !found) {
+        return Err(fail(
+            "read",
+            "payload fields do not match the explicit schema",
+        ));
+    }
+    Ok(())
+}
+
+struct ChRowVisitor<'a, 'b> {
+    spec: &'a [(&'a str, Option<(u8, i8)>)],
+    seen: &'b mut [bool],
+    bad_decimal: &'b mut Option<&'a str>,
+    bad_schema: &'b mut bool,
+    not_object: &'b mut bool,
+}
+
+impl<'de> Visitor<'de> for ChRowVisitor<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a ClickHouse JSONEachRow object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let mut cursor = 0usize;
+        while let Some(key) = map.next_key_seed(ChKeySeed)? {
+            let value = map.next_value::<&RawValue>()?;
+            match find_ch_field(self.spec, &key, cursor) {
+                Some(idx) => {
+                    self.seen[idx] = true;
+                    cursor = idx + 1;
+                    check_ch_decimal(self.spec[idx], value.get(), self.bad_decimal);
+                }
+                None => *self.bad_schema = true,
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        *self.not_object = true;
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        *self.not_object = true;
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        *self.not_object = true;
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<(), E> {
+        *self.not_object = true;
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        *self.not_object = true;
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<(), E> {
+        *self.not_object = true;
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<(), A::Error> {
+        *self.not_object = true;
+        while seq.next_element::<&RawValue>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct ChKeySeed;
+
+impl<'de> DeserializeSeed<'de> for ChKeySeed {
+    type Value = std::borrow::Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        de: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        de.deserialize_identifier(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ChKeySeed {
+    type Value = std::borrow::Cow<'de, str>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON field name")
+    }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Borrowed(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Owned(v.to_owned()))
+    }
+}
+
+fn find_ch_field(spec: &[(&str, Option<(u8, i8)>)], key: &str, hint: usize) -> Option<usize> {
+    if let Some((name, _)) = spec.get(hint)
+        && *name == key
+    {
+        return Some(hint);
+    }
+    spec.iter().position(|(name, _)| *name == key)
+}
+
+fn check_ch_decimal<'a>(
+    field: (&'a str, Option<(u8, i8)>),
+    raw: &str,
+    bad_decimal: &mut Option<&'a str>,
+) {
+    let Some((precision, scale)) = field.1 else {
+        return;
+    };
+    if raw == "null" {
+        return;
+    }
+    let valid = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|inner| !inner.contains('\\') && decimal_text_fits(inner, precision, scale));
+    if !valid && bad_decimal.is_none() {
+        *bad_decimal = Some(field.0);
     }
 }
 
@@ -1518,5 +1701,37 @@ mod tests {
             .downcast_ref::<arrow::array::Int64Array>()
             .unwrap();
         assert_eq!(ids.value(0), 7);
+    }
+
+    #[test]
+    fn raw_json_page_validates_blank_lines_decimals_and_non_object_rows() {
+        let mut cfg = config();
+        cfg.columns.push(ArrowFieldSpec {
+            name: "amount".into(),
+            data_type: "decimal128(10, 2)".into(),
+            nullable: true,
+        });
+        let source = ClickHouseSource::new(cfg).unwrap();
+        let valid = b"\n{\"updated_at\":\"2026-01-01\",\"id\":1,\"label\":\"a\",\"amount\":\"12.34\"}\n{\"label\":\"b\",\"amount\":null,\"id\":2,\"updated_at\":\"2026-01-02\"}\n\n";
+        let page = source.decode_raw_json_page(valid).unwrap().unwrap();
+        assert_eq!(page.cursor, ("2026-01-02".into(), "2".into()));
+        assert_eq!(page.records[0].num_rows(), 2);
+        assert!(source.decode_raw_json_page(b"\n\n").unwrap().is_none());
+
+        for non_object in [
+            b"true".as_slice(),
+            b"123",
+            b"-5",
+            b"1.5",
+            b"\"text\"",
+            b"null",
+            b"[1,2]",
+        ] {
+            let err = source.decode_raw_json_page(non_object).err().unwrap();
+            assert!(err.to_string().contains("must be objects"), "{err}");
+        }
+        let bad_dec = b"{\"updated_at\":\"2026-01-01\",\"id\":1,\"label\":\"a\",\"amount\":12.34}";
+        let err = source.decode_raw_json_page(bad_dec).err().unwrap();
+        assert!(err.to_string().contains("quoted decimal"), "{err}");
     }
 }

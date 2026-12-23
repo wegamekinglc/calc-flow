@@ -302,6 +302,85 @@ pub enum PgValue {
 }
 
 impl PgValue {
+    pub(crate) fn write_evidence_json(&self, out: &mut Vec<u8>) {
+        if self.write_scalar_evidence(out) || self.write_temporal_evidence(out) {
+            return;
+        }
+        self.write_compound_evidence(out);
+    }
+
+    fn write_scalar_evidence(&self, out: &mut Vec<u8>) -> bool {
+        use std::io::Write as _;
+        match self {
+            Self::Null => out.extend_from_slice(br#"{"type":"null","value":null}"#),
+            Self::Boolean(true) => out.extend_from_slice(br#"{"type":"bool","value":true}"#),
+            Self::Boolean(false) => out.extend_from_slice(br#"{"type":"bool","value":false}"#),
+            Self::Int16(v) => {
+                let _ = write!(out, r#"{{"type":"i16","value":{v}}}"#);
+            }
+            Self::Int32(v) => {
+                let _ = write!(out, r#"{{"type":"i32","value":{v}}}"#);
+            }
+            Self::Int64(v) => {
+                let _ = write!(out, r#"{{"type":"i64","value":{v}}}"#);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn write_temporal_evidence(&self, out: &mut Vec<u8>) -> bool {
+        use std::io::Write as _;
+        match self {
+            Self::Float32(v) => {
+                let _ = write!(out, r#"{{"type":"f32_bits","value":{}}}"#, v.to_bits());
+            }
+            Self::Float64(v) => {
+                let _ = write!(out, r#"{{"type":"f64_bits","value":{}}}"#, v.to_bits());
+            }
+            Self::Date32(v) => {
+                let _ = write!(out, r#"{{"type":"date32","value":{v}}}"#);
+            }
+            Self::Timestamp(v) => {
+                let _ = write!(out, r#"{{"type":"timestamp_us","value":{v}}}"#);
+            }
+            Self::TimestampTz(v) => {
+                let _ = write!(out, r#"{{"type":"timestamptz_us","value":{v}}}"#);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn write_compound_evidence(&self, out: &mut Vec<u8>) {
+        use std::io::Write as _;
+        match self {
+            Self::Text(v) => {
+                out.extend_from_slice(br#"{"type":"text","value":"#);
+                let _ = serde_json::to_writer(&mut *out, v);
+                out.push(b'}');
+            }
+            Self::Bytes(v) => {
+                out.extend_from_slice(br#"{"type":"bytes","value":["#);
+                for (index, byte) in v.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    let _ = write!(out, "{byte}");
+                }
+                out.extend_from_slice(b"]}");
+            }
+            Self::Numeric(v) => {
+                let _ = write!(out, r#"{{"type":"numeric","value":"{v}"}}"#);
+            }
+            Self::Uuid(v) => {
+                let _ = write!(out, r#"{{"type":"uuid","value":"{v}"}}"#);
+            }
+            _ => unreachable!("scalar and temporal variants already handled"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn to_evidence(&self) -> serde_json::Value {
         let (kind, value) = match self {
             Self::Null => ("null", serde_json::Value::Null),
@@ -906,5 +985,34 @@ mod tests {
             assert_eq!(schema.field(index).is_nullable(), index % 2 == 0);
         }
         assert!(arrow_data_type(&PgType::OID).is_err());
+    }
+
+    #[test]
+    fn write_evidence_json_matches_to_evidence_for_every_variant() {
+        let variants = [
+            PgValue::Null,
+            PgValue::Boolean(true),
+            PgValue::Boolean(false),
+            PgValue::Int16(i16::MIN),
+            PgValue::Int32(-42),
+            PgValue::Int64(i64::MAX),
+            PgValue::Float32(-1.25_f32),
+            PgValue::Float32(f32::NAN),
+            PgValue::Float64(f64::INFINITY),
+            PgValue::Text("hello \"quoted\" \\ \n 字".into()),
+            PgValue::Bytes(vec![]),
+            PgValue::Bytes(vec![0, 1, 127, 255]),
+            PgValue::Numeric("-12345.6789".parse().unwrap()),
+            PgValue::Date32(20_000),
+            PgValue::Timestamp(1_700_000_000_123_456),
+            PgValue::TimestampTz(-1_000_000),
+            PgValue::Uuid(uuid::Uuid::nil()),
+        ];
+        for value in variants {
+            let expected = serde_json::to_vec(&value.to_evidence()).unwrap();
+            let mut actual = Vec::new();
+            value.write_evidence_json(&mut actual);
+            assert_eq!(actual, expected, "{value:?}");
+        }
     }
 }

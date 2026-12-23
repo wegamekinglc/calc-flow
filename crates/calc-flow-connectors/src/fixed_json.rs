@@ -1,19 +1,37 @@
 //! Bounded NDJSON decoding for a prepared exact Arrow schema.
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 use std::fmt;
 
-use arrow::{
-    datatypes::{DataType, SchemaRef},
-    record_batch::RecordBatch,
-};
-use arrow_json::ReaderBuilder;
-use serde::de::{DeserializeSeed, MapAccess, Visitor};
-use serde_json::value::RawValue;
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 #[cfg(feature = "kafka")]
 use {arrow::array::new_empty_array, arrow_json::reader::Decoder};
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
+use {
+    arrow::datatypes::DataType,
+    arrow_json::ReaderBuilder,
+    serde::de::{DeserializeSeed, MapAccess, Visitor},
+    serde_json::value::RawValue,
+};
 
 mod fast;
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 pub(crate) fn decode(
     payload: &[u8],
     schema: &SchemaRef,
@@ -31,6 +49,12 @@ pub(crate) fn decode(
     decode_arrow_fallback(payload, schema, max_rows, max_bytes)
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 fn decode_arrow_fallback(
     payload: &[u8],
     schema: &SchemaRef,
@@ -53,6 +77,12 @@ fn decode_arrow_fallback(
     Ok(record)
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 pub(crate) fn validate_json(payload: &[u8], schema: &SchemaRef) -> Result<usize, &'static str> {
     if schema
         .fields()
@@ -72,6 +102,12 @@ pub(crate) fn validate_json(payload: &[u8], schema: &SchemaRef) -> Result<usize,
         })
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 fn may_need_integer_validation(payload: &[u8]) -> bool {
     // Arrow can fall back to f64 for decimal, exponent, and out-of-range integer tokens.
     let mut digits = 0;
@@ -91,10 +127,22 @@ fn may_need_integer_validation(payload: &[u8]) -> bool {
     false
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 struct IntegerRowSeed<'a> {
     schema: &'a SchemaRef,
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 impl<'de> DeserializeSeed<'de> for IntegerRowSeed<'_> {
     type Value = ();
 
@@ -108,10 +156,22 @@ impl<'de> DeserializeSeed<'de> for IntegerRowSeed<'_> {
     }
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 struct IntegerRowVisitor<'a> {
     schema: &'a SchemaRef,
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 impl<'de> Visitor<'de> for IntegerRowVisitor<'_> {
     type Value = ();
 
@@ -137,6 +197,12 @@ impl<'de> Visitor<'de> for IntegerRowVisitor<'_> {
     }
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 fn validate_integer_tokens(payload: &[u8], schema: &SchemaRef) -> Result<usize, &'static str> {
     let mut count = 0_usize;
     for row in serde_json::Deserializer::from_slice(payload).into_iter::<&RawValue>() {
@@ -150,6 +216,12 @@ fn validate_integer_tokens(payload: &[u8], schema: &SchemaRef) -> Result<usize, 
     Ok(count)
 }
 
+#[cfg(any(
+    feature = "kafka",
+    feature = "http",
+    feature = "websocket",
+    feature = "jetstream"
+))]
 fn integer_token_fits(value: &str, data_type: &DataType) -> bool {
     if !matches!(value.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
         return true;
@@ -277,6 +349,38 @@ impl FixedGroupDecoder {
     }
 }
 
+#[cfg(feature = "file")]
+pub(crate) struct FastNdjsonDecoder(fast::FastGroupDecoder);
+
+#[cfg(feature = "file")]
+impl FastNdjsonDecoder {
+    pub(crate) fn new_projected(
+        schema: &SchemaRef,
+        projected: &SchemaRef,
+        projection: &[usize],
+        batch_rows: usize,
+    ) -> Option<Self> {
+        let inner = if projection.is_empty() {
+            fast::FastGroupDecoder::new_count_only(schema, projected)?
+        } else {
+            fast::FastGroupDecoder::new_projected(schema, projection, batch_rows)?
+        };
+        Some(Self(inner))
+    }
+
+    pub(crate) fn push_single_object(&mut self, line: &[u8]) -> bool {
+        self.0.push_single_object(line).is_ok()
+    }
+
+    pub(crate) fn discard_partial(&mut self) {
+        self.0.discard_partial();
+    }
+
+    pub(crate) fn flush(&mut self) -> Option<RecordBatch> {
+        self.0.flush()
+    }
+}
+
 #[cfg(feature = "kafka")]
 pub(crate) fn group_decoder(schema: &SchemaRef, max_rows: usize) -> Option<Decoder> {
     // One extra row lets the tape consume trailing whitespace at the cap.
@@ -287,7 +391,15 @@ pub(crate) fn group_decoder(schema: &SchemaRef, max_rows: usize) -> Option<Decod
         .ok()
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "kafka",
+        feature = "http",
+        feature = "websocket",
+        feature = "jetstream"
+    )
+))]
 mod tests {
     use std::sync::Arc;
 

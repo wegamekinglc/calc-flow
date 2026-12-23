@@ -1,22 +1,52 @@
-use std::io::{self, Read};
-
 use super::{DecodeResult, lenenc, require, span};
 
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const WINDOW_LOG: u32 = 21;
 
-pub(super) fn decode(body: &[u8], max_decoded_bytes: usize) -> DecodeResult<Vec<u8>> {
-    let (raw, claimed) = payload(body)?;
-    let length = admitted_length(claimed, max_decoded_bytes)?;
-    validate_frame(raw)?;
+pub(super) struct ZstdDecompressor {
+    dctx: zstd_safe::DCtx<'static>,
+}
 
-    let mut reader = zstd::stream::read::Decoder::with_buffer(raw)
-        .map_err(|_| "cannot create Zstandard decoder")?
-        .single_frame();
-    reader
-        .window_log_max(WINDOW_LOG)
-        .map_err(|_| "cannot set Zstandard decode window")?;
-    read_output(reader, length)
+impl ZstdDecompressor {
+    pub(super) fn new() -> DecodeResult<Self> {
+        let mut dctx = zstd_safe::DCtx::try_create().ok_or("cannot create Zstandard decoder")?;
+        dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(WINDOW_LOG))
+            .map_err(|_| "cannot set Zstandard decode window")?;
+        Ok(Self { dctx })
+    }
+
+    pub(super) fn decode(
+        &mut self,
+        body: &[u8],
+        max_decoded_bytes: usize,
+    ) -> DecodeResult<Vec<u8>> {
+        let (raw, claimed) = payload(body)?;
+        let length = admitted_length(claimed, max_decoded_bytes)?;
+        validate_frame(raw)?;
+        self.decompress_exact(raw, length)
+    }
+
+    fn decompress_exact(&mut self, raw: &[u8], length: usize) -> DecodeResult<Vec<u8>> {
+        let mut decoded = Vec::with_capacity(length.saturating_add(1));
+        match self.dctx.decompress(&mut decoded, raw) {
+            Ok(written) if written == length => Ok(decoded),
+            Ok(written) if written > length => Err("Zstandard output exceeds advertised length"),
+            Ok(_) => Err("Zstandard output is shorter than advertised"),
+            Err(code) => Err(classify_zstd_error(code)),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn decode(body: &[u8], max_decoded_bytes: usize) -> DecodeResult<Vec<u8>> {
+    ZstdDecompressor::new()?.decode(body, max_decoded_bytes)
+}
+
+fn classify_zstd_error(code: usize) -> &'static str {
+    if zstd_safe::get_error_name(code).contains("too small") {
+        return "Zstandard output exceeds advertised length";
+    }
+    "invalid Zstandard frame or decode window"
 }
 
 fn payload(mut bytes: &[u8]) -> DecodeResult<(&[u8], u64)> {
@@ -113,24 +143,4 @@ fn frame_window(raw: &[u8]) -> DecodeResult<u64> {
     // RFC 8878 section 3.1.1.1.2 gives the window size from its descriptor.
     let base = 1u64 << (10 + (window >> 3));
     Ok(base + (base / 8) * u64::from(window & 7))
-}
-
-fn read_output(mut reader: impl Read, length: usize) -> DecodeResult<Vec<u8>> {
-    // Read exactly the admitted length, then probe one byte for a false claim.
-    let mut decoded = vec![0; length];
-    reader
-        .read_exact(&mut decoded)
-        .map_err(|error| read_error(&error))?;
-    require(
-        reader.read(&mut [0]).map_err(|error| read_error(&error))? == 0,
-        "Zstandard output exceeds advertised length",
-    )?;
-    Ok(decoded)
-}
-
-fn read_error(error: &io::Error) -> &'static str {
-    if error.kind() == io::ErrorKind::UnexpectedEof {
-        return "Zstandard output is shorter than advertised";
-    }
-    "invalid Zstandard frame or decode window"
 }

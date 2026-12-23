@@ -149,6 +149,17 @@ fn needs_flush(group: &[PgValue], max_values: usize, total_bytes: usize) -> bool
     !group.is_empty() && (group.len() == max_values || total_bytes > GROUP_VALUE_BYTES)
 }
 
+fn fill_row(record: &RecordBatch, row_index: usize, row: &mut Vec<PgValue>) -> Result<usize> {
+    row.clear();
+    let mut row_bytes = 0usize;
+    for column in record.columns() {
+        let cell = cell_value(column, row_index)?;
+        row_bytes = row_bytes.saturating_add(value_bytes(&cell));
+        row.push(cell);
+    }
+    Ok(row_bytes)
+}
+
 pub(super) async fn write_groups(
     transaction: &Transaction<'_>,
     table: &str,
@@ -165,23 +176,19 @@ pub(super) async fn write_groups(
         ));
     }
     let max_values = width * rows_per_statement;
-    let mut group = Vec::new();
+    let mut group = Vec::with_capacity(max_values.min(4096));
+    let mut row = Vec::with_capacity(width);
     let mut group_bytes: usize = 0;
     let mut prepared = None;
     for record in records {
         for row_index in 0..record.num_rows() {
-            let row = record
-                .columns()
-                .iter()
-                .map(|column| cell_value(column, row_index))
-                .collect::<Result<Vec<_>>>()?;
-            let row_bytes = row.iter().map(value_bytes).fold(0, usize::saturating_add);
+            let row_bytes = fill_row(record, row_index, &mut row)?;
             if needs_flush(&group, max_values, group_bytes.saturating_add(row_bytes)) {
                 insert_group(transaction, table, names, &group, &mut prepared).await?;
                 group.clear();
                 group_bytes = 0;
             }
-            group.extend(row);
+            group.append(&mut row);
             group_bytes = group_bytes.saturating_add(row_bytes);
         }
     }

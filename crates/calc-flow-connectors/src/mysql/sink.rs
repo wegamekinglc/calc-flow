@@ -30,11 +30,13 @@ pub(super) struct MySqlSink {
     active: Option<Epoch>,
     records: Vec<RecordBatch>,
     schema: Option<SchemaRef>,
+    schema_hash: Option<String>,
     rows: u64,
     memory: u64,
     encoder: Option<StreamWriter<Vec<u8>>>,
     insert: Option<InsertSql>,
     prepared: Option<Vec<u8>>,
+    prepared_sha256: Option<String>,
 }
 
 impl MySqlSink {
@@ -46,11 +48,13 @@ impl MySqlSink {
             active: None,
             records: Vec::new(),
             schema: None,
+            schema_hash: None,
             rows: 0,
             memory: 0,
             encoder: None,
             insert: None,
             prepared: None,
+            prepared_sha256: None,
         }
     }
 
@@ -109,18 +113,16 @@ impl MySqlSink {
             self.append_encoded(schema, payload.batches())?;
         }
         self.records.extend(payload.batches().iter().cloned());
-        self.schema = Some(Arc::clone(schema));
+        self.schema.get_or_insert_with(|| Arc::clone(schema));
         self.rows = rows;
         self.memory = memory;
-        if let Some(insert) = insert {
-            self.insert = Some(insert);
-        }
+        self.insert = insert.or_else(|| self.insert.take());
         Ok(())
     }
 
     fn check_staging_schema(&self, schema: &SchemaRef) -> Result<Option<InsertSql>> {
         if let Some(current) = self.schema.as_ref() {
-            if current != schema {
+            if !Arc::ptr_eq(current, schema) && current != schema {
                 return Err(fail("write", "Arrow schema changed within epoch"));
             }
             return Ok(None);
@@ -207,18 +209,34 @@ impl MySqlSink {
         self.active = None;
         self.records.clear();
         self.schema = None;
+        self.schema_hash = None;
         self.rows = 0;
         self.memory = 0;
         self.encoder = None;
         self.insert = None;
         self.prepared = None;
+        self.prepared_sha256 = None;
     }
 
-    fn evidence(&self, epoch: Epoch, bytes: &[u8]) -> JsonMap {
-        let schema = self
-            .schema
-            .clone()
-            .unwrap_or_else(|| Arc::new(Schema::empty()));
+    fn current_schema_hash(&mut self) -> String {
+        if let Some(digest) = &self.schema_hash {
+            return digest.clone();
+        }
+        let digest = match self.schema.as_deref() {
+            Some(schema) => schema_hash(schema),
+            None => schema_hash(&Schema::empty()),
+        };
+        self.schema_hash = Some(digest.clone());
+        digest
+    }
+
+    fn evidence_with_hashes(
+        &self,
+        epoch: Epoch,
+        bytes_len: usize,
+        segment_sha256: &str,
+        schema_digest: &str,
+    ) -> JsonMap {
         JsonMap::from([
             ("pipeline".into(), json!(self.config.pipeline)),
             ("output".into(), json!(self.config.output)),
@@ -226,13 +244,71 @@ impl MySqlSink {
             ("epoch".into(), json!(epoch.as_u64())),
             ("rows".into(), json!(self.rows)),
             ("segment_id".into(), json!(SEGMENT)),
-            ("segment_bytes".into(), json!(bytes.len())),
-            (
-                "segment_sha256".into(),
-                json!(crate::evidence::sha256_hex(bytes)),
-            ),
-            ("schema_hash".into(), json!(schema_hash(&schema))),
+            ("segment_bytes".into(), json!(bytes_len)),
+            ("segment_sha256".into(), json!(segment_sha256)),
+            ("schema_hash".into(), json!(schema_digest)),
         ])
+    }
+
+    #[cfg(test)]
+    fn evidence(&self, epoch: Epoch, bytes: &[u8]) -> JsonMap {
+        let schema = self
+            .schema
+            .clone()
+            .unwrap_or_else(|| Arc::new(Schema::empty()));
+        let seg_sha = crate::evidence::sha256_hex(bytes);
+        let sch_sha = schema_hash(&schema);
+        self.evidence_with_hashes(epoch, bytes.len(), &seg_sha, &sch_sha)
+    }
+
+    fn validate_active_commit(&mut self, epoch: Epoch, evidence: &JsonMap) -> Result<String> {
+        let prepared_len = self
+            .prepared
+            .as_ref()
+            .ok_or_else(|| fail("commit", "epoch has not been prepared"))?
+            .len();
+        let expected_sha = self
+            .prepared_sha256
+            .clone()
+            .ok_or_else(|| fail("commit", "epoch has not been prepared"))?;
+        let expected_schema = self.current_schema_hash();
+        self.check_active_commit_evidence(
+            epoch,
+            evidence,
+            prepared_len,
+            &expected_sha,
+            &expected_schema,
+        )?;
+        Ok(expected_sha)
+    }
+
+    fn check_active_commit_evidence(
+        &self,
+        epoch: Epoch,
+        evidence: &JsonMap,
+        prepared_len: usize,
+        expected_sha: &str,
+        expected_schema: &str,
+    ) -> Result<()> {
+        let protocol = |error: String| fail("commit", &error);
+        crate::evidence::check_identity(
+            evidence,
+            &self.config.pipeline,
+            &self.config.output,
+            &self.config.connection.table,
+        )
+        .map_err(protocol)?;
+        crate::evidence::check_epoch(evidence, epoch).map_err(protocol)?;
+        crate::evidence::check_segment_id(evidence, SEGMENT).map_err(protocol)?;
+        crate::evidence::check_schema_hash(evidence).map_err(protocol)?;
+        check_mysql_cached_hashes(
+            evidence,
+            prepared_len as u64,
+            expected_sha,
+            expected_schema,
+            self.config.bytes,
+        )?;
+        crate::evidence::check_rows(evidence, self.rows).map_err(protocol)
     }
 
     fn validate_prepared(
@@ -322,7 +398,7 @@ impl MySqlSink {
         &mut self,
         records: &[RecordBatch],
         epoch: Option<Epoch>,
-        bytes: &[u8],
+        payload_hash: Option<&str>,
         insert: Option<&InsertSql>,
     ) -> Result<()> {
         let mut conn = self
@@ -331,7 +407,10 @@ impl MySqlSink {
             .ok_or_else(|| fail("commit", "sink is not open"))?;
         let timeout = self.config.connection.timeout;
         let mut tx = database("commit", timeout, conn.start_transaction(TxOpts::default())).await?;
-        if self.should_write(&mut tx, epoch, bytes, records).await? {
+        if self
+            .should_write(&mut tx, epoch, payload_hash, records)
+            .await?
+        {
             self.write_records(&mut tx, insert, records).await?;
         }
         database("commit", timeout, tx.commit()).await?;
@@ -343,12 +422,12 @@ impl MySqlSink {
         &self,
         tx: &mut Transaction<'_>,
         epoch: Option<Epoch>,
-        bytes: &[u8],
+        payload_hash: Option<&str>,
         records: &[RecordBatch],
     ) -> Result<bool> {
-        match epoch {
-            Some(epoch) => self.claim_epoch(tx, epoch, bytes, records).await,
-            None => Ok(true),
+        match (epoch, payload_hash) {
+            (Some(epoch), Some(hash)) => self.claim_epoch(tx, epoch, hash, records).await,
+            _ => Ok(true),
         }
     }
 
@@ -356,7 +435,7 @@ impl MySqlSink {
         &self,
         tx: &mut Transaction<'_>,
         epoch: Epoch,
-        bytes: &[u8],
+        hash: &str,
         records: &[RecordBatch],
     ) -> Result<bool> {
         let identity = crate::evidence::sha256_hex(
@@ -368,7 +447,6 @@ impl MySqlSink {
             .expect("string tuple serializes")
             .as_bytes(),
         );
-        let hash = crate::evidence::sha256_hex(bytes);
         let rows = records
             .iter()
             .map(|record| record.num_rows() as u64)
@@ -386,7 +464,7 @@ impl MySqlSink {
             }
             return Ok(false);
         }
-        database("commit", timeout, tx.exec_drop(format!("INSERT INTO {LEDGER} (identity_hash, epoch, payload_hash, rows_written) VALUES (UNHEX(?), ?, UNHEX(?), ?)"), (&identity, epoch.as_u64(), &hash, rows))).await?;
+        database("commit", timeout, tx.exec_drop(format!("INSERT INTO {LEDGER} (identity_hash, epoch, payload_hash, rows_written) VALUES (UNHEX(?), ?, UNHEX(?), ?)"), (&identity, epoch.as_u64(), hash, rows))).await?;
         Ok(true)
     }
 
@@ -469,20 +547,21 @@ struct InsertBuffer {
 }
 
 impl InsertBuffer {
-    fn push_row(&mut self, values: Vec<Value>, limit: u64) -> bool {
-        // Bound the combined SQL/execute size conservatively: each parameter
-        // needs a placeholder, separators, a type tag, and a null-bitmap bit.
-        let added = values
-            .iter()
-            .map(|value| value.bin_len().saturating_add(6))
-            .fold(4, u64::saturating_add);
+    fn push_record_row(&mut self, record: &RecordBatch, row: usize, limit: u64) -> Result<bool> {
+        let saved_len = self.values.len();
+        let mut added = 4_u64;
+        for array in record.columns() {
+            let value = types::cell(array, row)?;
+            added = added.saturating_add(value.bin_len().saturating_add(6));
+            self.values.push(value);
+        }
         let bytes = self.bytes.saturating_add(added);
         if bytes > limit {
-            return false;
+            self.values.truncate(saved_len);
+            return Ok(false);
         }
-        self.values.extend(values);
         self.bytes = bytes;
-        true
+        Ok(true)
     }
 }
 
@@ -497,6 +576,7 @@ fn insert_row_limit(columns: usize) -> Result<usize> {
     Ok((parameter_limit / columns).min(1000))
 }
 
+#[cfg(test)]
 fn row_values(record: &RecordBatch, row: usize) -> Result<Vec<Value>> {
     record
         .columns()
@@ -512,12 +592,13 @@ fn prepare_insert(
     start: usize,
 ) -> Result<InsertChunk> {
     let rows_limit = insert_row_limit(record.num_columns())?;
+    let max_end = record.num_rows().min(start.saturating_add(rows_limit));
     let mut buffer = InsertBuffer {
-        values: Vec::new(),
-        bytes: insert.statement(1).len() as u64 + 64,
+        values: Vec::with_capacity((max_end - start).saturating_mul(record.num_columns())),
+        bytes: insert.statement_base_bytes(),
     };
-    for row in start..record.num_rows().min(start.saturating_add(rows_limit)) {
-        if !buffer.push_row(row_values(record, row)?, config.bytes) {
+    for row in start..max_end {
+        if !buffer.push_record_row(record, row, config.bytes)? {
             break;
         }
     }
@@ -536,7 +617,7 @@ fn prepare_insert(
 struct InsertSql {
     prefix: String,
     suffix: String,
-    columns: usize,
+    row_placeholders: String,
 }
 
 impl InsertSql {
@@ -561,6 +642,7 @@ impl InsertSql {
         } else {
             String::new()
         };
+        let row_placeholders = build_row_placeholders(names.len());
         Ok(Self {
             prefix: format!(
                 "INSERT INTO {} ({}) VALUES ",
@@ -568,19 +650,73 @@ impl InsertSql {
                 names.join(", ")
             ),
             suffix,
-            columns: names.len(),
+            row_placeholders,
         })
     }
 
-    fn statement(&self, rows: usize) -> String {
-        let row = format!("({})", vec!["?"; self.columns].join(", "));
-        format!(
-            "{}{}{}",
-            self.prefix,
-            vec![row; rows].join(", "),
-            self.suffix
-        )
+    fn statement_base_bytes(&self) -> u64 {
+        (self.prefix.len() + self.row_placeholders.len() + self.suffix.len()) as u64 + 64
     }
+
+    fn statement(&self, rows: usize) -> String {
+        let extra = rows.saturating_sub(1).saturating_mul(2);
+        let cap = self.prefix.len()
+            + rows.saturating_mul(self.row_placeholders.len())
+            + extra
+            + self.suffix.len();
+        let mut sql = String::with_capacity(cap);
+        sql.push_str(&self.prefix);
+        for index in 0..rows {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&self.row_placeholders);
+        }
+        sql.push_str(&self.suffix);
+        sql
+    }
+}
+
+fn build_row_placeholders(columns: usize) -> String {
+    let mut out = String::with_capacity(columns.saturating_mul(3) + 2);
+    out.push('(');
+    for index in 0..columns {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push('?');
+    }
+    out.push(')');
+    out
+}
+
+fn check_mysql_cached_hashes(
+    evidence: &JsonMap,
+    prepared_len: u64,
+    expected_sha: &str,
+    expected_schema: &str,
+    max_bytes: u64,
+) -> Result<()> {
+    if prepared_len > max_bytes {
+        return Err(fail("commit", "prepared bytes exceed max_epoch_bytes"));
+    }
+    if evidence
+        .get("schema_hash")
+        .and_then(serde_json::Value::as_str)
+        != Some(expected_schema)
+    {
+        return Err(fail("commit", "prepared schema hash mismatch"));
+    }
+    let bytes = evidence
+        .get("segment_bytes")
+        .and_then(serde_json::Value::as_u64);
+    let sha = evidence
+        .get("segment_sha256")
+        .and_then(serde_json::Value::as_str);
+    if bytes != Some(prepared_len) || sha != Some(expected_sha) {
+        return Err(fail("commit", "prepared segment digest mismatch"));
+    }
+    Ok(())
 }
 
 fn upsert_clause(table: &str, columns: &[String]) -> String {
@@ -600,10 +736,7 @@ fn upsert_clause(table: &str, columns: &[String]) -> String {
 
 fn validate_record(record: &RecordBatch) -> Result<()> {
     for array in record.columns() {
-        types::validate_type(array.data_type())?;
-        for row in 0..record.num_rows() {
-            types::validate_cell(array, row)?;
-        }
+        types::validate_column(array)?;
     }
     Ok(())
 }
@@ -658,12 +791,13 @@ impl StreamSink for MySqlSink {
     }
     async fn write(&mut self, batch: &Batch) -> Result<()> {
         self.stage(batch)?;
-        let records = self.records.clone();
-        let insert = self.insert.clone();
-        self.commit_records(&records, None, &[], insert.as_ref())
-            .await?;
+        let records = std::mem::take(&mut self.records);
+        let insert = self.insert.take();
+        let result = self
+            .commit_records(&records, None, None, insert.as_ref())
+            .await;
         self.reset();
-        Ok(())
+        result
     }
     async fn close(&mut self) -> Result<()> {
         self.close_connection().await
@@ -696,9 +830,14 @@ impl TransactionalStreamSink for MySqlSink {
             return Err(fail("pre_commit", "inactive epoch"));
         }
         if self.prepared.is_none() {
-            self.prepared = Some(self.finish_encoded()?);
+            let bytes = self.finish_encoded()?;
+            self.prepared_sha256 = Some(crate::evidence::sha256_hex(&bytes));
+            self.prepared = Some(bytes);
         }
-        Ok(self.evidence(epoch, self.prepared.as_ref().expect("prepared")))
+        let len = self.prepared.as_ref().expect("prepared").len();
+        let seg_sha = self.prepared_sha256.clone().expect("prepared sha");
+        let sch_sha = self.current_schema_hash();
+        Ok(self.evidence_with_hashes(epoch, len, &seg_sha, &sch_sha))
     }
     async fn pre_commit_segments(&mut self, epoch: Epoch) -> Result<BTreeMap<String, Vec<u8>>> {
         self.pre_commit(epoch).await?;
@@ -711,14 +850,18 @@ impl TransactionalStreamSink for MySqlSink {
         if self.active != Some(epoch) {
             return Err(fail("commit", "inactive epoch"));
         }
-        let bytes = self
-            .prepared
-            .clone()
-            .ok_or_else(|| fail("commit", "epoch has not been prepared"))?;
-        let (records, insert) = self.validate_prepared("commit", epoch, evidence, &bytes)?;
-        self.commit_records(&records, Some(epoch), &bytes, insert.as_ref())
+        let payload_hash = self.validate_active_commit(epoch, evidence)?;
+        let records = std::mem::take(&mut self.records);
+        let insert = self.insert.take();
+        let result = self
+            .commit_records(&records, Some(epoch), Some(&payload_hash), insert.as_ref())
             .await
-            .map_err(|error| in_operation("commit", error))?;
+            .map_err(|error| in_operation("commit", error));
+        if result.is_err() {
+            self.records = records;
+            self.insert = insert;
+            return result;
+        }
         self.reset();
         Ok(())
     }
@@ -739,9 +882,15 @@ impl TransactionalStreamSink for MySqlSink {
             .ok_or_else(|| fail("recover", "missing prepared Arrow segment"))?;
         let (records, insert) =
             self.validate_prepared("recover", recovery.epoch(), recovery.pre_commit(), bytes)?;
-        self.commit_records(&records, Some(recovery.epoch()), bytes, insert.as_ref())
-            .await
-            .map_err(|error| in_operation("recover", error))
+        let payload_hash = crate::evidence::sha256_hex(bytes);
+        self.commit_records(
+            &records,
+            Some(recovery.epoch()),
+            Some(&payload_hash),
+            insert.as_ref(),
+        )
+        .await
+        .map_err(|error| in_operation("recover", error))
     }
     async fn close(&mut self) -> Result<()> {
         self.close_connection().await
@@ -1220,6 +1369,69 @@ mod tests {
         );
         assert!(
             sink.validate_prepared("recover", Epoch::INITIAL, &malformed, bytes)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn column_validation_handles_nullable_boundaries_and_active_commit_checks() {
+        use arrow::array::{
+            ArrayRef, Date32Array, Float32Array, Float64Array, TimestampMicrosecondArray,
+        };
+
+        let valid_nullable: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(vec![Some(1.0), None])),
+            Arc::new(Float64Array::from(vec![None, Some(-2.5)])),
+            Arc::new(Date32Array::from(vec![
+                None,
+                Some(-354_285),
+                Some(2_932_896),
+            ])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                None,
+                Some(-30_610_224_000_000_000),
+                Some(253_402_300_799_999_999),
+            ])),
+        ];
+        for array in valid_nullable {
+            types::validate_column(&array).unwrap();
+        }
+        let invalid_nullable: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(vec![None, Some(f32::NAN)])),
+            Arc::new(Float64Array::from(vec![None, Some(f64::NEG_INFINITY)])),
+            Arc::new(Date32Array::from(vec![None, Some(-354_286)])),
+            Arc::new(Date32Array::from(vec![None, Some(2_932_897)])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                None,
+                Some(-30_610_224_000_000_001),
+            ])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                None,
+                Some(253_402_300_800_000_000),
+            ])),
+        ];
+        for array in invalid_nullable {
+            assert!(types::validate_column(&array).is_err());
+        }
+
+        let mut sink = sink();
+        sink.active = Some(Epoch::INITIAL);
+        sink.stage(&batch("id", vec![1, 2])).unwrap();
+        let evidence = sink.pre_commit(Epoch::INITIAL).await.unwrap();
+        assert_eq!(
+            sink.validate_active_commit(Epoch::INITIAL, &evidence)
+                .unwrap(),
+            evidence["segment_sha256"].as_str().unwrap()
+        );
+        let mut bad_sha = evidence.clone();
+        bad_sha.insert("segment_sha256".into(), json!("0".repeat(64)));
+        assert!(
+            sink.validate_active_commit(Epoch::INITIAL, &bad_sha)
+                .is_err()
+        );
+        sink.config.bytes = 1;
+        assert!(
+            sink.validate_active_commit(Epoch::INITIAL, &evidence)
                 .is_err()
         );
     }
