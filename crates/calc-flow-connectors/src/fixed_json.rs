@@ -1,18 +1,37 @@
 //! Bounded NDJSON decoding for a prepared exact Arrow schema.
 
-use std::collections::BTreeMap;
+use std::fmt;
 
 use arrow::{
     datatypes::{DataType, SchemaRef},
     record_batch::RecordBatch,
 };
 use arrow_json::ReaderBuilder;
-
+use serde::de::{DeserializeSeed, MapAccess, Visitor};
 use serde_json::value::RawValue;
 #[cfg(feature = "kafka")]
 use {arrow::array::new_empty_array, arrow_json::reader::Decoder};
 
+mod fast;
+
 pub(crate) fn decode(
+    payload: &[u8],
+    schema: &SchemaRef,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<RecordBatch, &'static str> {
+    match fast::decode_single(payload, schema, max_rows, max_bytes) {
+        Ok(record) => return Ok(record),
+        Err(fast::FastError::RowLimit) => {
+            return Err("decoded frame exceeds batch row or byte limits");
+        }
+        Err(fast::FastError::Invalid(message)) => return Err(message),
+        Err(fast::FastError::Fallback) => {}
+    }
+    decode_arrow_fallback(payload, schema, max_rows, max_bytes)
+}
+
+fn decode_arrow_fallback(
     payload: &[u8],
     schema: &SchemaRef,
     max_rows: usize,
@@ -72,23 +91,60 @@ fn may_need_integer_validation(payload: &[u8]) -> bool {
     false
 }
 
-fn validate_integer_tokens(payload: &[u8], schema: &SchemaRef) -> Result<usize, &'static str> {
-    let rows =
-        serde_json::Deserializer::from_slice(payload).into_iter::<BTreeMap<String, &RawValue>>();
-    let integers = schema
-        .fields()
-        .iter()
-        .filter(|field| field.data_type().is_integer());
-    let mut count = 0;
-    for row in rows {
-        let row = row.map_err(|_| "invalid NDJSON")?;
-        for field in integers.clone() {
-            if let Some(value) = row.get(field.name())
-                && !integer_token_fits(value.get(), field.data_type())
-            {
-                return Err("expected a JSON integer in the declared range");
+struct IntegerRowSeed<'a> {
+    schema: &'a SchemaRef,
+}
+
+impl<'de> DeserializeSeed<'de> for IntegerRowSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(IntegerRowVisitor {
+            schema: self.schema,
+        })
+    }
+}
+
+struct IntegerRowVisitor<'a> {
+    schema: &'a SchemaRef,
+}
+
+impl<'de> Visitor<'de> for IntegerRowVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object row")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while let Some((key, value)) = map.next_entry::<&str, &RawValue>()? {
+            if let Ok(idx) = self.schema.index_of(key) {
+                let dt = self.schema.field(idx).data_type();
+                if dt.is_integer() && !integer_token_fits(value.get(), dt) {
+                    return Err(serde::de::Error::custom(
+                        "expected a JSON integer in the declared range",
+                    ));
+                }
             }
         }
+        Ok(())
+    }
+}
+
+fn validate_integer_tokens(payload: &[u8], schema: &SchemaRef) -> Result<usize, &'static str> {
+    let mut count = 0_usize;
+    for row in serde_json::Deserializer::from_slice(payload).into_iter::<&RawValue>() {
+        let raw = row.map_err(|_| "invalid NDJSON")?;
+        let mut row_de = serde_json::Deserializer::from_str(raw.get());
+        IntegerRowSeed { schema }
+            .deserialize(&mut row_de)
+            .map_err(|_| "invalid NDJSON")?;
         count += 1;
     }
     Ok(count)
@@ -162,6 +218,51 @@ impl GroupLayout {
 }
 
 #[cfg(feature = "kafka")]
+pub(crate) enum FixedGroupDecoder {
+    Fast(fast::FastGroupDecoder),
+    Arrow(Decoder),
+}
+
+#[cfg(feature = "kafka")]
+impl FixedGroupDecoder {
+    pub(crate) fn new(schema: &SchemaRef, max_rows: usize) -> Option<Self> {
+        if let Some(fast) = fast::FastGroupDecoder::new(schema, max_rows) {
+            return Some(Self::Fast(fast));
+        }
+        group_decoder(schema, max_rows).map(Self::Arrow)
+    }
+
+    pub(crate) fn push_payload(
+        &mut self,
+        payload: &[u8],
+        schema: &SchemaRef,
+        max_rows_remaining: usize,
+    ) -> Option<usize> {
+        match self {
+            Self::Fast(fast) => fast.push_payload(payload, max_rows_remaining).ok(),
+            Self::Arrow(decoder) => {
+                let rows = validate_json(payload, schema).ok()?;
+                if rows == 0 || rows > max_rows_remaining {
+                    return None;
+                }
+                let expected_rows = decoder.len() + rows;
+                (decoder.decode(payload).ok()? == payload.len()
+                    && !decoder.has_partial_record()
+                    && decoder.len() == expected_rows)
+                    .then_some(rows)
+            }
+        }
+    }
+
+    pub(crate) fn flush(&mut self) -> Option<RecordBatch> {
+        match self {
+            Self::Fast(fast) => fast.flush(),
+            Self::Arrow(decoder) => decoder.flush().ok().flatten(),
+        }
+    }
+}
+
+#[cfg(feature = "kafka")]
 pub(crate) fn group_decoder(schema: &SchemaRef, max_rows: usize) -> Option<Decoder> {
     // One extra row lets the tape consume trailing whitespace at the cap.
     ReaderBuilder::new(schema.clone())
@@ -210,12 +311,76 @@ mod tests {
             br#"{"id":1 "label":"one"}"#,
             br#"{"id":1,,"label":"one"}"#,
             br#"{"id":1,"label":".",}"#,
+            br#"{"id":01,"label":"x"}"#,
+            br#"{"id":1,"label":"bad\n"}"#.as_slice(),
         ] {
-            assert!(
-                decode(malformed, &schema, 2, 4096).is_err(),
-                "{malformed:?}"
-            );
+            if malformed == br#"{"id":1,"label":"bad\n"}"# {
+                assert!(decode(malformed, &schema, 2, 4096).is_ok());
+            } else {
+                assert!(
+                    decode(malformed, &schema, 2, 4096).is_err(),
+                    "{malformed:?}"
+                );
+            }
         }
         assert!(decode(br#"{"id":1,"label":"text,}"}"#, &schema, 2, 4096).is_ok());
+    }
+
+    #[test]
+    fn fast_decoder_matches_arrow_fallback_across_types_escapes_and_reordered_keys() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i8", DataType::Int8, false),
+            Field::new("i16", DataType::Int16, true),
+            Field::new("i32", DataType::Int32, false),
+            Field::new("i64", DataType::Int64, false),
+            Field::new("u8", DataType::UInt8, false),
+            Field::new("u16", DataType::UInt16, true),
+            Field::new("u32", DataType::UInt32, false),
+            Field::new("u64", DataType::UInt64, false),
+            Field::new("f32", DataType::Float32, false),
+            Field::new("f64", DataType::Float64, false),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("ls", DataType::LargeUtf8, true),
+        ]));
+        let payload = concat!(
+            "{\"i8\":-128,\"i16\":-32000,\"i32\":42,\"i64\":-9223372036854775808,",
+            "\"u8\":255,\"u16\":-0,\"u32\":0,\"u64\":18446744073709551615,",
+            "\"f32\":1.25,\"f64\":-0.0,\"flag\":true,",
+            "\"s\":\"a\\\"b\\\\c\\n\\u0041\\uD83D\\uDE00\",\"ls\":\"wide\"}\n",
+            "{\"ls\":null,\"f64\":1.23456789012345e-10,\"f32\":-3.5e2,",
+            "\"u64\":9007199254740993,\"u32\":7,\"u8\":0,",
+            "\"i64\":9007199254740993,\"i32\":-0,\"i8\":127}\n"
+        );
+        let fast_batch = decode(payload.as_bytes(), &schema, 4, usize::MAX).unwrap();
+        let arrow_batch =
+            decode_arrow_fallback(payload.as_bytes(), &schema, 4, usize::MAX).unwrap();
+        assert_eq!(fast_batch, arrow_batch);
+    }
+
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn fast_group_decoder_handles_batch_and_rejects_bad_types() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new("sym", DataType::Utf8, true),
+        ]));
+        let mut dec = FixedGroupDecoder::new(&schema, 8).unwrap();
+        assert_eq!(
+            dec.push_payload(br#"{"id":1,"price":12.5,"sym":"A"}"#, &schema, 8),
+            Some(1)
+        );
+        assert_eq!(
+            dec.push_payload(br#"{"price":0.25,"id":2}"#, &schema, 7),
+            Some(1)
+        );
+        let batch = dec.flush().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert!(dec.flush().is_none());
+        assert_eq!(
+            dec.push_payload(br#"{"id":1.5,"price":12.5}"#, &schema, 8),
+            None
+        );
     }
 }

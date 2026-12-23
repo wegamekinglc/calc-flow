@@ -1,22 +1,23 @@
 //! Ready-only admission for an explicitly assigned Kafka project source.
 
 use std::collections::BTreeMap;
-use std::pin::pin;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
-use arrow_json::reader::Decoder;
 use calc_flow::{
     Batch, BatchMetadata, CalcFlowError, ConnectorError, JsonMap, ProjectSourceBinding,
     ProjectWatermarkPolicy, Result, SourceEvent,
 };
-use rdkafka::consumer::StreamConsumer;
+use futures_util::{Stream as _, StreamExt as _};
+use rdkafka::consumer::{DefaultConsumerContext, MessageStream, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::message::{BorrowedMessage, Message};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::fixed_json::{self, GroupLayout};
+use crate::fixed_json::{FixedGroupDecoder, GroupLayout};
 
 use super::{
     KafkaDecoder, KafkaOffsetReset, KafkaSourceConfig, POLL_TIMEOUT, connector_failure,
@@ -53,6 +54,67 @@ pub(super) fn option_error(message: &str) -> CalcFlowError {
 type Received<'a> = std::result::Result<BorrowedMessage<'a>, KafkaError>;
 type PolledRecord = std::result::Result<DecodedRecord, ConnectorError>;
 
+struct FlagWaker(AtomicBool);
+
+impl Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct ReadyStreamIter<'s, 'c> {
+    stream: Pin<&'s mut MessageStream<'c, DefaultConsumerContext>>,
+    flag: Arc<FlagWaker>,
+    waker: Waker,
+    exhausted: bool,
+}
+
+impl<'s, 'c> ReadyStreamIter<'s, 'c> {
+    fn new(stream: Pin<&'s mut MessageStream<'c, DefaultConsumerContext>>) -> Self {
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        Self {
+            stream,
+            flag,
+            waker,
+            exhausted: false,
+        }
+    }
+}
+
+impl<'c> Iterator for ReadyStreamIter<'_, 'c> {
+    type Item = Received<'c>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.exhausted {
+            return None;
+        }
+        let mut cx = Context::from_waker(&self.waker);
+        loop {
+            self.flag.0.store(false, Ordering::Relaxed);
+            match self.stream.as_mut().poll_next(&mut cx) {
+                Poll::Ready(Some(received)) => return Some(received),
+                Poll::Ready(None) => {
+                    self.exhausted = true;
+                    return None;
+                }
+                Poll::Pending => {
+                    // EventConsumed wakes immediately; keep draining ready records.
+                    if self.flag.0.swap(false, Ordering::AcqRel) {
+                        continue;
+                    }
+                    self.exhausted = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 struct FixedBudget {
     rows: usize,
     bytes: usize,
@@ -60,19 +122,20 @@ struct FixedBudget {
 }
 
 impl FixedBudget {
-    fn admit(&mut self, payload: &[u8], layout: &GroupLayout, schema: &SchemaRef) -> Option<usize> {
-        self.input = self.input.checked_sub(payload.len())?;
-        let rows = fixed_json::validate_json(payload, schema).ok()?;
-        // The ordinary fixed decoder rejects empty frames. Other codecs can
-        // emit zero-row messages through the ordinary admission path.
+    fn admit_decoded(
+        &mut self,
+        payload_len: usize,
+        rows: usize,
+        layout: &GroupLayout,
+    ) -> Option<()> {
         if rows == 0 {
             return None;
         }
         self.rows = self.rows.checked_sub(rows)?;
         self.bytes = self
             .bytes
-            .checked_sub(layout.byte_upper_bound(rows, payload.len())?)?;
-        Some(rows)
+            .checked_sub(layout.byte_upper_bound(rows, payload_len)?)?;
+        Some(())
     }
 }
 
@@ -96,14 +159,6 @@ fn fixed_position(
     Some((partition, offset, next_offset))
 }
 
-fn decode_fixed_message(decoder: &mut Decoder, payload: &[u8], rows: usize) -> Option<()> {
-    let expected_rows = decoder.len() + rows;
-    (decoder.decode(payload).ok()? == payload.len()
-        && !decoder.has_partial_record()
-        && decoder.len() == expected_rows)
-        .then_some(())
-}
-
 fn admit_fixed(
     candidate: Option<&Received<'_>>,
     config: &KafkaSourceConfig,
@@ -111,18 +166,22 @@ fn admit_fixed(
     budget: &mut FixedBudget,
     layout: &GroupLayout,
     schema: &SchemaRef,
-    decoder: &mut Decoder,
+    decoder: &mut FixedGroupDecoder,
 ) -> Option<(i32, i64, i64, usize)> {
     let message = candidate?.as_ref().ok()?;
     let (partition, offset, next_offset) = fixed_position(message, config, next_offsets)?;
     let payload = message.payload().unwrap_or_default();
-    let rows = budget.admit(payload, layout, schema)?;
-    decode_fixed_message(decoder, payload, rows)?;
+    budget.input = budget.input.checked_sub(payload.len())?;
+    let rows = decoder.push_payload(payload, schema, budget.rows)?;
+    budget.admit_decoded(payload.len(), rows, layout)?;
     Some((partition, offset, next_offset, rows))
 }
 
-fn complete_fixed_record(decoder: &mut Decoder, byte_budget: usize) -> Option<RecordBatch> {
-    let record = decoder.flush().ok()??;
+fn complete_fixed_record(
+    decoder: &mut FixedGroupDecoder,
+    byte_budget: usize,
+) -> Option<RecordBatch> {
+    let record = decoder.flush()?;
     (record.get_array_memory_size() <= byte_budget).then_some(record)
 }
 
@@ -133,7 +192,7 @@ pub(super) struct ReadyBatching {
     fixed_layout: Option<GroupLayout>,
     // The Arrow decoder is Send but not Sync. KafkaSource remains Sync, and
     // exclusive access to batching lets us reuse the tape without locking.
-    fixed_decoder: Mutex<Option<Decoder>>,
+    fixed_decoder: Mutex<Option<FixedGroupDecoder>>,
     // Only emitted records advance these values. The consumer can be one
     // record ahead while a decoded record waits for the next group.
     next_offsets: BTreeMap<i32, i64>,
@@ -217,21 +276,18 @@ impl ReadyBatching {
         let schema = Arc::clone(&self.schema);
         let decode = |received| decode_polled(received, decoder, config, &schema);
 
-        // recv is cancellation-safe while pending. Once a record is consumed,
-        // finish admission in this same poll, including all ready-only reads.
-        let mut ready = std::iter::from_fn(|| {
-            match pin!(consumer.recv()).poll(&mut Context::from_waker(Waker::noop())) {
-                Poll::Ready(received) => Some(received),
-                Poll::Pending => None,
-            }
-        })
-        .fuse();
+        // Keep one MessageStream registered for this poll so draining ready
+        // records takes zero WakerSlab mutex locks on the hot path.
+        let mut stream = pin!(consumer.stream());
         if let Some(record) = self.pending.take() {
+            let mut ready = ReadyStreamIter::new(stream);
             return self.collect(config, Ok(record), || ready.next().and_then(decode));
         }
-        let Ok(first) = tokio::time::timeout(POLL_TIMEOUT, consumer.recv()).await else {
+        let Ok(Some(first)) = tokio::time::timeout(POLL_TIMEOUT, stream.as_mut().next()).await
+        else {
             return Ok(SourceEvent::Idle);
         };
+        let mut ready = ReadyStreamIter::new(stream);
         if self.fixed_layout.is_none() {
             let Some(first) = decode(first) else {
                 return Ok(SourceEvent::Idle);
@@ -271,7 +327,7 @@ impl ReadyBatching {
             .expect("decoder is never locked");
         let mut decoder = decoder_slot
             .take()
-            .or_else(|| fixed_json::group_decoder(&self.schema, max_rows))?;
+            .or_else(|| FixedGroupDecoder::new(&self.schema, max_rows))?;
         let mut next_offsets = self.next_offsets.clone();
         let mut sequence = self.sequence;
         let mut coordinates = Vec::with_capacity(self.limit);
@@ -294,7 +350,11 @@ impl ReadyBatching {
             )?;
             sequence = sequence.checked_add(1)?;
             next_offsets.insert(partition, next_offset);
-            coordinates.push(json!([partition, offset, rows]));
+            coordinates.push(Value::Array(vec![
+                Value::from(partition),
+                Value::from(offset),
+                Value::from(rows),
+            ]));
             if coordinates.len() == self.limit {
                 break;
             }
@@ -562,7 +622,7 @@ fn group_event(
     topic: &str,
     next_offsets: &BTreeMap<i32, i64>,
     sequence: u64,
-    coordinates: Vec<serde_json::Value>,
+    coordinates: Vec<Value>,
     batches: Vec<RecordBatch>,
 ) -> Result<SourceEvent> {
     let metadata = BatchMetadata::new(
@@ -570,7 +630,7 @@ fn group_event(
         sequence,
         BTreeMap::from([
             ("topic".into(), json!(topic)),
-            ("messages".into(), serde_json::Value::Array(coordinates)),
+            ("messages".into(), Value::Array(coordinates)),
         ]),
     )?;
     let batch = Batch::table(batches, metadata)?;

@@ -36,7 +36,28 @@ pub(crate) struct Cursor {
     order: Arc<[u8]>,
     payload: Arc<JsonMap>,
     owned_bytes: usize,
-    payload_bytes: usize,
+    payload_bytes: OnceLock<usize>,
+}
+
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_map_encoded_len(payload: &JsonMap) -> usize {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, payload).expect("validated JSON cursor payload serializes");
+    counter.0
 }
 
 impl PartialEq for Cursor {
@@ -86,12 +107,14 @@ impl Cursor {
                     field: "cursor.payload".into(),
                     message: "owned byte count overflowed".into(),
                 })?;
+            let payload_bytes = OnceLock::new();
+            let _ = payload_bytes.set(2);
             return Ok(Self {
                 source_id,
                 order: order.into(),
                 payload: empty_cursor_payload(),
                 owned_bytes,
-                payload_bytes: 2,
+                payload_bytes,
             });
         }
         let invalid = |error: CalcFlowError| CalcFlowError::InvalidArgument {
@@ -108,18 +131,12 @@ impl Cursor {
                 field: "cursor.payload".into(),
                 message: "owned byte count overflowed".into(),
             })?;
-        let payload_bytes = serde_json::to_vec(&payload)
-            .map_err(|error| CalcFlowError::InvalidArgument {
-                field: "cursor.payload".into(),
-                message: error.to_string(),
-            })?
-            .len();
         Ok(Self {
             source_id,
             order: order.into(),
             payload: Arc::new(payload),
             owned_bytes,
-            payload_bytes,
+            payload_bytes: OnceLock::new(),
         })
     }
 
@@ -148,8 +165,10 @@ impl Cursor {
             })
     }
 
-    pub(crate) const fn payload_bytes(&self) -> usize {
-        self.payload_bytes
+    pub(crate) fn payload_bytes(&self) -> usize {
+        *self
+            .payload_bytes
+            .get_or_init(|| json_map_encoded_len(&self.payload))
     }
 
     pub(crate) fn manifest_entry(&self) -> crate::CursorManifestEntry {
