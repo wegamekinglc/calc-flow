@@ -12,17 +12,47 @@ const INTERNAL_TOLERANCE: f64 = 1.0 / 1_099_511_627_776.0;
 const EXACT_INTEGER: u128 = 9_007_199_254_740_992;
 const REGISTRATION_BYTES: usize = 256;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DecayFullConsts {
+    pub(super) window: usize,
+    pub(super) w_f64: f64,
+    pub(super) denom: f64,
+    pub(super) gamma: f64,
+    pub(super) eta_term: f64,
+}
+
+impl DecayFullConsts {
+    pub(super) fn new(window: usize) -> Option<Self> {
+        let denom = exact_denominator(window, window)?;
+        let mu = upper_mul(weight(window.checked_add(1)?), UNIT_ROUNDOFF);
+        let lower = (1.0 - mu).next_down();
+        if lower <= 0.0 {
+            return None;
+        }
+        let gamma = upper_div(mu, lower);
+        let eta_term = upper_div(upper_mul(weight(window.checked_mul(2)?), ETA), lower);
+        Some(Self {
+            window,
+            w_f64: weight(window),
+            denom,
+            gamma,
+            eta_term,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
-struct Summary {
-    sum: f64,
-    weighted: f64,
-    sum_error: f64,
-    weighted_error: f64,
-    absolute_sum: f64,
+pub(super) struct Summary {
+    pub(super) sum: f64,
+    pub(super) weighted: f64,
+    pub(super) sum_error: f64,
+    pub(super) weighted_error: f64,
+    pub(super) absolute_sum: f64,
 }
 
 impl Summary {
-    fn remove(&mut self, value: f64) {
+    #[inline]
+    pub(super) fn remove(&mut self, value: f64) {
         self.weighted -= self.sum;
         self.weighted_error = upper_add(
             upper_add(self.weighted_error, self.sum_error),
@@ -37,7 +67,8 @@ impl Summary {
         clippy::cast_precision_loss,
         reason = "the certificate separately proves ordinal conversion exactness"
     )]
-    fn add(&mut self, value: f64, ordinal: usize) {
+    #[inline]
+    pub(super) fn add(&mut self, value: f64, ordinal: usize) {
         let product = ordinal as f64 * value;
         self.weighted += product;
         self.weighted_error = upper_add(
@@ -49,20 +80,99 @@ impl Summary {
         self.absolute_sum = upper_add(self.absolute_sum, value.abs());
     }
 
-    fn finite(self) -> bool {
+    pub(super) fn bits(self) -> [u64; 5] {
         [
-            self.sum,
-            self.weighted,
-            self.sum_error,
-            self.weighted_error,
-            self.absolute_sum,
+            self.sum.to_bits(),
+            self.weighted.to_bits(),
+            self.sum_error.to_bits(),
+            self.weighted_error.to_bits(),
+            self.absolute_sum.to_bits(),
         ]
-        .into_iter()
-        .all(f64::is_finite)
-            && self.sum_error >= 0.0
-            && self.weighted_error >= 0.0
-            && self.absolute_sum >= 0.0
     }
+
+    #[inline]
+    pub(super) fn certified_full(self, c: &DecayFullConsts, one_sign: bool) -> Option<f64> {
+        let (value, error) = self.checked_ratio(self.weighted, self.weighted_error, c.denom)?;
+        let absolute = if one_sign {
+            upper_add(self.weighted.abs(), error)
+        } else {
+            upper_mul(c.w_f64, self.absolute_sum)
+        };
+        let sum_error = upper_add(upper_mul(c.gamma, absolute), c.eta_term);
+        let sum_bound = upper_add(absolute, sum_error);
+        if !sum_bound.is_finite() {
+            return None;
+        }
+        let quotient_bound = upper_div(sum_bound, c.denom);
+        let division = upper_add(upper_mul(2.0 * UNIT_ROUNDOFF, quotient_bound), ETA);
+        let reference = upper_add(upper_div(sum_error, c.denom), division);
+        certify_bound(value, error, c.denom, reference)
+    }
+
+    pub(super) fn certified(self, window: usize, valid: usize, one_sign: bool) -> Option<f64> {
+        let denominator = exact_denominator(window, valid)?;
+        let (numerator, error) = self.numerator(window, valid);
+        let (value, error) = self.checked_ratio(numerator, error, denominator)?;
+        let absolute = if one_sign {
+            upper_add(numerator.abs(), error)
+        } else {
+            upper_mul(weight(window), self.absolute_sum)
+        };
+        let reference = reference_error(valid, absolute, denominator)?;
+        certify_bound(value, error, denominator, reference)
+    }
+
+    #[inline]
+    fn checked_ratio(self, numerator: f64, error: f64, denominator: f64) -> Option<(f64, f64)> {
+        if !self.finite() || !error.is_finite() {
+            return None;
+        }
+        let value = numerator / denominator;
+        value.is_finite().then_some((value, error))
+    }
+
+    fn numerator(self, window: usize, valid: usize) -> (f64, f64) {
+        let shift = window - valid;
+        if shift == 0 {
+            return (self.weighted, self.weighted_error);
+        }
+        let factor = weight(shift);
+        let product = factor * self.sum;
+        let numerator = self.weighted + product;
+        let product_error = upper_add(upper_mul(factor, self.sum_error), rounding_radius(product));
+        (
+            numerator,
+            upper_add(
+                upper_add(self.weighted_error, product_error),
+                rounding_radius(numerator),
+            ),
+        )
+    }
+
+    #[inline]
+    fn finite(self) -> bool {
+        let vals_ok = self.sum.is_finite()
+            && self.weighted.is_finite()
+            && self.sum_error.is_finite()
+            && self.weighted_error.is_finite();
+        vals_ok
+            && self.absolute_sum.is_finite()
+            && self
+                .sum_error
+                .min(self.weighted_error)
+                .min(self.absolute_sum)
+                >= 0.0
+    }
+}
+
+#[inline]
+fn certify_bound(value: f64, error: f64, denominator: f64, reference: f64) -> Option<f64> {
+    let candidate = upper_add(upper_div(error, denominator), rounding_radius(value));
+    let bound = upper_add(candidate, reference);
+    let abs_val = value.abs();
+    let scale = (abs_val - bound).next_down().max(0.0);
+    let tolerance = (INTERNAL_TOLERANCE + (INTERNAL_TOLERANCE * scale).next_down()).next_down();
+    (bound < abs_val && bound <= (tolerance / 4.0).next_down()).then_some(value)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -246,51 +356,8 @@ impl OwnedDecay {
     }
 
     fn certified(&self) -> Option<f64> {
-        if !self.summary.finite() {
-            return None;
-        }
-        let denominator = exact_denominator(self.window, self.counts.valid)?;
-        let (numerator, error) = self.numerator();
-        let value = numerator / denominator;
-        if !value.is_finite() || !error.is_finite() {
-            return None;
-        }
-        let absolute = if self.counts.one_sign() {
-            upper_add(numerator.abs(), error)
-        } else {
-            upper_mul(weight(self.window), self.summary.absolute_sum)
-        };
-        let reference = reference_error(self.counts.valid, absolute, denominator)?;
-        let candidate = upper_add(upper_div(error, denominator), rounding_radius(value));
-        let bound = upper_add(candidate, reference);
-        let scale = (value.abs() - bound).next_down().max(0.0);
-        let tolerance = (INTERNAL_TOLERANCE + (INTERNAL_TOLERANCE * scale).next_down()).next_down();
-        (bound < value.abs() && bound <= (tolerance / 4.0).next_down()).then_some(value)
-    }
-
-    fn numerator(&self) -> (f64, f64) {
-        let Summary {
-            sum,
-            weighted,
-            sum_error,
-            weighted_error,
-            ..
-        } = self.summary;
-        let shift = self.window - self.counts.valid;
-        if shift == 0 {
-            return (weighted, weighted_error);
-        }
-        let factor = weight(shift);
-        let product = factor * sum;
-        let numerator = weighted + product;
-        let product_error = upper_add(upper_mul(factor, sum_error), rounding_radius(product));
-        (
-            numerator,
-            upper_add(
-                upper_add(weighted_error, product_error),
-                rounding_radius(numerator),
-            ),
-        )
+        self.summary
+            .certified(self.window, self.counts.valid, self.counts.one_sign())
     }
 }
 
@@ -305,7 +372,7 @@ fn allocation_bytes(capacity: usize) -> Option<usize> {
     clippy::cast_precision_loss,
     reason = "the old Float64 scan defines weight conversion for all supported frames"
 )]
-fn weight(value: usize) -> f64 {
+pub(super) fn weight(value: usize) -> f64 {
     value as f64
 }
 
@@ -355,23 +422,46 @@ fn reference_error(count: usize, absolute: f64, denominator: f64) -> Option<f64>
     Some(upper_add(upper_div(sum_error, denominator), division))
 }
 
-fn upper_add(left: f64, right: f64) -> f64 {
-    (left + right).next_up()
-}
-fn upper_mul(left: f64, right: f64) -> f64 {
-    (left * right).next_up()
-}
-fn upper_div(left: f64, right: f64) -> f64 {
-    (left / right).next_up()
+#[inline]
+fn fast_next_up_nonneg(value: f64) -> f64 {
+    let bits = value.to_bits();
+    if bits < 0x7ff0_0000_0000_0000 {
+        f64::from_bits(bits + 1)
+    } else {
+        value.next_up()
+    }
 }
 
+#[inline]
+fn upper_add(left: f64, right: f64) -> f64 {
+    fast_next_up_nonneg(left + right)
+}
+
+#[inline]
+fn upper_mul(left: f64, right: f64) -> f64 {
+    fast_next_up_nonneg(left * right)
+}
+
+#[inline]
+fn upper_div(left: f64, right: f64) -> f64 {
+    fast_next_up_nonneg(left / right)
+}
+
+#[inline]
 fn rounding_radius(value: f64) -> f64 {
+    let exp = (value.to_bits() >> 52) & 0x7ff;
+    if (54..0x7ff).contains(&exp) {
+        return f64::from_bits((exp - 53) << 52);
+    }
+    rounding_radius_edge(value, exp)
+}
+
+#[cold]
+fn rounding_radius_edge(value: f64, exp: u64) -> f64 {
     if !value.is_finite() {
         return f64::INFINITY;
     }
-    let exponent = i32::try_from((value.to_bits() >> 52) & 0x7ff)
-        .expect("binary64 exponent is eleven bits")
-        - 1023;
+    let exponent = i32::try_from(exp).expect("binary64 exponent is eleven bits") - 1023;
     let power = (exponent - 53).max(-1074);
     if power < -1022 {
         f64::from_bits(1_u64 << u32::try_from(power + 1074).expect("subnormal exponent is bounded"))
