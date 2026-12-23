@@ -133,6 +133,59 @@ def test_shared_subexpression_is_computed_once() -> None:
     assert output["c"] == [7.0, 13.0, 21.0]
 
 
+def test_cse_preserves_aliased_input_column() -> None:
+    data = pa.table({"x": [2.0, 3.0], "__cf_cse_0": [101.0, 102.0]})
+
+    def build(source: TableExpr) -> TableExpr:
+        shared = source["x"] * 2.0
+        return source.select(orig=source["__cf_cse_0"], a=shared + 1.0, b=shared + 2.0)
+
+    assert compute(data, build).to_pydict() == {
+        "orig": [101.0, 102.0],
+        "a": [5.0, 7.0],
+        "b": [6.0, 8.0],
+    }
+
+    source = table_input("input", schema=data.schema)
+    program = Program("p", mode="batch", outputs={"signals": build(source)})
+    tier, final = _nodes(lower_program_document(program, Runtime(), "batch"))
+    assert tier["operator"]["select"] == [
+        '"__cf_cse_0"',
+        '("x" * 2.0) AS "__cf_cse_1"',
+    ]
+    assert final["operator"]["select"] == [
+        '"__cf_cse_0" AS "orig"',
+        '("__cf_cse_1" + 1.0) AS "a"',
+        '("__cf_cse_1" + 2.0) AS "b"',
+    ]
+
+
+def test_cse_preserves_input_column_used_only_by_filter() -> None:
+    data = pa.table({"x": [2.0, 3.0], "__cf_cse_0": [101.0, -1.0]})
+
+    def build(source: TableExpr) -> TableExpr:
+        filtered = source.filter(source["__cf_cse_0"] > 0.0)
+        shared = filtered["x"] * 2.0
+        return filtered.select(a=shared + 1.0, b=shared + 2.0)
+
+    result = compute(data, build)
+    assert result.num_rows == 1
+    assert result.to_pydict() == {"a": [5.0], "b": [6.0]}
+
+
+def test_unused_input_with_cse_name_preserves_plan_fingerprint() -> None:
+    source = table_input(
+        "input", schema=[Field("x", "float64"), Field("__cf_cse_0", "float64")]
+    )
+    shared = source["x"] * 2.0
+    signals = source.select(a=shared + 1.0, b=shared + 2.0)
+    program = Program("p", mode="batch", outputs={"signals": signals})
+
+    assert program.compile_batch(Runtime()).fingerprint == (
+        "fedc87c61699bf8436764c1b8c176a49959605095913b86589994e459b1c5b78"
+    )
+
+
 def test_nested_sharing_materializes_deeply_first() -> None:
     quotes = _xy()
     inner = quotes["x"] * quotes["y"]
