@@ -20,9 +20,11 @@ use serde_json::{Value, json};
 use crate::fixed_json::{FixedGroupDecoder, GroupLayout};
 use crate::protobuf::ProtoGroupDecoder;
 
+use super::parallel_decode::{DecodePool, PARALLEL_MIN_MESSAGES};
 use super::{
     KafkaDecoder, KafkaOffsetReset, KafkaSourceConfig, POLL_TIMEOUT, connector_failure,
-    decode_failure, is_transient_transport_error, kafka_cursor, schema_from_spec,
+    decode_arrow_ipc_batches, decode_failure, is_transient_transport_error, kafka_cursor,
+    schema_from_spec,
 };
 
 pub(super) const MESSAGE_LIMIT_OPTION: &str = "max_messages_per_batch";
@@ -55,6 +57,7 @@ pub(super) fn option_error(message: &str) -> CalcFlowError {
 type Received<'a> = std::result::Result<BorrowedMessage<'a>, KafkaError>;
 type PolledRecord = std::result::Result<DecodedRecord, ConnectorError>;
 type ProtoGroupBatch = (RecordBatch, BTreeMap<i32, i64>, u64, Vec<Value>);
+type ValidatedSlice<'a> = (Vec<(i32, i64)>, Vec<&'a [u8]>, BTreeMap<i32, i64>, u64);
 
 struct FlagWaker(AtomicBool);
 
@@ -179,6 +182,87 @@ fn admit_fixed(
     Some((partition, offset, next_offset, rows))
 }
 
+fn ensure_buffered<'a>(
+    buffered: &mut Vec<Received<'a>>,
+    ready: &mut impl Iterator<Item = Received<'a>>,
+    idx: usize,
+) -> bool {
+    if idx < buffered.len() {
+        return true;
+    }
+    let Some(message) = ready.next() else {
+        return false;
+    };
+    buffered.push(message);
+    true
+}
+
+fn drain_ready_into<'a>(
+    buffered: &mut Vec<Received<'a>>,
+    ready: &mut impl Iterator<Item = Received<'a>>,
+    limit: usize,
+) {
+    while buffered.len() < limit {
+        let Some(msg) = ready.next() else {
+            break;
+        };
+        buffered.push(msg);
+    }
+}
+
+fn validate_ready_slice<'a>(
+    buffered: &'a [Received<'a>],
+    config: &KafkaSourceConfig,
+    base_offsets: &BTreeMap<i32, i64>,
+    base_sequence: u64,
+    mut input_budget: usize,
+) -> Option<ValidatedSlice<'a>> {
+    let mut next_offsets = base_offsets.clone();
+    let mut sequence = base_sequence;
+    let mut positions = Vec::with_capacity(buffered.len());
+    let mut payloads = Vec::with_capacity(buffered.len());
+    for received in buffered {
+        let message = received.as_ref().ok()?;
+        let (p, o, next_o) = fixed_position(message, config, &next_offsets)?;
+        let payload = message.payload().unwrap_or_default();
+        input_budget = input_budget.checked_sub(payload.len())?;
+        sequence = sequence.checked_add(1)?;
+        next_offsets.insert(p, next_o);
+        positions.push((p, o));
+        payloads.push(payload);
+    }
+    Some((positions, payloads, next_offsets, sequence))
+}
+
+fn build_coordinates(positions: &[(i32, i64)], counts: &[usize]) -> Vec<Value> {
+    positions
+        .iter()
+        .zip(counts)
+        .map(|(&(p, o), &rows)| {
+            Value::Array(vec![Value::from(p), Value::from(o), Value::from(rows)])
+        })
+        .collect()
+}
+
+fn admit_arrow_ipc(
+    candidate: Option<&Received<'_>>,
+    config: &KafkaSourceConfig,
+    next_offsets: &BTreeMap<i32, i64>,
+    schema: &SchemaRef,
+    rem_rows: &mut usize,
+    rem_bytes: &mut usize,
+    out: &mut Vec<RecordBatch>,
+) -> Option<(i32, i64, i64, usize)> {
+    let message = candidate?.as_ref().ok()?;
+    let (partition, offset, next_offset) = fixed_position(message, config, next_offsets)?;
+    let payload = message.payload().unwrap_or_default();
+    let (batches, rows, bytes) = decode_arrow_ipc_batches(payload, Some(schema)).ok()?;
+    *rem_rows = rem_rows.checked_sub(rows)?;
+    *rem_bytes = rem_bytes.checked_sub(bytes)?;
+    out.extend(batches);
+    Some((partition, offset, next_offset, rows))
+}
+
 fn admit_proto(
     candidate: Option<&Received<'_>>,
     config: &KafkaSourceConfig,
@@ -215,10 +299,11 @@ pub(super) struct ReadyBatching {
     schema: SchemaRef,
     max_ingress_bytes: usize,
     fixed_layout: Option<GroupLayout>,
-    // The decoders are Send but not Sync. KafkaSource remains Sync, and
-    // exclusive access to batching lets us reuse their buffers without locking.
+    // The decoders and worker pool are Send but not Sync. KafkaSource remains
+    // Sync, and exclusive access to batching lets us reuse buffers via get_mut.
     fixed_decoder: Mutex<Option<FixedGroupDecoder>>,
     proto_decoder: Mutex<Option<ProtoGroupDecoder>>,
+    decode_pool: Mutex<Option<DecodePool>>,
     // Only emitted records advance these values. The consumer can be one
     // record ahead while a decoded record waits for the next group.
     next_offsets: BTreeMap<i32, i64>,
@@ -232,6 +317,7 @@ impl ReadyBatching {
         config: &KafkaSourceConfig,
         options: &JsonMap,
         limit: usize,
+        decode_concurrency: usize,
         fixed_json_schema: Option<&SchemaRef>,
     ) -> Result<Self> {
         if !options.contains_key("partitions")
@@ -252,6 +338,7 @@ impl ReadyBatching {
             None => schema_from_spec(&config.schema)?,
         };
         let fixed_layout = fixed_json_schema.and_then(GroupLayout::new);
+        let decode_pool = (decode_concurrency > 1).then(|| DecodePool::new(decode_concurrency));
         Ok(Self {
             limit,
             schema,
@@ -259,6 +346,7 @@ impl ReadyBatching {
             fixed_layout,
             fixed_decoder: Mutex::new(None),
             proto_decoder: Mutex::new(None),
+            decode_pool: Mutex::new(decode_pool),
             next_offsets: BTreeMap::new(),
             sequence: 0,
             pending: None,
@@ -315,7 +403,7 @@ impl ReadyBatching {
             return Ok(SourceEvent::Idle);
         };
         let mut ready = ReadyStreamIter::new(stream);
-        if self.fixed_layout.is_none() && !matches!(decoder, KafkaDecoder::Protobuf(_)) {
+        if !self.supports_speculative_group(decoder) {
             let Some(first) = decode(first) else {
                 return Ok(SourceEvent::Idle);
             };
@@ -338,6 +426,14 @@ impl ReadyBatching {
         self.collect(config, first, || replay.next().and_then(decode))
     }
 
+    fn supports_speculative_group(&self, decoder: &KafkaDecoder) -> bool {
+        self.fixed_layout.is_some()
+            || matches!(
+                decoder,
+                KafkaDecoder::Protobuf(_) | KafkaDecoder::ArrowIpc(_)
+            )
+    }
+
     fn try_speculative_group<'a>(
         &mut self,
         config: &KafkaSourceConfig,
@@ -348,10 +444,120 @@ impl ReadyBatching {
         if self.fixed_layout.is_some() {
             return self.try_fixed_group(config, buffered, ready);
         }
-        if let KafkaDecoder::Protobuf(codec) = decoder {
-            return self.try_proto_group(config, codec, buffered, ready);
+        match decoder {
+            KafkaDecoder::Protobuf(codec) => self.try_proto_group(config, codec, buffered, ready),
+            KafkaDecoder::ArrowIpc(_) => self.try_arrow_ipc_group(config, buffered, ready),
+            _ => None,
         }
-        None
+    }
+
+    fn try_arrow_ipc_group<'a>(
+        &mut self,
+        config: &KafkaSourceConfig,
+        buffered: &mut Vec<Received<'a>>,
+        ready: &mut impl Iterator<Item = Received<'a>>,
+    ) -> Option<Result<SourceEvent>> {
+        let max_rows = usize::try_from(config.max_batch_rows).unwrap_or(usize::MAX);
+        let max_bytes = usize::try_from(config.max_batch_bytes).unwrap_or(usize::MAX);
+        let byte_budget = max_bytes.min(self.max_ingress_bytes);
+        let mut next_offsets = self.next_offsets.clone();
+        let mut sequence = self.sequence;
+        let mut coordinates = Vec::with_capacity(self.limit);
+        let mut batches = Vec::with_capacity(self.limit);
+        let mut rem_rows = max_rows;
+        let mut rem_bytes = byte_budget;
+        loop {
+            let (p, o, next_o, rows) = admit_arrow_ipc(
+                buffered.last(),
+                config,
+                &next_offsets,
+                &self.schema,
+                &mut rem_rows,
+                &mut rem_bytes,
+                &mut batches,
+            )?;
+            sequence = sequence.checked_add(1)?;
+            next_offsets.insert(p, next_o);
+            coordinates.push(Value::Array(vec![
+                Value::from(p),
+                Value::from(o),
+                Value::from(rows),
+            ]));
+            if coordinates.len() == self.limit {
+                break;
+            }
+            let Some(message) = ready.next() else {
+                break;
+            };
+            buffered.push(message);
+        }
+        let event = group_event(&config.topic, &next_offsets, sequence, coordinates, batches);
+        Some(self.publish(event, next_offsets, sequence))
+    }
+
+    fn try_parallel_fixed<'a>(
+        &mut self,
+        config: &KafkaSourceConfig,
+        buffered: &mut Vec<Received<'a>>,
+        ready: &mut impl Iterator<Item = Received<'a>>,
+        max_rows: usize,
+        byte_budget: usize,
+    ) -> Option<Result<SourceEvent>> {
+        let has_pool = self.decode_pool.get_mut().expect("pool lock").is_some();
+        if !has_pool {
+            return None;
+        }
+        drain_ready_into(buffered, ready, self.limit);
+        if buffered.len() < PARALLEL_MIN_MESSAGES {
+            return None;
+        }
+        let max_input = byte_budget.min(8 * 1024 * 1024);
+        let (positions, payloads, next_offsets, sequence) = validate_ready_slice(
+            buffered,
+            config,
+            &self.next_offsets,
+            self.sequence,
+            max_input,
+        )?;
+        let pool = self.decode_pool.get_mut().expect("pool lock").as_mut()?;
+        let (batches, counts) =
+            pool.decode_fixed_json(&self.schema, &payloads, max_rows, byte_budget)?;
+        let coordinates = build_coordinates(&positions, &counts);
+        let event = group_event(&config.topic, &next_offsets, sequence, coordinates, batches);
+        Some(self.publish(event, next_offsets, sequence))
+    }
+
+    fn try_parallel_proto<'a>(
+        &mut self,
+        config: &KafkaSourceConfig,
+        codec: &crate::protobuf::ProtobufCodec,
+        buffered: &mut Vec<Received<'a>>,
+        ready: &mut impl Iterator<Item = Received<'a>>,
+        max_rows: usize,
+        byte_budget: usize,
+    ) -> Option<Result<SourceEvent>> {
+        let has_pool = self.decode_pool.get_mut().expect("pool lock").is_some();
+        if !has_pool {
+            return None;
+        }
+        drain_ready_into(buffered, ready, max_rows);
+        if buffered.len() < PARALLEL_MIN_MESSAGES {
+            return None;
+        }
+        let max_input = byte_budget.min(8 * 1024 * 1024);
+        let (positions, payloads, next_offsets, sequence) = validate_ready_slice(
+            buffered,
+            config,
+            &self.next_offsets,
+            self.sequence,
+            max_input,
+        )?;
+        let pool = self.decode_pool.get_mut().expect("pool lock").as_mut()?;
+        let (batches, counts) =
+            pool.decode_protobuf(codec, &config.schema, &payloads, max_rows, byte_budget)?;
+        let coordinates = build_coordinates(&positions, &counts);
+        let event = group_event(&config.topic, &next_offsets, sequence, coordinates, batches);
+        Some(self.publish(event, next_offsets, sequence))
     }
 
     fn try_proto_group<'a>(
@@ -366,6 +572,11 @@ impl ReadyBatching {
             .min(self.limit);
         let max_bytes = usize::try_from(config.max_batch_bytes).unwrap_or(usize::MAX);
         let byte_budget = max_bytes.min(self.max_ingress_bytes);
+        if let Some(event) =
+            self.try_parallel_proto(config, codec, buffered, ready, max_rows, byte_budget)
+        {
+            return Some(event);
+        }
         let mut group_dec = self.take_proto_decoder(codec, &config.schema, max_rows)?;
         let (record, next_offsets, sequence, coordinates) = self.collect_proto_group(
             config,
@@ -415,9 +626,10 @@ impl ReadyBatching {
         let mut sequence = self.sequence;
         let mut coordinates = Vec::with_capacity(max_rows);
         let mut input_budget = byte_budget.min(8 * 1024 * 1024);
-        loop {
+        let mut idx = 0_usize;
+        while ensure_buffered(buffered, ready, idx) {
             let (partition, offset, next_offset) = admit_proto(
-                buffered.last(),
+                buffered.get(idx),
                 config,
                 &next_offsets,
                 &mut input_budget,
@@ -430,13 +642,10 @@ impl ReadyBatching {
                 Value::from(offset),
                 Value::from(1_u64),
             ]));
+            idx += 1;
             if coordinates.len() == max_rows {
                 break;
             }
-            let Some(message) = ready.next() else {
-                break;
-            };
-            buffered.push(message);
         }
         let record = complete_proto_record(group_dec, byte_budget)?;
         Some((record, next_offsets, sequence, coordinates))
@@ -452,52 +661,24 @@ impl ReadyBatching {
             .unwrap_or(usize::MAX)
             .min(MAX_SPECULATIVE_ROWS);
         let max_bytes = usize::try_from(config.max_batch_bytes).unwrap_or(usize::MAX);
-        let layout = self.fixed_layout.as_ref()?;
-        let decoder_slot = self
-            .fixed_decoder
-            .get_mut()
-            .expect("decoder is never locked");
-        let mut decoder = decoder_slot
-            .take()
-            .or_else(|| FixedGroupDecoder::new(&self.schema, max_rows))?;
-        let mut next_offsets = self.next_offsets.clone();
-        let mut sequence = self.sequence;
-        let mut coordinates = Vec::with_capacity(self.limit);
         let byte_budget = max_bytes.min(self.max_ingress_bytes);
-        let mut budget = FixedBudget {
+        if let Some(event) = self.try_parallel_fixed(config, buffered, ready, max_rows, byte_budget)
+        {
+            return Some(event);
+        }
+        let mut decoder = self.take_fixed_decoder(max_rows)?;
+        let budget = FixedBudget {
             rows: max_rows,
             bytes: byte_budget,
             // Cap speculative tape input independently of output size.
             input: max_bytes.min(8 * 1024 * 1024),
         };
-        loop {
-            let (partition, offset, next_offset, rows) = admit_fixed(
-                buffered.last(),
-                config,
-                &next_offsets,
-                &mut budget,
-                layout,
-                &self.schema,
-                &mut decoder,
-            )?;
-            sequence = sequence.checked_add(1)?;
-            next_offsets.insert(partition, next_offset);
-            coordinates.push(Value::Array(vec![
-                Value::from(partition),
-                Value::from(offset),
-                Value::from(rows),
-            ]));
-            if coordinates.len() == self.limit {
-                break;
-            }
-            let Some(message) = ready.next() else {
-                break;
-            };
-            buffered.push(message);
-        }
-
-        let record = complete_fixed_record(&mut decoder, byte_budget)?;
-        *decoder_slot = Some(decoder);
+        let (record, next_offsets, sequence, coordinates) =
+            self.collect_fixed_group(config, &mut decoder, budget, buffered, ready)?;
+        *self
+            .fixed_decoder
+            .get_mut()
+            .expect("decoder is never locked") = Some(decoder);
         let event = group_event(
             &config.topic,
             &next_offsets,
@@ -506,6 +687,54 @@ impl ReadyBatching {
             vec![record],
         );
         Some(self.publish(event, next_offsets, sequence))
+    }
+
+    fn take_fixed_decoder(&mut self, max_rows: usize) -> Option<FixedGroupDecoder> {
+        self.fixed_decoder
+            .get_mut()
+            .expect("decoder is never locked")
+            .take()
+            .or_else(|| FixedGroupDecoder::new(&self.schema, max_rows))
+    }
+
+    fn collect_fixed_group<'a>(
+        &self,
+        config: &KafkaSourceConfig,
+        decoder: &mut FixedGroupDecoder,
+        mut budget: FixedBudget,
+        buffered: &mut Vec<Received<'a>>,
+        ready: &mut impl Iterator<Item = Received<'a>>,
+    ) -> Option<ProtoGroupBatch> {
+        let layout = self.fixed_layout.as_ref()?;
+        let byte_budget = budget.bytes;
+        let mut next_offsets = self.next_offsets.clone();
+        let mut sequence = self.sequence;
+        let mut coordinates = Vec::with_capacity(self.limit);
+        let mut idx = 0_usize;
+        while ensure_buffered(buffered, ready, idx) {
+            let (partition, offset, next_offset, rows) = admit_fixed(
+                buffered.get(idx),
+                config,
+                &next_offsets,
+                &mut budget,
+                layout,
+                &self.schema,
+                decoder,
+            )?;
+            sequence = sequence.checked_add(1)?;
+            next_offsets.insert(partition, next_offset);
+            coordinates.push(Value::Array(vec![
+                Value::from(partition),
+                Value::from(offset),
+                Value::from(rows),
+            ]));
+            idx += 1;
+            if coordinates.len() == self.limit {
+                break;
+            }
+        }
+        let record = complete_fixed_record(decoder, byte_budget)?;
+        Some((record, next_offsets, sequence, coordinates))
     }
 
     fn collect(
@@ -788,7 +1017,7 @@ mod tests {
             ),
         ]);
         let config = KafkaSourceConfig::from_options(&options).unwrap();
-        let batching = ReadyBatching::new(&config, &options, 2, None).unwrap();
+        let batching = ReadyBatching::new(&config, &options, 2, 1, None).unwrap();
         (config, batching)
     }
 

@@ -35,6 +35,62 @@ const SIMPLE_ESCAPES: [(u8, char); 8] = [
     (b't', '\t'),
 ];
 
+const LO_BITS: u64 = 0x0101_0101_0101_0101;
+const HI_BITS: u64 = 0x8080_8080_8080_8080;
+const CTRL_LIMIT: u64 = 0x2020_2020_2020_2020;
+const QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+const SLASH_MASK: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+#[inline]
+const fn swar_special_mask(word: u64) -> u64 {
+    let has_ctrl = word.wrapping_sub(CTRL_LIMIT) & !word & HI_BITS;
+    let xq = word ^ QUOTE_MASK;
+    let has_quote = xq.wrapping_sub(LO_BITS) & !xq & HI_BITS;
+    let xs = word ^ SLASH_MASK;
+    let has_slash = xs.wrapping_sub(LO_BITS) & !xs & HI_BITS;
+    has_ctrl | has_quote | has_slash
+}
+
+#[inline]
+fn find_str_special_ascii(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut pos = start;
+    let mut non_ascii = 0_u64;
+    while let Some(chunk) = bytes.get(pos..pos + 8) {
+        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        let mask = swar_special_mask(word);
+        if mask != 0 {
+            let offset = (mask.trailing_zeros() / 8) as usize;
+            let tail_ascii = bytes[pos..pos + offset].iter().all(u8::is_ascii);
+            return Some((pos + offset, non_ascii == 0 && tail_ascii));
+        }
+        non_ascii |= word & HI_BITS;
+        pos += 8;
+    }
+    find_str_special_tail(bytes, pos, non_ascii == 0)
+}
+
+#[inline]
+fn find_str_special_tail(
+    bytes: &[u8],
+    mut pos: usize,
+    mut all_ascii: bool,
+) -> Option<(usize, bool)> {
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return Some((pos, all_ascii));
+        }
+        all_ascii &= b < 0x80;
+        pos += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_str_special(bytes: &[u8], start: usize) -> Option<usize> {
+    find_str_special_ascii(bytes, start).map(|(pos, _)| pos)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FastError {
     Invalid(&'static str),
@@ -298,9 +354,201 @@ fn col_ctor(dt: &DataType) -> Option<ColCtor> {
         .or_else(|| scalar_ctor(dt))
 }
 
+#[cfg(feature = "kafka")]
+struct SkipSignedCol(i64, i64);
+
+#[cfg(feature = "kafka")]
+impl FastCol for SkipSignedCol {
+    fn parse_value(
+        &mut self,
+        cursor: &mut JsonCursor<'_>,
+        _scratch: &mut String,
+    ) -> Result<(), FastError> {
+        let value = cursor.read_i64()?;
+        if value < self.0 || value > self.1 {
+            return Err(FastError::Invalid(ERR_INT_RANGE));
+        }
+        Ok(())
+    }
+
+    fn append_null(&mut self) {}
+
+    fn finish(&mut self) -> ArrayRef {
+        unreachable!("unprojected column is never materialized")
+    }
+
+    fn reset(&mut self, _cap: usize) {}
+}
+
+#[cfg(feature = "kafka")]
+struct SkipUnsignedCol(u64);
+
+#[cfg(feature = "kafka")]
+impl FastCol for SkipUnsignedCol {
+    fn parse_value(
+        &mut self,
+        cursor: &mut JsonCursor<'_>,
+        _scratch: &mut String,
+    ) -> Result<(), FastError> {
+        let value = cursor.read_u64()?;
+        if value > self.0 {
+            return Err(FastError::Invalid(ERR_INT_RANGE));
+        }
+        Ok(())
+    }
+
+    fn append_null(&mut self) {}
+
+    fn finish(&mut self) -> ArrayRef {
+        unreachable!("unprojected column is never materialized")
+    }
+
+    fn reset(&mut self, _cap: usize) {}
+}
+
+#[cfg(feature = "kafka")]
+struct SkipFloat32Col;
+
+#[cfg(feature = "kafka")]
+impl FastCol for SkipFloat32Col {
+    fn parse_value(
+        &mut self,
+        cursor: &mut JsonCursor<'_>,
+        _scratch: &mut String,
+    ) -> Result<(), FastError> {
+        let _ = cursor.read_f32()?;
+        Ok(())
+    }
+
+    fn append_null(&mut self) {}
+
+    fn finish(&mut self) -> ArrayRef {
+        unreachable!("unprojected column is never materialized")
+    }
+
+    fn reset(&mut self, _cap: usize) {}
+}
+
+#[cfg(feature = "kafka")]
+struct SkipFloat64Col;
+
+#[cfg(feature = "kafka")]
+impl FastCol for SkipFloat64Col {
+    fn parse_value(
+        &mut self,
+        cursor: &mut JsonCursor<'_>,
+        _scratch: &mut String,
+    ) -> Result<(), FastError> {
+        let _ = cursor.read_f64()?;
+        Ok(())
+    }
+
+    fn append_null(&mut self) {}
+
+    fn finish(&mut self) -> ArrayRef {
+        unreachable!("unprojected column is never materialized")
+    }
+
+    fn reset(&mut self, _cap: usize) {}
+}
+
+#[cfg(feature = "kafka")]
+struct SkipBoolCol;
+
+#[cfg(feature = "kafka")]
+impl FastCol for SkipBoolCol {
+    fn parse_value(
+        &mut self,
+        cursor: &mut JsonCursor<'_>,
+        _scratch: &mut String,
+    ) -> Result<(), FastError> {
+        let _ = cursor.read_bool()?;
+        Ok(())
+    }
+
+    fn append_null(&mut self) {}
+
+    fn finish(&mut self) -> ArrayRef {
+        unreachable!("unprojected column is never materialized")
+    }
+
+    fn reset(&mut self, _cap: usize) {}
+}
+
+#[cfg(feature = "kafka")]
+struct SkipStrCol;
+
+#[cfg(feature = "kafka")]
+impl FastCol for SkipStrCol {
+    fn parse_value(
+        &mut self,
+        cursor: &mut JsonCursor<'_>,
+        scratch: &mut String,
+    ) -> Result<(), FastError> {
+        cursor.skip_string(scratch)
+    }
+
+    fn append_null(&mut self) {}
+
+    fn finish(&mut self) -> ArrayRef {
+        unreachable!("unprojected column is never materialized")
+    }
+
+    fn reset(&mut self, _cap: usize) {}
+}
+
+#[cfg(feature = "kafka")]
+type SkipCtor = fn() -> Box<dyn FastCol>;
+
+#[cfg(feature = "kafka")]
+fn signed_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
+    match dt {
+        DataType::Int8 => Some(|| Box::new(SkipSignedCol(i64::from(i8::MIN), i64::from(i8::MAX)))),
+        DataType::Int16 => {
+            Some(|| Box::new(SkipSignedCol(i64::from(i16::MIN), i64::from(i16::MAX))))
+        }
+        DataType::Int32 => {
+            Some(|| Box::new(SkipSignedCol(i64::from(i32::MIN), i64::from(i32::MAX))))
+        }
+        DataType::Int64 => Some(|| Box::new(SkipSignedCol(i64::MIN, i64::MAX))),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "kafka")]
+fn unsigned_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
+    match dt {
+        DataType::UInt8 => Some(|| Box::new(SkipUnsignedCol(u64::from(u8::MAX)))),
+        DataType::UInt16 => Some(|| Box::new(SkipUnsignedCol(u64::from(u16::MAX)))),
+        DataType::UInt32 => Some(|| Box::new(SkipUnsignedCol(u64::from(u32::MAX)))),
+        DataType::UInt64 => Some(|| Box::new(SkipUnsignedCol(u64::MAX))),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "kafka")]
+fn scalar_skip_ctor(dt: &DataType) -> Option<SkipCtor> {
+    match dt {
+        DataType::Float32 => Some(|| Box::new(SkipFloat32Col)),
+        DataType::Float64 => Some(|| Box::new(SkipFloat64Col)),
+        DataType::Boolean => Some(|| Box::new(SkipBoolCol)),
+        DataType::Utf8 | DataType::LargeUtf8 => Some(|| Box::new(SkipStrCol)),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "kafka")]
+fn skip_ctor(dt: &DataType) -> Option<SkipCtor> {
+    signed_skip_ctor(dt)
+        .or_else(|| unsigned_skip_ctor(dt))
+        .or_else(|| scalar_skip_ctor(dt))
+}
+
 struct FastField {
     name: Box<[u8]>,
     ctor: ColCtor,
+    #[cfg(feature = "kafka")]
+    skip_ctor: SkipCtor,
     nullable: bool,
 }
 
@@ -312,6 +560,8 @@ fn compile_field(field: &Field) -> Option<FastField> {
     Some(FastField {
         name: name.to_vec().into_boxed_slice(),
         ctor: col_ctor(field.data_type())?,
+        #[cfg(feature = "kafka")]
+        skip_ctor: skip_ctor(field.data_type())?,
         nullable: field.is_nullable(),
     })
 }
@@ -366,6 +616,8 @@ impl FastSchema {
 
 pub(crate) struct FastGroupDecoder {
     schema: FastSchema,
+    output_schema: SchemaRef,
+    projection: Option<Box<[usize]>>,
     builders: Vec<Box<dyn FastCol>>,
     scratch: String,
     rows: usize,
@@ -379,13 +631,54 @@ impl FastGroupDecoder {
         let cap = capacity.clamp(1, 16_384);
         let builders = fast_schema.fields.iter().map(|f| (f.ctor)(cap)).collect();
         Some(Self {
+            output_schema: Arc::clone(&fast_schema.schema),
             schema: fast_schema,
+            projection: None,
             builders,
             scratch: String::new(),
             rows: 0,
             capacity: cap,
             needs_reset: false,
         })
+    }
+
+    #[cfg(feature = "kafka")]
+    pub(super) fn new_projected(
+        schema: &SchemaRef,
+        projection: &[usize],
+        capacity: usize,
+    ) -> Option<Self> {
+        let fast_schema = FastSchema::compile(schema)?;
+        let projected_mask = validate_projection(projection, fast_schema.fields.len())?;
+        let output_schema = Arc::new(schema.project(projection).ok()?);
+        let cap = capacity.clamp(1, 16_384);
+        let builders = fast_schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                if (projected_mask & (1_u64 << idx)) != 0 {
+                    (f.ctor)(cap)
+                } else {
+                    (f.skip_ctor)()
+                }
+            })
+            .collect();
+        Some(Self {
+            output_schema,
+            schema: fast_schema,
+            projection: Some(projection.to_vec().into_boxed_slice()),
+            builders,
+            scratch: String::new(),
+            rows: 0,
+            capacity: cap,
+            needs_reset: false,
+        })
+    }
+
+    #[cfg(feature = "kafka")]
+    pub(super) fn rows(&self) -> usize {
+        self.rows
     }
 
     pub(super) fn push_payload(
@@ -421,10 +714,16 @@ impl FastGroupDecoder {
         if self.rows == 0 {
             return None;
         }
-        let cols: Vec<ArrayRef> = self.builders.iter_mut().map(|b| b.finish()).collect();
+        let cols: Vec<ArrayRef> = match &self.projection {
+            Some(indices) => indices
+                .iter()
+                .map(|&idx| self.builders[idx].finish())
+                .collect(),
+            None => self.builders.iter_mut().map(|b| b.finish()).collect(),
+        };
         self.rows = 0;
         self.needs_reset = true;
-        RecordBatch::try_new(Arc::clone(&self.schema.schema), cols).ok()
+        RecordBatch::try_new(Arc::clone(&self.output_schema), cols).ok()
     }
 
     fn parse_object(&mut self, cursor: &mut JsonCursor<'_>) -> Result<(), FastError> {
@@ -498,6 +797,25 @@ impl FastGroupDecoder {
         }
         self.builders[col].parse_value(cursor, &mut self.scratch)
     }
+}
+
+#[cfg(feature = "kafka")]
+fn validate_projection(projection: &[usize], num_fields: usize) -> Option<u64> {
+    if projection.is_empty() {
+        return None;
+    }
+    let mut mask = 0_u64;
+    for &idx in projection {
+        if idx >= num_fields {
+            return None;
+        }
+        let bit = 1_u64 << idx;
+        if (mask & bit) != 0 {
+            return None;
+        }
+        mask |= bit;
+    }
+    Some(mask)
 }
 
 fn estimated_rows(payload: &[u8], max_rows: usize) -> usize {
@@ -599,23 +917,15 @@ impl<'a> JsonCursor<'a> {
     fn read_key(&mut self) -> Result<&'a [u8], FastError> {
         self.expect_byte(b'"')?;
         let start = self.pos;
-        let bytes = self.bytes;
-        while self.pos < bytes.len() {
-            let b = bytes[self.pos];
-            if b == b'"' {
-                let slice = &bytes[start..self.pos];
-                self.pos += 1;
-                return Ok(slice);
+        let stop = find_str_special(self.bytes, start).ok_or(FastError::Invalid(ERR_JSON))?;
+        match self.bytes[stop] {
+            b'"' => {
+                self.pos = stop + 1;
+                Ok(&self.bytes[start..stop])
             }
-            if b == b'\\' {
-                return Err(FastError::Fallback);
-            }
-            if b < 0x20 {
-                return Err(FastError::Invalid(ERR_JSON));
-            }
-            self.pos += 1;
+            b'\\' => Err(FastError::Fallback),
+            _ => Err(FastError::Invalid(ERR_JSON)),
         }
-        Err(FastError::Invalid(ERR_JSON))
     }
 
     fn read_string<'s>(&mut self, scratch: &'s mut String) -> Result<&'s str, FastError>
@@ -624,39 +934,50 @@ impl<'a> JsonCursor<'a> {
     {
         self.expect_byte(b'"')?;
         let start = self.pos;
-        let bytes = self.bytes;
-        while self.pos < bytes.len() {
-            let b = bytes[self.pos];
-            if b == b'"' {
-                let slice = &bytes[start..self.pos];
-                self.pos += 1;
-                return std::str::from_utf8(slice).map_err(|_| FastError::Invalid(ERR_JSON));
+        let stop = find_str_special(self.bytes, start).ok_or(FastError::Invalid(ERR_JSON))?;
+        self.pos = stop;
+        match self.bytes[stop] {
+            b'"' => {
+                self.pos = stop + 1;
+                std::str::from_utf8(&self.bytes[start..stop])
+                    .map_err(|_| FastError::Invalid(ERR_JSON))
             }
-            if b == b'\\' {
-                return self.read_escaped_string(start, scratch);
-            }
-            if b < 0x20 {
-                return Err(FastError::Invalid(ERR_JSON));
-            }
-            self.pos += 1;
+            b'\\' => self.read_escaped_string(start, scratch),
+            _ => Err(FastError::Invalid(ERR_JSON)),
         }
-        Err(FastError::Invalid(ERR_JSON))
+    }
+
+    #[cfg(feature = "kafka")]
+    fn skip_string(&mut self, scratch: &mut String) -> Result<(), FastError> {
+        self.expect_byte(b'"')?;
+        let start = self.pos;
+        let (stop, all_ascii) =
+            find_str_special_ascii(self.bytes, start).ok_or(FastError::Invalid(ERR_JSON))?;
+        self.pos = stop;
+        match self.bytes[stop] {
+            b'"' => {
+                self.pos = stop + 1;
+                if !all_ascii {
+                    let _ = std::str::from_utf8(&self.bytes[start..stop])
+                        .map_err(|_| FastError::Invalid(ERR_JSON))?;
+                }
+                Ok(())
+            }
+            b'\\' => self.read_escaped_string(start, scratch).map(drop),
+            _ => Err(FastError::Invalid(ERR_JSON)),
+        }
     }
 
     fn scan_plain_str_chunk(&mut self, scratch: &mut String) -> Result<u8, FastError> {
         let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' || b == b'\\' {
-                push_utf8_segment(&self.bytes[start..self.pos], scratch)?;
-                self.pos += 1;
-                return Ok(b);
-            }
-            if b < 0x20 {
-                return Err(FastError::Invalid(ERR_JSON));
-            }
-            self.pos += 1;
+        let stop = find_str_special(self.bytes, start).ok_or(FastError::Invalid(ERR_JSON))?;
+        let b = self.bytes[stop];
+        if b < 0x20 {
+            return Err(FastError::Invalid(ERR_JSON));
         }
-        Err(FastError::Invalid(ERR_JSON))
+        push_utf8_segment(&self.bytes[start..stop], scratch)?;
+        self.pos = stop + 1;
+        Ok(b)
     }
 
     fn read_escaped_string<'s>(
@@ -1025,5 +1346,65 @@ mod tests {
         // Second batch exercises needs_reset path across all FastCol impls.
         assert_eq!(dec.push_payload(br#"{"i64":8}"#, 4).unwrap(), 1);
         assert_eq!(dec.flush().unwrap().num_rows(), 1);
+    }
+
+    #[test]
+    fn swar_special_scanner_matches_scalar_for_all_256_bytes_and_8_lanes() {
+        for lane in 0..8 {
+            for byte in 0_u8..=255 {
+                let mut buf = [b'a'; 16];
+                buf[0] = 0xC3;
+                buf[1] = 0xA9;
+                buf[8 + lane] = byte;
+                let expected_special = byte == b'"' || byte == b'\\' || byte < 0x20;
+                let res = find_str_special_ascii(&buf, 0);
+                if expected_special {
+                    assert_eq!(res, Some((8 + lane, false)), "lane={lane} byte={byte:#x}");
+                } else {
+                    assert_eq!(res, None, "lane={lane} byte={byte:#x}");
+                }
+            }
+        }
+        assert_eq!(
+            find_str_special_ascii(b"hello world\"", 0),
+            Some((11, true))
+        );
+        assert_eq!(
+            find_str_special_ascii("héllo\"".as_bytes(), 0),
+            Some((6, false))
+        );
+    }
+
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn projected_decoder_skips_unused_columns_while_validating_strictly() {
+        let schema = all_types_schema();
+        // Project only [s, i64] (reordered!) while skipping all other 7 columns.
+        let mut dec = FastGroupDecoder::new_projected(&schema, &[7, 2], 4).unwrap();
+        let row = br#"{"i8":-5,"u8":10,"i64":42,"u64":99,"f32":1.5,"f64":2.5,"b":true,"s":"hi","ls":"ignored-long-ascii-payload-0123456789"}"#;
+        assert_eq!(dec.push_payload(row, 4).unwrap(), 1);
+        assert_eq!(dec.rows(), 1);
+        let batch = dec.flush().unwrap();
+        assert_eq!(batch.num_columns(), 2);
+        assert_eq!(batch.schema().field(0).name(), "s");
+        assert_eq!(batch.schema().field(1).name(), "i64");
+
+        // Unprojected columns STILL fail closed on range/syntax/UTF-8 violations.
+        for bad in [
+            br#"{"i64":1,"i8":999}"#.as_slice(),
+            br#"{"i64":1,"u8":300}"#,
+            br#"{"i64":1,"f32":1e40}"#,
+            br#"{"i64":1,"f64":1e309}"#,
+            br#"{"i64":1,"b":123}"#,
+            b"{\"i64\":1,\"ls\":\"\xff\"}",
+            br#"{"i64":1,"ls":"ok\qbad"}"#,
+        ] {
+            let mut d = FastGroupDecoder::new_projected(&schema, &[2], 4).unwrap();
+            assert!(d.push_payload(bad, 4).is_err(), "{bad:?}");
+        }
+        // Invalid/duplicate projections cleanly return None.
+        assert!(FastGroupDecoder::new_projected(&schema, &[], 4).is_none());
+        assert!(FastGroupDecoder::new_projected(&schema, &[2, 2], 4).is_none());
+        assert!(FastGroupDecoder::new_projected(&schema, &[99], 4).is_none());
     }
 }
