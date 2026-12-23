@@ -901,7 +901,11 @@ jobs:
       - changes
       - lint-and-test
       - rust-coverage
-    if: always() && needs.changes.outputs.docs_only != 'true'
+    # Closing a partial build makes a single language the next coverage baseline.
+    if: >-
+      always() && needs.changes.outputs.docs_only != 'true' &&
+      needs.lint-and-test.result == 'success' &&
+      needs.rust-coverage.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
