@@ -279,10 +279,46 @@ fn nullable_union(branches: &[Value]) -> DecodeResult<(&str, Option<i64>)> {
     }
 }
 
+enum OwnedDefault {
+    Null,
+    Bool(bool),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    String(Box<str>),
+}
+
+impl OwnedDefault {
+    fn from_datum(datum: Datum<'_>) -> Self {
+        match datum {
+            Datum::Null => Self::Null,
+            Datum::Bool(v) => Self::Bool(v),
+            Datum::Int(v) => Self::Int(v),
+            Datum::Long(v) => Self::Long(v),
+            Datum::Float(v) => Self::Float(v),
+            Datum::Double(v) => Self::Double(v),
+            Datum::String(v) => Self::String(v.into()),
+        }
+    }
+
+    fn as_datum(&self) -> Datum<'_> {
+        match self {
+            Self::Null => Datum::Null,
+            Self::Bool(v) => Datum::Bool(*v),
+            Self::Int(v) => Datum::Int(*v),
+            Self::Long(v) => Datum::Long(*v),
+            Self::Float(v) => Datum::Float(*v),
+            Self::Double(v) => Datum::Double(*v),
+            Self::String(v) => Datum::String(v.as_ref()),
+        }
+    }
+}
+
 struct ReaderField {
     primitive: Primitive,
     nullable: bool,
-    default: Option<Value>,
+    default: Option<OwnedDefault>,
 }
 
 pub(super) struct Reader {
@@ -300,7 +336,7 @@ impl Reader {
         let fields = schema
             .fields()
             .iter()
-            .map(|field| reader_field(field, defaults.remove(field.name())))
+            .map(|field| reader_field(field, defaults.remove(field.name()).as_ref()))
             .collect::<DecodeResult<Vec<_>>>()?;
         if !defaults.is_empty() {
             return Err("Avro reader defaults must name projected Arrow fields");
@@ -354,26 +390,36 @@ impl Reader {
     pub(super) fn decode(
         &self,
         writer: &Writer,
-        mut wire: &[u8],
+        wire: &[u8],
         limit: usize,
     ) -> DecodeResult<RecordBatch> {
-        let values = writer.project(&mut wire, self.fields.len())?;
-        let values = self.apply_defaults(values)?;
-        if values
-            .iter()
-            .map(|value| value.string_bytes())
-            .sum::<usize>()
-            > limit
-        {
-            return Err("projected Avro strings exceed the batch byte limit");
+        let len = self.fields.len();
+        if len <= 16 {
+            let mut slots = [None; 16];
+            return self.decode_with_slots(writer, wire, limit, &mut slots[..len]);
         }
-        let arrays = self
-            .schema
-            .fields()
-            .iter()
-            .zip(values)
-            .map(|(field, value)| array(field.data_type(), value))
-            .collect::<Vec<_>>();
+        let mut slots = [None; MAX_FIELDS];
+        self.decode_with_slots(writer, wire, limit, &mut slots[..len])
+    }
+
+    fn decode_with_slots<'a>(
+        &self,
+        writer: &Writer,
+        mut wire: &'a [u8],
+        limit: usize,
+        slots: &mut [Option<Datum<'a>>],
+    ) -> DecodeResult<RecordBatch> {
+        writer.project_into(&mut wire, slots)?;
+        let mut string_bytes = 0_usize;
+        let mut arrays = Vec::with_capacity(self.fields.len());
+        for (idx, field) in self.fields.iter().enumerate() {
+            let value = resolve_slot(field, slots[idx])?;
+            string_bytes = string_bytes.saturating_add(value.string_bytes());
+            if string_bytes > limit {
+                return Err("projected Avro strings exceed the batch byte limit");
+            }
+            arrays.push(array(self.schema.field(idx).data_type(), value));
+        }
         let record = RecordBatch::try_new(Arc::clone(&self.schema), arrays)
             .map_err(|_| "invalid Arrow record from Avro")?;
         if record.get_array_memory_size() > limit {
@@ -381,28 +427,17 @@ impl Reader {
         }
         Ok(record)
     }
+}
 
-    fn apply_defaults<'a>(
-        &'a self,
-        values: Vec<Option<Datum<'a>>>,
-    ) -> DecodeResult<Vec<Datum<'a>>> {
-        self.fields
-            .iter()
-            .zip(values)
-            .map(|(field, value)| {
-                value.map_or_else(
-                    || {
-                        let default = field
-                            .default
-                            .as_ref()
-                            .ok_or("missing Avro reader default")?;
-                        default_datum(default, field.primitive, field.nullable)
-                    },
-                    Ok,
-                )
-            })
-            .collect()
+fn resolve_slot<'a>(field: &'a ReaderField, slot: Option<Datum<'a>>) -> DecodeResult<Datum<'a>> {
+    if let Some(value) = slot {
+        return Ok(value);
     }
+    field
+        .default
+        .as_ref()
+        .map(OwnedDefault::as_datum)
+        .ok_or("missing Avro reader default")
 }
 
 fn validate_unique_names<'a>(names: impl Iterator<Item = &'a str>) -> DecodeResult<()> {
@@ -417,24 +452,30 @@ fn validate_unique_names<'a>(names: impl Iterator<Item = &'a str>) -> DecodeResu
 
 fn reader_field(
     field: &arrow::datatypes::Field,
-    default: Option<Value>,
+    default: Option<&Value>,
 ) -> DecodeResult<ReaderField> {
     let primitive = Primitive::arrow(field.data_type())?;
-    validate_default(default.as_ref(), primitive, field.is_nullable())?;
+    let owned_default = parse_owned_default(default, primitive, field.is_nullable())?;
     Ok(ReaderField {
         primitive,
         nullable: field.is_nullable(),
-        default,
+        default: owned_default,
     })
 }
 
-fn validate_default(default: Option<&Value>, ty: Primitive, nullable: bool) -> DecodeResult<()> {
-    if let Some(default) = default
-        && default_datum(default, ty, nullable)?.string_bytes() > MAX_DEFAULT_BYTES / MAX_FIELDS
-    {
+fn parse_owned_default(
+    default: Option<&Value>,
+    ty: Primitive,
+    nullable: bool,
+) -> DecodeResult<Option<OwnedDefault>> {
+    let Some(default) = default else {
+        return Ok(None);
+    };
+    let datum = default_datum(default, ty, nullable)?;
+    if datum.string_bytes() > MAX_DEFAULT_BYTES / MAX_FIELDS {
         return Err("each Avro reader string default must be at most 1024 bytes");
     }
-    Ok(())
+    Ok(Some(OwnedDefault::from_datum(datum)))
 }
 
 fn validate_writer(schema: &WriterSchema, record_name: &str) -> DecodeResult<()> {
@@ -456,12 +497,11 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    fn project<'a>(
+    fn project_into<'a>(
         &self,
         wire: &mut &'a [u8],
-        columns: usize,
-    ) -> DecodeResult<Vec<Option<Datum<'a>>>> {
-        let mut values = vec![None; columns];
+        values: &mut [Option<Datum<'a>>],
+    ) -> DecodeResult<()> {
         for (kind, index) in &self.fields {
             let value = kind.read(wire)?;
             if let Some(index) = index {
@@ -471,7 +511,7 @@ impl Writer {
         if !wire.is_empty() {
             return Err("trailing bytes in Avro record");
         }
-        Ok(values)
+        Ok(())
     }
 }
 

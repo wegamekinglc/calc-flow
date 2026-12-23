@@ -36,6 +36,7 @@ file = [
     "serde_json/raw_value",
 ]
 kafka = [
+    "arrow/ipc",
     "dep:datafusion",
     "dep:hex",
     "dep:prost",

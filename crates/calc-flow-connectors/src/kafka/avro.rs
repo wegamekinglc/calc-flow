@@ -255,9 +255,16 @@ impl Registry {
         })
     }
 
+    fn cached_writer(&self, id: u32) -> Option<Arc<Writer>> {
+        self.cache
+            .iter()
+            .find(|(current, _)| *current == id)
+            .map(|(_, writer)| Arc::clone(writer))
+    }
+
     async fn writer(&mut self, id: u32, settings: &Settings) -> DecodeResult<Arc<Writer>> {
-        if let Some((_, writer)) = self.cache.iter().find(|(current, _)| *current == id) {
-            return Ok(Arc::clone(writer));
+        if let Some(writer) = self.cached_writer(id) {
+            return Ok(writer);
         }
         // A dropped source poll leaves the same GET available to the next
         // poll. An explicit close or reopen drops it with the buffered record.
@@ -330,20 +337,15 @@ struct PendingRecord {
     body: Vec<u8>,
 }
 
-impl PendingRecord {
-    fn copy(message: &BorrowedMessage<'_>, limit: usize) -> DecodeResult<Self> {
-        let payload = message.payload().ok_or("Avro tombstones are unsupported")?;
-        if payload.len() > limit {
-            return Err("Avro wire value exceeds the source byte limit");
-        }
-        let (schema_id, body) = parse_wire(payload)?;
-        Ok(Self {
-            partition: message.partition(),
-            offset: message.offset(),
-            schema_id,
-            body: body.to_vec(),
-        })
+fn parse_borrowed_message<'a>(
+    message: &'a BorrowedMessage<'_>,
+    limit: usize,
+) -> DecodeResult<(u32, &'a [u8])> {
+    let payload = message.payload().ok_or("Avro tombstones are unsupported")?;
+    if payload.len() > limit {
+        return Err("Avro wire value exceeds the source byte limit");
     }
+    parse_wire(payload)
 }
 
 fn parse_wire(bytes: &[u8]) -> DecodeResult<(u32, &[u8])> {
@@ -396,14 +398,42 @@ impl Source {
             .map_or(Ok(()), |error| Err(error.into()))
     }
 
-    pub(super) fn accept(&mut self, message: &BorrowedMessage<'_>, topic: &str) -> Result<()> {
-        match PendingRecord::copy(message, self.settings.limit) {
-            Ok(record) => {
-                self.pending = Some(record);
-                Ok(())
-            }
-            Err(detail) => Err(self.latch(topic, message.partition(), message.offset(), detail)),
+    /// Decodes directly from the borrowed Kafka message when its schema ID is
+    /// already cached, avoiding any `body.to_vec()` copy on the hot path.
+    /// Returns `Ok(None)` after buffering the payload when a Schema Registry
+    /// fetch is required.
+    pub(super) fn try_decode_borrowed(
+        &mut self,
+        message: &BorrowedMessage<'_>,
+        topic: &str,
+    ) -> Result<Option<(Batch, i32, i64)>> {
+        let partition = message.partition();
+        let offset = message.offset();
+        let (schema_id, body) = match parse_borrowed_message(message, self.settings.limit) {
+            Ok(parsed) => parsed,
+            Err(detail) => return Err(self.latch(topic, partition, offset, detail)),
+        };
+        if let Some(writer) = self.registry.cached_writer(schema_id) {
+            return match self.decode_with_writer(&writer, body) {
+                Ok(batch) => Ok(Some((batch, partition, offset))),
+                Err(detail) => Err(self.latch(topic, partition, offset, detail)),
+            };
         }
+        self.pending = Some(PendingRecord {
+            partition,
+            offset,
+            schema_id,
+            body: body.to_vec(),
+        });
+        Ok(None)
+    }
+
+    fn decode_with_writer(&self, writer: &Writer, body: &[u8]) -> DecodeResult<Batch> {
+        let batch = self
+            .settings
+            .reader
+            .decode(writer, body, self.settings.limit)?;
+        Batch::table(vec![batch], BatchMetadata::default()).map_err(|_| "invalid Avro table batch")
     }
 
     pub(super) async fn decode_pending(&mut self, topic: &str) -> Result<(Batch, i32, i64)> {
@@ -442,11 +472,7 @@ impl Source {
             .registry
             .writer(pending.schema_id, &self.settings)
             .await?;
-        let batch = self
-            .settings
-            .reader
-            .decode(&writer, &pending.body, self.settings.limit)?;
-        Batch::table(vec![batch], BatchMetadata::default()).map_err(|_| "invalid Avro table batch")
+        self.decode_with_writer(&writer, &pending.body)
     }
 }
 

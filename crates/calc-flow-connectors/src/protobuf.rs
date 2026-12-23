@@ -13,16 +13,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
-    UInt32Array, UInt64Array,
-};
-use arrow::record_batch::RecordBatch;
 use calc_flow::{ArrowFieldSpec, Batch, DecodeBounds, FormatDecoder, FormatIdentity, Result};
 use prost::Message as _;
-use prost_reflect::{DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor};
+use prost_reflect::{DescriptorPool, FieldDescriptor, Kind, MessageDescriptor};
 
 use crate::arrow_schema::{bounded_table_batch, codec_error, schema_from_spec};
+
+mod wire;
+
+use wire::CompiledProtoPlan;
+pub(crate) use wire::ProtoGroupDecoder;
 
 /// The protobuf codec identity.
 pub const IDENTITY: &str = "protobuf";
@@ -49,13 +49,7 @@ pub fn identity(version: &str) -> Result<FormatIdentity> {
 pub struct ProtobufCodec {
     identity: FormatIdentity,
     message: MessageDescriptor,
-    plan: std::sync::Mutex<Option<(Vec<ArrowFieldSpec>, Arc<SchemaPlan>)>>,
-}
-
-#[derive(Debug)]
-struct SchemaPlan {
-    schema: arrow::datatypes::SchemaRef,
-    fields: Vec<FieldDescriptor>,
+    plan: std::sync::Mutex<Option<(Vec<ArrowFieldSpec>, Arc<CompiledProtoPlan>)>>,
 }
 
 impl Clone for ProtobufCodec {
@@ -124,7 +118,7 @@ impl ProtobufCodec {
         })
     }
 
-    fn ensure_plan(&self, spec: &[ArrowFieldSpec]) -> Result<Arc<SchemaPlan>> {
+    fn ensure_plan(&self, spec: &[ArrowFieldSpec]) -> Result<Arc<CompiledProtoPlan>> {
         let mut cached = self
             .plan
             .lock()
@@ -139,7 +133,7 @@ impl ProtobufCodec {
         Ok(plan)
     }
 
-    fn build_plan(&self, spec: &[ArrowFieldSpec]) -> Result<SchemaPlan> {
+    fn build_plan(&self, spec: &[ArrowFieldSpec]) -> Result<CompiledProtoPlan> {
         if spec.is_empty() {
             return Err(codec_error(
                 &self.identity,
@@ -147,14 +141,32 @@ impl ProtobufCodec {
                 "protobuf payloads require an explicit schema",
             ));
         }
-        let fields = spec
+        let descriptors = spec
             .iter()
-            .map(|field| self.plan_field(field))
+            .map(|field| Ok((self.plan_field(field)?, field.nullable)))
             .collect::<Result<Vec<_>>>()?;
-        Ok(SchemaPlan {
-            schema: schema_from_spec(spec)?,
-            fields,
+        let schema = schema_from_spec(spec)?;
+        CompiledProtoPlan::compile(schema, &descriptors).ok_or_else(|| {
+            codec_error(
+                &self.identity,
+                "decode",
+                "protobuf descriptor could not be compiled for flat Arrow decoding",
+            )
         })
+    }
+
+    /// Creates a reusable multi-message columnar decoder for `spec`.
+    pub(crate) fn group_decoder(
+        &self,
+        spec: &[ArrowFieldSpec],
+        capacity: usize,
+    ) -> Result<ProtoGroupDecoder> {
+        let plan = self.ensure_plan(spec)?;
+        Ok(ProtoGroupDecoder::new(
+            self.identity.clone(),
+            plan,
+            capacity,
+        ))
     }
 
     fn plan_field(&self, spec: &ArrowFieldSpec) -> Result<FieldDescriptor> {
@@ -202,26 +214,6 @@ impl ProtobufCodec {
         }
         Ok(field)
     }
-
-    fn decode_column(
-        &self,
-        message: &DynamicMessage,
-        field: &FieldDescriptor,
-        spec: &ArrowFieldSpec,
-    ) -> Result<ArrayRef> {
-        if field.supports_presence() && !message.has_field(field) {
-            if spec.nullable {
-                return Ok(null_column(&spec.data_type));
-            }
-            return Err(codec_error(
-                &self.identity,
-                "decode",
-                &format!("message omitted the non-nullable field {:?}", spec.name),
-            ));
-        }
-        let value = message.get_field(field);
-        scalar_column(&self.identity, field, &value)
-    }
 }
 
 impl FormatDecoder for ProtobufCodec {
@@ -236,16 +228,7 @@ impl FormatDecoder for ProtobufCodec {
         schema: &[ArrowFieldSpec],
     ) -> Result<Batch> {
         let plan = self.ensure_plan(schema)?;
-        let message = DynamicMessage::decode(self.message.clone(), bytes)
-            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
-        let columns = plan
-            .fields
-            .iter()
-            .zip(schema)
-            .map(|(field, spec)| self.decode_column(&message, field, spec))
-            .collect::<Result<Vec<_>>>()?;
-        let batch = RecordBatch::try_new(plan.schema.clone(), columns)
-            .map_err(|error| codec_error(&self.identity, "decode", &error.to_string()))?;
+        let batch = plan.decode_single(&self.identity, bytes)?;
         bounded_table_batch(&self.identity, vec![batch], bounds, IDENTITY, 0)
     }
 }
@@ -262,102 +245,6 @@ fn expected_data_type(kind: &Kind) -> Option<&'static str> {
         Kind::Bool => "bool",
         Kind::String | Kind::Enum(_) => "string",
         Kind::Bytes | Kind::Message(_) => return None,
-    })
-}
-
-fn null_column(data_type: &str) -> ArrayRef {
-    match data_type {
-        "bool" => Arc::new(BooleanArray::from(vec![None::<bool>])),
-        "float32" => Arc::new(Float32Array::from(vec![None::<f32>])),
-        "float64" => Arc::new(Float64Array::from(vec![None::<f64>])),
-        "int32" => Arc::new(Int32Array::from(vec![None::<i32>])),
-        "int64" => Arc::new(Int64Array::from(vec![None::<i64>])),
-        "uint32" => Arc::new(UInt32Array::from(vec![None::<u32>])),
-        "uint64" => Arc::new(UInt64Array::from(vec![None::<u64>])),
-        _ => Arc::new(StringArray::from(vec![None::<&str>])),
-    }
-}
-
-fn mismatched_value(identity: &FormatIdentity, name: &str) -> calc_flow::CalcFlowError {
-    codec_error(
-        identity,
-        "decode",
-        &format!("the wire value for field {name:?} disagrees with its descriptor"),
-    )
-}
-
-// Every arm mirrors `expected_data_type`; the two functions must agree.
-// #lizard forgives
-fn scalar_column(
-    identity: &FormatIdentity,
-    field: &FieldDescriptor,
-    value: &prost_reflect::Value,
-) -> Result<ArrayRef> {
-    let name = field.name();
-    Ok(match field.kind() {
-        Kind::Double => Arc::new(Float64Array::from(vec![
-            value
-                .as_f64()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::Float => Arc::new(Float32Array::from(vec![
-            value
-                .as_f32()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => Arc::new(Int32Array::from(vec![
-            value
-                .as_i32()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => Arc::new(Int64Array::from(vec![
-            value
-                .as_i64()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::Uint32 | Kind::Fixed32 => Arc::new(UInt32Array::from(vec![
-            value
-                .as_u32()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::Uint64 | Kind::Fixed64 => Arc::new(UInt64Array::from(vec![
-            value
-                .as_u64()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::Bool => Arc::new(BooleanArray::from(vec![
-            value
-                .as_bool()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::String => Arc::new(StringArray::from(vec![
-            value
-                .as_str()
-                .ok_or_else(|| mismatched_value(identity, name))?,
-        ])),
-        Kind::Enum(descriptor) => {
-            let number = value
-                .as_enum_number()
-                .ok_or_else(|| mismatched_value(identity, name))?;
-            let entry = descriptor.get_value(number).ok_or_else(|| {
-                codec_error(
-                    identity,
-                    "decode",
-                    &format!("field {name:?} carries the unknown enum value {number}"),
-                )
-            })?;
-            Arc::new(StringArray::from(vec![entry.name()]))
-        }
-        Kind::Bytes | Kind::Message(_) => {
-            return Err(codec_error(
-                identity,
-                "decode",
-                &format!(
-                    "field {name:?} of kind {:?} has no flat Arrow representation",
-                    field.kind()
-                ),
-            ));
-        }
     })
 }
 
@@ -488,6 +375,7 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use arrow::array::{Array, Int64Array, StringArray};
+    use arrow::record_batch::RecordBatch;
 
     use super::*;
 
@@ -697,6 +585,56 @@ mod tests {
         )
         .expect_err("an unknown message name fails");
         assert!(unknown.to_string().contains("events.Missing"), "{unknown}");
+    }
+
+    #[test]
+    fn group_decoder_batches_resets_skips_unknown_fields_and_rejects_bad_wire() {
+        let schema = full_schema();
+        let mut group = codec().group_decoder(&schema, 4).unwrap();
+        let m1 = fixtures::order_payload(&[
+            ("id", prost_reflect::Value::I64(10)),
+            ("label", prost_reflect::Value::String("a".into())),
+            ("price", prost_reflect::Value::F64(1.5)),
+            ("active", prost_reflect::Value::Bool(true)),
+            ("big", prost_reflect::Value::U64(99)),
+            ("ratio", prost_reflect::Value::F32(2.25)),
+            ("delta", prost_reflect::Value::I32(-7)),
+            ("status", prost_reflect::Value::EnumNumber(1)),
+            ("note", prost_reflect::Value::String("n1".into())),
+            ("blob", prost_reflect::Value::Bytes(vec![1, 2, 3].into())),
+        ]);
+        let m2 = fixtures::order_payload(&[("id", prost_reflect::Value::I64(20))]);
+        group.push_payload(&m1).unwrap();
+        group.push_payload(&m2).unwrap();
+        let batch = group.flush().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert!(group.flush().is_none());
+        let id = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(id.values(), &[10, 20]);
+        assert!(!string_column(&batch, 8).is_null(0));
+        assert!(string_column(&batch, 8).is_null(1));
+
+        // Second batch exercises buffer reset across every ProtoCol builder.
+        group.push_payload(&m2).unwrap();
+        assert_eq!(group.flush().unwrap().num_rows(), 1);
+
+        // Wrong wire type for field 1 (length-delimited instead of varint) fails closed.
+        assert!(group.push_payload(b"\x0a\x02hi").is_err());
+        // Invalid UTF-8 in string field 2 fails closed.
+        assert!(group.push_payload(b"\x12\x02\xff\xfe").is_err());
+        // Unknown enum value fails closed in group mode too.
+        let bad_enum = fixtures::order_payload(&[("status", prost_reflect::Value::EnumNumber(99))]);
+        assert!(
+            group
+                .push_payload(&bad_enum)
+                .unwrap_err()
+                .to_string()
+                .contains("99")
+        );
     }
 }
 
