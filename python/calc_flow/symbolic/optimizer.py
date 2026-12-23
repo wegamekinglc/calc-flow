@@ -213,6 +213,9 @@ def extract_common(
         candidates = _maximal_candidates(forest, counts)
         if not candidates:
             break
+        if not iterations:
+            # Aliases and filters can still read columns absent from the output.
+            reserved = reserved.union(*(expression_refs(tree) for _, tree in forest))
         replacements: dict[str, str] = {}
         names: list[str] = []
         defs: list[tuple[tuple[str, ...], Node]] = []
