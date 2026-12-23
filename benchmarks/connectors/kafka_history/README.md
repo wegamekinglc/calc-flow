@@ -14,8 +14,11 @@ values. Each requested range starts at offset 1. Each case uses one warmup
 and ten measured samples with the same immutable fixture. The runner validates
 that both assigned partitions are empty before writing. It then validates the
 generated fixture by reading every partition through kcat with
-`read_committed`. Every warmup and sample must match the independently read,
-projected values. No CDC or streaming benchmark supplies an equivalent
+`read_committed`. Every warmup and sample must match the independently read
+values in order within each partition. Parallel scans can return partitions
+in any order. The runner groups rows by partition for comparison and
+`values_sha256`, while `rows.csv` and `csv_sha256` retain the original delivery
+order. No CDC or streaming benchmark supplies an equivalent
 historical-collection baseline, so this profile reports absolute latencies.
 
 Run from the repository root with Rust 1.95, Python, kcat and a freshly

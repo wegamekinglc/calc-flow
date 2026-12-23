@@ -142,6 +142,9 @@ def run_one(command: list[str], target: Path, expected: list[tuple[int, int]]) -
         actual = [
             (int(partition), int(index)) for partition, index in csv.reader(stream)
         ]
+    # Parallel scans can interleave partitions. A stable sort by partition alone
+    # preserves delivery order within each partition for comparison with kcat.
+    actual.sort(key=lambda row: row[0])
     if actual != expected:
         raise ValueError(
             "finite connector output differs from independently read Kafka values"

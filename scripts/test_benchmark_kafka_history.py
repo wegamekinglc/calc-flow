@@ -81,6 +81,48 @@ exit "$FIRST"
             run.prepare_fixture(["kcat"], 1)
         produce.assert_not_called()
 
+    def _verify_sample(self, rows: str, expected: list[tuple[int, int]]) -> dict:
+        def worker(_argv, target):
+            (target / "rows.csv").write_text(rows, encoding="utf-8")
+            (target / "usage.csv").write_text("0,0,16", encoding="utf-8")
+            return '{"collect_seconds":0.1}'
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(run, "run_worker", side_effect=worker),
+        ):
+            target = Path(directory) / "sample"
+            sample = run.run_one(["taskset", "-c", "0", "worker"], target, expected)
+            output = target / "rows.csv"
+            self.assertEqual(output.read_text(encoding="utf-8"), rows)
+            self.assertEqual(sample["csv_sha256"], run.sha256_file(output))
+            return sample
+
+    def test_parallel_partitions_keep_the_same_verified_values(self):
+        expected = [(0, 1), (0, 2), (1, 1), (1, 2)]
+        for rows in ("1,1\n1,2\n0,1\n0,2\n", "1,1\n0,1\n1,2\n0,2\n"):
+            with self.subTest(rows=rows):
+                sample = self._verify_sample(rows, expected)
+                self.assertEqual(sample["verified_rows"], 4)
+                self.assertEqual(
+                    sample["values_sha256"], run.fingerprint_json(expected)
+                )
+
+    def test_rejects_within_partition_reordering_and_incorrect_rows(self):
+        expected = [(0, 1), (0, 2), (1, 1)]
+        for fault, rows in (
+            ("reordered", "0,2\n1,1\n0,1\n"),
+            ("missing", "0,1\n1,1\n"),
+            ("duplicate", "0,1\n0,1\n0,2\n1,1\n"),
+            ("wrong partition", "0,1\n1,1\n1,2\n"),
+            ("wrong offset", "0,0\n0,2\n1,1\n"),
+        ):
+            with (
+                self.subTest(fault=fault),
+                self.assertRaisesRegex(ValueError, "finite connector output differs"),
+            ):
+                self._verify_sample(rows, expected)
+
     def test_worker_timeout_kills_the_entire_spawned_group(self):
         with (
             tempfile.TemporaryDirectory() as directory,
