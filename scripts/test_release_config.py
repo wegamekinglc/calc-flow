@@ -754,14 +754,21 @@ class ReleaseConfigTests(unittest.TestCase):
                 self.assertIn(f"flag-name: {flag}", workflow)
                 self.assertIn(report, workflow)
 
-        finish = workflow.split("  coveralls-finish:\n", 1)[1]
+        finish, gate = workflow.split("  coveralls-finish:\n", 1)[1].split(
+            "  linux-gate:\n", 1
+        )
         self.assertIn("- lint-and-test", finish)
         self.assertIn("- rust-coverage", finish)
-        self.assertIn(
-            "if: always() && needs.changes.outputs.docs_only != 'true'",
-            finish,
+        condition = finish.split("    if: ", 1)[1].split("    runs-on:", 1)[0]
+        self.assertEqual(
+            " ".join(condition.removeprefix(">-").split()),
+            "always() && needs.changes.outputs.docs_only != 'true' && "
+            "needs.lint-and-test.result == 'success' && "
+            "needs.rust-coverage.result == 'success'",
         )
         self.assertIn("parallel-finished: true", finish)
+        for result in ("LINT_RESULT", "RUST_COVERAGE_RESULT", "COVERALLS_RESULT"):
+            self.assertIn(f'"${result}"', gate)
 
     def test_coverage_comparison_uses_one_verified_base_without_relabeling(
         self,
