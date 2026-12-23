@@ -38,6 +38,7 @@ On this page:
 - [Bounded event-time Join](#bounded-event-time-join)
 - [Bounded backward ASOF Join](#bounded-backward-asof-join)
 - [Checkpoints and recovery](#checkpoints-and-recovery)
+  - [Upgrade Python sessions with shared expressions](#upgrade-python-sessions-with-shared-expressions)
   - [Inspect an offline checkpoint](#inspect-an-offline-checkpoint)
   - [Verify checkpoint objects](#verify-checkpoint-objects)
   - [Export a checkpoint backup](#export-a-checkpoint-backup)
@@ -1949,6 +1950,40 @@ can still contact the broker to finish a durable acknowledgement. Run the proof
 ```bash
 uv run --no-sync python examples/08_streaming_recovery.py
 ```
+
+### Upgrade Python sessions with shared expressions
+
+An unused input column named `__cf_cse_0` does not by itself require replay.
+During [row-local compilation](expressions.md#row-local-compilation), common
+subexpression elimination (CSE) assigns temporary names such as `__cf_cse_0`
+and skips names read by projections or filters. An older plan could use
+`__cf_cse_0` for both an input column and a temporary in cases like these.
+
+- A projection selected `__cf_cse_0` under an alias such as `orig`. The alias
+  could return the temporary value.
+- Only a filter read `__cf_cse_0`. Testing the temporary value could keep
+  the wrong rows.
+- Two output columns shared a product that used `__cf_cse_0` only as a factor.
+- In a nested calculation, two output columns shared a sum derived from that
+  product. A third used the product directly. The input schema also included
+  an unused `__cf_cse_2` column.
+
+In all four examples, recompiling changes the native stream plan fingerprint,
+even though the last two give the same results as before. `Program.fingerprint`
+identifies the Python declaration and stays the same. Session recovery checks
+the compiled plan fingerprint (`program.compile_stream().fingerprint` for a
+stream-mode Program). The v4 checkpoint format and restore checks are unchanged.
+
+Reopen the session from the original declaration with the same settings and
+`restore=True` in `RunOptions`.
+
+- If restore succeeds, keep the checkpoint directory and push only later
+  batches. No replay is needed.
+- If the plan fingerprint changed, restore raises
+  `ConfigError: checkpoint recovery fingerprint differs from the plan`.
+  Keep the old directory intact and start a session with a new
+  `checkpoint_directory` and `restore=False`. Replay the input batches and any
+  explicit watermarks in their original order, then call `checkpoint()`.
 
 ### Inspect an offline checkpoint
 

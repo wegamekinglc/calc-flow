@@ -592,7 +592,8 @@ boundary. Fresh durable construction rejects a lineage that already contains a
 manifest. `restore=True` requires storage and selects the highest complete
 session epoch after validating `job_kind="session"` and the plan recovery
 fingerprint. Restore opens no connectors and replays no earlier input or output;
-the caller resumes with later batches.
+the caller resumes with later batches. For input names such as `__cf_cse_0`,
+see [upgrading sessions with shared expressions](streaming-guide.md#upgrade-python-sessions-with-shared-expressions).
 
 `checkpoint()` requires managed storage and an open, non-failed session. It
 synchronously persists operator state plus the next input sequence and watermark
