@@ -271,7 +271,7 @@ def _lower_program(
             final_predicate,
             reserved,
         )
-        cse_order = [name for tier in fused.tiers for name, _ in tier]
+        cse_order = dict.fromkeys(name for tier in fused.tiers for name, _ in tier)
         needed: set[str] = set()
         for _, tree in fused.selects:
             needed |= expression_refs(tree)
@@ -282,10 +282,11 @@ def _lower_program(
             tier = fused.tiers[index]
             defined = {name for name, _ in tier}
             passthrough = needed - defined
+            # A temporary can reuse an unused input name. Emit it in CSE order only.
             items = [
                 _quote_identifier(field)
                 for field in input_field_names
-                if field in passthrough
+                if field in passthrough and field not in cse_order
             ]
             items += [
                 _quote_identifier(name) for name in cse_order if name in passthrough

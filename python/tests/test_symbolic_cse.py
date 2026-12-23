@@ -186,6 +186,29 @@ def test_unused_input_with_cse_name_preserves_plan_fingerprint() -> None:
     )
 
 
+def test_nested_cse_passes_through_reused_input_name_once() -> None:
+    data = pa.table({"__cf_cse_0": [2.0, 3.0], "__cf_cse_2": [101.0, 102.0]})
+
+    def build(source: TableExpr) -> TableExpr:
+        inner = source["__cf_cse_0"] * 2.0
+        outer = inner + 1.0
+        return source.select(a=outer * 4.0, b=outer * 3.0, c=inner + 5.0)
+
+    expected = {"a": [20.0, 28.0], "b": [15.0, 21.0], "c": [9.0, 11.0]}
+    assert compute(data, build).to_pydict() == expected
+
+    source = table_input("input", schema=data.schema)
+    program = Program("p", mode="stream", outputs={"signals": build(source)})
+    with program.session() as session:
+        assert session.push({"input": data})["signals"].to_pydict() == expected
+
+    _, second, _ = _nodes(lower_program_document(program, Runtime(), "stream"))
+    assert second["operator"]["select"] == [
+        '"__cf_cse_2"',
+        '("__cf_cse_2" + 1.0) AS "__cf_cse_1"',
+    ]
+
+
 def test_nested_sharing_materializes_deeply_first() -> None:
     quotes = _xy()
     inner = quotes["x"] * quotes["y"]
