@@ -45,8 +45,33 @@ const DELETE_ROWS_V2: u8 = 32;
 
 type DecodeResult<T> = Result<T, &'static str>;
 
+pub(super) struct TransactionDecoder {
+    zstd: compressed::ZstdDecompressor,
+}
+
+impl TransactionDecoder {
+    pub(super) fn new() -> calc_flow::Result<Self> {
+        Ok(Self {
+            zstd: compressed::ZstdDecompressor::new()
+                .map_err(|detail| super::fail("decode", detail))?,
+        })
+    }
+
+    pub(super) fn decode(
+        &mut self,
+        event_body: &[u8],
+        target: &Target<'_>,
+    ) -> calc_flow::Result<Vec<Change>> {
+        self.zstd
+            .decode(event_body, target.max_decoded_bytes)
+            .and_then(|decoded| collect(&decoded, target))
+            .map_err(|detail| super::fail("decode", detail))
+    }
+}
+
 /// Decode the body of one CRC-verified transaction payload event. Pending
 /// row changes are returned only after a terminal XID. The caller owns the cut.
+#[cfg(test)]
 pub(super) fn decode_transaction(
     event_body: &[u8],
     target: &Target<'_>,

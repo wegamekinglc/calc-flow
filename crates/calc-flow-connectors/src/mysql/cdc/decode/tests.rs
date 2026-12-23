@@ -186,3 +186,31 @@ fn known_content_size_does_not_bypass_the_decode_window_cap() {
         .to_string();
     assert!(error.contains("declared decode window"), "{error}");
 }
+
+#[test]
+fn reusable_transaction_decoder_handles_repeated_valid_and_invalid_frames() {
+    let mut decoder = TransactionDecoder::new().unwrap();
+    let target = target();
+    let valid = encode(REAL);
+    assert_eq!(decoder.decode(&valid, &target).unwrap().len(), 4);
+
+    let raw = zstd::bulk::compress(REAL, 3).unwrap();
+    let oversized = envelope(&raw, REAL.len() - 1);
+    assert!(
+        decoder
+            .decode(&oversized, &target)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds advertised length")
+    );
+    let mut corrupt = raw;
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xff;
+    assert!(
+        decoder
+            .decode(&envelope(&corrupt, REAL.len()), &target)
+            .is_err()
+    );
+    // Reusable DCtx cleanly decodes subsequent valid frames after errors.
+    assert_eq!(decoder.decode(&valid, &target).unwrap().len(), 4);
+}

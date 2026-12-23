@@ -33,6 +33,7 @@ file = [
     "dep:serde",
     "dep:sha2",
     "dep:tempfile",
+    "fixed-json",
     "serde_json/raw_value",
 ]
 kafka = [
@@ -68,7 +69,7 @@ http = [
     "reqwest/stream",
 ]
 jetstream = ["dep:async-nats", "dep:futures-util", "fixed-json"]
-fixed-json = ["serde_json/raw_value"]
+fixed-json = ["dep:serde", "serde_json/raw_value"]
 websocket = [
     "dep:futures-util",
     "dep:rustls",

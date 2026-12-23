@@ -17,6 +17,8 @@ use super::failure;
 
 const MAX_FOOTER_BYTES: usize = 8 * 1024 * 1024;
 const FOOTER_TAIL_BYTES: usize = 16 * 1024;
+const COALESCE_GAP_BYTES: u64 = 64 * 1024;
+const MAX_CONCURRENT_RANGES: usize = 8;
 
 #[derive(Clone)]
 pub(super) struct VersionedReader {
@@ -184,6 +186,115 @@ fn external(error: calc_flow::CalcFlowError) -> ParquetError {
     ParquetError::External(Box::new(error))
 }
 
+struct CoalescedFetch {
+    span: Range<u64>,
+    slices: Vec<(usize, Range<u64>)>,
+}
+
+fn validate_ranges_budget(
+    ranges: &[Range<u64>],
+    file_length: u64,
+    byte_limit: usize,
+) -> Result<()> {
+    let mut remaining = byte_limit;
+    for range in ranges {
+        let bytes = bounded_length(range, file_length, remaining)?;
+        remaining -= bytes;
+    }
+    Ok(())
+}
+
+fn plan_coalesced_fetches(ranges: &[Range<u64>], byte_limit: usize) -> Vec<CoalescedFetch> {
+    let mut indexed: Vec<(usize, Range<u64>)> = ranges.iter().cloned().enumerate().collect();
+    indexed.sort_unstable_by_key(|(_, range)| (range.start, range.end));
+    let mut fetches: Vec<CoalescedFetch> = Vec::with_capacity(indexed.len());
+    let mut total_bytes: u64 = 0;
+    let limit = byte_limit as u64;
+    for (orig_idx, range) in indexed {
+        if range.start == range.end {
+            fetches.push(CoalescedFetch {
+                span: range.clone(),
+                slices: vec![(orig_idx, range)],
+            });
+            continue;
+        }
+        if let Some(last) = fetches.last_mut()
+            && !last.span.is_empty()
+            && can_merge_range(&last.span, &range, total_bytes, limit)
+        {
+            let added = range.end.saturating_sub(last.span.end);
+            last.span.end = last.span.end.max(range.end);
+            total_bytes = total_bytes.saturating_add(added);
+            last.slices.push((orig_idx, range));
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(range.end - range.start);
+        fetches.push(CoalescedFetch {
+            span: range.clone(),
+            slices: vec![(orig_idx, range)],
+        });
+    }
+    fetches
+}
+
+fn can_merge_range(current: &Range<u64>, next: &Range<u64>, total_bytes: u64, limit: u64) -> bool {
+    if next.start > current.end.saturating_add(COALESCE_GAP_BYTES) {
+        return false;
+    }
+    let added = next.end.saturating_sub(current.end);
+    total_bytes.saturating_add(added) <= limit
+}
+
+impl VersionedReader {
+    async fn fetch_ranges(&self, ranges: Vec<Range<u64>>) -> ParquetResult<Vec<Bytes>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ranges.len() == 1 {
+            let single = ranges.into_iter().next().expect("single range");
+            return Ok(vec![self.fetch(single).await.map_err(external)?]);
+        }
+        validate_ranges_budget(&ranges, self.length, self.byte_limit).map_err(external)?;
+        let plan = plan_coalesced_fetches(&ranges, self.byte_limit);
+        let results = self.run_coalesced_fetches(plan).await;
+        reassemble_slices(ranges.len(), results)
+    }
+
+    async fn run_coalesced_fetches(
+        &self,
+        plan: Vec<CoalescedFetch>,
+    ) -> Vec<ParquetResult<(CoalescedFetch, Bytes)>> {
+        futures_util::stream::iter(plan)
+            .map(|item| {
+                let reader = self.clone();
+                async move {
+                    let bytes = reader.fetch(item.span.clone()).await.map_err(external)?;
+                    Ok((item, bytes))
+                }
+            })
+            .buffered(MAX_CONCURRENT_RANGES)
+            .collect()
+            .await
+    }
+}
+
+fn reassemble_slices(
+    count: usize,
+    results: Vec<ParquetResult<(CoalescedFetch, Bytes)>>,
+) -> ParquetResult<Vec<Bytes>> {
+    let mut output = vec![Bytes::new(); count];
+    for entry in results {
+        let (fetch_item, buf) = entry?;
+        let base = fetch_item.span.start;
+        for (orig_idx, sub) in fetch_item.slices {
+            let start = usize::try_from(sub.start - base).expect("range start");
+            let end = usize::try_from(sub.end - base).expect("range end");
+            output[orig_idx] = buf.slice(start..end);
+        }
+    }
+    Ok(output)
+}
+
 impl AsyncFileReader for VersionedReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         Box::pin(async move { self.fetch(range).await.map_err(external) })
@@ -193,16 +304,7 @@ impl AsyncFileReader for VersionedReader {
         &mut self,
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
-        Box::pin(async move {
-            let mut remaining = self.byte_limit;
-            let mut output = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                let bytes = bounded_length(&range, self.length, remaining).map_err(external)?;
-                remaining -= bytes;
-                output.push(self.get_bytes(range).await?);
-            }
-            Ok(output)
-        })
+        Box::pin(async move { self.fetch_ranges(ranges).await })
     }
 
     fn get_metadata<'a>(
