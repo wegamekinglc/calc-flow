@@ -232,6 +232,21 @@ impl FixedGroupDecoder {
         group_decoder(schema, max_rows).map(Self::Arrow)
     }
 
+    pub(crate) fn new_projected(
+        schema: &SchemaRef,
+        projection: &[usize],
+        max_rows: usize,
+    ) -> Option<Self> {
+        fast::FastGroupDecoder::new_projected(schema, projection, max_rows).map(Self::Fast)
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        match self {
+            Self::Fast(fast) => fast.rows(),
+            Self::Arrow(decoder) => decoder.len(),
+        }
+    }
+
     pub(crate) fn push_payload(
         &mut self,
         payload: &[u8],

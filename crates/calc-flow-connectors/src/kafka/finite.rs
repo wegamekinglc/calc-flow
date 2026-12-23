@@ -33,6 +33,7 @@ use tokio::task::JoinSet;
 
 use super::{KafkaSecurityConfig, fail, kafka_client_config, kafka_connector_descriptor};
 use crate::arrow_schema::schema_from_spec;
+use crate::fixed_json::FixedGroupDecoder;
 use crate::json_lines;
 use crate::options::{required_string, u64_option};
 
@@ -44,6 +45,8 @@ const DEFAULT_ROWS: usize = 8192;
 const DEFAULT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ROWS: usize = 1_000_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+const CHANNEL_CAPACITY: usize = 8;
+const MAX_HISTORY_GROUP_ROWS: usize = 4096;
 
 const OPTIONS: &[(&str, &str)] = &[
     ("bootstrap_servers", "string"),
@@ -179,10 +182,10 @@ fn history_config(mut config: ClientConfig) -> ClientConfig {
         // to fetch a trailing transaction marker or receive partition EOF.
         .set("fetch.queue.backoff.ms", "50")
         .set("fetch.max.bytes", DEFAULT_BYTES.to_string())
-        .set("queued.min.messages", "1")
+        .set("queued.min.messages", "100000")
         .set(
             "queued.max.messages.kbytes",
-            (DEFAULT_BYTES / 1024).to_string(),
+            (DEFAULT_BYTES / 1024).max(65_536).to_string(),
         )
         .set(
             "receive.message.max.bytes",
@@ -440,14 +443,37 @@ impl TableProvider for HistoryTable {
             Some(columns) => Arc::new(self.schema().project(columns)?),
             None => self.schema(),
         };
-        let partition = HistoryPartition {
-            scan: Arc::clone(&self.scan),
-            schema: Arc::clone(&schema),
-            projection: projection.map(<[usize]>::to_vec),
+        let proj = projection.map(<[usize]>::to_vec);
+        let active: Vec<Range> = self
+            .scan
+            .ranges
+            .iter()
+            .copied()
+            .filter(|range| range.start < range.end)
+            .collect();
+        let partitions: Vec<Arc<dyn PartitionStream>> = if active.is_empty() {
+            vec![Arc::new(HistoryPartition {
+                scan: Arc::clone(&self.scan),
+                schema: Arc::clone(&schema),
+                projection: proj,
+                range: None,
+            })]
+        } else {
+            active
+                .into_iter()
+                .map(|range| {
+                    Arc::new(HistoryPartition {
+                        scan: Arc::clone(&self.scan),
+                        schema: Arc::clone(&schema),
+                        projection: proj.clone(),
+                        range: Some(range),
+                    }) as Arc<dyn PartitionStream>
+                })
+                .collect()
         };
         Ok(Arc::new(StreamingTableExec::try_new(
             schema,
-            vec![Arc::new(partition)],
+            partitions,
             None,
             [],
             false,
@@ -461,6 +487,7 @@ struct HistoryPartition {
     scan: Arc<Scan>,
     schema: SchemaRef,
     projection: Option<Vec<usize>>,
+    range: Option<Range>,
 }
 
 impl fmt::Debug for HistoryPartition {
@@ -479,7 +506,8 @@ impl PartitionStream for HistoryPartition {
     }
 
     fn execute(&self, _context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let mut builder = RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), 1);
+        let mut builder =
+            RecordBatchReceiverStreamBuilder::new(Arc::clone(&self.schema), CHANNEL_CAPACITY);
         let send = builder.tx();
         let partition = self.clone();
         builder.spawn_blocking(move || {
@@ -491,31 +519,102 @@ impl PartitionStream for HistoryPartition {
     }
 }
 
+struct PartitionBatcher {
+    decoder: Option<FixedGroupDecoder>,
+    max_rows: usize,
+    buffered_bytes: usize,
+}
+
+impl PartitionBatcher {
+    fn new(schema: &SchemaRef, projection: Option<&[usize]>, max_rows: usize) -> Self {
+        let cap = max_rows.clamp(1, MAX_HISTORY_GROUP_ROWS);
+        let decoder = match projection {
+            Some(cols) => FixedGroupDecoder::new_projected(schema, cols, cap),
+            None => FixedGroupDecoder::new(schema, cap),
+        };
+        Self {
+            decoder,
+            max_rows: cap,
+            buffered_bytes: 0,
+        }
+    }
+
+    fn flush(&mut self, send: &OutputSender) -> bool {
+        self.buffered_bytes = 0;
+        let Some(decoder) = self.decoder.as_mut() else {
+            return true;
+        };
+        let Some(batch) = decoder.flush() else {
+            return true;
+        };
+        send.blocking_send(Ok(batch)).is_ok()
+    }
+
+    fn maybe_flush_for_next(
+        &mut self,
+        payload_len: usize,
+        max_bytes: usize,
+        send: &OutputSender,
+    ) -> Option<bool> {
+        let rows = self.decoder.as_ref()?.rows();
+        let over_budget =
+            rows >= self.max_rows || self.buffered_bytes.saturating_add(payload_len) > max_bytes;
+        if rows > 0 && over_budget {
+            return Some(self.flush(send));
+        }
+        Some(true)
+    }
+
+    fn flush_if_full(&mut self, send: &OutputSender) -> bool {
+        if self
+            .decoder
+            .as_ref()
+            .is_some_and(|d| d.rows() >= self.max_rows)
+        {
+            return self.flush(send);
+        }
+        true
+    }
+
+    fn push_or_flush(
+        &mut self,
+        payload: &[u8],
+        schema: &SchemaRef,
+        max_bytes: usize,
+        send: &OutputSender,
+    ) -> Option<bool> {
+        if !self.maybe_flush_for_next(payload.len(), max_bytes, send)? {
+            return Some(false);
+        }
+        let dec = self.decoder.as_mut()?;
+        let remaining = self.max_rows.saturating_sub(dec.rows());
+        if dec.push_payload(payload, schema, remaining).is_some() {
+            self.buffered_bytes = self.buffered_bytes.saturating_add(payload.len());
+            return Some(self.flush_if_full(send));
+        }
+        let _ = self.flush(send);
+        self.decoder = None;
+        None
+    }
+}
+
 impl HistoryPartition {
     fn read(&self, send: &OutputSender) -> Result<()> {
-        if send.is_closed()
-            || self
-                .scan
-                .ranges
-                .iter()
-                .all(|range| range.start == range.end)
-        {
+        let Some(range) = self.range else {
+            return Ok(());
+        };
+        if send.is_closed() || range.start == range.end {
             return Ok(());
         }
         let mut config = self.scan.config.clone();
-        config.set("group.id", "calc-flow-kafka-history");
+        config.set(
+            "group.id",
+            format!("calc-flow-kafka-history-p{}", range.partition),
+        );
         let consumer: BaseConsumer = config
             .create()
             .map_err(|_| fail("read", "could not create Kafka history consumer"))?;
-        for range in &self.scan.ranges {
-            if send.is_closed() {
-                break;
-            }
-            if range.start != range.end {
-                self.read_range(&consumer, *range, send)?;
-            }
-        }
-        Ok(())
+        self.read_range(&consumer, range, send)
     }
 
     fn read_range(&self, consumer: &BaseConsumer, range: Range, send: &OutputSender) -> Result<()> {
@@ -524,16 +623,28 @@ impl HistoryPartition {
             return Ok(());
         }
         assign(consumer, &self.scan.topic, range)?;
-        self.poll_range(consumer, range, send)
+        let mut batcher = PartitionBatcher::new(
+            &self.scan.schema,
+            self.projection.as_deref(),
+            self.scan.rows,
+        );
+        self.poll_range(consumer, range, send, &mut batcher)
     }
 
-    fn poll_range(&self, consumer: &BaseConsumer, range: Range, send: &OutputSender) -> Result<()> {
+    fn poll_range(
+        &self,
+        consumer: &BaseConsumer,
+        range: Range,
+        send: &OutputSender,
+        batcher: &mut PartitionBatcher,
+    ) -> Result<()> {
         let mut last_message = Instant::now();
         while !send.is_closed() {
             let polled = consumer.poll(RECEIVE_WAIT);
             if let Some(message) = polled {
                 last_message = Instant::now();
-                if self.receive(consumer, range, send, message)? {
+                if self.receive(consumer, range, send, batcher, message)? {
+                    let _ = batcher.flush(send);
                     return self.ensure_retained(consumer, range, send);
                 }
             } else if last_message.elapsed() >= IDLE_LIMIT {
@@ -576,10 +687,11 @@ impl HistoryPartition {
         consumer: &BaseConsumer,
         range: Range,
         send: &OutputSender,
+        batcher: &mut PartitionBatcher,
         message: rdkafka::error::KafkaResult<BorrowedMessage<'_>>,
     ) -> Result<bool> {
         match message {
-            Ok(message) => self.receive_record(range, send, &message),
+            Ok(message) => self.receive_record(range, send, batcher, &message),
             Err(KafkaError::PartitionEOF(partition)) if partition == range.partition => {
                 check_eof(consumer, &self.scan.topic, range)
             }
@@ -594,6 +706,7 @@ impl HistoryPartition {
         &self,
         range: Range,
         send: &OutputSender,
+        batcher: &mut PartitionBatcher,
         message: &BorrowedMessage<'_>,
     ) -> Result<bool> {
         if message.partition() != range.partition || message.offset() < range.start {
@@ -608,14 +721,17 @@ impl HistoryPartition {
         if send.is_closed() {
             return Ok(false);
         }
-        let batch = self.decode(message)?;
-        // Delivery is ordered within an explicit partition. The last visible
-        // offset can complete the range immediately when there is no trailing gap.
+        let payload = self.checked_payload(message)?;
         let reaches_end = message.offset() + 1 == range.end;
+        if let Some(open) = batcher.push_or_flush(payload, &self.scan.schema, self.scan.bytes, send)
+        {
+            return Ok(open && reaches_end);
+        }
+        let batch = self.decode_fallback(message, payload)?;
         Ok(send.blocking_send(Ok(batch)).is_ok() && reaches_end)
     }
 
-    fn decode(&self, message: &BorrowedMessage<'_>) -> Result<RecordBatch> {
+    fn checked_payload<'a>(&self, message: &'a BorrowedMessage<'_>) -> Result<&'a [u8]> {
         let coordinates = || {
             format!(
                 "partition {} offset {}",
@@ -632,6 +748,21 @@ impl HistoryPartition {
                 &format!("{}: Kafka value exceeds max_batch_bytes", coordinates()),
             ));
         }
+        Ok(payload)
+    }
+
+    fn decode_fallback(
+        &self,
+        message: &BorrowedMessage<'_>,
+        payload: &[u8],
+    ) -> Result<RecordBatch> {
+        let coordinates = || {
+            format!(
+                "partition {} offset {}",
+                message.partition(),
+                message.offset()
+            )
+        };
         let batch =
             crate::fixed_json::decode(payload, &self.scan.schema, self.scan.rows, self.scan.bytes)
                 .map_err(|reason| fail("decode", &format!("{}: {reason}", coordinates())))?;
@@ -694,6 +825,11 @@ mod tests {
         let scan = HistoryPartition {
             schema: schema.clone(),
             projection: None,
+            range: Some(Range {
+                partition: 0,
+                start: 0,
+                end: 1,
+            }),
             scan: Arc::new(Scan {
                 config,
                 topic: "cancelled-fixture".into(),
@@ -752,5 +888,48 @@ mod tests {
             TransactionSupport::None
         );
         assert!(descriptor.capabilities.snapshot);
+    }
+
+    #[test]
+    fn partition_batcher_projects_flushes_at_limits_and_falls_back_on_bad_json() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("pad", DataType::Utf8, false),
+        ]));
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut batcher = PartitionBatcher::new(&schema, Some(&[0]), 2);
+        assert_eq!(
+            batcher.push_or_flush(br#"{"id":1,"pad":"aaa"}"#, &schema, 1024, &tx),
+            Some(true)
+        );
+        assert_eq!(
+            batcher.push_or_flush(br#"{"id":2,"pad":"bbb"}"#, &schema, 1024, &tx),
+            Some(true)
+        );
+        let first = rx.try_recv().unwrap().unwrap();
+        assert_eq!(first.num_columns(), 1);
+        assert_eq!(
+            first
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[1, 2]
+        );
+        assert_eq!(
+            batcher.push_or_flush(br#"{"id":3,"pad":"ccc"}"#, &schema, 1024, &tx),
+            Some(true)
+        );
+        // Invalid record flushes the valid prefix first and returns None for fallback.
+        assert_eq!(
+            batcher.push_or_flush(br#"{"id":"bad","pad":"d"}"#, &schema, 1024, &tx),
+            None
+        );
+        let second = rx.try_recv().unwrap().unwrap();
+        assert_eq!(second.num_rows(), 1);
     }
 }

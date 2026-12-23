@@ -43,6 +43,7 @@ use crate::protobuf::{self, ProtobufCodec};
 
 mod avro;
 mod finite;
+mod parallel_decode;
 mod ready_batch;
 mod sink_producer;
 
@@ -79,6 +80,8 @@ const TRANSACTIONAL_OPTION: &str = "transactional";
 const COMPRESSION_CODEC_OPTION: &str = "compression.codec";
 const ACKS_OPTION: &str = "acks";
 const FIXED_JSON_SCHEMA_OPTION: &str = "fixed_json_schema";
+const DECODE_CONCURRENCY_OPTION: &str = "decode_concurrency";
+const MAX_DECODE_CONCURRENCY: usize = 16;
 
 fn connector_identity() -> ConnectorIdentity {
     ConnectorIdentity::new("calc-flow-connectors", "kafka", IDENTITY_VERSION)
@@ -702,11 +705,10 @@ fn arrow_ipc_format_id() -> FormatIdentity {
     FormatIdentity::new(ARROW_IPC_FORMAT, ARROW_IPC_VERSION).expect("arrow_ipc identity is valid")
 }
 
-fn decode_arrow_ipc(
+pub(super) fn decode_arrow_ipc_batches(
     payload: &[u8],
-    bounds: &DecodeBounds,
     expected_schema: Option<&SchemaRef>,
-) -> Result<Batch> {
+) -> Result<(Vec<RecordBatch>, usize, usize)> {
     let reader = ArrowIpcStreamReader::try_new(std::io::Cursor::new(payload), None)
         .map_err(|error| fail("decode", &format!("invalid Arrow IPC payload: {error}")))?;
     let schema = reader.schema();
@@ -719,14 +721,29 @@ fn decode_arrow_ipc(
         ));
     }
     let mut batches = Vec::new();
+    let mut rows = 0_usize;
+    let mut bytes = 0_usize;
     for item in reader {
         let record =
             item.map_err(|error| fail("decode", &format!("invalid Arrow IPC batch: {error}")))?;
+        rows = rows.saturating_add(record.num_rows());
+        bytes = bytes.saturating_add(record.get_array_memory_size());
         batches.push(record);
     }
     if batches.is_empty() {
-        batches.push(RecordBatch::new_empty(schema));
+        let empty = RecordBatch::new_empty(schema);
+        bytes = empty.get_array_memory_size();
+        batches.push(empty);
     }
+    Ok((batches, rows, bytes))
+}
+
+fn decode_arrow_ipc(
+    payload: &[u8],
+    bounds: &DecodeBounds,
+    expected_schema: Option<&SchemaRef>,
+) -> Result<Batch> {
+    let (batches, _, _) = decode_arrow_ipc_batches(payload, expected_schema)?;
     bounded_table_batch(&arrow_ipc_format_id(), batches, bounds, ARROW_IPC_FORMAT, 0)
 }
 
@@ -1619,6 +1636,12 @@ fn reject_source_only_sink_options(options: &JsonMap) -> Result<()> {
     if options.contains_key(MESSAGE_LIMIT_OPTION) {
         return Err(CalcFlowError::InvalidArgument {
             field: MESSAGE_LIMIT_OPTION.into(),
+            message: "option is available for Kafka sources only".into(),
+        });
+    }
+    if options.contains_key(DECODE_CONCURRENCY_OPTION) {
+        return Err(CalcFlowError::InvalidArgument {
+            field: DECODE_CONCURRENCY_OPTION.into(),
             message: "option is available for Kafka sources only".into(),
         });
     }
@@ -2785,6 +2808,19 @@ impl KafkaSourceSettings {
     }
 }
 
+fn parse_decode_concurrency(options: &JsonMap) -> Result<usize> {
+    let Some(value) = u64_option(options, DECODE_CONCURRENCY_OPTION)? else {
+        return Ok(1);
+    };
+    usize::try_from(value)
+        .ok()
+        .filter(|v| (1..=MAX_DECODE_CONCURRENCY).contains(v))
+        .ok_or_else(|| CalcFlowError::InvalidArgument {
+            field: DECODE_CONCURRENCY_OPTION.into(),
+            message: format!("option must be an integer from 1 through {MAX_DECODE_CONCURRENCY}"),
+        })
+}
+
 fn parse_fetch_queue_options(options: &JsonMap) -> Result<Vec<(&'static str, u64)>> {
     let mut fetch_queue_options = Vec::new();
     for (key, min, max) in FETCH_QUEUE_OPTIONS {
@@ -2835,6 +2871,7 @@ impl KafkaSourceFactory {
 
     fn parse_source_options(options: &JsonMap) -> Result<KafkaSourceSettings> {
         let limit = message_limit(options)?;
+        let decode_concurrency = parse_decode_concurrency(options)?;
         if options.get("format").and_then(Value::as_str) == Some(avro::FORMAT) {
             return Self::parse_avro_options(options);
         }
@@ -2846,6 +2883,7 @@ impl KafkaSourceFactory {
                 &config,
                 options,
                 limit,
+                decode_concurrency,
                 fixed_json_schema.as_ref(),
             )?)
         } else {
@@ -3186,6 +3224,10 @@ fn kafka_connector_descriptor() -> ConnectorDescriptor {
             ("max_batch_rows".to_string(), serde_json::json!("u64")),
             ("max_batch_bytes".to_string(), serde_json::json!("u64")),
             (MESSAGE_LIMIT_OPTION.to_string(), serde_json::json!("u64")),
+            (
+                DECODE_CONCURRENCY_OPTION.to_string(),
+                serde_json::json!("u64"),
+            ),
             ("fetch.queue.backoff.ms".into(), serde_json::json!("u64")),
             (
                 "queued.max.messages.kbytes".into(),
@@ -4477,5 +4519,24 @@ mod tests {
                 .iter()
                 .any(|f| f.name.as_ref() == ARROW_IPC_FORMAT)
         );
+    }
+
+    #[test]
+    fn kafka_decode_concurrency_option_validates_bounds_and_source_only() {
+        let factory = KafkaSourceFactory::new();
+        let mut opts = fixed_json_source_options();
+        opts.insert("decode_concurrency".into(), Value::from(4));
+        calc_flow::validate_connector_options(factory.descriptor(), &opts)
+            .expect("decode_concurrency is declared in source config schema");
+        factory
+            .validate(&opts)
+            .expect("decode_concurrency=4 validates");
+        for bad in [Value::from(0), Value::from(17), Value::from("4")] {
+            opts.insert("decode_concurrency".into(), bad);
+            assert!(factory.validate(&opts).is_err());
+        }
+        let mut sink = sink_options("json");
+        sink.insert("decode_concurrency".into(), Value::from(4));
+        assert!(KafkaSinkFactory::new().validate(&sink).is_err());
     }
 }
