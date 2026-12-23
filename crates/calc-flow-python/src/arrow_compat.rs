@@ -573,18 +573,29 @@ impl<'py> FromPyObject<'_, 'py> for ArrowSchema {
     }
 }
 
+pub(crate) fn schema_has_encoded_metadata(schema: &Schema) -> bool {
+    schema.metadata().contains_key(ENCODED_METADATA_MARKER)
+}
+
+pub(crate) fn export_schema<'py>(
+    py: Python<'py>,
+    schema: &SchemaRef,
+) -> PyResult<Bound<'py, PyAny>> {
+    let exported = schema.to_pyarrow(py)?;
+    if schema_has_encoded_metadata(schema) {
+        metadata_helper(py, "_decode_arrow_schema", &exported)
+    } else {
+        Ok(exported)
+    }
+}
+
 impl ArrowSchema {
     pub(crate) fn into_inner(self) -> SchemaRef {
         self.0
     }
 
     pub(crate) fn into_pyarrow(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        let exported = self.0.to_pyarrow(py)?;
-        if self.0.metadata().contains_key(ENCODED_METADATA_MARKER) {
-            metadata_helper(py, "_decode_arrow_schema", &exported)
-        } else {
-            Ok(exported)
-        }
+        export_schema(py, &self.0)
     }
 }
 

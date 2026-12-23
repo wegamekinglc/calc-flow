@@ -13,7 +13,7 @@ use datafusion::{
 use crate::{Batch, CalcFlowError, Result, batch::TableBatchShell, expression::ValidatedQuery};
 
 mod dependencies;
-pub(super) use dependencies::required_columns;
+pub(super) use dependencies::{required_columns, row_local_select};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnProjection {
@@ -22,7 +22,7 @@ pub(crate) struct ColumnProjection {
 
 impl ColumnProjection {
     pub(super) fn from_query(query: &ValidatedQuery) -> Option<Self> {
-        let select = dependencies::row_local_select(query.sql_statement()?)?;
+        let select = row_local_select(query.sql_statement()?)?;
         if select.selection.is_some() {
             return None;
         }
@@ -194,10 +194,7 @@ pub(super) fn matches_product(
     left: &str,
     right: &str,
 ) -> bool {
-    let Some(select) = query
-        .sql_statement()
-        .and_then(dependencies::row_local_select)
-    else {
+    let Some(select) = query.sql_statement().and_then(row_local_select) else {
         return false;
     };
     let Some((product, columns)) = select.projection.split_last() else {

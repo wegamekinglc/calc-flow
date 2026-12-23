@@ -384,7 +384,7 @@ mod projection_tests {
     use std::{collections::BTreeMap, sync::Arc};
 
     use datafusion::arrow::{
-        array::{ArrayRef, Float64Array, UInt64Array},
+        array::{Array, ArrayRef, Float64Array, UInt64Array},
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
@@ -450,6 +450,142 @@ mod projection_tests {
                 "expected CalcFlowNativeProjectionExec for `{sql}`, got:\n{plan_text}"
             );
             assert_eq!(out.num_rows(), 65_536);
+        }
+    }
+
+    fn general_float_projection_tables(rows: u32) -> BTreeMap<String, Batch> {
+        use datafusion::arrow::array::Int64Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("high", DataType::Float64, true),
+            Field::new("low", DataType::Float64, false),
+            Field::new("close", DataType::Float64, false),
+            Field::new("qty", DataType::Int64, false),
+        ]));
+        let record = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from_iter_values((0..rows).map(u64::from))) as ArrayRef,
+                Arc::new(
+                    (0..rows)
+                        .map(|i| {
+                            if i == 5 {
+                                None
+                            } else {
+                                Some(105.0 + f64::from(i % 17))
+                            }
+                        })
+                        .collect::<Float64Array>(),
+                ),
+                Arc::new(Float64Array::from_iter_values(
+                    (0..rows).map(|i| 95.0 + f64::from(i % 13)),
+                )),
+                Arc::new(Float64Array::from_iter_values((0..rows).map(|i| {
+                    if i == 9 {
+                        0.0
+                    } else {
+                        100.0 + f64::from(i % 11)
+                    }
+                }))),
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| i64::from(i % 20) + 1),
+                )),
+            ],
+        )
+        .unwrap();
+        let batch = Batch::table(vec![record], BatchMetadata::default()).unwrap();
+        BTreeMap::from([("input".to_string(), batch)])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_sql_general_float_projection_uses_native_exec_and_matches_datafusion() {
+        let rows = 8_192_u32;
+        let tables = general_float_projection_tables(rows);
+        let sql = "SELECT sequence, (high - low) / close AS spread, \
+                   close * CAST(qty AS DOUBLE) AS notional, \
+                   ABS(high - close) + EXP(low * 0.001) AS metric FROM input";
+        let query = parse_select_query(sql).unwrap();
+        let config = DataFusionConfig {
+            target_partitions: 4,
+            parallelism_mode: DataFusionParallelismMode::Fixed,
+            collect_diagnostics: true,
+            ..DataFusionConfig::default()
+        };
+        let native_rt =
+            DataFusionRuntime::with_batch_templates(config, Arc::default(), true).unwrap();
+        let native_out = native_rt
+            .sql_validated(&query, &tables, None)
+            .await
+            .unwrap();
+        let plan_text = native_rt
+            .metrics()
+            .last()
+            .map_or("", |m| m.physical_plan.as_str())
+            .to_owned();
+        assert!(
+            plan_text.contains("CalcFlowNativeProjectionExec"),
+            "expected CalcFlowNativeProjectionExec, got:\n{plan_text}"
+        );
+
+        let ref_rt = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+        let ref_out = ref_rt.sql_ordered(&query, &tables, None).await.unwrap();
+        let a = datafusion::arrow::compute::concat_batches(
+            native_out.table_payload().unwrap().schema(),
+            native_out.table_payload().unwrap().batches(),
+        )
+        .unwrap();
+        let b = datafusion::arrow::compute::concat_batches(
+            ref_out.table_payload().unwrap().schema(),
+            ref_out.table_payload().unwrap().batches(),
+        )
+        .unwrap();
+        assert_eq!(a.num_rows(), b.num_rows());
+        for col_idx in 1..a.num_columns() {
+            let fa = a
+                .column(col_idx)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            let fb = b
+                .column(col_idx)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            for row in 0..usize::try_from(rows).unwrap() {
+                assert_eq!(fa.is_null(row), fb.is_null(row));
+                if !fa.is_null(row) {
+                    assert_eq!(fa.value(row).to_bits(), fb.value(row).to_bits());
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_sql_fallible_and_int_projections_stay_outside_native_exec() {
+        let tables = general_float_projection_tables(128);
+        let config = DataFusionConfig {
+            target_partitions: 4,
+            parallelism_mode: DataFusionParallelismMode::Fixed,
+            collect_diagnostics: true,
+            ..DataFusionConfig::default()
+        };
+        for non_native_sql in [
+            "SELECT sequence, SQRT(close) AS r FROM input",
+            "SELECT sequence, qty + 1 AS q FROM input",
+        ] {
+            let q = parse_select_query(non_native_sql).unwrap();
+            let rt = DataFusionRuntime::with_batch_templates(config, Arc::default(), true).unwrap();
+            let _ = rt.sql_validated(&q, &tables, None).await.unwrap();
+            let text = rt
+                .metrics()
+                .last()
+                .map_or("", |m| m.physical_plan.as_str())
+                .to_owned();
+            assert!(
+                !text.contains("CalcFlowNativeProjectionExec"),
+                "did not expect CalcFlowNativeProjectionExec for `{non_native_sql}`, got:\n{text}"
+            );
         }
     }
 }

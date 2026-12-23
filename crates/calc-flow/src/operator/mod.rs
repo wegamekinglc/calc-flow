@@ -9,7 +9,7 @@ pub(crate) mod order;
 pub(crate) mod over;
 pub use order::{BoundedOrderOperator, SortHistory, SortKey, SortSpec, SortTies, SortWindow};
 pub use over::{AnalyticExpr, OverOrder, OverSpec, OverWindow, RowsFrame};
-mod expression;
+pub(crate) mod expression;
 pub use distinct::{DistinctHistory, DistinctOperator, DistinctSpec};
 pub(crate) mod ingress;
 mod join;

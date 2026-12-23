@@ -1,4 +1,4 @@
-//! Native single-pass affine `Float64` projection for single-table batch SQL.
+//! Native single-pass `Float64` projection for single-table batch SQL.
 
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
@@ -10,14 +10,19 @@ use datafusion::{
         record_batch::RecordBatch,
     },
     common::{DataFusionError, Result as DataFusionResult, ScalarValue, runtime::SpawnedTask},
-    logical_expr::{BinaryExpr, Cast, Expr, LogicalPlan, Operator, Projection, TableScan},
+    logical_expr::{
+        BinaryExpr, Cast, Expr, LogicalPlan, Operator, Projection, TableScan, expr::ScalarFunction,
+    },
     physical_plan::{
         SendableRecordBatchStream, metrics::BaselineMetrics, stream::RecordBatchStreamAdapter,
     },
 };
 use futures::{StreamExt, stream};
 
-use crate::Batch;
+use crate::{
+    Batch,
+    operator::expression::native_batch::eval::{BinArith, FloatExpr, eval_float_expr_slice},
+};
 
 /// Keeps each projected `Float64Array` at 64 KiB (below glibc `M_MMAP_THRESHOLD`)
 /// so warm runs reuse already-faulted heap arenas instead of faulting fresh `mmap` pages.
@@ -51,10 +56,11 @@ impl AffineOp {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum ProjColumn {
     Input(usize),
     Affine { index: usize, op: AffineOp },
+    Expr(FloatExpr),
 }
 
 #[derive(Debug)]
@@ -204,15 +210,20 @@ fn eval_chunk(
     let arrays: Vec<ArrayRef> = work
         .columns
         .iter()
-        .map(|col| eval_column(batch, *col, &chunk.range, full))
+        .map(|col| eval_column(batch, col, &chunk.range, full))
         .collect();
     Ok(RecordBatch::try_new(Arc::clone(schema), arrays)?)
 }
 
-fn eval_column(batch: &RecordBatch, col: ProjColumn, range: &Range<usize>, full: bool) -> ArrayRef {
+fn eval_column(
+    batch: &RecordBatch,
+    col: &ProjColumn,
+    range: &Range<usize>,
+    full: bool,
+) -> ArrayRef {
     match col {
         ProjColumn::Input(index) => {
-            let array = batch.column(index);
+            let array = batch.column(*index);
             if full {
                 Arc::clone(array)
             } else {
@@ -220,8 +231,10 @@ fn eval_column(batch: &RecordBatch, col: ProjColumn, range: &Range<usize>, full:
             }
         }
         ProjColumn::Affine { index, op } => {
-            op.eval_slice(batch.column(index).as_primitive::<Float64Type>(), range)
+            op.eval_slice(batch.column(*index).as_primitive::<Float64Type>(), range)
         }
+        ProjColumn::Expr(expr) => eval_float_expr_slice(expr, batch, range)
+            .expect("NativeProjection only admits infallible FloatExpr"),
     }
 }
 
@@ -248,15 +261,15 @@ fn resolve_columns(
         return None;
     }
     let mut cols = Vec::with_capacity(exprs.len());
-    let mut saw_affine = false;
+    let mut saw_computed = false;
     for (expr, out_field) in exprs.iter().zip(output_schema.fields()) {
         let col = resolve_column(expr, scan_projection, input_schema, out_field.data_type())?;
-        if matches!(col, ProjColumn::Affine { .. }) {
-            saw_affine = true;
+        if !matches!(col, ProjColumn::Input(_)) {
+            saw_computed = true;
         }
         cols.push(col);
     }
-    saw_affine.then(|| Arc::from(cols))
+    saw_computed.then(|| Arc::from(cols))
 }
 
 fn resolve_column(
@@ -274,9 +287,99 @@ fn resolve_column(
     if out_type != &DataType::Float64 {
         return None;
     }
-    let (index, op) = parse_affine(inner, scan_projection, input_schema)?;
-    (input_schema.field(index).data_type() == &DataType::Float64)
-        .then_some(ProjColumn::Affine { index, op })
+    if let Some((index, op)) = parse_affine(inner, scan_projection, input_schema)
+        && input_schema.field(index).data_type() == &DataType::Float64
+    {
+        return Some(ProjColumn::Affine { index, op });
+    }
+    parse_float_expr(inner, scan_projection, input_schema).map(ProjColumn::Expr)
+}
+
+fn parse_float_binary(
+    left: &Expr,
+    op: Operator,
+    right: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    let arith = map_bin_arith(op)?;
+    let lhs = parse_float_expr(left, scan_projection, input_schema)?;
+    let rhs = parse_float_expr(right, scan_projection, input_schema)?;
+    Some(FloatExpr::Binary {
+        op: arith,
+        left: Box::new(lhs),
+        right: Box::new(rhs),
+    })
+}
+
+fn parse_float_expr(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    match unwrap_alias(expr) {
+        Expr::Column(col) => {
+            let idx = column_index(col.name(), scan_projection, input_schema)?;
+            (input_schema.field(idx).data_type() == &DataType::Float64)
+                .then_some(FloatExpr::Col(idx))
+        }
+        Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Float64 => {
+            parse_float_cast(expr, scan_projection, input_schema)
+        }
+        Expr::Negative(inner) => parse_float_expr(inner, scan_projection, input_schema)
+            .map(|e| FloatExpr::Neg(Box::new(e))),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            parse_float_binary(left, *op, right, scan_projection, input_schema)
+        }
+        Expr::ScalarFunction(func) => parse_float_udf(func, scan_projection, input_schema),
+        other => extract_f64_literal(other).map(FloatExpr::Lit),
+    }
+}
+
+fn parse_float_cast(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    if let Expr::Column(col) = unwrap_alias(expr) {
+        let idx = column_index(col.name(), scan_projection, input_schema)?;
+        return match input_schema.field(idx).data_type() {
+            DataType::Float64 => Some(FloatExpr::Col(idx)),
+            DataType::Int64 => Some(FloatExpr::CastInt(idx)),
+            _ => None,
+        };
+    }
+    extract_f64_literal(expr).map(FloatExpr::Lit)
+}
+
+fn parse_float_udf(
+    func: &ScalarFunction,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    let [arg] = func.args.as_slice() else {
+        return None;
+    };
+    let name = func.name();
+    if name.eq_ignore_ascii_case("abs") {
+        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
+        return Some(FloatExpr::Abs(Box::new(inner)));
+    }
+    if name.eq_ignore_ascii_case("exp") {
+        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
+        return Some(FloatExpr::Exp(Box::new(inner)));
+    }
+    None
+}
+
+const fn map_bin_arith(op: Operator) -> Option<BinArith> {
+    match op {
+        Operator::Plus => Some(BinArith::Add),
+        Operator::Minus => Some(BinArith::Sub),
+        Operator::Multiply => Some(BinArith::Mul),
+        Operator::Divide => Some(BinArith::Div),
+        _ => None,
+    }
 }
 
 fn unwrap_alias(mut expr: &Expr) -> &Expr {

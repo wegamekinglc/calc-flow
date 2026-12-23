@@ -48,7 +48,7 @@ pub(in super::super) fn required_columns(
     Some(visitor.columns.into_iter().collect())
 }
 
-pub(super) fn row_local_select(statement: &Statement) -> Option<&Select> {
+pub(in super::super) fn row_local_select(statement: &Statement) -> Option<&Select> {
     let Statement::Query(query) = statement else {
         return None;
     };

@@ -1125,6 +1125,20 @@ impl DataFusionRuntime {
             })
     }
 
+    /// Resolves the effective worker count for native batch expression
+    /// execution using the same parallelism policy as `DataFusion`.
+    pub(crate) fn native_expression_workers(&self, input: &Batch) -> usize {
+        if let Some(decision) = self.parallelism_decision.get() {
+            return decision.effective_partitions.max(1);
+        }
+        let input_rows = input.num_rows();
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let (entities, _) = single_batch_active_entities(input, input_rows);
+        parallelism_decision(&self.config, input_rows, entities, available)
+            .effective_partitions
+            .max(1)
+    }
+
     /// Freeze a whole-batch policy without eagerly creating the session.
     pub(crate) fn prepare_batch_sql_parallelism(
         &mut self,
@@ -1534,17 +1548,7 @@ fn parallelism_decision(
     )
 }
 
-fn active_entities(
-    tables: &BTreeMap<String, Batch>,
-    input_rows: usize,
-) -> (Option<usize>, &'static str) {
-    let mut values = tables.values();
-    let Some(batch) = values.next() else {
-        return (None, "missing");
-    };
-    if values.next().is_some() {
-        return (None, "multiple_inputs");
-    }
+fn single_batch_active_entities(batch: &Batch, input_rows: usize) -> (Option<usize>, &'static str) {
     let Some(value) = batch
         .metadata()
         .attributes()
@@ -1559,6 +1563,20 @@ fn active_entities(
         return (None, "invalid");
     }
     (Some(active_entities), "batch_metadata")
+}
+
+fn active_entities(
+    tables: &BTreeMap<String, Batch>,
+    input_rows: usize,
+) -> (Option<usize>, &'static str) {
+    let mut values = tables.values();
+    let Some(batch) = values.next() else {
+        return (None, "missing");
+    };
+    if values.next().is_some() {
+        return (None, "multiple_inputs");
+    }
+    single_batch_active_entities(batch, input_rows)
 }
 
 fn validate_udf_sql_namespace<'a>(

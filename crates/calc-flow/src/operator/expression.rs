@@ -20,11 +20,13 @@ use super::{
     validate_required_input,
 };
 
+pub(crate) mod native_batch;
 mod projection;
 
 #[cfg(test)]
 mod compiled_tests;
 
+use native_batch::NativeExprTemplate;
 use projection::{ColumnProjection, PreparedColumnProjection};
 
 /// A `DataFusion` expression or projection operator.
@@ -41,6 +43,7 @@ pub struct ExpressionOperator {
     filter_expression: Option<String>,
     query: ValidatedQuery,
     column_projection: Option<ColumnProjection>,
+    native_batch: Option<Arc<NativeExprTemplate>>,
     udfs: Vec<UdfReference>,
     input_ports: [Port; 1],
     output_ports: [Port; 1],
@@ -130,6 +133,7 @@ impl Clone for ExpressionOperator {
             filter_expression: self.filter_expression.clone(),
             query: self.query.clone(),
             column_projection: self.column_projection.clone(),
+            native_batch: self.native_batch.clone(),
             udfs: self.udfs.clone(),
             input_ports: self.input_ports.clone(),
             output_ports: self.output_ports.clone(),
@@ -197,6 +201,9 @@ impl ExpressionOperator {
         let column_projection = (expression.is_none() && filter_expression.is_none())
             .then(|| ColumnProjection::from_query(&query))
             .flatten();
+        let native_batch = (column_projection.is_none() && udfs.is_empty())
+            .then(|| NativeExprTemplate::from_query(&query).map(Arc::new))
+            .flatten();
         Ok(Self {
             name: name.into(),
             expression,
@@ -204,6 +211,7 @@ impl ExpressionOperator {
             filter_expression,
             query,
             column_projection,
+            native_batch,
             udfs,
             input_ports: [table_port("input")?],
             output_ports: [table_port("output")?],
@@ -478,6 +486,18 @@ impl ExpressionOperator {
                     "output".into(),
                     output.with_source_cursor(None),
                 )]));
+            }
+        }
+        if self.udfs.is_empty()
+            && let Some(native) = &self.native_batch
+        {
+            let workers = datafusion.native_expression_workers(input);
+            if let Some(output) = native
+                .try_execute_async(input, self.output_ports[0].schema(), workers)
+                .await?
+            {
+                run.check_cancelled()?;
+                return Ok(BTreeMap::from([("output".into(), output)]));
             }
         }
         let tables = BTreeMap::from([("input".into(), input.clone())]);
