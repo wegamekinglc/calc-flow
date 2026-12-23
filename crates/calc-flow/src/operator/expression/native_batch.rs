@@ -28,9 +28,9 @@ pub(crate) mod eval;
 mod tests;
 
 use eval::{
-    BinArith, BoolExpr, CmpOp, EvalFallback, FloatExpr, IntArith, IntExpr, eval_filter_selection,
-    eval_float_expr_selected, eval_float_expr_slice, eval_int_expr_selected, eval_int_expr_slice,
-    filter_pass_through,
+    BinArith, BoolExpr, CmpOp, EvalFallback, FilterSelection, FloatExpr, IntArith, IntExpr,
+    eval_filter_selection, eval_float_expr_selected, eval_float_expr_slice, eval_int_expr_selected,
+    eval_int_expr_slice, filter_pass_through,
 };
 
 /// Keeps each 64-bit output vector at 64 KiB (strictly below glibc's 128 KiB
@@ -241,6 +241,22 @@ fn lookup_col<'a>(schema: &'a Schema, name: &str) -> Option<(usize, &'a Field)> 
     matches.next().is_none().then_some((idx, field.as_ref()))
 }
 
+fn bind_output_items(
+    items: &[AstSelectItem],
+    input: &Schema,
+) -> Option<(Vec<OutputCol>, Vec<Field>, bool)> {
+    let mut cols = Vec::with_capacity(items.len());
+    let mut fields = Vec::with_capacity(items.len());
+    let mut saw_computed = false;
+    for item in items {
+        let (col, field) = bind_output_item(item, input)?;
+        saw_computed |= !matches!(col, OutputCol::PassThrough(_));
+        cols.push(col);
+        fields.push(field);
+    }
+    Some((cols, fields, saw_computed))
+}
+
 fn bind_template(
     tpl: &NativeExprTemplate,
     input: &SchemaRef,
@@ -250,18 +266,8 @@ fn bind_template(
         Some(expr) => Some(bind_bool(expr, input)?),
         None => None,
     };
-    let mut cols = Vec::with_capacity(tpl.items.len());
-    let mut fields = Vec::with_capacity(tpl.items.len());
-    let mut saw_computed = filter.is_some();
-    for item in &tpl.items {
-        let (col, field) = bind_output_item(item, input)?;
-        if !matches!(col, OutputCol::PassThrough(_)) {
-            saw_computed = true;
-        }
-        cols.push(col);
-        fields.push(field);
-    }
-    if !saw_computed {
+    let (cols, fields, saw_computed) = bind_output_items(&tpl.items, input)?;
+    if !(saw_computed || filter.is_some()) {
         return None;
     }
     let schema = resolve_output_schema(fields, input, expected_output)?;
@@ -415,15 +421,18 @@ fn bind_int_compound(expr: &Expr, input: &Schema) -> Option<(IntExpr, bool)> {
     }
 }
 
-fn single_func_arg(func: &Function) -> Option<(&str, &Expr)> {
+fn plain_func_name(func: &Function) -> Option<&str> {
     if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
         return None;
     }
     let [part] = func.name.0.as_slice() else {
         return None;
     };
-    let name = part.as_ident()?.value.as_str();
-    let FunctionArguments::List(list) = &func.args else {
+    Some(part.as_ident()?.value.as_str())
+}
+
+fn single_unnamed_arg(args: &FunctionArguments) -> Option<&Expr> {
+    let FunctionArguments::List(list) = args else {
         return None;
     };
     if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
@@ -432,7 +441,11 @@ fn single_func_arg(func: &Function) -> Option<(&str, &Expr)> {
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = list.args.as_slice() else {
         return None;
     };
-    Some((name, arg))
+    Some(arg)
+}
+
+fn single_func_arg(func: &Function) -> Option<(&str, &Expr)> {
+    Some((plain_func_name(func)?, single_unnamed_arg(&func.args)?))
 }
 
 fn bind_int_func(func: &Function, input: &Schema) -> Option<(IntExpr, bool)> {
@@ -492,19 +505,23 @@ fn bind_cast_double(expr: &Expr, input: &Schema) -> Option<(FloatExpr, bool)> {
     bind_float(expr, input)
 }
 
+fn map_bin_arith(op: &BinaryOperator) -> Option<BinArith> {
+    match op {
+        BinaryOperator::Plus => Some(BinArith::Add),
+        BinaryOperator::Minus => Some(BinArith::Sub),
+        BinaryOperator::Multiply => Some(BinArith::Mul),
+        BinaryOperator::Divide => Some(BinArith::Div),
+        _ => None,
+    }
+}
+
 fn bind_float_binary(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
     input: &Schema,
 ) -> Option<(FloatExpr, bool)> {
-    let arith = match op {
-        BinaryOperator::Plus => BinArith::Add,
-        BinaryOperator::Minus => BinArith::Sub,
-        BinaryOperator::Multiply => BinArith::Mul,
-        BinaryOperator::Divide => BinArith::Div,
-        _ => return None,
-    };
+    let arith = map_bin_arith(op)?;
     let (l, ln) = bind_float(left, input)?;
     let (r, rn) = bind_float(right, input)?;
     Some((
@@ -548,29 +565,32 @@ fn map_cmp_op(op: &BinaryOperator) -> Option<CmpOp> {
     }
 }
 
+fn bind_bool_binary(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    input: &Schema,
+) -> Option<BoolExpr> {
+    match op {
+        BinaryOperator::And => Some(BoolExpr::And(
+            Box::new(bind_bool(left, input)?),
+            Box::new(bind_bool(right, input)?),
+        )),
+        BinaryOperator::Or => Some(BoolExpr::Or(
+            Box::new(bind_bool(left, input)?),
+            Box::new(bind_bool(right, input)?),
+        )),
+        other => bind_cmp(left, other, right, input),
+    }
+}
+
 fn bind_bool(expr: &Expr, input: &Schema) -> Option<BoolExpr> {
     match unwrap_nested(expr) {
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
         } => Some(BoolExpr::Not(Box::new(bind_bool(expr, input)?))),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And,
-            right,
-        } => Some(BoolExpr::And(
-            Box::new(bind_bool(left, input)?),
-            Box::new(bind_bool(right, input)?),
-        )),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Or,
-            right,
-        } => Some(BoolExpr::Or(
-            Box::new(bind_bool(left, input)?),
-            Box::new(bind_bool(right, input)?),
-        )),
-        Expr::BinaryOp { left, op, right } => bind_cmp(left, op, right, input),
+        Expr::BinaryOp { left, op, right } => bind_bool_binary(left, op, right, input),
         _ => None,
     }
 }
@@ -593,29 +613,50 @@ fn bind_cmp(left: &Expr, op: &BinaryOperator, right: &Expr, input: &Schema) -> O
     })
 }
 
+fn eval_unfiltered_col(
+    col: &OutputCol,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+    full: bool,
+) -> std::result::Result<ArrayRef, EvalFallback> {
+    match col {
+        OutputCol::PassThrough(idx) => {
+            let src = batch.column(*idx);
+            Ok(if full {
+                Arc::clone(src)
+            } else {
+                src.slice(range.start, range.len())
+            })
+        }
+        OutputCol::Float(expr) => eval_float_expr_slice(expr, batch, range),
+        OutputCol::Int(expr) => eval_int_expr_slice(expr, batch, range),
+    }
+}
+
 fn eval_unfiltered_chunk(
     bound: &BoundNativeExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> std::result::Result<RecordBatch, EvalFallback> {
     let full = range.start == 0 && range.end == batch.num_rows();
-    let mut arrays = Vec::with_capacity(bound.cols.len());
-    for col in &bound.cols {
-        let arr: ArrayRef = match col {
-            OutputCol::PassThrough(idx) => {
-                let src = batch.column(*idx);
-                if full {
-                    Arc::clone(src)
-                } else {
-                    src.slice(range.start, range.len())
-                }
-            }
-            OutputCol::Float(expr) => eval_float_expr_slice(expr, batch, range)?,
-            OutputCol::Int(expr) => eval_int_expr_slice(expr, batch, range)?,
-        };
-        arrays.push(arr);
-    }
+    let arrays = bound
+        .cols
+        .iter()
+        .map(|col| eval_unfiltered_col(col, batch, range, full))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     RecordBatch::try_new(Arc::clone(&bound.schema), arrays).map_err(|_| EvalFallback)
+}
+
+fn eval_filtered_col(
+    col: &OutputCol,
+    batch: &RecordBatch,
+    selection: &mut FilterSelection,
+) -> std::result::Result<ArrayRef, EvalFallback> {
+    match col {
+        OutputCol::PassThrough(idx) => filter_pass_through(batch.column(*idx), selection),
+        OutputCol::Float(expr) => eval_float_expr_selected(expr, batch, &selection.indices),
+        OutputCol::Int(expr) => eval_int_expr_selected(expr, batch, &selection.indices),
+    }
 }
 
 fn eval_filtered_chunk(
@@ -630,12 +671,7 @@ fn eval_filtered_chunk(
     }
     let mut arrays = Vec::with_capacity(bound.cols.len());
     for col in &bound.cols {
-        let arr: ArrayRef = match col {
-            OutputCol::PassThrough(idx) => filter_pass_through(batch.column(*idx), &mut selection)?,
-            OutputCol::Float(expr) => eval_float_expr_selected(expr, batch, &selection.indices)?,
-            OutputCol::Int(expr) => eval_int_expr_selected(expr, batch, &selection.indices)?,
-        };
-        arrays.push(arr);
+        arrays.push(eval_filtered_col(col, batch, &mut selection)?);
     }
     RecordBatch::try_new(Arc::clone(&bound.schema), arrays)
         .map(Some)

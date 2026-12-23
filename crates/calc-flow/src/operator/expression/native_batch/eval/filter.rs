@@ -344,6 +344,18 @@ fn negate_trits(mut v: Vec<u8>) -> Vec<u8> {
     v
 }
 
+fn eval_bool_pair(
+    left: &BoolExpr,
+    right: &BoolExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+    op: fn(u8, u8) -> u8,
+) -> Result<Vec<u8>, EvalFallback> {
+    let a = eval_bool_trits(left, batch, range)?;
+    let b = eval_bool_trits(right, batch, range)?;
+    Ok(combine_trits(a, &b, op))
+}
+
 fn eval_bool_trits(
     expr: &BoolExpr,
     batch: &RecordBatch,
@@ -352,16 +364,8 @@ fn eval_bool_trits(
     match expr {
         BoolExpr::CmpFloat { op, left, right } => eval_cmp_float(*op, left, right, batch, range),
         BoolExpr::CmpInt { op, left, right } => eval_cmp_int(*op, left, right, batch, range),
-        BoolExpr::And(l, r) => Ok(combine_trits(
-            eval_bool_trits(l, batch, range)?,
-            &eval_bool_trits(r, batch, range)?,
-            trit_and,
-        )),
-        BoolExpr::Or(l, r) => Ok(combine_trits(
-            eval_bool_trits(l, batch, range)?,
-            &eval_bool_trits(r, batch, range)?,
-            trit_or,
-        )),
+        BoolExpr::And(l, r) => eval_bool_pair(l, r, batch, range, trit_and),
+        BoolExpr::Or(l, r) => eval_bool_pair(l, r, batch, range, trit_or),
         BoolExpr::Not(inner) => Ok(negate_trits(eval_bool_trits(inner, batch, range)?)),
     }
 }

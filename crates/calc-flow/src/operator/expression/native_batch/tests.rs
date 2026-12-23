@@ -36,61 +36,37 @@ fn sample_schema() -> Arc<Schema> {
     ]))
 }
 
+fn nullable_f64(rows: u32, with_nulls: bool, period: u32, f: impl Fn(u32) -> f64) -> Float64Array {
+    (0..rows)
+        .map(|i| (!(with_nulls && i.is_multiple_of(period))).then(|| f(i)))
+        .collect()
+}
+
+fn nullable_i64(rows: u32, with_nulls: bool, period: u32, f: impl Fn(u32) -> i64) -> Int64Array {
+    (0..rows)
+        .map(|i| (!(with_nulls && i.is_multiple_of(period))).then(|| f(i)))
+        .collect()
+}
+
 fn make_nullable_batch(rows: u32, with_nulls: bool) -> Batch {
     let ts = TimestampMicrosecondArray::from_iter_values((0..rows).map(|i| i64::from(i) * 1_000))
         .with_timezone("UTC");
     let seq = UInt64Array::from_iter_values((0..rows).map(u64::from));
     let sym = StringArray::from_iter_values((0..rows).map(|i| format!("S{}", i % 7)));
-    let price: Float64Array = (0..rows)
-        .map(|i| {
-            if with_nulls && i.is_multiple_of(11) {
-                None
-            } else {
-                Some(95.0 + f64::from(i % 20) * 1.25)
-            }
-        })
-        .collect();
-    let high: Float64Array = (0..rows)
-        .map(|i| {
-            if with_nulls && i.is_multiple_of(13) {
-                None
-            } else {
-                Some(102.0 + f64::from(i % 15) * 0.5)
-            }
-        })
-        .collect();
-    let low: Float64Array = (0..rows)
-        .map(|i| Some(92.0 + f64::from(i % 9) * 0.25))
-        .collect();
-    let close: Float64Array = (0..rows)
-        .map(|i| {
-            Some(if i == 3 {
-                0.0
-            } else {
-                100.0 + f64::from(i % 10)
-            })
-        })
-        .collect();
-    let vol: Float64Array = (0..rows)
-        .map(|i| {
-            if with_nulls && i.is_multiple_of(17) {
-                None
-            } else {
-                Some(1.0 + f64::from(i % 50) * 0.5)
-            }
-        })
-        .collect();
-    let qty: Int64Array = (0..rows)
-        .map(|i| {
-            if with_nulls && i.is_multiple_of(19) {
-                None
-            } else {
-                Some(i64::from(i % 12) + 1)
-            }
-        })
-        .collect();
-    let unit_price: Int64Array = (0..rows).map(|i| Some(50 + i64::from(i % 30))).collect();
-    let fee: Int64Array = (0..rows).map(|i| Some(i64::from(i % 5))).collect();
+    let price = nullable_f64(rows, with_nulls, 11, |i| 95.0 + f64::from(i % 20) * 1.25);
+    let high = nullable_f64(rows, with_nulls, 13, |i| 102.0 + f64::from(i % 15) * 0.5);
+    let low = Float64Array::from_iter_values((0..rows).map(|i| 92.0 + f64::from(i % 9) * 0.25));
+    let close = Float64Array::from_iter_values((0..rows).map(|i| {
+        if i == 3 {
+            0.0
+        } else {
+            100.0 + f64::from(i % 10)
+        }
+    }));
+    let vol = nullable_f64(rows, with_nulls, 17, |i| 1.0 + f64::from(i % 50) * 0.5);
+    let qty = nullable_i64(rows, with_nulls, 19, |i| i64::from(i % 12) + 1);
+    let unit_price = Int64Array::from_iter_values((0..rows).map(|i| 50 + i64::from(i % 30)));
+    let fee = Int64Array::from_iter_values((0..rows).map(|i| i64::from(i % 5)));
     let record = RecordBatch::try_new(
         sample_schema(),
         vec![

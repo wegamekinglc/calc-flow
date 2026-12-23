@@ -312,17 +312,22 @@ fn parse_float_binary(
     })
 }
 
+fn parse_float_col(
+    name: &str,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    let idx = column_index(name, scan_projection, input_schema)?;
+    (input_schema.field(idx).data_type() == &DataType::Float64).then_some(FloatExpr::Col(idx))
+}
+
 fn parse_float_expr(
     expr: &Expr,
     scan_projection: Option<&[usize]>,
     input_schema: &Schema,
 ) -> Option<FloatExpr> {
     match unwrap_alias(expr) {
-        Expr::Column(col) => {
-            let idx = column_index(col.name(), scan_projection, input_schema)?;
-            (input_schema.field(idx).data_type() == &DataType::Float64)
-                .then_some(FloatExpr::Col(idx))
-        }
+        Expr::Column(col) => parse_float_col(col.name(), scan_projection, input_schema),
         Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Float64 => {
             parse_float_cast(expr, scan_projection, input_schema)
         }

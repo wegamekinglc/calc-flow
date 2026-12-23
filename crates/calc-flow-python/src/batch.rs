@@ -478,31 +478,15 @@ impl PyBatch {
     #[pyo3(name = "_strip_arrow_metadata")]
     fn strip_arrow_metadata(slf: Bound<'_, Self>) -> PyResult<Option<Py<Self>>> {
         let py = slf.py();
-        let this = slf.borrow();
-        let has_no_metadata = this.read_inner(|batch| {
-            let table = batch.table_payload().ok()?;
-            let schema = table.schema();
-            if arrow_compat::schema_has_encoded_metadata(schema) {
-                return Some(None);
-            }
-            Some(Some(
-                schema.metadata().is_empty()
-                    && schema.fields().iter().all(|f| f.metadata().is_empty()),
-            ))
-        })?;
-        match has_no_metadata {
-            None => {
-                return Err(PyTypeError::new_err(
-                    "array batches do not contain a PyArrow table",
-                ));
-            }
-            Some(None) => return Ok(None),
-            Some(Some(true)) => return Ok(Some(slf.unbind())),
-            Some(Some(false)) => {}
+        let status = inspect_arrow_metadata(&slf.borrow())?;
+        match status {
+            ArrowMetadataStatus::NotTable => Err(PyTypeError::new_err(
+                "array batches do not contain a PyArrow table",
+            )),
+            ArrowMetadataStatus::Encoded => Ok(None),
+            ArrowMetadataStatus::Clean => Ok(Some(slf.unbind())),
+            ArrowMetadataStatus::Present => strip_and_wrap(py, &slf.borrow()).map(Some),
         }
-        let inner = this.clone_inner()?;
-        let stripped = strip_table_arrow_metadata(&inner)?;
-        Ok(Some(Py::new(py, Self::from_inner(stripped))?))
     }
 
     #[getter]
@@ -584,6 +568,41 @@ impl PyBatch {
         let inner = self.inner.write().take();
         drop(inner);
     }
+}
+
+enum ArrowMetadataStatus {
+    NotTable,
+    Encoded,
+    Clean,
+    Present,
+}
+
+fn classify_schema_metadata(schema: &Schema) -> ArrowMetadataStatus {
+    if arrow_compat::schema_has_encoded_metadata(schema) {
+        ArrowMetadataStatus::Encoded
+    } else if schema.metadata().is_empty()
+        && schema.fields().iter().all(|f| f.metadata().is_empty())
+    {
+        ArrowMetadataStatus::Clean
+    } else {
+        ArrowMetadataStatus::Present
+    }
+}
+
+fn inspect_arrow_metadata(batch: &PyBatch) -> PyResult<ArrowMetadataStatus> {
+    batch.read_inner(|inner| {
+        inner
+            .table_payload()
+            .map_or(ArrowMetadataStatus::NotTable, |table| {
+                classify_schema_metadata(table.schema())
+            })
+    })
+}
+
+fn strip_and_wrap(py: Python<'_>, batch: &PyBatch) -> PyResult<Py<PyBatch>> {
+    let inner = batch.clone_inner()?;
+    let stripped = strip_table_arrow_metadata(&inner)?;
+    Py::new(py, PyBatch::from_inner(stripped))
 }
 
 fn strip_table_arrow_metadata(inner: &calc_flow::Batch) -> PyResult<calc_flow::Batch> {
