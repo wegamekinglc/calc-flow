@@ -6,7 +6,9 @@
 //! returned, and an explicit schema that disagrees with the payload fails
 //! closed.
 
-use std::io::{Cursor, Write};
+use std::io::Cursor;
+#[cfg(all(feature = "websocket", target_os = "linux"))]
+use std::io::Write;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow_json::reader::infer_json_schema_from_iterator;
@@ -147,11 +149,40 @@ impl FormatEncoder for JsonLinesCodec {
     }
 
     fn encode(&self, batch: &Batch) -> Result<Vec<u8>> {
-        self.write(batch, Vec::new(), false)
+        let mut out = Vec::new();
+        self.encode_into(batch, &mut out, false)?;
+        Ok(out)
     }
 }
 
 impl JsonLinesCodec {
+    /// Encodes `batch` into an existing byte buffer, reusing its capacity
+    /// across batches on streaming sinks.
+    pub(crate) fn encode_into(
+        &self,
+        batch: &Batch,
+        out: &mut Vec<u8>,
+        explicit_nulls: bool,
+    ) -> Result<()> {
+        let payload = batch.table_payload().map_err(|_| {
+            codec_error(
+                &self.identity,
+                "encode",
+                "newline JSON encodes table batches only",
+            )
+        })?;
+        let mut writer = WriterBuilder::new()
+            .with_explicit_nulls(explicit_nulls)
+            .build::<_, LineDelimited>(out);
+        for record in payload.batches() {
+            writer
+                .write(record)
+                .map_err(|error| codec_error(&self.identity, "encode", &error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "websocket", target_os = "linux"))]
     pub(crate) fn write<W: Write>(
         &self,
         batch: &Batch,

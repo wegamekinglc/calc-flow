@@ -7,12 +7,15 @@
 //! sink commits through Kafka transactions with a transactional ID
 //! derived from the pipeline and sink identity, never from secrets.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arrow::datatypes::SchemaRef;
+use arrow::ipc::reader::StreamReader as ArrowIpcStreamReader;
+use arrow::ipc::writer::StreamWriter as ArrowIpcStreamWriter;
+use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use calc_flow::{
     ArrowFieldSpec, Batch, BatchMetadata, CalcFlowError, CompiledProjectSource, ConnectorError,
@@ -26,13 +29,13 @@ use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::Message;
-use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
+use rdkafka::producer::Producer;
 use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::{Offset, config::ClientConfig};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::arrow_schema::schema_from_spec;
+use crate::arrow_schema::{bounded_table_batch, schema_from_spec};
 use crate::csv::CsvCodec;
 use crate::json_lines::JsonLinesCodec;
 use crate::options::{bool_option, required_string, u64_option};
@@ -44,7 +47,7 @@ mod ready_batch;
 mod sink_producer;
 
 use ready_batch::{MESSAGE_LIMIT_OPTION, ReadyBatching, message_limit};
-use sink_producer::PipelinedKafkaProducer;
+use sink_producer::{NativeProducer, PipelinedKafkaProducer, StagedEpochBuffer};
 
 /// The connector implementation version.
 pub const IDENTITY_VERSION: &str = "2.0.0";
@@ -94,11 +97,14 @@ fn connector_failure(operation: &str, detail: &str) -> ConnectorError {
     )
 }
 
+const ARROW_IPC_FORMAT: &str = "arrow_ipc";
+const ARROW_IPC_VERSION: &str = "1";
+
 type ProducerCall =
-    Box<dyn FnOnce(&FutureProducer) -> rdkafka::error::KafkaResult<()> + Send + 'static>;
+    Box<dyn FnOnce(&NativeProducer) -> rdkafka::error::KafkaResult<()> + Send + 'static>;
 
 struct ProducerCommand {
-    producer: FutureProducer,
+    producer: NativeProducer,
     call: ProducerCall,
     response: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
 }
@@ -132,14 +138,14 @@ fn spawn_producer_actor() -> tokio::sync::mpsc::UnboundedSender<ProducerCommand>
 
 async fn send_producer_call(
     sender: &tokio::sync::mpsc::UnboundedSender<ProducerCommand>,
-    producer: &FutureProducer,
+    producer: &NativeProducer,
     operation: &'static str,
-    call: impl FnOnce(&FutureProducer) -> rdkafka::error::KafkaResult<()> + Send + 'static,
+    call: impl FnOnce(&NativeProducer) -> rdkafka::error::KafkaResult<()> + Send + 'static,
 ) -> Result<()> {
     let (response, completed) = tokio::sync::oneshot::channel();
     sender
         .send(ProducerCommand {
-            producer: producer.clone(),
+            producer: Arc::clone(producer),
             call: Box::new(call),
             response,
         })
@@ -151,9 +157,9 @@ async fn send_producer_call(
 }
 
 fn start_transaction_init(
-    producer: &FutureProducer,
+    producer: &NativeProducer,
 ) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>> {
-    let producer = producer.clone();
+    let producer = Arc::clone(producer);
     let (response, completed) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let result = producer
@@ -174,10 +180,10 @@ async fn finish_transaction_init(
 }
 
 async fn blocking_producer_call(
-    producer: &FutureProducer,
+    producer: &NativeProducer,
     lifecycle: &OnceLock<ProducerLifecycle>,
     operation: &'static str,
-    call: impl FnOnce(&FutureProducer) -> rdkafka::error::KafkaResult<()> + Send + 'static,
+    call: impl FnOnce(&NativeProducer) -> rdkafka::error::KafkaResult<()> + Send + 'static,
 ) -> Result<()> {
     let lifecycle = lifecycle.get_or_init(ProducerLifecycle::new);
     send_producer_call(&lifecycle.0, producer, operation, call).await
@@ -214,6 +220,8 @@ pub enum KafkaFormat {
     Json,
     /// CSV payloads.
     Csv,
+    /// Arrow IPC stream payloads for high-throughput columnar messaging.
+    ArrowIpc,
     /// One protobuf message per record value, decoded through a
     /// runtime-loaded descriptor set.
     Protobuf,
@@ -232,6 +240,7 @@ impl KafkaFormat {
         match value {
             "json" => Ok(Self::Json),
             "csv" => Ok(Self::Csv),
+            ARROW_IPC_FORMAT => Ok(Self::ArrowIpc),
             "protobuf" => Ok(Self::Protobuf),
             "custom" => Ok(Self::Custom),
             other => Err(CalcFlowError::InvalidArgument {
@@ -580,6 +589,14 @@ impl KafkaSourceConfig {
                 csv::IDENTITY_VERSION,
                 true,
             )?)),
+            KafkaFormat::ArrowIpc => {
+                let schema = if self.schema.is_empty() {
+                    None
+                } else {
+                    Some(schema_from_spec(&self.schema)?)
+                };
+                Ok(KafkaDecoder::ArrowIpc(schema))
+            }
             KafkaFormat::Protobuf => self.protobuf_decoder(),
             KafkaFormat::Custom => {
                 let identity =
@@ -628,6 +645,7 @@ enum KafkaDecoder {
     Json(JsonLinesCodec),
     FixedJson(SchemaRef),
     Csv(CsvCodec),
+    ArrowIpc(Option<SchemaRef>),
     Protobuf(ProtobufCodec),
     Custom(Arc<dyn FormatDecoder>),
 }
@@ -656,21 +674,76 @@ impl KafkaDecoder {
         let bounds = DecodeBounds::new(config.max_batch_rows, config.max_batch_bytes)?;
         match self {
             Self::Json(codec) => codec.decode(payload, &bounds, &config.schema),
-            Self::FixedJson(schema) => {
-                let record = crate::fixed_json::decode(
-                    payload,
-                    schema,
-                    usize::try_from(bounds.max_rows).unwrap_or(usize::MAX),
-                    usize::try_from(bounds.max_bytes).unwrap_or(usize::MAX),
-                )
-                .map_err(|detail| fail("decode", detail))?;
-                Batch::table(vec![record], BatchMetadata::default())
-            }
+            Self::FixedJson(schema) => decode_fixed_json_batch(payload, schema, &bounds),
             Self::Csv(codec) => codec.decode(payload, &bounds, &config.schema),
+            Self::ArrowIpc(expected) => decode_arrow_ipc(payload, &bounds, expected.as_ref()),
             Self::Protobuf(codec) => codec.decode(payload, &bounds, &config.schema),
             Self::Custom(decoder) => decoder.decode(payload, &bounds, &config.schema),
         }
     }
+}
+
+fn decode_fixed_json_batch(
+    payload: &[u8],
+    schema: &SchemaRef,
+    bounds: &DecodeBounds,
+) -> Result<Batch> {
+    let record = crate::fixed_json::decode(
+        payload,
+        schema,
+        usize::try_from(bounds.max_rows).unwrap_or(usize::MAX),
+        usize::try_from(bounds.max_bytes).unwrap_or(usize::MAX),
+    )
+    .map_err(|detail| fail("decode", detail))?;
+    Batch::table(vec![record], BatchMetadata::default())
+}
+
+fn arrow_ipc_format_id() -> FormatIdentity {
+    FormatIdentity::new(ARROW_IPC_FORMAT, ARROW_IPC_VERSION).expect("arrow_ipc identity is valid")
+}
+
+fn decode_arrow_ipc(
+    payload: &[u8],
+    bounds: &DecodeBounds,
+    expected_schema: Option<&SchemaRef>,
+) -> Result<Batch> {
+    let reader = ArrowIpcStreamReader::try_new(std::io::Cursor::new(payload), None)
+        .map_err(|error| fail("decode", &format!("invalid Arrow IPC payload: {error}")))?;
+    let schema = reader.schema();
+    if let Some(expected) = expected_schema
+        && schema != *expected
+    {
+        return Err(fail(
+            "decode",
+            "Arrow IPC payload schema does not match the declared Kafka schema",
+        ));
+    }
+    let mut batches = Vec::new();
+    for item in reader {
+        let record =
+            item.map_err(|error| fail("decode", &format!("invalid Arrow IPC batch: {error}")))?;
+        batches.push(record);
+    }
+    if batches.is_empty() {
+        batches.push(RecordBatch::new_empty(schema));
+    }
+    bounded_table_batch(&arrow_ipc_format_id(), batches, bounds, ARROW_IPC_FORMAT, 0)
+}
+
+fn encode_arrow_ipc_into(batch: &Batch, out: &mut Vec<u8>) -> Result<()> {
+    let table = batch
+        .table_payload()
+        .map_err(|_| fail("encode", "Arrow IPC encodes table batches only"))?;
+    let mut writer = ArrowIpcStreamWriter::try_new(out, table.schema().as_ref())
+        .map_err(|error| fail("encode", &format!("Arrow IPC writer failed: {error}")))?;
+    for record in table.batches() {
+        writer
+            .write(record)
+            .map_err(|error| fail("encode", &format!("Arrow IPC write failed: {error}")))?;
+    }
+    writer
+        .finish()
+        .map_err(|error| fail("encode", &format!("Arrow IPC finish failed: {error}")))
 }
 
 /// Shared registry of trusted payload decoders for the custom Kafka format.
@@ -717,7 +790,7 @@ impl KafkaDecoderRegistry {
         let identity = decoder.identity();
         if matches!(
             identity.name.as_ref(),
-            "json" | "csv" | "protobuf" | "custom"
+            "json" | "csv" | ARROW_IPC_FORMAT | "protobuf" | "custom"
         ) {
             return Err(CalcFlowError::InvalidArgument {
                 field: "decoder".into(),
@@ -1077,7 +1150,11 @@ impl KafkaSource {
             let Some(message) = poll_borrowed_message(&self.consumer).await? else {
                 return Ok(SourceEvent::Idle);
             };
-            decoder.accept(&message, &self.config.topic)?;
+            if let Some((batch, partition, offset)) =
+                decoder.try_decode_borrowed(&message, &self.config.topic)?
+            {
+                return self.admit_ordinary(&batch, partition, offset);
+            }
         }
         // With a buffered value, dropping this poll cannot skip a record or
         // complete a request after close. No offset is built before decode.
@@ -1569,7 +1646,7 @@ impl KafkaSinkConfig {
 /// The shared rejection of the source-only payload formats, kept in one
 /// place so sink validation and sink encoding cannot drift apart.
 const SINK_FORMAT_MESSAGE: &str =
-    "protobuf and custom payloads decode from Kafka only; sinks encode json and csv";
+    "protobuf and custom payloads decode from Kafka only; sinks encode json, csv, and arrow_ipc";
 
 /// Guards one parsed format against the source-only codecs.
 fn ensure_sink_format(format: KafkaFormat) -> Result<()> {
@@ -1605,26 +1682,37 @@ fn parse_sink_format(options: &JsonMap) -> Result<KafkaFormat> {
     Ok(format)
 }
 
-/// Encodes one batch into the sink payload for its format.
-///
-/// # Errors
-///
-/// Returns the codec's safe encode error, or the shared sink-format
-/// rejection when the format is source-only — unreachable for options
-/// parsed through [`KafkaSinkConfig::from_options`].
-fn encode_kafka_payload(format: KafkaFormat, batch: &Batch) -> Result<Vec<u8>> {
+/// Encodes one batch into a reusable sink buffer for its format.
+fn encode_kafka_payload_into(format: KafkaFormat, batch: &Batch, out: &mut Vec<u8>) -> Result<()> {
     use calc_flow::FormatEncoder as _;
+    out.clear();
     match format {
-        KafkaFormat::Json => JsonLinesCodec::new(json_lines::IDENTITY_VERSION)?.encode(batch),
-        KafkaFormat::Csv => CsvCodec::new(csv::IDENTITY_VERSION, true)?.encode(batch),
+        KafkaFormat::Json => {
+            JsonLinesCodec::new(json_lines::IDENTITY_VERSION)?.encode_into(batch, out, false)
+        }
+        KafkaFormat::Csv => {
+            let encoded = CsvCodec::new(csv::IDENTITY_VERSION, true)?.encode(batch)?;
+            out.extend_from_slice(&encoded);
+            Ok(())
+        }
+        KafkaFormat::ArrowIpc => encode_arrow_ipc_into(batch, out),
         KafkaFormat::Protobuf | KafkaFormat::Custom => Err(fail("encode", SINK_FORMAT_MESSAGE)),
     }
+}
+
+/// Encodes one batch into the sink payload for its format.
+#[cfg(test)]
+fn encode_kafka_payload(format: KafkaFormat, batch: &Batch) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_kafka_payload_into(format, batch, &mut out)?;
+    Ok(out)
 }
 
 fn kafka_format_name(format: KafkaFormat) -> &'static str {
     match format {
         KafkaFormat::Json => "json",
         KafkaFormat::Csv => "csv",
+        KafkaFormat::ArrowIpc => ARROW_IPC_FORMAT,
         KafkaFormat::Protobuf => "protobuf",
         KafkaFormat::Custom => "custom",
     }
@@ -1856,128 +1944,15 @@ fn required_decoder_field<'a>(decoder: &'a Value, key: &str) -> Result<&'a str> 
 pub struct TransactionalKafkaSink {
     config: KafkaSinkConfig,
     password: Option<SecretHandle>,
-    producer: FutureProducer,
+    producer: PipelinedKafkaProducer,
     lifecycle: OnceLock<ProducerLifecycle>,
     init_inflight: Option<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>>,
     active: bool,
     staged_rows: u64,
-    pending_records: Vec<Vec<u8>>,
-    pending_bytes: u64,
+    staged: StagedEpochBuffer,
+    encode_buf: Vec<u8>,
     pending_schema_hash: Option<String>,
     cached_schema_hash: Option<(SchemaRef, String)>,
-    deliveries: TransactionDeliveries,
-}
-
-#[derive(Default)]
-struct TransactionDeliveries {
-    pending: VecDeque<(usize, DeliveryFuture)>,
-    bytes: usize,
-    failure: Option<ConnectorError>,
-}
-
-impl TransactionDeliveries {
-    const MAX_RECORDS: usize = 128;
-    const MAX_BYTES: usize = 8 * 1024 * 1024;
-
-    async fn enqueue(
-        &mut self,
-        producer: &FutureProducer,
-        topic: &str,
-        payload: &[u8],
-        operation: &str,
-    ) -> Result<()> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone().into());
-        }
-
-        self.reserve_window(payload.len(), operation).await?;
-        self.send_record(producer, topic, payload, operation).await
-    }
-
-    async fn reserve_window(&mut self, payload_bytes: usize, operation: &str) -> Result<()> {
-        // Preserve support for a single large record up to the existing
-        // staging and producer limits by admitting it with an empty window.
-        while !self.pending.is_empty()
-            && (self.pending.len() >= Self::MAX_RECORDS
-                || self.bytes.saturating_add(payload_bytes) > Self::MAX_BYTES)
-        {
-            self.acknowledge_next(operation).await?;
-        }
-
-        Ok(())
-    }
-
-    async fn send_record(
-        &mut self,
-        producer: &FutureProducer,
-        topic: &str,
-        payload: &[u8],
-        operation: &str,
-    ) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut record = FutureRecord::<(), _>::to(topic).payload(payload);
-        loop {
-            match producer.send_result(record) {
-                Ok(delivery) => {
-                    self.pending.push_back((payload.len(), delivery));
-                    self.bytes += payload.len();
-                    return Ok(());
-                }
-                Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), retry))
-                    if tokio::time::Instant::now() < deadline =>
-                {
-                    record = retry;
-                    self.wait_for_queue(operation).await?;
-                }
-                Err((error, _)) => {
-                    return Err(self.fail(operation, &format!("Kafka enqueue failed: {error}")));
-                }
-            }
-        }
-    }
-
-    async fn wait_for_queue(&mut self, operation: &str) -> Result<()> {
-        if self.pending.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(())
-        } else {
-            self.acknowledge_next(operation).await
-        }
-    }
-
-    async fn acknowledge_next(&mut self, operation: &str) -> Result<()> {
-        let Some((bytes, delivery)) = self.pending.front_mut() else {
-            return Ok(());
-        };
-        // Retain ownership until the ACK arrives even if the caller's wait
-        // is cancelled. Abort can then discard the entire window together.
-        let result = delivery.await;
-        self.bytes -= *bytes;
-        self.pending.pop_front();
-        match result {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err((error, _))) => {
-                Err(self.fail(operation, &format!("Kafka delivery ACK failed: {error}")))
-            }
-            Err(_) => Err(self.fail(operation, "Kafka delivery ACK channel closed")),
-        }
-    }
-
-    async fn drain(&mut self, operation: &str) -> Result<()> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone().into());
-        }
-        while !self.pending.is_empty() {
-            self.acknowledge_next(operation).await?;
-        }
-        Ok(())
-    }
-
-    fn fail(&mut self, operation: &str, detail: &str) -> CalcFlowError {
-        let error = connector_failure(operation, detail);
-        self.failure = Some(error.clone());
-        error.into()
-    }
 }
 
 const PREPARED_RECORDS_SEGMENT: &str = "records";
@@ -2009,9 +1984,7 @@ impl TransactionalKafkaSink {
         for (key, value) in producer_options {
             client.set(*key, value);
         }
-        let producer: FutureProducer = client
-            .create()
-            .map_err(|error| fail("open", &error.to_string()))?;
+        let producer = PipelinedKafkaProducer::new(&client)?;
         Ok(Self {
             config,
             password,
@@ -2020,11 +1993,10 @@ impl TransactionalKafkaSink {
             init_inflight: None,
             active: false,
             staged_rows: 0,
-            pending_records: Vec::new(),
-            pending_bytes: 0,
+            staged: StagedEpochBuffer::new(),
+            encode_buf: Vec::new(),
             pending_schema_hash: None,
             cached_schema_hash: None,
-            deliveries: TransactionDeliveries::default(),
         })
     }
 
@@ -2039,15 +2011,70 @@ impl TransactionalKafkaSink {
         hash
     }
 
-    async fn write_ledger_marker(&self, epoch: calc_flow::Epoch, evidence: &JsonMap) -> Result<()> {
+    fn validate_epoch_schema(&mut self, batch: &Batch) -> Result<String> {
+        let table = batch
+            .table_payload()
+            .map_err(|_| fail("write", "the Kafka sink writes table batches only"))?;
+        let schema_hash = self.schema_hash_for(table.schema());
+        if self
+            .pending_schema_hash
+            .as_ref()
+            .is_some_and(|pending| pending != &schema_hash)
+        {
+            return Err(fail(
+                "write",
+                "all batches in one epoch must use the same Arrow schema",
+            ));
+        }
+        Ok(schema_hash)
+    }
+
+    fn check_epoch_bounds(&self, batch_rows: usize, payload_len: usize) -> Result<u64> {
+        let rows = u64::try_from(batch_rows).unwrap_or(u64::MAX);
+        let next_rows = self
+            .staged_rows
+            .checked_add(rows)
+            .ok_or_else(|| fail("write", "Kafka epoch row count exhausted u64"))?;
+        let next_bytes = self
+            .staged
+            .payload_bytes()
+            .checked_add(u64::try_from(payload_len).unwrap_or(u64::MAX))
+            .ok_or_else(|| fail("write", "Kafka epoch byte count exhausted u64"))?;
+        if next_rows > self.config.max_epoch_rows {
+            return Err(fail(
+                "write",
+                &format!(
+                    "Kafka epoch row limit exceeded: {next_rows} > {}",
+                    self.config.max_epoch_rows
+                ),
+            ));
+        }
+        if next_bytes > self.config.max_epoch_bytes {
+            return Err(fail(
+                "write",
+                &format!(
+                    "Kafka epoch byte limit exceeded: {next_bytes} > {}",
+                    self.config.max_epoch_bytes
+                ),
+            ));
+        }
+        Ok(next_rows)
+    }
+
+    async fn write_ledger_marker(
+        &self,
+        epoch: calc_flow::Epoch,
+        evidence: &JsonMap,
+        operation: &str,
+    ) -> Result<()> {
         let segment_sha256 = evidence
             .get("segment_sha256")
             .and_then(Value::as_str)
-            .ok_or_else(|| fail("commit", "prepared segment hash is missing"))?;
+            .ok_or_else(|| fail(operation, "prepared segment hash is missing"))?;
         let schema_hash = evidence
             .get("schema_hash")
             .and_then(Value::as_str)
-            .ok_or_else(|| fail("commit", "prepared schema hash is missing"))?;
+            .ok_or_else(|| fail(operation, "prepared schema hash is missing"))?;
         let payload = serde_json::to_vec(&BTreeMap::from([
             ("epoch", Value::from(epoch.as_u64())),
             (
@@ -2062,17 +2089,17 @@ impl TransactionalKafkaSink {
             ("schema_hash", Value::String(schema_hash.into())),
             ("segment_sha256", Value::String(segment_sha256.to_string())),
         ]))
-        .map_err(|error| fail("commit", &error.to_string()))?;
-        let key = self.config.transactional_id.as_bytes().to_vec();
-        let record = FutureRecord::<Vec<u8>, Vec<u8>>::to(&self.config.ledger_topic)
-            .partition(0)
-            .key(&key)
-            .payload(&payload);
+        .map_err(|error| fail(operation, &error.to_string()))?;
         self.producer
-            .send(record, Duration::from_secs(10))
-            .await
-            .map_err(|(error, _)| fail("commit", &error.to_string()))?;
-        Ok(())
+            .enqueue_keyed_partition(
+                &self.config.ledger_topic,
+                0,
+                self.config.transactional_id.as_bytes(),
+                &payload,
+                operation,
+            )
+            .await?;
+        self.producer.drain(operation).await
     }
 
     // The ledger scan is one bounded protocol state machine; splitting its
@@ -2136,7 +2163,7 @@ impl TransactionalKafkaSink {
     // transactional producer can publish user data.
     // #lizard forgives
     async fn preflight_ledger(&self) -> Result<()> {
-        let producer = self.producer.clone();
+        let producer = Arc::clone(self.producer.raw());
         let ledger_topic = self.config.ledger_topic.clone();
         let metadata = tokio::task::spawn_blocking(move || {
             producer
@@ -2223,6 +2250,7 @@ fn validate_ledger_marker_schema(marker: &KafkaLedgerMarker, evidence: &JsonMap)
     }
 }
 
+#[cfg(test)]
 fn encode_records(records: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut encoded = Vec::new();
     encoded.extend_from_slice(
@@ -2298,6 +2326,7 @@ fn decode_records(encoded: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(records)
 }
 
+#[cfg(test)]
 fn validate_prepared_evidence(
     config: &KafkaSinkConfig,
     epoch: calc_flow::Epoch,
@@ -2379,15 +2408,15 @@ fn validate_prepared_segment_metadata(evidence: &JsonMap) -> Result<()> {
     Ok(())
 }
 
-fn prepared_kafka_evidence(
+fn prepared_kafka_evidence_from_digest(
     config: &KafkaSinkConfig,
     epoch: calc_flow::Epoch,
     messages: u64,
     schema_hash: &str,
-    records: &[Vec<u8>],
-) -> Result<JsonMap> {
-    let segment = encode_records(records)?;
-    Ok(BTreeMap::from([
+    segment_bytes: u64,
+    segment_sha256: &str,
+) -> JsonMap {
+    BTreeMap::from([
         (
             "transactional_id".into(),
             Value::String(config.transactional_id.clone()),
@@ -2408,15 +2437,31 @@ fn prepared_kafka_evidence(
             "segment_id".into(),
             Value::String(PREPARED_RECORDS_SEGMENT.into()),
         ),
-        (
-            "segment_bytes".into(),
-            Value::from(u64::try_from(segment.len()).unwrap_or(u64::MAX)),
-        ),
+        ("segment_bytes".into(), Value::from(segment_bytes)),
         (
             "segment_sha256".into(),
-            Value::String(crate::evidence::sha256_hex(&segment)),
+            Value::String(segment_sha256.to_owned()),
         ),
-    ]))
+    ])
+}
+
+#[cfg(test)]
+fn prepared_kafka_evidence(
+    config: &KafkaSinkConfig,
+    epoch: calc_flow::Epoch,
+    messages: u64,
+    schema_hash: &str,
+    records: &[Vec<u8>],
+) -> Result<JsonMap> {
+    let segment = encode_records(records)?;
+    Ok(prepared_kafka_evidence_from_digest(
+        config,
+        epoch,
+        messages,
+        schema_hash,
+        u64::try_from(segment.len()).unwrap_or(u64::MAX),
+        &crate::evidence::sha256_hex(&segment),
+    ))
 }
 
 #[async_trait]
@@ -2424,7 +2469,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
     async fn open(&mut self) -> Result<()> {
         let completion = self
             .init_inflight
-            .get_or_insert_with(|| start_transaction_init(&self.producer));
+            .get_or_insert_with(|| start_transaction_init(self.producer.raw()));
         let initialized = finish_transaction_init(completion).await;
         self.init_inflight = None;
         initialized?;
@@ -2446,13 +2491,15 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
             ));
         }
         self.active = true;
-        blocking_producer_call(&self.producer, &self.lifecycle, "begin_epoch", |producer| {
-            producer.begin_transaction()
-        })
+        blocking_producer_call(
+            self.producer.raw(),
+            &self.lifecycle,
+            "begin_epoch",
+            |producer| producer.begin_transaction(),
+        )
         .await?;
         self.staged_rows = 0;
-        self.pending_records.clear();
-        self.pending_bytes = 0;
+        self.staged.clear();
         self.pending_schema_hash = None;
         Ok(())
     }
@@ -2461,53 +2508,13 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         if !self.active {
             return Err(fail("write", "write before begin_epoch"));
         }
-        let payload = encode_kafka_payload(self.config.format, batch)?;
-        let table = batch
-            .table_payload()
-            .map_err(|_| fail("write", "the Kafka sink writes table batches only"))?;
-        let schema_hash = self.schema_hash_for(table.schema());
-        if self
-            .pending_schema_hash
-            .as_ref()
-            .is_some_and(|pending| pending != &schema_hash)
-        {
-            return Err(fail(
-                "write",
-                "all batches in one epoch must use the same Arrow schema",
-            ));
-        }
-        let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
-        let next_rows = self
-            .staged_rows
-            .checked_add(rows)
-            .ok_or_else(|| fail("write", "Kafka epoch row count exhausted u64"))?;
-        let next_bytes = self
-            .pending_bytes
-            .checked_add(u64::try_from(payload.len()).unwrap_or(u64::MAX))
-            .ok_or_else(|| fail("write", "Kafka epoch byte count exhausted u64"))?;
-        if next_rows > self.config.max_epoch_rows {
-            return Err(fail(
-                "write",
-                &format!(
-                    "Kafka epoch row limit exceeded: {next_rows} > {}",
-                    self.config.max_epoch_rows
-                ),
-            ));
-        }
-        if next_bytes > self.config.max_epoch_bytes {
-            return Err(fail(
-                "write",
-                &format!(
-                    "Kafka epoch byte limit exceeded: {next_bytes} > {}",
-                    self.config.max_epoch_bytes
-                ),
-            ));
-        }
-        self.deliveries
-            .enqueue(&self.producer, &self.config.topic, &payload, "write")
+        let schema_hash = self.validate_epoch_schema(batch)?;
+        encode_kafka_payload_into(self.config.format, batch, &mut self.encode_buf)?;
+        let next_rows = self.check_epoch_bounds(batch.num_rows(), self.encode_buf.len())?;
+        self.producer
+            .enqueue_for(&self.config.topic, &self.encode_buf, "write")
             .await?;
-        self.pending_records.push(payload);
-        self.pending_bytes = next_bytes;
+        self.staged.push(&self.encode_buf)?;
         self.staged_rows = next_rows;
         self.pending_schema_hash = Some(schema_hash);
         Ok(())
@@ -2517,18 +2524,20 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         if !self.active {
             return Err(fail("pre_commit", "pre_commit before begin_epoch"));
         }
-        self.deliveries.drain("pre_commit").await?;
+        self.producer.drain("pre_commit").await?;
         let schema_hash = self
             .pending_schema_hash
             .clone()
             .unwrap_or_else(|| kafka_schema_hash(self.config.format, None));
-        prepared_kafka_evidence(
+        let (segment_bytes, segment_sha256) = self.staged.finalize();
+        Ok(prepared_kafka_evidence_from_digest(
             &self.config,
             epoch,
             self.staged_rows,
             &schema_hash,
-            &self.pending_records,
-        )
+            segment_bytes,
+            segment_sha256,
+        ))
     }
 
     async fn pre_commit_segments(
@@ -2537,7 +2546,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         Ok(BTreeMap::from([(
             PREPARED_RECORDS_SEGMENT.into(),
-            encode_records(&self.pending_records)?,
+            self.staged.take_segment(),
         )]))
     }
 
@@ -2545,26 +2554,21 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         if !self.active {
             return Err(fail("commit", "commit without an active transaction"));
         }
-        self.deliveries.drain("commit").await?;
+        self.producer.drain("commit").await?;
         let live_schema_hash = self
             .pending_schema_hash
             .clone()
             .unwrap_or_else(|| kafka_schema_hash(self.config.format, None));
-        validate_prepared_evidence(
-            &self.config,
-            epoch,
-            pre_commit,
-            &self.pending_records,
-            Some(&live_schema_hash),
-        )?;
-        self.write_ledger_marker(epoch, pre_commit).await?;
-        blocking_producer_call(&self.producer, &self.lifecycle, "commit", |producer| {
+        validate_prepared_metadata(&self.config, epoch, pre_commit, Some(&live_schema_hash))?;
+        self.staged.validate_evidence(pre_commit)?;
+        self.write_ledger_marker(epoch, pre_commit, "commit")
+            .await?;
+        blocking_producer_call(self.producer.raw(), &self.lifecycle, "commit", |producer| {
             producer.commit_transaction(Duration::from_secs(30))
         })
         .await?;
         self.active = false;
-        self.pending_records.clear();
-        self.pending_bytes = 0;
+        self.staged.clear();
         self.pending_schema_hash = None;
         Ok(())
     }
@@ -2575,15 +2579,14 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
         _pre_commit: Option<&JsonMap>,
     ) -> Result<()> {
         if self.active {
-            blocking_producer_call(&self.producer, &self.lifecycle, "abort", |producer| {
+            blocking_producer_call(self.producer.raw(), &self.lifecycle, "abort", |producer| {
                 producer.abort_transaction(Duration::from_secs(30))
             })
             .await?;
             self.active = false;
         }
-        self.deliveries = TransactionDeliveries::default();
-        self.pending_records.clear();
-        self.pending_bytes = 0;
+        self.producer.clear_failure();
+        self.staged.clear();
         self.pending_schema_hash = None;
         Ok(())
     }
@@ -2641,27 +2644,32 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
                 "prepared Kafka record segment is missing and no matching epoch was committed",
             )
         })?;
-        blocking_producer_call(&self.producer, &self.lifecycle, "recover", |producer| {
-            producer.begin_transaction()
-        })
+        blocking_producer_call(
+            self.producer.raw(),
+            &self.lifecycle,
+            "recover",
+            |producer| producer.begin_transaction(),
+        )
         .await?;
         for payload in &records {
-            let record = FutureRecord::<Vec<u8>, Vec<u8>>::to(&self.config.topic).payload(payload);
             self.producer
-                .send(record, Duration::from_secs(10))
-                .await
-                .map_err(|(error, _)| fail("recover", &error.to_string()))?;
+                .enqueue_for(&self.config.topic, payload, "recover")
+                .await?;
         }
-        self.write_ledger_marker(recovery.epoch(), recovery.pre_commit())
+        self.producer.drain("recover").await?;
+        self.write_ledger_marker(recovery.epoch(), recovery.pre_commit(), "recover")
             .await?;
-        blocking_producer_call(&self.producer, &self.lifecycle, "recover", |producer| {
-            producer.commit_transaction(Duration::from_secs(30))
-        })
+        blocking_producer_call(
+            self.producer.raw(),
+            &self.lifecycle,
+            "recover",
+            |producer| producer.commit_transaction(Duration::from_secs(30)),
+        )
         .await
     }
 
     async fn close(&mut self) -> Result<()> {
-        blocking_producer_call(&self.producer, &self.lifecycle, "close", |producer| {
+        blocking_producer_call(self.producer.raw(), &self.lifecycle, "close", |producer| {
             producer.flush(Duration::from_secs(30))
         })
         .await?;
@@ -2673,6 +2681,7 @@ impl TransactionalStreamSink for TransactionalKafkaSink {
 pub struct OrdinaryKafkaSink {
     config: KafkaSinkConfig,
     producer: PipelinedKafkaProducer,
+    encode_buf: Vec<u8>,
     sequence: u64,
 }
 
@@ -2708,6 +2717,7 @@ impl OrdinaryKafkaSink {
         Ok(Self {
             config,
             producer,
+            encode_buf: Vec::new(),
             sequence: 0,
         })
     }
@@ -2720,9 +2730,11 @@ impl StreamSink for OrdinaryKafkaSink {
     }
 
     async fn write(&mut self, batch: &Batch) -> Result<()> {
-        let payload = encode_kafka_payload(self.config.format, batch)?;
+        encode_kafka_payload_into(self.config.format, batch, &mut self.encode_buf)?;
         self.sequence += 1;
-        self.producer.enqueue(&self.config.topic, &payload).await
+        self.producer
+            .enqueue(&self.config.topic, &self.encode_buf)
+            .await
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -3067,9 +3079,12 @@ impl ConnectorSinkFactory for KafkaSinkFactory {
         result.config_schema.retain(|key, _| {
             SHARED.contains(&key.as_str()) || SINK_ONLY_OPTIONS.contains(&key.as_str())
         });
-        result
-            .formats
-            .retain(|format| matches!(format.name.as_ref(), json_lines::IDENTITY | csv::IDENTITY));
+        result.formats.retain(|format| {
+            matches!(
+                format.name.as_ref(),
+                json_lines::IDENTITY | csv::IDENTITY | ARROW_IPC_FORMAT
+            )
+        });
         result
     }
 
@@ -3143,6 +3158,7 @@ fn kafka_connector_descriptor() -> ConnectorDescriptor {
             FormatIdentity::new(json_lines::IDENTITY, json_lines::IDENTITY_VERSION)
                 .expect("json identity"),
             FormatIdentity::new(csv::IDENTITY, csv::IDENTITY_VERSION).expect("csv identity"),
+            arrow_ipc_format_id(),
             FormatIdentity::new(protobuf::IDENTITY, protobuf::IDENTITY_VERSION)
                 .expect("protobuf identity"),
             FormatIdentity::new(crate::CUSTOM_FORMAT_IDENTITY, crate::CUSTOM_FORMAT_VERSION)
@@ -3307,13 +3323,12 @@ mod tests {
 
     #[tokio::test]
     async fn producer_lifecycle_call_runs_off_the_async_worker() {
-        let producer: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", "127.0.0.1:1")
-            .create()
-            .unwrap();
+        let mut client = ClientConfig::new();
+        client.set("bootstrap.servers", "127.0.0.1:1");
+        let producer = PipelinedKafkaProducer::new(&client).unwrap();
         let async_worker = std::thread::current().id();
         let lifecycle = OnceLock::new();
-        blocking_producer_call(&producer, &lifecycle, "test", move |_| {
+        blocking_producer_call(producer.raw(), &lifecycle, "test", move |_| {
             assert_ne!(std::thread::current().id(), async_worker);
             Ok(())
         })
@@ -3323,16 +3338,15 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_lifecycle_wait_keeps_late_begin_before_abort() {
-        let producer: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", "127.0.0.1:1")
-            .create()
-            .unwrap();
+        let mut client = ClientConfig::new();
+        client.set("bootstrap.servers", "127.0.0.1:1");
+        let producer = PipelinedKafkaProducer::new(&client).unwrap();
         let lifecycle = OnceLock::new();
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (started, started_rx) = std::sync::mpsc::channel();
         let begin_order = Arc::clone(&order);
         let mut begin = Box::pin(blocking_producer_call(
-            &producer,
+            producer.raw(),
             &lifecycle,
             "begin",
             move |_| {
@@ -3350,7 +3364,7 @@ mod tests {
         started_rx.recv().unwrap();
         drop(begin);
         let abort_order = Arc::clone(&order);
-        blocking_producer_call(&producer, &lifecycle, "abort", move |_| {
+        blocking_producer_call(producer.raw(), &lifecycle, "abort", move |_| {
             abort_order.lock().unwrap().push("abort");
             Ok(())
         })
@@ -4406,6 +4420,62 @@ mod tests {
         assert!(
             KafkaSinkConfig::from_options(&sink_opts).is_err(),
             "transactional sinks must reject acks != all"
+        );
+    }
+
+    #[test]
+    fn kafka_arrow_ipc_format_parses_and_round_trips_schema() {
+        let format = KafkaFormat::parse("arrow_ipc").expect("arrow_ipc format parses");
+        let batch = sample_batch();
+        let encoded = encode_kafka_payload(format, &batch).expect("arrow_ipc encodes");
+        let mut src_opts = source_options("arrow_ipc");
+        src_opts.insert(
+            "schema".into(),
+            serde_json::json!([{"name": "a", "data_type": "int64", "nullable": false}]),
+        );
+        let cfg = KafkaSourceConfig::from_options(&src_opts).expect("arrow_ipc source parses");
+        let decoded = cfg
+            .decode(&encoded, &KafkaDecoderRegistry::default())
+            .expect("arrow_ipc decodes");
+        assert_eq!(decoded.num_rows(), batch.num_rows());
+
+        // Empty batch round-trip preserves schema.
+        let empty_schema = batch.table_payload().unwrap().schema().clone();
+        let empty = Batch::table(
+            vec![RecordBatch::new_empty(empty_schema)],
+            BatchMetadata::default(),
+        )
+        .unwrap();
+        let empty_encoded = encode_kafka_payload(format, &empty).unwrap();
+        let empty_decoded = cfg
+            .decode(&empty_encoded, &KafkaDecoderRegistry::default())
+            .unwrap();
+        assert_eq!(empty_decoded.num_rows(), 0);
+
+        // Schema mismatch and corrupt payloads fail closed.
+        let mut wrong_opts = source_options("arrow_ipc");
+        wrong_opts.insert(
+            "schema".into(),
+            serde_json::json!([{"name": "id", "data_type": "string", "nullable": false}]),
+        );
+        let wrong_cfg = KafkaSourceConfig::from_options(&wrong_opts).unwrap();
+        assert!(
+            wrong_cfg
+                .decode(&encoded, &KafkaDecoderRegistry::default())
+                .is_err()
+        );
+        assert!(
+            cfg.decode(b"not-arrow-ipc", &KafkaDecoderRegistry::default())
+                .is_err()
+        );
+
+        // Sink descriptor advertises arrow_ipc.
+        let sink_desc = KafkaSinkFactory::new().write_descriptor();
+        assert!(
+            sink_desc
+                .formats
+                .iter()
+                .any(|f| f.name.as_ref() == ARROW_IPC_FORMAT)
         );
     }
 }
