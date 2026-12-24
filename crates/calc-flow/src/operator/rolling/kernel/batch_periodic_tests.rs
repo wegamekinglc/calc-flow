@@ -1875,6 +1875,68 @@ async fn batch_rolling_periodic_macd_single_fused_parallel_and_span1_bit_exact()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_periodic_decay_keeps_one_chunk_only_for_exact_values_that_fit() {
+    let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
+    let spec = RollingOutputSpec::Decay {
+        primitive_version: 1,
+        input: "price".into(),
+        output: "value".into(),
+        frame: RollingFrameSpec::Rows { size: 20 },
+        min_periods: 1,
+    };
+    let op = build_rolling_op(spec.clone(), ROLLING_STATE_LAYOUT_VERSION);
+    let schema = op.output_ports[0].schema().unwrap();
+    for (label, input, split) in [
+        ("exact", periodic_table(64_000, 64, 64_000), false),
+        (
+            "non-exact",
+            real_float_table(64_000, 64, 64_000, false),
+            true,
+        ),
+        ("oversized", periodic_table(64_001, 64, 64_001), true),
+    ] {
+        let batches = op
+            .compiled
+            .kernel_plan
+            .build_periodic_batch_output(
+                input.table_payload().unwrap(),
+                schema,
+                "roll",
+                crate::StateBudget::default(),
+            )
+            .unwrap()
+            .expect("decay should use the periodic kernel");
+        assert_eq!(
+            batches.len() > 1,
+            split,
+            "{label}: {} batches",
+            batches.len()
+        );
+        let actual = concat_batches(schema, &batches).unwrap();
+
+        let mut reference = build_rolling_op(spec.clone(), ROLLING_STATE_LAYOUT_VERSION);
+        reference
+            .set_state_budget(crate::StateBudget::new(100_000, 500_000_000).unwrap())
+            .unwrap();
+        let expected = reference
+            .process(
+                &BTreeMap::from([("input".into(), input)]),
+                &BatchOperatorContext { run: &run },
+            )
+            .await
+            .unwrap()
+            .remove("output")
+            .unwrap();
+        let expected = concat_batches(schema, expected.table_payload().unwrap().batches()).unwrap();
+        assert_eq!(
+            float_bits(&actual, "value"),
+            float_bits(&expected, "value"),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batch_rolling_periodic_adaptive_64k_single_batch_rank_splits_and_matches() {
     let single_64k = real_float_table(64_000, 64, 64_000, false);
     let run = RunContext::new(BTreeMap::new(), None, CancellationToken::new()).unwrap();
