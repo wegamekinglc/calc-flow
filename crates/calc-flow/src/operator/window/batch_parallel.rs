@@ -745,10 +745,10 @@ mod tests {
         let base = 1_700_000_000_000_000_i64;
         let times: Vec<Option<i64>> = (0..rows)
             .map(|r| {
-                if with_nulls && r % 503 == 0 {
+                if with_nulls && r.is_multiple_of(503) {
                     None
                 } else {
-                    Some(base + (r / symbols) as i64 * step_micros)
+                    Some(base + i64::try_from(r / symbols).unwrap() * step_micros)
                 }
             })
             .collect();
@@ -757,10 +757,11 @@ mod tests {
             .collect();
         let vals: Vec<Option<f64>> = (0..rows)
             .map(|r| {
-                if with_nulls && r % 197 == 0 {
+                if with_nulls && r.is_multiple_of(197) {
                     None
                 } else {
-                    Some(((r * 131 + 17) % 10_000) as f64 * 0.01 - 25.0)
+                    let scaled = u32::try_from((r * 131 + 17) % 10_000).unwrap();
+                    Some(f64::from(scaled) * 0.01 - 25.0)
                 }
             })
             .collect();
@@ -807,7 +808,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_finite_window_grouped_tumbling_and_hopping_match_serial() {
         let (schema, batch) = make_batch(40_000, 64, 150_000, true);
-        let tumbling = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let tumbling = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .group_by(["symbol"])
             .unwrap()
@@ -823,25 +824,22 @@ mod tests {
             .unwrap();
         run_window_both_modes(tumbling, Arc::clone(&schema), batch.clone()).await;
 
-        let hopping = WindowSpec::hopping(
-            "event_time",
-            Duration::from_secs(240),
-            Duration::from_secs(60),
-        )
-        .unwrap()
-        .group_by(["symbol"])
-        .unwrap()
-        .aggregate(AggregateFunction::Sum, "value", "v_sum")
-        .unwrap()
-        .aggregate(AggregateFunction::Count, "value", "v_cnt")
-        .unwrap();
+        let hopping =
+            WindowSpec::hopping("event_time", Duration::from_mins(4), Duration::from_mins(1))
+                .unwrap()
+                .group_by(["symbol"])
+                .unwrap()
+                .aggregate(AggregateFunction::Sum, "value", "v_sum")
+                .unwrap()
+                .aggregate(AggregateFunction::Count, "value", "v_cnt")
+                .unwrap();
         run_window_both_modes(hopping, schema, batch).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_finite_window_ungrouped_skewed_and_multiwindow_match_serial() {
         let (schema_s, batch_s) = make_batch(40_000, 64, 5_000, false);
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .aggregate(AggregateFunction::Sum, "value", "v_sum")
             .unwrap()
@@ -862,7 +860,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_finite_window_enforces_budget_and_cancellation() {
         let (schema, batch) = make_batch(40_000, 64, 150_000, false);
-        let spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+        let spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .group_by(["symbol"])
             .unwrap()

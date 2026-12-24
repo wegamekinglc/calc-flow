@@ -142,15 +142,19 @@ mod tests {
         ]));
         let base = 1_700_000_000_000_000_i64;
         let lt: Vec<i64> = (0..left_rows)
-            .map(|r| base + (r / syms) as i64 * 1_000_000)
+            .map(|r| base + i64::try_from(r / syms).unwrap() * 1_000_000)
             .collect();
         let lsym: Vec<String> = (0..left_rows)
             .map(|r| format!("S{:03}", r % syms))
             .collect();
-        let lv: Vec<f64> = (0..left_rows).map(|r| r as f64 * 0.5).collect();
+        let lv: Vec<f64> = (0..left_rows)
+            .map(|r| f64::from(u32::try_from(r).unwrap()) * 0.5)
+            .collect();
         let rt = vec![base; syms];
         let rsym: Vec<String> = (0..syms).map(|i| format!("S{i:03}")).collect();
-        let rf: Vec<f64> = (0..syms).map(|i| 1.0 + i as f64 * 0.01).collect();
+        let rf: Vec<f64> = (0..syms)
+            .map(|i| 1.0 + f64::from(u32::try_from(i).unwrap()) * 0.01)
+            .collect();
         let lrec = RecordBatch::try_new(
             Arc::clone(&ls),
             vec![
@@ -185,7 +189,7 @@ mod tests {
             ["sym"],
             "t_l",
             "t_r",
-            JoinTimeBounds::new(Duration::from_secs(86_400), Duration::from_secs(86_400)).unwrap(),
+            JoinTimeBounds::new(Duration::from_hours(24), Duration::from_hours(24)).unwrap(),
             JoinStateLimits::new(200_000, 128 * 1024 * 1024, 200_000).unwrap(),
         )
         .unwrap();

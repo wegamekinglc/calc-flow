@@ -142,22 +142,26 @@ mod tests {
         let syms = 64;
         let base = 1_700_000_000_000_000_i64;
         let rt: Vec<i64> = (0..rows)
-            .map(|r| base + (r / syms) as i64 * 1_000_000)
+            .map(|r| base + i64::try_from(r / syms).unwrap() * 1_000_000)
             .collect();
         let lt: Vec<i64> = (0..rows)
             .map(|r| {
-                let b = base + (r / syms) as i64 * 1_000_000;
+                let b = base + i64::try_from(r / syms).unwrap() * 1_000_000;
                 if aligned {
                     b
                 } else {
-                    b + 100_000 + ((r % 7) as i64) * 20_000
+                    b + 100_000 + i64::try_from(r % 7).unwrap() * 20_000
                 }
             })
             .collect();
         let s: Vec<String> = (0..rows).map(|r| format!("S{:03}", r % syms)).collect();
-        let seqs: Vec<u64> = (0..rows).map(|r| r as u64).collect();
-        let lp: Vec<f64> = (0..rows).map(|r| 100.0 + (r % 97) as f64).collect();
-        let rb: Vec<f64> = (0..rows).map(|r| 99.5 + (r % 89) as f64).collect();
+        let seqs: Vec<u64> = (0..rows).map(|r| u64::try_from(r).unwrap()).collect();
+        let lp: Vec<f64> = (0..rows)
+            .map(|r| 100.0 + f64::from(u32::try_from(r % 97).unwrap()))
+            .collect();
+        let rb: Vec<f64> = (0..rows)
+            .map(|r| 99.5 + f64::from(u32::try_from(r % 89).unwrap()))
+            .collect();
         let lrec = RecordBatch::try_new(
             Arc::clone(&ls),
             vec![

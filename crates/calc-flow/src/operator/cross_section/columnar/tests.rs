@@ -624,26 +624,27 @@ fn partitioned_test_record(timestamps: usize, entities: usize, sectors: usize) -
     ]));
     let mut times = Vec::with_capacity(rows);
     let mut ents = Vec::with_capacity(rows);
-    let mut secs: Vec<Option<String>> = Vec::with_capacity(rows);
+    let mut partitions: Vec<Option<String>> = Vec::with_capacity(rows);
     let mut seqs = Vec::with_capacity(rows);
     let mut xs = Vec::with_capacity(rows);
     let mut seq = 0_u64;
     for t in 0..timestamps {
-        let ts = 1_700_000_000_000_000_i64 + (t as i64) * 1_000_000;
+        let ts = 1_700_000_000_000_000_i64 + i64::try_from(t).unwrap() * 1_000_000;
         for e in 0..entities {
             times.push(ts);
             ents.push(format!("E{e:05}"));
-            let sec = if (e + t) % 19 == 0 {
+            let sec = if (e + t).is_multiple_of(19) {
                 None
             } else {
                 Some(format!("SEC_{:02}", (e * 7 + 3) % sectors))
             };
-            secs.push(sec);
+            partitions.push(sec);
             seqs.push(seq);
-            xs.push(if seq % 23 == 0 {
+            xs.push(if seq.is_multiple_of(23) {
                 None
             } else {
-                Some(((seq * 37) % 1000) as f64 * 0.1 - 50.0)
+                let scaled = u32::try_from((seq * 37) % 1000).unwrap();
+                Some(f64::from(scaled) * 0.1 - 50.0)
             });
             seq += 1;
         }
@@ -653,7 +654,7 @@ fn partitioned_test_record(timestamps: usize, entities: usize, sectors: usize) -
         vec![
             Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
             Arc::new(StringArray::from(ents)),
-            Arc::new(StringArray::from(secs)),
+            Arc::new(StringArray::from(partitions)),
             Arc::new(UInt64Array::from(seqs)),
             Arc::new(Float64Array::from(xs)),
         ],

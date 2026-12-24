@@ -2077,14 +2077,53 @@ mod join_tests {
         assert_eq!(metric.sort_operator_count, 0);
     }
 
+    fn make_fanout_expr(
+        id: &str,
+        exprs: Vec<String>,
+        in_fields: Vec<Field>,
+        out_fields: Vec<Field>,
+    ) -> crate::ExpressionOperator {
+        use crate::{BatchKind, ExpressionOperator, Port};
+        ExpressionOperator::new(id, "", exprs, None, vec![])
+            .unwrap()
+            .with_ports(
+                Port::new("input", BatchKind::Table, true, Some(in_fields)).unwrap(),
+                Port::new("output", BatchKind::Table, true, Some(out_fields)).unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn build_fanout_wave_batch(schema: Arc<Schema>) -> Batch {
+        use datafusion::arrow::array::{Float64Array, StringArray, TimestampMicrosecondArray};
+        use datafusion::arrow::record_batch::RecordBatch;
+        let rows = 4_096_usize;
+        let times = (0..rows)
+            .map(|r| 1_700_000_000_000_000_i64 + i64::try_from(r / 32).unwrap() * 1_000_000)
+            .collect::<Vec<_>>();
+        let syms = (0..rows)
+            .map(|r| format!("S{}", r % 16))
+            .collect::<Vec<_>>();
+        let vals = (0..rows)
+            .map(|r| f64::from(u32::try_from(r).unwrap()) * 0.25)
+            .collect::<Vec<_>>();
+        let rec = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
+                Arc::new(StringArray::from(syms)),
+                Arc::new(Float64Array::from(vals)),
+            ],
+        )
+        .unwrap();
+        Batch::table(vec![rec], BatchMetadata::default()).unwrap()
+    }
+
     fn build_fanout_wave_plan() -> (crate::BatchExecutionPlan, Batch) {
         use crate::{
-            AggregateFunction, BatchKind, Edge, ExpressionOperator, NodeOperator, PipelineBuilder,
-            Port, PortEndpoint, UdfRegistry, WindowAggregateOperator, WindowSpec,
+            AggregateFunction, Edge, NodeOperator, PipelineBuilder, PortEndpoint, UdfRegistry,
+            WindowAggregateOperator, WindowSpec,
         };
-        use datafusion::arrow::array::{Float64Array, StringArray, TimestampMicrosecondArray};
         use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-        use datafusion::arrow::record_batch::RecordBatch;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(
@@ -2096,58 +2135,25 @@ mod join_tests {
             Field::new("value", DataType::Float64, false),
         ]));
         let fields: Vec<Field> = schema.fields().iter().map(|f| (**f).clone()).collect();
-        let root = ExpressionOperator::new(
+        let root = make_fanout_expr(
             "root",
-            "",
             vec!["event_time".into(), "symbol".into(), "value".into()],
-            None,
-            vec![],
-        )
-        .unwrap()
-        .with_ports(
-            Port::new("input", BatchKind::Table, true, Some(fields.clone())).unwrap(),
-            Port::new("output", BatchKind::Table, true, Some(fields.clone())).unwrap(),
-        )
-        .unwrap();
-        let expr_a = ExpressionOperator::new(
+            fields.clone(),
+            fields.clone(),
+        );
+        let expr_a = make_fanout_expr(
             "expr_a",
-            "",
             vec!["value * 2.0 + 1.0 AS doubled".into()],
-            None,
-            vec![],
-        )
-        .unwrap()
-        .with_ports(
-            Port::new("input", BatchKind::Table, true, Some(fields.clone())).unwrap(),
-            Port::new(
-                "output",
-                BatchKind::Table,
-                true,
-                Some(vec![Field::new("doubled", DataType::Float64, false)]),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let expr_b = ExpressionOperator::new(
+            fields.clone(),
+            vec![Field::new("doubled", DataType::Float64, false)],
+        );
+        let expr_b = make_fanout_expr(
             "expr_b",
-            "",
             vec!["value * 3.0 - 2.0 AS tripled".into()],
-            None,
-            vec![],
-        )
-        .unwrap()
-        .with_ports(
-            Port::new("input", BatchKind::Table, true, Some(fields)).unwrap(),
-            Port::new(
-                "output",
-                BatchKind::Table,
-                true,
-                Some(vec![Field::new("tripled", DataType::Float64, false)]),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let win_spec = WindowSpec::tumbling("event_time", Duration::from_secs(60))
+            fields,
+            vec![Field::new("tripled", DataType::Float64, false)],
+        );
+        let win_spec = WindowSpec::tumbling("event_time", Duration::from_mins(1))
             .unwrap()
             .group_by(["symbol"])
             .unwrap()
@@ -2181,24 +2187,7 @@ mod join_tests {
             .unwrap()
             .compile_batch(&UdfRegistry::new().snapshot())
             .unwrap();
-        let rows = 4_096;
-        let times = (0..rows)
-            .map(|r| 1_700_000_000_000_000_i64 + (r as i64 / 32) * 1_000_000)
-            .collect::<Vec<_>>();
-        let syms = (0..rows)
-            .map(|r| format!("S{}", r % 16))
-            .collect::<Vec<_>>();
-        let vals = (0..rows).map(|r| r as f64 * 0.25).collect::<Vec<_>>();
-        let rec = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")),
-                Arc::new(StringArray::from(syms)),
-                Arc::new(Float64Array::from(vals)),
-            ],
-        )
-        .unwrap();
-        let batch = Batch::table(vec![rec], BatchMetadata::default()).unwrap();
+        let batch = build_fanout_wave_batch(schema);
         (plan, batch)
     }
 
