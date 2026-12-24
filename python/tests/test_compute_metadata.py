@@ -183,3 +183,38 @@ def test_collection_preserves_zero_column_metadata_rows(entry, asynchronous):
     assert result.to_pydict() == {"value": [1, 1, 1]}
     assert data.num_rows == 3
     assert data.schema.metadata == {b"source": b"quotes"}
+
+
+@pytest.mark.parametrize("with_meta", [False, True])
+def test_compute_and_collect_avoid_redundant_input_ffi(with_meta):
+    schema = pa.schema(
+        [
+            pa.field(
+                "x", pa.int64(), metadata={b"unit": b"ticks"} if with_meta else None
+            )
+        ],
+        metadata={b"source": b"quotes"} if with_meta else None,
+    )
+    table = pa.table({"x": [1, 2, 3]}, schema=schema)
+    batch = cf.Batch.from_pyarrow(table, metadata={"sequence": 5})
+
+    assert batch._arrow_schema().equals(schema, check_metadata=True)
+    stripped = batch._strip_arrow_metadata()
+    assert stripped is not None
+    if with_meta:
+        assert stripped is not batch
+        assert stripped._arrow_schema().metadata is None
+        assert stripped.metadata == {"sequence": 5}
+        assert _buffer_addresses(stripped.to_pyarrow()) == _buffer_addresses(table)
+    else:
+        assert stripped is batch
+
+    # Non-UTF-8 binary metadata still normalizes cleanly via fallback.
+    binary_schema = pa.schema(
+        [pa.field("x", pa.int64())], metadata={b"raw": b"\xff\xfe"}
+    )
+    binary_batch = cf.Batch.from_pyarrow(pa.table({"x": [4, 5]}, schema=binary_schema))
+    assert binary_batch._strip_arrow_metadata() is None
+    assert cf.compute(binary_batch, lambda t: t.select(y=t["x"] + 1)).to_pydict() == {
+        "y": [5, 6]
+    }

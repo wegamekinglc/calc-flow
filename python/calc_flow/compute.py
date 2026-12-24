@@ -56,21 +56,42 @@ def _arrow_table(data: TableData, path: str) -> pa.Table | pa.RecordBatch:
     )
 
 
-def _table_batch(data: TableData, path: str) -> Batch:
-    return _normalized_table_batch(data, _arrow_table(data, path))
+def _has_arrow_metadata(schema: pa.Schema) -> bool:
+    return schema.metadata is not None or any(
+        field.metadata is not None for field in schema
+    )
+
+
+def _strip_batch_arrow_metadata(batch: Batch) -> Batch:
+    stripped = batch._strip_arrow_metadata()
+    if stripped is not None:
+        return stripped
+    return batch._replace_table(_without_arrow_metadata(batch.to_pyarrow()))
 
 
 def _normalized_table_batch(data: TableData, table: pa.Table | pa.RecordBatch) -> Batch:
-    if table.schema.metadata is not None or any(
-        field.metadata is not None for field in table.schema
-    ):
-        stripped = _without_arrow_metadata(table)
-        return (
-            data._replace_table(stripped)
-            if isinstance(data, Batch)
-            else Batch.from_pyarrow(stripped)
+    if isinstance(data, Batch):
+        return _strip_batch_arrow_metadata(data)
+    normalized = (
+        _without_arrow_metadata(table) if _has_arrow_metadata(table.schema) else table
+    )
+    return Batch.from_pyarrow(normalized)
+
+
+def _table_batch(data: TableData, path: str) -> Batch:
+    if isinstance(data, Batch):
+        if data.kind != "table":
+            raise TypeError(f"{path}: expected table input, got {data.kind} Batch")
+        return _strip_batch_arrow_metadata(data)
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        normalized = (
+            _without_arrow_metadata(data) if _has_arrow_metadata(data.schema) else data
         )
-    return data if isinstance(data, Batch) else Batch.from_pyarrow(table)
+        return Batch.from_pyarrow(normalized)
+    raise TypeError(
+        f"{path}: expected Arrow Table, RecordBatch or table Batch; "
+        f"got {type(data).__name__}"
+    )
 
 
 def _without_arrow_metadata(table: pa.Table | pa.RecordBatch) -> pa.Table:
@@ -428,8 +449,25 @@ def _build_program(
     data: TableData,
     build: Callable[[TableExpr], TableExpr],
 ) -> tuple[Program, Batch]:
-    batch = _table_batch(data, "compute.data")
-    source = table_input("input", schema=batch.to_pyarrow().schema)
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        normalized = (
+            _without_arrow_metadata(data) if _has_arrow_metadata(data.schema) else data
+        )
+        schema = normalized.schema
+        batch = Batch.from_pyarrow(normalized)
+    elif isinstance(data, Batch):
+        if data.kind != "table":
+            raise TypeError(
+                f"compute.data: expected table input, got {data.kind} Batch"
+            )
+        batch = _strip_batch_arrow_metadata(data)
+        schema = batch._arrow_schema()
+    else:
+        raise TypeError(
+            "compute.data: expected Arrow Table, RecordBatch or table Batch; "
+            f"got {type(data).__name__}"
+        )
+    source = table_input("input", schema=schema)
     if not callable(build):
         raise TypeError("compute.build: expected a callable returning TableExpr")
     output = build(source)

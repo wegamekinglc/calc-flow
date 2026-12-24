@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{
         Arc,
@@ -8,7 +8,10 @@ use std::{
 };
 
 use crate::arrow_compat;
-use datafusion::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
+use datafusion::arrow::{
+    datatypes::{Field, Schema},
+    record_batch::{RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader},
+};
 use ndarray::{ArrayD, IxDyn};
 use num_complex::{Complex32, Complex64};
 use numpy::{Element, IntoPyArray};
@@ -460,6 +463,32 @@ impl PyBatch {
         arrow_compat::export_table(py, self.table_reader()?)
     }
 
+    #[pyo3(name = "_arrow_schema")]
+    fn arrow_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let schema = self
+            .read_inner(|batch| {
+                batch
+                    .table_payload()
+                    .map(|table| Arc::clone(table.schema()))
+            })?
+            .map_err(|_| PyTypeError::new_err("array batches do not contain a PyArrow table"))?;
+        arrow_compat::export_schema(py, &schema)
+    }
+
+    #[pyo3(name = "_strip_arrow_metadata")]
+    fn strip_arrow_metadata(slf: Bound<'_, Self>) -> PyResult<Option<Py<Self>>> {
+        let py = slf.py();
+        let status = inspect_arrow_metadata(&slf.borrow())?;
+        match status {
+            ArrowMetadataStatus::NotTable => Err(PyTypeError::new_err(
+                "array batches do not contain a PyArrow table",
+            )),
+            ArrowMetadataStatus::Encoded => Ok(None),
+            ArrowMetadataStatus::Clean => Ok(Some(slf.unbind())),
+            ArrowMetadataStatus::Present => strip_and_wrap(py, &slf.borrow()).map(Some),
+        }
+    }
+
     #[getter]
     fn array(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = self.clone_inner()?;
@@ -539,6 +568,68 @@ impl PyBatch {
         let inner = self.inner.write().take();
         drop(inner);
     }
+}
+
+enum ArrowMetadataStatus {
+    NotTable,
+    Encoded,
+    Clean,
+    Present,
+}
+
+fn classify_schema_metadata(schema: &Schema) -> ArrowMetadataStatus {
+    if arrow_compat::schema_has_encoded_metadata(schema) {
+        ArrowMetadataStatus::Encoded
+    } else if schema.metadata().is_empty()
+        && schema.fields().iter().all(|f| f.metadata().is_empty())
+    {
+        ArrowMetadataStatus::Clean
+    } else {
+        ArrowMetadataStatus::Present
+    }
+}
+
+fn inspect_arrow_metadata(batch: &PyBatch) -> PyResult<ArrowMetadataStatus> {
+    batch.read_inner(|inner| {
+        inner
+            .table_payload()
+            .map_or(ArrowMetadataStatus::NotTable, |table| {
+                classify_schema_metadata(table.schema())
+            })
+    })
+}
+
+fn strip_and_wrap(py: Python<'_>, batch: &PyBatch) -> PyResult<Py<PyBatch>> {
+    let inner = batch.clone_inner()?;
+    let stripped = strip_table_arrow_metadata(&inner)?;
+    Py::new(py, PyBatch::from_inner(stripped))
+}
+
+fn strip_table_arrow_metadata(inner: &calc_flow::Batch) -> PyResult<calc_flow::Batch> {
+    let table = inner
+        .table_payload()
+        .map_err(|_| PyTypeError::new_err("array batches do not contain a PyArrow table"))?;
+    let fields: Vec<Field> = table
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone().with_metadata(HashMap::new()))
+        .collect();
+    let stripped_schema = Arc::new(Schema::new(fields));
+    let records = table
+        .batches()
+        .iter()
+        .map(|record| {
+            let options = RecordBatchOptions::new().with_row_count(Some(record.num_rows()));
+            RecordBatch::try_new_with_options(
+                Arc::clone(&stripped_schema),
+                record.columns().to_vec(),
+                &options,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    calc_flow::Batch::table(records, inner.metadata().clone()).map_err(crate::error::to_py_err)
 }
 
 fn table_batch_from_pyarrow(
@@ -1383,6 +1474,105 @@ mod tests {
             let rehomed = rehome_python_payload(py, inner).unwrap();
 
             assert_eq!(rehomed.estimated_bytes().unwrap(), 128);
+        });
+    }
+
+    #[test]
+    fn arrow_schema_and_strip_metadata_avoid_envelope_clones_and_preserve_identity() {
+        use std::collections::{BTreeMap, HashMap};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (records, _) = table().0.into_inner();
+            let plain =
+                calc_flow::Batch::table(records.clone(), calc_flow::BatchMetadata::default())
+                    .unwrap();
+            let py_plain = Py::new(py, PyBatch::from_inner(plain)).unwrap();
+            let before = CLONE_REQUESTS.get();
+            let schema = py_plain.bind(py).borrow().arrow_schema(py).unwrap();
+            assert_eq!(
+                schema
+                    .getattr("names")
+                    .unwrap()
+                    .extract::<Vec<String>>()
+                    .unwrap(),
+                vec!["value"]
+            );
+            let same = PyBatch::strip_arrow_metadata(py_plain.bind(py).clone())
+                .unwrap()
+                .unwrap();
+            assert!(same.bind(py).is(py_plain.bind(py)));
+            assert_eq!(CLONE_REQUESTS.get() - before, 0);
+
+            // Stripping UTF-8 schema/field metadata clears metadata without copying buffers.
+            let meta_field = Field::new("value", DataType::Int64, false)
+                .with_metadata(HashMap::from([("unit".into(), "ticks".into())]));
+            let meta_schema = Arc::new(
+                Schema::new(vec![meta_field])
+                    .with_metadata(HashMap::from([("source".into(), "quotes".into())])),
+            );
+            let meta_record =
+                RecordBatch::try_new(meta_schema, records[0].columns().to_vec()).unwrap();
+            let with_meta = calc_flow::Batch::table(
+                vec![meta_record],
+                calc_flow::BatchMetadata::new("quotes", 9, BTreeMap::new()).unwrap(),
+            )
+            .unwrap();
+            let py_meta = Py::new(py, PyBatch::from_inner(with_meta)).unwrap();
+            let stripped = PyBatch::strip_arrow_metadata(py_meta.bind(py).clone())
+                .unwrap()
+                .unwrap();
+            assert!(!stripped.bind(py).is(py_meta.bind(py)));
+            let stripped_schema = stripped.bind(py).borrow().arrow_schema(py).unwrap();
+            assert!(stripped_schema.getattr("metadata").unwrap().is_none());
+            assert!(
+                stripped_schema
+                    .call_method1("field", (0,))
+                    .unwrap()
+                    .getattr("metadata")
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Encoded non-UTF-8 marker requests Python decode-and-strip fallback (`None`).
+            let encoded_schema = Arc::new(
+                Schema::new(vec![Field::new("value", DataType::Int64, false)]).with_metadata(
+                    HashMap::from([("calc-flow:pyarrow-metadata:hex-v1".into(), "1".into())]),
+                ),
+            );
+            let encoded_record =
+                RecordBatch::try_new(encoded_schema, records[0].columns().to_vec()).unwrap();
+            let encoded =
+                calc_flow::Batch::table(vec![encoded_record], calc_flow::BatchMetadata::default())
+                    .unwrap();
+            let py_encoded = Py::new(py, PyBatch::from_inner(encoded)).unwrap();
+            assert!(
+                PyBatch::strip_arrow_metadata(py_encoded.bind(py).clone())
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Array batches reject both helpers with TypeError.
+            let arr_obj = PyList::new(py, [1, 2]).unwrap().unbind().into_any();
+            let arr_batch = Py::new(
+                py,
+                PyBatch::_from_external(arr_obj, "test".into(), 2, PyDict::new(py).as_any())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                arr_batch
+                    .bind(py)
+                    .borrow()
+                    .arrow_schema(py)
+                    .unwrap_err()
+                    .is_instance_of::<PyTypeError>(py)
+            );
+            assert!(
+                PyBatch::strip_arrow_metadata(arr_batch.bind(py).clone())
+                    .unwrap_err()
+                    .is_instance_of::<PyTypeError>(py)
+            );
         });
     }
 }

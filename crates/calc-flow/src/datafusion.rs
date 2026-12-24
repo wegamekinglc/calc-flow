@@ -1125,6 +1125,112 @@ impl DataFusionRuntime {
             })
     }
 
+    /// Resolves the effective worker count for native batch expression
+    /// execution using the same parallelism policy as `DataFusion`.
+    pub(crate) fn native_expression_workers(&self, input: &Batch) -> usize {
+        self.native_expression_decision(input)
+            .0
+            .effective_partitions
+            .max(1)
+    }
+
+    fn native_expression_decision(&self, input: &Batch) -> (DataFusionParallelismDecision, bool) {
+        if let Some(decision) = self.parallelism_decision.get() {
+            return (*decision, true);
+        }
+        let input_rows = input.num_rows();
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let (entities, entities_source) = single_batch_active_entities(input, input_rows);
+        let mut decision = parallelism_decision(&self.config, input_rows, entities, available);
+        decision.active_entities_source = entities_source;
+        (decision, false)
+    }
+
+    /// Records a query metric for a computed batch `ExpressionOperator` that
+    /// executed directly on the native Arrow path without initializing a
+    /// `DataFusion` session.
+    pub(crate) fn record_native_expression_metric(
+        &self,
+        node_id: Option<&str>,
+        input: &Batch,
+        output_rows: usize,
+        execution_ns: u64,
+        lanes: usize,
+    ) {
+        let input_rows = input.num_rows();
+        let (active_entities, active_entities_source) =
+            single_batch_active_entities(input, input_rows);
+        let (decision, reused) = self.native_expression_decision(input);
+        let physical_plan = if self.config.collect_diagnostics {
+            format!("CalcFlowNativeExpressionExec: route=native_arrow, parallelism={lanes}")
+        } else {
+            String::new()
+        };
+        self.metrics.lock().push(DataFusionQueryMetric {
+            query_id: self.next_query.fetch_add(1, Ordering::Relaxed),
+            node_id: node_id.map(str::to_owned),
+            runtime_acquire_ns: self.runtime_acquire_ns,
+            session_state_create_ns: 0,
+            input_adapter_ns: 0,
+            table_register_ns: 0,
+            sql_parse_ns: 0,
+            logical_planning_ns: 0,
+            physical_planning_ns: 0,
+            physical_planning_count: 0,
+            planning_ns: 0,
+            stream_open_ns: 0,
+            execution_to_first_batch_ns: execution_ns,
+            execution_remaining_ns: 0,
+            execution_ns,
+            collect_ns: 0,
+            output_arrow_wrap_ns: 0,
+            audit_ns: 0,
+            metrics_traversal_ns: 0,
+            logical_plan_string_ns: 0,
+            physical_plan_string_ns: 0,
+            batch_envelope_ns: 0,
+            run_result_ns: 0,
+            physical_metric_count: 0,
+            output_partition_count: 1,
+            output_partition_rows: vec![output_rows],
+            window_partition_count: 0,
+            window_partition_rows: Vec::new(),
+            spill_bytes: 0,
+            elapsed_compute_ns: usize::try_from(execution_ns).unwrap_or(usize::MAX),
+            window_compute_ns: 0,
+            repartition_sort_compute_ns: 0,
+            window_operator_count: 0,
+            repartition_operator_count: 0,
+            sort_operator_count: 0,
+            coalesce_operator_count: 0,
+            output_rows,
+            configured_batch_size: self.config.batch_size,
+            parallelism_mode: self.config.parallelism_mode,
+            configured_target_partitions: self.config.target_partitions,
+            requested_target_partitions: decision.requested_partitions,
+            effective_target_partitions: decision.effective_partitions,
+            available_parallelism: decision.available_parallelism,
+            max_partitions: self.config.max_partitions,
+            min_rows_per_partition: self.config.min_rows_per_partition,
+            small_rows_threshold: self.config.small_rows_threshold,
+            parallelism_decision_reused: reused,
+            decision_input_rows: decision.input_rows,
+            decision_active_entities: decision.active_entities,
+            decision_active_entities_source: decision.active_entities_source.into(),
+            input_rows,
+            active_entities,
+            active_entities_source: active_entities_source.into(),
+            partition_limit_reason: decision.limit_reason.into(),
+            rolling_rewrite_enabled: self.config.enable_rolling_rewrite,
+            diagnostics_collected: self.config.collect_diagnostics,
+            rolling_candidate_windows: 0,
+            rolling_rewritten_windows: 0,
+            rolling_fallback_reasons: Vec::new(),
+            logical_plan: String::new(),
+            physical_plan,
+        });
+    }
+
     /// Freeze a whole-batch policy without eagerly creating the session.
     pub(crate) fn prepare_batch_sql_parallelism(
         &mut self,
@@ -1534,17 +1640,7 @@ fn parallelism_decision(
     )
 }
 
-fn active_entities(
-    tables: &BTreeMap<String, Batch>,
-    input_rows: usize,
-) -> (Option<usize>, &'static str) {
-    let mut values = tables.values();
-    let Some(batch) = values.next() else {
-        return (None, "missing");
-    };
-    if values.next().is_some() {
-        return (None, "multiple_inputs");
-    }
+fn single_batch_active_entities(batch: &Batch, input_rows: usize) -> (Option<usize>, &'static str) {
     let Some(value) = batch
         .metadata()
         .attributes()
@@ -1559,6 +1655,20 @@ fn active_entities(
         return (None, "invalid");
     }
     (Some(active_entities), "batch_metadata")
+}
+
+fn active_entities(
+    tables: &BTreeMap<String, Batch>,
+    input_rows: usize,
+) -> (Option<usize>, &'static str) {
+    let mut values = tables.values();
+    let Some(batch) = values.next() else {
+        return (None, "missing");
+    };
+    if values.next().is_some() {
+        return (None, "multiple_inputs");
+    }
+    single_batch_active_entities(batch, input_rows)
 }
 
 fn validate_udf_sql_namespace<'a>(
