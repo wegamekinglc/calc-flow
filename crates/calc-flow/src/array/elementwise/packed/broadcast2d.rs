@@ -380,6 +380,24 @@ fn apply_owned_col_f64(
     });
 }
 
+fn apply_owned_2d_slices(
+    values: &mut [f64],
+    [rows, cols]: [usize; 2],
+    [r_rows, r_cols]: [usize; 2],
+    rhs: &[f64],
+    op: &(impl Fn(f64, f64) -> f64 + Sync),
+) -> bool {
+    if r_rows == 1 && r_cols == cols {
+        apply_owned_row_f64(values, rhs, cols, op);
+        return true;
+    }
+    if r_rows == rows && r_cols == 1 {
+        apply_owned_col_f64(values, rhs, cols, op);
+        return true;
+    }
+    false
+}
+
 /// Applies an in-place dense non-null Float64 2D row/col broadcast operation.
 pub(super) fn apply_owned_2d_f64(
     values: &mut [f64],
@@ -396,14 +414,5 @@ pub(super) fn apply_owned_2d_f64(
     let Some(rhs) = right.packed_f64() else {
         return false;
     };
-    let [r_rows, r_cols] = padded_shape(right);
-    if r_rows == 1 && r_cols == cols && rhs.len() == cols {
-        apply_owned_row_f64(values, rhs, cols, op);
-        return true;
-    }
-    if r_rows == rows && r_cols == 1 && rhs.len() == rows {
-        apply_owned_col_f64(values, rhs, cols, op);
-        return true;
-    }
-    false
+    apply_owned_2d_slices(values, [rows, cols], padded_shape(right), rhs, op)
 }

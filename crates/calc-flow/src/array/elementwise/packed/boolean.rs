@@ -53,12 +53,14 @@ fn write_tail_word(dst: &mut [u8], word: u64) {
 
 fn fill_not_bytes(bits: &BooleanBuffer, dst: &mut [u8], bit_len: usize) {
     let chunks = bits.bit_chunks();
-    let mut out_chunks = dst.chunks_exact_mut(8);
-    for (slot, word) in (&mut out_chunks).zip(&chunks) {
+    let full_bytes = (bit_len / 64) * 8;
+    for (slot, word) in dst[..full_bytes].chunks_exact_mut(8).zip(&chunks) {
         slot.copy_from_slice(&(!word).to_le_bytes());
     }
-    let rem = (!chunks.remainder_bits()) & tail_mask(bit_len);
-    write_tail_word(out_chunks.into_remainder(), rem);
+    if full_bytes < dst.len() {
+        let rem = (!chunks.remainder_bits()) & tail_mask(bit_len);
+        write_tail_word(&mut dst[full_bytes..], rem);
+    }
 }
 
 fn fill_pair_bytes(
@@ -70,12 +72,17 @@ fn fill_pair_bytes(
 ) {
     let lc = lhs.bit_chunks();
     let rc = rhs.bit_chunks();
-    let mut out_chunks = dst.chunks_exact_mut(8);
-    for (slot, (a, b)) in (&mut out_chunks).zip(lc.iter().zip(rc.iter())) {
+    let full_bytes = (bit_len / 64) * 8;
+    for (slot, (a, b)) in dst[..full_bytes]
+        .chunks_exact_mut(8)
+        .zip(lc.iter().zip(rc.iter()))
+    {
         slot.copy_from_slice(&apply_word(op, a, b).to_le_bytes());
     }
-    let rem = apply_word(op, lc.remainder_bits(), rc.remainder_bits()) & tail_mask(bit_len);
-    write_tail_word(out_chunks.into_remainder(), rem);
+    if full_bytes < dst.len() {
+        let rem = apply_word(op, lc.remainder_bits(), rc.remainder_bits()) & tail_mask(bit_len);
+        write_tail_word(&mut dst[full_bytes..], rem);
+    }
 }
 
 fn fill_scalar_bytes(
@@ -87,12 +94,14 @@ fn fill_scalar_bytes(
 ) {
     let mask_word = if scalar { u64::MAX } else { 0 };
     let chunks = bits.bit_chunks();
-    let mut out_chunks = dst.chunks_exact_mut(8);
-    for (slot, a) in (&mut out_chunks).zip(&chunks) {
+    let full_bytes = (bit_len / 64) * 8;
+    for (slot, a) in dst[..full_bytes].chunks_exact_mut(8).zip(&chunks) {
         slot.copy_from_slice(&apply_word(op, a, mask_word).to_le_bytes());
     }
-    let rem = apply_word(op, chunks.remainder_bits(), mask_word) & tail_mask(bit_len);
-    write_tail_word(out_chunks.into_remainder(), rem);
+    if full_bytes < dst.len() {
+        let rem = apply_word(op, chunks.remainder_bits(), mask_word) & tail_mask(bit_len);
+        write_tail_word(&mut dst[full_bytes..], rem);
+    }
 }
 
 fn wrap_bool(mask: Vec<u8>, shape: Shape) -> Result<NativeArray> {
