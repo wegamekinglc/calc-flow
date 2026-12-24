@@ -1,0 +1,228 @@
+diff --git a/crates/calc-flow/src/datafusion.rs b/crates/calc-flow/src/datafusion.rs
+index e92f7b76..bdb94866 100644
+--- a/crates/calc-flow/src/datafusion.rs
++++ b/crates/calc-flow/src/datafusion.rs
+@@ -160,8 +160,18 @@ impl DataFusionConfig {
+     }
+ }
+
++#[derive(Clone, Debug, Serialize, Deserialize)]
++struct AsofTiming {
++    queue_ns: u64,
++    left_scan_ns: u64,
++    right_scan_ns: Option<u64>,
++    parallelism: usize,
++}
++
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct DataFusionQueryMetric {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    asof_timing: Option<AsofTiming>,
+     pub query_id: u64,
+     pub node_id: Option<String>,
+     pub runtime_acquire_ns: u64,
+@@ -885,6 +895,7 @@ impl DataFusionRuntime {
+             ..
+         } = collected;
+         self.metrics.lock().push(DataFusionQueryMetric {
++            asof_timing: native::asof_timing(metrics_plan.as_ref()),
+             query_id: self.next_query.fetch_add(1, Ordering::Relaxed),
+             node_id: node_id.map(str::to_owned),
+             runtime_acquire_ns: self.runtime_acquire_ns,
+diff --git a/crates/calc-flow/src/datafusion_join/ordered_asof.rs b/crates/calc-flow/src/datafusion_join/ordered_asof.rs
+index a85c9cfb..732834db 100644
+--- a/crates/calc-flow/src/datafusion_join/ordered_asof.rs
++++ b/crates/calc-flow/src/datafusion_join/ordered_asof.rs
+@@ -38,6 +38,7 @@ struct Prices {
+
+ #[derive(Debug)]
+ pub(in crate::datafusion) struct OrderedAsof {
++    pub(in crate::datafusion) timing: super::super::AsofTiming,
+     left: NativeInput,
+     probe: Arc<Probe>,
+     lanes: usize,
+@@ -134,7 +135,8 @@ fn ordered_time(
+     index: usize,
+     size: usize,
+     stop: &CancellationToken,
+-) -> Option<usize> {
++) -> Option<(usize, u64)> {
++    let start = std::time::Instant::now();
+     let mut run = TimeRun::default();
+     let mut rows = 0;
+     for batch in input.batches.iter() {
+@@ -155,21 +157,21 @@ fn ordered_time(
+             rows += tile.len();
+         }
+     }
+-    Some(rows)
++    Some((rows, super::super::nanos(start.elapsed())))
+ }
+
+ fn ordered_sizes(
+     spec: &AsofSpec,
+     batch_size: usize,
+     stop: &CancellationToken,
+-) -> Option<(usize, usize)> {
++) -> Option<(usize, usize, u64, Option<u64>)> {
+     if spec.left.schema.field(spec.left_output).data_type() != &DataType::UInt64
+         || spec.right.schema.field(spec.right_output).data_type() != &DataType::Float64
+     {
+         return None;
+     }
+     let size = batch_size.min(TILE_ROWS);
+-    let rows = ordered_time(&spec.left, spec.left_time, size, stop)?;
++    let (rows, left_scan_ns) = ordered_time(&spec.left, spec.left_time, size, stop)?;
+     // Preflight a conservative ceiling including two validity bitmaps.
+     // Larger results must use the existing bounded serial collector.
+     if rows == 0 || rows > crate::datafusion::MAX_SQL_RESULT_BYTES / 18 {
+@@ -177,12 +179,13 @@ fn ordered_sizes(
+     }
+     // Identical timestamp arrays have the same nulls, slices and group
+     // boundaries. Reuse admission only when the probe tile size also matches.
+-    let right_rows = if shared_times(spec, size) {
+-        rows
++    let (right_rows, right_scan_ns) = if shared_times(spec, size) {
++        (rows, None)
+     } else {
+-        ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?
++        let (count, elapsed) = ordered_time(&spec.right, spec.right_time, TILE_ROWS, stop)?;
++        (count, Some(elapsed))
+     };
+-    Some((rows, right_rows))
++    Some((rows, right_rows, left_scan_ns, right_scan_ns))
+ }
+
+ fn shared_times(spec: &AsofSpec, size: usize) -> bool {
+@@ -202,8 +205,10 @@ impl OrderedAsof {
+         partitions: usize,
+         batch_size: usize,
+         stop: &CancellationToken,
++        queue_ns: u64,
+     ) -> Option<Self> {
+-        let (rows, right_rows) = ordered_sizes(&spec, batch_size, stop)?;
++        let (rows, right_rows, left_scan_ns, right_scan_ns) =
++            ordered_sizes(&spec, batch_size, stop)?;
+         let right = spec
+             .right
+             .batches
+@@ -215,6 +220,12 @@ impl OrderedAsof {
+             .clamp(1, MAX_PARALLELISM)
+             .min(rows.div_ceil(TILE_ROWS));
+         Some(Self {
++            timing: super::super::AsofTiming {
++                queue_ns,
++                left_scan_ns,
++                right_scan_ns,
++                parallelism: lanes,
++            },
+             left: spec.left,
+             probe: Arc::new(Probe {
+                 time: spec.left_time,
+@@ -598,7 +609,7 @@ mod memory_tests {
+             spec.left.schema.field(1).clone(),
+             spec.right.schema.field(3).clone(),
+         ]));
+-        let probe = OrderedAsof::try_new(spec, 1, TILE_ROWS, &CancellationToken::new())
++        let probe = OrderedAsof::try_new(spec, 1, TILE_ROWS, &CancellationToken::new(), 0)
+             .unwrap()
+             .probe;
+         (probe, schema)
+diff --git a/crates/calc-flow/src/datafusion_native.rs b/crates/calc-flow/src/datafusion_native.rs
+index 88734c75..85066fba 100644
+--- a/crates/calc-flow/src/datafusion_native.rs
++++ b/crates/calc-flow/src/datafusion_native.rs
+@@ -59,8 +59,8 @@ impl NativeQuery {
+             .values()
+             .map(Batch::num_rows)
+             .fold(0usize, usize::saturating_add);
+-        match prepare(rows, move |stop| {
+-            OrderedAsof::try_new(input, partitions, size, stop)
++        match prepare(rows, move |stop, queue_ns| {
++            OrderedAsof::try_new(input, partitions, size, stop, queue_ns)
+         })
+         .await
+         {
+@@ -90,7 +90,7 @@ impl NativeQuery {
+     ) -> Option<Self> {
+         let (columns, table) = OrderedAvg::columns(logical, tables)?;
+         let input = table.clone();
+-        prepare(input.num_rows(), move |stop| {
++        prepare(input.num_rows(), move |stop, _| {
+             OrderedAvg::try_new(columns, &input, partitions, stop)
+         })
+         .await
+@@ -104,7 +104,7 @@ impl NativeQuery {
+     ) -> Option<Self> {
+         let (spec, table) = OrderedCsMean::spec(logical, tables)?;
+         let input = table.clone();
+-        prepare(input.num_rows(), move |stop| {
++        prepare(input.num_rows(), move |stop, _| {
+             OrderedCsMean::try_new(spec, &input, partitions, stop)
+         })
+         .await
+@@ -118,7 +118,7 @@ impl NativeQuery {
+     ) -> Option<Self> {
+         let (spec, table) = OrderedRolling::spec(logical, tables)?;
+         let input = table.clone();
+-        prepare(input.num_rows(), move |stop| {
++        prepare(input.num_rows(), move |stop, _| {
+             OrderedRolling::try_new(spec, &input, partitions, stop)
+         })
+         .await
+@@ -164,18 +164,23 @@ impl NativeQuery {
+ // cancels work between tiles, including a blocking job that already started.
+ async fn prepare<T: Send + 'static>(
+     rows: usize,
+-    work: impl FnOnce(&CancellationToken) -> Option<T> + Send + 'static,
++    work: impl FnOnce(&CancellationToken, u64) -> Option<T> + Send + 'static,
+ ) -> Option<T> {
+     tokio::runtime::Handle::try_current().ok()?;
+     let stop = CancellationToken::new();
+     if rows < 65_536 {
+-        return work(&stop);
++        return work(&stop, 0);
+     }
+     let _guard = stop.clone().drop_guard();
+-    SpawnedTask::spawn_blocking(move || work(&stop))
+-        .join_unwind()
+-        .await
+-        .ok()?
++    // Submit-to-entry includes the cost of dispatching the blocking task.
++    let submitted = std::time::Instant::now();
++    SpawnedTask::spawn_blocking(move || {
++        let queue_ns = super::nanos(submitted.elapsed());
++        work(&stop, queue_ns)
++    })
++    .join_unwind()
++    .await
++    .ok()?
+ }
+
+ // A block retains typed column handles. Avoid one allocation or blocking
+@@ -260,6 +265,13 @@ struct NativeExec {
+     partitions: usize,
+ }
+
++pub(super) fn asof_timing(plan: &dyn ExecutionPlan) -> Option<super::AsofTiming> {
++    let NativeQuery::Exact(asof) = &plan.downcast_ref::<NativeExec>()?.spec else {
++        return None;
++    };
++    Some(asof.timing.clone())
++}
++
+ impl NativeExec {
+     fn new(spec: NativeQuery, schema: SchemaRef, partitions: usize) -> Self {
+         let partitions = match &spec {
+diff --git a/crates/calc-flow/src/datafusion_owned.rs b/crates/calc-flow/src/datafusion_owned.rs
+index 3fb3ac8d..bf535e94 100644
+--- a/crates/calc-flow/src/datafusion_owned.rs
++++ b/crates/calc-flow/src/datafusion_owned.rs
+@@ -489,6 +489,7 @@ fn record_metric(
+         ..
+     } = metric.collected;
+     runtime.metrics.lock().push(DataFusionQueryMetric {
++        asof_timing: None,
+         query_id: runtime.next_query.fetch_add(1, Ordering::Relaxed),
+         node_id: node_id.map(str::to_owned),
+         runtime_acquire_ns: runtime.runtime_acquire_ns,

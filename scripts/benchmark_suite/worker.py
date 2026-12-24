@@ -98,6 +98,10 @@ class WarmCase:
 
 
 def _create_case(case: dict, root: Path):
+    if case.get("dal673_asof"):
+        from scripts.dal673_worker import TimedAsof
+
+        return TimedAsof(case, root)
     family = case["family"]
     match family:
         case "warm":

@@ -1,0 +1,114 @@
+name: DAL-673 EPYC SQL ASOF diagnosis
+on:
+  push:
+    branches:
+      - diagnostic/dal673-epyc-asof-once
+permissions:
+  contents: read
+jobs:
+  asof:
+    if: github.repository == 'wegamekinglc/calc-flow' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      UV_PROJECT_ENVIRONMENT: target/benchmark-venv
+      UV_CACHE_DIR: ${{ github.workspace }}/target/uv-cache
+      BASE: 3d336c3b99c7753c84d68d35c3907aeaaec11bf4
+      HEAD_SHA: 4347eb6def91ef36bd068f1cc41170ba963e269e
+    steps:
+      - name: Require AMD EPYC on this runner before checkout or setup
+        id: cpu
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          cpus = []
+          try:
+              for block in Path("/proc/cpuinfo").read_text().strip().split("\n\n"):
+                  info = {k.strip(): v.strip() for k, _, v in
+                          (line.partition(":") for line in block.splitlines())}
+                  cpus.append([info.get("vendor_id", ""), info.get("model name", "")])
+          except OSError:
+              cpus = []
+          eligible = bool(cpus) and all(
+              vendor == "AuthenticAMD" and re.match(r"^AMD\s+EPYC\b", model)
+              for vendor, model in cpus
+          )
+          models = sorted({model or "unknown" for _, model in cpus}) or ["unknown"]
+          outcome = "AMD EPYC confirmed" if eligible else "Stopped before build and measurement"
+          message = f"{outcome} — {', '.join(models)}"
+          record = dict(eligible=eligible, cpus=cpus, affinity=sorted(os.sched_getaffinity(0)),
+                        outcome=outcome, run=os.environ.get("GITHUB_RUN_ID"))
+          path = Path(os.environ["RUNNER_TEMP"]) / "dal673-cpu.json"
+          path.write_text(json.dumps(record, indent=2) + "\n")
+          print(f"::notice title=DAL-673 CPU::{message}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(message, file=summary)
+          if not eligible:
+              raise SystemExit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("eligible=true", file=output)
+          PY
+      - name: Retain machine identity even if ineligible
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: dal673-cpu-${{ github.run_id }}
+          path: ${{ runner.temp }}/dal673-cpu.json
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify both pinned sources and stage the identical timing patch
+        run: |
+          test "$(git rev-parse HEAD^)" = "$HEAD_SHA"
+          test "$(git rev-parse 'refs/tags/calc-flow-python-v2026.12.23^{commit}')" = "$BASE"
+          mkdir -p target/dal673
+          cp "$RUNNER_TEMP/dal673-cpu.json" target/dal673/
+          cp scripts/dal673_asof.patch target/dal673/
+          git worktree add --detach target/baseline "$BASE"
+          git worktree add --detach target/candidate "$HEAD_SHA"
+          for side in baseline candidate; do
+            git -C target/$side apply --check "$GITHUB_WORKSPACE/scripts/dal673_asof.patch"
+          done
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13.18"
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+      - name: Install the scheduled locked dependencies
+        run: |
+          uv venv --python "$(command -v python)" target/benchmark-venv
+          uv pip sync --python target/benchmark-venv/bin/python \
+            --require-hashes benchmarks/requirements.lock
+      - name: Instrument and build the release tag
+        timeout-minutes: 60
+        run: target/benchmark-venv/bin/python -m scripts.dal673_asof baseline
+      - name: Instrument and build the pinned main revision
+        timeout-minutes: 60
+        run: target/benchmark-venv/bin/python -m scripts.dal673_asof candidate
+      - name: Measure only 10M four-thread SQL ASOF, two rounds of ten AB/BA pairs
+        run: |
+          timeout --kill-after=10s 590s target/benchmark-venv/bin/python \
+            -m scripts.dal673_asof measure
+      - name: Retain diagnostic manifests, raw requests, warmups and paired statistics
+        if: always() && steps.cpu.outputs.eligible == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: dal673-asof-${{ github.run_id }}
+          path: |
+            target/dal673/**/*.json
+            target/dal673/**/*.log
+            target/dal673/*.patch
+            !target/dal673/**/site/**
+          if-no-files-found: error
+          retention-days: 30
