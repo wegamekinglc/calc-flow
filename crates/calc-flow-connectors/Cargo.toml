@@ -39,6 +39,7 @@ file = [
 kafka = [
     "arrow/ipc",
     "dep:datafusion",
+    "dep:futures-util",
     "dep:hex",
     "dep:prost",
     "dep:prost-reflect",
