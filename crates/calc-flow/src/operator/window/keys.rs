@@ -39,6 +39,13 @@ pub(super) struct IntegerKey {
 }
 
 impl IntegerKey {
+    #[inline]
+    pub(super) const fn fast_hash(self) -> u64 {
+        self.values[0].wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ self.values[1].wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (self.valid as u64)
+    }
+
     #[expect(
         clippy::inline_always,
         reason = "an outlined key read copies the nullable composite key on every input row"

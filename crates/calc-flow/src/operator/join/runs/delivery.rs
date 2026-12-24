@@ -105,6 +105,26 @@ impl PlannedOutput {
         context: &StreamOperatorContext<'_>,
         output: &mut dyn StreamCollector,
     ) -> Result<()> {
+        if state.finite_parallel_workers >= 2 {
+            let jobs = self.collect_parallel_jobs();
+            let total_rows: usize = jobs.iter().map(|(_, range, _)| range.len()).sum();
+            if jobs.len() >= 2 && total_rows >= super::finite_parallel::MIN_PARALLEL_ROWS {
+                return self
+                    .emit_jobs_parallel(state, layout, context, output, &jobs)
+                    .await;
+            }
+        }
+        self.emit_ranges_serial(state, layout, context, output)
+            .await
+    }
+
+    async fn emit_ranges_serial(
+        &self,
+        state: &RunState,
+        layout: &RunOutputContext<'_>,
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+    ) -> Result<()> {
         let mut sequence = self.metadata.sequence();
         for (piece, ranges) in self.pieces.iter().zip(&self.ranges) {
             let mut payloads = piece.payloads(state);
@@ -131,6 +151,78 @@ impl PlannedOutput {
             }
         }
         debug_assert_eq!(sequence, self.next_output);
+        Ok(())
+    }
+
+    fn collect_parallel_jobs(&self) -> Vec<(usize, Range<usize>, u64)> {
+        let total: usize = self.ranges.iter().map(ChunkRanges::len).sum();
+        let mut jobs = Vec::with_capacity(total);
+        let mut sequence = self.metadata.sequence();
+        for (piece_idx, ranges) in self.ranges.iter().enumerate() {
+            for range in ranges.iter() {
+                jobs.push((piece_idx, range, sequence));
+                sequence += 1;
+            }
+        }
+        jobs
+    }
+
+    fn gather_wave(
+        &self,
+        state: &RunState,
+        layout: &RunOutputContext<'_>,
+        wave: &[(usize, Range<usize>, u64)],
+    ) -> Result<Vec<Batch>> {
+        std::thread::scope(|scope| {
+            let mut iter = wave.iter();
+            let &(first_idx, ref first_range, first_seq) = iter.next().expect("non-empty wave");
+            let handles = iter
+                .map(|&(piece_idx, ref range, seq)| {
+                    let piece = &self.pieces[piece_idx];
+                    let range = range.clone();
+                    scope.spawn(move || {
+                        let mut payloads = piece.payloads(state);
+                        self.gather(piece, layout, &mut payloads, range, seq)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut batches = Vec::with_capacity(wave.len());
+            let mut first_payloads = self.pieces[first_idx].payloads(state);
+            batches.push(self.gather(
+                &self.pieces[first_idx],
+                layout,
+                &mut first_payloads,
+                first_range.clone(),
+                first_seq,
+            )?);
+            for handle in handles {
+                batches.push(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(run_error("Join gather lane panicked")))?,
+                );
+            }
+            Ok(batches)
+        })
+    }
+
+    async fn emit_jobs_parallel(
+        &self,
+        state: &RunState,
+        layout: &RunOutputContext<'_>,
+        context: &StreamOperatorContext<'_>,
+        output: &mut dyn StreamCollector,
+        jobs: &[(usize, Range<usize>, u64)],
+    ) -> Result<()> {
+        let wave_size = state.finite_parallel_workers;
+        for wave in jobs.chunks(wave_size) {
+            context.check_cancelled()?;
+            let batches = self.gather_wave(state, layout, wave)?;
+            for batch in batches {
+                context.check_cancelled()?;
+                output.emit("output", batch).await?;
+            }
+        }
         Ok(())
     }
 

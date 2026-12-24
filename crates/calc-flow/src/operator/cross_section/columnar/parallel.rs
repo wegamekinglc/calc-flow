@@ -408,6 +408,42 @@ fn run_batch_slice(
     assemble_slice_record(input, &range, derived, output_schema, node_id)
 }
 
+fn run_slice_lanes(
+    input: &RecordBatch,
+    group_ids: &[i64],
+    cuts: &[usize],
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
+    let mut ranges = cuts.windows(2).map(|w| w[0]..w[1]);
+    let first = ranges.next().expect("cuts has at least one range");
+    std::thread::scope(|scope| {
+        let handles = ranges
+            .map(|range| {
+                scope.spawn(move || {
+                    run_batch_slice(input, group_ids, range, compiled, output_schema, node_id)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut out = Vec::with_capacity(handles.len() + 1);
+        out.push(run_batch_slice(
+            input,
+            group_ids,
+            first,
+            compiled,
+            output_schema,
+            node_id,
+        )?);
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                Err(operator_error(node_id, "cross-section batch lane panicked"))
+            })?);
+        }
+        Ok(out)
+    })
+}
+
 /// Evaluates all columnar cross-section outputs across timestamp-aligned batch
 /// slices in parallel without concatenating output buffers.
 pub(in super::super) fn build_records_batch(
@@ -430,21 +466,38 @@ pub(in super::super) fn build_records_batch(
             node_id,
         )?]);
     };
+    run_slice_lanes(input, times, &cuts, compiled, output_schema, node_id)
+}
+
+fn run_partitioned_time_lanes(
+    input: &RecordBatch,
+    cuts: &[usize],
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
     let mut ranges = cuts.windows(2).map(|w| w[0]..w[1]);
     let first = ranges.next().expect("cuts has at least one range");
     std::thread::scope(|scope| {
         let handles = ranges
             .map(|range| {
+                let slice = input.slice(range.start, range.len());
                 scope.spawn(move || {
-                    run_batch_slice(input, times, range, compiled, output_schema, node_id)
+                    super::eval_partitioned_slice(
+                        slice,
+                        partition,
+                        compiled,
+                        output_schema,
+                        node_id,
+                    )
                 })
             })
             .collect::<Vec<_>>();
         let mut out = Vec::with_capacity(handles.len() + 1);
-        out.push(run_batch_slice(
-            input,
-            times,
-            first,
+        out.push(super::eval_partitioned_slice(
+            input.slice(first.start, first.len()),
+            partition,
             compiled,
             output_schema,
             node_id,
@@ -456,6 +509,69 @@ pub(in super::super) fn build_records_batch(
         }
         Ok(out)
     })
+}
+
+fn run_partitioned_single_stamp(
+    input: RecordBatch,
+    partition: usize,
+    workers: usize,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
+    let ordered = super::reorder_for_partition(input, partition, compiled, node_id)?;
+    let keys = super::partition_keys(&ordered, partition);
+    let stamps = super::times(&ordered, compiled).values();
+    let group_ids = super::partition_group_ids(stamps, keys);
+    let Some(cuts) = plan_time_group_cuts(&group_ids, workers) else {
+        let derived = super::fast_ops::eval_slice_columns(
+            &ordered,
+            &group_ids,
+            0..ordered.num_rows(),
+            compiled,
+            &|| Ok(()),
+        )?;
+        let columns = ordered.columns().iter().cloned().chain(derived).collect();
+        return RecordBatch::try_new(Arc::clone(output_schema), columns)
+            .map(|record| vec![record])
+            .map_err(|error| operator_error(node_id, &error.to_string()));
+    };
+    run_slice_lanes(
+        &ordered,
+        &group_ids,
+        &cuts,
+        compiled,
+        output_schema,
+        node_id,
+    )
+}
+
+/// Evaluates partitioned columnar cross-section outputs across parallel batch
+/// slices, running partition reordering and `fast_ops` concurrently per slice.
+pub(super) fn build_partitioned_records_batch(
+    input: RecordBatch,
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
+    let workers = batch_workers();
+    if workers < 2 || input.num_rows() < MIN_BATCH_PARALLEL_ROWS {
+        return super::eval_partitioned_slice(input, partition, compiled, output_schema, node_id)
+            .map(|record| vec![record]);
+    }
+    let times = super::times(&input, compiled).values();
+    if let Some(cuts) = plan_time_group_cuts(times, workers) {
+        return run_partitioned_time_lanes(
+            &input,
+            &cuts,
+            partition,
+            compiled,
+            output_schema,
+            node_id,
+        );
+    }
+    run_partitioned_single_stamp(input, partition, workers, compiled, output_schema, node_id)
 }
 
 /// Parallel canonical periodic check for a single large batch-mode record.

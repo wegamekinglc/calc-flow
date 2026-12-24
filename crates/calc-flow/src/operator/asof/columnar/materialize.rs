@@ -11,7 +11,7 @@ use datafusion::arrow::{
     error::ArrowError,
     record_batch::RecordBatch,
 };
-use std::{collections::HashMap, convert::AsRef, ops::Range};
+use std::{collections::HashMap, convert::AsRef, ops::Range, sync::Arc};
 
 // Each partial run adds a temporary sliced Arrow array per projected column.
 const MIN_CONCAT_RUN_ROWS: usize = 8;
@@ -197,6 +197,13 @@ impl OutputPlan<'_> {
         }
         let requests = output_requests(state, projection, schema)?;
         let sources = sources.sides(state);
+        if let Some(columns) =
+            materialize_all_columns_parallel(state, &sources, &requests, schema, rows, context)
+                .await?
+        {
+            return RecordBatch::try_new(schema.clone(), columns)
+                .map_err(|error| arrow_error(&error));
+        }
         let mut columns = Vec::with_capacity(requests.len());
         for (ordinal, &(side, column)) in requests.iter().enumerate() {
             let data_type = schema.field(ordinal).data_type();
@@ -214,6 +221,93 @@ impl OutputPlan<'_> {
         }
         RecordBatch::try_new(schema.clone(), columns).map_err(|error| arrow_error(&error))
     }
+}
+
+type SharedPositions = Arc<Vec<(usize, usize)>>;
+type ColumnTask = (usize, parallel::ColumnMaterializeWork, usize);
+type PlannedColumnTasks = (Vec<Option<ArrayRef>>, Vec<ColumnTask>);
+
+fn plan_column_tasks(
+    state: &ColumnarState,
+    sources: &[SideSources<'_>; 2],
+    requests: &[(usize, usize)],
+    schema: &SchemaRef,
+    rows: usize,
+) -> Result<PlannedColumnTasks> {
+    let mut columns: Vec<Option<ArrayRef>> = vec![None; requests.len()];
+    let mut tasks = Vec::new();
+    let shared_positions: [Option<SharedPositions>; 2] = std::array::from_fn(|side| {
+        if let SideSources::Interleave { positions, .. } = &sources[side] {
+            Some(Arc::new(positions.clone()))
+        } else {
+            None
+        }
+    });
+    for (ordinal, &(side, column)) in requests.iter().enumerate() {
+        let data_type = schema.field(ordinal).data_type();
+        let row_bytes = data_type.primitive_width().unwrap_or(16);
+        match &sources[side] {
+            SideSources::Take { record, indices } => {
+                tasks.push((
+                    ordinal,
+                    parallel::ColumnMaterializeWork::Take {
+                        column: Arc::clone(record.column(column)),
+                        indices: indices.clone(),
+                    },
+                    row_bytes,
+                ));
+            }
+            SideSources::Interleave {
+                runs, has_nulls, ..
+            } => {
+                let arrays =
+                    interleave_source_arrays(state, side, runs, *has_nulls, column, data_type);
+                let positions = Arc::clone(
+                    shared_positions[side]
+                        .as_ref()
+                        .expect("interleave positions"),
+                );
+                tasks.push((
+                    ordinal,
+                    parallel::ColumnMaterializeWork::Interleave { arrays, positions },
+                    row_bytes,
+                ));
+            }
+            other => {
+                columns[ordinal] =
+                    Some(state.materialize_side(side, other, column, data_type, rows)?);
+            }
+        }
+    }
+    Ok((columns, tasks))
+}
+
+async fn materialize_all_columns_parallel(
+    state: &ColumnarState,
+    sources: &[SideSources<'_>; 2],
+    requests: &[(usize, usize)],
+    schema: &SchemaRef,
+    rows: usize,
+    context: &dyn KernelContext,
+) -> Result<Option<Vec<ArrayRef>>> {
+    if requests.len() < 2 || parallel::parallel_lanes(context, rows).is_none() {
+        return Ok(None);
+    }
+    let (mut columns, tasks) = plan_column_tasks(state, sources, requests, schema, rows)?;
+    let Some(built) =
+        parallel::materialize_columns_parallel(&state.name, tasks, rows, context).await?
+    else {
+        return Ok(None);
+    };
+    for (ordinal, array) in built {
+        columns[ordinal] = Some(array);
+    }
+    Ok(Some(
+        columns
+            .into_iter()
+            .map(|c| c.expect("every requested column materialized"))
+            .collect(),
+    ))
 }
 
 async fn materialize_column_async(

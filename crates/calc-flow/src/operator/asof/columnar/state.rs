@@ -361,6 +361,7 @@ pub(in crate::operator::asof) struct ColumnarState {
     pub(super) next_run: u64,
     // Older runs may share a single IPC allocation across all payload columns.
     pub(super) first_fresh_run: u64,
+    finite_parallel_workers: usize,
 }
 
 fn repeats_string_morsel(keys: &StringArray, start: usize, len: usize) -> bool {
@@ -494,7 +495,12 @@ impl ColumnarState {
             right_expiry: RightExpiry::UNKNOWN,
             next_run: 0,
             first_fresh_run: 0,
+            finite_parallel_workers: 1,
         })
+    }
+
+    pub(in crate::operator::asof) fn set_finite_parallel_workers(&mut self, workers: usize) {
+        self.finite_parallel_workers = workers.clamp(1, 8);
     }
 
     #[cfg(feature = "benchmark-internals")]
@@ -1408,7 +1414,12 @@ impl ColumnarState {
         let locators = if pending_sorted {
             Run::fresh_locators(run_id, rows).collect()
         } else {
-            sort_fresh_left_locators(&self.left_runs[&run_id], run_id, &self.key_ranks)
+            sort_fresh_left_locators(
+                &self.left_runs[&run_id],
+                run_id,
+                &self.key_ranks,
+                self.finite_parallel_workers,
+            )
         };
         let (before, after) = {
             let runs = &self.left_runs;
@@ -2366,10 +2377,134 @@ fn retire_from_run(
     }
 }
 
-fn sort_fresh_left_locators(run: &Run, run_id: u64, key_ranks: &[u32]) -> Vec<RowLocator> {
-    let mut locators = Run::fresh_locators(run_id, run.rows()).collect::<Vec<_>>();
+#[derive(Clone, Copy)]
+struct PackedLeftKey {
+    time: i64,
+    rank: u32,
+    row: u32,
+}
+
+#[inline]
+fn compare_packed_left(run: &Run, left: PackedLeftKey, right: PackedLeftKey) -> Ordering {
+    left.time
+        .cmp(&right.time)
+        .then_with(|| left.rank.cmp(&right.rank))
+        .then_with(|| {
+            let l = RowLocator {
+                run: 0,
+                row: left.row,
+            };
+            let r = RowLocator {
+                run: 0,
+                row: right.row,
+            };
+            run.compare_sequence(l, run, r)
+        })
+}
+
+fn pack_left_keys(
+    run: &Run,
+    key_ranks: &[u32],
+    range: std::ops::Range<usize>,
+) -> Vec<PackedLeftKey> {
+    let times = run.times();
+    range
+        .map(|row| {
+            let row_u32 = u32::try_from(row).expect("ASOF run row fits u32");
+            let group = run.group(RowLocator {
+                run: 0,
+                row: row_u32,
+            });
+            PackedLeftKey {
+                time: times[row],
+                rank: key_ranks[group.index()],
+                row: row_u32,
+            }
+        })
+        .collect()
+}
+
+fn merge_packed_runs(run: &Run, a: &[PackedLeftKey], b: &[PackedLeftKey]) -> Vec<PackedLeftKey> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if compare_packed_left(run, a[i], b[j]) == Ordering::Greater {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+fn parallel_merge_packed(run: &Run, mut runs: Vec<Vec<PackedLeftKey>>) -> Vec<PackedLeftKey> {
+    while runs.len() > 1 {
+        let mut pairs = Vec::with_capacity(runs.len() / 2);
+        let mut iter = runs.into_iter();
+        let mut leftover = None;
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                pairs.push((a, b));
+            } else {
+                leftover = Some(a);
+            }
+        }
+        runs = std::thread::scope(|scope| {
+            let handles = pairs
+                .iter()
+                .map(|(a, b)| scope.spawn(|| merge_packed_runs(run, a, b)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("ASOF left merge lane panicked"))
+                .collect::<Vec<_>>()
+        });
+        if let Some(rem) = leftover {
+            runs.push(rem);
+        }
+    }
+    runs.pop().unwrap_or_default()
+}
+
+fn sort_packed_parallel(run: &Run, key_ranks: &[u32], workers: usize) -> Vec<PackedLeftKey> {
+    let rows = run.rows();
+    let lanes = workers.clamp(2, 8);
+    let chunk = rows.div_ceil(lanes);
+    let sorted_runs = std::thread::scope(|scope| {
+        let handles = (0..lanes)
+            .filter_map(|lane| {
+                let start = (lane * chunk).min(rows);
+                let end = ((lane + 1) * chunk).min(rows);
+                (start < end).then(|| {
+                    scope.spawn(move || {
+                        let mut keys = pack_left_keys(run, key_ranks, start..end);
+                        keys.sort_unstable_by(|&a, &b| compare_packed_left(run, a, b));
+                        keys
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("ASOF left sort lane panicked"))
+            .collect::<Vec<_>>()
+    });
+    parallel_merge_packed(run, sorted_runs)
+}
+
+fn sort_fresh_left_locators(
+    run: &Run,
+    run_id: u64,
+    key_ranks: &[u32],
+    workers: usize,
+) -> Vec<RowLocator> {
     let times = run.times();
     if times.is_sorted() {
+        let mut locators = Run::fresh_locators(run_id, run.rows()).collect::<Vec<_>>();
         let mut offset = 0usize;
         for span in times.chunk_by(|a, b| a == b) {
             let end = offset + span.len();
@@ -2384,12 +2519,20 @@ fn sort_fresh_left_locators(run: &Run, run_id: u64, key_ranks: &[u32]) -> Vec<Ro
         }
         return locators;
     }
-    locators.sort_unstable_by(|left, right| {
-        run.compare_left_rows(left.row as usize, run, right.row as usize, |group| {
-            key_ranks[group.index()]
+    let packed = if workers >= 2 && run.rows() >= 32_768 {
+        sort_packed_parallel(run, key_ranks, workers)
+    } else {
+        let mut keys = pack_left_keys(run, key_ranks, 0..run.rows());
+        keys.sort_unstable_by(|&a, &b| compare_packed_left(run, a, b));
+        keys
+    };
+    packed
+        .into_iter()
+        .map(|key| RowLocator {
+            run: run_id,
+            row: key.row,
         })
-    });
-    locators
+        .collect()
 }
 
 fn single_non_null_string_key(keys: &[ArrayRef]) -> Option<&StringArray> {

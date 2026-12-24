@@ -1,10 +1,9 @@
 use std::{cmp::Ordering, ops::Range, sync::Arc};
 
+#[cfg(test)]
+use datafusion::arrow::array::{ArrayRef, BooleanBuilder, Float64Array, Float64Builder};
 use datafusion::arrow::{
-    array::{
-        Array, ArrayRef, BooleanBuilder, Float64Array, Float64Builder, StringArray,
-        TimestampMicrosecondArray, UInt64Array,
-    },
+    array::{Array, StringArray, TimestampMicrosecondArray, UInt32Array, UInt64Array},
     compute::{concat_batches, take_record_batch},
     datatypes::{DataType, Schema, SchemaRef},
     record_batch::RecordBatch,
@@ -12,9 +11,10 @@ use datafusion::arrow::{
 
 use crate::operator::periodic_utf8::{proves_periodic_order, repeated_utf8_period};
 
+use super::{CompiledCrossSectionSpec, CompiledEvaluation, EventTime, Result, operator_error};
+#[cfg(test)]
 use super::{
-    CompiledCrossSectionSpec, CompiledEvaluation, EventTime, GroupColumn, Preparation,
-    PreparedCrossSectionColumn, Result, Sample, StatisticAccumulator, ValueOrder, operator_error,
+    GroupColumn, Preparation, PreparedCrossSectionColumn, Sample, StatisticAccumulator, ValueOrder,
     regression_residual_pairs, statistic_transform,
 };
 
@@ -442,37 +442,192 @@ fn partition_order(
     permutation.map(UInt64Array::from)
 }
 
-pub(super) fn build_partitioned(
+pub(super) fn partition_group_ids(stamps: &[i64], keys: &StringArray) -> Vec<i64> {
+    let mut ids = Vec::with_capacity(stamps.len());
+    if stamps.is_empty() {
+        return ids;
+    }
+    let mut group_id = 0_i64;
+    ids.push(group_id);
+    for row in 1..stamps.len() {
+        if stamps[row] != stamps[row - 1] || key_at(keys, row) != key_at(keys, row - 1) {
+            group_id += 1;
+        }
+        ids.push(group_id);
+    }
+    ids
+}
+
+const COUNTING_SORT_MAX_PARTITIONS: usize = 4_096;
+const COUNTING_SORT_MIN_ROWS: usize = 1_024;
+
+fn resolve_partition_code<'a>(
+    value: &'a str,
+    map: &mut hashbrown::HashMap<&'a str, u32, ahash::RandomState>,
+    unique: &mut Vec<&'a str>,
+    last: &mut Option<(&'a str, u32)>,
+) -> Option<u32> {
+    if let Some((prev, cached)) = *last
+        && prev == value
+    {
+        return Some(cached);
+    }
+    if let Some(&existing) = map.get(value) {
+        *last = Some((value, existing));
+        return Some(existing);
+    }
+    if unique.len() >= COUNTING_SORT_MAX_PARTITIONS {
+        return None;
+    }
+    unique.push(value);
+    let next = u32::try_from(unique.len()).ok()?;
+    map.insert(value, next);
+    *last = Some((value, next));
+    Some(next)
+}
+
+fn collect_partition_codes(keys: &StringArray) -> Option<(Vec<u32>, Vec<&str>)> {
+    let len = keys.len();
+    if len < COUNTING_SORT_MIN_ROWS || u32::try_from(len).is_err() {
+        return None;
+    }
+    let mut map = hashbrown::HashMap::<&str, u32, ahash::RandomState>::with_capacity_and_hasher(
+        32,
+        ahash::RandomState::new(),
+    );
+    let mut unique = Vec::<&str>::new();
+    let mut codes = Vec::with_capacity(len);
+    let mut last: Option<(&str, u32)> = None;
+    for row in 0..len {
+        let code = match key_at(keys, row) {
+            None => 0,
+            Some(value) => resolve_partition_code(value, &mut map, &mut unique, &mut last)?,
+        };
+        codes.push(code);
+    }
+    Some((codes, unique))
+}
+
+fn remap_lexicographical_ranks(codes: &mut [u32], unique: &[&str]) {
+    let mut order: Vec<usize> = (0..unique.len()).collect();
+    order.sort_unstable_by_key(|&idx| unique[idx]);
+    let mut remap = vec![0_u32; unique.len() + 1];
+    for (rank, &orig_idx) in order.iter().enumerate() {
+        remap[orig_idx + 1] = u32::try_from(rank + 1).expect("partition rank fits u32");
+    }
+    for code in codes {
+        *code = remap[*code as usize];
+    }
+}
+
+fn counting_sort_group(ranks: &[u32], group: Range<usize>, counts: &mut [u32], out: &mut [u32]) {
+    counts.fill(0);
+    for &rank in &ranks[group.clone()] {
+        counts[rank as usize] += 1;
+    }
+    let mut offset = group.start;
+    for count in counts.iter_mut() {
+        let len = *count as usize;
+        *count = u32::try_from(offset).expect("group offset fits u32");
+        offset += len;
+    }
+    for row in group {
+        let rank = ranks[row] as usize;
+        let dst = counts[rank] as usize;
+        out[dst] = u32::try_from(row).expect("row fits u32");
+        counts[rank] += 1;
+    }
+}
+
+enum CountingOrder {
+    Unsupported,
+    AlreadyOrdered,
+    Permute(UInt32Array),
+}
+
+fn partition_order_counting(
+    input: &RecordBatch,
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+) -> CountingOrder {
+    let keys = partition_keys(input, partition);
+    let Some((mut ranks, unique)) = collect_partition_codes(keys) else {
+        return CountingOrder::Unsupported;
+    };
+    remap_lexicographical_ranks(&mut ranks, &unique);
+    let num_ranks = unique.len() + 1;
+    let mut permutation: Option<Vec<u32>> = None;
+    let mut counts = Vec::new();
+    for group in groups(times(input, compiled).values()) {
+        if ranks[group.clone()].is_sorted() {
+            continue;
+        }
+        if counts.is_empty() {
+            counts.resize(num_ranks, 0);
+        }
+        let indices = permutation.get_or_insert_with(|| {
+            (0..u32::try_from(input.num_rows()).expect("rows fit u32")).collect()
+        });
+        counting_sort_group(&ranks, group, &mut counts, indices);
+    }
+    match permutation {
+        None => CountingOrder::AlreadyOrdered,
+        Some(indices) => CountingOrder::Permute(UInt32Array::from(indices)),
+    }
+}
+
+pub(super) fn reorder_for_partition(
+    input: RecordBatch,
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+    node_id: &str,
+) -> Result<RecordBatch> {
+    match partition_order_counting(&input, partition, compiled) {
+        CountingOrder::AlreadyOrdered => return Ok(input),
+        CountingOrder::Permute(indices) => {
+            return take_record_batch(&input, &indices)
+                .map_err(|error| operator_error(node_id, &error.to_string()));
+        }
+        CountingOrder::Unsupported => {}
+    }
+    match partition_order(&input, partition, compiled) {
+        None => Ok(input),
+        Some(indices) => take_record_batch(&input, &indices)
+            .map_err(|error| operator_error(node_id, &error.to_string())),
+    }
+}
+
+pub(super) fn eval_partitioned_slice(
     input: RecordBatch,
     partition: usize,
     compiled: &CompiledCrossSectionSpec,
     output_schema: &SchemaRef,
     node_id: &str,
 ) -> Result<RecordBatch> {
-    let ordered = match partition_order(&input, partition, compiled) {
-        None => input,
-        Some(indices) => take_record_batch(&input, &indices)
-            .map_err(|error| operator_error(node_id, &error.to_string()))?,
-    };
+    let ordered = reorder_for_partition(input, partition, compiled, node_id)?;
     let keys = partition_keys(&ordered, partition);
     let stamps = times(&ordered, compiled).values();
-    let mut start = 0;
-    // Consume boundaries lazily. A high-cardinality partition column can
-    // otherwise require one allocated range per input row.
-    let ranges = std::iter::from_fn(|| {
-        let begin = start;
-        let stamp = *stamps.get(begin)?;
-        let key = key_at(keys, begin);
-        start += 1;
-        while start < stamps.len() && stamps[start] == stamp && key_at(keys, start) == key {
-            start += 1;
-        }
-        Some(begin..start)
-    });
-    let derived = grouped_columns(&ordered, ranges, compiled);
+    let group_ids = partition_group_ids(stamps, keys);
+    let derived = fast_ops::eval_slice_columns(
+        &ordered,
+        &group_ids,
+        0..ordered.num_rows(),
+        compiled,
+        &|| Ok(()),
+    )?;
     let columns = ordered.columns().iter().cloned().chain(derived).collect();
     RecordBatch::try_new(Arc::clone(output_schema), columns)
         .map_err(|error| operator_error(node_id, &error.to_string()))
+}
+
+pub(super) fn build_partitioned_batch(
+    input: RecordBatch,
+    partition: usize,
+    compiled: &CompiledCrossSectionSpec,
+    output_schema: &SchemaRef,
+    node_id: &str,
+) -> Result<Vec<RecordBatch>> {
+    parallel::build_partitioned_records_batch(input, partition, compiled, output_schema, node_id)
 }
 
 fn groups(times: &[i64]) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -486,6 +641,7 @@ fn groups(times: &[i64]) -> impl Iterator<Item = Range<usize>> + '_ {
         })
 }
 
+#[cfg(test)]
 fn float_column(input: &RecordBatch, index: usize) -> &Float64Array {
     input
         .column(index)
@@ -494,6 +650,7 @@ fn float_column(input: &RecordBatch, index: usize) -> &Float64Array {
         .expect("columnar cross-section operands are Float64")
 }
 
+#[cfg(test)]
 fn prepare_float_column(
     column: &Float64Array,
     rows: Range<usize>,
@@ -523,6 +680,7 @@ fn prepare_float_column(
     PreparedCrossSectionColumn::new(samples, order, needs)
 }
 
+#[cfg(test)]
 #[allow(
     clippy::cast_precision_loss,
     reason = "regression operands use the same Float64 conversion as classify_sample"
@@ -558,6 +716,7 @@ fn residual_column(
     regression_residual_pairs(pairs, min_samples)
 }
 
+#[cfg(test)]
 fn accumulate<const VARIANCE: bool>(values: &Float64Array) -> StatisticAccumulator {
     let mut stats = StatisticAccumulator::default();
     for (row, &value) in values.values().iter().enumerate() {
@@ -568,6 +727,7 @@ fn accumulate<const VARIANCE: bool>(values: &Float64Array) -> StatisticAccumulat
     stats
 }
 
+#[cfg(test)]
 fn append_statistic(
     builder: &mut Float64Builder,
     values: &Float64Array,
@@ -604,6 +764,7 @@ fn append_statistic(
     }
 }
 
+#[cfg(test)]
 fn grouped_columns(
     input: &RecordBatch,
     ranges: impl Iterator<Item = Range<usize>>,
@@ -694,12 +855,14 @@ fn grouped_columns(
     builders.into_iter().map(OutputBuilder::finish).collect()
 }
 
+#[cfg(test)]
 enum OutputBuilder {
     Original(ArrayRef),
     Float(Float64Builder),
     Boolean(BooleanBuilder),
 }
 
+#[cfg(test)]
 impl OutputBuilder {
     fn new(data_type: &DataType, capacity: usize) -> Self {
         match data_type {
