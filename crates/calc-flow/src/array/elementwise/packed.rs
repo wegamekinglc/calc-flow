@@ -1,18 +1,27 @@
 //! Dense non-null SIMD-friendly and multi-threaded fast paths for `elementwise`.
 
-use datafusion::arrow::buffer::{BooleanBuffer, Buffer};
+use datafusion::arrow::buffer::BooleanBuffer;
 
 use super::{ArrayView, OwnedF64, PrimitiveOutput, Shape, validate_output};
 use crate::{
     Result,
     array::{
         ArrayDType, ArrayExecutionOptions, FloatValues, NativeArray, control,
-        parallel::{array_lanes, for_each_chunk_mut},
+        parallel::{array_lanes, for_each_chunk_mut, for_each_chunk_mut_checked},
     },
 };
 
+mod boolean;
+mod broadcast2d;
+mod compare;
+
+pub(super) use boolean::{BoolBinOp, try_boolean_binary, try_logical_not};
+pub(super) use compare::{CmpOp, try_compare};
+
 pub(super) const MIN_PARALLEL_FAST: usize = 262_144;
 pub(super) const MIN_PARALLEL_MATH: usize = 65_536;
+const PARALLEL_BAND_FAST: usize = 262_144;
+const PARALLEL_BAND_MATH: usize = 131_072;
 
 const fn min_parallel(heavy: bool) -> usize {
     if heavy {
@@ -22,26 +31,11 @@ const fn min_parallel(heavy: bool) -> usize {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum CmpOp {
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-    Ne,
-}
-
-impl CmpOp {
-    const fn flip(self) -> Self {
-        match self {
-            Self::Lt => Self::Gt,
-            Self::Le => Self::Ge,
-            Self::Gt => Self::Lt,
-            Self::Ge => Self::Le,
-            Self::Eq => Self::Eq,
-            Self::Ne => Self::Ne,
-        }
+const fn band_per_lane(threshold: usize) -> usize {
+    if threshold <= MIN_PARALLEL_MATH {
+        PARALLEL_BAND_MATH
+    } else {
+        PARALLEL_BAND_FAST
     }
 }
 
@@ -176,11 +170,11 @@ fn map_unary_slice<I: Copy + Sync, O: PrimitiveOutput + Send>(
     threshold: usize,
     op: impl Fn(I) -> O + Sync,
 ) -> Result<NativeArray> {
+    let lanes = array_lanes(shape.len, threshold);
     if let Some(check) = check {
-        return map_unary_checked(values, shape, execution, check, op);
+        return map_unary_checked(values, shape, execution, lanes, threshold, check, op);
     }
     validate_output(O::DTYPE, shape, false, execution)?;
-    let lanes = array_lanes(shape.len, threshold);
     if lanes <= 1 {
         let mut out = Vec::with_capacity(shape.len);
         out.extend(values.iter().map(|&v| op(v)));
@@ -196,20 +190,50 @@ fn map_unary_slice<I: Copy + Sync, O: PrimitiveOutput + Send>(
     O::wrap(out, shape.owned(), None)
 }
 
-fn map_unary_checked<I: Copy, O: PrimitiveOutput>(
+fn map_unary_serial_checked<I: Copy, O: PrimitiveOutput>(
     values: &[I],
     shape: Shape,
-    execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
     op: impl Fn(I) -> O,
-) -> Result<NativeArray> {
-    check()?;
-    validate_output(O::DTYPE, shape, false, execution)?;
+) -> Result<Vec<O>> {
     let mut out = Vec::with_capacity(shape.len);
     for block in values.chunks(control::CHECK_INTERVAL) {
         check()?;
         out.extend(block.iter().map(|&v| op(v)));
     }
+    Ok(out)
+}
+
+fn map_unary_checked<I: Copy + Sync, O: PrimitiveOutput + Send>(
+    values: &[I],
+    shape: Shape,
+    execution: &ArrayExecutionOptions,
+    lanes: usize,
+    threshold: usize,
+    check: &mut dyn FnMut() -> Result<()>,
+    op: impl Fn(I) -> O + Sync,
+) -> Result<NativeArray> {
+    check()?;
+    validate_output(O::DTYPE, shape, false, execution)?;
+    let out = if lanes <= 1 {
+        map_unary_serial_checked(values, shape, check, op)?
+    } else {
+        let mut buf = vec![O::default(); shape.len];
+        for_each_chunk_mut_checked(
+            &mut buf,
+            lanes,
+            64,
+            lanes * band_per_lane(threshold),
+            check,
+            |start, dst| {
+                let end = start + dst.len();
+                for (slot, &value) in dst.iter_mut().zip(&values[start..end]) {
+                    *slot = op(value);
+                }
+            },
+        )?;
+        buf
+    };
     control::finish(O::wrap(out, shape.owned(), None), check)
 }
 
@@ -243,15 +267,13 @@ pub(super) fn try_binary_f64(
     heavy: bool,
     op: impl Fn(f64, f64) -> f64 + Sync,
 ) -> Option<Result<NativeArray>> {
-    let operands = classify_f64(left, right, shape.len)?;
-    Some(eval_dense_binary(
-        operands,
-        shape,
-        execution,
-        check,
-        min_parallel(heavy),
-        op,
-    ))
+    let threshold = min_parallel(heavy);
+    if let Some(operands) = classify_f64(left, right, shape.len) {
+        return Some(eval_dense_binary(
+            operands, shape, execution, check, threshold, op,
+        ));
+    }
+    broadcast2d::try_binary_2d_f64(left, right, shape, execution, check, threshold, &op)
 }
 
 pub(super) fn try_binary_f32(
@@ -263,15 +285,13 @@ pub(super) fn try_binary_f32(
     heavy: bool,
     op: impl Fn(f32, f32) -> f32 + Sync,
 ) -> Option<Result<NativeArray>> {
-    let operands = classify_f32(left, right, shape.len)?;
-    Some(eval_dense_binary(
-        operands,
-        shape,
-        execution,
-        check,
-        min_parallel(heavy),
-        op,
-    ))
+    let threshold = min_parallel(heavy);
+    if let Some(operands) = classify_f32(left, right, shape.len) {
+        return Some(eval_dense_binary(
+            operands, shape, execution, check, threshold, op,
+        ));
+    }
+    broadcast2d::try_binary_2d_f32(left, right, shape, execution, check, threshold, &op)
 }
 
 fn map_binary_pair<T: PrimitiveOutput + Send + Sync>(
@@ -283,11 +303,18 @@ fn map_binary_pair<T: PrimitiveOutput + Send + Sync>(
     threshold: usize,
     op: impl Fn(T, T) -> T + Sync,
 ) -> Result<NativeArray> {
+    let lanes = array_lanes(shape.len, threshold);
     if let Some(check) = check {
-        return map_binary_pair_checked(lhs, rhs, shape, execution, check, op);
+        return map_binary_pair_checked(
+            (lhs, rhs),
+            shape,
+            execution,
+            (lanes, threshold),
+            check,
+            op,
+        );
     }
     validate_output(T::DTYPE, shape, false, execution)?;
-    let lanes = array_lanes(shape.len, threshold);
     if lanes <= 1 {
         let mut out = Vec::with_capacity(shape.len);
         out.extend(lhs.iter().zip(rhs).map(|(&a, &b)| op(a, b)));
@@ -303,16 +330,13 @@ fn map_binary_pair<T: PrimitiveOutput + Send + Sync>(
     T::wrap(out, shape.owned(), None)
 }
 
-fn map_binary_pair_checked<T: PrimitiveOutput>(
+fn map_binary_serial_checked<T: PrimitiveOutput>(
     lhs: &[T],
     rhs: &[T],
     shape: Shape,
-    execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
     op: impl Fn(T, T) -> T,
-) -> Result<NativeArray> {
-    check()?;
-    validate_output(T::DTYPE, shape, false, execution)?;
+) -> Result<Vec<T>> {
     let mut out = Vec::with_capacity(shape.len);
     for (left_block, right_block) in lhs
         .chunks(control::CHECK_INTERVAL)
@@ -321,6 +345,38 @@ fn map_binary_pair_checked<T: PrimitiveOutput>(
         check()?;
         out.extend(left_block.iter().zip(right_block).map(|(&a, &b)| op(a, b)));
     }
+    Ok(out)
+}
+
+fn map_binary_pair_checked<T: PrimitiveOutput + Send + Sync>(
+    (lhs, rhs): (&[T], &[T]),
+    shape: Shape,
+    execution: &ArrayExecutionOptions,
+    (lanes, threshold): (usize, usize),
+    check: &mut dyn FnMut() -> Result<()>,
+    op: impl Fn(T, T) -> T + Sync,
+) -> Result<NativeArray> {
+    check()?;
+    validate_output(T::DTYPE, shape, false, execution)?;
+    let out = if lanes <= 1 {
+        map_binary_serial_checked(lhs, rhs, shape, check, op)?
+    } else {
+        let mut buf = vec![T::default(); shape.len];
+        for_each_chunk_mut_checked(
+            &mut buf,
+            lanes,
+            64,
+            lanes * band_per_lane(threshold),
+            check,
+            |start, dst| {
+                let end = start + dst.len();
+                for ((slot, &a), &b) in dst.iter_mut().zip(&lhs[start..end]).zip(&rhs[start..end]) {
+                    *slot = op(a, b);
+                }
+            },
+        )?;
+        buf
+    };
     control::finish(T::wrap(out, shape.owned(), None), check)
 }
 
@@ -398,166 +454,7 @@ pub(super) fn apply_owned_binary_dense(
         });
         return true;
     }
-    false
-}
-
-#[inline]
-fn pack_cmp_slice(values: &[f64], predicate: &impl Fn(f64) -> bool) -> u8 {
-    let mut byte = 0_u8;
-    for (bit, &value) in values.iter().enumerate() {
-        byte |= u8::from(predicate(value)) << bit;
-    }
-    byte
-}
-
-fn fill_cmp_bytes(values: &[f64], dst: &mut [u8], predicate: impl Fn(f64) -> bool) {
-    let (groups, tail) = values.as_chunks::<8>();
-    for (out, group) in dst.iter_mut().zip(groups) {
-        *out = pack_cmp_slice(group, &predicate);
-    }
-    if !tail.is_empty() {
-        dst[groups.len()] = pack_cmp_slice(tail, &predicate);
-    }
-}
-
-fn cmp_f64_scalar_run(
-    values: &[f64],
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
-    check: Option<&mut dyn FnMut() -> Result<()>>,
-    predicate: impl Fn(f64) -> bool + Sync,
-) -> Result<NativeArray> {
-    if let Some(check) = check {
-        return cmp_f64_scalar_checked(values, shape, execution, check, predicate);
-    }
-    validate_output(ArrayDType::Boolean, shape, false, execution)?;
-    let byte_len = shape.len.div_ceil(8);
-    let lanes = array_lanes(shape.len, MIN_PARALLEL_FAST);
-    let mut mask = vec![0_u8; byte_len];
-    for_each_chunk_mut(&mut mask, lanes, 512, |byte_start, dst| {
-        let start = byte_start * 8;
-        let end = (start + dst.len() * 8).min(shape.len);
-        fill_cmp_bytes(&values[start..end], dst, &predicate);
-    });
-    NativeArray::from_boolean(
-        BooleanBuffer::new(Buffer::from_vec(mask), 0, shape.len),
-        shape.owned(),
-        None,
-    )
-}
-
-fn cmp_f64_scalar_checked(
-    values: &[f64],
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
-    check: &mut dyn FnMut() -> Result<()>,
-    predicate: impl Fn(f64) -> bool,
-) -> Result<NativeArray> {
-    check()?;
-    validate_output(ArrayDType::Boolean, shape, false, execution)?;
-    let (groups, tail) = values.as_chunks::<8>();
-    let mut mask = Vec::with_capacity(shape.len.div_ceil(8));
-    for block in groups.chunks(control::CHECK_INTERVAL / 8) {
-        check()?;
-        mask.extend(block.iter().map(|group| pack_cmp_slice(group, &predicate)));
-    }
-    if !tail.is_empty() {
-        control::checkpoint(groups.len() * 8, check)?;
-        mask.push(pack_cmp_slice(tail, &predicate));
-    }
-    control::finish(
-        NativeArray::from_boolean(
-            BooleanBuffer::new(Buffer::from_vec(mask), 0, shape.len),
-            shape.owned(),
-            None,
-        ),
-        check,
-    )
-}
-
-#[inline]
-const fn total_order_key(value: f64) -> i64 {
-    let bits = value.to_bits().cast_signed();
-    bits ^ ((bits >> 63).cast_unsigned() >> 1).cast_signed()
-}
-
-fn compare_f64_zero_scalar(
-    values: &[f64],
-    op: CmpOp,
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
-    check: Option<&mut dyn FnMut() -> Result<()>>,
-) -> Result<NativeArray> {
-    match op {
-        CmpOp::Lt => {
-            cmp_f64_scalar_run(values, shape, execution, check, |v| total_order_key(v) < -1)
-        }
-        CmpOp::Le => {
-            cmp_f64_scalar_run(values, shape, execution, check, |v| total_order_key(v) <= 0)
-        }
-        CmpOp::Gt => {
-            cmp_f64_scalar_run(values, shape, execution, check, |v| total_order_key(v) > 0)
-        }
-        CmpOp::Ge => cmp_f64_scalar_run(values, shape, execution, check, |v| {
-            total_order_key(v) >= -1
-        }),
-        CmpOp::Eq => {
-            cmp_f64_scalar_run(values, shape, execution, check, |v| (v.to_bits() << 1) == 0)
-        }
-        CmpOp::Ne => {
-            cmp_f64_scalar_run(values, shape, execution, check, |v| (v.to_bits() << 1) != 0)
-        }
-    }
-}
-
-fn compare_f64_nonzero_scalar(
-    values: &[f64],
-    scalar: f64,
-    op: CmpOp,
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
-    check: Option<&mut dyn FnMut() -> Result<()>>,
-) -> Result<NativeArray> {
-    let key = total_order_key(scalar);
-    match op {
-        CmpOp::Lt => cmp_f64_scalar_run(values, shape, execution, check, |v| {
-            total_order_key(v) < key
-        }),
-        CmpOp::Le => cmp_f64_scalar_run(values, shape, execution, check, |v| {
-            total_order_key(v) <= key
-        }),
-        CmpOp::Gt => cmp_f64_scalar_run(values, shape, execution, check, |v| {
-            total_order_key(v) > key
-        }),
-        CmpOp::Ge => cmp_f64_scalar_run(values, shape, execution, check, |v| {
-            total_order_key(v) >= key
-        }),
-        CmpOp::Eq => cmp_f64_scalar_run(values, shape, execution, check, |v| {
-            total_order_key(v) == key
-        }),
-        CmpOp::Ne => cmp_f64_scalar_run(values, shape, execution, check, |v| {
-            total_order_key(v) != key
-        }),
-    }
-}
-
-/// Branchless total-order comparison (`-0.0 == +0.0`, exact `f64::total_cmp`
-/// over all IEEE-754 bit patterns including signed NaNs and payloads).
-pub(super) fn compare_f64_scalar(
-    values: &[f64],
-    scalar: f64,
-    scalar_on_left: bool,
-    op: CmpOp,
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
-    check: Option<&mut dyn FnMut() -> Result<()>>,
-) -> Result<NativeArray> {
-    let op = if scalar_on_left { op.flip() } else { op };
-    if (scalar.to_bits() << 1) == 0 {
-        compare_f64_zero_scalar(values, op, shape, execution, check)
-    } else {
-        compare_f64_nonzero_scalar(values, scalar, op, shape, execution, check)
-    }
+    broadcast2d::apply_owned_2d_f64(values, shape, right, &op)
 }
 
 #[inline]
@@ -642,18 +539,14 @@ fn fill_where_scalar_tail(
     select_bits_scalar(dst, src, scalar, word);
 }
 
-fn where_f64_scalar_checked(
+fn where_f64_scalar_serial_checked(
     condition: &BooleanBuffer,
     values: &[f64],
     scalar_view: ArrayView<'_>,
     scalar_on_true: bool,
-    shape: Shape,
-    execution: &ArrayExecutionOptions,
+    out: &mut [f64],
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<NativeArray> {
-    check()?;
-    validate_output(ArrayDType::Float64, shape, false, execution)?;
-    let mut out = vec![0.0_f64; shape.len];
+) -> Result<()> {
     for (idx, dst) in out.chunks_mut(control::CHECK_INTERVAL).enumerate() {
         check()?;
         let start = idx * control::CHECK_INTERVAL;
@@ -665,6 +558,48 @@ fn where_f64_scalar_checked(
             scalar_on_true,
             dst,
         );
+    }
+    Ok(())
+}
+
+fn where_f64_scalar_checked(
+    condition: &BooleanBuffer,
+    (values, scalar_view, scalar_on_true): (&[f64], ArrayView<'_>, bool),
+    shape: Shape,
+    execution: &ArrayExecutionOptions,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<NativeArray> {
+    check()?;
+    validate_output(ArrayDType::Float64, shape, false, execution)?;
+    let lanes = array_lanes(shape.len, MIN_PARALLEL_FAST);
+    let mut out = vec![0.0_f64; shape.len];
+    if lanes <= 1 {
+        where_f64_scalar_serial_checked(
+            condition,
+            values,
+            scalar_view,
+            scalar_on_true,
+            &mut out,
+            check,
+        )?;
+    } else {
+        for_each_chunk_mut_checked(
+            &mut out,
+            lanes,
+            64,
+            lanes * PARALLEL_BAND_FAST,
+            check,
+            |start, dst| {
+                let slice_bits = condition.slice(start, dst.len());
+                fill_where_scalar(
+                    &slice_bits,
+                    &values[start..start + dst.len()],
+                    scalar_view,
+                    scalar_on_true,
+                    dst,
+                );
+            },
+        )?;
     }
     control::finish(NativeArray::from_f64(out, shape.owned(), None), check)
 }
@@ -680,9 +615,7 @@ pub(super) fn where_f64_scalar(
     if let Some(check) = check {
         return where_f64_scalar_checked(
             condition,
-            values,
-            scalar_view,
-            scalar_on_true,
+            (values, scalar_view, scalar_on_true),
             shape,
             execution,
             check,
@@ -750,6 +683,23 @@ fn fill_where_pair(bits: &BooleanBuffer, lhs: &[f64], rhs: &[f64], dst: &mut [f6
     }
 }
 
+fn where_f64_pair_serial_checked(
+    condition: &BooleanBuffer,
+    lhs: &[f64],
+    rhs: &[f64],
+    out: &mut [f64],
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for (idx, dst) in out.chunks_mut(control::CHECK_INTERVAL).enumerate() {
+        check()?;
+        let start = idx * control::CHECK_INTERVAL;
+        let end = start + dst.len();
+        let slice_bits = condition.slice(start, dst.len());
+        fill_where_pair(&slice_bits, &lhs[start..end], &rhs[start..end], dst);
+    }
+    Ok(())
+}
+
 fn where_f64_pair_checked(
     condition: &BooleanBuffer,
     lhs: &[f64],
@@ -760,13 +710,23 @@ fn where_f64_pair_checked(
 ) -> Result<NativeArray> {
     check()?;
     validate_output(ArrayDType::Float64, shape, false, execution)?;
+    let lanes = array_lanes(shape.len, MIN_PARALLEL_FAST);
     let mut out = vec![0.0_f64; shape.len];
-    for (idx, dst) in out.chunks_mut(control::CHECK_INTERVAL).enumerate() {
-        check()?;
-        let start = idx * control::CHECK_INTERVAL;
-        let end = start + dst.len();
-        let slice_bits = condition.slice(start, dst.len());
-        fill_where_pair(&slice_bits, &lhs[start..end], &rhs[start..end], dst);
+    if lanes <= 1 {
+        where_f64_pair_serial_checked(condition, lhs, rhs, &mut out, check)?;
+    } else {
+        for_each_chunk_mut_checked(
+            &mut out,
+            lanes,
+            64,
+            lanes * PARALLEL_BAND_FAST,
+            check,
+            |start, dst| {
+                let end = start + dst.len();
+                let slice_bits = condition.slice(start, dst.len());
+                fill_where_pair(&slice_bits, &lhs[start..end], &rhs[start..end], dst);
+            },
+        )?;
     }
     control::finish(NativeArray::from_f64(out, shape.owned(), None), check)
 }
@@ -797,8 +757,11 @@ pub(super) fn where_f64_pair(
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{ArrowNativeTypeOp, AsArray, BooleanArray};
+    use datafusion::arrow::buffer::BooleanBuffer;
     use datafusion::arrow::datatypes::Float64Type;
     use datafusion::common::float_semantics::normalize_float;
+
+    use super::apply_owned_binary_dense;
 
     use crate::array::{
         ArrayExecutionOptions, ArrayView, NativeArray, add, divide, equal, exp, greater,
@@ -973,5 +936,360 @@ mod tests {
             };
             assert_eq!(pair_vals[i].to_bits(), expected.to_bits());
         }
+    }
+
+    fn assert_bool_bits(arr: &NativeArray, expected: &[bool]) {
+        let bits = arr
+            .as_arrow()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        for (i, &exp) in expected.iter().enumerate() {
+            assert_eq!(bits.value(i), exp, "len={} i={i}", expected.len());
+        }
+    }
+
+    fn verify_bool_window(
+        a_bools: &[bool],
+        b_bools: &[bool],
+        a_full: &BooleanBuffer,
+        b_full: &BooleanBuffer,
+        (offset_a, offset_b, len): (usize, usize, usize),
+    ) {
+        use crate::array::{
+            elementwise::{
+                equal_checked, logical_and_checked, logical_not_checked, logical_or_checked,
+                logical_xor_checked, not_equal_checked,
+            },
+            logical_and, logical_not, logical_or, logical_xor,
+        };
+
+        let exec = ArrayExecutionOptions::default();
+        let a_slice = a_full.slice(offset_a, len);
+        let b_slice = b_full.slice(offset_b, len);
+        let va = ArrayView::from_boolean(&a_slice, None).unwrap();
+        let vb = ArrayView::from_boolean(&b_slice, None).unwrap();
+        let xs = &a_bools[offset_a..offset_a + len];
+        let ys = &b_bools[offset_b..offset_b + len];
+
+        let want_not: Vec<bool> = xs.iter().map(|&x| !x).collect();
+        let want_and: Vec<bool> = xs.iter().zip(ys).map(|(&x, &y)| x & y).collect();
+        let want_disj: Vec<bool> = xs.iter().zip(ys).map(|(&x, &y)| x | y).collect();
+        let want_excl: Vec<bool> = xs.iter().zip(ys).map(|(&x, &y)| x ^ y).collect();
+        let want_same: Vec<bool> = xs.iter().zip(ys).map(|(&x, &y)| x == y).collect();
+        let want_diff: Vec<bool> = xs.iter().zip(ys).map(|(&x, &y)| x != y).collect();
+
+        assert_bool_bits(&logical_not(va, &exec).unwrap(), &want_not);
+        assert_bool_bits(
+            &logical_not_checked(va, &exec, &mut || Ok(())).unwrap(),
+            &want_not,
+        );
+        assert_bool_bits(&logical_and(va, vb, &exec).unwrap(), &want_and);
+        assert_bool_bits(
+            &logical_and_checked(va, vb, &exec, &mut || Ok(())).unwrap(),
+            &want_and,
+        );
+        assert_bool_bits(&logical_or(va, vb, &exec).unwrap(), &want_disj);
+        assert_bool_bits(
+            &logical_or_checked(va, vb, &exec, &mut || Ok(())).unwrap(),
+            &want_disj,
+        );
+        assert_bool_bits(&logical_xor(va, vb, &exec).unwrap(), &want_excl);
+        assert_bool_bits(
+            &logical_xor_checked(va, vb, &exec, &mut || Ok(())).unwrap(),
+            &want_excl,
+        );
+        assert_bool_bits(&equal(va, vb, &exec).unwrap(), &want_same);
+        assert_bool_bits(
+            &equal_checked(va, vb, &exec, &mut || Ok(())).unwrap(),
+            &want_same,
+        );
+        assert_bool_bits(&not_equal(va, vb, &exec).unwrap(), &want_diff);
+        assert_bool_bits(
+            &not_equal_checked(va, vb, &exec, &mut || Ok(())).unwrap(),
+            &want_diff,
+        );
+    }
+
+    #[test]
+    fn packed_boolean_word_ops_match_scalar_across_offsets_lengths_and_checked() {
+        use crate::array::{logical_and, logical_or};
+
+        let exec = ArrayExecutionOptions::default();
+        let raw_len = 10_000_usize;
+        let a_bools: Vec<bool> = (0..raw_len).map(|i| (i * 3 + 1) % 5 < 2).collect();
+        let b_bools: Vec<bool> = (0..raw_len).map(|i| (i * 7 + 2) % 6 < 3).collect();
+        let a_full = BooleanBuffer::from(a_bools.clone());
+        let b_full = BooleanBuffer::from(b_bools.clone());
+
+        for spec in [
+            (0_usize, 0_usize, 0_usize),
+            (0, 0, 1),
+            (3, 5, 7),
+            (7, 1, 63),
+            (13, 29, 64),
+            (17, 3, 65),
+            (5, 19, 129),
+            (11, 23, 8_257),
+        ] {
+            verify_bool_window(&a_bools, &b_bools, &a_full, &b_full, spec);
+        }
+
+        let a_slice = a_full.slice(11, 129);
+        let va = ArrayView::from_boolean(&a_slice, None).unwrap();
+        let xs = &a_bools[11..140];
+        for scalar in [false, true] {
+            let vs = ArrayView::scalar_boolean(Some(scalar));
+            let exp_and: Vec<bool> = xs.iter().map(|&x| x && scalar).collect();
+            let exp_or: Vec<bool> = xs.iter().map(|&x| scalar || x).collect();
+            let exp_eq: Vec<bool> = xs.iter().map(|&x| x == scalar).collect();
+            assert_bool_bits(&logical_and(va, vs, &exec).unwrap(), &exp_and);
+            assert_bool_bits(&logical_or(vs, va, &exec).unwrap(), &exp_or);
+            assert_bool_bits(&equal(va, vs, &exec).unwrap(), &exp_eq);
+        }
+    }
+
+    #[test]
+    fn packed_compare_f64_pair_matches_total_order_on_all_ieee_edge_cases() {
+        let exec = ArrayExecutionOptions::default();
+        let specials = [
+            f64::from_bits(0xfff8_0000_0000_0000),
+            f64::from_bits(0xfff0_0000_0000_0001),
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1.0,
+            f64::MAX,
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0x7ff8_0000_0000_0000),
+            f64::from_bits(0x7ff8_0000_0000_0042),
+        ];
+        let mut lhs = Vec::with_capacity(specials.len() * specials.len());
+        let mut rhs = Vec::with_capacity(specials.len() * specials.len());
+        for &a in &specials {
+            for &b in &specials {
+                lhs.push(a);
+                rhs.push(b);
+            }
+        }
+        let a64 = NativeArray::from_f64(lhs.clone(), vec![lhs.len()], None).unwrap();
+        let b64 = NativeArray::from_f64(rhs.clone(), vec![rhs.len()], None).unwrap();
+        let ops: [(CmpFn, RefFn); 6] = [
+            (less, ArrowNativeTypeOp::is_lt),
+            (less_equal, ArrowNativeTypeOp::is_le),
+            (greater, ArrowNativeTypeOp::is_gt),
+            (greater_equal, ArrowNativeTypeOp::is_ge),
+            (equal, ArrowNativeTypeOp::is_eq),
+            (not_equal, ArrowNativeTypeOp::is_ne),
+        ];
+        for &(op_fn, ref_fn) in &ops {
+            let expected: Vec<bool> = lhs
+                .iter()
+                .zip(&rhs)
+                .map(|(&x, &y)| ref_fn(normalize_float(x), normalize_float(y)))
+                .collect();
+            assert_bool_bits(&op_fn(a64.view(), b64.view(), &exec).unwrap(), &expected);
+        }
+    }
+
+    #[test]
+    fn packed_compare_f32_i32_and_parallel_checked_match_scalar() {
+        use crate::array::elementwise::less_checked;
+
+        let exec = ArrayExecutionOptions::default();
+        let s32 = [
+            f32::from_bits(0xffc0_0000),
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            f32::INFINITY,
+            f32::from_bits(0x7fc0_0042),
+        ];
+        let mut lhs32 = Vec::new();
+        let mut rhs32 = Vec::new();
+        for &a in &s32 {
+            for &b in &s32 {
+                lhs32.push(a);
+                rhs32.push(b);
+            }
+        }
+        let a32 = NativeArray::from_f32(lhs32.clone(), vec![lhs32.len()], None).unwrap();
+        let b32 = NativeArray::from_f32(rhs32.clone(), vec![rhs32.len()], None).unwrap();
+        let exp32: Vec<bool> = lhs32
+            .iter()
+            .zip(&rhs32)
+            .map(|(&x, &y)| normalize_float(x).is_le(normalize_float(y)))
+            .collect();
+        assert_bool_bits(&less_equal(a32.view(), b32.view(), &exec).unwrap(), &exp32);
+
+        let i_lhs = vec![i32::MIN, -1, 0, 1, i32::MAX];
+        let i_rhs = vec![0, -1, -5, 1, i32::MIN];
+        let ai = NativeArray::from_i32(i_lhs.clone(), vec![5], None).unwrap();
+        let bi = NativeArray::from_i32(i_rhs.clone(), vec![5], None).unwrap();
+        let exp_i: Vec<bool> = i_lhs.iter().zip(&i_rhs).map(|(&x, &y)| x >= y).collect();
+        assert_bool_bits(&greater_equal(ai.view(), bi.view(), &exec).unwrap(), &exp_i);
+
+        let big_len = 300_003_usize;
+        let bx: Vec<f64> = (0..big_len)
+            .map(|i| f64::from(u32::try_from(i % 97).unwrap()))
+            .collect();
+        let by: Vec<f64> = (0..big_len)
+            .map(|i| f64::from(u32::try_from((i * 3) % 97).unwrap()))
+            .collect();
+        let big_a = NativeArray::from_f64(bx.clone(), vec![big_len], None).unwrap();
+        let big_b = NativeArray::from_f64(by.clone(), vec![big_len], None).unwrap();
+        let exp_big: Vec<bool> = bx.iter().zip(&by).map(|(&x, &y)| x < y).collect();
+        assert_bool_bits(&less(big_a.view(), big_b.view(), &exec).unwrap(), &exp_big);
+        assert_bool_bits(
+            &less_checked(big_a.view(), big_b.view(), &exec, &mut || Ok(())).unwrap(),
+            &exp_big,
+        );
+    }
+
+    fn assert_f64_vec_bits(actual: &[f64], expected: &[f64]) {
+        let a_bits: Vec<u64> = actual.iter().map(|v| v.to_bits()).collect();
+        let e_bits: Vec<u64> = expected.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(a_bits, e_bits);
+    }
+
+    #[test]
+    fn packed_broadcast_2d_matches_scalar_and_owned_in_place() {
+        use crate::array::elementwise::{add_checked, subtract_checked};
+
+        let exec = ArrayExecutionOptions::default();
+        let (rows, cols) = (300_usize, 901_usize);
+        let mat: Vec<f64> = (0..rows * cols)
+            .map(|i| f64::from(u32::try_from(i % 131).unwrap()) * 0.25 + 1.0)
+            .collect();
+        let row_v: Vec<f64> = (0..cols)
+            .map(|i| f64::from(u32::try_from(i % 37).unwrap()) * 0.5 + 2.0)
+            .collect();
+        let col_v: Vec<f64> = (0..rows)
+            .map(|i| f64::from(u32::try_from(i % 29).unwrap()) * 0.125 + 3.0)
+            .collect();
+
+        let m = NativeArray::from_f64(mat.clone(), vec![rows, cols], None).unwrap();
+        let rv = NativeArray::from_f64(row_v.clone(), vec![1, cols], None).unwrap();
+        let rv1d = NativeArray::from_f64(row_v.clone(), vec![cols], None).unwrap();
+        let cv = NativeArray::from_f64(col_v.clone(), vec![rows, 1], None).unwrap();
+
+        let want_row_rhs: Vec<f64> = (0..rows * cols)
+            .map(|idx| mat[idx] - row_v[idx % cols])
+            .collect();
+        let want_row_lhs: Vec<f64> = (0..rows * cols)
+            .map(|idx| row_v[idx % cols] - mat[idx])
+            .collect();
+        let want_col_rhs: Vec<f64> = (0..rows * cols)
+            .map(|idx| mat[idx] / col_v[idx / cols])
+            .collect();
+        let want_col_lhs: Vec<f64> = (0..rows * cols)
+            .map(|idx| col_v[idx / cols] + mat[idx])
+            .collect();
+
+        let out_row_rhs = subtract(m.view(), rv.view(), &exec).unwrap();
+        let out_row_1d = subtract_checked(m.view(), rv1d.view(), &exec, &mut || Ok(())).unwrap();
+        let out_row_lhs = subtract(rv.view(), m.view(), &exec).unwrap();
+        let out_col_rhs = divide(m.view(), cv.view(), &exec).unwrap();
+        let out_col_lhs = add_checked(cv.view(), m.view(), &exec, &mut || Ok(())).unwrap();
+
+        assert_f64_vec_bits(
+            out_row_rhs
+                .as_arrow()
+                .as_primitive::<Float64Type>()
+                .values(),
+            &want_row_rhs,
+        );
+        assert_f64_vec_bits(
+            out_row_1d.as_arrow().as_primitive::<Float64Type>().values(),
+            &want_row_rhs,
+        );
+        assert_f64_vec_bits(
+            out_row_lhs
+                .as_arrow()
+                .as_primitive::<Float64Type>()
+                .values(),
+            &want_row_lhs,
+        );
+        assert_f64_vec_bits(
+            out_col_rhs
+                .as_arrow()
+                .as_primitive::<Float64Type>()
+                .values(),
+            &want_col_rhs,
+        );
+        assert_f64_vec_bits(
+            out_col_lhs
+                .as_arrow()
+                .as_primitive::<Float64Type>()
+                .values(),
+            &want_col_lhs,
+        );
+
+        let mut owned_row = mat.clone();
+        assert!(apply_owned_binary_dense(
+            &mut owned_row,
+            &[rows, cols],
+            rv.view(),
+            |a, b| a - b,
+        ));
+        assert_f64_vec_bits(&owned_row, &want_row_rhs);
+        let mut owned_col = mat;
+        assert!(apply_owned_binary_dense(
+            &mut owned_col,
+            &[rows, cols],
+            cv.view(),
+            |a, b| a / b,
+        ));
+        assert_f64_vec_bits(&owned_col, &want_col_rhs);
+    }
+
+    #[test]
+    fn packed_parallel_checked_add_and_where_cancel_and_match_unchecked() {
+        use crate::{
+            CalcFlowError,
+            array::elementwise::{add_checked, where_checked},
+        };
+
+        let exec = ArrayExecutionOptions::default();
+        let len = 300_003_usize;
+        let x_vals: Vec<f64> = (0..len)
+            .map(|i| f64::from(u32::try_from(i % 97).unwrap()) * 0.25 + 1.0)
+            .collect();
+        let y_vals: Vec<f64> = (0..len)
+            .map(|i| f64::from(u32::try_from(i % 53).unwrap()) * 0.5 + 2.0)
+            .collect();
+        let x = NativeArray::from_f64(x_vals, vec![len], None).unwrap();
+        let y = NativeArray::from_f64(y_vals, vec![len], None).unwrap();
+
+        let mut calls = 0_usize;
+        let err = add_checked(x.view(), y.view(), &exec, &mut || {
+            calls += 1;
+            if calls == 2 {
+                Err(CalcFlowError::Cancelled {
+                    run_id: "s19".into(),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, CalcFlowError::Cancelled { .. }));
+
+        let cond = greater_equal(x.view(), y.view(), &exec).unwrap();
+        let w_u = where_(cond.view(), x.view(), y.view(), &exec).unwrap();
+        let w_c = where_checked(cond.view(), x.view(), y.view(), &exec, &mut || Ok(())).unwrap();
+        assert_f64_vec_bits(
+            w_u.as_arrow().as_primitive::<Float64Type>().values(),
+            w_c.as_arrow().as_primitive::<Float64Type>().values(),
+        );
     }
 }

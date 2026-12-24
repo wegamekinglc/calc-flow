@@ -213,6 +213,14 @@ impl<'a> ArrayView<'a> {
         }
     }
 
+    pub(super) const fn packed_i32(&self) -> Option<&'a [i32]> {
+        if let Values::Int32(values, _) = self.values {
+            Some(values)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::array) fn has_nulls(&self) -> bool {
         self.null_count() != 0
     }

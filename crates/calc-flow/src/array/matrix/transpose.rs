@@ -15,6 +15,7 @@ use crate::{
 
 const TILE: usize = 32;
 const MIN_PARALLEL_LEN: usize = 131_072;
+const PARALLEL_BAND_PER_LANE: usize = 262_144;
 
 #[derive(Clone, Copy)]
 struct TilePos {
@@ -111,10 +112,25 @@ where
     let cols = input.shape()[1];
     let source = input.as_arrow().as_primitive::<T>().values();
     let mut values = vec![T::Native::default(); source.len()];
+    let lanes = parallel::array_lanes(source.len(), MIN_PARALLEL_LEN);
     if let Some(cb) = check {
-        transpose_checked_bands(source, &mut values, rows, cols, cb)?;
+        if lanes <= 1 {
+            transpose_checked_bands(source, &mut values, rows, cols, cb)?;
+        } else {
+            parallel::for_each_chunk_mut_checked(
+                &mut values,
+                lanes,
+                TILE * rows,
+                lanes * PARALLEL_BAND_PER_LANE,
+                cb,
+                |elem_start, dst_band| {
+                    let c_start = elem_start / rows;
+                    let c_count = dst_band.len() / rows;
+                    transpose_col_band(source, dst_band, rows, cols, c_start, c_count);
+                },
+            )?;
+        }
     } else {
-        let lanes = parallel::array_lanes(source.len(), MIN_PARALLEL_LEN);
         parallel::for_each_chunk_mut(&mut values, lanes, TILE * rows, |elem_start, dst_band| {
             let c_start = elem_start / rows;
             let c_count = dst_band.len() / rows;
