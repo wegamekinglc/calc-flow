@@ -312,3 +312,50 @@ async fn native_parallel_execution_preserves_exact_order_and_bits() {
     let parallel_f = run_expression(select, filter, input, 4).await;
     assert_records_bit_equal(&parallel_f, &serial_f);
 }
+
+#[tokio::test]
+async fn native_expression_records_query_metrics_and_auto_plan_reason() {
+    let input = make_nullable_batch(16, true);
+    let udfs = UdfRegistry::new().snapshot();
+    let cfg = DataFusionConfig {
+        parallelism_mode: DataFusionParallelismMode::AutoPlan,
+        collect_diagnostics: true,
+        ..DataFusionConfig::default()
+    };
+    let plan = PipelineBuilder::new("native-metrics")
+        .unwrap()
+        .with_datafusion_config(cfg)
+        .add_node(
+            "expr",
+            Box::new(
+                ExpressionOperator::new(
+                    "expr",
+                    "",
+                    vec!["qty + 1 AS next_qty".into()],
+                    None,
+                    vec![],
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
+        .compile_batch(&udfs)
+        .unwrap();
+    let in_key = plan.external_inputs().keys().next().unwrap().clone();
+    let result = plan
+        .execute(
+            BTreeMap::from([(in_key, input)]),
+            ExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.datafusion_metrics.len(), 1);
+    let metric = &result.datafusion_metrics[0];
+    assert_eq!(metric.output_rows, 16);
+    assert_eq!(metric.partition_limit_reason, "row_local_projection");
+    assert!(
+        metric
+            .physical_plan
+            .contains("CalcFlowNativeExpressionExec")
+    );
+}

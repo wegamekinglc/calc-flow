@@ -491,11 +491,20 @@ impl ExpressionOperator {
         if self.udfs.is_empty()
             && let Some(native) = &self.native_batch
         {
+            let started = std::time::Instant::now();
             let workers = datafusion.native_expression_workers(input);
-            if let Some(output) = native
+            if let Some((output, lanes)) = native
                 .try_execute_async(input, self.output_ports[0].schema(), workers)
                 .await?
             {
+                let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                datafusion.record_native_expression_metric(
+                    run.node_id(),
+                    input,
+                    output.num_rows(),
+                    elapsed_ns,
+                    lanes,
+                );
                 run.check_cancelled()?;
                 return Ok(BTreeMap::from([("output".into(), output)]));
             }

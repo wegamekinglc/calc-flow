@@ -83,7 +83,7 @@ impl NativeExprTemplate {
         batch: &Batch,
         expected_output: Option<&SchemaRef>,
         workers: usize,
-    ) -> Result<Option<Batch>> {
+    ) -> Result<Option<(Batch, usize)>> {
         let table = batch.table_payload()?;
         let Some(bound) = bind_template(self, table.schema(), expected_output) else {
             return Ok(None);
@@ -106,7 +106,7 @@ impl NativeExprTemplate {
             return Ok(None);
         }
         let output = Batch::table(out_records, batch.metadata().clone())?;
-        Ok(Some(output.with_source_cursor(None)))
+        Ok(Some((output.with_source_cursor(None), lanes)))
     }
 }
 
