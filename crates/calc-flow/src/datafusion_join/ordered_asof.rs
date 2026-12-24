@@ -129,6 +129,25 @@ impl TimeRun {
     }
 }
 
+// Compare entire blocks of equal timestamps at once. The first unequal
+// block still needs a scalar scan, even if its endpoints match.
+fn time_groups(mut times: &[i64]) -> impl Iterator<Item = &[i64]> {
+    std::iter::from_fn(move || {
+        let &stamp = times.first()?;
+        if times.get(1) != Some(&stamp) {
+            return times.split_off(..1);
+        }
+        let mut tail = times;
+        while let Some((block, rest)) = tail.split_first_chunk::<8>()
+            && block.iter().all(|&time| time == stamp)
+        {
+            tail = rest;
+        }
+        let width = times.len() - tail.len() + tail.iter().take_while(|&&t| t == stamp).count();
+        times.split_off(..width)
+    })
+}
+
 fn ordered_time(
     input: &NativeInput,
     index: usize,
@@ -149,7 +168,7 @@ fn ordered_time(
             if stop.is_cancelled() {
                 return None;
             }
-            for group in tile.chunk_by(|a, b| a == b) {
+            for group in time_groups(tile) {
                 run.extend(group)?;
             }
             rows += tile.len();
@@ -575,6 +594,19 @@ mod memory_tests {
     use crate::datafusion::datafusion_join::tests::{batch, combined};
     use datafusion::arrow::datatypes::Schema;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+
+    #[test]
+    fn timestamp_groups_preserve_every_boundary_inside_equal_runs() {
+        let mut times = [i64::MIN; 35];
+        for i in 0..times.len() {
+            times[i] = i64::MAX;
+            for start in 0..=times.len() {
+                let slice = &times[start..];
+                assert!(time_groups(slice).eq(slice.chunk_by(|a, b| a == b)));
+            }
+            times[i] = i64::MIN;
+        }
+    }
 
     fn plan(left: &RecordBatch, right: Vec<RecordBatch>) -> (Arc<Probe>, SchemaRef) {
         let spec = AsofSpec {
