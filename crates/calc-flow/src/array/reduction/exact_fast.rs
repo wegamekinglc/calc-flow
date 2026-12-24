@@ -20,6 +20,7 @@ const CARRY_BLOCK: usize = 1024;
 const QUAD_BLOCK: usize = 4000;
 const AXIS0_STRIP: usize = 16;
 const MIN_PARALLEL_LEN: usize = 65_536;
+const PARALLEL_BAND_PER_LANE: usize = 262_144;
 const FRACTION_MASK: u64 = (1_u64 << 52) - 1;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
 
@@ -292,11 +293,26 @@ fn push_checked_f64(
     values: &[f64],
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    for block in values.chunks(control::CHECK_INTERVAL) {
-        check()?;
-        acc.push_slice_f64(block);
+    let lanes = parallel::array_lanes(values.len(), MIN_PARALLEL_LEN);
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            acc.push_slice_f64(block);
+        }
+        return Ok(());
     }
-    Ok(())
+    parallel::reduce_chunks_checked(
+        values,
+        lanes,
+        lanes * PARALLEL_BAND_PER_LANE,
+        check,
+        |slice| {
+            let mut part = FastExactAcc::new();
+            part.push_slice_f64(slice);
+            part
+        },
+        |part| acc.merge(&part),
+    )
 }
 
 fn push_checked_f32(
@@ -304,11 +320,26 @@ fn push_checked_f32(
     values: &[f32],
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    for block in values.chunks(control::CHECK_INTERVAL) {
-        check()?;
-        acc.push_slice_f32(block);
+    let lanes = parallel::array_lanes(values.len(), MIN_PARALLEL_LEN);
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            acc.push_slice_f32(block);
+        }
+        return Ok(());
     }
-    Ok(())
+    parallel::reduce_chunks_checked(
+        values,
+        lanes,
+        lanes * PARALLEL_BAND_PER_LANE,
+        check,
+        |slice| {
+            let mut part = FastExactAcc::new();
+            part.push_slice_f32(slice);
+            part
+        },
+        |part| acc.merge(&part),
+    )
 }
 
 fn reduce_all_checked(
@@ -377,14 +408,13 @@ fn reduce_axis1_band(
     }
 }
 
-fn reduce_axis1_checked(
+fn reduce_axis1_serial_checked(
     packed: FloatValues<'_>,
     plan: Lanes,
     average: bool,
+    out: &mut [f64],
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Vec<f64>> {
-    check()?;
-    let mut out = vec![0.0_f64; plan.count];
+) -> Result<()> {
     let mut acc = FastExactAcc::new();
     let mut work = 0_usize;
     for (row, slot) in out.iter_mut().enumerate() {
@@ -396,6 +426,29 @@ fn reduce_axis1_checked(
         acc.reset();
         push_row(&mut acc, packed, row * plan.len, plan.len);
         *slot = acc.finish_value(average);
+    }
+    Ok(())
+}
+
+fn reduce_axis1_checked(
+    packed: FloatValues<'_>,
+    plan: Lanes,
+    average: bool,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<f64>> {
+    check()?;
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
+    let mut out = vec![0.0_f64; plan.count];
+    if lanes <= 1 {
+        reduce_axis1_serial_checked(packed, plan, average, &mut out, check)?;
+    } else {
+        let band_rows = (lanes * PARALLEL_BAND_PER_LANE)
+            .div_ceil(plan.len.max(1))
+            .max(lanes);
+        parallel::for_each_chunk_mut_checked(&mut out, lanes, 1, band_rows, check, |row0, dst| {
+            reduce_axis1_band(packed, plan.len, row0, dst, average);
+        })?;
     }
     Ok(out)
 }
@@ -503,14 +556,13 @@ fn reduce_axis0_band(
     }
 }
 
-fn reduce_axis0_checked(
+fn reduce_axis0_serial_checked(
     packed: FloatValues<'_>,
     plan: Lanes,
     average: bool,
+    out: &mut [f64],
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Vec<f64>> {
-    check()?;
-    let mut out = vec![0.0_f64; plan.count];
+) -> Result<()> {
     let mut work = 0_usize;
     for c0 in (0..plan.count).step_by(AXIS0_STRIP) {
         let cw = AXIS0_STRIP.min(plan.count - c0);
@@ -528,6 +580,34 @@ fn reduce_axis0_checked(
             &mut out[c0..c0 + cw],
             average,
         );
+    }
+    Ok(())
+}
+
+fn reduce_axis0_checked(
+    packed: FloatValues<'_>,
+    plan: Lanes,
+    average: bool,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<f64>> {
+    check()?;
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
+    let mut out = vec![0.0_f64; plan.count];
+    if lanes <= 1 {
+        reduce_axis0_serial_checked(packed, plan, average, &mut out, check)?;
+    } else {
+        let band_cols = (lanes * PARALLEL_BAND_PER_LANE)
+            .div_ceil(plan.len.max(1))
+            .max(AXIS0_STRIP * lanes);
+        parallel::for_each_chunk_mut_checked(
+            &mut out,
+            lanes,
+            AXIS0_STRIP,
+            band_cols,
+            check,
+            |col0, dst| reduce_axis0_band(packed, plan.len, plan.stride, col0, dst, average),
+        )?;
     }
     Ok(out)
 }

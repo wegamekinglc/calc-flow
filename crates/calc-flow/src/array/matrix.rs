@@ -461,4 +461,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn parallel_checked_matmul_and_transpose_cancel_before_superband() {
+        let exec = ArrayExecutionOptions::default();
+        let mat = NativeArray::from_f64(vec![1.0; 131 * 131], vec![131, 131], None).unwrap();
+        let mut calls = 0_usize;
+        let err = matmul_checked(mat.view(), mat.view(), &exec, &mut || {
+            calls += 1;
+            if calls == 2 {
+                Err(crate::CalcFlowError::Cancelled {
+                    run_id: "s19".into(),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, crate::CalcFlowError::Cancelled { .. }));
+
+        let big = NativeArray::from_f64(vec![2.0; 401 * 353], vec![401, 353], None).unwrap();
+        let mut tcalls = 0_usize;
+        let terr = transpose_checked(&big, &exec, &mut || {
+            tcalls += 1;
+            if tcalls == 2 {
+                Err(crate::CalcFlowError::Cancelled {
+                    run_id: "s19".into(),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(terr, crate::CalcFlowError::Cancelled { .. }));
+    }
 }

@@ -739,4 +739,79 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn parallel_checked_reductions_and_shifted_dispersion_match_fallback_bit_exact() {
+        let exec = ArrayExecutionOptions::default();
+
+        // Large shifted values with non-trivial offset correction and extreme scale.
+        let shifted: Vec<f64> = (0..100_000_usize)
+            .map(|i| 1.0e9 + f64::from(u32::try_from(i % 97).unwrap()) * 0.001)
+            .collect();
+        let shifted_arr = NativeArray::from_f64(shifted, vec![100_000], None).unwrap();
+        for op in [
+            Reduction::Sum,
+            Reduction::Mean,
+            Reduction::Min,
+            Reduction::Max,
+            Reduction::Variance { ddof: 1 },
+            Reduction::Stddev { ddof: 0 },
+        ] {
+            verify_f64_reduction(shifted_arr.view(), op, ReductionOptions::default(), &exec);
+        }
+
+        // Large 2D matrix (> MIN_PARALLEL_LEN = 65_536) exercising parallel checked axis=0/1.
+        let (rows, cols) = (260_usize, 300_usize);
+        let mat: Vec<f64> = (0..rows * cols)
+            .map(|i| (f64::from(u32::try_from(i % 73).unwrap()) - 36.0) * 0.125 + 4.0)
+            .collect();
+        let mat_arr = NativeArray::from_f64(mat, vec![rows, cols], None).unwrap();
+        for axis in [Some(0), Some(1)] {
+            let opts = ReductionOptions::default().with_axis(axis);
+            for op in [
+                Reduction::Sum,
+                Reduction::Mean,
+                Reduction::Min,
+                Reduction::Max,
+                Reduction::Variance { ddof: 1 },
+                Reduction::Stddev { ddof: 1 },
+            ] {
+                verify_f64_reduction(mat_arr.view(), op, opts, &exec);
+            }
+        }
+
+        // Non-finite offset branch (lo - mean overflows to infinity -> scale = max(|lo|, |hi|)).
+        let mut extreme = vec![1.0e308_f64; 70_000];
+        for v in extreme.iter_mut().step_by(2) {
+            *v = -1.0e308;
+        }
+        let ext_arr = NativeArray::from_f64(extreme, vec![70_000], None).unwrap();
+        verify_f64_reduction(
+            ext_arr.view(),
+            Reduction::Stddev { ddof: 1 },
+            ReductionOptions::default(),
+            &exec,
+        );
+
+        // Parallel checked reduction cancels cleanly between checks.
+        let mut calls = 0_usize;
+        let err = reduce_checked(
+            shifted_arr.view(),
+            Reduction::Stddev { ddof: 1 },
+            ReductionOptions::default(),
+            &exec,
+            &mut || {
+                calls += 1;
+                if calls == 3 {
+                    Err(crate::CalcFlowError::Cancelled {
+                        run_id: "s19".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, crate::CalcFlowError::Cancelled { .. }));
+    }
 }

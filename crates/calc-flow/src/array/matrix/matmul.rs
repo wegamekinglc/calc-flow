@@ -17,6 +17,7 @@ const NR: usize = 4;
 const KC: usize = 256;
 const CHECK_ROW_TILE: usize = 1024;
 const MIN_PARALLEL_OPS: usize = 2_000_000;
+const PARALLEL_BAND_OPS: usize = 256_000_000;
 
 fn pack_b_panel<T: Numeric + From<R>, R: Copy>(
     right: &[R],
@@ -186,6 +187,39 @@ where
     Ok(())
 }
 
+fn eval_checked_dispatch<T, L, R>(
+    left: &[L],
+    right: &[R],
+    plan: Product,
+    lanes: usize,
+    output: &mut [T],
+    cb: Check<'_>,
+) -> Result<()>
+where
+    T: Numeric + From<L> + From<R> + Send,
+    L: Copy + Sync,
+    R: Copy + Sync,
+{
+    if lanes <= 1 {
+        return eval_band_checked::<T, L, R>(left, right, plan, output, cb);
+    }
+    let ops_per_row = plan.inner.saturating_mul(plan.columns).max(1);
+    let band_rows = (PARALLEL_BAND_OPS / ops_per_row).max(MR * lanes);
+    parallel::for_each_chunk_mut_checked(
+        output,
+        lanes,
+        MR * plan.columns,
+        band_rows.saturating_mul(plan.columns),
+        cb,
+        |elem_start, dst_band| {
+            let row_start = elem_start / plan.columns;
+            let row_count = dst_band.len() / plan.columns;
+            let left_band = &left[row_start * plan.inner..(row_start + row_count) * plan.inner];
+            eval_band_unchecked::<T, L, R>(left_band, right, plan, dst_band);
+        },
+    )
+}
+
 pub(super) fn matmul_dense<T, L, R>(
     left: &[L],
     right: &[R],
@@ -208,10 +242,6 @@ where
         };
     }
     let mut output = vec![T::default(); plan.len];
-    if let Some(cb) = check {
-        eval_band_checked::<T, L, R>(left, right, plan, &mut output, cb)?;
-        return T::wrap(output, vec![plan.rows, plan.columns], None);
-    }
     let ops = plan
         .rows
         .saturating_mul(plan.inner)
@@ -221,16 +251,20 @@ where
     } else {
         1
     };
-    parallel::for_each_chunk_mut(
-        &mut output,
-        lanes,
-        MR * plan.columns,
-        |elem_start, dst_band| {
-            let row_start = elem_start / plan.columns;
-            let row_count = dst_band.len() / plan.columns;
-            let left_band = &left[row_start * plan.inner..(row_start + row_count) * plan.inner];
-            eval_band_unchecked::<T, L, R>(left_band, right, plan, dst_band);
-        },
-    );
+    if let Some(cb) = check {
+        eval_checked_dispatch::<T, L, R>(left, right, plan, lanes, &mut output, cb)?;
+    } else {
+        parallel::for_each_chunk_mut(
+            &mut output,
+            lanes,
+            MR * plan.columns,
+            |elem_start, dst_band| {
+                let row_start = elem_start / plan.columns;
+                let row_count = dst_band.len() / plan.columns;
+                let left_band = &left[row_start * plan.inner..(row_start + row_count) * plan.inner];
+                eval_band_unchecked::<T, L, R>(left_band, right, plan, dst_band);
+            },
+        );
+    }
     T::wrap(output, vec![plan.rows, plan.columns], None)
 }

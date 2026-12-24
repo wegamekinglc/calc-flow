@@ -8,14 +8,70 @@ use super::{
 };
 use crate::{
     Result,
-    accumulate::DispersionFamily,
+    accumulate::{DispersionFamily, two_sum},
     array::{FloatValues, NativeArray, control, invalid, parallel},
 };
 
 const MIN_PARALLEL_LEN: usize = 65_536;
+const PARALLEL_BAND_PER_LANE: usize = 262_144;
+const MIN_CERTIFIED_LEN: usize = 256;
+const MAX_CERTIFIED_LEN: usize = 100_000_000;
 const AXIS0_STRIP: usize = 16;
 const CARRY_BLOCK: usize = 1024;
 const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+#[derive(Clone, Copy, Default)]
+struct CompSum {
+    value: f64,
+    error: f64,
+}
+
+impl CompSum {
+    #[inline]
+    fn add(&mut self, operand: f64) {
+        let (sum, err) = two_sum(self.value, operand);
+        self.value = sum;
+        self.error += err;
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        let (sum, err) = two_sum(self.value, other.value);
+        self.value = sum;
+        self.error += err + other.error;
+    }
+
+    #[inline]
+    fn is_finite(self) -> bool {
+        self.value.is_finite() && self.error.is_finite()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DispAccum {
+    offsets: CompSum,
+    squares: CompSum,
+}
+
+impl DispAccum {
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.offsets.merge(other.offsets);
+        self.squares.merge(other.squares);
+    }
+
+    fn from_quads(off: [CompSum; 4], sq: [CompSum; 4]) -> Self {
+        let mut total = Self {
+            offsets: off[0],
+            squares: sq[0],
+        };
+        for i in 1..4 {
+            total.offsets.merge(off[i]);
+            total.squares.merge(sq[i]);
+        }
+        total
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DispSpec {
@@ -35,16 +91,22 @@ impl DispSpec {
         clippy::cast_precision_loss,
         reason = "dispersion returns Float64 matching dispersion::collect"
     )]
-    fn finalize(self, scale: f64, centered: &DispersionFamily, count: usize) -> Result<f64> {
-        let valid_count = u64::try_from(count)
+    fn finalize_moment(self, scale: f64, moment_sum: f64, count: usize) -> Result<f64> {
+        let _ = u64::try_from(count)
             .map_err(|_| invalid("input.elements", "valid element count overflowed u64"))?;
         let divisor = (count - self.ddof) as f64;
-        let moment = centered.moment(valid_count) / divisor;
+        let moment = moment_sum / divisor;
         Ok(if self.is_stddev {
             scale * moment.sqrt()
         } else {
             (scale * moment) * scale
         })
+    }
+
+    fn finalize(self, scale: f64, centered: &DispersionFamily, count: usize) -> Result<f64> {
+        let valid_count = u64::try_from(count)
+            .map_err(|_| invalid("input.elements", "valid element count overflowed u64"))?;
+        self.finalize_moment(scale, centered.moment(valid_count), count)
     }
 }
 
@@ -152,6 +214,131 @@ fn summarize_all_f32(values: &[f32], lanes: usize) -> (f64, f64, f64) {
     (mean, lo, hi)
 }
 
+#[inline]
+fn scaled_offset(v: f64, mean: f64, scale: f64, offsets_finite: bool) -> f64 {
+    let offset = v - mean;
+    if offsets_finite || offset.is_finite() {
+        offset / scale
+    } else {
+        v / scale - mean / scale
+    }
+}
+
+fn fold_chunk_f64(values: &[f64], mean: f64, scale: f64, offsets_finite: bool) -> DispAccum {
+    let mut off = [CompSum::default(); 4];
+    let mut sq = [CompSum::default(); 4];
+    let mut chunks = values.chunks_exact(4);
+    for quad in &mut chunks {
+        for i in 0..4 {
+            let norm = scaled_offset(quad[i], mean, scale, offsets_finite);
+            off[i].add(norm);
+            sq[i].add(norm * norm);
+        }
+    }
+    for &v in chunks.remainder() {
+        let norm = scaled_offset(v, mean, scale, offsets_finite);
+        off[0].add(norm);
+        sq[0].add(norm * norm);
+    }
+    DispAccum::from_quads(off, sq)
+}
+
+fn fold_chunk_f32(values: &[f32], mean: f64, scale: f64, offsets_finite: bool) -> DispAccum {
+    let mut off = [CompSum::default(); 4];
+    let mut sq = [CompSum::default(); 4];
+    let mut chunks = values.chunks_exact(4);
+    for quad in &mut chunks {
+        for i in 0..4 {
+            let norm = scaled_offset(f64::from(quad[i]), mean, scale, offsets_finite);
+            off[i].add(norm);
+            sq[i].add(norm * norm);
+        }
+    }
+    for &raw in chunks.remainder() {
+        let norm = scaled_offset(f64::from(raw), mean, scale, offsets_finite);
+        off[0].add(norm);
+        sq[0].add(norm * norm);
+    }
+    DispAccum::from_quads(off, sq)
+}
+
+fn try_certify_squares(squares: CompSum, err_factor: f64) -> Option<(f64, f64)> {
+    let (sq_round, sq_rem) = two_sum(squares.value, squares.error);
+    if !sq_round.is_finite() || !(1e-200..=1e200).contains(&sq_round) {
+        return None;
+    }
+    let delta_sq = err_factor * (sq_round * 1.01);
+    let u_down = sq_round - sq_round.next_down();
+    let u_up = sq_round.next_up() - sq_round;
+    let half_min = 0.5 * u_down.min(u_up);
+    if sq_rem.abs() + delta_sq < 0.99 * half_min {
+        Some((sq_round, u_down))
+    } else {
+        None
+    }
+}
+
+fn try_certify_offsets(offsets: CompSum, delta_off: f64) -> Option<f64> {
+    let (off_round, off_rem) = two_sum(offsets.value, offsets.error);
+    let abs_off = off_round.abs();
+    if !off_round.is_finite() || !(1e-200..=1e200).contains(&abs_off) {
+        return None;
+    }
+    let half_min = 0.5 * (off_round - off_round.next_down()).min(off_round.next_up() - off_round);
+    if off_rem.abs() + delta_off < 0.99 * half_min {
+        Some(off_round)
+    } else {
+        None
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "count is bounded by MAX_CERTIFIED_LEN (1e8), exact in f64"
+)]
+fn certify_offset_correction(
+    offsets: CompSum,
+    sq_round: f64,
+    u_down: f64,
+    count: usize,
+    delta_off: f64,
+) -> Option<f64> {
+    let (off_round, off_rem) = two_sum(offsets.value, offsets.error);
+    let max_offset_abs = (off_round.abs() + off_rem.abs() + delta_off) * 1.0001;
+    let corr_max = (max_offset_abs * max_offset_abs) / (count as f64);
+    if corr_max.is_finite() && corr_max < 0.49 * u_down {
+        return Some(sq_round);
+    }
+    let exact_off = try_certify_offsets(offsets, delta_off)?;
+    let centered = sq_round - (exact_off * exact_off) / (count as f64);
+    Some(if centered < 0.0 { 0.0 } else { centered })
+}
+
+/// Proves via Ogita-Rump-Oishi `Sum2` error bounds that parallel/unrolled
+/// compensated sums round to the exact same `f64` moment as serial
+/// `DispersionFamily::centered()`. Returns `None` near rounding midpoints so
+/// the caller falls back to the exact serial fold.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "count is bounded by MAX_CERTIFIED_LEN (1e8), exact in f64"
+)]
+fn try_certify_moment(acc: DispAccum, count: usize, offsets_finite: bool) -> Option<f64> {
+    if count > MAX_CERTIFIED_LEN || !acc.squares.is_finite() || !acc.offsets.is_finite() {
+        return None;
+    }
+    let g = ((count + 64) as f64) * (0.5 * f64::EPSILON);
+    let err_factor = 8.0 * (g * g);
+    let (sq_round, u_down) = try_certify_squares(acc.squares, err_factor)?;
+    let abs_off_upper = (count as f64) * if offsets_finite { 1.01 } else { 2.02 };
+    certify_offset_correction(
+        acc.offsets,
+        sq_round,
+        u_down,
+        count,
+        err_factor * abs_off_upper,
+    )
+}
+
 fn fold_centered_f64(
     values: &[f64],
     mean: f64,
@@ -218,12 +405,53 @@ fn finish_lane_summary(mean: f64, lo: f64, hi: f64) -> Option<(f64, bool)> {
     Some((scale, finite_offsets))
 }
 
-fn dispersion_slice_f64(
+fn collect_disp_f64(
+    values: &[f64],
+    mean: f64,
+    scale: f64,
+    finite_offsets: bool,
+    lanes: usize,
+) -> DispAccum {
+    if lanes <= 1 {
+        return fold_chunk_f64(values, mean, scale, finite_offsets);
+    }
+    let mut total = DispAccum::default();
+    parallel::reduce_band_parallel(
+        values,
+        lanes,
+        &|slice| fold_chunk_f64(slice, mean, scale, finite_offsets),
+        &mut |part| total.merge(part),
+    );
+    total
+}
+
+fn collect_disp_f32(
+    values: &[f32],
+    mean: f64,
+    scale: f64,
+    finite_offsets: bool,
+    lanes: usize,
+) -> DispAccum {
+    if lanes <= 1 {
+        return fold_chunk_f32(values, mean, scale, finite_offsets);
+    }
+    let mut total = DispAccum::default();
+    parallel::reduce_band_parallel(
+        values,
+        lanes,
+        &|slice| fold_chunk_f32(slice, mean, scale, finite_offsets),
+        &mut |part| total.merge(part),
+    );
+    total
+}
+
+fn dispersion_slice_f64_lanes(
     values: &[f64],
     mean: f64,
     lo: f64,
     hi: f64,
     spec: DispSpec,
+    lanes: usize,
 ) -> Result<f64> {
     let Some((scale, finite_offsets)) = finish_lane_summary(mean, lo, hi) else {
         return Ok(f64::from_bits(CANONICAL_NAN_BITS));
@@ -231,8 +459,48 @@ fn dispersion_slice_f64(
     if scale == 0.0 {
         return Ok(0.0);
     }
+    if values.len() >= MIN_CERTIFIED_LEN {
+        let acc = collect_disp_f64(values, mean, scale, finite_offsets, lanes);
+        if let Some(moment) = try_certify_moment(acc, values.len(), finite_offsets) {
+            return spec.finalize_moment(scale, moment, values.len());
+        }
+    }
     let centered = fold_centered_f64(values, mean, scale, finite_offsets);
     spec.finalize(scale, &centered, values.len())
+}
+
+fn dispersion_slice_f32_lanes(
+    values: &[f32],
+    mean: f64,
+    lo: f64,
+    hi: f64,
+    spec: DispSpec,
+    lanes: usize,
+) -> Result<f64> {
+    let Some((scale, finite_offsets)) = finish_lane_summary(mean, lo, hi) else {
+        return Ok(f64::from_bits(CANONICAL_NAN_BITS));
+    };
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    if values.len() >= MIN_CERTIFIED_LEN {
+        let acc = collect_disp_f32(values, mean, scale, finite_offsets, lanes);
+        if let Some(moment) = try_certify_moment(acc, values.len(), finite_offsets) {
+            return spec.finalize_moment(scale, moment, values.len());
+        }
+    }
+    let centered = fold_centered_f32(values, mean, scale, finite_offsets);
+    spec.finalize(scale, &centered, values.len())
+}
+
+fn dispersion_slice_f64(
+    values: &[f64],
+    mean: f64,
+    lo: f64,
+    hi: f64,
+    spec: DispSpec,
+) -> Result<f64> {
+    dispersion_slice_f64_lanes(values, mean, lo, hi, spec, 1)
 }
 
 fn dispersion_slice_f32(
@@ -242,25 +510,18 @@ fn dispersion_slice_f32(
     hi: f64,
     spec: DispSpec,
 ) -> Result<f64> {
-    let Some((scale, finite_offsets)) = finish_lane_summary(mean, lo, hi) else {
-        return Ok(f64::from_bits(CANONICAL_NAN_BITS));
-    };
-    if scale == 0.0 {
-        return Ok(0.0);
-    }
-    let centered = fold_centered_f32(values, mean, scale, finite_offsets);
-    spec.finalize(scale, &centered, values.len())
+    dispersion_slice_f32_lanes(values, mean, lo, hi, spec, 1)
 }
 
 fn reduce_all_unchecked(packed: FloatValues<'_>, spec: DispSpec, lanes: usize) -> Result<f64> {
     match packed {
         FloatValues::Float64(values) => {
             let (mean, lo, hi) = summarize_all_f64(values, lanes);
-            dispersion_slice_f64(values, mean, lo, hi, spec)
+            dispersion_slice_f64_lanes(values, mean, lo, hi, spec, lanes)
         }
         FloatValues::Float32(values) => {
             let (mean, lo, hi) = summarize_all_f32(values, lanes);
-            dispersion_slice_f32(values, mean, lo, hi, spec)
+            dispersion_slice_f32_lanes(values, mean, lo, hi, spec, lanes)
         }
     }
 }
@@ -522,12 +783,212 @@ fn reduce_axis0_band(
     Ok(())
 }
 
+fn summarize_checked_f64(
+    values: &[f64],
+    lanes: usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<(f64, f64, f64)> {
+    let mut total = FastExactAcc::new();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            total.push_slice_f64(block);
+            let (plo, phi) = slice_minmax_f64(block);
+            lo = lo.min(plo);
+            hi = hi.max(phi);
+        }
+    } else {
+        parallel::reduce_chunks_checked(
+            values,
+            lanes,
+            lanes * PARALLEL_BAND_PER_LANE,
+            check,
+            |slice| {
+                let mut a = FastExactAcc::new();
+                a.push_slice_f64(slice);
+                (a, slice_minmax_f64(slice))
+            },
+            |(part, (plo, phi))| {
+                total.merge(&part);
+                lo = lo.min(plo);
+                hi = hi.max(phi);
+            },
+        )?;
+    }
+    let mean = total.flush_exact_sum().mean().expect("non-empty lane");
+    Ok((mean, lo, hi))
+}
+
+fn summarize_checked_f32(
+    values: &[f32],
+    lanes: usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<(f64, f64, f64)> {
+    let mut total = FastExactAcc::new();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            total.push_slice_f32(block);
+            let (plo, phi) = slice_minmax_f32(block);
+            lo = lo.min(plo);
+            hi = hi.max(phi);
+        }
+    } else {
+        parallel::reduce_chunks_checked(
+            values,
+            lanes,
+            lanes * PARALLEL_BAND_PER_LANE,
+            check,
+            |slice| {
+                let mut a = FastExactAcc::new();
+                a.push_slice_f32(slice);
+                (a, slice_minmax_f32(slice))
+            },
+            |(part, (plo, phi))| {
+                total.merge(&part);
+                lo = lo.min(plo);
+                hi = hi.max(phi);
+            },
+        )?;
+    }
+    let mean = total.flush_exact_sum().mean().expect("non-empty lane");
+    Ok((mean, lo, hi))
+}
+
+fn collect_disp_checked_f64(
+    values: &[f64],
+    (mean, scale, finite_offsets): (f64, f64, bool),
+    lanes: usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<DispAccum> {
+    let mut total = DispAccum::default();
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            total.merge(fold_chunk_f64(block, mean, scale, finite_offsets));
+        }
+    } else {
+        parallel::reduce_chunks_checked(
+            values,
+            lanes,
+            lanes * PARALLEL_BAND_PER_LANE,
+            check,
+            |slice| fold_chunk_f64(slice, mean, scale, finite_offsets),
+            |part| total.merge(part),
+        )?;
+    }
+    Ok(total)
+}
+
+fn collect_disp_checked_f32(
+    values: &[f32],
+    (mean, scale, finite_offsets): (f64, f64, bool),
+    lanes: usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<DispAccum> {
+    let mut total = DispAccum::default();
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            total.merge(fold_chunk_f32(block, mean, scale, finite_offsets));
+        }
+    } else {
+        parallel::reduce_chunks_checked(
+            values,
+            lanes,
+            lanes * PARALLEL_BAND_PER_LANE,
+            check,
+            |slice| fold_chunk_f32(slice, mean, scale, finite_offsets),
+            |part| total.merge(part),
+        )?;
+    }
+    Ok(total)
+}
+
+fn reduce_all_checked_f64(
+    values: &[f64],
+    spec: DispSpec,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<f64> {
+    let lanes = parallel::array_lanes(values.len(), MIN_PARALLEL_LEN);
+    let (mean, lo, hi) = summarize_checked_f64(values, lanes, check)?;
+    let Some((scale, finite_offsets)) = finish_lane_summary(mean, lo, hi) else {
+        return Ok(f64::from_bits(CANONICAL_NAN_BITS));
+    };
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    if values.len() >= MIN_CERTIFIED_LEN {
+        let acc = collect_disp_checked_f64(values, (mean, scale, finite_offsets), lanes, check)?;
+        if let Some(moment) = try_certify_moment(acc, values.len(), finite_offsets) {
+            return spec.finalize_moment(scale, moment, values.len());
+        }
+    }
+    let centered = fold_centered_f64(values, mean, scale, finite_offsets);
+    spec.finalize(scale, &centered, values.len())
+}
+
+fn reduce_all_checked_f32(
+    values: &[f32],
+    spec: DispSpec,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<f64> {
+    let lanes = parallel::array_lanes(values.len(), MIN_PARALLEL_LEN);
+    let (mean, lo, hi) = summarize_checked_f32(values, lanes, check)?;
+    let Some((scale, finite_offsets)) = finish_lane_summary(mean, lo, hi) else {
+        return Ok(f64::from_bits(CANONICAL_NAN_BITS));
+    };
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    if values.len() >= MIN_CERTIFIED_LEN {
+        let acc = collect_disp_checked_f32(values, (mean, scale, finite_offsets), lanes, check)?;
+        if let Some(moment) = try_certify_moment(acc, values.len(), finite_offsets) {
+            return spec.finalize_moment(scale, moment, values.len());
+        }
+    }
+    let centered = fold_centered_f32(values, mean, scale, finite_offsets);
+    spec.finalize(scale, &centered, values.len())
+}
+
+fn run_checked_axis1_parallel(
+    packed: FloatValues<'_>,
+    plan: Lanes,
+    spec: DispSpec,
+    lanes: usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<f64>> {
+    let mut out = vec![0.0_f64; plan.count];
+    let err_slot = std::sync::Mutex::new(None);
+    let band_rows = (lanes * PARALLEL_BAND_PER_LANE)
+        .div_ceil(plan.len.max(1))
+        .max(lanes);
+    parallel::for_each_chunk_mut_checked(&mut out, lanes, 1, band_rows, check, |row0, dst| {
+        if let Err(e) = reduce_axis1_band(packed, plan.len, row0, dst, spec) {
+            record_first_err(&err_slot, e);
+        }
+    })?;
+    if let Some(error) = err_slot.into_inner().expect("err mutex poisoned") {
+        return Err(error);
+    }
+    Ok(out)
+}
+
 fn run_checked_axis1(
     packed: FloatValues<'_>,
     plan: Lanes,
     spec: DispSpec,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<f64>> {
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
+    if lanes > 1 {
+        return run_checked_axis1_parallel(packed, plan, spec, lanes, check);
+    }
     let mut out = vec![0.0_f64; plan.count];
     let mut work = 0_usize;
     for (row, slot) in out.iter_mut().enumerate() {
@@ -541,12 +1002,47 @@ fn run_checked_axis1(
     Ok(out)
 }
 
+fn run_checked_axis0_parallel(
+    packed: FloatValues<'_>,
+    plan: Lanes,
+    spec: DispSpec,
+    lanes: usize,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<f64>> {
+    let mut out = vec![0.0_f64; plan.count];
+    let err_slot = std::sync::Mutex::new(None);
+    let band_cols = (lanes * PARALLEL_BAND_PER_LANE)
+        .div_ceil(plan.len.max(1))
+        .max(AXIS0_STRIP * lanes);
+    parallel::for_each_chunk_mut_checked(
+        &mut out,
+        lanes,
+        AXIS0_STRIP,
+        band_cols,
+        check,
+        |col0, dst| {
+            if let Err(e) = reduce_axis0_band(packed, plan.len, plan.stride, col0, dst, spec) {
+                record_first_err(&err_slot, e);
+            }
+        },
+    )?;
+    if let Some(error) = err_slot.into_inner().expect("err mutex poisoned") {
+        return Err(error);
+    }
+    Ok(out)
+}
+
 fn run_checked_axis0(
     packed: FloatValues<'_>,
     plan: Lanes,
     spec: DispSpec,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<f64>> {
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
+    if lanes > 1 {
+        return run_checked_axis0_parallel(packed, plan, spec, lanes, check);
+    }
     let mut out = vec![0.0_f64; plan.count];
     let mut work = 0_usize;
     for c0 in (0..plan.count).step_by(AXIS0_STRIP) {
@@ -568,6 +1064,18 @@ fn run_checked_axis0(
     Ok(out)
 }
 
+fn run_checked_all(
+    packed: FloatValues<'_>,
+    spec: DispSpec,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<f64>> {
+    let val = match packed {
+        FloatValues::Float64(v) => reduce_all_checked_f64(v, spec, check)?,
+        FloatValues::Float32(v) => reduce_all_checked_f32(v, spec, check)?,
+    };
+    Ok(vec![val])
+}
+
 fn run_checked(
     packed: FloatValues<'_>,
     plan: Lanes,
@@ -576,7 +1084,7 @@ fn run_checked(
 ) -> Result<Vec<f64>> {
     check()?;
     if plan.count == 1 && plan.stride == 1 {
-        return Ok(vec![reduce_all_unchecked(packed, spec, 1)?]);
+        return run_checked_all(packed, spec, check);
     }
     if plan.stride == 1 {
         return run_checked_axis1(packed, plan, spec, check);
@@ -637,5 +1145,44 @@ pub(super) fn reduce_dense_dispersion(
     } else {
         let vals = run_unchecked(packed, plan, spec)?;
         NativeArray::from_f64(vals, shape, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding_certificate_rejects_exact_half_ulp_midpoint_for_serial_fallback() {
+        let base = 1024.0_f64;
+        let half_ulp = 0.5 * (base.next_up() - base);
+        let acc = DispAccum {
+            offsets: CompSum {
+                value: 0.0,
+                error: 0.0,
+            },
+            squares: CompSum {
+                value: base,
+                error: half_ulp,
+            },
+        };
+        assert!(
+            try_certify_moment(acc, 1024, true).is_none(),
+            "exact 0.5-ULP tie must trigger serial fallback"
+        );
+        let safe_acc = DispAccum {
+            offsets: CompSum {
+                value: 0.0,
+                error: 0.0,
+            },
+            squares: CompSum {
+                value: base,
+                error: 0.0,
+            },
+        };
+        assert_eq!(
+            try_certify_moment(safe_acc, 1024, true).map(f64::to_bits),
+            Some(base.to_bits())
+        );
     }
 }

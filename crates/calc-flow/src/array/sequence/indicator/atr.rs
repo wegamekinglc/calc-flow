@@ -402,6 +402,36 @@ fn eval_atr_block(
     Ok(())
 }
 
+fn eval_atr_warmup(
+    kernel: &mut AtrKernel,
+    [high, low, close]: [&[f64]; 3],
+    period: u64,
+    output: &mut super::super::Output,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<usize> {
+    if atr_steady_ready(kernel, period) || period < 2 {
+        return Ok(0);
+    }
+    let needed = if kernel.has_previous {
+        period.saturating_sub(kernel.seed_count)
+    } else {
+        period.saturating_add(1)
+    };
+    let warm = usize::try_from(needed)
+        .unwrap_or(high.len())
+        .min(high.len())
+        .min(control::CHECK_INTERVAL);
+    check()?;
+    eval_atr_scalar_slice(
+        kernel,
+        [&high[..warm], &low[..warm], &close[..warm]],
+        0,
+        period,
+        output,
+    )?;
+    Ok(warm)
+}
+
 fn evaluate_dense_f64(
     mut kernel: AtrKernel,
     [high, low, close]: [&[f64]; 3],
@@ -410,7 +440,8 @@ fn evaluate_dense_f64(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<AtrKernel> {
     let mut tr_buf = [0.0_f64; ATR_TILE];
-    for block_start in (0..high.len()).step_by(control::CHECK_INTERVAL) {
+    let offset = eval_atr_warmup(&mut kernel, [high, low, close], period, output, check)?;
+    for block_start in (offset..high.len()).step_by(control::CHECK_INTERVAL) {
         check()?;
         let block_end = (block_start + control::CHECK_INTERVAL).min(high.len());
         let slice = [
@@ -529,5 +560,51 @@ mod tests {
             err,
             CalcFlowError::InvalidArgument { field, .. } if field == "inputs.high[4500]"
         ));
+    }
+
+    #[test]
+    fn dense_atr_4k_warmup_transition_and_split_chunk_match_scalar() {
+        let close: Vec<f64> = (0..4_096_usize)
+            .map(|i| f64::from(u32::try_from(i % 97).unwrap()) * 0.125 + 16.0)
+            .collect();
+        let high: Vec<f64> = close.iter().map(|&c| c + 1.0).collect();
+        let low: Vec<f64> = close.iter().map(|&c| c - 1.0).collect();
+        assert_atr_matches_scalar(&high, &low, &close, 14);
+        assert_atr_matches_scalar(&high[..100], &low[..100], &close[..100], 14);
+        let mut chunked =
+            AtrState::new(AtrOptions::new(14).unwrap(), ArrayStateOptions::default()).unwrap();
+        let exec = ArrayExecutionOptions::default();
+        let _ = chunked
+            .process(
+                ArrayView::from_float(FloatView::from_f64(&high[..6])),
+                ArrayView::from_float(FloatView::from_f64(&low[..6])),
+                ArrayView::from_float(FloatView::from_f64(&close[..6])),
+                &exec,
+            )
+            .unwrap();
+        let p2 = chunked
+            .process(
+                ArrayView::from_float(FloatView::from_f64(&high[6..])),
+                ArrayView::from_float(FloatView::from_f64(&low[6..])),
+                ArrayView::from_float(FloatView::from_f64(&close[6..])),
+                &exec,
+            )
+            .unwrap();
+        let whole = atr(
+            ArrayView::from_float(FloatView::from_f64(&high)),
+            ArrayView::from_float(FloatView::from_f64(&low)),
+            ArrayView::from_float(FloatView::from_f64(&close)),
+            AtrOptions::new(14).unwrap(),
+            &exec,
+        )
+        .unwrap();
+        let whole_arr = whole.as_arrow().as_primitive::<Float64Type>();
+        let p2_arr = p2.as_arrow().as_primitive::<Float64Type>();
+        for i in 0..(4_096 - 6) {
+            assert_eq!(p2_arr.is_valid(i), whole_arr.is_valid(i + 6));
+            if whole_arr.is_valid(i + 6) {
+                assert_eq!(p2_arr.value(i).to_bits(), whole_arr.value(i + 6).to_bits());
+            }
+        }
     }
 }

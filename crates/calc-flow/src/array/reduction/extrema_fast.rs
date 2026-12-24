@@ -8,6 +8,7 @@ use crate::{
 };
 
 const MIN_PARALLEL_LEN: usize = 65_536;
+const PARALLEL_BAND_PER_LANE: usize = 262_144;
 const AXIS0_STRIP: usize = 16;
 
 #[inline]
@@ -125,10 +126,22 @@ fn reduce_all_f64_checked<const MAX: bool>(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<f64> {
     let mut best = if MAX { i64::MIN } else { i64::MAX };
-    for block in values.chunks(control::CHECK_INTERVAL) {
-        check()?;
-        best = combine_i64::<MAX>(best, reduce_slice_f64::<MAX>(block));
+    let lanes = parallel::array_lanes(values.len(), MIN_PARALLEL_LEN);
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            best = combine_i64::<MAX>(best, reduce_slice_f64::<MAX>(block));
+        }
+        return Ok(key_to_f64(best));
     }
+    parallel::reduce_chunks_checked(
+        values,
+        lanes,
+        lanes * PARALLEL_BAND_PER_LANE,
+        check,
+        reduce_slice_f64::<MAX>,
+        |part| best = combine_i64::<MAX>(best, part),
+    )?;
     Ok(key_to_f64(best))
 }
 
@@ -137,10 +150,22 @@ fn reduce_all_f32_checked<const MAX: bool>(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<f32> {
     let mut best = if MAX { i32::MIN } else { i32::MAX };
-    for block in values.chunks(control::CHECK_INTERVAL) {
-        check()?;
-        best = combine_i32::<MAX>(best, reduce_slice_f32::<MAX>(block));
+    let lanes = parallel::array_lanes(values.len(), MIN_PARALLEL_LEN);
+    if lanes <= 1 {
+        for block in values.chunks(control::CHECK_INTERVAL) {
+            check()?;
+            best = combine_i32::<MAX>(best, reduce_slice_f32::<MAX>(block));
+        }
+        return Ok(key_to_f32(best));
     }
+    parallel::reduce_chunks_checked(
+        values,
+        lanes,
+        lanes * PARALLEL_BAND_PER_LANE,
+        check,
+        reduce_slice_f32::<MAX>,
+        |part| best = combine_i32::<MAX>(best, part),
+    )?;
     Ok(key_to_f32(best))
 }
 
@@ -301,7 +326,18 @@ fn run_checked_axis1_f64<const MAX: bool>(
     plan: Lanes,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<f64>> {
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
     let mut out = vec![0.0_f64; plan.count];
+    if lanes > 1 {
+        let band_rows = (lanes * PARALLEL_BAND_PER_LANE)
+            .div_ceil(plan.len.max(1))
+            .max(lanes);
+        parallel::for_each_chunk_mut_checked(&mut out, lanes, 1, band_rows, check, |row0, dst| {
+            reduce_axis1_band_f64::<MAX>(values, plan.len, row0, dst);
+        })?;
+        return Ok(out);
+    }
     let mut work = 0_usize;
     for (row, slot) in out.iter_mut().enumerate() {
         if work == 0 || work + plan.len >= control::CHECK_INTERVAL {
@@ -321,7 +357,23 @@ fn run_checked_axis0_f64<const MAX: bool>(
     plan: Lanes,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<f64>> {
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
     let mut out = vec![0.0_f64; plan.count];
+    if lanes > 1 {
+        let band_cols = (lanes * PARALLEL_BAND_PER_LANE)
+            .div_ceil(plan.len.max(1))
+            .max(AXIS0_STRIP * lanes);
+        parallel::for_each_chunk_mut_checked(
+            &mut out,
+            lanes,
+            AXIS0_STRIP,
+            band_cols,
+            check,
+            |col0, dst| reduce_axis0_band_f64::<MAX>(values, plan.len, plan.stride, col0, dst),
+        )?;
+        return Ok(out);
+    }
     let mut work = 0_usize;
     for c0 in (0..plan.count).step_by(AXIS0_STRIP) {
         let cw = AXIS0_STRIP.min(plan.count - c0);
@@ -355,7 +407,18 @@ fn run_checked_axis1_f32<const MAX: bool>(
     plan: Lanes,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<f32>> {
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
     let mut out = vec![0.0_f32; plan.count];
+    if lanes > 1 {
+        let band_rows = (lanes * PARALLEL_BAND_PER_LANE)
+            .div_ceil(plan.len.max(1))
+            .max(lanes);
+        parallel::for_each_chunk_mut_checked(&mut out, lanes, 1, band_rows, check, |row0, dst| {
+            reduce_axis1_band_f32::<MAX>(values, plan.len, row0, dst);
+        })?;
+        return Ok(out);
+    }
     let mut work = 0_usize;
     for (row, slot) in out.iter_mut().enumerate() {
         if work == 0 || work + plan.len >= control::CHECK_INTERVAL {
@@ -375,7 +438,23 @@ fn run_checked_axis0_f32<const MAX: bool>(
     plan: Lanes,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<f32>> {
+    let total = plan.count.saturating_mul(plan.len);
+    let lanes = parallel::array_lanes(total, MIN_PARALLEL_LEN);
     let mut out = vec![0.0_f32; plan.count];
+    if lanes > 1 {
+        let band_cols = (lanes * PARALLEL_BAND_PER_LANE)
+            .div_ceil(plan.len.max(1))
+            .max(AXIS0_STRIP * lanes);
+        parallel::for_each_chunk_mut_checked(
+            &mut out,
+            lanes,
+            AXIS0_STRIP,
+            band_cols,
+            check,
+            |col0, dst| reduce_axis0_band_f32::<MAX>(values, plan.len, plan.stride, col0, dst),
+        )?;
+        return Ok(out);
+    }
     let mut work = 0_usize;
     for c0 in (0..plan.count).step_by(AXIS0_STRIP) {
         let cw = AXIS0_STRIP.min(plan.count - c0);

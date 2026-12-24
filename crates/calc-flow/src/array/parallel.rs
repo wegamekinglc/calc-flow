@@ -52,3 +52,71 @@ pub(crate) fn for_each_chunk_mut<T: Send>(
         work_ref(0, first);
     });
 }
+
+/// Processes `output` in checked super-bands, invoking `check` on the caller
+/// thread between bands and parallelizing each band across `lanes` workers.
+pub(crate) fn for_each_chunk_mut_checked<T: Send>(
+    output: &mut [T],
+    lanes: usize,
+    align: usize,
+    band_elements: usize,
+    check: &mut dyn FnMut() -> crate::Result<()>,
+    work: impl Fn(usize, &mut [T]) + Sync,
+) -> crate::Result<()> {
+    let step = align.max(1);
+    let band = band_elements.max(step).div_ceil(step) * step;
+    let mut offset = 0_usize;
+    for slice in output.chunks_mut(band) {
+        check()?;
+        for_each_chunk_mut(slice, lanes, step, |sub_start, dst| {
+            work(offset + sub_start, dst);
+        });
+        offset += slice.len();
+    }
+    Ok(())
+}
+
+/// Reduces `band` across `lanes` worker threads and merges lane partials on the
+/// caller thread in deterministic slice order.
+pub(crate) fn reduce_band_parallel<T: Sync, A: Send>(
+    band: &[T],
+    lanes: usize,
+    map_slice: &(impl Fn(&[T]) -> A + Sync),
+    merge: &mut impl FnMut(A),
+) {
+    let chunk_len = band.len().div_ceil(lanes.max(1));
+    let partials: Vec<A> = std::thread::scope(|scope| {
+        let mut slices = band.chunks(chunk_len.max(1));
+        let first = slices.next().unwrap_or(&[]);
+        let handles: Vec<_> = slices
+            .map(|slice| scope.spawn(move || map_slice(slice)))
+            .collect();
+        let mut out = Vec::with_capacity(handles.len() + 1);
+        out.push(map_slice(first));
+        for handle in handles {
+            out.push(handle.join().expect("array reduction worker panicked"));
+        }
+        out
+    });
+    for part in partials {
+        merge(part);
+    }
+}
+
+/// Reduces `values` in checked super-bands, checking cancellation on the caller
+/// thread before each parallel band and merging deterministically.
+pub(crate) fn reduce_chunks_checked<T: Sync, A: Send>(
+    values: &[T],
+    lanes: usize,
+    band_elements: usize,
+    check: &mut dyn FnMut() -> crate::Result<()>,
+    map_slice: impl Fn(&[T]) -> A + Sync,
+    mut merge: impl FnMut(A),
+) -> crate::Result<()> {
+    let band = band_elements.max(1);
+    for slice in values.chunks(band) {
+        check()?;
+        reduce_band_parallel(slice, lanes, &map_slice, &mut merge);
+    }
+    Ok(())
+}

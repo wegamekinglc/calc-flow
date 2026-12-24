@@ -196,6 +196,38 @@ impl std::fmt::Debug for RsiState {
     }
 }
 
+const RSI_TILE: usize = 512;
+
+fn fill_rsi_steady_tile(
+    prices: &[f64],
+    denom: f64,
+    prev: &mut f64,
+    means: &mut [f64; 2],
+    tile: &mut [f64; RSI_TILE],
+) -> usize {
+    let mut local_prev = *prev;
+    let mut local_means = *means;
+    for (idx, &price) in prices.iter().enumerate() {
+        let delta = price - local_prev;
+        if !price.is_finite() || !delta.is_finite() {
+            *prev = local_prev;
+            *means = local_means;
+            return idx;
+        }
+        let gain = if delta > 0.0 { delta } else { 0.0 };
+        let loss = if delta < 0.0 { -delta } else { 0.0 };
+        local_means = [
+            local_means[0] + (gain - local_means[0]) / denom,
+            local_means[1] + (loss - local_means[1]) / denom,
+        ];
+        local_prev = price;
+        tile[idx] = rsi_strength(local_means[0], local_means[1]);
+    }
+    *prev = local_prev;
+    *means = local_means;
+    prices.len()
+}
+
 #[allow(
     clippy::cast_precision_loss,
     reason = "matches indicators::next_mean exact Float64 period denominator"
@@ -210,30 +242,23 @@ fn eval_rsi_steady_block(
     let denom = period as f64;
     let mut prev = kernel.previous_price;
     let mut means = [kernel.mean_gain, kernel.mean_loss];
-    let mut idx = 0_usize;
-    while idx < prices.len() {
-        let price = prices[idx];
-        let delta = price - prev;
-        if !price.is_finite() || !delta.is_finite() {
-            sync_rsi_kernel(kernel, prev, means, idx);
-            output.mark_valid_range(block_start, block_start + idx);
+    let mut tile = [0.0_f64; RSI_TILE];
+    let mut done = 0_usize;
+    for chunk in prices.chunks(RSI_TILE) {
+        let filled = fill_rsi_steady_tile(chunk, denom, &mut prev, &mut means, &mut tile);
+        output.values.extend_from_slice(&tile[..filled]);
+        done += filled;
+        if filled < chunk.len() {
+            sync_rsi_kernel(kernel, prev, means, done);
+            output.mark_valid_range(block_start, block_start + done);
             return eval_rsi_scalar_slice(
                 kernel,
-                &prices[idx..],
-                block_start + idx,
+                &prices[done..],
+                block_start + done,
                 period,
                 output,
             );
         }
-        let gain = if delta > 0.0 { delta } else { 0.0 };
-        let loss = if delta < 0.0 { -delta } else { 0.0 };
-        let samples = [gain, loss];
-        let diff = [samples[0] - means[0], samples[1] - means[1]];
-        let inc = [diff[0] / denom, diff[1] / denom];
-        means = [means[0] + inc[0], means[1] + inc[1]];
-        prev = price;
-        output.values.push(rsi_strength(means[0], means[1]));
-        idx += 1;
     }
     sync_rsi_kernel(kernel, prev, means, prices.len());
     output.mark_valid_range(block_start, block_start + prices.len());
@@ -267,6 +292,30 @@ fn rsi_steady_ready(kernel: &RsiKernel, period: u64) -> bool {
     kernel.has_previous && kernel.seed_count == period && period >= 2
 }
 
+fn eval_rsi_warmup(
+    kernel: &mut RsiKernel,
+    prices: &[f64],
+    period: u64,
+    output: &mut super::super::Output,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<usize> {
+    if rsi_steady_ready(kernel, period) || period < 2 {
+        return Ok(0);
+    }
+    let needed = if kernel.has_previous {
+        period.saturating_sub(kernel.seed_count)
+    } else {
+        period.saturating_add(1)
+    };
+    let warm = usize::try_from(needed)
+        .unwrap_or(prices.len())
+        .min(prices.len())
+        .min(control::CHECK_INTERVAL);
+    check()?;
+    eval_rsi_scalar_slice(kernel, &prices[..warm], 0, period, output)?;
+    Ok(warm)
+}
+
 fn evaluate_dense_f64(
     mut kernel: RsiKernel,
     prices: &[f64],
@@ -274,7 +323,8 @@ fn evaluate_dense_f64(
     output: &mut super::super::Output,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<RsiKernel> {
-    for block_start in (0..prices.len()).step_by(control::CHECK_INTERVAL) {
+    let offset = eval_rsi_warmup(&mut kernel, prices, period, output, check)?;
+    for block_start in (offset..prices.len()).step_by(control::CHECK_INTERVAL) {
         check()?;
         let block_end = (block_start + control::CHECK_INTERVAL).min(prices.len());
         let block = &prices[block_start..block_end];
@@ -368,5 +418,47 @@ mod tests {
             err,
             CalcFlowError::InvalidArgument { field, .. } if field == "input[4501]"
         ));
+    }
+
+    #[test]
+    fn dense_rsi_4k_warmup_transition_and_split_chunk_match_scalar() {
+        let prices: Vec<f64> = (0..4_096_usize)
+            .map(|i| f64::from(u32::try_from(i % 97).unwrap()) * 0.125 + 16.0)
+            .collect();
+        assert_rsi_matches_scalar(&prices, 14);
+        assert_rsi_matches_scalar(&prices[..100], 14);
+        let mut chunked =
+            RsiState::new(RsiOptions::new(14).unwrap(), ArrayStateOptions::default()).unwrap();
+        let exec = ArrayExecutionOptions::default();
+        let p1 = chunked
+            .process(
+                ArrayView::from_float(FloatView::from_f64(&prices[..7])),
+                &exec,
+            )
+            .unwrap();
+        let p2 = chunked
+            .process(
+                ArrayView::from_float(FloatView::from_f64(&prices[7..])),
+                &exec,
+            )
+            .unwrap();
+        let whole = rsi(
+            ArrayView::from_float(FloatView::from_f64(&prices)),
+            RsiOptions::new(14).unwrap(),
+            &exec,
+        )
+        .unwrap();
+        let whole_arr = whole.as_arrow().as_primitive::<Float64Type>();
+        let p1_arr = p1.as_arrow().as_primitive::<Float64Type>();
+        let p2_arr = p2.as_arrow().as_primitive::<Float64Type>();
+        for i in 0..7 {
+            assert_eq!(p1_arr.is_valid(i), whole_arr.is_valid(i));
+        }
+        for i in 0..(4_096 - 7) {
+            assert_eq!(p2_arr.is_valid(i), whole_arr.is_valid(i + 7));
+            if whole_arr.is_valid(i + 7) {
+                assert_eq!(p2_arr.value(i).to_bits(), whole_arr.value(i + 7).to_bits());
+            }
+        }
     }
 }

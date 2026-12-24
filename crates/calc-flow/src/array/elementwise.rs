@@ -851,7 +851,7 @@ fn compare_fallback(
 fn compare(
     (left, right): (ArrayView<'_>, ArrayView<'_>),
     execution: &ArrayExecutionOptions,
-    check: Option<&mut dyn FnMut() -> Result<()>>,
+    mut check: Option<&mut dyn FnMut() -> Result<()>>,
     op: packed::CmpOp,
     compare_f32: impl FnMut(f32, f32) -> bool,
     compare_f64: impl FnMut(f64, f64) -> bool,
@@ -860,20 +860,11 @@ fn compare(
     let dtype = compare_dtype(left, right)?;
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
     let nullable = left.has_nulls() || right.has_nulls();
-    if dtype == ArrayDType::Float64
-        && !nullable
-        && let Some((values, scalar, scalar_on_left)) = packed_scalar_f64(left, right, shape)
+    if !nullable
+        && let Some(fast) =
+            packed::try_compare(left, right, dtype, shape, execution, &mut check, op)
     {
-        let scalar = scalar.number64(0).expect("non-null comparison scalar");
-        return packed::compare_f64_scalar(
-            values,
-            scalar,
-            scalar_on_left,
-            op,
-            shape,
-            execution,
-            check,
-        );
+        return fast;
     }
     let layout = EvalLayout {
         dtype,
@@ -896,18 +887,28 @@ fn boolean_binary(
     left: ArrayView<'_>,
     right: ArrayView<'_>,
     execution: &ArrayExecutionOptions,
-    check: &mut dyn FnMut() -> Result<()>,
+    mut check: Option<&mut dyn FnMut() -> Result<()>>,
+    fast_op: packed::BoolBinOp,
     mut operation: impl FnMut(Option<bool>, Option<bool>) -> Option<bool>,
 ) -> Result<NativeArray> {
     boolean_dtype(left, "inputs.left.dtype")?;
     boolean_dtype(right, "inputs.right.dtype")?;
     let shape = resolve_shape(&[(left, "inputs.left.shape"), (right, "inputs.right.shape")])?;
+    if let Some(fast) =
+        packed::try_boolean_binary(left, right, shape, execution, &mut check, fast_op)
+    {
+        return fast;
+    }
     let nullable = left.has_nulls() || right.has_nulls();
     let left = BroadcastView::new(left, shape);
     let right = BroadcastView::new(right, shape);
-    boolean_output(shape, nullable, execution, check, |index| {
-        operation(left.boolean(index), right.boolean(index))
-    })
+    boolean_output(
+        shape,
+        nullable,
+        execution,
+        check.unwrap_or(&mut noop_check),
+        |index| operation(left.boolean(index), right.boolean(index)),
+    )
 }
 
 macro_rules! ordered {
@@ -930,20 +931,20 @@ ordered!(greater, greater_checked, >, is_gt, Gt);
 ordered!(greater_equal, greater_equal_checked, >=, is_ge, Ge);
 
 macro_rules! equality {
-    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident, $cmp_op:ident) => {
+    ($name:ident, $checked:ident, $operator:tt, $compare_float:ident, $cmp_op:ident, $bool_op:ident) => {
         #[doc = concat!("Compares floating, Int32 or Boolean operands using `", stringify!($operator), "`, propagating nulls.")]
         #[doc = "\nFloating comparisons use IEEE total order with signed zeros treated as equal."]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for incompatible operand types or shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
             if left.dtype() == ArrayDType::Boolean {
-                boolean_binary(left, right, execution, &mut || Ok(()), |left, right| Some(left? $operator right?))
+                boolean_binary(left, right, execution, None, packed::BoolBinOp::$bool_op, |left, right| Some(left? $operator right?))
             } else {
                 compare((left, right), execution, None, packed::CmpOp::$cmp_op, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
             }
         }
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
             if left.dtype() == ArrayDType::Boolean {
-                boolean_binary(left, right, execution, check, |left, right| Some(left? $operator right?))
+                boolean_binary(left, right, execution, Some(check), packed::BoolBinOp::$bool_op, |left, right| Some(left? $operator right?))
             } else {
                 compare((left, right), execution, Some(check), packed::CmpOp::$cmp_op, ArrowNativeTypeOp::$compare_float, ArrowNativeTypeOp::$compare_float, |left, right| left $operator right)
             }
@@ -951,8 +952,27 @@ macro_rules! equality {
     };
 }
 
-equality!(equal, equal_checked, ==, is_eq, Eq);
-equality!(not_equal, not_equal_checked, !=, is_ne, Ne);
+equality!(equal, equal_checked, ==, is_eq, Eq, Eq);
+equality!(not_equal, not_equal_checked, !=, is_ne, Ne, Ne);
+
+fn logical_not_impl(
+    input: ArrayView<'_>,
+    execution: &ArrayExecutionOptions,
+    mut check: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<NativeArray> {
+    boolean_dtype(input, "inputs.input.dtype")?;
+    let shape = resolve_shape(&[(input, "inputs.input.shape")])?;
+    if let Some(fast) = packed::try_logical_not(input, shape, execution, &mut check) {
+        return fast;
+    }
+    boolean_output(
+        shape,
+        input.has_nulls(),
+        execution,
+        check.unwrap_or(&mut noop_check),
+        |index| input.boolean(index).map(|value| !value),
+    )
+}
 
 /// Negates Boolean values, propagating nulls.
 ///
@@ -960,7 +980,7 @@ equality!(not_equal, not_equal_checked, !=, is_ne, Ne);
 ///
 /// Returns [`crate::CalcFlowError::InvalidArgument`] for non-Boolean input or limits.
 pub fn logical_not(input: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
-    logical_not_checked(input, execution, &mut || Ok(()))
+    logical_not_impl(input, execution, None)
 }
 
 pub(super) fn logical_not_checked(
@@ -968,11 +988,7 @@ pub(super) fn logical_not_checked(
     execution: &ArrayExecutionOptions,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<NativeArray> {
-    boolean_dtype(input, "inputs.input.dtype")?;
-    let shape = resolve_shape(&[(input, "inputs.input.shape")])?;
-    boolean_output(shape, input.has_nulls(), execution, check, |index| {
-        input.boolean(index).map(|value| !value)
-    })
+    logical_not_impl(input, execution, Some(check))
 }
 
 fn kleene_and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
@@ -992,14 +1008,14 @@ fn kleene_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
 }
 
 macro_rules! logical {
-    ($name:ident, $checked:ident, $doc:literal, $operation:expr) => {
+    ($name:ident, $checked:ident, $bool_op:ident, $doc:literal, $operation:expr) => {
         #[doc = $doc]
         #[doc = "\n# Errors\n\nReturns `InvalidArgument` for non-Boolean operands, operand shapes, or output limits."]
         pub fn $name(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions) -> Result<NativeArray> {
-            $checked(left, right, execution, &mut || Ok(()))
+            boolean_binary(left, right, execution, None, packed::BoolBinOp::$bool_op, $operation)
         }
         pub(super) fn $checked(left: ArrayView<'_>, right: ArrayView<'_>, execution: &ArrayExecutionOptions, check: &mut dyn FnMut() -> Result<()>) -> Result<NativeArray> {
-            boolean_binary(left, right, execution, check, $operation)
+            boolean_binary(left, right, execution, Some(check), packed::BoolBinOp::$bool_op, $operation)
         }
     };
 }
@@ -1007,18 +1023,21 @@ macro_rules! logical {
 logical!(
     logical_and,
     logical_and_checked,
+    And,
     "Computes Kleene AND: false AND null is false.",
     kleene_and
 );
 logical!(
     logical_or,
     logical_or_checked,
+    Or,
     "Computes Kleene OR: true OR null is true.",
     kleene_or
 );
 logical!(
     logical_xor,
     logical_xor_checked,
+    Xor,
     "Computes Boolean XOR, propagating either null.",
     |left, right| Some(left? ^ right?)
 );
