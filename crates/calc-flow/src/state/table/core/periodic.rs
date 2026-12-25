@@ -2058,4 +2058,101 @@ mod tests {
             assert_dense_dual_lane_case(case_name, mid_special, nan_as_value, reversed);
         }
     }
+
+    fn warm_single_sum_fixture() -> (StateTable, Vec<super::EntityId>) {
+        let mut table = StateTable::with_checkpointing(true);
+        table.add_numeric_rows_column("x", 10);
+        table.begin().unwrap();
+        let order: Vec<super::EntityId> = [b"a", b"b", b"c", b"d"]
+            .into_iter()
+            .map(|k| table.resolve_or_append(EntityKey::new(k.to_vec())).unwrap())
+            .collect();
+        table.commit().unwrap();
+        (table, order)
+    }
+
+    fn eval_single_sum_reference(
+        reference: &mut StateTable,
+        order: &[super::EntityId],
+        values: &Float64Array,
+        nan_as_value: bool,
+    ) -> Vec<Vec<Option<f64>>> {
+        reference.begin().unwrap();
+        let mut ref_lanes = reference
+            .split_numeric_cycle(order, values, nan_as_value, 2, |_| Ok(()))
+            .unwrap();
+        let mut ref_outs = Vec::new();
+        for lane in &mut ref_lanes {
+            let mut out = Vec::with_capacity(lane.row_count());
+            lane.evaluate(
+                |_| Ok(()),
+                |stats| {
+                    out.push((stats[0].valid_count >= 1).then_some(stats[0].sum()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            lane.install(reference);
+            ref_outs.push(out);
+        }
+        reference.commit().unwrap();
+        ref_outs
+    }
+
+    fn assert_dense_single_sum_case(case_name: &str, mid_special: Option<f64>, nan_as_value: bool) {
+        let (mut lane_table, order) = warm_single_sum_fixture();
+        let mut serial_table = lane_table.clone();
+        let mut ref_table = lane_table.clone();
+        let values = dual_lane_test_values(600, mid_special);
+        let ref_outs = eval_single_sum_reference(&mut ref_table, &order, &values, nan_as_value);
+
+        serial_table.begin().unwrap();
+        let serial_arr = serial_table
+            .write_numeric_single_sum_fast(0, &order, &[0, 1, 2, 3], &values, nan_as_value, 1)
+            .unwrap()
+            .expect("single sum serial fast path should activate");
+        serial_table.commit().unwrap();
+        assert_eq!(serial_arr.len(), values.len());
+        assert_eq!(
+            serial_table.canonical_state_for_test(),
+            ref_table.canonical_state_for_test(),
+            "case {case_name} serial sum state mismatch"
+        );
+
+        lane_table.begin().unwrap();
+        let mut lanes = lane_table
+            .split_numeric_cycle(&order, &values, nan_as_value, 2, |_| Ok(()))
+            .unwrap();
+        for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+            let mut out = Vec::with_capacity(lane.row_count());
+            let mut nulls = vec![false; lane.row_count()];
+            lane.evaluate_single_sum(
+                1,
+                &mut out,
+                &mut |pos| nulls[pos] = true,
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+            lane.install(&mut lane_table);
+            assert_dual_lane_outputs(case_name, lane_idx, out, nulls, &ref_outs[lane_idx]);
+        }
+        lane_table.commit().unwrap();
+        assert_eq!(
+            lane_table.canonical_state_for_test(),
+            ref_table.canonical_state_for_test(),
+            "case {case_name} parallel sum state mismatch"
+        );
+    }
+
+    #[test]
+    fn dense_single_sum_lanes_and_serial_match_reference() {
+        for (case_name, mid_special, nan_as_value) in [
+            ("finite", None, false),
+            ("mid_nan", Some(f64::NAN), false),
+            ("mid_inf", Some(f64::INFINITY), false),
+            ("sum_overflow_1e308", Some(1.0e308), false),
+        ] {
+            assert_dense_single_sum_case(case_name, mid_special, nan_as_value);
+        }
+    }
 }

@@ -1131,12 +1131,21 @@ mod tests {
     use serde_json::json;
 
     use crate::{
-        Batch, BatchMetadata, CancellationToken, EdgeCollector, OperatorMetadata, RollingOperator,
-        RollingSpec, StreamJobContext, StreamOperator, StreamOperatorContext,
+        Batch, BatchMetadata, CancellationToken, EdgeCollector, EventTime, OperatorMetadata,
+        RollingOperator, RollingSpec, StreamJobContext, StreamOperator, StreamOperatorContext,
     };
 
-    fn ohlc_batch(rows: usize, entities: usize, with_nulls: bool) -> (Arc<Schema>, RecordBatch) {
-        let schema = Arc::new(Schema::new(vec![
+    #[derive(Clone, Copy)]
+    struct BatchSpec {
+        rows: usize,
+        entities: usize,
+        start_row: usize,
+        with_nulls: bool,
+        infs: &'static [usize],
+    }
+
+    fn ohlc_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
             Field::new(
                 "ts",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
@@ -1147,26 +1156,42 @@ mod tests {
             Field::new("px", DataType::Float64, true),
             Field::new("hi", DataType::Float64, true),
             Field::new("lo", DataType::Float64, true),
-        ]));
-        let keys: Vec<String> = (0..entities).map(|e| format!("E{e:02}")).collect();
-        let mut ts = Vec::with_capacity(rows);
-        let mut syms = Vec::with_capacity(rows);
-        let mut seqs = Vec::with_capacity(rows);
-        let mut px = Vec::with_capacity(rows);
-        let mut hi = Vec::with_capacity(rows);
-        let mut lo = Vec::with_capacity(rows);
-        for r in 0..rows {
-            ts.push(1_700_000_000_000_000_i64 + i64::try_from(r / entities).unwrap() * 1_000);
-            syms.push(keys[r % entities].as_str());
-            seqs.push(u64::try_from(r).unwrap());
-            let base = 50.0 + f64::from(u32::try_from((r * 29) % 500).unwrap()) * 0.1;
-            let null_row = with_nulls && r.is_multiple_of(313);
-            px.push((!null_row).then_some(base));
-            hi.push((!null_row).then_some(base + 1.5));
-            lo.push((!null_row).then_some(base - 1.5));
+        ]))
+    }
+
+    fn sample_price(spec: BatchSpec, row: usize) -> Option<f64> {
+        if spec.infs.contains(&row) {
+            return Some(f64::INFINITY);
         }
+        let abs = spec.start_row + row;
+        let null_row = spec.with_nulls && abs.is_multiple_of(313);
+        let base = 50.0 + f64::from(u32::try_from((abs * 29) % 500).unwrap()) * 0.1;
+        (!null_row).then_some(base)
+    }
+
+    fn ohlc_batch(schema: &Arc<Schema>, spec: BatchSpec) -> (Batch, EventTime) {
+        let keys: Vec<String> = (0..spec.entities).map(|e| format!("E{e:02}")).collect();
+        let mut ts = Vec::with_capacity(spec.rows);
+        let mut syms = Vec::with_capacity(spec.rows);
+        let mut seqs = Vec::with_capacity(spec.rows);
+        let mut px = Vec::with_capacity(spec.rows);
+        let mut hi = Vec::with_capacity(spec.rows);
+        let mut lo = Vec::with_capacity(spec.rows);
+        for row in 0..spec.rows {
+            let abs = spec.start_row + row;
+            ts.push(
+                1_700_000_000_000_000_i64 + i64::try_from(abs / spec.entities).unwrap() * 1_000,
+            );
+            syms.push(keys[abs % spec.entities].as_str());
+            seqs.push(u64::try_from(abs).unwrap());
+            let base = sample_price(spec, row);
+            px.push(base);
+            hi.push(base.map(|v| v + 1.5));
+            lo.push(base.map(|v| v - 1.5));
+        }
+        let max_ts = *ts.last().unwrap_or(&1_700_000_000_000_000);
         let rec = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
                 Arc::new(StringArray::from(syms)),
@@ -1177,17 +1202,14 @@ mod tests {
             ],
         )
         .unwrap();
-        (schema, rec)
+        (
+            Batch::table(vec![rec], BatchMetadata::default()).unwrap(),
+            EventTime::from_micros(max_ts),
+        )
     }
 
-    async fn assert_stream_matches_serial_and_checkpoint(
-        outputs: serde_json::Value,
-        layout_ver: u32,
-        rows: usize,
-        with_nulls: bool,
-    ) {
-        let (schema, rec) = ohlc_batch(rows, 16, with_nulls);
-        let spec: RollingSpec = serde_json::from_value(json!({
+    fn rolling_spec(outputs: &serde_json::Value, layout_ver: u32) -> RollingSpec {
+        serde_json::from_value(json!({
             "configuration_version": 1,
             "state_layout_version": layout_ver,
             "partition_by": ["sym"],
@@ -1198,99 +1220,205 @@ mod tests {
             "late_policy": {"kind": "error", "scope": "envelope"},
             "value_policy": "stateful_numeric_v1"
         }))
-        .unwrap();
-        let mut par_op = RollingOperator::new("r", Arc::clone(&schema), spec.clone()).unwrap();
-        let mut ser_op = RollingOperator::new("r", schema, spec).unwrap();
-        let batch = Batch::table(vec![rec], BatchMetadata::default()).unwrap();
+        .unwrap()
+    }
+
+    async fn run_batches(
+        op: &mut RollingOperator,
+        batches: Vec<(Batch, EventTime)>,
+        job_id: u64,
+    ) -> crate::Result<Vec<Vec<RecordBatch>>> {
         let job = StreamJobContext::new(
-            1,
+            job_id,
             "test",
             crate::JsonMap::new(),
             None,
             CancellationToken::new(),
         );
         let ctx = StreamOperatorContext::new(&job, "r", None);
-        let mut par_col = EdgeCollector::new(par_op.output_ports().to_vec());
-        par_op
-            .process_data("input", batch.clone(), &ctx, &mut par_col)
-            .await
-            .unwrap();
-        let par_out = par_col.drain("output");
+        let mut out = Vec::with_capacity(batches.len());
+        for (batch, watermark) in batches {
+            let expected_rows = batch.num_rows();
+            let mut col = EdgeCollector::new(op.output_ports().to_vec());
+            op.process_data("input", batch, &ctx, &mut col).await?;
+            op.on_watermark(watermark, &ctx, &mut col).await?;
+            let recs: Vec<RecordBatch> = col
+                .drain("output")
+                .into_iter()
+                .flat_map(|m| {
+                    m.as_data()
+                        .unwrap()
+                        .table_payload()
+                        .unwrap()
+                        .batches()
+                        .to_vec()
+                })
+                .collect();
+            let got_rows: usize = recs.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(got_rows, expected_rows);
+            out.push(recs);
+        }
+        Ok(out)
+    }
+
+    async fn assert_stream_matches_serial_warm(
+        outputs: &serde_json::Value,
+        layout_ver: u32,
+        rows: usize,
+    ) {
+        let schema = ohlc_schema();
+        let spec = rolling_spec(outputs, layout_ver);
+        let batches = vec![
+            ohlc_batch(
+                &schema,
+                BatchSpec {
+                    rows: 16,
+                    entities: 16,
+                    start_row: 0,
+                    with_nulls: false,
+                    infs: &[],
+                },
+            ),
+            ohlc_batch(
+                &schema,
+                BatchSpec {
+                    rows,
+                    entities: 16,
+                    start_row: 16,
+                    with_nulls: true,
+                    infs: &[],
+                },
+            ),
+            ohlc_batch(
+                &schema,
+                BatchSpec {
+                    rows,
+                    entities: 16,
+                    start_row: 16 + rows,
+                    with_nulls: false,
+                    infs: &[],
+                },
+            ),
+        ];
+        let mut par_op = RollingOperator::new("r", Arc::clone(&schema), spec.clone()).unwrap();
+        let mut ser_op = RollingOperator::new("r", schema, spec).unwrap();
+        let par_out = run_batches(&mut par_op, batches.clone(), 1).await.unwrap();
         let ser_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let ser_out = tokio::task::spawn_blocking(move || {
-            let job = StreamJobContext::new(
-                2,
-                "test",
-                crate::JsonMap::new(),
-                None,
-                CancellationToken::new(),
-            );
-            let ctx = StreamOperatorContext::new(&job, "r", None);
-            let mut col = EdgeCollector::new(ser_op.output_ports().to_vec());
             ser_rt
-                .block_on(ser_op.process_data("input", batch, &ctx, &mut col))
-                .unwrap();
-            col.drain("output")
+                .block_on(run_batches(&mut ser_op, batches, 2))
+                .unwrap()
         })
         .await
         .unwrap();
-        assert_eq!(par_out.len(), ser_out.len());
-        for (p, s) in par_out.iter().zip(&ser_out) {
-            assert_eq!(
-                p.as_data().unwrap().table_payload().unwrap().batches(),
-                s.as_data().unwrap().table_payload().unwrap().batches()
-            );
-        }
+        assert_eq!(par_out, ser_out);
+    }
+
+    async fn assert_parallel_error_matches_serial(outputs: &serde_json::Value, layout_ver: u32) {
+        // Two non-finite rows in different lanes: lane 3 (tick 200, entity 13) precedes lane 0 (tick 400, entity 2).
+        const BAD_ROWS: [usize; 2] = [200 * 16 + 13, 400 * 16 + 2];
+        let schema = ohlc_schema();
+        let spec = rolling_spec(outputs, layout_ver);
+        let batches = vec![
+            ohlc_batch(
+                &schema,
+                BatchSpec {
+                    rows: 16,
+                    entities: 16,
+                    start_row: 0,
+                    with_nulls: false,
+                    infs: &[],
+                },
+            ),
+            ohlc_batch(
+                &schema,
+                BatchSpec {
+                    rows: 65_536,
+                    entities: 16,
+                    start_row: 16,
+                    with_nulls: false,
+                    infs: &BAD_ROWS,
+                },
+            ),
+        ];
+        let mut par_op = RollingOperator::new("r", Arc::clone(&schema), spec.clone()).unwrap();
+        let mut ser_op = RollingOperator::new("r", schema, spec).unwrap();
+        let par_err = run_batches(&mut par_op, batches.clone(), 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        let ser_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ser_err = tokio::task::spawn_blocking(move || {
+            ser_rt
+                .block_on(run_batches(&mut ser_op, batches, 2))
+                .unwrap_err()
+                .to_string()
+        })
+        .await
+        .unwrap();
+        assert_eq!(par_err, ser_err);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_batch_fast_indicators_and_cum_match_serial_with_nulls() {
-        assert_stream_matches_serial_and_checkpoint(
-            json!([{"kind":"rsi","primitive_version":1,"input":"px","output":"rsi14","period":14}]),
+        assert_stream_matches_serial_warm(
+            &json!([{"kind":"rsi","primitive_version":1,"input":"px","output":"rsi14","period":14}]),
             5,
             65_536,
-            true,
         )
         .await;
-        assert_stream_matches_serial_and_checkpoint(
-            json!([{"kind":"atr","primitive_version":1,"high":"hi","low":"lo","close":"px","output":"atr14","period":14}]),
+        assert_stream_matches_serial_warm(
+            &json!([{"kind":"atr","primitive_version":1,"high":"hi","low":"lo","close":"px","output":"atr14","period":14}]),
             5,
             65_536,
-            true,
         )
         .await;
-        assert_stream_matches_serial_and_checkpoint(
-            json!([
+        assert_stream_matches_serial_warm(
+            &json!([
                 {"kind":"macd_component","primitive_version":1,"input":"px","output":"line","component":"line"},
                 {"kind":"macd_component","primitive_version":1,"input":"px","output":"sig","component":"signal"},
                 {"kind":"macd_component","primitive_version":1,"input":"px","output":"hist","component":"histogram"}
             ]),
             6,
             65_536,
-            true,
         )
         .await;
-        assert_stream_matches_serial_and_checkpoint(
-            json!([
+        assert_stream_matches_serial_warm(
+            &json!([
                 {"kind":"cumulative_sum","primitive_version":1,"input":"px","output":"csum","min_periods":1},
                 {"kind":"cumulative_max","primitive_version":1,"input":"px","output":"cmax","min_periods":1}
             ]),
             5,
             65_536,
-            true,
         )
         .await;
-        assert_stream_matches_serial_and_checkpoint(
-            json!([
+        assert_stream_matches_serial_warm(
+            &json!([
                 {"kind":"lag","primitive_version":1,"input":"px","output":"lag1","periods":1},
                 {"kind":"delta","primitive_version":1,"input":"px","output":"delta1","periods":1}
             ]),
             1,
             262_144,
-            true,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_batch_fast_errors_pick_earliest_row_deterministically() {
+        assert_parallel_error_matches_serial(
+            &json!([{"kind":"rsi","primitive_version":1,"input":"px","output":"rsi14","period":14}]),
+            5,
+        )
+        .await;
+        assert_parallel_error_matches_serial(
+            &json!([{"kind":"atr","primitive_version":1,"high":"hi","low":"lo","close":"px","output":"atr14","period":14}]),
+            5,
         )
         .await;
     }
