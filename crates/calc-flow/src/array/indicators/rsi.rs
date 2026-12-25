@@ -16,6 +16,7 @@ pub(crate) fn checked_sample(value: Option<f64>, field: &str) -> Result<Option<f
 }
 
 impl RsiKernel {
+    #[inline]
     pub(crate) fn push(
         &mut self,
         value: Option<f64>,

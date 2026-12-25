@@ -82,14 +82,27 @@ impl PartialAccumulator {
             })
             .collect::<DataFusionResult<Vec<_>>>()
             .map_err(|error| df_error(name, error))?;
+        self.seed_arrays(&values, &ranks, count, name)
+    }
+
+    pub fn seed_arrays(
+        &mut self,
+        values: &[ArrayRef],
+        ranks: &[usize],
+        count: usize,
+        name: &str,
+    ) -> Result<()> {
+        if ranks.is_empty() || values.is_empty() {
+            return Ok(());
+        }
         if self.ordered_last {
             return self
                 .native
-                .merge_batch(&values, &ranks, count)
+                .merge_batch(values, ranks, count)
                 .map_err(|error| df_error(name, error));
         }
         // Sparse merges must track unseen groups even when all saved values are valid.
-        let empty = new_empty_array(&first.last().expect("sequential state").data_type());
+        let empty = new_empty_array(values.last().expect("sequential state").data_type());
         self.native
             .update_batch(
                 &[empty],
@@ -99,7 +112,7 @@ impl PartialAccumulator {
             )
             .map_err(|error| df_error(name, error))?;
         self.native
-            .merge_batch(&values, &ranks, count)
+            .merge_batch(values, ranks, count)
             .map_err(|error| df_error(name, error))
     }
 

@@ -9,8 +9,8 @@ use datafusion::arrow::{
 
 pub(crate) use dense::DualMeanSpec;
 use dense::{
-    DenseSlice, advance_pair_scalar_row, install_ring_window, run_dual_mean_diff_dense,
-    run_single_mean_dense,
+    DenseSlice, SingleFastKind, advance_pair_scalar_row, install_ring_window,
+    run_dual_mean_diff_dense, run_single_stat_dense,
 };
 
 use super::{
@@ -389,6 +389,44 @@ fn emit_dual_page_value(
     }
 }
 
+#[derive(Clone, Copy)]
+struct SingleRingTail {
+    start_tick: usize,
+    minimum: u64,
+    kind: SingleFastKind,
+}
+
+#[derive(Clone, Copy)]
+struct SingleRingStep {
+    max_window: usize,
+    row_base: usize,
+    minimum: u64,
+    kind: SingleFastKind,
+}
+
+fn step_single_ring_tick(
+    pages: &mut [(usize, u32, RingPage)],
+    step: SingleRingStep,
+    value_at: &impl Fn(usize) -> Option<f64>,
+    out: &mut Vec<f64>,
+    on_null: &mut impl FnMut(usize),
+) -> Result<()> {
+    for (offset, (_, _, page)) in pages.iter_mut().enumerate() {
+        let valid_count =
+            push_page_single(page, step.max_window, value_at(step.row_base + offset))?;
+        if valid_count >= step.minimum {
+            out.push(
+                step.kind
+                    .readout(&page.numeric.as_ref().expect("numeric group")[0]),
+            );
+        } else {
+            on_null(out.len());
+            out.push(0.0);
+        }
+    }
+    Ok(())
+}
+
 impl NumericLane {
     /// The original page stays alive through the transaction. Installation
     /// records its Arc once, regardless of how often the private ring wraps.
@@ -418,10 +456,9 @@ impl NumericLane {
         self.windows.len()
     }
 
-    fn finish_single_mean_ring(
+    fn finish_single_stat_ring(
         &mut self,
-        start_tick: usize,
-        minimum: u64,
+        tail: SingleRingTail,
         out: &mut Vec<f64>,
         on_null: &mut impl FnMut(usize),
         rows_done: &mut usize,
@@ -431,22 +468,18 @@ impl NumericLane {
         let stride = self.pages.len();
         let value_at = numeric_input(&self.values, self.nan_as_value);
         let mut since_check = 0_usize;
-        for tick in start_tick..total_ticks {
+        for tick in tail.start_tick..total_ticks {
             if since_check >= 1024 {
                 check(*rows_done, tick * self.width + self.start)?;
                 since_check = 0;
             }
-            let row_base = tick * self.width + self.start;
-            for (offset, (_, _, page)) in self.pages.iter_mut().enumerate() {
-                let valid_count =
-                    push_page_single(page, self.max_window, value_at(row_base + offset))?;
-                if valid_count >= minimum {
-                    out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
-                } else {
-                    on_null(out.len());
-                    out.push(0.0);
-                }
-            }
+            let step = SingleRingStep {
+                max_window: self.max_window,
+                row_base: tick * self.width + self.start,
+                minimum: tail.minimum,
+                kind: tail.kind,
+            };
+            step_single_ring_tick(&mut self.pages, step, &value_at, out, on_null)?;
             *rows_done += stride;
             since_check += stride;
         }
@@ -479,9 +512,10 @@ impl NumericLane {
             && minimum <= u64::try_from(self.max_window).unwrap_or(u64::MAX)
     }
 
-    fn warmup_single_mean(
+    fn warmup_single_stat(
         &mut self,
         minimum: u64,
+        kind: SingleFastKind,
         out: &mut Vec<f64>,
         on_null: &mut impl FnMut(usize),
         rows_done: &mut usize,
@@ -495,17 +529,18 @@ impl NumericLane {
                 check(*rows_done, tick * self.width + self.start)?;
                 since_check = 0;
             }
-            all_finite &= self.push_single_mean_tick(tick, minimum, out, on_null)?;
+            all_finite &= self.push_single_stat_tick(tick, minimum, kind, out, on_null)?;
             *rows_done += stride;
             since_check += stride;
         }
         Ok(all_finite)
     }
 
-    fn push_single_mean_tick(
+    fn push_single_stat_tick(
         &mut self,
         tick: usize,
         minimum: u64,
+        kind: SingleFastKind,
         out: &mut Vec<f64>,
         on_null: &mut impl FnMut(usize),
     ) -> Result<bool> {
@@ -518,7 +553,7 @@ impl NumericLane {
             let entering = (self.nan_as_value || !raw.is_nan()).then_some(raw);
             let valid_count = push_page_single(page, self.max_window, entering)?;
             if valid_count >= minimum {
-                out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
+                out.push(kind.readout(&page.numeric.as_ref().expect("numeric group")[0]));
             } else {
                 on_null(out.len());
                 out.push(0.0);
@@ -527,9 +562,10 @@ impl NumericLane {
         Ok(all_finite)
     }
 
-    pub(crate) fn evaluate_single_mean(
+    fn evaluate_single_stat(
         &mut self,
         minimum: u64,
+        kind: SingleFastKind,
         out: &mut Vec<f64>,
         on_null: &mut impl FnMut(usize),
         check: &mut impl FnMut(usize, usize) -> Result<()>,
@@ -542,12 +578,25 @@ impl NumericLane {
         let mut rows_done = 0_usize;
         check(0, self.width + self.start)?;
         if !self.can_dense_single_mean(total_ticks, minimum) {
-            return self.finish_single_mean_ring(1, minimum, out, on_null, &mut rows_done, check);
+            return self.finish_single_stat_ring(
+                SingleRingTail {
+                    start_tick: 1,
+                    minimum,
+                    kind,
+                },
+                out,
+                on_null,
+                &mut rows_done,
+                check,
+            );
         }
-        if !self.warmup_single_mean(minimum, out, on_null, &mut rows_done, check)? {
-            return self.finish_single_mean_ring(
-                self.max_window,
-                minimum,
+        if !self.warmup_single_stat(minimum, kind, out, on_null, &mut rows_done, check)? {
+            return self.finish_single_stat_ring(
+                SingleRingTail {
+                    start_tick: self.max_window,
+                    minimum,
+                    kind,
+                },
                 out,
                 on_null,
                 &mut rows_done,
@@ -561,19 +610,23 @@ impl NumericLane {
             first_tick: self.max_window,
             end_tick: total_ticks,
         };
-        let stopped = run_single_mean_dense(
+        let stopped = run_single_stat_dense(
             &mut self.pages,
             slice,
             self.max_window,
+            kind,
             out,
             &mut rows_done,
             check,
         )?;
         self.install_lane_rings(stopped.unwrap_or(total_ticks));
         if let Some(resume_tick) = stopped {
-            return self.finish_single_mean_ring(
-                resume_tick,
-                minimum,
+            return self.finish_single_stat_ring(
+                SingleRingTail {
+                    start_tick: resume_tick,
+                    minimum,
+                    kind,
+                },
                 out,
                 on_null,
                 &mut rows_done,
@@ -581,6 +634,26 @@ impl NumericLane {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn evaluate_single_mean(
+        &mut self,
+        minimum: u64,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.evaluate_single_stat(minimum, SingleFastKind::Mean, out, on_null, check)
+    }
+
+    pub(crate) fn evaluate_single_sum(
+        &mut self,
+        minimum: u64,
+        out: &mut Vec<f64>,
+        on_null: &mut impl FnMut(usize),
+        check: &mut impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.evaluate_single_stat(minimum, SingleFastKind::Sum, out, on_null, check)
     }
 
     fn finish_dual_mean_diff_ring(
@@ -958,6 +1031,7 @@ fn finish_single_serial_tail(
     pages: &mut [&mut RingPage],
     data: &[f64],
     max_window: usize,
+    kind: SingleFastKind,
     full_ticks: usize,
     out: &mut Vec<f64>,
 ) -> Result<Option<usize>> {
@@ -987,7 +1061,7 @@ fn finish_single_serial_tail(
                         internal(&format!("rolling numeric arithmetic failed: {error:?}"))
                     })?;
             }
-            out.push(acc.mean());
+            out.push(kind.readout(acc));
         }
         let count = full_ticks + usize::from(row < data.len());
         install_ring_window(&mut page.ring, data, width, entity, count);
@@ -1000,6 +1074,7 @@ struct SingleSerialConfig {
     max_window: usize,
     nan_as_value: bool,
     minimum: u64,
+    kind: SingleFastKind,
 }
 
 fn warmup_single_serial(
@@ -1020,7 +1095,11 @@ fn warmup_single_serial(
             let entering = (config.nan_as_value || !raw.is_nan()).then_some(raw);
             let valid_count = push_page_single(page, config.max_window, entering)?;
             if valid_count >= config.minimum {
-                out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
+                out.push(
+                    config
+                        .kind
+                        .readout(&page.numeric.as_ref().expect("numeric group")[0]),
+                );
             } else {
                 mark_null(valid, data.len(), row);
                 out.push(0.0);
@@ -1045,7 +1124,11 @@ fn finish_single_serial_ring_rows(
             let entering = (config.nan_as_value || !raw.is_nan()).then_some(raw);
             let valid_count = push_page_single(page, config.max_window, entering)?;
             if valid_count >= config.minimum {
-                out.push(page.numeric.as_ref().expect("numeric group")[0].mean());
+                out.push(
+                    config
+                        .kind
+                        .readout(&page.numeric.as_ref().expect("numeric group")[0]),
+                );
             } else {
                 mark_null(valid, data.len(), row);
                 out.push(0.0);
@@ -1170,6 +1253,37 @@ fn install_serial_rings(pages: &mut [&mut RingPage], data: &[f64], ticks_done: u
     }
 }
 
+fn run_single_serial_dense_or_tail(
+    pages: &mut [&mut RingPage],
+    data: &[f64],
+    full_ticks: usize,
+    config: SingleSerialConfig,
+    out: &mut Vec<f64>,
+) -> Result<Option<usize>> {
+    let width = pages.len();
+    let mut rows_done = 0_usize;
+    let slice = DenseSlice {
+        data,
+        width,
+        start: 0,
+        first_tick: config.max_window,
+        end_tick: full_ticks,
+    };
+    if let Some(stop_tick) = run_single_stat_dense(
+        pages,
+        slice,
+        config.max_window,
+        config.kind,
+        out,
+        &mut rows_done,
+        &mut |_, _| Ok(()),
+    )? {
+        install_serial_rings(pages, data, stop_tick);
+        return Ok(Some(stop_tick * width));
+    }
+    finish_single_serial_tail(pages, data, config.max_window, config.kind, full_ticks, out)
+}
+
 fn run_single_serial_body(
     pages: &mut [&mut RingPage],
     data: &[f64],
@@ -1181,27 +1295,7 @@ fn run_single_serial_body(
     let width = pages.len();
     let all_finite = warmup_single_serial(pages, data, config, out, valid)?;
     let resume_row = if all_finite {
-        let mut rows_done = 0_usize;
-        let slice = DenseSlice {
-            data,
-            width,
-            start: 0,
-            first_tick: config.max_window,
-            end_tick: full_ticks,
-        };
-        if let Some(stop_tick) = run_single_mean_dense(
-            pages,
-            slice,
-            config.max_window,
-            out,
-            &mut rows_done,
-            &mut |_, _| Ok(()),
-        )? {
-            install_serial_rings(pages, data, stop_tick);
-            Some(stop_tick * width)
-        } else {
-            finish_single_serial_tail(pages, data, config.max_window, full_ticks, out)?
-        }
+        run_single_serial_dense_or_tail(pages, data, full_ticks, config, out)?
     } else {
         Some(config.max_window * width)
     };
@@ -1251,6 +1345,24 @@ fn run_dual_serial_body(
         finish_dual_serial_ring_rows(pages, data, resume, config, out, valid)?;
     }
     Ok(())
+}
+
+#[inline]
+fn emit_single_stat_row(
+    acc: &NumericAccumulator,
+    minimum: u64,
+    kind: SingleFastKind,
+    row: usize,
+    row_count: usize,
+    out: &mut Vec<f64>,
+    valid: &mut Option<BooleanBufferBuilder>,
+) {
+    if acc.valid_count >= minimum {
+        out.push(kind.readout(acc));
+    } else {
+        mark_null(valid, row_count, row);
+        out.push(0.0);
+    }
 }
 
 impl StateTable {
@@ -1321,16 +1433,36 @@ impl StateTable {
         Ok((dense && admitted).then_some((row_count, max_window, windows)))
     }
 
-    /// Direct-slice 1T fast path for single-window rolling mean on dense periodic cycles.
-    pub(crate) fn write_numeric_single_mean_fast(
+    fn borrow_serial_ring_pages(
+        &mut self,
+        column: usize,
+        start: usize,
+        width: usize,
+    ) -> Result<Vec<&mut RingPage>> {
+        let transaction = self
+            .transaction
+            .as_mut()
+            .ok_or_else(|| internal("state-table mutation requires a transaction"))?;
+        let partition = self
+            .partitions
+            .get_mut(&KeyGroupId(0))
+            .expect("full-tick group was validated");
+        transaction.undo.reserve(width);
+        Ok(partition.rings[column][start..start + width]
+            .iter_mut()
+            .map(|page| borrow_numeric_page_journaled(transaction, page))
+            .collect())
+    }
+
+    fn write_numeric_single_stat_fast(
         &mut self,
         column: usize,
         order: &[EntityId],
         locals: &[usize],
         values: &Float64Array,
-        nan_as_value: bool,
-        minimum: u64,
+        opts: (bool, u64, SingleFastKind),
     ) -> Result<Option<ArrayRef>> {
+        let (nan_as_value, minimum, kind) = opts;
         let Some((row_count, max_window)) =
             self.single_mean_fast_geometry(column, order, locals, values, minimum)?
         else {
@@ -1340,32 +1472,17 @@ impl StateTable {
         let mut out = Vec::with_capacity(row_count);
         let mut valid = None;
         self.write_numeric_first_tick(column, order, values, nan_as_value, &mut |row, stats| {
-            if stats[0].valid_count >= minimum {
-                out.push(stats[0].mean());
-            } else {
-                mark_null(&mut valid, row_count, row);
-                out.push(0.0);
-            }
+            emit_single_stat_row(
+                &stats[0], minimum, kind, row, row_count, &mut out, &mut valid,
+            );
             Ok(())
         })?;
-        let transaction = self
-            .transaction
-            .as_mut()
-            .ok_or_else(|| internal("state-table mutation requires a transaction"))?;
-        let partition = self
-            .partitions
-            .get_mut(&KeyGroupId(0))
-            .expect("full-tick group was validated");
-        let start = order[0].row as usize;
-        transaction.undo.reserve(width);
-        let mut pages = partition.rings[column][start..start + width]
-            .iter_mut()
-            .map(|page| borrow_numeric_page_journaled(transaction, page))
-            .collect::<Vec<_>>();
+        let mut pages = self.borrow_serial_ring_pages(column, order[0].row as usize, width)?;
         let config = SingleSerialConfig {
             max_window,
             nan_as_value,
             minimum,
+            kind,
         };
         run_single_serial_body(
             &mut pages,
@@ -1377,6 +1494,44 @@ impl StateTable {
         )?;
         let nulls = valid.map(|mut mask| NullBuffer::new(mask.finish()));
         Ok(Some(Arc::new(Float64Array::new(out.into(), nulls))))
+    }
+
+    /// Direct-slice 1T fast path for single-window rolling mean on dense periodic cycles.
+    pub(crate) fn write_numeric_single_mean_fast(
+        &mut self,
+        column: usize,
+        order: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        nan_as_value: bool,
+        minimum: u64,
+    ) -> Result<Option<ArrayRef>> {
+        self.write_numeric_single_stat_fast(
+            column,
+            order,
+            locals,
+            values,
+            (nan_as_value, minimum, SingleFastKind::Mean),
+        )
+    }
+
+    /// Direct-slice 1T fast path for single-window rolling sum on dense periodic cycles.
+    pub(crate) fn write_numeric_single_sum_fast(
+        &mut self,
+        column: usize,
+        order: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        nan_as_value: bool,
+        minimum: u64,
+    ) -> Result<Option<ArrayRef>> {
+        self.write_numeric_single_stat_fast(
+            column,
+            order,
+            locals,
+            values,
+            (nan_as_value, minimum, SingleFastKind::Sum),
+        )
     }
 
     /// Direct-slice 1T fast path for two-window rolling mean difference on dense periodic cycles.
@@ -1901,6 +2056,103 @@ mod tests {
             ("sum_overflow_1e308", Some(1.0e308), false, true),
         ] {
             assert_dense_dual_lane_case(case_name, mid_special, nan_as_value, reversed);
+        }
+    }
+
+    fn warm_single_sum_fixture() -> (StateTable, Vec<super::EntityId>) {
+        let mut table = StateTable::with_checkpointing(true);
+        table.add_numeric_rows_column("x", 10);
+        table.begin().unwrap();
+        let order: Vec<super::EntityId> = [b"a", b"b", b"c", b"d"]
+            .into_iter()
+            .map(|k| table.resolve_or_append(EntityKey::new(k.to_vec())).unwrap())
+            .collect();
+        table.commit().unwrap();
+        (table, order)
+    }
+
+    fn eval_single_sum_reference(
+        reference: &mut StateTable,
+        order: &[super::EntityId],
+        values: &Float64Array,
+        nan_as_value: bool,
+    ) -> Vec<Vec<Option<f64>>> {
+        reference.begin().unwrap();
+        let mut ref_lanes = reference
+            .split_numeric_cycle(order, values, nan_as_value, 2, |_| Ok(()))
+            .unwrap();
+        let mut ref_outs = Vec::new();
+        for lane in &mut ref_lanes {
+            let mut out = Vec::with_capacity(lane.row_count());
+            lane.evaluate(
+                |_| Ok(()),
+                |stats| {
+                    out.push((stats[0].valid_count >= 1).then_some(stats[0].sum()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            lane.install(reference);
+            ref_outs.push(out);
+        }
+        reference.commit().unwrap();
+        ref_outs
+    }
+
+    fn assert_dense_single_sum_case(case_name: &str, mid_special: Option<f64>, nan_as_value: bool) {
+        let (mut lane_table, order) = warm_single_sum_fixture();
+        let mut serial_table = lane_table.clone();
+        let mut ref_table = lane_table.clone();
+        let values = dual_lane_test_values(600, mid_special);
+        let ref_outs = eval_single_sum_reference(&mut ref_table, &order, &values, nan_as_value);
+
+        serial_table.begin().unwrap();
+        let serial_arr = serial_table
+            .write_numeric_single_sum_fast(0, &order, &[0, 1, 2, 3], &values, nan_as_value, 1)
+            .unwrap()
+            .expect("single sum serial fast path should activate");
+        serial_table.commit().unwrap();
+        assert_eq!(serial_arr.len(), values.len());
+        assert_eq!(
+            serial_table.canonical_state_for_test(),
+            ref_table.canonical_state_for_test(),
+            "case {case_name} serial sum state mismatch"
+        );
+
+        lane_table.begin().unwrap();
+        let mut lanes = lane_table
+            .split_numeric_cycle(&order, &values, nan_as_value, 2, |_| Ok(()))
+            .unwrap();
+        for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+            let mut out = Vec::with_capacity(lane.row_count());
+            let mut nulls = vec![false; lane.row_count()];
+            lane.evaluate_single_sum(
+                1,
+                &mut out,
+                &mut |pos| nulls[pos] = true,
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+            lane.install(&mut lane_table);
+            assert_dual_lane_outputs(case_name, lane_idx, out, nulls, &ref_outs[lane_idx]);
+        }
+        lane_table.commit().unwrap();
+        assert_eq!(
+            lane_table.canonical_state_for_test(),
+            ref_table.canonical_state_for_test(),
+            "case {case_name} parallel sum state mismatch"
+        );
+    }
+
+    #[test]
+    fn dense_single_sum_lanes_and_serial_match_reference() {
+        for (case_name, mid_special, nan_as_value) in [
+            ("finite", None, false),
+            ("mid_nan", Some(f64::NAN), false),
+            ("mid_inf", Some(f64::INFINITY), false),
+            ("sum_overflow_1e308", Some(1.0e308), false),
+        ] {
+            assert_dense_single_sum_case(case_name, mid_special, nan_as_value);
         }
     }
 }

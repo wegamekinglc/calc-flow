@@ -359,6 +359,24 @@ impl CumulativeAccumulator {
         self.valid_count
     }
 
+    pub(super) fn float_readout(
+        &self,
+        statistic: Statistic,
+        min_periods: u64,
+        ddof: u8,
+    ) -> Result<Option<f64>> {
+        if self.valid_count < min_periods {
+            return Ok(None);
+        }
+        if statistic == Statistic::Variance {
+            return Ok(self.variance(ddof));
+        }
+        match self.value {
+            Some(NumericValue::Float(bits)) => Ok(Some(f64::from_bits(bits))),
+            _ => Err(internal_error("cumulative float readout type mismatch")),
+        }
+    }
+
     pub(super) fn scalar(&self, node: &str) -> Result<ScalarValue> {
         self.value
             .as_ref()

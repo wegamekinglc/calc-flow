@@ -35,6 +35,7 @@ fn domain(high: Option<f64>, low: Option<f64>, fields: [&str; 3]) -> Result<Opti
 }
 
 impl AtrKernel {
+    #[inline]
     pub(crate) fn push(
         &mut self,
         values: [Option<f64>; 3],

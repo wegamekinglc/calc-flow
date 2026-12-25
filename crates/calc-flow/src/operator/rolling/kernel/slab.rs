@@ -154,23 +154,12 @@ impl SlabBuilder {
         node_id: &str,
     ) -> Result<()> {
         if let TypedOutputKind::Difference { left, right } = output.kind {
-            let numeric = TypedOutputPlan {
-                kind: TypedOutputKind::Difference {
-                    left: TypedFloatReadout {
-                        group: indicator::numeric_ordinal(groups, left.group),
-                        ..left
-                    },
-                    right: TypedFloatReadout {
-                        group: indicator::numeric_ordinal(groups, right.group),
-                        ..right
-                    },
-                },
-                ..*output
-            };
+            let numeric = Self::remap_difference_plan(groups, output, left, right);
             return self.append(readouts.accumulators, &numeric);
         }
         if matches!(groups[output.group], TypedGroupPlan::Cumulative { .. }) {
             let summary = readouts
+                .scratch
                 .cumulative
                 .as_ref()
                 .expect("cumulative state is present")[output.group]
@@ -188,38 +177,53 @@ impl SlabBuilder {
             };
             return self.append(readouts.accumulators, &numeric);
         }
-        if let Some(values) = readouts.lag_values.as_ref() {
-            let (reference, current) = values[output.group];
-            return match output.kind {
-                TypedOutputKind::Lag => self.append_lag(reference),
-                TypedOutputKind::Delta => self.append_delta(current, reference, node_id),
-                _ => Err(internal_error("rolling lag output kind mismatch")),
-            };
-        }
-        let value = match output.kind {
-            TypedOutputKind::Macd(component) => readouts.values[output.group][component],
-            TypedOutputKind::Rsi | TypedOutputKind::Atr | TypedOutputKind::Lag => {
-                readouts.values[output.group][0]
-            }
-            TypedOutputKind::Delta => match (
-                readouts.values[output.group][1],
-                readouts.values[output.group][0],
-            ) {
-                (Some(current), Some(reference)) => Some(current - reference),
-                _ => None,
+        self.append_non_numeric_row(output, readouts.scratch, node_id)
+    }
+
+    fn remap_difference_plan(
+        groups: &[TypedGroupPlan],
+        output: &TypedOutputPlan,
+        left: TypedFloatReadout,
+        right: TypedFloatReadout,
+    ) -> TypedOutputPlan {
+        TypedOutputPlan {
+            kind: TypedOutputKind::Difference {
+                left: TypedFloatReadout {
+                    group: indicator::numeric_ordinal(groups, left.group),
+                    ..left
+                },
+                right: TypedFloatReadout {
+                    group: indicator::numeric_ordinal(groups, right.group),
+                    ..right
+                },
             },
-            TypedOutputKind::Ewma
-                if readouts
-                    .valid_counts
-                    .as_ref()
-                    .expect("EWMA counts are present")[output.group]
-                    >= output.min_periods =>
-            {
-                readouts.values[output.group][0]
-            }
-            TypedOutputKind::Ewma => None,
-            _ => return Err(internal_error("rolling slab output kind mismatch")),
-        };
+            ..*output
+        }
+    }
+
+    fn append_lag_value_row(
+        &mut self,
+        output: &TypedOutputPlan,
+        pair: (LagValue, LagValue),
+        node_id: &str,
+    ) -> Result<()> {
+        match output.kind {
+            TypedOutputKind::Lag => self.append_lag(pair.0),
+            TypedOutputKind::Delta => self.append_delta(pair.1, pair.0, node_id),
+            _ => Err(internal_error("rolling lag output kind mismatch")),
+        }
+    }
+
+    fn append_non_numeric_row(
+        &mut self,
+        output: &TypedOutputPlan,
+        scratch: &indicator::RowScratch,
+        node_id: &str,
+    ) -> Result<()> {
+        if let Some(values) = scratch.lag_values.as_ref() {
+            return self.append_lag_value_row(output, values[output.group], node_id);
+        }
+        let value = Self::read_indicator_float(output, scratch)?;
         match self {
             Self::Float(builder) | Self::Derived(DerivedBuilder::Float(builder, _)) => {
                 builder.append_option(value);
@@ -228,6 +232,29 @@ impl SlabBuilder {
             Self::Count(_) | Self::Derived(_) => {
                 Err(internal_error("rolling slab output storage mismatch"))
             }
+        }
+    }
+
+    fn read_indicator_float(
+        output: &TypedOutputPlan,
+        scratch: &indicator::RowScratch,
+    ) -> Result<Option<f64>> {
+        let g = output.group;
+        match output.kind {
+            TypedOutputKind::Macd(component) => Ok(scratch.values[g][component]),
+            TypedOutputKind::Rsi | TypedOutputKind::Atr | TypedOutputKind::Lag => {
+                Ok(scratch.values[g][0])
+            }
+            TypedOutputKind::Delta => Ok(scratch.values[g][1]
+                .zip(scratch.values[g][0])
+                .map(|(cur, prev)| cur - prev)),
+            TypedOutputKind::Ewma => {
+                let count = scratch.valid_counts.as_ref().expect("EWMA counts")[g];
+                Ok((count >= output.min_periods)
+                    .then_some(scratch.values[g][0])
+                    .flatten())
+            }
+            _ => Err(internal_error("rolling slab output kind mismatch")),
         }
     }
 
@@ -705,12 +732,7 @@ impl RollingKernelPlan {
         let routing = if input.num_rows() > 1
             && let Some(keys) = direct_entity_column(self, input)
         {
-            direct_entity_routing(
-                keys,
-                residents,
-                node_id,
-                indicator::numeric_only(&self.groups),
-            )?
+            direct_entity_routing(keys, residents, node_id, true)?
         } else {
             self.encoded_entity_routing(input, residents, node_id)?
         };
@@ -797,6 +819,149 @@ impl RollingKernelPlan {
         }
     }
 
+    fn write_single_float_stat_ticks(
+        &self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        builder: &mut Float64Builder,
+        output: &TypedOutputPlan,
+    ) -> Option<Result<bool>> {
+        let TypedOutputKind::Statistic(stat) = output.kind else {
+            return None;
+        };
+        let min_p = output.min_periods;
+        let ddof = output.ddof;
+        match stat {
+            Statistic::Mean => Some(self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_readout(builder, min_p.max(1), NumericAccumulator::mean),
+            )),
+            Statistic::Sum => Some(self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_readout(builder, min_p, NumericAccumulator::sum),
+            )),
+            Statistic::Variance => Some(self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_readout(builder, min_p, |stats| stats.variance(ddof)),
+            )),
+            Statistic::Stddev => Some(self.emit_numeric_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                Self::single_readout(builder, min_p, |stats| stats.stddev(ddof)),
+            )),
+            _ => None,
+        }
+    }
+
+    fn mean_diff_value(
+        accumulators: &[NumericAccumulator],
+        left: TypedFloatReadout,
+        right: TypedFloatReadout,
+    ) -> Result<Option<f64>> {
+        let left_acc = accumulators
+            .get(left.group)
+            .ok_or_else(|| internal_error("rolling slab readout group is absent"))?;
+        let right_acc = accumulators
+            .get(right.group)
+            .ok_or_else(|| internal_error("rolling slab readout group is absent"))?;
+        let ready = left_acc.valid_count >= left.min_periods.max(1)
+            && right_acc.valid_count >= right.min_periods.max(1);
+        Ok(ready.then(|| left_acc.mean() - right_acc.mean()))
+    }
+
+    fn write_single_mean_diff_ticks(
+        &self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        builder: &mut Float64Builder,
+        pair: (TypedFloatReadout, TypedFloatReadout),
+    ) -> Option<Result<bool>> {
+        let (left, right) = pair;
+        if left.kind != TypedFloatReadoutKind::Mean || right.kind != TypedFloatReadoutKind::Mean {
+            return None;
+        }
+        Some(
+            self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+                builder.append_option(Self::mean_diff_value(accumulators, left, right)?);
+                Ok(())
+            }),
+        )
+    }
+
+    fn try_write_single_numeric_ticks(
+        &self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        builders: &mut [SlabBuilder],
+    ) -> Option<Result<bool>> {
+        let [output] = self.outputs.as_slice() else {
+            return None;
+        };
+        match builders {
+            [SlabBuilder::Float(builder)] => {
+                self.try_write_single_float_ticks(table, resolved, locals, values, builder, output)
+            }
+            [SlabBuilder::Count(builder)]
+                if output.group == 0
+                    && output.kind == TypedOutputKind::Statistic(Statistic::Count) =>
+            {
+                Some(self.emit_numeric_ticks(
+                    table,
+                    resolved,
+                    locals,
+                    values,
+                    Self::single_readout(builder, output.min_periods, |stats| stats.valid_count),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn try_write_single_float_ticks(
+        &self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        locals: &[usize],
+        values: &Float64Array,
+        builder: &mut Float64Builder,
+        output: &TypedOutputPlan,
+    ) -> Option<Result<bool>> {
+        if output.group == 0
+            && let Some(res) =
+                self.write_single_float_stat_ticks(table, resolved, locals, values, builder, output)
+        {
+            return Some(res);
+        }
+        if let TypedOutputKind::Difference { left, right } = output.kind {
+            return self.write_single_mean_diff_ticks(
+                table,
+                resolved,
+                locals,
+                values,
+                builder,
+                (left, right),
+            );
+        }
+        None
+    }
+
     fn write_numeric_slab_ticks(
         &self,
         table: &mut StateTable,
@@ -811,76 +976,14 @@ impl RollingKernelPlan {
         let Some(TypedGroupInput::Single(values)) = inputs.first() else {
             return Err(internal_error("rolling numeric slab input mismatch"));
         };
-        let single = match self.outputs.as_slice() {
-            [output]
-                if output.group == 0
-                    || matches!(output.kind, TypedOutputKind::Difference { .. }) =>
-            {
-                Some((output.kind, output.min_periods, output.ddof))
-            }
-            _ => None,
-        };
-        match (builders, single) {
-            (
-                [SlabBuilder::Float(builder)],
-                Some((TypedOutputKind::Statistic(Statistic::Mean), minimum, _)),
-            ) => self.emit_numeric_ticks(
-                table,
-                resolved,
-                locals,
-                values,
-                Self::single_readout(builder, minimum.max(1), NumericAccumulator::mean),
-            ),
-            (
-                [SlabBuilder::Float(builder)],
-                Some((TypedOutputKind::Difference { left, right }, _, _)),
-            ) if left.kind == TypedFloatReadoutKind::Mean
-                && right.kind == TypedFloatReadoutKind::Mean =>
-            {
-                let left_group = left.group;
-                let right_group = right.group;
-                let left_min = left.min_periods.max(1);
-                let right_min = right.min_periods.max(1);
-                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
-                    let left_acc = accumulators
-                        .get(left_group)
-                        .ok_or_else(|| internal_error("rolling slab readout group is absent"))?;
-                    let right_acc = accumulators
-                        .get(right_group)
-                        .ok_or_else(|| internal_error("rolling slab readout group is absent"))?;
-                    let value = (left_acc.valid_count >= left_min
-                        && right_acc.valid_count >= right_min)
-                        .then(|| left_acc.mean() - right_acc.mean());
-                    builder.append_option(value);
-                    Ok(())
-                })
-            }
-            (
-                [SlabBuilder::Count(builder)],
-                Some((TypedOutputKind::Statistic(Statistic::Count), minimum, _)),
-            ) => self.emit_numeric_ticks(
-                table,
-                resolved,
-                locals,
-                values,
-                Self::single_readout(builder, minimum, |stats| stats.valid_count),
-            ),
-            (
-                [SlabBuilder::Float(builder)],
-                Some((TypedOutputKind::Statistic(Statistic::Variance), minimum, ddof)),
-            ) => self.emit_numeric_ticks(
-                table,
-                resolved,
-                locals,
-                values,
-                Self::single_readout(builder, minimum, |stats| stats.variance(ddof)),
-            ),
-            (builders, _) => {
-                self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
-                    Self::append_slab_outputs(builders, &self.outputs, accumulators)
-                })
-            }
+        if let Some(res) =
+            self.try_write_single_numeric_ticks(table, resolved, locals, values, builders)
+        {
+            return res;
         }
+        self.emit_numeric_ticks(table, resolved, locals, values, |_, accumulators| {
+            Self::append_slab_outputs(builders, &self.outputs, accumulators)
+        })
     }
 
     fn dual_mean_fast_spec(groups_len: usize, output: &TypedOutputPlan) -> Option<DualMeanSpec> {
@@ -904,6 +1007,13 @@ impl RollingKernelPlan {
             && output.group == 0
             && output.kind == TypedOutputKind::Statistic(Statistic::Mean);
         is_single.then_some(output.min_periods.max(1))
+    }
+
+    fn single_sum_fast_min(groups_len: usize, output: &TypedOutputPlan) -> Option<u64> {
+        let is_single = groups_len == 1
+            && output.group == 0
+            && output.kind == TypedOutputKind::Statistic(Statistic::Sum);
+        is_single.then_some(output.min_periods)
     }
 
     fn try_fill_numeric_fast(
@@ -932,6 +1042,16 @@ impl RollingKernelPlan {
                 minimum,
             );
         }
+        if let Some(minimum) = Self::single_sum_fast_min(self.groups.len(), output) {
+            return table.write_numeric_single_sum_fast(
+                0,
+                resolved,
+                locals,
+                values,
+                self.nan_as_value,
+                minimum,
+            );
+        }
         if let Some(spec) = Self::dual_mean_fast_spec(self.groups.len(), output) {
             return table.write_numeric_dual_mean_diff_fast(
                 0,
@@ -952,14 +1072,16 @@ impl RollingKernelPlan {
         inputs: &[TypedGroupInput],
         row: usize,
         builders: &mut [SlabBuilder],
+        scratch: &mut indicator::RowScratch,
     ) -> Result<()> {
-        let readouts = indicator::update(
+        let readouts = indicator::update_into(
             table,
             position,
             &self.groups,
             inputs,
             row,
             self.nan_as_value,
+            scratch,
         )?;
         for (builder, output) in builders.iter_mut().zip(&self.outputs) {
             builder.append_row(&self.groups, output, &readouts, position.node_id)?;
@@ -971,12 +1093,11 @@ impl RollingKernelPlan {
         &self,
         table: &mut StateTable,
         resolved: &Vec<EntityId>,
-        locals: &[usize],
-        inputs: &[TypedGroupInput],
-        node_id: &str,
+        args: (&[usize], usize, &[TypedGroupInput], &str),
         builders: &mut [SlabBuilder],
     ) -> Result<bool> {
-        let Some(seed) = batch_ewma_seed(&self.groups, resolved, locals.len()) else {
+        let (locals, input_rows, inputs, node_id) = args;
+        let Some(seed) = batch_ewma_seed(&self.groups, resolved, input_rows) else {
             return self.write_numeric_slab_ticks(table, resolved, locals, inputs, builders);
         };
         let [TypedGroupInput::Single(values)] = inputs else {
@@ -994,6 +1115,56 @@ impl RollingKernelPlan {
             Ok(())
         })?;
         Ok(true)
+    }
+
+    fn fill_slab_fallback(
+        &self,
+        table: &mut StateTable,
+        resolved: &[EntityId],
+        routing: &EntityRouting,
+        positions: &mut [u64],
+        batch: (&[TypedGroupInput], usize, &str),
+        builders: &mut [SlabBuilder],
+    ) -> Result<()> {
+        let (inputs, input_rows, node_id) = batch;
+        let mut scratch = indicator::RowScratch::new(&self.groups);
+        for (row, &local) in row_ids(&routing.entity_ids, input_rows).iter().enumerate() {
+            let ordered_position = positions.get_mut(local).map_or(0, |position| {
+                let previous = *position;
+                *position += 1;
+                previous
+            });
+            self.append_slab_row(
+                table,
+                indicator::EntityRow {
+                    entity: resolved[local],
+                    first: routing.rows[local].first == row,
+                    ordered_position,
+                    node_id,
+                },
+                inputs,
+                row,
+                builders,
+                &mut scratch,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn try_fill_fast_columns(
+        &self,
+        table: &mut StateTable,
+        fast_args: &indicator::BatchFastArgs<'_>,
+    ) -> Result<Option<Vec<ArrayRef>>> {
+        if let Some(array) = self.try_fill_numeric_fast(
+            table,
+            fast_args.resolved,
+            fast_args.locals,
+            fast_args.inputs,
+        )? {
+            return Ok(Some(vec![array]));
+        }
+        indicator::try_fill_indicators_fast(table, fast_args)
     }
 
     fn fill_slab_rows(
@@ -1015,44 +1186,49 @@ impl RollingKernelPlan {
             Self::prepare_slab_entities(table, routing, node_id, track_positions)?;
         let locals = &routing.entity_ids;
         let _stage = observer.map(|recorder| recorder.stage(RollingStage::NumericUpdate));
-        if let Some(array) = self.try_fill_numeric_fast(table, &resolved, locals, inputs)? {
-            if let Some(recorder) = observer {
-                recorder.add(RollingWork::NumericRows, input_rows);
-                recorder.add(RollingWork::NumericSerialCalls, 1);
-            }
-            return Ok(vec![array]);
+        let fast_args = indicator::BatchFastArgs {
+            resolved: &resolved,
+            locals,
+            positions: &positions,
+            groups: &self.groups,
+            inputs,
+            outputs: &self.outputs,
+            input_rows,
+            node_id,
+        };
+        if let Some(columns) = self.try_fill_fast_columns(table, &fast_args)? {
+            Self::record_serial_work(observer, input_rows);
+            return Ok(columns);
         }
         let mut builders = self
             .outputs
             .iter()
             .map(|output| SlabBuilder::new(output, input_rows))
             .collect::<Result<Vec<_>>>()?;
-        if !self.write_slab_ticks(table, &resolved, locals, inputs, node_id, &mut builders)? {
-            for (row, &local) in row_ids(locals, input_rows).iter().enumerate() {
-                let ordered_position = positions.get_mut(local).map_or(0, |position| {
-                    let previous = *position;
-                    *position += 1;
-                    previous
-                });
-                self.append_slab_row(
-                    table,
-                    indicator::EntityRow {
-                        entity: resolved[local],
-                        first: routing.rows[local].first == row,
-                        ordered_position,
-                        node_id,
-                    },
-                    inputs,
-                    row,
-                    &mut builders,
-                )?;
-            }
+        if !self.write_slab_ticks(
+            table,
+            &resolved,
+            (locals, input_rows, inputs, node_id),
+            &mut builders,
+        )? {
+            self.fill_slab_fallback(
+                table,
+                &resolved,
+                routing,
+                &mut positions,
+                (inputs, input_rows, node_id),
+                &mut builders,
+            )?;
         }
+        Self::record_serial_work(observer, input_rows);
+        builders.into_iter().map(SlabBuilder::finish).collect()
+    }
+
+    fn record_serial_work(observer: Option<&RollingMetricsRecorder>, input_rows: usize) {
         if let Some(recorder) = observer {
             recorder.add(RollingWork::NumericRows, input_rows);
             recorder.add(RollingWork::NumericSerialCalls, 1);
         }
-        builders.into_iter().map(SlabBuilder::finish).collect()
     }
 
     fn begin_slab<'a>(

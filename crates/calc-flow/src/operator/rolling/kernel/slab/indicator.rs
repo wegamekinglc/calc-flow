@@ -1,3 +1,6 @@
+mod batch_fast;
+pub(super) use batch_fast::{BatchFastArgs, try_fill_indicators_fast};
+
 use datafusion::arrow::array::{Array, Float64Array, Int64Array, UInt64Array};
 
 use super::super::{
@@ -25,12 +28,46 @@ pub(super) struct EntityRow<'a> {
     pub(super) node_id: &'a str,
 }
 
-pub(super) struct RowReadouts<'a> {
-    pub(super) accumulators: &'a [NumericAccumulator],
+pub(super) struct RowScratch {
     pub(super) values: Vec<[Option<f64>; 3]>,
     pub(super) valid_counts: Option<Vec<u64>>,
     pub(super) cumulative: Option<Vec<Option<TypedWindowState>>>,
     pub(super) lag_values: Option<Vec<(LagValue, LagValue)>>,
+    pub(super) column_bases: Vec<usize>,
+}
+
+impl RowScratch {
+    pub(super) fn new(groups: &[TypedGroupPlan]) -> Self {
+        let (valid_counts, cumulative, lag_values) = scratch_groups(groups);
+        let column_bases = (0..groups.len())
+            .map(|index| column_base(groups, index))
+            .collect();
+        Self {
+            values: vec![[None; 3]; groups.len()],
+            valid_counts,
+            cumulative,
+            lag_values,
+            column_bases,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.values.fill([None; 3]);
+        if let Some(counts) = &mut self.valid_counts {
+            counts.fill(0);
+        }
+        if let Some(cum) = &mut self.cumulative {
+            cum.fill(None);
+        }
+        if let Some(lags) = &mut self.lag_values {
+            lags.fill((LagValue::Float(None), LagValue::Float(None)));
+        }
+    }
+}
+
+pub(super) struct RowReadouts<'a> {
+    pub(super) accumulators: &'a [NumericAccumulator],
+    pub(super) scratch: &'a RowScratch,
 }
 
 pub(super) fn supports_plan(groups: &[TypedGroupPlan], outputs: &[TypedOutputPlan]) -> bool {
@@ -316,108 +353,209 @@ fn push_rsi(
     Ok(value)
 }
 
-pub(super) fn update<'a>(
+#[derive(Clone, Copy)]
+struct StepCtx<'a> {
+    position: EntityRow<'a>,
+    index: usize,
+    row: usize,
+    nan_as_value: bool,
+}
+
+fn update_group_step(
+    table: &mut StateTable,
+    ctx: StepCtx<'_>,
+    group: &TypedGroupPlan,
+    input: &TypedGroupInput,
+    flags: &mut (bool, bool),
+    scratch: &mut RowScratch,
+) -> Result<()> {
+    let base = scratch.column_bases[ctx.index];
+    match (group, input) {
+        (
+            TypedGroupPlan::Numeric { .. } | TypedGroupPlan::Count { .. },
+            input @ (TypedGroupInput::Single(_) | TypedGroupInput::Values(_)),
+        ) => {
+            flags.0 |= update_numeric(
+                table,
+                ctx.position.entity,
+                ctx.position.first,
+                input,
+                ctx.row,
+                ctx.nan_as_value,
+                !flags.0,
+            )?;
+            Ok(())
+        }
+        (TypedGroupPlan::Lag { periods, .. }, input) => {
+            flags.1 |= update_lag_group(table, ctx, *periods, input, !flags.1, scratch)?;
+            Ok(())
+        }
+        _ => update_indicator_group(table, ctx, group, input, base, scratch),
+    }
+}
+
+fn update_lag_group(
+    table: &mut StateTable,
+    ctx: StepCtx<'_>,
+    periods: usize,
+    input: &TypedGroupInput,
+    push: bool,
+    scratch: &mut RowScratch,
+) -> Result<bool> {
+    let entity = ctx.position.entity;
+    match input {
+        TypedGroupInput::Single(arr) => {
+            let (reference, current, updated) =
+                update_lag(table, entity, periods, arr, ctx.row, push)?;
+            scratch.values[ctx.index][0] = reference;
+            scratch.values[ctx.index][1] = current;
+            Ok(updated)
+        }
+        TypedGroupInput::Signed(_) | TypedGroupInput::Unsigned(_) => {
+            let (reference, current, updated) =
+                update_integer_lag(table, entity, periods, input, ctx.row, push)?;
+            scratch
+                .lag_values
+                .as_mut()
+                .expect("integer lag values are allocated")[ctx.index] = (reference, current);
+            Ok(updated)
+        }
+        _ => Err(internal_error("rolling slab group input mismatch")),
+    }
+}
+
+fn update_indicator_group(
+    table: &mut StateTable,
+    ctx: StepCtx<'_>,
+    group: &TypedGroupPlan,
+    input: &TypedGroupInput,
+    base: usize,
+    scratch: &mut RowScratch,
+) -> Result<()> {
+    match (group, input) {
+        (TypedGroupPlan::Rsi { .. }, TypedGroupInput::Rsi(input, field, period)) => {
+            push_rsi(table, ctx.position, base, input, ctx.row, *period, field).map(|v| {
+                scratch.values[ctx.index][0] = v;
+            })
+        }
+        (TypedGroupPlan::Atr { .. }, TypedGroupInput::Atr(inputs, fields, period)) => {
+            push_atr(table, ctx.position, base, inputs, fields, ctx.row, *period).map(|v| {
+                scratch.values[ctx.index][0] = v;
+            })
+        }
+        (TypedGroupPlan::Macd { options, .. }, TypedGroupInput::Single(input)) => {
+            push_macd(table, ctx.position.entity, base, input, ctx.row, *options).map(|v| {
+                scratch.values[ctx.index] = v;
+            })
+        }
+        _ => update_ewma_or_cumulative(table, ctx, group, input, base, scratch),
+    }
+}
+
+fn push_macd(
+    table: &mut StateTable,
+    entity: EntityId,
+    base: usize,
+    input: &Float64Array,
+    row: usize,
+    options: crate::array::indicators::MacdOptions,
+) -> Result<[Option<f64>; 3]> {
+    let mut kernel = read_macd(table, entity, base)?;
+    let vals = kernel.push(
+        input.is_valid(row).then_some(input.value(row)),
+        &MacdParameters::new(options),
+    )?;
+    write_macd(table, entity, base, kernel)?;
+    Ok(vals)
+}
+
+fn update_ewma_or_cumulative(
+    table: &mut StateTable,
+    ctx: StepCtx<'_>,
+    group: &TypedGroupPlan,
+    input: &TypedGroupInput,
+    base: usize,
+    scratch: &mut RowScratch,
+) -> Result<()> {
+    match (group, input) {
+        (TypedGroupPlan::Ewma { .. }, TypedGroupInput::Single(input)) => {
+            let (count, value) = update_ewma(table, ctx.position, base, group, input, ctx.row)?;
+            scratch
+                .valid_counts
+                .as_mut()
+                .expect("EWMA counts are allocated")[ctx.index] = count;
+            scratch.values[ctx.index][0] = Some(value);
+            Ok(())
+        }
+        (TypedGroupPlan::Cumulative { .. }, input) => {
+            let summary = update_cumulative(table, ctx.position, base, input, ctx.row, group)?;
+            scratch
+                .cumulative
+                .as_mut()
+                .expect("cumulative state is allocated")[ctx.index] = Some(summary);
+            Ok(())
+        }
+        _ => Err(internal_error("rolling slab group input mismatch")),
+    }
+}
+
+fn push_atr(
+    table: &mut StateTable,
+    position: EntityRow<'_>,
+    base: usize,
+    inputs: &[Float64Array; 3],
+    fields: &[String; 3],
+    row: usize,
+    period: u64,
+) -> Result<Option<f64>> {
+    let mut kernel = read_atr(table, position.entity, base)?;
+    let [high, low, close] = inputs;
+    let value = kernel
+        .push(
+            [
+                high.is_valid(row).then_some(high.value(row)),
+                low.is_valid(row).then_some(low.value(row)),
+                close.is_valid(row).then_some(close.value(row)),
+            ],
+            period,
+            fields.each_ref().map(String::as_str),
+        )
+        .map_err(|error| ordered_error(error, position))?;
+    write_atr(table, position.entity, base, kernel)?;
+    Ok(value)
+}
+
+pub(super) fn update_into<'a>(
     table: &'a mut StateTable,
     position: EntityRow<'_>,
     groups: &[TypedGroupPlan],
     inputs: &[TypedGroupInput],
     row: usize,
     nan_as_value: bool,
+    scratch: &'a mut RowScratch,
 ) -> Result<RowReadouts<'a>> {
     if groups.len() != inputs.len() {
         return Err(internal_error("rolling slab group input width mismatch"));
     }
-    let EntityRow { entity, first, .. } = position;
-    let mut values = vec![[None; 3]; groups.len()];
-    let (mut valid_counts, mut cumulative, mut lag_values) = scratch_groups(groups);
-    let (mut numeric_updated, mut lag_updated) = (false, false);
+    scratch.reset();
+    let mut flags = (false, false);
     for (index, (group, input)) in groups.iter().zip(inputs).enumerate() {
-        match (group, input) {
-            (
-                TypedGroupPlan::Numeric { .. } | TypedGroupPlan::Count { .. },
-                input @ (TypedGroupInput::Single(_) | TypedGroupInput::Values(_)),
-            ) => {
-                numeric_updated |= update_numeric(
-                    table,
-                    entity,
-                    first,
-                    input,
-                    row,
-                    nan_as_value,
-                    !numeric_updated,
-                )?;
-            }
-            (TypedGroupPlan::Lag { periods, .. }, TypedGroupInput::Single(input)) => {
-                let (reference, current, updated) =
-                    update_lag(table, entity, *periods, input, row, !lag_updated)?;
-                values[index][0] = reference;
-                values[index][1] = current;
-                lag_updated |= updated;
-            }
-            (
-                TypedGroupPlan::Lag { periods, .. },
-                input @ (TypedGroupInput::Signed(_) | TypedGroupInput::Unsigned(_)),
-            ) => {
-                let (reference, current, updated) =
-                    update_integer_lag(table, entity, *periods, input, row, !lag_updated)?;
-                lag_values
-                    .as_mut()
-                    .expect("integer lag values are allocated")[index] = (reference, current);
-                lag_updated |= updated;
-            }
-            (TypedGroupPlan::Rsi { .. }, TypedGroupInput::Rsi(input, field, period)) => {
-                let base = column_base(groups, index);
-                values[index][0] = push_rsi(table, position, base, input, row, *period, field)?;
-            }
-            (TypedGroupPlan::Atr { .. }, TypedGroupInput::Atr(inputs, fields, period)) => {
-                let mut kernel = read_atr(table, entity, column_base(groups, index))?;
-                let [high, low, close] = inputs;
-                values[index][0] = kernel
-                    .push(
-                        [
-                            high.is_valid(row).then_some(high.value(row)),
-                            low.is_valid(row).then_some(low.value(row)),
-                            close.is_valid(row).then_some(close.value(row)),
-                        ],
-                        *period,
-                        fields.each_ref().map(String::as_str),
-                    )
-                    .map_err(|error| ordered_error(error, position))?;
-                write_atr(table, entity, column_base(groups, index), kernel)?;
-            }
-            (TypedGroupPlan::Macd { options, .. }, TypedGroupInput::Single(input)) => {
-                let base = column_base(groups, index);
-                let mut kernel = read_macd(table, entity, base)?;
-                values[index] = kernel.push(
-                    input.is_valid(row).then_some(input.value(row)),
-                    &MacdParameters::new(*options),
-                )?;
-                write_macd(table, entity, base, kernel)?;
-            }
-            (TypedGroupPlan::Ewma { .. }, TypedGroupInput::Single(input)) => {
-                let (count, value) =
-                    update_ewma(table, position, groups, index, group, input, row)?;
-                valid_counts.as_mut().expect("EWMA counts are allocated")[index] = count;
-                values[index][0] = Some(value);
-            }
-            (TypedGroupPlan::Cumulative { .. }, input) => {
-                let summary = update_cumulative(table, position, groups, index, input, row, group)?;
-                cumulative.as_mut().expect("cumulative state is allocated")[index] = Some(summary);
-            }
-            _ => return Err(internal_error("rolling slab group input mismatch")),
-        }
+        let ctx = StepCtx {
+            position,
+            index,
+            row,
+            nan_as_value,
+        };
+        update_group_step(table, ctx, group, input, &mut flags, scratch)?;
     }
-    let accumulators = if numeric_updated {
-        table.numeric_accumulators(0, entity)?
+    let accumulators = if flags.0 {
+        table.numeric_accumulators(0, position.entity)?
     } else {
         &[]
     };
     Ok(RowReadouts {
         accumulators,
-        values,
-        valid_counts,
-        cumulative,
-        lag_values,
+        scratch,
     })
 }
 
@@ -545,8 +683,7 @@ fn update_unsigned_lag(
 fn update_ewma(
     table: &mut StateTable,
     position: EntityRow<'_>,
-    groups: &[TypedGroupPlan],
-    index: usize,
+    base: usize,
     group: &TypedGroupPlan,
     input: &Float64Array,
     row: usize,
@@ -557,7 +694,6 @@ fn update_ewma(
     else {
         return Err(internal_error("rolling EWMA plan mismatch"));
     };
-    let base = column_base(groups, index);
     let mut state = TypedEwmaState::new(*alpha, *cumulative).load(table, position.entity, base)?;
     state.update(valid_float64(input, row, false), position.node_id)?;
     state.save(table, position.entity, base)?;
@@ -581,6 +717,22 @@ impl TypedEwmaState {
     }
 }
 
+fn save_ewma_states(
+    table: &mut StateTable,
+    entities: &[EntityId],
+    states: Vec<TypedEwmaState>,
+) -> Result<()> {
+    for (&entity, state) in entities.iter().zip(states) {
+        state.save(table, entity, 1)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn ewma_local_slot(periodic: bool, row: usize, width: usize, locals: &[usize]) -> usize {
+    if periodic { row % width } else { locals[row] }
+}
+
 pub(super) fn fill_ewma(
     table: &mut StateTable,
     entities: &[EntityId],
@@ -591,26 +743,24 @@ pub(super) fn fill_ewma(
     mut emit: impl FnMut(&TypedEwmaState) -> Result<()>,
 ) -> Result<()> {
     // Column zero counts transitions; a sole EWMA group owns columns one and two.
-    let mut states = Vec::with_capacity(entities.len());
-    for &entity in entities {
-        states.push(seed.load(table, entity, 1)?);
-    }
-    for (row, &local) in locals.iter().enumerate() {
-        let state = &mut states[local];
+    let mut states = entities
+        .iter()
+        .map(|&entity| seed.load(table, entity, 1))
+        .collect::<Result<Vec<_>>>()?;
+    let width = entities.len();
+    let periodic = locals.len() == width && input.len() > width;
+    for row in 0..input.len() {
+        let state = &mut states[ewma_local_slot(periodic, row, width, locals)];
         state.update(valid_float64(input, row, false), node_id)?;
         emit(state)?;
     }
-    for (&entity, state) in entities.iter().zip(states) {
-        state.save(table, entity, 1)?;
-    }
-    Ok(())
+    save_ewma_states(table, entities, states)
 }
 
 fn update_cumulative(
     table: &mut StateTable,
     position: EntityRow<'_>,
-    groups: &[TypedGroupPlan],
-    index: usize,
+    base: usize,
     input: &TypedGroupInput,
     row: usize,
     group: &TypedGroupPlan,
@@ -622,7 +772,6 @@ fn update_cumulative(
         return Err(internal_error("rolling cumulative plan mismatch"));
     };
     let (statistic, storage) = (*statistic, *storage);
-    let base = column_base(groups, index);
     let mut summary = read_cumulative(table, position.entity, base, statistic, storage)?;
     summary.update(input, row, position.node_id)?;
     write_fields(table, position.entity, base, &summary.accumulator.columns())?;

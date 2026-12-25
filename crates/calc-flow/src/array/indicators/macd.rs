@@ -139,6 +139,7 @@ pub(crate) struct MacdKernel {
     pub(crate) signal_value: f64,
 }
 impl MacdKernel {
+    #[inline]
     pub(crate) fn push(
         &mut self,
         price: Option<f64>,
