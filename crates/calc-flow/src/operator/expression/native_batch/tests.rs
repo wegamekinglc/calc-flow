@@ -426,6 +426,28 @@ fn extended_batch(rows: u32, with_nulls: bool) -> Batch {
     Batch::table(vec![rec], BatchMetadata::default()).unwrap()
 }
 
+fn assert_f64_col_equal(fa: &Float64Array, fb: &Float64Array, col_idx: usize) {
+    for row in 0..fa.len() {
+        assert_eq!(fa.is_null(row), fb.is_null(row), "col {col_idx} row {row}");
+        if fa.is_valid(row) && !(fa.value(row).is_nan() && fb.value(row).is_nan()) {
+            assert_eq!(fa.value(row).to_bits(), fb.value(row).to_bits());
+        }
+    }
+}
+
+fn assert_f32_col_equal(
+    fa: &datafusion::arrow::array::Float32Array,
+    fb: &datafusion::arrow::array::Float32Array,
+    col_idx: usize,
+) {
+    for row in 0..fa.len() {
+        assert_eq!(fa.is_null(row), fb.is_null(row), "col {col_idx} row {row}");
+        if fa.is_valid(row) && !(fa.value(row).is_nan() && fb.value(row).is_nan()) {
+            assert_eq!(fa.value(row).to_bits(), fb.value(row).to_bits());
+        }
+    }
+}
+
 fn assert_records_bit_equal_nan_canonical(actual: &Batch, expected: &Batch) {
     use datafusion::arrow::array::Float32Array;
 
@@ -442,28 +464,17 @@ fn assert_records_bit_equal_nan_canonical(actual: &Batch, expected: &Batch) {
             a.schema().field(col_idx).data_type(),
             b.schema().field(col_idx).data_type()
         );
-        let ca = a.column(col_idx);
-        let cb = b.column(col_idx);
+        let (ca, cb) = (a.column(col_idx), b.column(col_idx));
         if let (Some(fa), Some(fb)) = (
             ca.as_any().downcast_ref::<Float64Array>(),
             cb.as_any().downcast_ref::<Float64Array>(),
         ) {
-            for row in 0..a.num_rows() {
-                assert_eq!(fa.is_null(row), fb.is_null(row), "col {col_idx} row {row}");
-                if fa.is_valid(row) && !(fa.value(row).is_nan() && fb.value(row).is_nan()) {
-                    assert_eq!(fa.value(row).to_bits(), fb.value(row).to_bits());
-                }
-            }
+            assert_f64_col_equal(fa, fb, col_idx);
         } else if let (Some(fa), Some(fb)) = (
             ca.as_any().downcast_ref::<Float32Array>(),
             cb.as_any().downcast_ref::<Float32Array>(),
         ) {
-            for row in 0..a.num_rows() {
-                assert_eq!(fa.is_null(row), fb.is_null(row), "col {col_idx} row {row}");
-                if fa.is_valid(row) && !(fa.value(row).is_nan() && fb.value(row).is_nan()) {
-                    assert_eq!(fa.value(row).to_bits(), fb.value(row).to_bits());
-                }
-            }
+            assert_f32_col_equal(fa, fb, col_idx);
         } else {
             assert_eq!(ca.as_ref(), cb.as_ref(), "col {col_idx}");
         }
@@ -835,4 +846,174 @@ async fn fused_cse_chain_fallback_preserves_domain_error() {
         .await
         .unwrap_err();
     assert!(err.to_string().to_ascii_lowercase().contains("negative"));
+}
+
+fn special_f64_values() -> Vec<Option<f64>> {
+    let pos: [u64; 6] = [
+        0,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0x7ff0_0000_0000_0001,
+        0x7ff8_0000_0000_0001,
+        0x7ff8_0000_0000_0002,
+    ];
+    let sign = 1_u64 << 63;
+    let mut vals: Vec<Option<f64>> = pos.iter().map(|&b| Some(f64::from_bits(b))).collect();
+    vals.extend(pos.iter().map(|&b| Some(f64::from_bits(sign | b))));
+    vals.push(None);
+    vals
+}
+
+fn special_f32_values() -> Vec<Option<f32>> {
+    let pos: [u32; 6] = [
+        0,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0x7f80_0001,
+        0x7fc0_0001,
+        0x7fc0_0002,
+    ];
+    let sign = 1_u32 << 31;
+    let mut vals: Vec<Option<f32>> = pos.iter().map(|&b| Some(f32::from_bits(b))).collect();
+    vals.extend(pos.iter().map(|&b| Some(f32::from_bits(sign | b))));
+    vals.push(None);
+    vals
+}
+
+fn make_special_float_grid() -> Batch {
+    use datafusion::arrow::array::Float32Array;
+
+    let f64s = special_f64_values();
+    let f32s = special_f32_values();
+    let n = f64s.len();
+    let mut l64 = Vec::with_capacity(n * n);
+    let mut r64 = Vec::with_capacity(n * n);
+    let mut l32 = Vec::with_capacity(n * n);
+    let mut r32 = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n {
+            l64.push(f64s[i]);
+            r64.push(f64s[j]);
+            l32.push(f32s[i]);
+            r32.push(f32s[j]);
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("l64", DataType::Float64, true),
+        Field::new("r64", DataType::Float64, true),
+        Field::new("l32", DataType::Float32, true),
+        Field::new("r32", DataType::Float32, true),
+    ]));
+    let rb = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Float64Array::from(l64)),
+            Arc::new(Float64Array::from(r64)),
+            Arc::new(Float32Array::from(l32)),
+            Arc::new(Float32Array::from(r32)),
+        ],
+    )
+    .unwrap();
+    Batch::table(vec![rb], BatchMetadata::default()).unwrap()
+}
+
+#[tokio::test]
+async fn signed_zero_and_nan_comparisons_match_datafusion() {
+    let batch = make_special_float_grid();
+    let exprs = vec![
+        "l64 = r64 AS eq64".into(),
+        "l64 != r64 AS ne64".into(),
+        "l64 < r64 AS lt64".into(),
+        "l64 <= r64 AS le64".into(),
+        "l64 > r64 AS gt64".into(),
+        "l64 >= r64 AS ge64".into(),
+        "l32 = r32 AS eq32".into(),
+        "l32 != r32 AS ne32".into(),
+        "l32 < r32 AS lt32".into(),
+        "l32 <= r32 AS le32".into(),
+        "l32 > r32 AS gt32".into(),
+        "l32 >= r32 AS ge32".into(),
+        "CAST(l32 AS DOUBLE) = r64 AS eq_mix".into(),
+        "CAST(l32 AS DOUBLE) < r64 AS lt_mix".into(),
+        "l64 IN (-0.0, 1.0) AS in64_nz".into(),
+        "l64 IN (0.0, NULL) AS in64_pz_null".into(),
+        "l32 IN (-0.0, 1.0) AS in32_nz".into(),
+        "l32 NOT IN (0.0, NULL) AS nin32_null".into(),
+    ];
+    let sql = format!("SELECT {} FROM input", exprs.join(", "));
+    let actual = run_expression(exprs, None, batch.clone(), 1).await;
+    let expected = run_datafusion_reference(&sql, batch).await;
+    assert_records_bit_equal_nan_canonical(&actual, &expected);
+}
+
+#[tokio::test]
+async fn guarded_sqrt_and_clip_preserve_negative_zero() {
+    let vals = vec![
+        Some(f64::NEG_INFINITY),
+        Some(-4.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(4.0),
+        Some(f64::INFINITY),
+        Some(f64::NAN),
+        Some(-f64::NAN),
+        None,
+    ];
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, true)]));
+    let rb = RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(vals))]).unwrap();
+    let batch = Batch::table(vec![rb], BatchMetadata::default()).unwrap();
+    let exprs = vec![
+        "sqrt(CASE WHEN x < 0.0 THEN CAST('NaN' AS DOUBLE) ELSE x END) AS root".into(),
+        "CASE WHEN x < 0.0 THEN 0.0 WHEN x > 10.0 THEN 10.0 ELSE x END AS clipped".into(),
+    ];
+    let sql = format!("SELECT {} FROM input", exprs.join(", "));
+    let actual = run_expression(exprs, None, batch.clone(), 1).await;
+    let expected = run_datafusion_reference(&sql, batch).await;
+    assert_records_bit_equal_nan_canonical(&actual, &expected);
+
+    let out = actual.table_payload().unwrap().batches()[0].clone();
+    let root = out
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let clipped = out
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(root.value(2).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(root.value(3).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(clipped.value(2).to_bits(), (-0.0_f64).to_bits());
+}
+
+#[tokio::test]
+async fn extended_bool_is_null_coalesce_and_filtered_sel_match_datafusion() {
+    let batch = extended_batch(96, true);
+    let exprs = vec![
+        "COALESCE(f32_col + CAST(1.0 AS FLOAT), CAST(0.0 AS FLOAT)) AS f32_coal".into(),
+        "COALESCE(i32_col + CAST(1 AS INT), CAST(0 AS INT)) AS i32_coal".into(),
+        "COALESCE(flag, FALSE) AS bool_coal".into(),
+        "COALESCE(symbol, 'UNK') AS str_coal".into(),
+        "CASE symbol WHEN 'S0' THEN 'A' WHEN 'S1' THEN 'M' ELSE 'O' END AS str_case".into(),
+        "CASE i32_col WHEN CAST(0 AS INT) THEN CAST(10 AS INT) ELSE i32_col * CAST(2 AS INT) END AS i32_case"
+            .into(),
+        "CASE WHEN flag THEN f32_col * CAST(2.0 AS FLOAT) ELSE CAST(-1.0 AS FLOAT) END AS f32_case"
+            .into(),
+        "CASE WHEN qty > 5 THEN TRUE WHEN qty < 2 THEN FALSE ELSE flag END AS bool_case".into(),
+        "(price + 1.0) IS NULL AS f64_is_null".into(),
+        "(f32_col + CAST(1.0 AS FLOAT)) IS NOT NULL AS f32_nn".into(),
+        "(qty + 1) IS NULL AS i64_is_null".into(),
+        "(i32_col + CAST(1 AS INT)) IS NOT NULL AS i32_nn".into(),
+        "(NOT flag) IS NULL AS bool_is_null".into(),
+        "COALESCE(symbol, NULL) IS NOT NULL AS str_nn".into(),
+        "qty NOT IN (1, 2, NULL) AS i64_nin".into(),
+        "i32_col IN (CAST(0 AS INT), CAST(2 AS INT), NULL) AS i32_in".into(),
+        "symbol NOT IN ('S0', NULL) AS str_nin".into(),
+    ];
+    let pred = "(qty > 2 OR flag = TRUE) AND NOT (symbol IS NULL)";
+    let sql = format!("SELECT {} FROM input WHERE {pred}", exprs.join(", "));
+    let actual = run_expression(exprs, Some(pred.into()), batch.clone(), 1).await;
+    let expected = run_datafusion_reference(&sql, batch).await;
+    assert_records_bit_equal_nan_canonical(&actual, &expected);
 }

@@ -652,7 +652,7 @@ fn match_guarded_sqrt_arg(arg: &Expr) -> Option<&Expr> {
     else {
         return None;
     };
-    let is_zero = parse_f64_literal(right).is_some_and(|v| v.to_bits() == 0.0_f64.to_bits());
+    let is_zero = parse_f64_literal(right).is_some_and(|v| (v.to_bits() << 1) == 0);
     (is_zero && is_nan_double_cast(&cw.result) && unwrap_nested(left) == unwrap_nested(else_expr))
         .then_some(else_expr.as_ref())
 }
@@ -735,6 +735,17 @@ fn bind_float32_compound(expr: &Expr, input: &Schema) -> Option<(Float32Expr, bo
     }
 }
 
+fn bind_cast_float32_col(idx: usize, field: &Field) -> Option<(Float32Expr, bool)> {
+    let expr = match field.data_type() {
+        DataType::Float32 => Float32Expr::Col(idx),
+        DataType::Int32 => Float32Expr::CastInt32(idx),
+        DataType::Int64 => Float32Expr::CastInt64(idx),
+        DataType::Float64 => Float32Expr::CastFloat64(Box::new(FloatExpr::Col(idx))),
+        _ => return None,
+    };
+    Some((expr, field.is_nullable()))
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     reason = "SQL CAST(DOUBLE AS FLOAT) narrows f64 to IEEE-754 f32"
@@ -751,16 +762,7 @@ fn bind_cast_float32(expr: &Expr, input: &Schema) -> Option<(Float32Expr, bool)>
     }
     if let Some(name) = column_ident(expr) {
         let (idx, field) = lookup_col(input, &name)?;
-        return match field.data_type() {
-            DataType::Float32 => Some((Float32Expr::Col(idx), field.is_nullable())),
-            DataType::Int32 => Some((Float32Expr::CastInt32(idx), field.is_nullable())),
-            DataType::Int64 => Some((Float32Expr::CastInt64(idx), field.is_nullable())),
-            DataType::Float64 => Some((
-                Float32Expr::CastFloat64(Box::new(FloatExpr::Col(idx))),
-                field.is_nullable(),
-            )),
-            _ => None,
-        };
+        return bind_cast_float32_col(idx, field);
     }
     let (f64_expr, n) = bind_float(expr, input)?;
     Some((Float32Expr::CastFloat64(Box::new(f64_expr)), n))
@@ -1117,25 +1119,8 @@ fn bind_bool(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
     bind_bool_compound(expr, input)
 }
 
-fn bind_bool_compound(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
+fn bind_bool_null_or_in(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
     match expr {
-        Expr::Cast {
-            expr, data_type, ..
-        } if is_bool_type(data_type) => {
-            if is_null_literal(expr) {
-                Some((BoolExpr::Lit(None), true))
-            } else {
-                bind_bool(expr, input)
-            }
-        }
-        Expr::UnaryOp {
-            op: UnaryOperator::Not,
-            expr,
-        } => {
-            let (inner, n) = bind_bool(expr, input)?;
-            Some((BoolExpr::Not(Box::new(inner)), n))
-        }
-        Expr::BinaryOp { left, op, right } => bind_bool_binary(left, op, right, input),
         Expr::IsNull(inner) => Some((
             BoolExpr::IsNull {
                 target: bind_null_target(inner, input)?,
@@ -1156,6 +1141,29 @@ fn bind_bool_compound(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
             negated,
         } => bind_in_list(expr, list, *negated, input),
         other => bind_bool_case_or_coalesce(other, input),
+    }
+}
+
+fn bind_bool_compound(expr: &Expr, input: &Schema) -> Option<(BoolExpr, bool)> {
+    match expr {
+        Expr::Cast {
+            expr, data_type, ..
+        } if is_bool_type(data_type) => {
+            if is_null_literal(expr) {
+                Some((BoolExpr::Lit(None), true))
+            } else {
+                bind_bool(expr, input)
+            }
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => {
+            let (inner, n) = bind_bool(expr, input)?;
+            Some((BoolExpr::Not(Box::new(inner)), n))
+        }
+        Expr::BinaryOp { left, op, right } => bind_bool_binary(left, op, right, input),
+        other => bind_bool_null_or_in(other, input),
     }
 }
 
@@ -1220,6 +1228,22 @@ fn bind_numeric_null_target(expr: &Expr, input: &Schema) -> Option<NullCheckTarg
     Some(NullCheckTarget::Float(Box::new(e)))
 }
 
+fn bind_bool_logic(
+    is_and: bool,
+    left: &Expr,
+    right: &Expr,
+    input: &Schema,
+) -> Option<(BoolExpr, bool)> {
+    let (l, ln) = bind_bool(left, input)?;
+    let (r, rn) = bind_bool(right, input)?;
+    let expr = if is_and {
+        BoolExpr::And(Box::new(l), Box::new(r))
+    } else {
+        BoolExpr::Or(Box::new(l), Box::new(r))
+    };
+    Some((expr, ln || rn))
+}
+
 fn bind_bool_binary(
     left: &Expr,
     op: &BinaryOperator,
@@ -1227,16 +1251,8 @@ fn bind_bool_binary(
     input: &Schema,
 ) -> Option<(BoolExpr, bool)> {
     match op {
-        BinaryOperator::And => {
-            let (l, ln) = bind_bool(left, input)?;
-            let (r, rn) = bind_bool(right, input)?;
-            Some((BoolExpr::And(Box::new(l), Box::new(r)), ln || rn))
-        }
-        BinaryOperator::Or => {
-            let (l, ln) = bind_bool(left, input)?;
-            let (r, rn) = bind_bool(right, input)?;
-            Some((BoolExpr::Or(Box::new(l), Box::new(r)), ln || rn))
-        }
+        BinaryOperator::And => bind_bool_logic(true, left, right, input),
+        BinaryOperator::Or => bind_bool_logic(false, left, right, input),
         other => bind_cmp(left, other, right, input),
     }
 }
@@ -1465,7 +1481,8 @@ fn bind_in_f32(
         if is_null_literal(item) {
             has_null = true;
         } else {
-            bits.push((parse_f64_cast_or_lit(item)? as f32).to_bits());
+            let raw = (parse_f64_cast_or_lit(item)? as f32).to_bits();
+            bits.push(if (raw << 1) == 0 { 0 } else { raw });
         }
     }
     Some((
@@ -1493,7 +1510,8 @@ fn bind_in_f64(
         if is_null_literal(item) {
             has_null = true;
         } else {
-            bits.push(parse_f64_cast_or_lit(item)?.to_bits());
+            let raw = parse_f64_cast_or_lit(item)?.to_bits();
+            bits.push(if (raw << 1) == 0 { 0 } else { raw });
         }
     }
     Some((

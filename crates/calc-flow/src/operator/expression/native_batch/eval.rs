@@ -250,7 +250,7 @@ fn apply_bin_f64_cast_int(op: BinArith, dst: &mut [f64], rhs: &[i64]) {
 
 fn apply_guarded_sqrt(vals: &mut [f64]) {
     for d in vals {
-        *d = if d.total_cmp(&0.0).is_lt() {
+        *d = if filter::cmp_f64_total(CmpOp::Lt, *d, 0.0) {
             f64::NAN
         } else {
             d.sqrt()
@@ -510,17 +510,12 @@ pub(super) fn eval_f64_vec(
     clippy::cast_precision_loss,
     reason = "SQL CAST(Int64 AS DOUBLE) uses IEEE-754 i64-to-f64 conversion"
 )]
-fn eval_f64_dynamic_slice(
+fn eval_f64_dynamic_cast_slice(
     expr: &FloatExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
-        FloatExpr::Case {
-            branches,
-            else_expr,
-        } => eval_f64_case_slice(branches, else_expr.as_deref(), batch, range),
-        FloatExpr::Coalesce(args) => eval_f64_coalesce_slice(args, batch, range),
         FloatExpr::CastIntExpr(inner) => {
             let (vals, nulls) = eval_i64_array_slice(inner, batch, range)?;
             Ok((vals.into_iter().map(|v| v as f64).collect(), nulls))
@@ -533,13 +528,28 @@ fn eval_f64_dynamic_slice(
             let (vals, nulls) = eval_f32_array_slice(inner, batch, range)?;
             Ok((vals.into_iter().map(f64::from).collect(), nulls))
         }
+        other => eval_f64_dynamic_unary_slice(other, batch, range),
+    }
+}
+
+fn eval_f64_dynamic_slice(
+    expr: &FloatExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    match expr {
+        FloatExpr::Case {
+            branches,
+            else_expr,
+        } => eval_f64_case_slice(branches, else_expr.as_deref(), batch, range),
+        FloatExpr::Coalesce(args) => eval_f64_coalesce_slice(args, batch, range),
         FloatExpr::Binary { op, left, right } => {
             let (mut lv, ln) = eval_f64_array_slice(left, batch, range)?;
             let (rv, rn) = eval_f64_array_slice(right, batch, range)?;
             apply_bin_f64_slice(*op, &mut lv, &rv);
             Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
         }
-        other => eval_f64_dynamic_unary_slice(other, batch, range),
+        other => eval_f64_dynamic_cast_slice(other, batch, range),
     }
 }
 
@@ -972,17 +982,12 @@ fn eval_unary_f64_sel_vec(
     clippy::cast_precision_loss,
     reason = "SQL CAST(Int64 AS DOUBLE) uses IEEE-754 i64-to-f64 conversion"
 )]
-fn eval_f64_dynamic_sel(
+fn eval_f64_dynamic_cast_sel(
     expr: &FloatExpr,
     batch: &RecordBatch,
     sel: &[usize],
 ) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
     match expr {
-        FloatExpr::Case {
-            branches,
-            else_expr,
-        } => eval_f64_case_sel(branches, else_expr.as_deref(), batch, sel),
-        FloatExpr::Coalesce(args) => eval_f64_coalesce_sel(args, batch, sel),
         FloatExpr::CastIntExpr(inner) => {
             let (vals, nulls) = eval_i64_array_sel(inner, batch, sel)?;
             Ok((vals.into_iter().map(|v| v as f64).collect(), nulls))
@@ -995,13 +1000,28 @@ fn eval_f64_dynamic_sel(
             let (vals, nulls) = eval_f32_array_sel(inner, batch, sel)?;
             Ok((vals.into_iter().map(f64::from).collect(), nulls))
         }
+        other => eval_f64_dynamic_unary_sel(other, batch, sel),
+    }
+}
+
+fn eval_f64_dynamic_sel(
+    expr: &FloatExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    match expr {
+        FloatExpr::Case {
+            branches,
+            else_expr,
+        } => eval_f64_case_sel(branches, else_expr.as_deref(), batch, sel),
+        FloatExpr::Coalesce(args) => eval_f64_coalesce_sel(args, batch, sel),
         FloatExpr::Binary { op, left, right } => {
             let (mut lv, ln) = eval_f64_array_sel(left, batch, sel)?;
             let (rv, rn) = eval_f64_array_sel(right, batch, sel)?;
             apply_bin_f64_slice(*op, &mut lv, &rv);
             Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
         }
-        other => eval_f64_dynamic_unary_sel(other, batch, sel),
+        other => eval_f64_dynamic_cast_sel(other, batch, sel),
     }
 }
 

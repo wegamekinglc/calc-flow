@@ -38,18 +38,12 @@ pub(super) fn column_index(
     Some(index)
 }
 
-pub(super) fn resolve_column(
-    expr: &Expr,
+fn resolve_typed_column(
+    inner: &Expr,
     scan_projection: Option<&[usize]>,
     input_schema: &Schema,
     out_type: &DataType,
 ) -> Option<ProjColumn> {
-    let inner = unwrap_alias(expr);
-    if let Expr::Column(column) = inner {
-        let index = column_index(column.name(), scan_projection, input_schema)?;
-        return (input_schema.field(index).data_type() == out_type)
-            .then_some(ProjColumn::Input(index));
-    }
     match out_type {
         DataType::Float64 => {
             if let Some((index, op)) = parse_affine(inner, scan_projection, input_schema)
@@ -70,6 +64,21 @@ pub(super) fn resolve_column(
         }
         _ => None,
     }
+}
+
+pub(super) fn resolve_column(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+    out_type: &DataType,
+) -> Option<ProjColumn> {
+    let inner = unwrap_alias(expr);
+    if let Expr::Column(column) = inner {
+        let index = column_index(column.name(), scan_projection, input_schema)?;
+        return (input_schema.field(index).data_type() == out_type)
+            .then_some(ProjColumn::Input(index));
+    }
+    resolve_typed_column(inner, scan_projection, input_schema, out_type)
 }
 
 fn is_null_scalar(expr: &Expr) -> bool {
@@ -192,6 +201,40 @@ fn parse_float_col(
     (input_schema.field(idx).data_type() == &DataType::Float64).then_some(FloatExpr::Col(idx))
 }
 
+fn parse_float_binary(
+    left: &Expr,
+    op: Operator,
+    right: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    let arith = map_bin_arith(op)?;
+    let lhs = parse_float_expr(left, scan_projection, input_schema)?;
+    let rhs = parse_float_expr(right, scan_projection, input_schema)?;
+    Some(FloatExpr::Binary {
+        op: arith,
+        left: Box::new(lhs),
+        right: Box::new(rhs),
+    })
+}
+
+fn parse_float_compound(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    match expr {
+        Expr::Negative(inner) => parse_float_expr(inner, scan_projection, input_schema)
+            .map(|e| FloatExpr::Neg(Box::new(e))),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            parse_float_binary(left, *op, right, scan_projection, input_schema)
+        }
+        Expr::ScalarFunction(func) => parse_float_udf(func, scan_projection, input_schema),
+        Expr::Case(case) => parse_float_case(case, scan_projection, input_schema),
+        other => extract_f64_literal(other).map(FloatExpr::Lit),
+    }
+}
+
 fn parse_float_expr(
     expr: &Expr,
     scan_projection: Option<&[usize]>,
@@ -205,21 +248,19 @@ fn parse_float_expr(
         Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Float64 => {
             parse_float_cast(expr, scan_projection, input_schema)
         }
-        Expr::Negative(inner) => parse_float_expr(inner, scan_projection, input_schema)
-            .map(|e| FloatExpr::Neg(Box::new(e))),
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            let arith = map_bin_arith(*op)?;
-            let lhs = parse_float_expr(left, scan_projection, input_schema)?;
-            let rhs = parse_float_expr(right, scan_projection, input_schema)?;
-            Some(FloatExpr::Binary {
-                op: arith,
-                left: Box::new(lhs),
-                right: Box::new(rhs),
-            })
-        }
-        Expr::ScalarFunction(func) => parse_float_udf(func, scan_projection, input_schema),
-        Expr::Case(case) => parse_float_case(case, scan_projection, input_schema),
-        other => extract_f64_literal(other).map(FloatExpr::Lit),
+        other => parse_float_compound(other, scan_projection, input_schema),
+    }
+}
+
+fn parse_float_cast_col(idx: usize, dt: &DataType) -> Option<FloatExpr> {
+    match dt {
+        DataType::Float64 => Some(FloatExpr::Col(idx)),
+        DataType::Float32 => Some(FloatExpr::CastFloat32(idx)),
+        DataType::Int64 => Some(FloatExpr::CastInt(idx)),
+        DataType::Int32 => Some(FloatExpr::CastInt32(idx)),
+        DataType::UInt64 => Some(FloatExpr::CastUInt64(idx)),
+        DataType::UInt32 => Some(FloatExpr::CastUInt32(idx)),
+        _ => None,
     }
 }
 
@@ -233,20 +274,29 @@ fn parse_float_cast(
     }
     if let Expr::Column(col) = unwrap_alias(expr) {
         let idx = column_index(col.name(), scan_projection, input_schema)?;
-        return match input_schema.field(idx).data_type() {
-            DataType::Float64 => Some(FloatExpr::Col(idx)),
-            DataType::Float32 => Some(FloatExpr::CastFloat32(idx)),
-            DataType::Int64 => Some(FloatExpr::CastInt(idx)),
-            DataType::Int32 => Some(FloatExpr::CastInt32(idx)),
-            DataType::UInt64 => Some(FloatExpr::CastUInt64(idx)),
-            DataType::UInt32 => Some(FloatExpr::CastUInt32(idx)),
-            _ => None,
-        };
+        return parse_float_cast_col(idx, input_schema.field(idx).data_type());
     }
     if let Some(f32_e) = parse_f32_expr(expr, scan_projection, input_schema) {
         return Some(FloatExpr::CastF32Expr(Box::new(f32_e)));
     }
     extract_f64_literal(expr).map(FloatExpr::Lit)
+}
+
+fn parse_float_unary_udf(
+    name: &str,
+    arg: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<FloatExpr> {
+    if name.eq_ignore_ascii_case("abs") {
+        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
+        return Some(FloatExpr::Abs(Box::new(inner)));
+    }
+    if name.eq_ignore_ascii_case("exp") {
+        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
+        return Some(FloatExpr::Exp(Box::new(inner)));
+    }
+    None
 }
 
 fn parse_float_udf(
@@ -266,15 +316,7 @@ fn parse_float_udf(
     let [arg] = func.args.as_slice() else {
         return None;
     };
-    if name.eq_ignore_ascii_case("abs") {
-        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
-        return Some(FloatExpr::Abs(Box::new(inner)));
-    }
-    if name.eq_ignore_ascii_case("exp") {
-        let inner = parse_float_expr(arg, scan_projection, input_schema)?;
-        return Some(FloatExpr::Exp(Box::new(inner)));
-    }
-    None
+    parse_float_unary_udf(name, arg, scan_projection, input_schema)
 }
 
 fn parse_case_cond(
@@ -319,6 +361,28 @@ fn parse_float_case(
 
 // ---------- Infallible Float32 ----------
 
+fn parse_f32_compound(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<Float32Expr> {
+    match expr {
+        Expr::Negative(inner) => parse_f32_expr(inner, scan_projection, input_schema)
+            .map(|e| Float32Expr::Neg(Box::new(e))),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let arith = map_bin_arith(*op)?;
+            let lhs = parse_f32_expr(left, scan_projection, input_schema)?;
+            let rhs = parse_f32_expr(right, scan_projection, input_schema)?;
+            Some(Float32Expr::Binary {
+                op: arith,
+                left: Box::new(lhs),
+                right: Box::new(rhs),
+            })
+        }
+        other => extract_f32_literal(other).map(Float32Expr::Lit),
+    }
+}
+
 fn parse_f32_expr(
     expr: &Expr,
     scan_projection: Option<&[usize]>,
@@ -336,19 +400,7 @@ fn parse_f32_expr(
         Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Float32 => {
             parse_f32_cast(expr, scan_projection, input_schema)
         }
-        Expr::Negative(inner) => parse_f32_expr(inner, scan_projection, input_schema)
-            .map(|e| Float32Expr::Neg(Box::new(e))),
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            let arith = map_bin_arith(*op)?;
-            let lhs = parse_f32_expr(left, scan_projection, input_schema)?;
-            let rhs = parse_f32_expr(right, scan_projection, input_schema)?;
-            Some(Float32Expr::Binary {
-                op: arith,
-                left: Box::new(lhs),
-                right: Box::new(rhs),
-            })
-        }
-        other => extract_f32_literal(other).map(Float32Expr::Lit),
+        other => parse_f32_compound(other, scan_projection, input_schema),
     }
 }
 
@@ -375,6 +427,20 @@ fn parse_f32_cast(
 
 // ---------- Infallible Int leaves (NO int arithmetic) & Utf8 ----------
 
+fn parse_infallible_i64_col(
+    name: &str,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<IntExpr> {
+    let idx = column_index(name, scan_projection, input_schema)?;
+    match input_schema.field(idx).data_type() {
+        DataType::Int64 => Some(IntExpr::Col(idx)),
+        DataType::Int32 => Some(IntExpr::CastInt32(idx)),
+        DataType::UInt32 => Some(IntExpr::CastUInt32(idx)),
+        _ => None,
+    }
+}
+
 fn parse_infallible_i64(
     expr: &Expr,
     scan_projection: Option<&[usize]>,
@@ -384,15 +450,7 @@ fn parse_infallible_i64(
         return Some(IntExpr::Null);
     }
     match unwrap_alias(expr) {
-        Expr::Column(col) => {
-            let idx = column_index(col.name(), scan_projection, input_schema)?;
-            match input_schema.field(idx).data_type() {
-                DataType::Int64 => Some(IntExpr::Col(idx)),
-                DataType::Int32 => Some(IntExpr::CastInt32(idx)),
-                DataType::UInt32 => Some(IntExpr::CastUInt32(idx)),
-                _ => None,
-            }
-        }
+        Expr::Column(col) => parse_infallible_i64_col(col.name(), scan_projection, input_schema),
         Expr::Cast(Cast { expr, field }) if field.data_type() == &DataType::Int64 => {
             parse_infallible_i64(expr, scan_projection, input_schema)
         }
@@ -452,6 +510,28 @@ pub(super) fn parse_filters(
     Ok(Some(combined))
 }
 
+fn parse_bool_compound(
+    expr: &Expr,
+    scan_projection: Option<&[usize]>,
+    input_schema: &Schema,
+) -> Option<BoolExpr> {
+    match expr {
+        Expr::IsNull(inner) => Some(BoolExpr::IsNull {
+            target: parse_null_target(inner, scan_projection, input_schema)?,
+            negated: false,
+        }),
+        Expr::IsNotNull(inner) => Some(BoolExpr::IsNull {
+            target: parse_null_target(inner, scan_projection, input_schema)?,
+            negated: true,
+        }),
+        Expr::InList(list) => parse_in_list(list, scan_projection, input_schema),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            parse_bool_binary(left, *op, right, scan_projection, input_schema)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn parse_bool_expr(
     expr: &Expr,
     scan_projection: Option<&[usize]>,
@@ -466,19 +546,7 @@ pub(super) fn parse_bool_expr(
         Expr::Literal(ScalarValue::Boolean(b), _) => Some(BoolExpr::Lit(*b)),
         Expr::Not(inner) => parse_bool_expr(inner, scan_projection, input_schema)
             .map(|b| BoolExpr::Not(Box::new(b))),
-        Expr::IsNull(inner) => Some(BoolExpr::IsNull {
-            target: parse_null_target(inner, scan_projection, input_schema)?,
-            negated: false,
-        }),
-        Expr::IsNotNull(inner) => Some(BoolExpr::IsNull {
-            target: parse_null_target(inner, scan_projection, input_schema)?,
-            negated: true,
-        }),
-        Expr::InList(list) => parse_in_list(list, scan_projection, input_schema),
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            parse_bool_binary(left, *op, right, scan_projection, input_schema)
-        }
-        _ => None,
+        other => parse_bool_compound(other, scan_projection, input_schema),
     }
 }
 

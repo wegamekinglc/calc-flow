@@ -143,37 +143,50 @@ fn apply_bin_f32_scalar(op: BinArith, dst: &mut [f32], lit: f32) {
     }
 }
 
+fn eval_f32_binary_slice(
+    op: BinArith,
+    left: &Float32Expr,
+    right: &Float32Expr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
+    let (mut lv, ln) = eval_f32_array_slice(left, batch, range)?;
+    if let Float32Expr::Lit(lit) = right {
+        apply_bin_f32_scalar(op, &mut lv, *lit);
+        return Ok((lv, ln));
+    }
+    let (rv, rn) = eval_f32_array_slice(right, batch, range)?;
+    apply_bin_f32(op, &mut lv, &rv);
+    Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
+}
+
 fn eval_f32_compound_slice(
     expr: &Float32Expr,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
     match expr {
-        Float32Expr::Neg(inner) => {
+        Float32Expr::Neg(inner) | Float32Expr::Abs(inner) => {
             let (mut vals, nulls) = eval_f32_array_slice(inner, batch, range)?;
-            for v in &mut vals {
-                *v = -*v;
-            }
-            Ok((vals, nulls))
-        }
-        Float32Expr::Abs(inner) => {
-            let (mut vals, nulls) = eval_f32_array_slice(inner, batch, range)?;
-            for v in &mut vals {
-                *v = v.abs();
-            }
+            apply_unary_f32(matches!(expr, Float32Expr::Abs(_)), &mut vals);
             Ok((vals, nulls))
         }
         Float32Expr::Binary { op, left, right } => {
-            let (mut lv, ln) = eval_f32_array_slice(left, batch, range)?;
-            if let Float32Expr::Lit(lit) = right.as_ref() {
-                apply_bin_f32_scalar(*op, &mut lv, *lit);
-                return Ok((lv, ln));
-            }
-            let (rv, rn) = eval_f32_array_slice(right, batch, range)?;
-            apply_bin_f32(*op, &mut lv, &rv);
-            Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
+            eval_f32_binary_slice(*op, left, right, batch, range)
         }
         _ => Err(EvalFallback),
+    }
+}
+
+fn apply_unary_f32(is_abs: bool, vals: &mut [f32]) {
+    if is_abs {
+        for v in vals {
+            *v = v.abs();
+        }
+    } else {
+        for v in vals {
+            *v = -*v;
+        }
     }
 }
 
@@ -294,38 +307,39 @@ fn try_fused_f32_affine_sel(
     Some((vals, gather_col_nulls(batch, *idx, sel)))
 }
 
+fn eval_f32_binary_sel(
+    op: BinArith,
+    left: &Float32Expr,
+    right: &Float32Expr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
+    if let Some(hit) = try_fused_f32_affine_sel(op, left, right, batch, sel) {
+        return Ok(hit);
+    }
+    let (mut lv, ln) = eval_f32_array_sel(left, batch, sel)?;
+    if let Float32Expr::Lit(lit) = right {
+        apply_bin_f32_scalar(op, &mut lv, *lit);
+        return Ok((lv, ln));
+    }
+    let (rv, rn) = eval_f32_array_sel(right, batch, sel)?;
+    apply_bin_f32(op, &mut lv, &rv);
+    Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
+}
+
 fn eval_f32_compound_sel(
     expr: &Float32Expr,
     batch: &RecordBatch,
     sel: &[usize],
 ) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
     match expr {
-        Float32Expr::Neg(inner) => {
+        Float32Expr::Neg(inner) | Float32Expr::Abs(inner) => {
             let (mut vals, nulls) = eval_f32_array_sel(inner, batch, sel)?;
-            for v in &mut vals {
-                *v = -*v;
-            }
-            Ok((vals, nulls))
-        }
-        Float32Expr::Abs(inner) => {
-            let (mut vals, nulls) = eval_f32_array_sel(inner, batch, sel)?;
-            for v in &mut vals {
-                *v = v.abs();
-            }
+            apply_unary_f32(matches!(expr, Float32Expr::Abs(_)), &mut vals);
             Ok((vals, nulls))
         }
         Float32Expr::Binary { op, left, right } => {
-            if let Some(hit) = try_fused_f32_affine_sel(*op, left, right, batch, sel) {
-                return Ok(hit);
-            }
-            let (mut lv, ln) = eval_f32_array_sel(left, batch, sel)?;
-            if let Float32Expr::Lit(lit) = right.as_ref() {
-                apply_bin_f32_scalar(*op, &mut lv, *lit);
-                return Ok((lv, ln));
-            }
-            let (rv, rn) = eval_f32_array_sel(right, batch, sel)?;
-            apply_bin_f32(*op, &mut lv, &rv);
-            Ok((lv, union_nulls(ln.as_ref(), rn.as_ref())))
+            eval_f32_binary_sel(*op, left, right, batch, sel)
         }
         _ => Err(EvalFallback),
     }

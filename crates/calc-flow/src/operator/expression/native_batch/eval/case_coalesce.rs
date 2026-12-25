@@ -268,9 +268,9 @@ fn try_fused_f64_clip(
 
 #[inline]
 fn clip_f64_total(v: f64, lo: f64, hi: f64) -> f64 {
-    if v.total_cmp(&lo).is_lt() {
+    if super::filter::cmp_f64_total(CmpOp::Lt, v, lo) {
         lo
-    } else if v.total_cmp(&hi).is_gt() {
+    } else if super::filter::cmp_f64_total(CmpOp::Gt, v, hi) {
         hi
     } else {
         v
