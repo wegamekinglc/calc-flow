@@ -390,23 +390,14 @@ def _maybe_cache_collect_template(
     selected: Runtime,
     key: tuple[object, ...],
     generation: int,
-    input_names: dict[str, tuple[str, ...]],
-    resolved_outputs: dict[str, str],
-    plan: BatchExecutionPlan | object,
-) -> BatchExecutionPlan | object:
-    if (
-        not isinstance(plan, BatchExecutionPlan)
-        or generation != selected._symbolic_cache_generation
-    ):
-        return plan
-    forked = plan._fork_stateless()
+    template: _CompiledCollectTemplate,
+) -> BatchExecutionPlan:
+    if generation != selected._symbolic_cache_generation:
+        return template.plan
+    forked = template.plan._fork_stateless()
     if forked is None:
-        return plan
-    _store_collect_template(
-        selected,
-        key,
-        _CompiledCollectTemplate(input_names, resolved_outputs, plan),
-    )
+        return template.plan
+    _store_collect_template(selected, key, template)
     return forked
 
 
@@ -441,14 +432,12 @@ def _compile_collect_locked(
     _check_consumed_inputs(batches, input_names)
     plan: object = selected.compile_batch_project(lowered.project_json)
     resolved_outputs = {name: output_names[name] for name, _ in program.outputs}
-    if use_cache:
+    if use_cache and isinstance(plan, BatchExecutionPlan):
         plan = _maybe_cache_collect_template(
             selected,
             _collect_template_key(program, datafusion),
             generation,
-            input_names,
-            resolved_outputs,
-            plan,
+            _CompiledCollectTemplate(input_names, resolved_outputs, plan),
         )
     return cast(BatchExecutionPlan, plan), input_names, resolved_outputs
 
