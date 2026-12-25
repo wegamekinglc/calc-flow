@@ -2294,16 +2294,35 @@ fn adaptive_chunk_rows(
 
 fn prepare_periodic_batches(
     table: &TableBatch,
-    key_col: usize,
+    plan: &RollingKernelPlan,
     workers: usize,
     ops: &[PeriodicOpPlan],
-) -> Option<(Vec<RecordBatch>, usize)> {
+) -> Option<(Vec<RecordBatch>, usize, Vec<bool>)> {
     let first = table.batches().iter().find(|b| b.num_rows() != 0)?;
-    let width = detect_period(first, key_col)?;
+    let width = detect_period(first, plan.partition_columns[0])?;
     let total_rows: usize = table.batches().iter().map(RecordBatch::num_rows).sum();
     let chunk_rows = adaptive_chunk_rows(total_rows, width, workers, ops);
+    let validate =
+        |batches: &[RecordBatch]| validated_periodic_plan(batches, plan, ops, width, workers);
+
+    // When a lone Decay fits one chunk, only the certified kernel needs a split.
+    // Validate before slicing so exact decay avoids per-lane thread and tail setup.
+    if let [single] = ops
+        && matches!(
+            single.op,
+            BatchOp::ExtraChunk(extra_chunk::ExtraChunkOp::Decay { .. })
+        )
+        && first.num_rows() == total_rows
+        && total_rows > chunk_rows
+        && total_rows <= (CHUNK_ROWS / width) * width
+    {
+        let flags = validate(std::slice::from_ref(first))?;
+        let rows = if flags[0] { total_rows } else { chunk_rows };
+        return Some((slice_batches(table, rows), width, flags));
+    }
     let batches = slice_batches(table, chunk_rows);
-    (!batches.is_empty()).then_some((batches, width))
+    let flags = validate(&batches)?;
+    Some((batches, width, flags))
 }
 
 fn validated_periodic_plan(
@@ -2595,12 +2614,8 @@ pub(in crate::operator::rolling) fn build_periodic_batch_output(
         return Ok(None);
     };
     let workers = runtime_workers();
-    let Some((batches, width)) =
-        prepare_periodic_batches(table, plan.partition_columns[0], workers, &ops)
+    let Some((batches, width, exact_flags)) = prepare_periodic_batches(table, plan, workers, &ops)
     else {
-        return Ok(None);
-    };
-    let Some(exact_flags) = validated_periodic_plan(&batches, plan, &ops, width, workers) else {
         return Ok(None);
     };
     let ctx = ExecCtx {
