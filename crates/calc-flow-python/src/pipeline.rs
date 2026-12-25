@@ -313,6 +313,28 @@ impl PyExecutionPlan {
         PyTuple::new(py, plan.external_outputs().keys().cloned())
     }
 
+    fn _fork_stateless(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let state = self.state.read();
+        let state = state
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err(CLEARED_PLAN_MESSAGE))?;
+        let Some(forked) = state.inner.fork_stateless() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            state: RwLock::new(Some(PlanState {
+                inner: Arc::new(forked),
+                tokio: Arc::clone(&state.tokio),
+                owners: state
+                    .owners
+                    .iter()
+                    .map(|owner| owner.clone_ref(py))
+                    .collect(),
+                roots: state.roots.clone(),
+            })),
+        }))
+    }
+
     #[pyo3(signature = (inputs, *, options = None))]
     fn execute(
         &self,

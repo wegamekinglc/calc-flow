@@ -526,7 +526,7 @@ fn query_stages(
         let field = format!("graph.nodes[{index}].operator");
         let (alias, query) = stage_query(&node.operator, &field)?;
         let compiled = graph
-            .nodes
+            .nodes()
             .iter()
             .find(|item| item.node_id == current)
             .ok_or_else(|| invalid(&field, "compiled node is missing"))?;

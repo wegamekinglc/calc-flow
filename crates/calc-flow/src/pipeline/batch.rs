@@ -133,6 +133,33 @@ impl CompiledBatchOperator {
         }
     }
 
+    fn is_lock_free_stateless(&self) -> bool {
+        matches!(self, Self::Expression(_) | Self::Sql(_))
+    }
+
+    async fn process_shared(
+        &self,
+        inputs: &BTreeMap<String, Batch>,
+        run: &RunContext,
+        datafusion: Option<&DataFusionRuntime>,
+    ) -> Result<BTreeMap<String, Batch>> {
+        match self {
+            Self::Expression(operator) => {
+                let datafusion = required_datafusion(datafusion, operator.name())?;
+                operator
+                    .process_validated_table(inputs, run, datafusion)
+                    .await
+            }
+            Self::Sql(operator) => {
+                let datafusion = required_datafusion(datafusion, operator.name())?;
+                operator.process_table(inputs, run, datafusion).await
+            }
+            _ => Err(CalcFlowError::Internal {
+                message: "lock-free batch operator slot held a stateful operator".into(),
+            }),
+        }
+    }
+
     async fn process(
         &mut self,
         inputs: &BTreeMap<String, Batch>,
@@ -210,28 +237,162 @@ fn required_datafusion<'a>(
     })
 }
 
+#[derive(Clone)]
+enum BatchOperatorSlot {
+    Shared(Arc<CompiledBatchOperator>),
+    Locked(Arc<tokio::sync::Mutex<CompiledBatchOperator>>),
+}
+
+impl BatchOperatorSlot {
+    fn from_compiled(operator: Arc<tokio::sync::Mutex<CompiledBatchOperator>>) -> Self {
+        match Arc::try_unwrap(operator) {
+            Ok(mutex) => {
+                let op = mutex.into_inner();
+                if op.is_lock_free_stateless() {
+                    Self::Shared(Arc::new(op))
+                } else {
+                    Self::Locked(Arc::new(tokio::sync::Mutex::new(op)))
+                }
+            }
+            Err(shared) => Self::Locked(shared),
+        }
+    }
+
+    async fn uses_shared_datafusion_session(&self) -> bool {
+        match self {
+            Self::Shared(op) => op.uses_shared_datafusion_session(),
+            Self::Locked(mu) => mu.lock().await.uses_shared_datafusion_session(),
+        }
+    }
+
+    async fn process(
+        &self,
+        inputs: &BTreeMap<String, Batch>,
+        run: &RunContext,
+        datafusion: Option<&DataFusionRuntime>,
+    ) -> Result<BTreeMap<String, Batch>> {
+        match self {
+            Self::Shared(op) => op.process_shared(inputs, run, datafusion).await,
+            Self::Locked(mu) => mu.lock().await.process(inputs, run, datafusion).await,
+        }
+    }
+
+    async fn snapshot(&self) -> Result<Value> {
+        match self {
+            Self::Shared(op) => op.snapshot(),
+            Self::Locked(mu) => mu.lock().await.snapshot(),
+        }
+    }
+
+    async fn restore(&self, state: &Value) -> Result<()> {
+        match self {
+            Self::Shared(_) if state.is_null() => Ok(()),
+            Self::Shared(_) => Err(CalcFlowError::Format {
+                message: "stateless operator state must be null".into(),
+            }),
+            Self::Locked(mu) => mu.lock().await.restore(state),
+        }
+    }
+
+    async fn reset(&self) -> Result<()> {
+        match self {
+            Self::Shared(_) => Ok(()),
+            Self::Locked(mu) => mu.lock().await.reset(),
+        }
+    }
+}
+
+pub(crate) struct BatchNode {
+    pub(crate) node_id: String,
+    operator: BatchOperatorSlot,
+    pub(crate) input_ports: Vec<Port>,
+    pub(crate) output_ports: Vec<Port>,
+    pub(crate) inbound: BTreeMap<String, PortEndpoint>,
+}
+
+impl From<CompiledNode<CompiledBatchOperator>> for BatchNode {
+    fn from(node: CompiledNode<CompiledBatchOperator>) -> Self {
+        Self {
+            node_id: node.node_id,
+            operator: BatchOperatorSlot::from_compiled(node.operator),
+            input_ports: node.input_ports,
+            output_ports: node.output_ports,
+            inbound: node.inbound,
+        }
+    }
+}
+
+struct BatchPlanCore {
+    name: String,
+    nodes: Vec<BatchNode>,
+    execution_waves: Vec<Vec<usize>>,
+    external_inputs: BTreeMap<String, PortEndpoint>,
+    external_names: BTreeMap<PortEndpoint, String>,
+    external_outputs: BTreeMap<String, PortEndpoint>,
+    initial_remaining_consumers: BTreeMap<PortEndpoint, usize>,
+    fingerprint: String,
+    table: Option<TablePlanResources>,
+    /// Graph, configuration and selected UDF snapshot are fixed for this owner.
+    /// Templates match query, alias and exact schema and never contain input rows.
+    query_templates: Arc<QueryTemplates>,
+    native_statics: crate::array::NativeStaticPlan,
+    /// Built-in batch operators hold no run state; only external ones can.
+    has_operator_state: bool,
+    row_parallel_sql: bool,
+    row_local_projection: bool,
+    ordered_sql_scope: OrderedSqlScope,
+    /// Experimental benchmark-only input partition count; one in production.
+    input_partitions: usize,
+}
+
+fn collect_static_declarations(
+    external_inputs: &BTreeMap<String, PortEndpoint>,
+    specs: Vec<crate::StaticInputSpec>,
+) -> Result<BTreeMap<String, crate::StaticInputSpec>> {
+    let mut declarations = BTreeMap::new();
+    for spec in specs {
+        let name = spec.name().to_owned();
+        if !external_inputs.contains_key(&name) || declarations.insert(name.clone(), spec).is_some()
+        {
+            return Err(CalcFlowError::Compile {
+                message: format!("invalid or duplicate static input binding {name:?}"),
+            });
+        }
+    }
+    Ok(declarations)
+}
+
 impl BatchExecutionPlan {
     pub(crate) fn with_static_input_specs(
         mut self,
         specs: Vec<crate::StaticInputSpec>,
     ) -> Result<Self> {
-        let mut declarations = BTreeMap::new();
-        for spec in specs {
-            let name = spec.name().to_owned();
-            if !self.external_inputs.contains_key(&name)
-                || declarations.insert(name.clone(), spec).is_some()
-            {
-                return Err(CalcFlowError::Compile {
-                    message: format!("invalid or duplicate static input binding {name:?}"),
-                });
-            }
-        }
-        self.native_statics
-            .configure(&self.external_inputs, &declarations)?;
+        let core = Arc::get_mut(&mut self.core).ok_or_else(|| CalcFlowError::Internal {
+            message: "cannot attach static input specs to a forked batch plan".into(),
+        })?;
+        let declarations = collect_static_declarations(&core.external_inputs, specs)?;
+        core.native_statics
+            .configure(&core.external_inputs, &declarations)?;
         if !declarations.is_empty() {
-            self.fingerprint = static_fingerprint(&self.fingerprint, &declarations)?;
+            core.fingerprint = static_fingerprint(&core.fingerprint, &declarations)?;
         }
         Ok(self)
+    }
+
+    /// Forks a stateless batch execution plan in O(1) by sharing its immutable
+    /// compiled graph and query templates across independent runs.
+    ///
+    /// Returns `None` when the plan contains stateful external batch operators
+    /// so callers compile an isolated instance instead.
+    pub fn fork_stateless(&self) -> Option<Self> {
+        if self.core.has_operator_state {
+            return None;
+        }
+        Some(Self {
+            core: Arc::clone(&self.core),
+            run_lock: tokio::sync::Mutex::new(()),
+            operation_state: StdMutex::new(OperationState::default()),
+        })
     }
 }
 fn static_fingerprint(
@@ -251,31 +412,14 @@ impl std::fmt::Debug for BatchExecutionPlan {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("BatchExecutionPlan")
-            .field("name", &self.name)
-            .field("fingerprint", &self.fingerprint)
+            .field("name", &self.core.name)
+            .field("fingerprint", &self.core.fingerprint)
             .finish_non_exhaustive()
     }
 }
 
 pub struct BatchExecutionPlan {
-    pub(crate) name: String,
-    pub(crate) nodes: Vec<CompiledNode<CompiledBatchOperator>>,
-    execution_waves: Vec<Vec<usize>>,
-    pub(crate) external_inputs: BTreeMap<String, PortEndpoint>,
-    pub(crate) external_outputs: BTreeMap<String, PortEndpoint>,
-    pub(crate) fingerprint: String,
-    table: Option<TablePlanResources>,
-    /// Graph, configuration and selected UDF snapshot are fixed for this owner.
-    /// Templates match query, alias and exact schema and never contain input rows.
-    query_templates: Arc<QueryTemplates>,
-    native_statics: crate::array::NativeStaticPlan,
-    /// Built-in batch operators hold no run state; only external ones can.
-    has_operator_state: bool,
-    row_parallel_sql: bool,
-    row_local_projection: bool,
-    ordered_sql_scope: OrderedSqlScope,
-    /// Experimental benchmark-only input partition count; one in production.
-    input_partitions: usize,
+    core: Arc<BatchPlanCore>,
     pub(crate) run_lock: tokio::sync::Mutex<()>,
     operation_state: StdMutex<OperationState>,
 }
@@ -332,7 +476,7 @@ fn ordered_sql_scope(nodes: &BTreeMap<String, NodeDefinition>) -> OrderedSqlScop
 type WaveTaskOutcome = (usize, BTreeMap<String, Batch>, BTreeMap<String, Batch>, u64);
 type WaveTaskHandle = tokio::task::JoinHandle<Result<WaveTaskOutcome>>;
 
-fn compute_execution_waves(nodes: &[CompiledNode<CompiledBatchOperator>]) -> Vec<Vec<usize>> {
+fn compute_execution_waves(nodes: &[BatchNode]) -> Vec<Vec<usize>> {
     let mut node_wave = BTreeMap::<&str, usize>::new();
     let mut waves = Vec::<Vec<usize>>::new();
     for (idx, node) in nodes.iter().enumerate() {
@@ -351,6 +495,22 @@ fn compute_execution_waves(nodes: &[CompiledNode<CompiledBatchOperator>]) -> Vec
     waves
 }
 
+fn compute_remaining_consumers(
+    nodes: &[BatchNode],
+    external_outputs: &BTreeMap<String, PortEndpoint>,
+) -> BTreeMap<PortEndpoint, usize> {
+    let mut remaining_consumers = BTreeMap::<PortEndpoint, usize>::new();
+    for node in nodes {
+        for source in node.inbound.values() {
+            *remaining_consumers.entry(source.clone()).or_default() += 1;
+        }
+    }
+    for endpoint in external_outputs.values() {
+        *remaining_consumers.entry(endpoint.clone()).or_default() += 1;
+    }
+    remaining_consumers
+}
+
 struct WaveRunEnv<'a> {
     external_values: &'a BTreeMap<PortEndpoint, Batch>,
     external_names: &'a BTreeMap<PortEndpoint, String>,
@@ -365,24 +525,15 @@ struct WaveExecutionState {
 }
 
 impl WaveExecutionState {
-    fn new(plan: &BatchExecutionPlan) -> Self {
-        let mut remaining_consumers = BTreeMap::<PortEndpoint, usize>::new();
-        for node in &plan.nodes {
-            for source in node.inbound.values() {
-                *remaining_consumers.entry(source.clone()).or_default() += 1;
-            }
-        }
-        for endpoint in plan.external_outputs.values() {
-            *remaining_consumers.entry(endpoint.clone()).or_default() += 1;
-        }
+    fn new(core: &BatchPlanCore) -> Self {
         Self {
             produced_values: BTreeMap::new(),
             timings: BTreeMap::new(),
-            remaining_consumers,
+            remaining_consumers: core.initial_remaining_consumers.clone(),
         }
     }
 
-    fn release_inputs(&mut self, node: &CompiledNode<CompiledBatchOperator>) {
+    fn release_inputs(&mut self, node: &BatchNode) {
         for source in node.inbound.values() {
             let exhausted = self.remaining_consumers.get_mut(source).is_some_and(|c| {
                 *c -= 1;
@@ -395,7 +546,7 @@ impl WaveExecutionState {
         }
     }
 
-    fn drop_unused_outputs(&mut self, node: &CompiledNode<CompiledBatchOperator>) {
+    fn drop_unused_outputs(&mut self, node: &BatchNode) {
         for port in &node.output_ports {
             let endpoint = PortEndpoint {
                 node_id: node.node_id.clone(),
@@ -409,7 +560,7 @@ impl WaveExecutionState {
 
     fn commit_node(
         &mut self,
-        node: &CompiledNode<CompiledBatchOperator>,
+        node: &BatchNode,
         operator_inputs: &BTreeMap<String, Batch>,
         operator_outputs: &BTreeMap<String, Batch>,
         duration_ns: u64,
@@ -504,26 +655,40 @@ impl PipelineBuilder {
         for node in self.nodes.values() {
             native_statics.push(&node.node_id, node.operator.metadata());
         }
-        let nodes = build_nodes(self, graph.order, |definition| {
+        let nodes: Vec<BatchNode> = build_nodes(self, graph.order, |definition| {
             CompiledBatchOperator::try_convert(definition)
                 .expect("batch-only nodes were validated before conversion")
-        });
+        })
+        .into_iter()
+        .map(BatchNode::from)
+        .collect();
         let execution_waves = compute_execution_waves(&nodes);
+        let external_names = graph
+            .external_inputs
+            .iter()
+            .map(|(name, endpoint)| (endpoint.clone(), name.clone()))
+            .collect();
+        let initial_remaining_consumers =
+            compute_remaining_consumers(&nodes, &graph.external_outputs);
         Ok(BatchExecutionPlan {
-            name,
-            nodes,
-            execution_waves,
-            external_inputs: graph.external_inputs,
-            external_outputs: graph.external_outputs,
-            fingerprint: graph.fingerprint,
-            table: graph.table,
-            query_templates: Arc::default(),
-            native_statics,
-            has_operator_state,
-            row_parallel_sql,
-            row_local_projection,
-            ordered_sql_scope,
-            input_partitions: 1,
+            core: Arc::new(BatchPlanCore {
+                name,
+                nodes,
+                execution_waves,
+                external_inputs: graph.external_inputs,
+                external_names,
+                external_outputs: graph.external_outputs,
+                initial_remaining_consumers,
+                fingerprint: graph.fingerprint,
+                table: graph.table,
+                query_templates: Arc::default(),
+                native_statics,
+                has_operator_state,
+                row_parallel_sql,
+                row_local_projection,
+                ordered_sql_scope,
+                input_partitions: 1,
+            }),
             run_lock: tokio::sync::Mutex::new(()),
             operation_state: StdMutex::new(OperationState::default()),
         })
@@ -532,11 +697,15 @@ impl PipelineBuilder {
 
 impl BatchExecutionPlan {
     pub fn name(&self) -> &str {
-        &self.name
+        &self.core.name
+    }
+
+    pub(crate) fn nodes(&self) -> &[BatchNode] {
+        &self.core.nodes
     }
 
     pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
+        &self.core.fingerprint
     }
 
     /// Sets the experimental input-table partition count for this plan.
@@ -559,34 +728,35 @@ impl BatchExecutionPlan {
                 message: "must be positive".into(),
             });
         }
-        self.input_partitions = partitions;
+        let core = Arc::get_mut(&mut self.core).ok_or_else(|| CalcFlowError::Internal {
+            message: "cannot set input_partitions on a forked batch plan".into(),
+        })?;
+        core.input_partitions = partitions;
         Ok(self)
     }
 
-    pub const fn datafusion_config(&self) -> Option<DataFusionConfig> {
-        match &self.table {
-            Some(table) => Some(table.config),
-            None => None,
-        }
+    pub fn datafusion_config(&self) -> Option<DataFusionConfig> {
+        self.core.table.as_ref().map(|table| table.config)
     }
 
-    pub const fn requires_datafusion(&self) -> bool {
-        self.table.is_some()
+    pub fn requires_datafusion(&self) -> bool {
+        self.core.table.is_some()
     }
 
     pub fn topological_order(&self) -> Vec<&str> {
-        self.nodes
+        self.core
+            .nodes
             .iter()
             .map(|node| node.node_id.as_str())
             .collect()
     }
 
-    pub const fn external_inputs(&self) -> &BTreeMap<String, PortEndpoint> {
-        &self.external_inputs
+    pub fn external_inputs(&self) -> &BTreeMap<String, PortEndpoint> {
+        &self.core.external_inputs
     }
 
-    pub const fn external_outputs(&self) -> &BTreeMap<String, PortEndpoint> {
-        &self.external_outputs
+    pub fn external_outputs(&self) -> &BTreeMap<String, PortEndpoint> {
+        &self.core.external_outputs
     }
 
     /// Returns the only external input name accepted by a runner.
@@ -596,13 +766,14 @@ impl BatchExecutionPlan {
     /// Returns [`CalcFlowError::InvalidArgument`] unless the compiled graph
     /// exposes exactly one external input.
     pub fn single_external_input(&self) -> Result<&str> {
-        if self.external_inputs.len() != 1 {
+        if self.core.external_inputs.len() != 1 {
             return Err(CalcFlowError::InvalidArgument {
                 field: "plan.external_inputs".into(),
                 message: "runners require exactly one external input".into(),
             });
         }
-        self.external_inputs
+        self.core
+            .external_inputs
             .keys()
             .next()
             .map(String::as_str)
@@ -622,12 +793,22 @@ impl BatchExecutionPlan {
         inputs: BTreeMap<String, Batch>,
         options: ExecutionOptions,
     ) -> Result<RunResult> {
+        if !self.core.has_operator_state {
+            // Built-in batch operators hold no run state; skip run_lock so
+            // concurrent calls run lock-free across independent invocations.
+            self.validate_external_inputs(&inputs)?;
+            return self.execute_unlocked(inputs, options).await;
+        }
+        self.execute_stateful(inputs, options).await
+    }
+
+    async fn execute_stateful(
+        &self,
+        inputs: BTreeMap<String, Batch>,
+        options: ExecutionOptions,
+    ) -> Result<RunResult> {
         let transaction = self.public_transaction().await?;
         transaction.validate_inputs(&inputs)?;
-        if !self.has_operator_state {
-            // Every built-in batch operator's state is null, so rollback is a no-op.
-            return transaction.execute_validated(inputs, options).await;
-        }
         let before = transaction.snapshot().await?;
         let operation = transaction.begin_rollback(before)?;
         let result = transaction.execute_validated(inputs, options).await;
@@ -710,8 +891,8 @@ impl BatchExecutionPlan {
 
     async fn reset_unlocked(&self) -> Result<()> {
         let mut failures = Vec::new();
-        for node in &self.nodes {
-            if let Err(error) = node.operator.lock().await.reset() {
+        for node in &self.core.nodes {
+            if let Err(error) = node.operator.reset().await {
                 failures.push(format!("{}: {error}", node.node_id));
             }
         }
@@ -724,7 +905,7 @@ impl BatchExecutionPlan {
         runtime: &mut DataFusionRuntime,
         inputs: &BTreeMap<String, Batch>,
     ) {
-        if !self.row_parallel_sql
+        if !self.core.row_parallel_sql
             && config.parallelism_mode != crate::DataFusionParallelismMode::AutoPlan
         {
             return;
@@ -735,7 +916,29 @@ impl BatchExecutionPlan {
             .fold(0usize, |total, batch| {
                 total.saturating_add(batch.num_rows())
             });
-        runtime.prepare_batch_sql_parallelism(input_rows, self.row_local_projection);
+        runtime.prepare_batch_sql_parallelism(input_rows, self.core.row_local_projection);
+    }
+
+    fn build_run_datafusion(
+        &self,
+        inputs: &BTreeMap<String, Batch>,
+    ) -> Result<Option<Arc<DataFusionRuntime>>> {
+        let Some(table) = &self.core.table else {
+            return Ok(None);
+        };
+        let mut runtime = DataFusionRuntime::with_batch_templates(
+            table.config,
+            Arc::clone(&self.core.query_templates),
+            self.core.ordered_sql_scope == OrderedSqlScope::Isolated,
+        )?;
+        if !table.selected_udfs.is_empty() {
+            runtime.register_udfs(&table.udfs, &table.selected_udfs)?;
+        }
+        if self.core.input_partitions != 1 {
+            runtime.set_input_partitions(self.core.input_partitions)?;
+        }
+        self.prepare_parallelism(table.config, &mut runtime, inputs);
+        Ok(Some(Arc::new(runtime)))
     }
 
     async fn execute_unlocked(
@@ -746,24 +949,11 @@ impl BatchExecutionPlan {
         let context = RunContext::new(options.settings, options.deadline, options.cancellation)?;
         let inputs = Arc::new(inputs);
         let context = self
+            .core
             .native_statics
             .prepare_batch(Arc::clone(&inputs), context)
             .await?;
-        let runtime = self
-            .table
-            .as_ref()
-            .map(|table| {
-                let mut runtime = DataFusionRuntime::with_batch_templates(
-                    table.config,
-                    Arc::clone(&self.query_templates),
-                    self.ordered_sql_scope == OrderedSqlScope::Isolated,
-                )?;
-                runtime.register_udfs(&table.udfs, &table.selected_udfs)?;
-                runtime.set_input_partitions(self.input_partitions)?;
-                self.prepare_parallelism(table.config, &mut runtime, &inputs);
-                Ok::<Arc<DataFusionRuntime>, CalcFlowError>(Arc::new(runtime))
-            })
-            .transpose()?;
+        let runtime = self.build_run_datafusion(&inputs)?;
         let execution = self
             .execute_nodes(&inputs, &context, runtime.as_ref())
             .await;
@@ -777,8 +967,8 @@ impl BatchExecutionPlan {
         let run_result_start = Instant::now();
         let metadata = RunMetadata {
             run_id: context.run_id().into(),
-            pipeline_name: self.name.clone(),
-            pipeline_fingerprint: self.fingerprint.clone(),
+            pipeline_name: self.core.name.clone(),
+            pipeline_fingerprint: self.core.fingerprint.clone(),
         };
         let run_result_ns = nanos(run_result_start.elapsed());
         if let Some(metric) = datafusion_metrics.last_mut() {
@@ -796,7 +986,7 @@ impl BatchExecutionPlan {
     fn validate_external_inputs(&self, inputs: &BTreeMap<String, Batch>) -> Result<()> {
         let unknown = inputs
             .keys()
-            .filter(|name| !self.external_inputs.contains_key(*name))
+            .filter(|name| !self.core.external_inputs.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
         if !unknown.is_empty() {
@@ -805,7 +995,7 @@ impl BatchExecutionPlan {
                 message: format!("unknown graph inputs: {unknown:?}"),
             });
         }
-        for (name, endpoint) in &self.external_inputs {
+        for (name, endpoint) in &self.core.external_inputs {
             let node = self.node(&endpoint.node_id)?;
             let port = node
                 .input_ports
@@ -840,12 +1030,8 @@ impl BatchExecutionPlan {
         context: &RunContext,
         runtime: Option<&Arc<DataFusionRuntime>>,
     ) -> Result<(BTreeMap<String, Batch>, BTreeMap<String, NodeTiming>)> {
-        let external_names = self
-            .external_inputs
-            .iter()
-            .map(|(name, endpoint)| (endpoint.clone(), name.clone()))
-            .collect::<BTreeMap<_, _>>();
         let external_values = self
+            .core
             .external_inputs
             .iter()
             .filter_map(|(name, endpoint)| {
@@ -855,10 +1041,10 @@ impl BatchExecutionPlan {
                     .map(|batch| (endpoint.clone(), batch))
             })
             .collect::<BTreeMap<_, _>>();
-        let mut state = WaveExecutionState::new(self);
+        let mut state = WaveExecutionState::new(&self.core);
         let env = WaveRunEnv {
             external_values: &external_values,
-            external_names: &external_names,
+            external_names: &self.core.external_names,
             context,
             runtime,
         };
@@ -866,11 +1052,12 @@ impl BatchExecutionPlan {
             .map_or(1, |handle| handle.metrics().num_workers());
 
         context.check_cancelled()?;
-        for wave in &self.execution_waves {
+        for wave in &self.core.execution_waves {
             self.execute_wave(wave, workers, &env, &mut state).await?;
         }
 
         let outputs = self
+            .core
             .external_outputs
             .iter()
             .filter_map(|(name, endpoint)| {
@@ -891,7 +1078,7 @@ impl BatchExecutionPlan {
         env: &WaveRunEnv<'_>,
         state: &mut WaveExecutionState,
     ) -> Result<()> {
-        if wave.len() < 2 || self.has_operator_state || workers < 2 {
+        if wave.len() < 2 || self.core.has_operator_state || workers < 2 {
             return self.execute_serial_indices(wave, env, state).await;
         }
         self.execute_parallel_wave(wave, env, state).await
@@ -903,9 +1090,8 @@ impl BatchExecutionPlan {
         env: &WaveRunEnv<'_>,
         state: &mut WaveExecutionState,
     ) -> Result<()> {
-        let node = &self.nodes[idx];
+        let node = &self.core.nodes[idx];
         let node_context = env.context.for_node(&node.node_id)?;
-        let mut operator = node.operator.lock().await;
         let operator_inputs = gather_node_inputs(
             node,
             &state.produced_values,
@@ -914,7 +1100,8 @@ impl BatchExecutionPlan {
         )?;
         node_context.check_cancelled()?;
         let started = Instant::now();
-        let process_result = operator
+        let process_result = node
+            .operator
             .process(
                 &operator_inputs,
                 &node_context,
@@ -932,11 +1119,10 @@ impl BatchExecutionPlan {
         let mut deferred = Vec::new();
         let mut seen_df_session = false;
         for &idx in wave {
-            let uses_df = self.nodes[idx]
+            let uses_df = self.core.nodes[idx]
                 .operator
-                .lock()
-                .await
-                .uses_shared_datafusion_session();
+                .uses_shared_datafusion_session()
+                .await;
             if uses_df && seen_df_session {
                 deferred.push(idx);
             } else {
@@ -966,7 +1152,7 @@ impl BatchExecutionPlan {
     ) -> Result<()> {
         for (idx, operator_inputs, operator_outputs, duration_ns) in outcomes {
             state.commit_node(
-                &self.nodes[idx],
+                &self.core.nodes[idx],
                 &operator_inputs,
                 &operator_outputs,
                 duration_ns,
@@ -991,7 +1177,7 @@ impl BatchExecutionPlan {
         if let Some(rt) = env.runtime {
             let order: Vec<&str> = parallel
                 .iter()
-                .map(|&idx| self.nodes[idx].node_id.as_str())
+                .map(|&idx| self.core.nodes[idx].node_id.as_str())
                 .collect();
             rt.reorder_metrics_since(metrics_start, &order);
         }
@@ -1007,7 +1193,7 @@ impl BatchExecutionPlan {
     ) -> Result<Vec<WaveTaskHandle>> {
         let mut handles = Vec::with_capacity(indices.len());
         for &idx in indices {
-            let node = &self.nodes[idx];
+            let node = &self.core.nodes[idx];
             let node_context = env.context.for_node(&node.node_id)?;
             let operator_inputs = gather_node_inputs(
                 node,
@@ -1016,13 +1202,12 @@ impl BatchExecutionPlan {
                 env.external_names,
             )?;
             node_context.check_cancelled()?;
-            let operator = Arc::clone(&node.operator);
+            let operator = node.operator.clone();
             let runtime = env.runtime.cloned();
             let handle = tokio::task::spawn(async move {
-                let mut guard = operator.lock().await;
                 node_context.check_cancelled()?;
                 let started = Instant::now();
-                let process_result = guard
+                let process_result = operator
                     .process(&operator_inputs, &node_context, runtime.as_deref())
                     .await;
                 let duration_ns = nanos(started.elapsed());
@@ -1037,8 +1222,8 @@ impl BatchExecutionPlan {
 
     async fn snapshot_unlocked(&self) -> Result<BTreeMap<String, Value>> {
         let mut state = BTreeMap::new();
-        for node in &self.nodes {
-            state.insert(node.node_id.clone(), node.operator.lock().await.snapshot()?);
+        for node in &self.core.nodes {
+            state.insert(node.node_id.clone(), node.operator.snapshot().await?);
         }
         Ok(state)
     }
@@ -1046,8 +1231,8 @@ impl BatchExecutionPlan {
     async fn restore_unlocked(&self, state: &BTreeMap<String, Value>) -> Result<()> {
         self.validate_state_map(state)?;
         let mut failures = Vec::new();
-        for node in &self.nodes {
-            if let Err(error) = node.operator.lock().await.restore(&state[&node.node_id]) {
+        for node in &self.core.nodes {
+            if let Err(error) = node.operator.restore(&state[&node.node_id]).await {
                 failures.push(format!("{}: {error}", node.node_id));
             }
         }
@@ -1056,6 +1241,7 @@ impl BatchExecutionPlan {
 
     fn validate_state_map(&self, state: &BTreeMap<String, Value>) -> Result<()> {
         let expected = self
+            .core
             .nodes
             .iter()
             .map(|node| node.node_id.as_str())
@@ -1073,8 +1259,9 @@ impl BatchExecutionPlan {
         Ok(())
     }
 
-    fn node(&self, node_id: &str) -> Result<&CompiledNode<CompiledBatchOperator>> {
-        self.nodes
+    fn node(&self, node_id: &str) -> Result<&BatchNode> {
+        self.core
+            .nodes
             .iter()
             .find(|node| node.node_id == node_id)
             .ok_or_else(|| CalcFlowError::Internal {
@@ -1135,7 +1322,7 @@ impl PlanTransaction<'_> {
             .ok_or_else(|| CalcFlowError::Internal {
                 message: format!(
                     "execution plan {:?} exhausted operation generations",
-                    self.plan.name
+                    self.plan.core.name
                 ),
             })?;
         state.generation = token;
@@ -1166,7 +1353,7 @@ impl PlanTransaction<'_> {
             .ok_or_else(|| CalcFlowError::Internal {
                 message: format!(
                     "execution plan {:?} exhausted operation generations",
-                    self.plan.name
+                    self.plan.core.name
                 ),
             })?;
         state.generation = token;
@@ -1254,21 +1441,21 @@ impl PlanTransaction<'_> {
         CalcFlowError::Internal {
             message: format!(
                 "operation {} no longer owns execution plan {:?}'s recovery marker",
-                token.0, self.plan.name
+                token.0, self.plan.core.name
             ),
         }
     }
 
     fn recovery_error(&self, message: &str) -> CalcFlowError {
         CalcFlowError::RecoveryRequired {
-            pipeline_name: self.plan.name.clone(),
+            pipeline_name: self.plan.core.name.clone(),
             message: message.into(),
         }
     }
 }
 
 fn gather_node_inputs(
-    node: &CompiledNode<CompiledBatchOperator>,
+    node: &BatchNode,
     produced_values: &BTreeMap<PortEndpoint, Batch>,
     external_values: &BTreeMap<PortEndpoint, Batch>,
     external_names: &BTreeMap<PortEndpoint, String>,
@@ -1312,7 +1499,7 @@ fn gather_node_inputs(
 }
 
 fn missing_node_input(
-    node: &CompiledNode<CompiledBatchOperator>,
+    node: &BatchNode,
     port: &Port,
     source: Option<&PortEndpoint>,
     external_names: &BTreeMap<PortEndpoint, String>,
@@ -1342,7 +1529,7 @@ fn missing_node_input(
 }
 
 fn validate_and_store_outputs(
-    node: &CompiledNode<CompiledBatchOperator>,
+    node: &BatchNode,
     outputs: &BTreeMap<String, Batch>,
     values: &mut BTreeMap<PortEndpoint, Batch>,
 ) -> Result<()> {
@@ -1618,8 +1805,8 @@ mod lifecycle_tests {
             false,
         );
 
-        assert!(!stateless.has_operator_state);
-        assert!(stateful.has_operator_state);
+        assert!(!stateless.core.has_operator_state);
+        assert!(stateful.core.has_operator_state);
     }
 
     #[tokio::test]
@@ -1805,6 +1992,28 @@ mod lifecycle_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(restores.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn fork_stateless_returns_none_for_stateful_external_operator() {
+        let external = LifecycleGate {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            calls: Arc::new(AtomicUsize::new(0)),
+            restores: Arc::new(AtomicUsize::new(0)),
+            fail_snapshot: false,
+            fail_restore: false,
+            state: 0,
+            inputs: vec![Port::new("input", BatchKind::Table, true, None).unwrap()],
+            outputs: vec![Port::new("output", BatchKind::Table, true, None).unwrap()],
+        };
+        let plan = PipelineBuilder::new("stateful-fork")
+            .unwrap()
+            .add_node("ext", Box::new(external) as Box<dyn BatchOperator>)
+            .unwrap()
+            .compile_batch(&UdfRegistry::new().snapshot())
+            .unwrap();
+        assert!(plan.fork_stateless().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1853,8 +2062,8 @@ mod data_tests {
             .unwrap()
             .compile_batch(&UdfRegistry::new().snapshot())
             .unwrap();
-        let node = &plan.nodes[0];
-        let input_endpoint = plan.external_inputs["input"].clone();
+        let node = &plan.core.nodes[0];
+        let input_endpoint = plan.core.external_inputs["input"].clone();
         let record_batch = RecordBatch::try_from_iter(vec![(
             "value",
             Arc::new(Int64Array::from(vec![1, 2, 3])) as Arc<dyn Array>,
@@ -2057,7 +2266,7 @@ mod join_tests {
             ],
         )
         .unwrap();
-        let input_key = plan.external_inputs.keys().next().unwrap().clone();
+        let input_key = plan.core.external_inputs.keys().next().unwrap().clone();
         let result = plan
             .execute(
                 BTreeMap::from([(
@@ -2195,8 +2404,8 @@ mod join_tests {
     async fn parallel_wave_fanout_matches_serial_and_preserves_metric_order() {
         use crate::ExecutionOptions;
         let (plan, batch) = build_fanout_wave_plan();
-        assert_eq!(plan.execution_waves.len(), 2);
-        assert_eq!(plan.execution_waves[1].len(), 3);
+        assert_eq!(plan.core.execution_waves.len(), 2);
+        assert_eq!(plan.core.execution_waves[1].len(), 3);
         let in_key = plan.single_external_input().unwrap().to_owned();
         let inputs = BTreeMap::from([(in_key, batch)]);
 
@@ -2261,5 +2470,49 @@ mod join_tests {
             .await
             .unwrap();
         assert_eq!(ok.outputs.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fork_stateless_shares_core_and_executes_concurrently_lock_free() {
+        use crate::ExecutionOptions;
+        let (plan, batch) = build_fanout_wave_plan();
+        let in_key = plan.single_external_input().unwrap().to_owned();
+        let inputs = BTreeMap::from([(in_key, batch)]);
+        let expected = plan
+            .execute(inputs.clone(), ExecutionOptions::default())
+            .await
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let forked = plan.fork_stateless().expect("stateless plan must fork");
+            assert_eq!(forked.name(), plan.name());
+            assert_eq!(forked.fingerprint(), plan.fingerprint());
+            let run_inputs = inputs.clone();
+            handles.push(tokio::spawn(async move {
+                forked
+                    .execute(run_inputs, ExecutionOptions::default())
+                    .await
+                    .unwrap()
+            }));
+        }
+        for handle in handles {
+            let res = handle.await.unwrap();
+            for (name, expected_batch) in &expected.outputs {
+                assert_eq!(
+                    res.outputs[name].table_payload().unwrap().batches(),
+                    expected_batch.table_payload().unwrap().batches()
+                );
+            }
+        }
+        let snap = plan.snapshot().await.unwrap();
+        assert!(snap.values().all(serde_json::Value::is_null));
+        plan.restore(&snap).await.unwrap();
+        plan.reset().await.unwrap();
+        let mut invalid = snap;
+        if let Some(first) = invalid.values_mut().next() {
+            *first = serde_json::json!(1);
+        }
+        assert!(plan.restore(&invalid).await.is_err());
     }
 }

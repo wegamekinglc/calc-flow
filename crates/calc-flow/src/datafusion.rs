@@ -50,7 +50,7 @@ pub(crate) mod datafusion_join;
 #[path = "datafusion_expression_prepare_observer.rs"]
 pub(crate) mod expression_prepare_observer;
 #[path = "datafusion_native.rs"]
-mod native;
+pub(crate) mod native;
 #[cfg(test)]
 #[path = "datafusion_owned.rs"]
 pub(crate) mod owned;
@@ -229,14 +229,15 @@ pub struct DataFusionRuntime {
     // An unordered SQL result can have consumers that observe its physical
     // row order. Only optimize a standalone finite graph with no downstream.
     single_batch_node: bool,
-    compact_pool: Arc<crate::state_memory_pool::OwnedStatePool>,
+    memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    compact_pool: OnceLock<Arc<crate::state_memory_pool::OwnedStatePool>>,
     config: DataFusionConfig,
     /// Experimental input-table partition count (benchmark-only).
     ///
     /// Production callers keep the default of one partition; the cached
     /// batch-input experiment sets this before the lazy session initializes.
     input_partitions: usize,
-    runtime_env: Arc<RuntimeEnv>,
+    runtime_env: OnceLock<Arc<RuntimeEnv>>,
     context: OnceLock<SessionContext>,
     selected_udfs: Vec<(UdfReference, Arc<ScalarUDF>)>,
     #[cfg(not(test))]
@@ -343,21 +344,14 @@ impl DataFusionRuntime {
         started: Instant,
     ) -> Result<Self> {
         config.validate()?;
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_memory_pool(pool)
-            .build_arc()
-            .map_err(|error| datafusion_error(None, error))?;
         let runtime_acquire_ns = nanos(started.elapsed());
         Ok(Self {
             config,
             input_partitions: 1,
             single_batch_node: false,
-            compact_pool: Arc::new(crate::state_memory_pool::OwnedStatePool::new(
-                runtime_env.memory_pool.clone(),
-                "SQL compact state budget",
-                "SQL compact state exceeds the requested byte budget",
-            )),
-            runtime_env,
+            memory_pool: pool,
+            compact_pool: OnceLock::new(),
+            runtime_env: OnceLock::new(),
             context: OnceLock::new(),
             selected_udfs: Vec::new(),
             #[cfg(not(test))]
@@ -375,6 +369,25 @@ impl DataFusionRuntime {
             templates: Arc::default(),
             runtime_acquire_ns,
             closed: AtomicBool::new(false),
+        })
+    }
+
+    fn runtime_env(&self) -> &Arc<RuntimeEnv> {
+        self.runtime_env.get_or_init(|| {
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&self.memory_pool))
+                .build_arc()
+                .expect("default RuntimeEnv with memory pool must construct")
+        })
+    }
+
+    fn compact_pool(&self) -> &Arc<crate::state_memory_pool::OwnedStatePool> {
+        self.compact_pool.get_or_init(|| {
+            Arc::new(crate::state_memory_pool::OwnedStatePool::new(
+                Arc::clone(&self.memory_pool),
+                "SQL compact state budget",
+                "SQL compact state exceeds the requested byte budget",
+            ))
         })
     }
 
@@ -556,7 +569,7 @@ impl DataFusionRuntime {
         datafusion::execution::memory_pool::MemoryConsumer::new(format!(
             "sql-incremental:{node_id}"
         ))
-        .register(&self.runtime_env.memory_pool)
+        .register(&self.memory_pool)
     }
 
     pub(crate) fn compact_state_reservation(
@@ -564,32 +577,32 @@ impl DataFusionRuntime {
         node: &str,
     ) -> datafusion::execution::memory_pool::MemoryReservation {
         let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            self.compact_pool.clone();
+            self.compact_pool().clone();
         datafusion::execution::memory_pool::MemoryConsumer::new(format!("sql-compact:{node}"))
             .register(&pool)
     }
 
     pub(crate) fn set_compact_state_limit(&self, bytes: Option<u64>, node: &str) -> Result<()> {
-        self.compact_pool
+        self.compact_pool()
             .set_limit(bytes)
             .map_err(|error| datafusion_error(Some(node), error))
     }
 
     #[cfg(test)]
     pub(crate) fn compact_state_bytes(&self) -> usize {
-        datafusion::execution::memory_pool::MemoryPool::reserved(self.compact_pool.as_ref())
+        datafusion::execution::memory_pool::MemoryPool::reserved(self.compact_pool().as_ref())
     }
 
     #[cfg(test)]
     pub(crate) fn take_compact_state_peak(&self) -> usize {
-        self.compact_pool.take_peak()
+        self.compact_pool().take_peak()
     }
 
     #[cfg(test)]
     pub(crate) fn incremental_memory_pool(
         &self,
     ) -> Arc<dyn datafusion::execution::memory_pool::MemoryPool> {
-        self.runtime_env.memory_pool.clone()
+        Arc::clone(&self.memory_pool)
     }
 
     pub(crate) fn incremental_output(
@@ -667,7 +680,7 @@ impl DataFusionRuntime {
         self.ensure_open()?;
         let mut runtime = Self::new_with_pool(
             crate::pipeline::order::serial_config(self.config),
-            self.runtime_env.memory_pool.clone(),
+            Arc::clone(&self.memory_pool),
             Instant::now(),
         )?;
         if self.config.parallelism_mode == DataFusionParallelismMode::Fixed {
@@ -699,14 +712,14 @@ impl DataFusionRuntime {
 
     pub(crate) fn replacement_state_pool(&self) -> Arc<crate::state_memory_pool::OwnedStatePool> {
         Arc::new(crate::state_memory_pool::OwnedStatePool::new(
-            self.runtime_env.memory_pool.clone(),
+            Arc::clone(&self.memory_pool),
             "sql_replacement_state_budget.max_bytes",
             "SQL replacement state exceeds max_bytes",
         ))
     }
     pub(crate) fn snapshot_state_pool(&self) -> Arc<crate::state_memory_pool::OwnedStatePool> {
         Arc::new(crate::state_memory_pool::OwnedStatePool::new(
-            self.runtime_env.memory_pool.clone(),
+            Arc::clone(&self.memory_pool),
             "snapshot-sql-owned",
             "snapshot_sql owned state exceeds max_bytes",
         ))
@@ -786,6 +799,97 @@ impl DataFusionRuntime {
             .map(|decision| decision.effective_partitions)
     }
 
+    fn resolve_decision(
+        &self,
+        input_rows: usize,
+        active_entities: Option<usize>,
+        active_entities_source: &'static str,
+    ) -> &DataFusionParallelismDecision {
+        let decision = self.parallelism_decision.get_or_init(|| {
+            let available_parallelism =
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            let mut decision = parallelism_decision(
+                &self.config,
+                input_rows,
+                active_entities,
+                available_parallelism,
+            );
+            decision.active_entities_source = active_entities_source;
+            decision
+        });
+        self.effective_target_partitions
+            .store(decision.effective_partitions, Ordering::Release);
+        decision
+    }
+
+    fn lightweight_task_ctx(&self, target_partitions: usize) -> Arc<TaskContext> {
+        let session = SessionConfig::new()
+            .with_batch_size(self.config.batch_size)
+            .with_target_partitions(target_partitions);
+        Arc::new(TaskContext::new(
+            None,
+            String::new(),
+            session,
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            Arc::clone(self.runtime_env()),
+        ))
+    }
+
+    fn try_bind_template_sessionless<'a>(
+        &self,
+        query: &ValidatedQuery,
+        tables: &BTreeMap<String, Batch>,
+        node_id: Option<&str>,
+        target_partitions: usize,
+    ) -> Result<Option<PlannedQuery<'a>>> {
+        if self.input_partitions != 1 || self.context.get().is_some() {
+            return Ok(None);
+        }
+        let Some(template) = self.templates.find(query.text(), tables, target_partitions) else {
+            return Ok(None);
+        };
+        let task_ctx = self.lightweight_task_ctx(target_partitions);
+        bind_template_with_ctx(task_ctx, &template, tables, node_id).map(Some)
+    }
+
+    async fn plan_or_bind_query<'a>(
+        &'a self,
+        query: &ValidatedQuery,
+        tables: &BTreeMap<String, Batch>,
+        node_id: Option<&str>,
+        snapshot: bool,
+        decision_inputs: (usize, Option<usize>, &'static str),
+    ) -> Result<(PlannedQuery<'a>, u64)> {
+        let (input_rows, active_entities, active_entities_source) = decision_inputs;
+        if !snapshot {
+            let decision =
+                self.resolve_decision(input_rows, active_entities, active_entities_source);
+            if let Some(planned) = self.try_bind_template_sessionless(
+                query,
+                tables,
+                node_id,
+                decision.effective_partitions,
+            )? {
+                return Ok((planned, 0));
+            }
+        }
+        let context_preexisting = self.context.get().is_some();
+        let session_state_create_start = Instant::now();
+        let context = self.context_for_rows(input_rows, active_entities, active_entities_source);
+        let session_state_create_ns =
+            u64::from(!context_preexisting) * nanos(session_state_create_start.elapsed());
+        let planned = if snapshot {
+            self.prepare_snapshot(context, query, tables, node_id)
+                .await?
+        } else {
+            self.prepare_query(context, query, tables, node_id).await?
+        };
+        Ok((planned, session_state_create_ns))
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "the ordered phase boundaries are kept together so benchmark attribution cannot drift"
@@ -805,21 +909,20 @@ impl DataFusionRuntime {
             total.saturating_add(batch.num_rows())
         });
         let (active_entities, active_entities_source) = active_entities(tables, input_rows);
-        let context_preexisting = self.context.get().is_some();
-        let session_state_create_start = Instant::now();
-        let context = self.context_for_rows(input_rows, active_entities, active_entities_source);
-        let session_state_create_ns =
-            u64::from(!context_preexisting) * nanos(session_state_create_start.elapsed());
         let snapshot_budget = match execution {
             QueryExecution::Snapshot(budget) => Some(budget),
             _ => None,
         };
-        let planned = if snapshot_budget.is_some() {
-            self.prepare_snapshot(context, query, tables, node_id)
-                .await?
-        } else {
-            self.prepare_query(context, query, tables, node_id).await?
-        };
+        let context_preexisting = self.context.get().is_some();
+        let (planned, session_state_create_ns) = self
+            .plan_or_bind_query(
+                query,
+                tables,
+                node_id,
+                snapshot_budget.is_some(),
+                (input_rows, active_entities, active_entities_source),
+            )
+            .await?;
         // Planning just captured the immutable template, including its empty
         // scan. Release the original plan and its registrations before awaiting
         // any worker. Unsupported shapes execute the plan we already built.
@@ -1289,26 +1392,14 @@ impl DataFusionRuntime {
         active_entities_source: &'static str,
     ) -> &SessionContext {
         self.context.get_or_init(|| {
-            let decision = self.parallelism_decision.get_or_init(|| {
-                let available_parallelism =
-                    std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-                let mut decision = parallelism_decision(
-                    &self.config,
-                    input_rows,
-                    active_entities,
-                    available_parallelism,
-                );
-                decision.active_entities_source = active_entities_source;
-                decision
-            });
+            let decision =
+                self.resolve_decision(input_rows, active_entities, active_entities_source);
             let target_partitions = decision.effective_partitions;
-            self.effective_target_partitions
-                .store(target_partitions, Ordering::Release);
             let session = SessionConfig::new()
                 .with_batch_size(self.config.batch_size)
                 .with_target_partitions(target_partitions);
             let state = SessionStateBuilder::new()
-                .with_runtime_env(Arc::clone(&self.runtime_env))
+                .with_runtime_env(Arc::clone(self.runtime_env()))
                 .with_config(session)
                 .with_default_features()
                 .with_optimizer_rule(Arc::new(UInt64ModuloPredicate))
@@ -1953,12 +2044,21 @@ fn bind_template<'a>(
     tables: &BTreeMap<String, Batch>,
     node_id: Option<&str>,
 ) -> Result<PlannedQuery<'a>> {
+    bind_template_with_ctx(context.task_ctx(), template, tables, node_id)
+}
+
+fn bind_template_with_ctx<'a>(
+    task_ctx: Arc<TaskContext>,
+    template: &QueryTemplate,
+    tables: &BTreeMap<String, Batch>,
+    node_id: Option<&str>,
+) -> Result<PlannedQuery<'a>> {
     let physical_planning_start = Instant::now();
     let physical_plan = template
         .bind(tables)
         .map_err(|error| datafusion_error(node_id, error))?;
     Ok(PlannedQuery {
-        task_ctx: context.task_ctx(),
+        task_ctx,
         physical_plan,
         logical_plan: template.logical_plan.clone(),
         logical_plan_string_ns: 0,

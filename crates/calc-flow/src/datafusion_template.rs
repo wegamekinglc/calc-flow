@@ -83,8 +83,7 @@ impl QueryTemplate {
             .clone()
     }
 
-    /// Returns a fresh plan tree whose scans read each alias's current rows.
-    pub(crate) fn bind(
+    fn rebind_scans(
         &self,
         tables: &BTreeMap<String, Batch>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -109,6 +108,20 @@ impl QueryTemplate {
                 rebind_scan(node, table.batches(), scan.1)
             })?
             .data;
+        Ok(bound)
+    }
+
+    /// Returns a fresh plan tree whose scans read each alias's current rows.
+    pub(crate) fn bind(
+        &self,
+        tables: &BTreeMap<String, Batch>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if let Some(bound) =
+            crate::datafusion::native::rebind_projection(self.plan.as_ref(), tables)
+        {
+            return Ok(bound);
+        }
+        let bound = self.rebind_scans(tables)?;
         if let Some(sort) = &self.stream_topk {
             // The cutoff, metrics and execution state belong to this input only.
             return Ok(Arc::new(
@@ -282,6 +295,25 @@ fn stream_topk<'a>(
     Some((sort.input(), StreamTopK::from_sort(sort)?))
 }
 
+fn native_projection_template(
+    candidate: &TemplateCandidate<'_>,
+    source: &Arc<dyn ExecutionPlan>,
+    inputs: Vec<(String, SchemaRef)>,
+) -> Option<QueryTemplate> {
+    let stripped = crate::datafusion::native::strip_projection_rows(source.as_ref())?;
+    Some(QueryTemplate {
+        query: candidate.query.to_owned(),
+        inputs,
+        partitions: candidate.partitions,
+        scans: Vec::new(),
+        plan: stripped,
+        stream_topk: None,
+        logical_plan: candidate.logical_plan.to_owned(),
+        physical_plan_text: candidate.physical_plan_text.to_owned(),
+        compiled: OnceLock::new(),
+    })
+}
+
 fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
     let inputs = candidate
         .tables
@@ -295,8 +327,15 @@ fn template_for(candidate: &TemplateCandidate<'_>) -> Option<QueryTemplate> {
         Some((input, sort)) => (input, Some(sort)),
         None => (candidate.physical, None),
     };
-    let eligible = only_immutable_functions(candidate.logical) && reusable_tree(source.as_ref());
-    if !eligible {
+    if !only_immutable_functions(candidate.logical) {
+        return None;
+    }
+    if stream_topk.is_none()
+        && let Some(template) = native_projection_template(candidate, source, inputs.clone())
+    {
+        return Some(template);
+    }
+    if !reusable_tree(source.as_ref()) {
         return None;
     }
     let scans = scan_bindings(source, candidate.tables)?;

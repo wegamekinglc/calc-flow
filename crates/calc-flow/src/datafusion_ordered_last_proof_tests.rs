@@ -314,7 +314,7 @@ async fn admission(runtime: &DataFusionRuntime, sql: &str, input: &Batch) -> Adm
     if !runtime
         .grouped_float_model_supported("ordered-proof")
         .unwrap()
-        || std::any::Any::type_id(runtime.runtime_env.memory_pool.as_ref())
+        || std::any::Any::type_id(runtime.memory_pool.as_ref())
             != std::any::TypeId::of::<UnboundedMemoryPool>()
         || !state
             .config_options()

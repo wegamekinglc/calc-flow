@@ -37,13 +37,33 @@ impl ArrowCapsuleExport {
     }
 }
 
+struct PyArrowTypes {
+    arrow: Py<PyModule>,
+    table: Py<PyAny>,
+    record_batch: Py<PyAny>,
+    reader: Py<PyAny>,
+}
+
+fn pyarrow_types(py: Python<'_>) -> PyResult<&'static PyArrowTypes> {
+    static TYPES: PyOnceLock<PyArrowTypes> = PyOnceLock::new();
+    TYPES.get_or_try_init(py, || {
+        let arrow = py.import(intern!(py, "pyarrow"))?;
+        Ok(PyArrowTypes {
+            table: arrow.getattr(intern!(py, "Table"))?.unbind(),
+            record_batch: arrow.getattr(intern!(py, "RecordBatch"))?.unbind(),
+            reader: arrow.getattr(intern!(py, "RecordBatchReader"))?.unbind(),
+            arrow: arrow.unbind(),
+        })
+    })
+}
+
 pub(crate) fn supports_capsules(py: Python<'_>) -> PyResult<bool> {
     static SUPPORTS_CAPSULES: PyOnceLock<bool> = PyOnceLock::new();
     SUPPORTS_CAPSULES
         .get_or_try_init(py, || {
-            let arrow = py.import(intern!(py, "pyarrow"))?;
-            arrow
-                .getattr(intern!(py, "Table"))?
+            pyarrow_types(py)?
+                .table
+                .bind(py)
                 .hasattr(intern!(py, "__arrow_c_stream__"))
         })
         .copied()
@@ -74,42 +94,37 @@ pub(crate) fn import_table(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatc
     }
 }
 
-fn is_pyarrow_table_input(value: &Bound<'_, PyAny>, arrow: &Bound<'_, PyModule>) -> PyResult<bool> {
-    for name in ["Table", "RecordBatch", "RecordBatchReader"] {
-        if is_pyarrow_instance(value, arrow, name)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn is_pyarrow_table_input(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = value.py();
+    let types = pyarrow_types(py)?;
+    Ok(value.is_instance(types.table.bind(py))?
+        || value.is_instance(types.record_batch.bind(py))?
+        || value.is_instance(types.reader.bind(py))?)
 }
 
-fn materialize_arrow_capsule<'py>(
-    arrow: &Bound<'py, PyModule>,
-    export: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
+fn materialize_arrow_capsule<'py>(export: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = export.py();
+    let types = pyarrow_types(py)?;
     let capsule = export.call0()?.cast_into::<PyCapsule>()?;
     let pointer = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
-    arrow
-        .getattr(intern!(arrow.py(), "RecordBatchReader"))?
-        .call_method1(
-            intern!(arrow.py(), "_import_from_c"),
-            (pointer.as_ptr() as usize,),
-        )?
-        .call_method0(intern!(arrow.py(), "read_all"))
+    types
+        .reader
+        .bind(py)
+        .call_method1(intern!(py, "_import_from_c"), (pointer.as_ptr() as usize,))?
+        .call_method0(intern!(py, "read_all"))
 }
 
 fn materialize_generic_stream<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = value.py();
-    let arrow = py.import(intern!(py, "pyarrow"))?;
-    if is_pyarrow_table_input(value, &arrow)? {
+    if is_pyarrow_table_input(value)? {
         return Ok(None);
     }
     let Some(export) = value.getattr_opt(intern!(py, "__arrow_c_stream__"))? else {
         return Ok(None);
     };
-    materialize_arrow_capsule(&arrow, &export).map(Some)
+    materialize_arrow_capsule(&export).map(Some)
 }
 
 fn import_table_once(value: &Bound<'_, PyAny>) -> PyResult<(Vec<RecordBatch>, SchemaRef)> {
@@ -469,6 +484,19 @@ impl ArrowTableStream {
     }
 }
 
+fn export_capsule_table(
+    py: Python<'_>,
+    reader: Box<dyn RecordBatchReader + Send>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let stream = FFI_ArrowArrayStream::new(reader);
+    let capsule = PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?;
+    pyarrow_types(py)?
+        .arrow
+        .bind(py)
+        .getattr(intern!(py, "table"))?
+        .call1((ArrowTableStream(Some(capsule.unbind())),))
+}
+
 pub(crate) fn export_table(
     py: Python<'_>,
     reader: Box<dyn RecordBatchReader + Send>,
@@ -478,11 +506,7 @@ pub(crate) fn export_table(
         .metadata()
         .contains_key(ENCODED_METADATA_MARKER);
     let table = if supports_capsules(py)? {
-        let stream = FFI_ArrowArrayStream::new(reader);
-        let capsule = PyCapsule::new_with_value(py, stream, c"arrow_array_stream")?;
-        py.import(intern!(py, "pyarrow"))?
-            .getattr(intern!(py, "table"))?
-            .call1((ArrowTableStream(Some(capsule.unbind())),))?
+        export_capsule_table(py, reader)?
     } else {
         reader
             .into_pyarrow(py)?

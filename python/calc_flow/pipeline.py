@@ -175,6 +175,9 @@ class Runtime:
     _symbolic_schema_cache: dict[object, Any] = field(
         default_factory=dict, repr=False, compare=False
     )
+    _collect_plan_cache: dict[object, object] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @classmethod
     def single_worker(cls) -> Runtime:
@@ -216,6 +219,7 @@ class Runtime:
         )
         self._symbolic_compile_cache.clear()
         self._symbolic_schema_cache.clear()
+        self._collect_plan_cache.clear()
 
     def _infer_native_array_program(self, program_json: str) -> str:
         return cast(
@@ -818,6 +822,10 @@ class BatchExecutionPlan:
     def external_outputs(self) -> tuple[str, ...]:
         """Physical output names returned by this plan, in deterministic order."""
         return self._inner.external_outputs
+
+    def _fork_stateless(self) -> BatchExecutionPlan | None:
+        forked = self._inner._fork_stateless()
+        return None if forked is None else BatchExecutionPlan(forked)
 
     def execute(
         self,

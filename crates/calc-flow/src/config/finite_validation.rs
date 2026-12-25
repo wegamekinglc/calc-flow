@@ -114,7 +114,7 @@ fn validate_finite_binding_endpoints(
             continue;
         };
         let port = plan
-            .nodes
+            .nodes()
             .iter()
             .find(|node| node.node_id == endpoint.node_id)
             .and_then(|node| {

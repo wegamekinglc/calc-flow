@@ -14,9 +14,20 @@ from calc_flow._compat import TypeAliasType, dataclass
 from calc_flow._native import Batch, ExecutionOptions, NativeArray, RunResult
 from calc_flow._native_array import ArrayExecutionOptions
 from calc_flow.options import DataFusionConfig, RunOptions, _legacy_option, _run_options
-from calc_flow.pipeline import BatchExecutionPlan, Runtime, _canonical
+from calc_flow.pipeline import (
+    _SYMBOLIC_COMPILE_CACHE_MAX_ENTRIES,
+    BatchExecutionPlan,
+    Runtime,
+    _canonical,
+)
 from calc_flow.symbolic import errors
-from calc_flow.symbolic.expr import ArrayExpr, Parameter, TableExpr, table_input
+from calc_flow.symbolic.expr import (
+    ArrayExpr,
+    Parameter,
+    TableExpr,
+    _single_output_batch_program,
+    table_input,
+)
 from calc_flow.symbolic.lower.bindings import _BatchBindings
 from calc_flow.symbolic.native_arrays import is_native_array
 from calc_flow.symbolic.nodes import CDType, CInt, CSeq, CStr
@@ -295,6 +306,142 @@ def _lowered_collect(
     return cast(_LoweredCollect, selected._cached_symbolic_compile(key, lower))
 
 
+@dataclass(frozen=True, slots=True)
+class _CompiledCollectTemplate:
+    """Stateless native execution plan template forked in O(1) per collect."""
+
+    input_names: dict[str, tuple[str, ...]]
+    output_names: dict[str, str]
+    plan: BatchExecutionPlan
+
+
+_ORIGINAL_COMPILE_BATCH_PROJECT = Runtime.compile_batch_project
+_ORIGINAL_LOWER_COLLECT = _lower_collect
+
+
+def _can_use_plan_template_cache(selected: Runtime) -> bool:
+    return (
+        Runtime.compile_batch_project is _ORIGINAL_COMPILE_BATCH_PROJECT
+        and type(selected).compile_batch_project is _ORIGINAL_COMPILE_BATCH_PROJECT
+        and _lower_collect is _ORIGINAL_LOWER_COLLECT
+    )
+
+
+def _collect_template_key(
+    program: Program, datafusion: DataFusionConfig | None
+) -> tuple[object, ...]:
+    return (
+        "collect_template",
+        program.fingerprint,
+        datafusion,
+        tuple(value._node.digest for value in program.inputs),
+    )
+
+
+def _bind_collect_template(
+    template: _CompiledCollectTemplate, batches: Mapping[str, Batch]
+) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]] | None:
+    for name in batches:
+        if name not in template.input_names:
+            errors.raise_compile(
+                f"inputs.{name}",
+                errors.INVALID_LITERAL,
+                "unconsumed explicit input; remove it from Program.inputs",
+            )
+    forked = template.plan._fork_stateless()
+    if forked is None:
+        return None
+    physical = {
+        endpoint: batches[name]
+        for name, endpoints in template.input_names.items()
+        for endpoint in endpoints
+    }
+    return forked, physical, template.output_names
+
+
+def _try_warm_collect(
+    program: Program,
+    batches: Mapping[str, Batch],
+    selected: Runtime,
+    datafusion: DataFusionConfig | None,
+) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]] | None:
+    if not _can_use_plan_template_cache(selected):
+        return None
+    cached = selected._collect_plan_cache.get(
+        _collect_template_key(program, datafusion)
+    )
+    if not isinstance(cached, _CompiledCollectTemplate):
+        return None
+    return _bind_collect_template(cached, batches)
+
+
+def _store_collect_template(
+    selected: Runtime,
+    key: tuple[object, ...],
+    template: _CompiledCollectTemplate,
+) -> None:
+    cache = selected._collect_plan_cache
+    if len(cache) >= _SYMBOLIC_COMPILE_CACHE_MAX_ENTRIES:
+        del cache[next(iter(cache))]
+    cache[key] = template
+
+
+def _maybe_cache_collect_template(
+    selected: Runtime,
+    key: tuple[object, ...],
+    generation: int,
+    template: _CompiledCollectTemplate,
+) -> BatchExecutionPlan:
+    if generation != selected._symbolic_cache_generation:
+        return template.plan
+    forked = template.plan._fork_stateless()
+    if forked is None:
+        return template.plan
+    _store_collect_template(selected, key, template)
+    return forked
+
+
+def _check_consumed_inputs(
+    batches: Mapping[str, Batch], input_names: Mapping[str, tuple[str, ...]]
+) -> None:
+    for name in batches:
+        if name not in input_names:
+            errors.raise_compile(
+                f"inputs.{name}",
+                errors.INVALID_LITERAL,
+                "unconsumed explicit input; remove it from Program.inputs",
+            )
+
+
+def _compile_collect_locked(
+    program: Program,
+    batches: Mapping[str, Batch],
+    selected: Runtime,
+    _lowered: _LoweredCollect | None,
+    datafusion: DataFusionConfig | None,
+) -> tuple[BatchExecutionPlan, dict[str, tuple[str, ...]], dict[str, str]]:
+    use_cache = _lowered is None and _can_use_plan_template_cache(selected)
+    generation = selected._symbolic_cache_generation
+    lowered = (
+        _lowered_collect(program, selected, datafusion)
+        if _lowered is None
+        else _lowered
+    )
+    input_names = dict(lowered.input_names)
+    output_names = dict(lowered.output_names)
+    _check_consumed_inputs(batches, input_names)
+    plan: object = selected.compile_batch_project(lowered.project_json)
+    resolved_outputs = {name: output_names[name] for name, _ in program.outputs}
+    if use_cache and isinstance(plan, BatchExecutionPlan):
+        plan = _maybe_cache_collect_template(
+            selected,
+            _collect_template_key(program, datafusion),
+            generation,
+            _CompiledCollectTemplate(input_names, resolved_outputs, plan),
+        )
+    return cast(BatchExecutionPlan, plan), input_names, resolved_outputs
+
+
 def _prepare_collect_batches(
     program: Program,
     batches: Mapping[str, Batch],
@@ -303,29 +450,24 @@ def _prepare_collect_batches(
     *,
     datafusion: DataFusionConfig | None = None,
 ) -> tuple[BatchExecutionPlan, dict[str, Batch], dict[str, str]]:
+    if _lowered is None:
+        warm = _try_warm_collect(program, batches, selected, datafusion)
+        if warm is not None:
+            return warm
     with selected._registration_lock:
-        lowered = (
-            _lowered_collect(program, selected, datafusion)
-            if _lowered is None
-            else _lowered
+        if _lowered is None:
+            warm = _try_warm_collect(program, batches, selected, datafusion)
+            if warm is not None:
+                return warm
+        plan, input_names, resolved_outputs = _compile_collect_locked(
+            program, batches, selected, _lowered, datafusion
         )
-        input_names = dict(lowered.input_names)
-        output_names = dict(lowered.output_names)
-        for name in batches:
-            if name not in input_names:
-                errors.raise_compile(
-                    f"inputs.{name}",
-                    errors.INVALID_LITERAL,
-                    "unconsumed explicit input; remove it from Program.inputs",
-                )
-        # Each call still compiles a fresh native plan from the immutable template.
-        plan = selected.compile_batch_project(lowered.project_json)
     physical = {
         endpoint: batches[name]
         for name, endpoints in input_names.items()
         for endpoint in endpoints
     }
-    return plan, physical, {name: output_names[name] for name, _ in program.outputs}
+    return plan, physical, resolved_outputs
 
 
 def _tables(result: RunResult, outputs: dict[str, str]) -> dict[str, pa.Table]:
@@ -478,7 +620,7 @@ def _build_program(
             f"compute.build: expected TableExpr, got {type(output).__name__}; "
             "use a synchronous expression builder"
         )
-    return Program("compute", engine="sql", outputs={"output": output}), batch
+    return _single_output_batch_program("compute", output), batch
 
 
 def _collect_async(
@@ -505,6 +647,10 @@ def _collect_async(
         return strict_execute()
     batches = _collect_batches(program, inputs)
     selected = _selected_runtime(runtime)
+    warm = _try_warm_collect(program, batches, selected, datafusion)
+    if warm is not None:
+        plan, bound, outputs = warm
+        return _execute_collect(plan, bound, outputs, execution)
 
     async def execute() -> dict[str, pa.Table]:
         plan, bound, outputs = await _run_blocking_compile(
@@ -581,6 +727,14 @@ def _collect_table_async(
     )
     batches = _collect_batches(program, inputs)
     selected = _selected_runtime(runtime)
+    warm = _try_warm_collect(program, batches, selected, datafusion)
+    if warm is not None:
+        plan, bound, outputs = warm
+
+        async def execute_warm() -> pa.Table:
+            return (await _execute_collect(plan, bound, outputs, execution))["output"]
+
+        return execute_warm()
 
     async def execute() -> pa.Table:
         plan, bound, outputs = await _run_blocking_compile(

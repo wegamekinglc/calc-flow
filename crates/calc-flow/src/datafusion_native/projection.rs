@@ -71,6 +71,7 @@ struct ProjWork {
 
 #[derive(Debug)]
 pub(super) struct NativeProjection {
+    alias: String,
     work: Arc<ProjWork>,
     lanes: usize,
     total_rows: usize,
@@ -84,7 +85,8 @@ impl NativeProjection {
         partitions: usize,
     ) -> Option<Self> {
         let (proj, scan) = match_table_projection(logical, tables.len())?;
-        let table = tables.get(scan.table_name.table())?;
+        let alias = scan.table_name.table();
+        let table = tables.get(alias)?;
         let payload = table.table_payload().ok()?;
         let columns = resolve_columns(
             &proj.expr,
@@ -94,8 +96,35 @@ impl NativeProjection {
         )?;
         let batches: Arc<[RecordBatch]> = Arc::from(payload.batches());
         Some(Self {
+            alias: alias.to_owned(),
             work: Arc::new(ProjWork { batches, columns }),
             lanes: partitions.clamp(1, MAX_LANES),
+            total_rows: table.num_rows(),
+        })
+    }
+
+    pub(super) fn without_rows(&self) -> Self {
+        Self {
+            alias: self.alias.clone(),
+            work: Arc::new(ProjWork {
+                batches: Arc::from([]),
+                columns: Arc::clone(&self.work.columns),
+            }),
+            lanes: self.lanes,
+            total_rows: 0,
+        }
+    }
+
+    pub(super) fn rebind(&self, tables: &BTreeMap<String, Batch>) -> Option<Self> {
+        let table = tables.get(self.alias.as_str())?;
+        let payload = table.table_payload().ok()?;
+        Some(Self {
+            alias: self.alias.clone(),
+            work: Arc::new(ProjWork {
+                batches: Arc::from(payload.batches()),
+                columns: Arc::clone(&self.work.columns),
+            }),
+            lanes: self.lanes,
             total_rows: table.num_rows(),
         })
     }

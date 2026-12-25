@@ -251,6 +251,34 @@ pub(super) async fn plan(
     Some((Arc::new(NativeExec::new(spec, schema, partitions)), audit))
 }
 
+pub(crate) fn strip_projection_rows(plan: &dyn ExecutionPlan) -> Option<Arc<dyn ExecutionPlan>> {
+    let exec = plan.downcast_ref::<NativeExec>()?;
+    let NativeQuery::Projection(proj) = &exec.spec else {
+        return None;
+    };
+    Some(Arc::new(NativeExec::new(
+        NativeQuery::Projection(proj.without_rows()),
+        Arc::clone(&exec.schema),
+        exec.partitions,
+    )))
+}
+
+pub(crate) fn rebind_projection(
+    plan: &dyn ExecutionPlan,
+    tables: &BTreeMap<String, Batch>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let exec = plan.downcast_ref::<NativeExec>()?;
+    let NativeQuery::Projection(proj) = &exec.spec else {
+        return None;
+    };
+    let bound = proj.rebind(tables)?;
+    Some(Arc::new(NativeExec::new(
+        NativeQuery::Projection(bound),
+        Arc::clone(&exec.schema),
+        exec.partitions,
+    )))
+}
+
 #[derive(Debug)]
 struct NativeExec {
     spec: NativeQuery,
@@ -587,5 +615,51 @@ mod projection_tests {
                 "did not expect CalcFlowNativeProjectionExec for `{non_native_sql}`, got:\n{text}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_projection_captures_row_free_template_and_rebinds_without_session() {
+        let sql = "SELECT sequence, close * 2.0 AS doubled, (high - low) / close AS sp FROM input";
+        let query = parse_select_query(sql).unwrap();
+        let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+        let config = DataFusionConfig {
+            target_partitions: 2,
+            parallelism_mode: DataFusionParallelismMode::Fixed,
+            collect_diagnostics: true,
+            ..DataFusionConfig::default()
+        };
+        let first_tables = general_float_projection_tables(128);
+        let rt1 =
+            DataFusionRuntime::with_batch_templates(config, Arc::clone(&templates), true).unwrap();
+        let out1 = rt1
+            .sql_validated(&query, &first_tables, None)
+            .await
+            .unwrap();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.retained_rows(), 0);
+
+        let second_tables = general_float_projection_tables(256);
+        let rt2 =
+            DataFusionRuntime::with_batch_templates(config, Arc::clone(&templates), true).unwrap();
+        let out2 = rt2
+            .sql_validated(&query, &second_tables, None)
+            .await
+            .unwrap();
+        let metrics = rt2.metrics();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].session_state_create_ns, 0);
+        assert_eq!(metrics[0].physical_planning_count, 0);
+        assert_eq!(out1.num_rows(), 128);
+        assert_eq!(out2.num_rows(), 256);
+
+        let ref_rt = DataFusionRuntime::new(config).unwrap();
+        let ref_out = ref_rt
+            .sql_ordered(&query, &second_tables, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            out2.table_payload().unwrap().batches(),
+            ref_out.table_payload().unwrap().batches()
+        );
     }
 }
