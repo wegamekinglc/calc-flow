@@ -1,0 +1,870 @@
+//! Short-circuiting `CASE WHEN` and `COALESCE` evaluators for all native
+//! scalar types, plus single-pass fused `Float64` `clip` and 2-way `where`.
+
+use std::ops::Range;
+
+use datafusion::arrow::{
+    array::{Array, BooleanBufferBuilder},
+    buffer::NullBuffer,
+    record_batch::RecordBatch,
+};
+
+use super::{
+    BoolExpr, CmpOp, EvalFallback, Float32Expr, FloatExpr, Int32Expr, IntExpr, Utf8Expr,
+    eval_f64_array_sel, eval_f64_array_slice, eval_i64_array_sel, eval_i64_array_slice, f64_col,
+    filter::{eval_bool_trits, eval_bool_trits_sel},
+    typed::{
+        eval_f32_array_sel, eval_f32_array_slice, eval_i32_array_sel, eval_i32_array_slice,
+        eval_utf8_vec_sel, eval_utf8_vec_slice,
+    },
+};
+
+fn build_null_buffer(valid: &[bool]) -> Option<NullBuffer> {
+    if valid.iter().all(|&v| v) {
+        return None;
+    }
+    let mut b = BooleanBufferBuilder::new(valid.len());
+    for &v in valid {
+        b.append(v);
+    }
+    Some(NullBuffer::new(b.finish()))
+}
+
+type F64EvalResult = Result<(Vec<f64>, Option<NullBuffer>), EvalFallback>;
+
+struct OutBuf<'a, T> {
+    out: &'a mut [T],
+    valid: &'a mut [bool],
+}
+
+fn run_primitive_branch<T: Copy, E>(
+    cond: &BoolExpr,
+    val_expr: &E,
+    batch: &RecordBatch,
+    rem_pos: &[usize],
+    rem_rows: &[usize],
+    eval_val: &impl Fn(&E, &RecordBatch, &[usize]) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback>,
+    buf: &mut OutBuf<'_, T>,
+) -> Result<(Vec<usize>, Vec<usize>), EvalFallback> {
+    let trits = eval_bool_trits_sel(cond, batch, rem_rows)?;
+    let (hit_pos, hit_rows, next_pos, next_rows) = partition_trits(rem_pos, rem_rows, &trits);
+    if !hit_pos.is_empty() {
+        let (vals, nulls) = eval_val(val_expr, batch, &hit_rows)?;
+        scatter_primitive(&hit_pos, &vals, nulls.as_ref(), buf.out, buf.valid);
+    }
+    Ok((next_pos, next_rows))
+}
+
+fn eval_primitive_case_sel<T: Copy + Default, E>(
+    branches: &[(BoolExpr, E)],
+    else_expr: Option<&E>,
+    batch: &RecordBatch,
+    sel: &[usize],
+    eval_val: impl Fn(&E, &RecordBatch, &[usize]) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback>,
+) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback> {
+    let n = sel.len();
+    let mut out = vec![T::default(); n];
+    let mut valid = vec![false; n];
+    let mut rem_pos: Vec<usize> = (0..n).collect();
+    let mut rem_rows: Vec<usize> = sel.to_vec();
+    for (cond, val_expr) in branches {
+        if rem_pos.is_empty() {
+            break;
+        }
+        let mut buf = OutBuf {
+            out: &mut out,
+            valid: &mut valid,
+        };
+        (rem_pos, rem_rows) = run_primitive_branch(
+            cond, val_expr, batch, &rem_pos, &rem_rows, &eval_val, &mut buf,
+        )?;
+    }
+    if !rem_pos.is_empty()
+        && let Some(e) = else_expr
+    {
+        let (vals, nulls) = eval_val(e, batch, &rem_rows)?;
+        scatter_primitive(&rem_pos, &vals, nulls.as_ref(), &mut out, &mut valid);
+    }
+    Ok((out, build_null_buffer(&valid)))
+}
+
+fn partition_trits(
+    rem_pos: &[usize],
+    rem_rows: &[usize],
+    trits: &[u8],
+) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut hit_pos = Vec::new();
+    let mut hit_rows = Vec::new();
+    let mut next_pos = Vec::new();
+    let mut next_rows = Vec::new();
+    for ((&pos, &row), &t) in rem_pos.iter().zip(rem_rows).zip(trits) {
+        if t == 1 {
+            hit_pos.push(pos);
+            hit_rows.push(row);
+        } else {
+            next_pos.push(pos);
+            next_rows.push(row);
+        }
+    }
+    (hit_pos, hit_rows, next_pos, next_rows)
+}
+
+fn scatter_primitive<T: Copy>(
+    positions: &[usize],
+    vals: &[T],
+    nulls: Option<&NullBuffer>,
+    out: &mut [T],
+    valid: &mut [bool],
+) {
+    for (k, &pos) in positions.iter().enumerate() {
+        if nulls.is_none_or(|m| m.is_valid(k)) {
+            out[pos] = vals[k];
+            valid[pos] = true;
+        }
+    }
+}
+
+fn eval_primitive_coalesce_slice<T: Copy + Default, E>(
+    args: &[E],
+    batch: &RecordBatch,
+    range: &Range<usize>,
+    eval_slice: impl Fn(
+        &E,
+        &RecordBatch,
+        &Range<usize>,
+    ) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback>,
+    eval_sel: impl Fn(&E, &RecordBatch, &[usize]) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback>,
+) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback> {
+    let (mut out, first_nulls) = eval_slice(&args[0], batch, range)?;
+    let Some(mask) = first_nulls else {
+        return Ok((out, None));
+    };
+    let mut valid: Vec<bool> = (0..range.len()).map(|i| mask.is_valid(i)).collect();
+    let (mut rem_pos, mut rem_rows) = collect_invalid_range(&valid, range.start);
+    for arg in &args[1..] {
+        if rem_pos.is_empty() {
+            break;
+        }
+        let (vals, nulls) = eval_sel(arg, batch, &rem_rows)?;
+        let (next_pos, next_rows) = fill_coalesce(
+            &rem_pos,
+            &rem_rows,
+            &vals,
+            nulls.as_ref(),
+            &mut out,
+            &mut valid,
+        );
+        rem_pos = next_pos;
+        rem_rows = next_rows;
+    }
+    Ok((out, build_null_buffer(&valid)))
+}
+
+fn eval_primitive_coalesce_sel<T: Copy + Default, E>(
+    args: &[E],
+    batch: &RecordBatch,
+    sel: &[usize],
+    eval_sel: impl Fn(&E, &RecordBatch, &[usize]) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback>,
+) -> Result<(Vec<T>, Option<NullBuffer>), EvalFallback> {
+    let (mut out, first_nulls) = eval_sel(&args[0], batch, sel)?;
+    let Some(mask) = first_nulls else {
+        return Ok((out, None));
+    };
+    let mut valid: Vec<bool> = (0..sel.len()).map(|i| mask.is_valid(i)).collect();
+    let mut rem_pos = Vec::new();
+    let mut rem_rows = Vec::new();
+    for (i, &is_ok) in valid.iter().enumerate() {
+        if !is_ok {
+            rem_pos.push(i);
+            rem_rows.push(sel[i]);
+        }
+    }
+    for arg in &args[1..] {
+        if rem_pos.is_empty() {
+            break;
+        }
+        let (vals, nulls) = eval_sel(arg, batch, &rem_rows)?;
+        let (next_pos, next_rows) = fill_coalesce(
+            &rem_pos,
+            &rem_rows,
+            &vals,
+            nulls.as_ref(),
+            &mut out,
+            &mut valid,
+        );
+        rem_pos = next_pos;
+        rem_rows = next_rows;
+    }
+    Ok((out, build_null_buffer(&valid)))
+}
+
+fn collect_invalid_range(valid: &[bool], start: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut pos = Vec::new();
+    let mut rows = Vec::new();
+    for (i, &is_ok) in valid.iter().enumerate() {
+        if !is_ok {
+            pos.push(i);
+            rows.push(start + i);
+        }
+    }
+    (pos, rows)
+}
+
+fn fill_coalesce<T: Copy>(
+    rem_pos: &[usize],
+    rem_rows: &[usize],
+    vals: &[T],
+    nulls: Option<&NullBuffer>,
+    out: &mut [T],
+    valid: &mut [bool],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut next_pos = Vec::new();
+    let mut next_rows = Vec::new();
+    for (k, (&pos, &row)) in rem_pos.iter().zip(rem_rows).enumerate() {
+        if nulls.is_none_or(|m| m.is_valid(k)) {
+            out[pos] = vals[k];
+            valid[pos] = true;
+        } else {
+            next_pos.push(pos);
+            next_rows.push(row);
+        }
+    }
+    (next_pos, next_rows)
+}
+
+// ---------- Float64 fused clip + general CASE / COALESCE ----------
+
+fn is_col_lit_bound(cond: &BoolExpr, expected_op: CmpOp, idx: usize, bound: f64) -> bool {
+    let BoolExpr::CmpFloat { op, left, right } = cond else {
+        return false;
+    };
+    *op == expected_op
+        && matches!(left.as_ref(), FloatExpr::Col(i) if *i == idx)
+        && matches!(right.as_ref(), FloatExpr::Lit(v) if v.to_bits() == bound.to_bits())
+}
+
+fn try_fused_f64_clip(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    let [(c1, FloatExpr::Lit(lo)), (c2, FloatExpr::Lit(hi))] = branches else {
+        return None;
+    };
+    let Some(FloatExpr::Col(idx)) = else_expr else {
+        return None;
+    };
+    if !(is_col_lit_bound(c1, CmpOp::Lt, *idx, *lo) && is_col_lit_bound(c2, CmpOp::Gt, *idx, *hi)) {
+        return None;
+    }
+    let col = f64_col(batch, *idx);
+    let src = &col.values()[range.clone()];
+    let nulls = col.nulls().map(|n| n.slice(range.start, range.len()));
+    let (lo_v, hi_v) = (*lo, *hi);
+    let out: Vec<f64> = src.iter().map(|&v| clip_f64_total(v, lo_v, hi_v)).collect();
+    Some((out, nulls))
+}
+
+#[inline]
+fn clip_f64_total(v: f64, lo: f64, hi: f64) -> f64 {
+    if v.total_cmp(&lo).is_lt() {
+        lo
+    } else if v.total_cmp(&hi).is_gt() {
+        hi
+    } else {
+        v
+    }
+}
+
+struct WhereColLit<'a> {
+    op: CmpOp,
+    cs: &'a [f64],
+    lit: f64,
+    op_t: super::BinArith,
+    ts: &'a [f64],
+    bt: f64,
+    op_e: super::BinArith,
+    es: &'a [f64],
+    be: f64,
+}
+
+fn match_non_null_col_lit_bin(
+    expr: &FloatExpr,
+    batch: &RecordBatch,
+) -> Option<(super::BinArith, usize, f64)> {
+    let FloatExpr::Binary { op, left, right } = expr else {
+        return None;
+    };
+    let (FloatExpr::Col(idx), FloatExpr::Lit(lit)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    (batch.column(*idx).null_count() == 0).then_some((*op, *idx, *lit))
+}
+
+fn match_non_null_col_lit_cmp(cond: &BoolExpr, batch: &RecordBatch) -> Option<(CmpOp, usize, f64)> {
+    let BoolExpr::CmpFloat { op, left, right } = cond else {
+        return None;
+    };
+    let (FloatExpr::Col(idx), FloatExpr::Lit(lit)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    (batch.column(*idx).null_count() == 0).then_some((*op, *idx, *lit))
+}
+
+fn try_fused_f64_where_lit_col(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<F64EvalResult> {
+    let [(cond, then_expr)] = branches else {
+        return None;
+    };
+    let (op, c_idx, lit) = match_non_null_col_lit_cmp(cond, batch)?;
+    let (op_t, at, bt) = match_non_null_col_lit_bin(then_expr, batch)?;
+    let (op_e, ae, be) = match_non_null_col_lit_bin(else_expr?, batch)?;
+    let spec = WhereColLit {
+        op,
+        cs: &f64_col(batch, c_idx).values()[range.clone()],
+        lit,
+        op_t,
+        ts: &f64_col(batch, at).values()[range.clone()],
+        bt,
+        op_e,
+        es: &f64_col(batch, ae).values()[range.clone()],
+        be,
+    };
+    Some(Ok((eval_where_col_lit_loop(&spec), None)))
+}
+
+fn eval_where_col_lit_loop(s: &WhereColLit<'_>) -> Vec<f64> {
+    s.cs.iter()
+        .zip(s.ts)
+        .zip(s.es)
+        .map(|((&c, &t), &e)| {
+            if super::filter::cmp_f64_total(s.op, c, s.lit) {
+                apply_f64_bin(s.op_t, t, s.bt)
+            } else {
+                apply_f64_bin(s.op_e, e, s.be)
+            }
+        })
+        .collect()
+}
+
+fn try_fused_f64_where_lit_col_sel(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Option<(Vec<f64>, Option<NullBuffer>)> {
+    let [(cond, then_expr)] = branches else {
+        return None;
+    };
+    let (op, c_idx, lit) = match_non_null_col_lit_cmp(cond, batch)?;
+    let (op_t, at, bt) = match_non_null_col_lit_bin(then_expr, batch)?;
+    let (op_e, ae, be) = match_non_null_col_lit_bin(else_expr?, batch)?;
+    let cs = f64_col(batch, c_idx).values();
+    let ts = f64_col(batch, at).values();
+    let es = f64_col(batch, ae).values();
+    let out: Vec<f64> = sel
+        .iter()
+        .map(|&i| {
+            if super::filter::cmp_f64_total(op, cs[i], lit) {
+                apply_f64_bin(op_t, ts[i], bt)
+            } else {
+                apply_f64_bin(op_e, es[i], be)
+            }
+        })
+        .collect();
+    Some((out, None))
+}
+
+#[inline]
+fn apply_f64_bin(op: super::BinArith, a: f64, b: f64) -> f64 {
+    match op {
+        super::BinArith::Add => a + b,
+        super::BinArith::Sub => a - b,
+        super::BinArith::Mul => a * b,
+        super::BinArith::Div => a / b,
+    }
+}
+
+fn is_infallible_f64(expr: &FloatExpr) -> bool {
+    match expr {
+        FloatExpr::Neg(e) | FloatExpr::Abs(e) | FloatExpr::GuardedSqrt(e) | FloatExpr::Exp(e) => {
+            is_infallible_f64(e)
+        }
+        FloatExpr::Binary { left, right, .. } => {
+            is_infallible_f64(left) && is_infallible_f64(right)
+        }
+        FloatExpr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches.iter().all(|(_, v)| is_infallible_f64(v))
+                && else_expr.as_deref().is_none_or(is_infallible_f64)
+        }
+        FloatExpr::Coalesce(args) => args.iter().all(is_infallible_f64),
+        FloatExpr::Sqrt(_)
+        | FloatExpr::Ln(_)
+        | FloatExpr::CastIntExpr(_)
+        | FloatExpr::CastInt32Expr(_) => false,
+        _ => true,
+    }
+}
+
+fn try_fused_f64_infallible_if_else(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Option<F64EvalResult> {
+    let [(cond, then_expr)] = branches else {
+        return None;
+    };
+    let else_expr = else_expr?;
+    if !(is_infallible_f64(then_expr) && is_infallible_f64(else_expr)) {
+        return None;
+    }
+    Some(eval_f64_infallible_if_else(
+        cond, then_expr, else_expr, batch, range,
+    ))
+}
+
+fn merge_branch_nulls(
+    trits: &[u8],
+    tn: Option<&NullBuffer>,
+    en: Option<&NullBuffer>,
+) -> Option<NullBuffer> {
+    if tn.is_none() && en.is_none() {
+        return None;
+    }
+    let mut b = BooleanBufferBuilder::new(trits.len());
+    let mut any_null = false;
+    for (i, &t) in trits.iter().enumerate() {
+        let valid = if t == 1 {
+            tn.is_none_or(|m| m.is_valid(i))
+        } else {
+            en.is_none_or(|m| m.is_valid(i))
+        };
+        any_null |= !valid;
+        b.append(valid);
+    }
+    any_null.then(|| NullBuffer::new(b.finish()))
+}
+
+fn blend_col_lit_cmp(op: CmpOp, cs: &[f64], lit: f64, then_v: &[f64], else_v: &mut [f64]) {
+    for ((e, &t), &c) in else_v.iter_mut().zip(then_v).zip(cs) {
+        if super::filter::cmp_f64_total(op, c, lit) {
+            *e = t;
+        }
+    }
+}
+
+fn blend_trits_f64(trits: &[u8], then_v: &[f64], else_v: &mut [f64]) {
+    for ((e, &t), &trit) in else_v.iter_mut().zip(then_v).zip(trits) {
+        if trit == 1 {
+            *e = t;
+        }
+    }
+}
+
+fn eval_f64_infallible_if_else(
+    cond: &BoolExpr,
+    then_expr: &FloatExpr,
+    else_expr: &FloatExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    let (then_v, then_n) = eval_f64_array_slice(then_expr, batch, range)?;
+    let (mut else_v, else_n) = eval_f64_array_slice(else_expr, batch, range)?;
+    if then_n.is_none()
+        && else_n.is_none()
+        && let Some((op, c_idx, lit)) = match_non_null_col_lit_cmp(cond, batch)
+    {
+        let cs = &f64_col(batch, c_idx).values()[range.clone()];
+        blend_col_lit_cmp(op, cs, lit, &then_v, &mut else_v);
+        return Ok((else_v, None));
+    }
+    let trits = eval_bool_trits(cond, batch, range)?;
+    blend_trits_f64(&trits, &then_v, &mut else_v);
+    let nulls = merge_branch_nulls(&trits, then_n.as_ref(), else_n.as_ref());
+    Ok((else_v, nulls))
+}
+
+pub(super) fn eval_f64_case_slice(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    if let Some(hit) = try_fused_f64_clip(branches, else_expr, batch, range) {
+        return Ok(hit);
+    }
+    if let Some(res) = try_fused_f64_where_lit_col(branches, else_expr, batch, range) {
+        return res;
+    }
+    if let Some(res) = try_fused_f64_infallible_if_else(branches, else_expr, batch, range) {
+        return res;
+    }
+    let sel: Vec<usize> = range.clone().collect();
+    eval_primitive_case_sel(branches, else_expr, batch, &sel, eval_f64_array_sel)
+}
+
+pub(super) fn eval_f64_case_sel(
+    branches: &[(BoolExpr, FloatExpr)],
+    else_expr: Option<&FloatExpr>,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    if let Some(hit) = try_fused_f64_where_lit_col_sel(branches, else_expr, batch, sel) {
+        return Ok(hit);
+    }
+    eval_primitive_case_sel(branches, else_expr, batch, sel, eval_f64_array_sel)
+}
+
+pub(super) fn eval_f64_coalesce_slice(
+    args: &[FloatExpr],
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_slice(args, batch, range, eval_f64_array_slice, eval_f64_array_sel)
+}
+
+pub(super) fn eval_f64_coalesce_sel(
+    args: &[FloatExpr],
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<f64>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_sel(args, batch, sel, eval_f64_array_sel)
+}
+
+// ---------- Int64 ----------
+
+pub(super) fn eval_i64_case_slice(
+    branches: &[(BoolExpr, IntExpr)],
+    else_expr: Option<&IntExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<i64>, Option<NullBuffer>), EvalFallback> {
+    let sel: Vec<usize> = range.clone().collect();
+    eval_primitive_case_sel(branches, else_expr, batch, &sel, eval_i64_array_sel)
+}
+
+pub(super) fn eval_i64_case_sel(
+    branches: &[(BoolExpr, IntExpr)],
+    else_expr: Option<&IntExpr>,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<i64>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_case_sel(branches, else_expr, batch, sel, eval_i64_array_sel)
+}
+
+pub(super) fn eval_i64_coalesce_slice(
+    args: &[IntExpr],
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<i64>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_slice(args, batch, range, eval_i64_array_slice, eval_i64_array_sel)
+}
+
+pub(super) fn eval_i64_coalesce_sel(
+    args: &[IntExpr],
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<i64>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_sel(args, batch, sel, eval_i64_array_sel)
+}
+
+// ---------- Float32 ----------
+
+pub(super) fn eval_f32_case_slice(
+    branches: &[(BoolExpr, Float32Expr)],
+    else_expr: Option<&Float32Expr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
+    let sel: Vec<usize> = range.clone().collect();
+    eval_primitive_case_sel(branches, else_expr, batch, &sel, eval_f32_array_sel)
+}
+
+pub(super) fn eval_f32_case_sel(
+    branches: &[(BoolExpr, Float32Expr)],
+    else_expr: Option<&Float32Expr>,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_case_sel(branches, else_expr, batch, sel, eval_f32_array_sel)
+}
+
+pub(super) fn eval_f32_coalesce_slice(
+    args: &[Float32Expr],
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_slice(args, batch, range, eval_f32_array_slice, eval_f32_array_sel)
+}
+
+pub(super) fn eval_f32_coalesce_sel(
+    args: &[Float32Expr],
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<f32>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_sel(args, batch, sel, eval_f32_array_sel)
+}
+
+// ---------- Int32 ----------
+
+pub(super) fn eval_i32_case_slice(
+    branches: &[(BoolExpr, Int32Expr)],
+    else_expr: Option<&Int32Expr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<i32>, Option<NullBuffer>), EvalFallback> {
+    let sel: Vec<usize> = range.clone().collect();
+    eval_primitive_case_sel(branches, else_expr, batch, &sel, eval_i32_array_sel)
+}
+
+pub(super) fn eval_i32_case_sel(
+    branches: &[(BoolExpr, Int32Expr)],
+    else_expr: Option<&Int32Expr>,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<i32>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_case_sel(branches, else_expr, batch, sel, eval_i32_array_sel)
+}
+
+pub(super) fn eval_i32_coalesce_slice(
+    args: &[Int32Expr],
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<(Vec<i32>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_slice(args, batch, range, eval_i32_array_slice, eval_i32_array_sel)
+}
+
+pub(super) fn eval_i32_coalesce_sel(
+    args: &[Int32Expr],
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<(Vec<i32>, Option<NullBuffer>), EvalFallback> {
+    eval_primitive_coalesce_sel(args, batch, sel, eval_i32_array_sel)
+}
+
+// ---------- Boolean ----------
+
+pub(super) fn eval_bool_case_slice(
+    branches: &[(BoolExpr, BoolExpr)],
+    else_expr: Option<&BoolExpr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    let sel: Vec<usize> = range.clone().collect();
+    eval_bool_case_sel(branches, else_expr, batch, &sel)
+}
+
+fn eval_vec_case_sel<V: Clone, E>(
+    branches: &[(BoolExpr, E)],
+    else_expr: Option<&E>,
+    batch: &RecordBatch,
+    sel: &[usize],
+    default_val: V,
+    eval_val: impl Fn(&E, &RecordBatch, &[usize]) -> Result<Vec<V>, EvalFallback>,
+) -> Result<Vec<V>, EvalFallback> {
+    let mut out = vec![default_val; sel.len()];
+    let mut rem_pos: Vec<usize> = (0..sel.len()).collect();
+    let mut rem_rows: Vec<usize> = sel.to_vec();
+    for (cond, val_expr) in branches {
+        if rem_pos.is_empty() {
+            break;
+        }
+        (rem_pos, rem_rows) = run_vec_branch(
+            cond, val_expr, batch, &rem_pos, &rem_rows, &eval_val, &mut out,
+        )?;
+    }
+    if !rem_pos.is_empty()
+        && let Some(e) = else_expr
+    {
+        for (&pos, v) in rem_pos.iter().zip(eval_val(e, batch, &rem_rows)?) {
+            out[pos] = v;
+        }
+    }
+    Ok(out)
+}
+
+fn run_vec_branch<V, E>(
+    cond: &BoolExpr,
+    val_expr: &E,
+    batch: &RecordBatch,
+    rem_pos: &[usize],
+    rem_rows: &[usize],
+    eval_val: &impl Fn(&E, &RecordBatch, &[usize]) -> Result<Vec<V>, EvalFallback>,
+    out: &mut [V],
+) -> Result<(Vec<usize>, Vec<usize>), EvalFallback> {
+    let trits = eval_bool_trits_sel(cond, batch, rem_rows)?;
+    let (hit_pos, hit_rows, next_pos, next_rows) = partition_trits(rem_pos, rem_rows, &trits);
+    if !hit_pos.is_empty() {
+        for (&pos, v) in hit_pos.iter().zip(eval_val(val_expr, batch, &hit_rows)?) {
+            out[pos] = v;
+        }
+    }
+    Ok((next_pos, next_rows))
+}
+
+pub(super) fn eval_bool_case_sel(
+    branches: &[(BoolExpr, BoolExpr)],
+    else_expr: Option<&BoolExpr>,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    eval_vec_case_sel(branches, else_expr, batch, sel, 2_u8, eval_bool_trits_sel)
+}
+
+pub(super) fn eval_bool_coalesce_slice(
+    args: &[BoolExpr],
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    let mut out = eval_bool_trits(&args[0], batch, range)?;
+    let mut rem_pos = Vec::new();
+    let mut rem_rows = Vec::new();
+    for (i, &t) in out.iter().enumerate() {
+        if t == 2 {
+            rem_pos.push(i);
+            rem_rows.push(range.start + i);
+        }
+    }
+    finish_bool_coalesce(&args[1..], batch, &mut out, rem_pos, rem_rows)?;
+    Ok(out)
+}
+
+pub(super) fn eval_bool_coalesce_sel(
+    args: &[BoolExpr],
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    let mut out = eval_bool_trits_sel(&args[0], batch, sel)?;
+    let mut rem_pos = Vec::new();
+    let mut rem_rows = Vec::new();
+    for (i, &t) in out.iter().enumerate() {
+        if t == 2 {
+            rem_pos.push(i);
+            rem_rows.push(sel[i]);
+        }
+    }
+    finish_bool_coalesce(&args[1..], batch, &mut out, rem_pos, rem_rows)?;
+    Ok(out)
+}
+
+fn finish_bool_coalesce(
+    rest: &[BoolExpr],
+    batch: &RecordBatch,
+    out: &mut [u8],
+    mut rem_pos: Vec<usize>,
+    mut rem_rows: Vec<usize>,
+) -> Result<(), EvalFallback> {
+    for arg in rest {
+        if rem_pos.is_empty() {
+            break;
+        }
+        let vals = eval_bool_trits_sel(arg, batch, &rem_rows)?;
+        let mut next_pos = Vec::new();
+        let mut next_rows = Vec::new();
+        for ((&pos, &row), v) in rem_pos.iter().zip(&rem_rows).zip(vals) {
+            if v == 2 {
+                next_pos.push(pos);
+                next_rows.push(row);
+            } else {
+                out[pos] = v;
+            }
+        }
+        rem_pos = next_pos;
+        rem_rows = next_rows;
+    }
+    Ok(())
+}
+
+// ---------- Utf8 ----------
+
+pub(super) fn eval_utf8_case_slice(
+    branches: &[(BoolExpr, Utf8Expr)],
+    else_expr: Option<&Utf8Expr>,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<Option<String>>, EvalFallback> {
+    let sel: Vec<usize> = range.clone().collect();
+    eval_utf8_case_sel(branches, else_expr, batch, &sel)
+}
+
+pub(super) fn eval_utf8_case_sel(
+    branches: &[(BoolExpr, Utf8Expr)],
+    else_expr: Option<&Utf8Expr>,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<Option<String>>, EvalFallback> {
+    eval_vec_case_sel(branches, else_expr, batch, sel, None, eval_utf8_vec_sel)
+}
+
+pub(super) fn eval_utf8_coalesce_slice(
+    args: &[Utf8Expr],
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<Option<String>>, EvalFallback> {
+    let mut out = eval_utf8_vec_slice(&args[0], batch, range)?;
+    let mut rem_pos = Vec::new();
+    let mut rem_rows = Vec::new();
+    for (i, v) in out.iter().enumerate() {
+        if v.is_none() {
+            rem_pos.push(i);
+            rem_rows.push(range.start + i);
+        }
+    }
+    finish_utf8_coalesce(&args[1..], batch, &mut out, rem_pos, rem_rows)?;
+    Ok(out)
+}
+
+pub(super) fn eval_utf8_coalesce_sel(
+    args: &[Utf8Expr],
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<Option<String>>, EvalFallback> {
+    let mut out = eval_utf8_vec_sel(&args[0], batch, sel)?;
+    let mut rem_pos = Vec::new();
+    let mut rem_rows = Vec::new();
+    for (i, v) in out.iter().enumerate() {
+        if v.is_none() {
+            rem_pos.push(i);
+            rem_rows.push(sel[i]);
+        }
+    }
+    finish_utf8_coalesce(&args[1..], batch, &mut out, rem_pos, rem_rows)?;
+    Ok(out)
+}
+
+fn finish_utf8_coalesce(
+    rest: &[Utf8Expr],
+    batch: &RecordBatch,
+    out: &mut [Option<String>],
+    mut rem_pos: Vec<usize>,
+    mut rem_rows: Vec<usize>,
+) -> Result<(), EvalFallback> {
+    for arg in rest {
+        if rem_pos.is_empty() {
+            break;
+        }
+        let vals = eval_utf8_vec_sel(arg, batch, &rem_rows)?;
+        let mut next_pos = Vec::new();
+        let mut next_rows = Vec::new();
+        for ((&pos, &row), v) in rem_pos.iter().zip(&rem_rows).zip(vals) {
+            if v.is_some() {
+                out[pos] = v;
+            } else {
+                next_pos.push(pos);
+                next_rows.push(row);
+            }
+        }
+        rem_pos = next_pos;
+        rem_rows = next_rows;
+    }
+    Ok(())
+}

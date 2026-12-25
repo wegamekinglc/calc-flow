@@ -662,4 +662,110 @@ mod projection_tests {
             ref_out.table_payload().unwrap().batches()
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_projection_exec_handles_infallible_where_case_coalesce_and_rebind() {
+        use datafusion::arrow::array::{Float32Array, Int32Array, Int64Array, StringArray};
+
+        let rows = 8_192_u32;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sequence", DataType::UInt64, false),
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("high", DataType::Float64, true),
+            Field::new("low", DataType::Float64, false),
+            Field::new("close", DataType::Float64, false),
+            Field::new("qty", DataType::Int64, false),
+            Field::new("f32_col", DataType::Float32, false),
+            Field::new("i32_col", DataType::Int32, false),
+        ]));
+        let make_tables = |n: u32| {
+            let rec = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(UInt64Array::from_iter_values((0..n).map(u64::from))) as ArrayRef,
+                    Arc::new(StringArray::from_iter_values(
+                        (0..n).map(|i| format!("S{}", i % 5)),
+                    )),
+                    Arc::new(
+                        (0..n)
+                            .map(|i| (!i.is_multiple_of(11)).then(|| 104.0 + f64::from(i % 15)))
+                            .collect::<Float64Array>(),
+                    ),
+                    Arc::new(Float64Array::from_iter_values(
+                        (0..n).map(|i| 94.0 + f64::from(i % 9)),
+                    )),
+                    Arc::new(Float64Array::from_iter_values(
+                        (0..n).map(|i| 100.0 + f64::from(i % 10)),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..n).map(|i| i64::from(i % 8) + 1),
+                    )),
+                    Arc::new(Float32Array::from_iter_values(
+                        (0..n).map(|i| 2.0_f32 + f32::from(u16::try_from(i % 7).unwrap())),
+                    )),
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..n).map(|i| i32::try_from(i % 6).unwrap()),
+                    )),
+                ],
+            )
+            .unwrap();
+            BTreeMap::from([(
+                "input".to_string(),
+                Batch::table(vec![rec], BatchMetadata::default()).unwrap(),
+            )])
+        };
+
+        let templates = Arc::new(crate::datafusion_template::QueryTemplates::default());
+        let config = DataFusionConfig {
+            target_partitions: 4,
+            parallelism_mode: DataFusionParallelismMode::Fixed,
+            collect_diagnostics: true,
+            ..DataFusionConfig::default()
+        };
+        for sql in [
+            "SELECT sequence, symbol, (high - low) / close AS spread, \
+             CASE WHEN close > 104.0 THEN close * 1.05 ELSE close * 0.95 END AS adj, \
+             COALESCE(high, close, 0.0) AS filled, \
+             f32_col * CAST(2.0 AS FLOAT) AS f32_scaled, \
+             close > 105.0 AS is_hi \
+             FROM input WHERE symbol IN ('S0', 'S1', 'S2') AND qty >= 3 AND high IS NOT NULL",
+            "SELECT * FROM input WHERE close > 105.0 AND i32_col >= 2",
+            "SELECT sequence, close * 2.0 AS d FROM input WHERE close > 1000000.0",
+        ] {
+            let query = parse_select_query(sql).unwrap();
+            let t1 = make_tables(rows);
+            let rt1 = DataFusionRuntime::with_batch_templates(config, Arc::clone(&templates), true)
+                .unwrap();
+            let out1 = rt1.sql_validated(&query, &t1, None).await.unwrap();
+            let plan_text = rt1
+                .metrics()
+                .last()
+                .map_or("", |m| m.physical_plan.as_str())
+                .to_owned();
+            assert!(
+                plan_text.contains("CalcFlowNativeProjectionExec"),
+                "expected CalcFlowNativeProjectionExec for `{sql}`, got:\n{plan_text}"
+            );
+
+            // Rebind without creating a SessionContext on second call.
+            let t2 = make_tables(256);
+            let rt2 = DataFusionRuntime::with_batch_templates(config, Arc::clone(&templates), true)
+                .unwrap();
+            let out2 = rt2.sql_validated(&query, &t2, None).await.unwrap();
+            assert_eq!(rt2.metrics()[0].session_state_create_ns, 0);
+
+            let ref_rt = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+            let ref1 = ref_rt.sql_ordered(&query, &t1, None).await.unwrap();
+            let ref2 = ref_rt.sql_ordered(&query, &t2, None).await.unwrap();
+            let cat = |b: &Batch| {
+                datafusion::arrow::compute::concat_batches(
+                    b.table_payload().unwrap().schema(),
+                    b.table_payload().unwrap().batches(),
+                )
+                .unwrap()
+            };
+            assert_eq!(cat(&out1), cat(&ref1), "mismatch on `{sql}` (8192)");
+            assert_eq!(cat(&out2), cat(&ref2), "mismatch on `{sql}` (256)");
+        }
+    }
 }

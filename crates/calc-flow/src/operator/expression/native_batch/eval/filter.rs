@@ -5,17 +5,27 @@ use std::{ops::Range, sync::Arc};
 
 use datafusion::arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, BooleanBufferBuilder, Float64Array, Int64Array, StringArray,
-        StringBuilder, UInt64Array,
+        Array, ArrayRef, BooleanArray, BooleanBufferBuilder, Float32Array, Float64Array,
+        Int32Array, Int64Array, StringArray, StringBuilder, UInt64Array,
     },
-    buffer::NullBuffer,
+    buffer::{NullBuffer, ScalarBuffer},
     compute::filter as arrow_filter,
     record_batch::RecordBatch,
 };
 
 use super::{
-    BoolExpr, CmpOp, EvalFallback, FloatExpr, IntExpr, collect_float_nulls, collect_int_nulls,
-    eval_f64_vec, eval_i64_vec, f64_col, i64_col, union_nulls,
+    BoolExpr, CmpOp, EvalFallback, Float32Expr, FloatExpr, InListKind, Int32Expr, IntExpr,
+    NullCheckTarget, Utf8Expr,
+    case_coalesce::{
+        eval_bool_case_sel, eval_bool_case_slice, eval_bool_coalesce_sel, eval_bool_coalesce_slice,
+    },
+    eval_f64_array_sel, eval_f64_array_slice, eval_i64_array_sel, eval_i64_array_slice, f64_col,
+    i64_col,
+    typed::{
+        bool_col, eval_f32_array_sel, eval_f32_array_slice, eval_i32_array_sel,
+        eval_i32_array_slice, eval_utf8_vec_sel, eval_utf8_vec_slice, f32_col, i32_col, utf8_col,
+    },
+    union_nulls,
 };
 
 /// Selected row indices within one `RecordBatch` chunk, with lazy `BooleanArray`
@@ -48,24 +58,33 @@ impl FilterSelection {
     }
 }
 
-#[allow(
-    clippy::float_cmp,
-    reason = "SQL equality/inequality comparison uses exact IEEE-754 semantics"
-)]
+/// Exact IEEE-754 `totalOrder` comparison matching `arrow-ord::cmp` / `DataFusion`.
 #[inline]
-fn cmp_f64(op: CmpOp, a: f64, b: f64) -> bool {
+pub(super) fn cmp_f64_total(op: CmpOp, a: f64, b: f64) -> bool {
     match op {
-        CmpOp::Eq => a == b,
-        CmpOp::NotEq => a != b,
-        CmpOp::Lt => a < b,
-        CmpOp::LtEq => a <= b,
-        CmpOp::Gt => a > b,
-        CmpOp::GtEq => a >= b,
+        CmpOp::Eq => a.to_bits() == b.to_bits(),
+        CmpOp::NotEq => a.to_bits() != b.to_bits(),
+        CmpOp::Lt => a.total_cmp(&b).is_lt(),
+        CmpOp::LtEq => a.total_cmp(&b).is_le(),
+        CmpOp::Gt => a.total_cmp(&b).is_gt(),
+        CmpOp::GtEq => a.total_cmp(&b).is_ge(),
     }
 }
 
 #[inline]
-const fn cmp_i64(op: CmpOp, a: i64, b: i64) -> bool {
+fn cmp_f32_total(op: CmpOp, a: f32, b: f32) -> bool {
+    match op {
+        CmpOp::Eq => a.to_bits() == b.to_bits(),
+        CmpOp::NotEq => a.to_bits() != b.to_bits(),
+        CmpOp::Lt => a.total_cmp(&b).is_lt(),
+        CmpOp::LtEq => a.total_cmp(&b).is_le(),
+        CmpOp::Gt => a.total_cmp(&b).is_gt(),
+        CmpOp::GtEq => a.total_cmp(&b).is_ge(),
+    }
+}
+
+#[inline]
+fn cmp_ord<T: Ord + Copy>(op: CmpOp, a: T, b: T) -> bool {
     match op {
         CmpOp::Eq => a == b,
         CmpOp::NotEq => a != b,
@@ -99,7 +118,7 @@ const fn trit_or(a: u8, b: u8) -> u8 {
 }
 
 /// Evaluates `pred` over `batch[range]` into a `FilterSelection` using
-/// zero-copy column borrows and a fused non-null fast path for conjunctions.
+/// zero-copy column borrows and a fused non-null fast path for N-way conjunctions.
 pub(crate) fn eval_filter_selection(
     pred: &BoolExpr,
     batch: &RecordBatch,
@@ -128,144 +147,109 @@ pub(crate) fn eval_filter_selection(
 
 enum LeafPred<'a> {
     F64Lit(CmpOp, &'a [f64], f64),
+    F32Lit(CmpOp, &'a [f32], f32),
     I64Lit(CmpOp, &'a [i64], i64),
-}
-
-#[allow(
-    clippy::float_cmp,
-    reason = "SQL equality/inequality comparison uses exact IEEE-754 semantics"
-)]
-fn fill_f64_flags(op: CmpOp, vals: &[f64], lit: f64, out: &mut [u8]) {
-    match op {
-        CmpOp::Eq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v == lit)),
-        CmpOp::NotEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v != lit)),
-        CmpOp::Lt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v < lit)),
-        CmpOp::LtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v <= lit)),
-        CmpOp::Gt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v > lit)),
-        CmpOp::GtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v >= lit)),
-    }
-}
-
-#[allow(
-    clippy::float_cmp,
-    reason = "SQL equality/inequality comparison uses exact IEEE-754 semantics"
-)]
-fn and_f64_flags(op: CmpOp, vals: &[f64], lit: f64, out: &mut [u8]) {
-    match op {
-        CmpOp::Eq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v == lit)),
-        CmpOp::NotEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v != lit)),
-        CmpOp::Lt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v < lit)),
-        CmpOp::LtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v <= lit)),
-        CmpOp::Gt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v > lit)),
-        CmpOp::GtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v >= lit)),
-    }
-}
-
-fn fill_i64_flags(op: CmpOp, vals: &[i64], lit: i64, out: &mut [u8]) {
-    match op {
-        CmpOp::Eq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v == lit)),
-        CmpOp::NotEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v != lit)),
-        CmpOp::Lt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v < lit)),
-        CmpOp::LtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v <= lit)),
-        CmpOp::Gt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v > lit)),
-        CmpOp::GtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o = u8::from(v >= lit)),
-    }
-}
-
-fn and_i64_flags(op: CmpOp, vals: &[i64], lit: i64, out: &mut [u8]) {
-    match op {
-        CmpOp::Eq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v == lit)),
-        CmpOp::NotEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v != lit)),
-        CmpOp::Lt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v < lit)),
-        CmpOp::LtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v <= lit)),
-        CmpOp::Gt => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v > lit)),
-        CmpOp::GtEq => out
-            .iter_mut()
-            .zip(vals)
-            .for_each(|(o, &v)| *o &= u8::from(v >= lit)),
-    }
+    I32Lit(CmpOp, &'a [i32], i32),
+    IsNotNull(Option<&'a NullBuffer>, Range<usize>),
+    Utf8In(&'a StringArray, Range<usize>, &'a [String], bool),
 }
 
 fn fill_leaf_flags(leaf: &LeafPred<'_>, out: &mut [u8]) {
-    match *leaf {
-        LeafPred::F64Lit(op, vals, lit) => fill_f64_flags(op, vals, lit, out),
-        LeafPred::I64Lit(op, vals, lit) => fill_i64_flags(op, vals, lit, out),
+    match leaf {
+        LeafPred::F64Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o = u8::from(cmp_f64_total(*op, v, *lit))),
+        LeafPred::F32Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o = u8::from(cmp_f32_total(*op, v, *lit))),
+        LeafPred::I64Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v, *lit))),
+        LeafPred::I32Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o = u8::from(cmp_ord(*op, v, *lit))),
+        LeafPred::IsNotNull(nulls, range) => fill_is_not_null(*nulls, range, out),
+        LeafPred::Utf8In(arr, range, values, negated) => {
+            fill_utf8_in(arr, range, values, *negated, out);
+        }
     }
 }
 
 fn and_leaf_flags(leaf: &LeafPred<'_>, out: &mut [u8]) {
-    match *leaf {
-        LeafPred::F64Lit(op, vals, lit) => and_f64_flags(op, vals, lit, out),
-        LeafPred::I64Lit(op, vals, lit) => and_i64_flags(op, vals, lit, out),
+    match leaf {
+        LeafPred::F64Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o &= u8::from(cmp_f64_total(*op, v, *lit))),
+        LeafPred::F32Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o &= u8::from(cmp_f32_total(*op, v, *lit))),
+        LeafPred::I64Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v, *lit))),
+        LeafPred::I32Lit(op, vals, lit) => out
+            .iter_mut()
+            .zip(*vals)
+            .for_each(|(o, &v)| *o &= u8::from(cmp_ord(*op, v, *lit))),
+        LeafPred::IsNotNull(nulls, range) => and_is_not_null(*nulls, range, out),
+        LeafPred::Utf8In(arr, range, values, negated) => {
+            and_utf8_in(arr, range, values, *negated, out);
+        }
+    }
+}
+
+fn fill_is_not_null(nulls: Option<&NullBuffer>, range: &Range<usize>, out: &mut [u8]) {
+    match nulls {
+        None => out.fill(1),
+        Some(mask) => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = u8::from(mask.is_valid(range.start + i));
+            }
+        }
+    }
+}
+
+fn and_is_not_null(nulls: Option<&NullBuffer>, range: &Range<usize>, out: &mut [u8]) {
+    if let Some(mask) = nulls {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o &= u8::from(mask.is_valid(range.start + i));
+        }
+    }
+}
+
+fn fill_utf8_in(
+    arr: &StringArray,
+    range: &Range<usize>,
+    values: &[String],
+    negated: bool,
+    out: &mut [u8],
+) {
+    for (i, o) in out.iter_mut().enumerate() {
+        let s = arr.value(range.start + i);
+        let hit = values.iter().any(|v| v.as_str() == s);
+        *o = u8::from(hit ^ negated);
+    }
+}
+
+fn and_utf8_in(
+    arr: &StringArray,
+    range: &Range<usize>,
+    values: &[String],
+    negated: bool,
+    out: &mut [u8],
+) {
+    for (i, o) in out.iter_mut().enumerate() {
+        if *o != 0 {
+            let s = arr.value(range.start + i);
+            let hit = values.iter().any(|v| v.as_str() == s);
+            *o = u8::from(hit ^ negated);
+        }
     }
 }
 
@@ -279,31 +263,86 @@ fn collect_flags_indices(flags: &[u8], start: usize) -> Vec<usize> {
     sel
 }
 
-fn match_non_null_leaf<'a>(
-    expr: &BoolExpr,
+fn match_non_null_cmp<'a>(
+    expr: &'a BoolExpr,
     batch: &'a RecordBatch,
     range: &Range<usize>,
 ) -> Option<LeafPred<'a>> {
     match expr {
-        BoolExpr::CmpFloat {
-            op,
-            left: FloatExpr::Col(idx),
-            right: FloatExpr::Lit(lit),
-        } if batch.column(*idx).null_count() == 0 => Some(LeafPred::F64Lit(
-            *op,
-            &f64_col(batch, *idx).values()[range.clone()],
-            *lit,
-        )),
-        BoolExpr::CmpInt {
-            op,
-            left: IntExpr::Col(idx),
-            right: IntExpr::Lit(lit),
-        } if batch.column(*idx).null_count() == 0 => Some(LeafPred::I64Lit(
-            *op,
-            &i64_col(batch, *idx).values()[range.clone()],
-            *lit,
-        )),
+        BoolExpr::CmpFloat { op, left, right } => {
+            let (FloatExpr::Col(idx), FloatExpr::Lit(lit)) = (left.as_ref(), right.as_ref()) else {
+                return None;
+            };
+            (batch.column(*idx).null_count() == 0)
+                .then(|| LeafPred::F64Lit(*op, &f64_col(batch, *idx).values()[range.clone()], *lit))
+        }
+        BoolExpr::CmpF32 { op, left, right } => {
+            let (Float32Expr::Col(idx), Float32Expr::Lit(lit)) = (left.as_ref(), right.as_ref())
+            else {
+                return None;
+            };
+            (batch.column(*idx).null_count() == 0)
+                .then(|| LeafPred::F32Lit(*op, &f32_col(batch, *idx).values()[range.clone()], *lit))
+        }
+        BoolExpr::CmpInt { op, left, right } => {
+            let (IntExpr::Col(idx), IntExpr::Lit(lit)) = (left.as_ref(), right.as_ref()) else {
+                return None;
+            };
+            (batch.column(*idx).null_count() == 0)
+                .then(|| LeafPred::I64Lit(*op, &i64_col(batch, *idx).values()[range.clone()], *lit))
+        }
+        BoolExpr::CmpI32 { op, left, right } => {
+            let (Int32Expr::Col(idx), Int32Expr::Lit(lit)) = (left.as_ref(), right.as_ref()) else {
+                return None;
+            };
+            (batch.column(*idx).null_count() == 0)
+                .then(|| LeafPred::I32Lit(*op, &i32_col(batch, *idx).values()[range.clone()], *lit))
+        }
         _ => None,
+    }
+}
+
+fn match_non_null_leaf<'a>(
+    expr: &'a BoolExpr,
+    batch: &'a RecordBatch,
+    range: &Range<usize>,
+) -> Option<LeafPred<'a>> {
+    if let Some(cmp) = match_non_null_cmp(expr, batch, range) {
+        return Some(cmp);
+    }
+    match expr {
+        BoolExpr::IsNull {
+            target: NullCheckTarget::Col(idx),
+            negated: true,
+        } => Some(LeafPred::IsNotNull(
+            batch.column(*idx).nulls(),
+            range.clone(),
+        )),
+        BoolExpr::InList {
+            list:
+                InListKind::Utf8 {
+                    expr: target,
+                    values,
+                    has_null: false,
+                },
+            negated,
+        } => {
+            let Utf8Expr::Col(idx) = target.as_ref() else {
+                return None;
+            };
+            (batch.column(*idx).null_count() == 0)
+                .then(|| LeafPred::Utf8In(utf8_col(batch, *idx), range.clone(), values, *negated))
+        }
+        _ => None,
+    }
+}
+
+fn collect_conjunction<'a>(expr: &'a BoolExpr, out: &mut Vec<&'a BoolExpr>) {
+    if let BoolExpr::And(lhs, rhs) = expr {
+        collect_conjunction(lhs, out);
+        collect_conjunction(rhs, out);
+    } else {
+        out.push(expr);
     }
 }
 
@@ -312,19 +351,19 @@ fn try_direct_selection(
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Option<Vec<usize>> {
-    if let Some(leaf) = match_non_null_leaf(pred, batch, range) {
-        let mut flags = vec![0_u8; range.len()];
-        fill_leaf_flags(&leaf, &mut flags);
-        return Some(collect_flags_indices(&flags, range.start));
+    let mut terms = Vec::new();
+    collect_conjunction(pred, &mut terms);
+    let mut leaves = Vec::with_capacity(terms.len());
+    for term in terms {
+        leaves.push(match_non_null_leaf(term, batch, range)?);
     }
-    let BoolExpr::And(lhs, rhs) = pred else {
-        return None;
-    };
-    let a = match_non_null_leaf(lhs, batch, range)?;
-    let b = match_non_null_leaf(rhs, batch, range)?;
+    // Evaluate cheap numeric / null-bitmap leaves before string IN comparisons.
+    leaves.sort_by_key(|leaf| usize::from(matches!(leaf, LeafPred::Utf8In(..))));
     let mut flags = vec![0_u8; range.len()];
-    fill_leaf_flags(&a, &mut flags);
-    and_leaf_flags(&b, &mut flags);
+    fill_leaf_flags(&leaves[0], &mut flags);
+    for leaf in &leaves[1..] {
+        and_leaf_flags(leaf, &mut flags);
+    }
     Some(collect_flags_indices(&flags, range.start))
 }
 
@@ -344,219 +383,606 @@ fn negate_trits(mut v: Vec<u8>) -> Vec<u8> {
     v
 }
 
-fn eval_bool_pair(
-    left: &BoolExpr,
-    right: &BoolExpr,
-    batch: &RecordBatch,
-    range: &Range<usize>,
-    op: fn(u8, u8) -> u8,
-) -> Result<Vec<u8>, EvalFallback> {
-    let a = eval_bool_trits(left, batch, range)?;
-    let b = eval_bool_trits(right, batch, range)?;
-    Ok(combine_trits(a, &b, op))
-}
+// ---------- Range-based 3-valued Bool evaluation ----------
 
-fn eval_bool_trits(
+pub(super) fn eval_bool_trits(
     expr: &BoolExpr,
     batch: &RecordBatch,
     range: &Range<usize>,
 ) -> Result<Vec<u8>, EvalFallback> {
     match expr {
-        BoolExpr::CmpFloat { op, left, right } => eval_cmp_float(*op, left, right, batch, range),
-        BoolExpr::CmpInt { op, left, right } => eval_cmp_int(*op, left, right, batch, range),
-        BoolExpr::And(l, r) => eval_bool_pair(l, r, batch, range, trit_and),
-        BoolExpr::Or(l, r) => eval_bool_pair(l, r, batch, range, trit_or),
+        BoolExpr::Col(idx) => Ok(eval_bool_col_slice(bool_col(batch, *idx), range)),
+        BoolExpr::Lit(val) => Ok(vec![val.map_or(2, u8::from); range.len()]),
+        BoolExpr::And(l, r) => Ok(combine_trits(
+            eval_bool_trits(l, batch, range)?,
+            &eval_bool_trits(r, batch, range)?,
+            trit_and,
+        )),
+        BoolExpr::Or(l, r) => Ok(combine_trits(
+            eval_bool_trits(l, batch, range)?,
+            &eval_bool_trits(r, batch, range)?,
+            trit_or,
+        )),
         BoolExpr::Not(inner) => Ok(negate_trits(eval_bool_trits(inner, batch, range)?)),
+        BoolExpr::IsNull { target, negated } => eval_is_null_slice(target, *negated, batch, range),
+        BoolExpr::InList { list, negated } => eval_in_list_slice(list, *negated, batch, range),
+        BoolExpr::Case {
+            branches,
+            else_expr,
+        } => eval_bool_case_slice(branches, else_expr.as_deref(), batch, range),
+        BoolExpr::Coalesce(args) => eval_bool_coalesce_slice(args, batch, range),
+        other => eval_bool_cmp_slice(other, batch, range),
     }
 }
 
-enum BorrowedF64<'a> {
-    Slice(&'a [f64]),
-    Owned(Vec<f64>),
+fn eval_bool_col_slice(arr: &BooleanArray, range: &Range<usize>) -> Vec<u8> {
+    range
+        .clone()
+        .map(|i| {
+            if arr.is_valid(i) {
+                u8::from(arr.value(i))
+            } else {
+                2
+            }
+        })
+        .collect()
 }
 
-impl BorrowedF64<'_> {
-    fn as_slice(&self) -> &[f64] {
-        match self {
-            Self::Slice(s) => s,
-            Self::Owned(v) => v,
+fn eval_bool_cmp_num_slice(
+    expr: &BoolExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    match expr {
+        BoolExpr::CmpFloat { op, left, right } => {
+            let (lv, ln) = eval_f64_array_slice(left, batch, range)?;
+            let (rv, rn) = eval_f64_array_slice(right, batch, range)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
+                cmp_f64_total(*op, a, b)
+            }))
+        }
+        BoolExpr::CmpF32 { op, left, right } => {
+            let (lv, ln) = eval_f32_array_slice(left, batch, range)?;
+            let (rv, rn) = eval_f32_array_slice(right, batch, range)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
+                cmp_f32_total(*op, a, b)
+            }))
+        }
+        _ => eval_bool_cmp_int_slice(expr, batch, range),
+    }
+}
+
+fn eval_bool_cmp_int_slice(
+    expr: &BoolExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    match expr {
+        BoolExpr::CmpInt { op, left, right } => {
+            let (lv, ln) = eval_i64_array_slice(left, batch, range)?;
+            let (rv, rn) = eval_i64_array_slice(right, batch, range)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
+                cmp_ord(*op, a, b)
+            }))
+        }
+        BoolExpr::CmpI32 { op, left, right } => {
+            let (lv, ln) = eval_i32_array_slice(left, batch, range)?;
+            let (rv, rn) = eval_i32_array_slice(right, batch, range)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
+                cmp_ord(*op, a, b)
+            }))
+        }
+        _ => Err(EvalFallback),
+    }
+}
+
+fn eval_bool_cmp_slice(
+    expr: &BoolExpr,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    match expr {
+        BoolExpr::CmpBool { op, left, right } => {
+            let lt = eval_bool_trits(left, batch, range)?;
+            let rt = eval_bool_trits(right, batch, range)?;
+            Ok(cmp_trit_slices(*op, &lt, &rt))
+        }
+        BoolExpr::CmpUtf8 { op, left, right } => {
+            let lv = eval_utf8_vec_slice(left, batch, range)?;
+            let rv = eval_utf8_vec_slice(right, batch, range)?;
+            Ok(cmp_opt_slices(*op, &lv, &rv))
+        }
+        other => eval_bool_cmp_num_slice(other, batch, range),
+    }
+}
+
+fn cmp_slices<T: Copy>(
+    lv: &[T],
+    rv: &[T],
+    nulls: Option<&NullBuffer>,
+    cmp: impl Fn(T, T) -> bool,
+) -> Vec<u8> {
+    if let Some(mask) = nulls {
+        return lv
+            .iter()
+            .zip(rv)
+            .enumerate()
+            .map(|(i, (&a, &b))| {
+                if mask.is_valid(i) {
+                    u8::from(cmp(a, b))
+                } else {
+                    2
+                }
+            })
+            .collect();
+    }
+    lv.iter()
+        .zip(rv)
+        .map(|(&a, &b)| u8::from(cmp(a, b)))
+        .collect()
+}
+
+fn cmp_trit_slices(op: CmpOp, lt: &[u8], rt: &[u8]) -> Vec<u8> {
+    lt.iter()
+        .zip(rt)
+        .map(|(&a, &b)| {
+            if a == 2 || b == 2 {
+                2
+            } else {
+                u8::from(cmp_ord(op, a == 1, b == 1))
+            }
+        })
+        .collect()
+}
+
+fn cmp_opt_slices(op: CmpOp, lv: &[Option<String>], rv: &[Option<String>]) -> Vec<u8> {
+    lv.iter()
+        .zip(rv)
+        .map(|(a, b)| match (a, b) {
+            (Some(sa), Some(sb)) => u8::from(cmp_ord(op, sa.as_str(), sb.as_str())),
+            _ => 2,
+        })
+        .collect()
+}
+
+fn nulls_to_is_null_trits(nulls: Option<&NullBuffer>, len: usize, negated: bool) -> Vec<u8> {
+    match nulls {
+        None => vec![u8::from(negated); len],
+        Some(mask) => (0..len)
+            .map(|i| u8::from(mask.is_null(i) ^ negated))
+            .collect(),
+    }
+}
+
+fn eval_is_null_slice(
+    target: &NullCheckTarget,
+    negated: bool,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    let len = range.len();
+    match target {
+        NullCheckTarget::Col(idx) => {
+            let nulls = batch
+                .column(*idx)
+                .nulls()
+                .map(|m| m.slice(range.start, len));
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), len, negated))
+        }
+        NullCheckTarget::Float(e) => {
+            let (_, nulls) = eval_f64_array_slice(e, batch, range)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), len, negated))
+        }
+        NullCheckTarget::Float32(e) => {
+            let (_, nulls) = eval_f32_array_slice(e, batch, range)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), len, negated))
+        }
+        NullCheckTarget::Int(e) => {
+            let (_, nulls) = eval_i64_array_slice(e, batch, range)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), len, negated))
+        }
+        NullCheckTarget::Int32(e) => {
+            let (_, nulls) = eval_i32_array_slice(e, batch, range)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), len, negated))
+        }
+        NullCheckTarget::Bool(e) => {
+            let trits = eval_bool_trits(e, batch, range)?;
+            Ok(trits
+                .into_iter()
+                .map(|t| u8::from((t == 2) ^ negated))
+                .collect())
+        }
+        NullCheckTarget::Utf8(e) => {
+            let vals = eval_utf8_vec_slice(e, batch, range)?;
+            Ok(vals
+                .into_iter()
+                .map(|v| u8::from(v.is_none() ^ negated))
+                .collect())
         }
     }
 }
 
-fn borrow_or_eval_f64<'a>(
-    expr: &FloatExpr,
-    batch: &'a RecordBatch,
-    range: &Range<usize>,
-    nulls: Option<&NullBuffer>,
-) -> Result<BorrowedF64<'a>, EvalFallback> {
-    if let FloatExpr::Col(idx) = expr {
-        return Ok(BorrowedF64::Slice(
-            &f64_col(batch, *idx).values()[range.clone()],
-        ));
+#[inline]
+const fn in_list_trit(found: bool, has_null: bool, negated: bool) -> u8 {
+    if found {
+        if negated { 0 } else { 1 }
+    } else if has_null {
+        2
+    } else if negated {
+        1
+    } else {
+        0
     }
-    eval_f64_vec(expr, batch, range, nulls).map(BorrowedF64::Owned)
 }
 
-enum BorrowedI64<'a> {
-    Slice(&'a [i64]),
-    Owned(Vec<i64>),
+fn eval_in_primitive<T: Copy>(
+    vals: &[T],
+    nulls: Option<&NullBuffer>,
+    has_null: bool,
+    negated: bool,
+    contains: impl Fn(T) -> bool,
+) -> Vec<u8> {
+    vals.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if nulls.is_some_and(|m| m.is_null(i)) {
+                2
+            } else {
+                in_list_trit(contains(v), has_null, negated)
+            }
+        })
+        .collect()
 }
 
-impl BorrowedI64<'_> {
-    fn as_slice(&self) -> &[i64] {
-        match self {
-            Self::Slice(s) => s,
-            Self::Owned(v) => v,
+fn eval_in_list_slice(
+    list: &InListKind,
+    negated: bool,
+    batch: &RecordBatch,
+    range: &Range<usize>,
+) -> Result<Vec<u8>, EvalFallback> {
+    match list {
+        InListKind::F64 {
+            expr,
+            bits,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_f64_array_slice(expr, batch, range)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| bits.contains(&v.to_bits()),
+            ))
+        }
+        InListKind::F32 {
+            expr,
+            bits,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_f32_array_slice(expr, batch, range)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| bits.contains(&v.to_bits()),
+            ))
+        }
+        InListKind::I64 {
+            expr,
+            values,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_i64_array_slice(expr, batch, range)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| values.contains(&v),
+            ))
+        }
+        InListKind::I32 {
+            expr,
+            values,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_i32_array_slice(expr, batch, range)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| values.contains(&v),
+            ))
+        }
+        InListKind::Utf8 {
+            expr,
+            values,
+            has_null,
+        } => {
+            let vals = eval_utf8_vec_slice(expr, batch, range)?;
+            Ok(eval_in_utf8(&vals, values, *has_null, negated))
         }
     }
 }
 
-fn borrow_or_eval_i64<'a>(
-    expr: &IntExpr,
-    batch: &'a RecordBatch,
-    range: &Range<usize>,
-    nulls: Option<&NullBuffer>,
-) -> Result<BorrowedI64<'a>, EvalFallback> {
-    if let IntExpr::Col(idx) = expr {
-        return Ok(BorrowedI64::Slice(
-            &i64_col(batch, *idx).values()[range.clone()],
-        ));
-    }
-    eval_i64_vec(expr, batch, range, nulls).map(BorrowedI64::Owned)
+fn eval_in_utf8(
+    vals: &[Option<String>],
+    list: &[String],
+    has_null: bool,
+    negated: bool,
+) -> Vec<u8> {
+    vals.iter()
+        .map(|v| match v {
+            None => 2,
+            Some(s) => in_list_trit(list.iter().any(|x| x == s), has_null, negated),
+        })
+        .collect()
 }
 
-fn eval_cmp_float(
+// ---------- Selected-rows 3-valued Bool evaluation ----------
+
+pub(super) fn eval_bool_trits_sel(
+    expr: &BoolExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    match expr {
+        BoolExpr::Col(idx) => {
+            let arr = bool_col(batch, *idx);
+            Ok(sel
+                .iter()
+                .map(|&i| {
+                    if arr.is_valid(i) {
+                        u8::from(arr.value(i))
+                    } else {
+                        2
+                    }
+                })
+                .collect())
+        }
+        BoolExpr::Lit(val) => Ok(vec![val.map_or(2, u8::from); sel.len()]),
+        BoolExpr::And(l, r) => Ok(combine_trits(
+            eval_bool_trits_sel(l, batch, sel)?,
+            &eval_bool_trits_sel(r, batch, sel)?,
+            trit_and,
+        )),
+        BoolExpr::Or(l, r) => Ok(combine_trits(
+            eval_bool_trits_sel(l, batch, sel)?,
+            &eval_bool_trits_sel(r, batch, sel)?,
+            trit_or,
+        )),
+        BoolExpr::Not(inner) => Ok(negate_trits(eval_bool_trits_sel(inner, batch, sel)?)),
+        BoolExpr::IsNull { target, negated } => eval_is_null_sel(target, *negated, batch, sel),
+        BoolExpr::InList { list, negated } => eval_in_list_sel(list, *negated, batch, sel),
+        BoolExpr::Case {
+            branches,
+            else_expr,
+        } => eval_bool_case_sel(branches, else_expr.as_deref(), batch, sel),
+        BoolExpr::Coalesce(args) => eval_bool_coalesce_sel(args, batch, sel),
+        other => eval_bool_cmp_sel(other, batch, sel),
+    }
+}
+
+fn eval_cmp_f64_sel(
     op: CmpOp,
     left: &FloatExpr,
     right: &FloatExpr,
     batch: &RecordBatch,
-    range: &Range<usize>,
+    sel: &[usize],
 ) -> Result<Vec<u8>, EvalFallback> {
-    let nulls = union_nulls(
-        collect_float_nulls(left, batch, range).as_ref(),
-        collect_float_nulls(right, batch, range).as_ref(),
-    );
-    let lv = borrow_or_eval_f64(left, batch, range, nulls.as_ref())?;
-    let mut out = vec![0_u8; range.len()];
-    if let FloatExpr::Lit(lit) = *right {
-        fill_cmp_f64_scalar(op, lv.as_slice(), lit, nulls.as_ref(), &mut out);
-        return Ok(out);
+    if let (FloatExpr::Col(idx), FloatExpr::Lit(lit)) = (left, right) {
+        let col = f64_col(batch, *idx);
+        let vals = col.values();
+        return Ok(if let Some(nulls) = col.nulls() {
+            sel.iter()
+                .map(|&i| {
+                    if nulls.is_valid(i) {
+                        u8::from(cmp_f64_total(op, vals[i], *lit))
+                    } else {
+                        2
+                    }
+                })
+                .collect()
+        } else {
+            sel.iter()
+                .map(|&i| u8::from(cmp_f64_total(op, vals[i], *lit)))
+                .collect()
+        });
     }
-    let rv = borrow_or_eval_f64(right, batch, range, nulls.as_ref())?;
-    fill_cmp_f64_slice(op, lv.as_slice(), rv.as_slice(), nulls.as_ref(), &mut out);
-    Ok(out)
+    let (lv, ln) = eval_f64_array_sel(left, batch, sel)?;
+    let (rv, rn) = eval_f64_array_sel(right, batch, sel)?;
+    Ok(cmp_slices(
+        &lv,
+        &rv,
+        union_nulls(ln.as_ref(), rn.as_ref()).as_ref(),
+        |a, b| cmp_f64_total(op, a, b),
+    ))
 }
 
-fn fill_cmp_f64_scalar(
-    op: CmpOp,
-    lv: &[f64],
-    lit: f64,
-    nulls: Option<&NullBuffer>,
-    out: &mut [u8],
-) {
-    if let Some(mask) = nulls {
-        for (i, (&a, slot)) in lv.iter().zip(out.iter_mut()).enumerate() {
-            *slot = if mask.is_valid(i) {
-                u8::from(cmp_f64(op, a, lit))
-            } else {
-                2
-            };
-        }
-        return;
-    }
-    for (&a, slot) in lv.iter().zip(out.iter_mut()) {
-        *slot = u8::from(cmp_f64(op, a, lit));
-    }
-}
-
-fn fill_cmp_f64_slice(
-    op: CmpOp,
-    lv: &[f64],
-    rv: &[f64],
-    nulls: Option<&NullBuffer>,
-    out: &mut [u8],
-) {
-    if let Some(mask) = nulls {
-        for (i, ((&a, &b), slot)) in lv.iter().zip(rv).zip(out.iter_mut()).enumerate() {
-            *slot = if mask.is_valid(i) {
-                u8::from(cmp_f64(op, a, b))
-            } else {
-                2
-            };
-        }
-        return;
-    }
-    for ((&a, &b), slot) in lv.iter().zip(rv).zip(out.iter_mut()) {
-        *slot = u8::from(cmp_f64(op, a, b));
-    }
-}
-
-fn eval_cmp_int(
-    op: CmpOp,
-    left: &IntExpr,
-    right: &IntExpr,
+fn eval_bool_cmp_int_sel(
+    expr: &BoolExpr,
     batch: &RecordBatch,
-    range: &Range<usize>,
+    sel: &[usize],
 ) -> Result<Vec<u8>, EvalFallback> {
-    let nulls = union_nulls(
-        collect_int_nulls(left, batch, range).as_ref(),
-        collect_int_nulls(right, batch, range).as_ref(),
-    );
-    let lv = borrow_or_eval_i64(left, batch, range, nulls.as_ref())?;
-    let mut out = vec![0_u8; range.len()];
-    if let IntExpr::Lit(lit) = *right {
-        fill_cmp_i64_scalar(op, lv.as_slice(), lit, nulls.as_ref(), &mut out);
-        return Ok(out);
-    }
-    let rv = borrow_or_eval_i64(right, batch, range, nulls.as_ref())?;
-    fill_cmp_i64_slice(op, lv.as_slice(), rv.as_slice(), nulls.as_ref(), &mut out);
-    Ok(out)
-}
-
-fn fill_cmp_i64_scalar(
-    op: CmpOp,
-    lv: &[i64],
-    lit: i64,
-    nulls: Option<&NullBuffer>,
-    out: &mut [u8],
-) {
-    if let Some(mask) = nulls {
-        for (i, (&a, slot)) in lv.iter().zip(out.iter_mut()).enumerate() {
-            *slot = if mask.is_valid(i) {
-                u8::from(cmp_i64(op, a, lit))
-            } else {
-                2
-            };
+    match expr {
+        BoolExpr::CmpInt { op, left, right } => {
+            let (lv, ln) = eval_i64_array_sel(left, batch, sel)?;
+            let (rv, rn) = eval_i64_array_sel(right, batch, sel)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
+                cmp_ord(*op, a, b)
+            }))
         }
-        return;
-    }
-    for (&a, slot) in lv.iter().zip(out.iter_mut()) {
-        *slot = u8::from(cmp_i64(op, a, lit));
+        BoolExpr::CmpI32 { op, left, right } => {
+            let (lv, ln) = eval_i32_array_sel(left, batch, sel)?;
+            let (rv, rn) = eval_i32_array_sel(right, batch, sel)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
+                cmp_ord(*op, a, b)
+            }))
+        }
+        _ => Err(EvalFallback),
     }
 }
 
-fn fill_cmp_i64_slice(
-    op: CmpOp,
-    lv: &[i64],
-    rv: &[i64],
-    nulls: Option<&NullBuffer>,
-    out: &mut [u8],
-) {
-    if let Some(mask) = nulls {
-        for (i, ((&a, &b), slot)) in lv.iter().zip(rv).zip(out.iter_mut()).enumerate() {
-            *slot = if mask.is_valid(i) {
-                u8::from(cmp_i64(op, a, b))
-            } else {
-                2
-            };
+fn eval_bool_cmp_sel(
+    expr: &BoolExpr,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    match expr {
+        BoolExpr::CmpFloat { op, left, right } => eval_cmp_f64_sel(*op, left, right, batch, sel),
+        BoolExpr::CmpF32 { op, left, right } => {
+            let (lv, ln) = eval_f32_array_sel(left, batch, sel)?;
+            let (rv, rn) = eval_f32_array_sel(right, batch, sel)?;
+            let nulls = union_nulls(ln.as_ref(), rn.as_ref());
+            Ok(cmp_slices(&lv, &rv, nulls.as_ref(), |a, b| {
+                cmp_f32_total(*op, a, b)
+            }))
         }
-        return;
-    }
-    for ((&a, &b), slot) in lv.iter().zip(rv).zip(out.iter_mut()) {
-        *slot = u8::from(cmp_i64(op, a, b));
+        BoolExpr::CmpBool { op, left, right } => {
+            let lt = eval_bool_trits_sel(left, batch, sel)?;
+            let rt = eval_bool_trits_sel(right, batch, sel)?;
+            Ok(cmp_trit_slices(*op, &lt, &rt))
+        }
+        BoolExpr::CmpUtf8 { op, left, right } => {
+            let lv = eval_utf8_vec_sel(left, batch, sel)?;
+            let rv = eval_utf8_vec_sel(right, batch, sel)?;
+            Ok(cmp_opt_slices(*op, &lv, &rv))
+        }
+        other => eval_bool_cmp_int_sel(other, batch, sel),
     }
 }
+
+fn eval_is_null_sel(
+    target: &NullCheckTarget,
+    negated: bool,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    match target {
+        NullCheckTarget::Col(idx) => {
+            let col = batch.column(*idx);
+            Ok(sel
+                .iter()
+                .map(|&i| u8::from(col.is_null(i) ^ negated))
+                .collect())
+        }
+        NullCheckTarget::Float(e) => {
+            let (_, nulls) = eval_f64_array_sel(e, batch, sel)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), sel.len(), negated))
+        }
+        NullCheckTarget::Float32(e) => {
+            let (_, nulls) = eval_f32_array_sel(e, batch, sel)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), sel.len(), negated))
+        }
+        NullCheckTarget::Int(e) => {
+            let (_, nulls) = eval_i64_array_sel(e, batch, sel)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), sel.len(), negated))
+        }
+        NullCheckTarget::Int32(e) => {
+            let (_, nulls) = eval_i32_array_sel(e, batch, sel)?;
+            Ok(nulls_to_is_null_trits(nulls.as_ref(), sel.len(), negated))
+        }
+        NullCheckTarget::Bool(e) => {
+            let trits = eval_bool_trits_sel(e, batch, sel)?;
+            Ok(trits
+                .into_iter()
+                .map(|t| u8::from((t == 2) ^ negated))
+                .collect())
+        }
+        NullCheckTarget::Utf8(e) => {
+            let vals = eval_utf8_vec_sel(e, batch, sel)?;
+            Ok(vals
+                .into_iter()
+                .map(|v| u8::from(v.is_none() ^ negated))
+                .collect())
+        }
+    }
+}
+
+fn eval_in_list_sel(
+    list: &InListKind,
+    negated: bool,
+    batch: &RecordBatch,
+    sel: &[usize],
+) -> Result<Vec<u8>, EvalFallback> {
+    match list {
+        InListKind::F64 {
+            expr,
+            bits,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_f64_array_sel(expr, batch, sel)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| bits.contains(&v.to_bits()),
+            ))
+        }
+        InListKind::F32 {
+            expr,
+            bits,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_f32_array_sel(expr, batch, sel)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| bits.contains(&v.to_bits()),
+            ))
+        }
+        InListKind::I64 {
+            expr,
+            values,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_i64_array_sel(expr, batch, sel)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| values.contains(&v),
+            ))
+        }
+        InListKind::I32 {
+            expr,
+            values,
+            has_null,
+        } => {
+            let (vals, nulls) = eval_i32_array_sel(expr, batch, sel)?;
+            Ok(eval_in_primitive(
+                &vals,
+                nulls.as_ref(),
+                *has_null,
+                negated,
+                |v| values.contains(&v),
+            ))
+        }
+        InListKind::Utf8 {
+            expr,
+            values,
+            has_null,
+        } => {
+            let vals = eval_utf8_vec_sel(expr, batch, sel)?;
+            Ok(eval_in_utf8(&vals, values, *has_null, negated))
+        }
+    }
+}
+
+// ---------- Fast pass-through gather ----------
 
 fn gather_non_null_utf8(arr: &StringArray, sel: &[usize]) -> ArrayRef {
     let offsets = arr.value_offsets();
@@ -569,6 +995,27 @@ fn gather_non_null_utf8(arr: &StringArray, sel: &[usize]) -> ArrayRef {
         builder.append_value(arr.value(i));
     }
     Arc::new(builder.finish())
+}
+
+fn try_gather_non_null_extra(col: &ArrayRef, sel: &[usize]) -> Option<ArrayRef> {
+    if let Some(arr) = col.as_any().downcast_ref::<Float32Array>() {
+        let vals = arr.values();
+        let out: Vec<f32> = sel.iter().map(|&i| vals[i]).collect();
+        return Some(Arc::new(Float32Array::from(out)));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
+        let vals = arr.values();
+        let out: Vec<i32> = sel.iter().map(|&i| vals[i]).collect();
+        return Some(Arc::new(Int32Array::from(out)));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<BooleanArray>() {
+        let mut b = BooleanBufferBuilder::new(sel.len());
+        for &i in sel {
+            b.append(arr.value(i));
+        }
+        return Some(Arc::new(BooleanArray::new(b.finish(), None)));
+    }
+    None
 }
 
 fn try_gather_non_null(col: &ArrayRef, sel: &[usize]) -> Option<ArrayRef> {
@@ -593,16 +1040,68 @@ fn try_gather_non_null(col: &ArrayRef, sel: &[usize]) -> Option<ArrayRef> {
     if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
         return Some(gather_non_null_utf8(arr, sel));
     }
+    try_gather_non_null_extra(col, sel)
+}
+
+fn gather_nulls_for_array(nulls: &NullBuffer, sel: &[usize]) -> Option<NullBuffer> {
+    let mut b = BooleanBufferBuilder::new(sel.len());
+    let mut any_null = false;
+    for &i in sel {
+        let valid = nulls.is_valid(i);
+        any_null |= !valid;
+        b.append(valid);
+    }
+    any_null.then(|| NullBuffer::new(b.finish()))
+}
+
+fn try_gather_nullable_primitive(col: &ArrayRef, sel: &[usize]) -> Option<ArrayRef> {
+    let nulls = col.nulls()?;
+    if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
+        let vals = arr.values();
+        let out: Vec<f64> = sel.iter().map(|&i| vals[i]).collect();
+        return Some(Arc::new(Float64Array::new(
+            ScalarBuffer::from(out),
+            gather_nulls_for_array(nulls, sel),
+        )));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+        let vals = arr.values();
+        let out: Vec<i64> = sel.iter().map(|&i| vals[i]).collect();
+        return Some(Arc::new(Int64Array::new(
+            ScalarBuffer::from(out),
+            gather_nulls_for_array(nulls, sel),
+        )));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<Float32Array>() {
+        let vals = arr.values();
+        let out: Vec<f32> = sel.iter().map(|&i| vals[i]).collect();
+        return Some(Arc::new(Float32Array::new(
+            ScalarBuffer::from(out),
+            gather_nulls_for_array(nulls, sel),
+        )));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
+        let vals = arr.values();
+        let out: Vec<i32> = sel.iter().map(|&i| vals[i]).collect();
+        return Some(Arc::new(Int32Array::new(
+            ScalarBuffer::from(out),
+            gather_nulls_for_array(nulls, sel),
+        )));
+    }
     None
 }
 
 /// Gathers a pass-through column directly from `selection.indices` for common
-/// non-null column types, falling back to Arrow `filter` with a lazy mask.
+/// column types (both non-null and nullable primitives), falling back to Arrow
+/// `filter` with a lazy mask.
 pub(crate) fn filter_pass_through(
     col: &ArrayRef,
     selection: &mut FilterSelection,
 ) -> Result<ArrayRef, EvalFallback> {
     if let Some(arr) = try_gather_non_null(col, &selection.indices) {
+        return Ok(arr);
+    }
+    if let Some(arr) = try_gather_nullable_primitive(col, &selection.indices) {
         return Ok(arr);
     }
     let sliced = col.slice(selection.range.start, selection.range.len());

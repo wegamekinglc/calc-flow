@@ -113,6 +113,10 @@ impl PreparedColumnProjection {
         (output.is_none_or(|output| schema == *output)).then_some(Self { indices, schema })
     }
 
+    pub(crate) fn into_parts(self) -> (Vec<usize>, SchemaRef) {
+        (self.indices, self.schema)
+    }
+
     pub(crate) fn shares_input_schema(&self, input: &Batch) -> bool {
         input
             .table_payload()

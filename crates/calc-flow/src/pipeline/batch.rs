@@ -9,6 +9,9 @@ use std::{
 use serde_json::Value;
 
 use crate::datafusion_template::QueryTemplates;
+use crate::operator::expression::native_batch::chain::{
+    ChainStageSpec, ChainStageTemplate, FusedChainOutput, try_execute_fused_chain,
+};
 
 use crate::{
     Batch, BatchOperator, BatchOperatorContext, CalcFlowError, DataFusionConfig, DataFusionRuntime,
@@ -137,6 +140,13 @@ impl CompiledBatchOperator {
         matches!(self, Self::Expression(_) | Self::Sql(_))
     }
 
+    fn batch_fusion_stage(&self) -> Option<ChainStageSpec> {
+        match self {
+            Self::Expression(expr) => expr.batch_fusion_stage(),
+            _ => None,
+        }
+    }
+
     async fn process_shared(
         &self,
         inputs: &BTreeMap<String, Batch>,
@@ -258,6 +268,13 @@ impl BatchOperatorSlot {
         }
     }
 
+    fn batch_fusion_stage(&self) -> Option<ChainStageSpec> {
+        match self {
+            Self::Shared(op) => op.batch_fusion_stage(),
+            Self::Locked(_) => None,
+        }
+    }
+
     async fn uses_shared_datafusion_session(&self) -> bool {
         match self {
             Self::Shared(op) => op.uses_shared_datafusion_session(),
@@ -322,10 +339,19 @@ impl From<CompiledNode<CompiledBatchOperator>> for BatchNode {
     }
 }
 
+#[derive(Clone)]
+enum WaveUnit {
+    Single(usize),
+    FusedExprChain {
+        indices: Vec<usize>,
+        stages: Arc<[ChainStageSpec]>,
+    },
+}
+
 struct BatchPlanCore {
     name: String,
     nodes: Vec<BatchNode>,
-    execution_waves: Vec<Vec<usize>>,
+    execution_waves: Vec<Vec<WaveUnit>>,
     external_inputs: BTreeMap<String, PortEndpoint>,
     external_names: BTreeMap<PortEndpoint, String>,
     external_outputs: BTreeMap<String, PortEndpoint>,
@@ -473,14 +499,125 @@ fn ordered_sql_scope(nodes: &BTreeMap<String, NodeDefinition>) -> OrderedSqlScop
     }
 }
 
-type WaveTaskOutcome = (usize, BTreeMap<String, Batch>, BTreeMap<String, Batch>, u64);
+enum WaveTaskOutcome {
+    Single {
+        idx: usize,
+        inputs: BTreeMap<String, Batch>,
+        outputs: BTreeMap<String, Batch>,
+        duration_ns: u64,
+    },
+    FusedChain {
+        indices: Vec<usize>,
+        input_batch: Batch,
+        fused: Option<FusedChainOutput>,
+        duration_ns: u64,
+    },
+}
 type WaveTaskHandle = tokio::task::JoinHandle<Result<WaveTaskOutcome>>;
 
-fn compute_execution_waves(nodes: &[BatchNode]) -> Vec<Vec<usize>> {
+fn build_wave_units(
+    nodes: &[BatchNode],
+    external_outputs: &BTreeMap<String, PortEndpoint>,
+    remaining_consumers: &BTreeMap<PortEndpoint, usize>,
+) -> Vec<WaveUnit> {
+    let ext_out_set: BTreeSet<&PortEndpoint> = external_outputs.values().collect();
+    let mut visited = vec![false; nodes.len()];
+    let mut units = Vec::with_capacity(nodes.len());
+    for idx in 0..nodes.len() {
+        if visited[idx] {
+            continue;
+        }
+        let Some(first_stage) = nodes[idx].operator.batch_fusion_stage() else {
+            visited[idx] = true;
+            units.push(WaveUnit::Single(idx));
+            continue;
+        };
+        let (indices, stages) = collect_fusion_chain(
+            idx,
+            first_stage,
+            nodes,
+            &ext_out_set,
+            remaining_consumers,
+            &mut visited,
+        );
+        let has_native = stages
+            .iter()
+            .any(|s| matches!(s.stage, ChainStageTemplate::Native(_)));
+        if indices.len() >= 2 && has_native {
+            units.push(WaveUnit::FusedExprChain {
+                indices,
+                stages: Arc::from(stages),
+            });
+        } else {
+            for node_idx in indices {
+                units.push(WaveUnit::Single(node_idx));
+            }
+        }
+    }
+    units
+}
+
+fn collect_fusion_chain(
+    start: usize,
+    first_stage: ChainStageSpec,
+    nodes: &[BatchNode],
+    ext_out_set: &BTreeSet<&PortEndpoint>,
+    remaining_consumers: &BTreeMap<PortEndpoint, usize>,
+    visited: &mut [bool],
+) -> (Vec<usize>, Vec<ChainStageSpec>) {
+    visited[start] = true;
+    let mut indices = vec![start];
+    let mut stages = vec![first_stage];
+    let mut cur = start;
+    while let Some((next_idx, next_stage)) =
+        find_next_chain_node(cur, nodes, ext_out_set, remaining_consumers, visited)
+    {
+        visited[next_idx] = true;
+        indices.push(next_idx);
+        stages.push(next_stage);
+        cur = next_idx;
+    }
+    (indices, stages)
+}
+
+fn find_next_chain_node(
+    cur: usize,
+    nodes: &[BatchNode],
+    ext_out_set: &BTreeSet<&PortEndpoint>,
+    remaining_consumers: &BTreeMap<PortEndpoint, usize>,
+    visited: &[bool],
+) -> Option<(usize, ChainStageSpec)> {
+    let cur_out = PortEndpoint {
+        node_id: nodes[cur].node_id.clone(),
+        port: "output".into(),
+    };
+    if ext_out_set.contains(&cur_out) || remaining_consumers.get(&cur_out) != Some(&1) {
+        return None;
+    }
+    for (cand, node) in nodes.iter().enumerate().skip(cur + 1) {
+        if visited[cand] || node.inbound.len() != 1 || node.inbound.get("input") != Some(&cur_out) {
+            continue;
+        }
+        let stage = node.operator.batch_fusion_stage()?;
+        return Some((cand, stage));
+    }
+    None
+}
+
+fn compute_execution_waves(
+    nodes: &[BatchNode],
+    external_outputs: &BTreeMap<String, PortEndpoint>,
+    remaining_consumers: &BTreeMap<PortEndpoint, usize>,
+) -> Vec<Vec<WaveUnit>> {
+    let units = build_wave_units(nodes, external_outputs, remaining_consumers);
     let mut node_wave = BTreeMap::<&str, usize>::new();
-    let mut waves = Vec::<Vec<usize>>::new();
-    for (idx, node) in nodes.iter().enumerate() {
-        let wave = node
+    let mut waves = Vec::<Vec<WaveUnit>>::new();
+    for unit in units {
+        let entry_idx = match &unit {
+            WaveUnit::Single(idx) => *idx,
+            WaveUnit::FusedExprChain { indices, .. } => indices[0],
+        };
+        let wave = nodes[entry_idx]
             .inbound
             .values()
             .filter_map(|ep| node_wave.get(ep.node_id.as_str()).map(|&w| w + 1))
@@ -489,8 +626,17 @@ fn compute_execution_waves(nodes: &[BatchNode]) -> Vec<Vec<usize>> {
         if wave >= waves.len() {
             waves.resize_with(wave + 1, Vec::new);
         }
-        waves[wave].push(idx);
-        node_wave.insert(node.node_id.as_str(), wave);
+        match &unit {
+            WaveUnit::Single(idx) => {
+                node_wave.insert(nodes[*idx].node_id.as_str(), wave);
+            }
+            WaveUnit::FusedExprChain { indices, .. } => {
+                for &idx in indices {
+                    node_wave.insert(nodes[idx].node_id.as_str(), wave);
+                }
+            }
+        }
+        waves[wave].push(unit);
     }
     waves
 }
@@ -662,14 +808,18 @@ impl PipelineBuilder {
         .into_iter()
         .map(BatchNode::from)
         .collect();
-        let execution_waves = compute_execution_waves(&nodes);
+        let initial_remaining_consumers =
+            compute_remaining_consumers(&nodes, &graph.external_outputs);
+        let execution_waves = compute_execution_waves(
+            &nodes,
+            &graph.external_outputs,
+            &initial_remaining_consumers,
+        );
         let external_names = graph
             .external_inputs
             .iter()
             .map(|(name, endpoint)| (endpoint.clone(), name.clone()))
             .collect();
-        let initial_remaining_consumers =
-            compute_remaining_consumers(&nodes, &graph.external_outputs);
         Ok(BatchExecutionPlan {
             core: Arc::new(BatchPlanCore {
                 name,
@@ -1073,15 +1223,117 @@ impl BatchExecutionPlan {
 
     async fn execute_wave(
         &self,
-        wave: &[usize],
+        wave: &[WaveUnit],
         workers: usize,
         env: &WaveRunEnv<'_>,
         state: &mut WaveExecutionState,
     ) -> Result<()> {
         if wave.len() < 2 || self.core.has_operator_state || workers < 2 {
-            return self.execute_serial_indices(wave, env, state).await;
+            return self.execute_serial_units(wave, env, state).await;
         }
         self.execute_parallel_wave(wave, env, state).await
+    }
+
+    async fn execute_serial_units(
+        &self,
+        units: &[WaveUnit],
+        env: &WaveRunEnv<'_>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        for unit in units {
+            match unit {
+                WaveUnit::Single(idx) => self.execute_single_node(*idx, env, state).await?,
+                WaveUnit::FusedExprChain { indices, stages } => {
+                    self.execute_fused_chain(indices, stages, env, state)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_fused_chain(
+        &self,
+        indices: &[usize],
+        stages: &[ChainStageSpec],
+        env: &WaveRunEnv<'_>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        let entry_node = &self.core.nodes[indices[0]];
+        let operator_inputs = gather_node_inputs(
+            entry_node,
+            &state.produced_values,
+            env.external_values,
+            env.external_names,
+        )?;
+        let Some(input_batch) = operator_inputs.get("input") else {
+            return self.execute_serial_indices(indices, env, state).await;
+        };
+        let Some(runtime) = env.runtime else {
+            return self.execute_serial_indices(indices, env, state).await;
+        };
+        env.context.check_cancelled()?;
+        let started = Instant::now();
+        let workers = runtime.native_expression_workers(input_batch);
+        let fused = try_execute_fused_chain(stages, input_batch, workers).await?;
+        let duration_ns = nanos(started.elapsed());
+        env.context.check_cancelled()?;
+        let Some(fused) = fused else {
+            return self.execute_serial_indices(indices, env, state).await;
+        };
+        self.commit_fused_chain(
+            indices,
+            input_batch,
+            fused,
+            duration_ns,
+            Some(runtime),
+            state,
+        )
+    }
+
+    fn commit_fused_chain(
+        &self,
+        indices: &[usize],
+        input_batch: &Batch,
+        fused: FusedChainOutput,
+        duration_ns: u64,
+        runtime: Option<&Arc<DataFusionRuntime>>,
+        state: &mut WaveExecutionState,
+    ) -> Result<()> {
+        let exit_node = &self.core.nodes[*indices.last().expect("non-empty chain")];
+        let final_outputs = BTreeMap::from([("output".into(), fused.batch)]);
+        validate_and_store_outputs(exit_node, &final_outputs, &mut state.produced_values)?;
+        state.release_inputs(&self.core.nodes[indices[0]]);
+        state.drop_unused_outputs(exit_node);
+        let mut prev_rows = input_batch.num_rows();
+        let last_pos = indices.len() - 1;
+        for (pos, &idx) in indices.iter().enumerate() {
+            let out_rows = fused.stage_output_rows[pos];
+            let node_id = &self.core.nodes[idx].node_id;
+            let stage_ns = if pos == last_pos { duration_ns } else { 0 };
+            if fused.stage_is_native[pos]
+                && let Some(rt) = runtime
+            {
+                rt.record_native_expression_metric_stage(
+                    Some(node_id.as_str()),
+                    input_batch,
+                    prev_rows,
+                    out_rows,
+                    stage_ns,
+                    fused.lanes,
+                );
+            }
+            state.timings.insert(
+                node_id.clone(),
+                NodeTiming {
+                    duration_ns: stage_ns,
+                    input_rows: BTreeMap::from([("input".into(), prev_rows)]),
+                    output_rows: BTreeMap::from([("output".into(), out_rows)]),
+                },
+            );
+            prev_rows = out_rows;
+        }
+        Ok(())
     }
 
     async fn execute_single_node(
@@ -1114,20 +1366,28 @@ impl BatchExecutionPlan {
         state.commit_node(node, &operator_inputs, &operator_outputs, duration_ns)
     }
 
-    async fn partition_wave(&self, wave: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    async fn partition_wave<'a>(
+        &self,
+        wave: &'a [WaveUnit],
+    ) -> (Vec<&'a WaveUnit>, Vec<&'a WaveUnit>) {
         let mut parallel = Vec::with_capacity(wave.len());
         let mut deferred = Vec::new();
         let mut seen_df_session = false;
-        for &idx in wave {
-            let uses_df = self.core.nodes[idx]
-                .operator
-                .uses_shared_datafusion_session()
-                .await;
+        for unit in wave {
+            let uses_df = match unit {
+                WaveUnit::Single(idx) => {
+                    self.core.nodes[*idx]
+                        .operator
+                        .uses_shared_datafusion_session()
+                        .await
+                }
+                WaveUnit::FusedExprChain { .. } => false,
+            };
             if uses_df && seen_df_session {
-                deferred.push(idx);
+                deferred.push(unit);
             } else {
                 seen_df_session |= uses_df;
-                parallel.push(idx);
+                parallel.push(unit);
             }
         }
         (parallel, deferred)
@@ -1145,79 +1405,189 @@ impl BatchExecutionPlan {
         Ok(())
     }
 
-    fn commit_wave_outcomes(
+    async fn commit_wave_outcomes(
         &self,
         outcomes: Vec<WaveTaskOutcome>,
+        env: &WaveRunEnv<'_>,
         state: &mut WaveExecutionState,
     ) -> Result<()> {
-        for (idx, operator_inputs, operator_outputs, duration_ns) in outcomes {
-            state.commit_node(
-                &self.core.nodes[idx],
-                &operator_inputs,
-                &operator_outputs,
-                duration_ns,
-            )?;
+        let mut fallback_indices = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                WaveTaskOutcome::Single {
+                    idx,
+                    inputs,
+                    outputs,
+                    duration_ns,
+                } => {
+                    state.commit_node(&self.core.nodes[idx], &inputs, &outputs, duration_ns)?;
+                }
+                WaveTaskOutcome::FusedChain {
+                    indices,
+                    input_batch,
+                    fused: Some(fused),
+                    duration_ns,
+                } => {
+                    self.commit_fused_chain(
+                        &indices,
+                        &input_batch,
+                        fused,
+                        duration_ns,
+                        env.runtime,
+                        state,
+                    )?;
+                }
+                WaveTaskOutcome::FusedChain {
+                    indices,
+                    fused: None,
+                    ..
+                } => fallback_indices.extend(indices),
+            }
         }
-        Ok(())
+        self.execute_serial_indices(&fallback_indices, env, state)
+            .await
     }
 
     async fn execute_parallel_wave(
         &self,
-        wave: &[usize],
+        wave: &[WaveUnit],
         env: &WaveRunEnv<'_>,
         state: &mut WaveExecutionState,
     ) -> Result<()> {
         let (parallel, deferred) = self.partition_wave(wave).await;
         if parallel.len() < 2 {
-            return self.execute_serial_indices(wave, env, state).await;
+            return self.execute_serial_units(wave, env, state).await;
         }
         let metrics_start = env.runtime.map_or(0, |rt| rt.metrics_len());
         let tasks = self.spawn_wave_tasks(&parallel, &state.produced_values, env)?;
         let outcomes = join_wave_tasks(tasks).await?;
+        self.commit_wave_outcomes(outcomes, env, state).await?;
         if let Some(rt) = env.runtime {
-            let order: Vec<&str> = parallel
-                .iter()
-                .map(|&idx| self.core.nodes[idx].node_id.as_str())
-                .collect();
+            let mut order = Vec::new();
+            for unit in &parallel {
+                match unit {
+                    WaveUnit::Single(idx) => order.push(self.core.nodes[*idx].node_id.as_str()),
+                    WaveUnit::FusedExprChain { indices, .. } => {
+                        for &idx in indices {
+                            order.push(self.core.nodes[idx].node_id.as_str());
+                        }
+                    }
+                }
+            }
             rt.reorder_metrics_since(metrics_start, &order);
         }
-        self.commit_wave_outcomes(outcomes, state)?;
-        self.execute_serial_indices(&deferred, env, state).await
+        for unit in deferred {
+            match unit {
+                WaveUnit::Single(idx) => self.execute_single_node(*idx, env, state).await?,
+                WaveUnit::FusedExprChain { indices, stages } => {
+                    self.execute_fused_chain(indices, stages, env, state)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn spawn_wave_tasks(
         &self,
-        indices: &[usize],
+        units: &[&WaveUnit],
         produced_values: &BTreeMap<PortEndpoint, Batch>,
         env: &WaveRunEnv<'_>,
     ) -> Result<Vec<WaveTaskHandle>> {
-        let mut handles = Vec::with_capacity(indices.len());
-        for &idx in indices {
-            let node = &self.core.nodes[idx];
-            let node_context = env.context.for_node(&node.node_id)?;
-            let operator_inputs = gather_node_inputs(
-                node,
-                produced_values,
-                env.external_values,
-                env.external_names,
-            )?;
-            node_context.check_cancelled()?;
-            let operator = node.operator.clone();
-            let runtime = env.runtime.cloned();
-            let handle = tokio::task::spawn(async move {
-                node_context.check_cancelled()?;
-                let started = Instant::now();
-                let process_result = operator
-                    .process(&operator_inputs, &node_context, runtime.as_deref())
-                    .await;
-                let duration_ns = nanos(started.elapsed());
-                node_context.check_cancelled()?;
-                let operator_outputs = process_result?;
-                Ok((idx, operator_inputs, operator_outputs, duration_ns))
-            });
-            handles.push(handle);
+        let mut handles = Vec::with_capacity(units.len());
+        for &unit in units {
+            match unit {
+                WaveUnit::Single(idx) => {
+                    handles.push(self.spawn_single_task(*idx, produced_values, env)?);
+                }
+                WaveUnit::FusedExprChain { indices, stages } => {
+                    handles.push(self.spawn_chain_task(indices, stages, produced_values, env)?);
+                }
+            }
         }
         Ok(handles)
+    }
+
+    fn spawn_single_task(
+        &self,
+        idx: usize,
+        produced_values: &BTreeMap<PortEndpoint, Batch>,
+        env: &WaveRunEnv<'_>,
+    ) -> Result<WaveTaskHandle> {
+        let node = &self.core.nodes[idx];
+        let node_context = env.context.for_node(&node.node_id)?;
+        let operator_inputs = gather_node_inputs(
+            node,
+            produced_values,
+            env.external_values,
+            env.external_names,
+        )?;
+        node_context.check_cancelled()?;
+        let operator = node.operator.clone();
+        let runtime = env.runtime.cloned();
+        Ok(tokio::task::spawn(async move {
+            node_context.check_cancelled()?;
+            let started = Instant::now();
+            let process_result = operator
+                .process(&operator_inputs, &node_context, runtime.as_deref())
+                .await;
+            let duration_ns = nanos(started.elapsed());
+            node_context.check_cancelled()?;
+            let outputs = process_result?;
+            Ok(WaveTaskOutcome::Single {
+                idx,
+                inputs: operator_inputs,
+                outputs,
+                duration_ns,
+            })
+        }))
+    }
+
+    fn spawn_chain_task(
+        &self,
+        indices: &[usize],
+        stages: &Arc<[ChainStageSpec]>,
+        produced_values: &BTreeMap<PortEndpoint, Batch>,
+        env: &WaveRunEnv<'_>,
+    ) -> Result<WaveTaskHandle> {
+        let entry_node = &self.core.nodes[indices[0]];
+        let operator_inputs = gather_node_inputs(
+            entry_node,
+            produced_values,
+            env.external_values,
+            env.external_names,
+        )?;
+        let input_batch =
+            operator_inputs
+                .get("input")
+                .cloned()
+                .ok_or_else(|| CalcFlowError::Internal {
+                    message: format!("fused chain entry {:?} missing input", entry_node.node_id),
+                })?;
+        let context = env.context.for_node(&entry_node.node_id)?;
+        let stages = Arc::clone(stages);
+        let indices = indices.to_vec();
+        let workers = env
+            .runtime
+            .map_or(1, |rt| rt.native_expression_workers(&input_batch));
+        let has_runtime = env.runtime.is_some();
+        Ok(tokio::task::spawn(async move {
+            context.check_cancelled()?;
+            let started = Instant::now();
+            let fused = if has_runtime {
+                try_execute_fused_chain(&stages, &input_batch, workers).await?
+            } else {
+                None
+            };
+            let duration_ns = nanos(started.elapsed());
+            context.check_cancelled()?;
+            Ok(WaveTaskOutcome::FusedChain {
+                indices,
+                input_batch,
+                fused,
+                duration_ns,
+            })
+        }))
     }
 
     async fn snapshot_unlocked(&self) -> Result<BTreeMap<String, Value>> {
