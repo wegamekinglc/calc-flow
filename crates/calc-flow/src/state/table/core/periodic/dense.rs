@@ -4,6 +4,28 @@ use crate::accumulate::{NumericAccumulator, two_sum};
 
 use super::{Result, Ring, RingPage, RingValue, internal};
 
+/// Selects mean or sum readout for single-window contiguous periodic kernels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SingleFastKind {
+    Mean,
+    Sum,
+}
+
+impl SingleFastKind {
+    #[inline]
+    pub(super) const fn from_is_mean(is_mean: bool) -> Self {
+        if is_mean { Self::Mean } else { Self::Sum }
+    }
+
+    #[inline]
+    pub(super) fn readout(self, acc: &NumericAccumulator) -> f64 {
+        match self {
+            Self::Mean => acc.mean(),
+            Self::Sum => acc.sum(),
+        }
+    }
+}
+
 /// Readout specification for a two-window rolling mean difference.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DualMeanSpec {
@@ -178,15 +200,44 @@ fn step_single_mean_tick(
     ok
 }
 
+#[inline]
+fn step_single_sum_tick(
+    sum_val: &mut [f64],
+    sum_err: &mut [f64],
+    enter: &[f64],
+    leave: &[f64],
+    out: &mut [f64],
+) -> bool {
+    let mut ok = true;
+    for ((((s_slot, e_slot), &new), &old), dst) in sum_val
+        .iter_mut()
+        .zip(sum_err.iter_mut())
+        .zip(enter)
+        .zip(leave)
+        .zip(out)
+    {
+        let (delta, delta_err) = two_sum(new, -old);
+        let (sum, err) = two_sum(*s_slot, delta);
+        let next_err = *e_slot + (delta_err + err);
+        *s_slot = sum;
+        *e_slot = next_err;
+        *dst = sum + next_err;
+        ok &= sum.is_finite() & next_err.is_finite();
+    }
+    ok
+}
+
 fn repair_single_overflow<P: RingPageSlot>(
     pages: &mut [P],
     slice: DenseSlice<'_>,
     tick: usize,
     window: usize,
-    sum_val: &mut [f64],
-    sum_err: &mut [f64],
-    out: &mut [f64],
+    kind: SingleFastKind,
+    scratch: &mut SingleBurstScratch,
 ) {
+    let sum_val = scratch.sum_val.as_mut_slice();
+    let sum_err = scratch.sum_err.as_mut_slice();
+    let out = scratch.tick_out.as_mut_slice();
     for (offset, (((slot, sv), se), dst)) in pages
         .iter_mut()
         .zip(sum_val.iter_mut())
@@ -210,7 +261,7 @@ fn repair_single_overflow<P: RingPageSlot>(
         let (v, e) = acc.raw_sum_parts();
         *sv = v;
         *se = e;
-        *dst = acc.mean();
+        *dst = kind.readout(acc);
     }
 }
 
@@ -219,6 +270,7 @@ fn advance_single_scalar_tick<P: RingPageSlot>(
     slice: DenseSlice<'_>,
     tick: usize,
     window: usize,
+    kind: SingleFastKind,
     out: &mut [f64],
 ) -> Result<()> {
     let enter_base = tick * slice.width + slice.start;
@@ -239,7 +291,7 @@ fn advance_single_scalar_tick<P: RingPageSlot>(
             history,
         )
         .map_err(|error| internal(&format!("rolling numeric arithmetic failed: {error:?}")))?;
-        *dst = acc.mean();
+        *dst = kind.readout(acc);
     }
     Ok(())
 }
@@ -260,7 +312,43 @@ impl SingleBurstScratch {
     }
 }
 
-fn run_single_mean_burst<P: RingPageSlot>(
+#[inline]
+fn step_single_stat_tick<const IS_MEAN: bool>(
+    scratch: &mut SingleBurstScratch,
+    enter: &[f64],
+    leave: &[f64],
+    window: usize,
+) -> bool {
+    if IS_MEAN {
+        step_single_mean_tick(
+            scratch.sum_val.as_mut_slice(),
+            scratch.sum_err.as_mut_slice(),
+            enter,
+            leave,
+            scratch.tick_out.as_mut_slice(),
+            window,
+        )
+    } else {
+        step_single_sum_tick(
+            scratch.sum_val.as_mut_slice(),
+            scratch.sum_err.as_mut_slice(),
+            enter,
+            leave,
+            scratch.tick_out.as_mut_slice(),
+        )
+    }
+}
+
+#[inline]
+const fn kind_for<const IS_MEAN: bool>() -> SingleFastKind {
+    if IS_MEAN {
+        SingleFastKind::Mean
+    } else {
+        SingleFastKind::Sum
+    }
+}
+
+fn run_single_stat_burst<P: RingPageSlot, const IS_MEAN: bool>(
     pages: &mut [P],
     slice: DenseSlice<'_>,
     window: usize,
@@ -269,6 +357,7 @@ fn run_single_mean_burst<P: RingPageSlot>(
     scratch: &mut SingleBurstScratch,
     out: &mut Vec<f64>,
 ) -> bool {
+    let kind = kind_for::<IS_MEAN>();
     let stride = pages.len();
     load_sum_parts(
         pages,
@@ -290,15 +379,7 @@ fn run_single_mean_burst<P: RingPageSlot>(
             return false;
         }
         let leave = &slice.data[(*tick - window) * slice.width + slice.start..][..stride];
-        let dst = scratch.tick_out.as_mut_slice();
-        let ok = step_single_mean_tick(
-            scratch.sum_val.as_mut_slice(),
-            scratch.sum_err.as_mut_slice(),
-            enter,
-            leave,
-            dst,
-            window,
-        );
+        let ok = step_single_stat_tick::<IS_MEAN>(scratch, enter, leave, window);
         done_in_burst += 1;
         if !ok {
             flush_sum_parts(
@@ -308,18 +389,10 @@ fn run_single_mean_burst<P: RingPageSlot>(
                 scratch.sum_err.as_slice(),
                 done_in_burst,
             );
-            repair_single_overflow(
-                pages,
-                slice,
-                *tick,
-                window,
-                scratch.sum_val.as_mut_slice(),
-                scratch.sum_err.as_mut_slice(),
-                dst,
-            );
+            repair_single_overflow(pages, slice, *tick, window, kind, scratch);
             done_in_burst = 0;
         }
-        out.extend_from_slice(dst);
+        out.extend_from_slice(scratch.tick_out.as_slice());
         *tick += 1;
     }
     flush_sum_parts(
@@ -332,11 +405,27 @@ fn run_single_mean_burst<P: RingPageSlot>(
     true
 }
 
-/// Runs single-window mean over `slice.first_tick..slice.end_tick` without ring writes.
-/// Appends one tick of `pages.len()` floats per step into `out` (pre-reserved capacity).
-/// Returns `Ok(None)` if all ticks stayed finite, or `Ok(Some(tick))` at the first
-/// tick containing a non-finite sample (leaving `pages` exact at `tick - 1`).
-pub(super) fn run_single_mean_dense<P: RingPageSlot>(
+fn step_zero_burst<P: RingPageSlot>(
+    pages: &mut [P],
+    slice: DenseSlice<'_>,
+    tick: usize,
+    window: usize,
+    kind: SingleFastKind,
+    scratch: &mut SingleBurstScratch,
+    out: &mut Vec<f64>,
+) -> Result<bool> {
+    let stride = pages.len();
+    let enter = &slice.data[tick * slice.width + slice.start..][..stride];
+    if !enter.iter().all(|value| value.is_finite()) {
+        return Ok(false);
+    }
+    let dst = scratch.tick_out.as_mut_slice();
+    advance_single_scalar_tick(pages, slice, tick, window, kind, dst)?;
+    out.extend_from_slice(dst);
+    Ok(true)
+}
+
+fn run_single_stat_dense_impl<P: RingPageSlot, const IS_MEAN: bool>(
     pages: &mut [P],
     slice: DenseSlice<'_>,
     window: usize,
@@ -344,6 +433,7 @@ pub(super) fn run_single_mean_dense<P: RingPageSlot>(
     rows_done: &mut usize,
     check: &mut impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Option<usize>> {
+    let kind = SingleFastKind::from_is_mean(IS_MEAN);
     let stride = pages.len();
     let ticks_per_check = (1024 / stride).max(1);
     let mut scratch = SingleBurstScratch::new(stride);
@@ -358,37 +448,68 @@ pub(super) fn run_single_mean_dense<P: RingPageSlot>(
         let burst = min_fast_steps(pages, 0, window)
             .min(slice.end_tick - tick)
             .min(ticks_per_check);
-        if burst == 0 {
-            let enter = &slice.data[tick * slice.width + slice.start..][..stride];
-            if !enter.iter().all(|value| value.is_finite()) {
-                return Ok(Some(tick));
-            }
-            let dst = scratch.tick_out.as_mut_slice();
-            advance_single_scalar_tick(pages, slice, tick, window, dst)?;
-            out.extend_from_slice(dst);
-            tick += 1;
-            *rows_done += stride;
-            since_check += stride;
-            continue;
-        }
         let start_tick = tick;
-        let finished = run_single_mean_burst(
+        let ok = advance_single_dense_step::<P, IS_MEAN>(
             pages,
             slice,
-            window,
+            (window, kind, burst),
             &mut tick,
-            start_tick + burst,
             &mut scratch,
             out,
-        );
+        )?;
         let delta = (tick - start_tick) * stride;
         *rows_done += delta;
         since_check += delta;
-        if !finished {
+        if !ok {
             return Ok(Some(tick));
         }
     }
     Ok(None)
+}
+
+fn advance_single_dense_step<P: RingPageSlot, const IS_MEAN: bool>(
+    pages: &mut [P],
+    slice: DenseSlice<'_>,
+    step: (usize, SingleFastKind, usize),
+    tick: &mut usize,
+    scratch: &mut SingleBurstScratch,
+    out: &mut Vec<f64>,
+) -> Result<bool> {
+    let (window, kind, burst) = step;
+    if burst == 0 {
+        let ok = step_zero_burst(pages, slice, *tick, window, kind, scratch, out)?;
+        if ok {
+            *tick += 1;
+        }
+        return Ok(ok);
+    }
+    let burst_end = *tick + burst;
+    Ok(run_single_stat_burst::<P, IS_MEAN>(
+        pages, slice, window, tick, burst_end, scratch, out,
+    ))
+}
+
+/// Runs single-window mean or sum over `slice.first_tick..slice.end_tick` without ring writes.
+/// Appends one tick of `pages.len()` floats per step into `out` (pre-reserved capacity).
+/// Returns `Ok(None)` if all ticks stayed finite, or `Ok(Some(tick))` at the first
+/// tick containing a non-finite sample (leaving `pages` exact at `tick - 1`).
+pub(super) fn run_single_stat_dense<P: RingPageSlot>(
+    pages: &mut [P],
+    slice: DenseSlice<'_>,
+    window: usize,
+    kind: SingleFastKind,
+    out: &mut Vec<f64>,
+    rows_done: &mut usize,
+    check: &mut impl FnMut(usize, usize) -> Result<()>,
+) -> Result<Option<usize>> {
+    match kind {
+        SingleFastKind::Mean => {
+            run_single_stat_dense_impl::<P, true>(pages, slice, window, out, rows_done, check)
+        }
+        SingleFastKind::Sum => {
+            run_single_stat_dense_impl::<P, false>(pages, slice, window, out, rows_done, check)
+        }
+    }
 }
 
 struct DualSumBufs {

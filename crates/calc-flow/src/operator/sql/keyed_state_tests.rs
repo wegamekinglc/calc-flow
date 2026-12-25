@@ -245,3 +245,166 @@ async fn test_keyed_mixed_aggregates_match_prefix_rollback_and_restore() {
     assert_eq!(runtime.incremental_memory_pool().reserved(), 0);
     assert_eq!(runtime.compact_state_bytes(), 0);
 }
+
+const FLOAT_UINT_SQL: &str = "SELECT key, SUM(fval) AS fsum, AVG(fval) AS favg, MIN(fval) AS flo, \
+                              MAX(fval) AS fhi, SUM(uval) AS usum, MIN(uval) AS ulo, \
+                              MAX(uval) AS uhi, COUNT(fval) AS fcnt, COUNT(*) AS rows \
+                              FROM events GROUP BY key";
+
+fn float_uint_input(keys: &[Option<&str>], fvals: &[Option<f64>], uvals: &[Option<u64>]) -> Batch {
+    use datafusion::arrow::{
+        array::{Float64Array, UInt64Array},
+        datatypes::{DataType, Field, Schema},
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, true),
+        Field::new("fval", DataType::Float64, true),
+        Field::new("uval", DataType::UInt64, true),
+    ]));
+    let record = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(keys.to_vec())) as ArrayRef,
+            Arc::new(Float64Array::from(fvals.to_vec())) as ArrayRef,
+            Arc::new(UInt64Array::from(uvals.to_vec())) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    Batch::table(vec![record], BatchMetadata::default()).unwrap()
+}
+
+async fn oracle_sql(
+    runtime: &DataFusionRuntime,
+    sql: &str,
+    history: &[RecordBatch],
+) -> Vec<Vec<ScalarValue>> {
+    let expected = runtime
+        .sql(
+            sql,
+            &BTreeMap::from([(
+                "events".into(),
+                Batch::table(history.to_vec(), BatchMetadata::default()).unwrap(),
+            )]),
+            Some("keyed-state-oracle"),
+        )
+        .await
+        .unwrap();
+    rows(expected.table_payload().unwrap().batches())
+}
+
+#[tokio::test]
+async fn test_keyed_float_uint_direct_merge_rollback_and_restore() {
+    let runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
+    let first = float_uint_input(
+        &[Some("a"), Some("b"), None, Some("a"), Some("b")],
+        &[Some(1.5), None, Some(-0.0), Some(2.5), Some(f64::NAN)],
+        &[Some(10), Some(20), None, Some(5), Some(3)],
+    );
+    let second = float_uint_input(
+        &[Some("a"), Some("c"), None, Some("b")],
+        &[Some(3.0), Some(0.25), Some(4.0), Some(1.0)],
+        &[Some(2), Some(9), Some(7), None],
+    );
+    let mut plan = plan_for(&runtime, &first, FLOAT_UINT_SQL).await;
+    let job = context();
+    let ctx = StreamOperatorContext::new(&job, "keyed-state", None);
+    let mut history = first.table_payload().unwrap().batches().to_vec();
+
+    let tx1 = plan.update(&first, &ctx, "keyed-state").await.unwrap();
+    assert_eq!(
+        rows(&tx1.records),
+        oracle_sql(&runtime, FLOAT_UINT_SQL, &history).await
+    );
+    plan.commit(tx1);
+    let before = plan.export_native_state("keyed-state", || Ok(())).unwrap();
+
+    // Roll back a second batch and confirm typed Float64/UInt64/Int64 columns + UndoLog restore identically.
+    let discarded = plan.update(&second, &ctx, "keyed-state").await.unwrap();
+    drop(discarded);
+    let after = plan.export_native_state("keyed-state", || Ok(())).unwrap();
+    assert_eq!(before.records(), after.records());
+
+    history.extend(second.table_payload().unwrap().batches().to_vec());
+    let tx2 = plan.update(&second, &ctx, "keyed-state").await.unwrap();
+    assert_eq!(
+        rows(&tx2.records),
+        oracle_sql(&runtime, FLOAT_UINT_SQL, &history).await
+    );
+    plan.commit(tx2);
+
+    let exported = plan.export_native_state("keyed-state", || Ok(())).unwrap();
+    let restored = plan_for(&runtime, &first, FLOAT_UINT_SQL)
+        .await
+        .import_native_state(
+            exported.records(),
+            u64::try_from(first.num_rows() + second.num_rows()).unwrap(),
+            true,
+            || Ok(()),
+            "keyed-state",
+        )
+        .unwrap();
+    assert_eq!(
+        exported.records(),
+        restored
+            .export_native_state("keyed-state", || Ok(()))
+            .unwrap()
+            .records()
+    );
+    drop((before, after, exported, plan, restored));
+    assert_eq!(runtime.incremental_memory_pool().reserved(), 0);
+    assert_eq!(runtime.compact_state_bytes(), 0);
+}
+
+#[tokio::test]
+async fn test_keyed_float_uint_changelog_emits_typed_retractions_and_upserts() {
+    use crate::{
+        EdgeCollector, OperatorMetadata, SqlAggregateOutputMode, SqlOperator, StreamOperator,
+    };
+
+    let mut op =
+        SqlOperator::new("changes", FLOAT_UINT_SQL, vec!["events".into()], Vec::new()).unwrap();
+    op.set_aggregate_output_mode(SqlAggregateOutputMode::Changelog)
+        .unwrap();
+    let job = context();
+    let ctx = StreamOperatorContext::new(&job, "changes", None);
+    let first = float_uint_input(
+        &[Some("a"), Some("b")],
+        &[Some(2.0), Some(f64::NAN)],
+        &[Some(4), Some(1)],
+    );
+    let second = float_uint_input(
+        &[Some("a"), Some("b")],
+        &[Some(3.0), None],
+        &[Some(6), None],
+    );
+
+    let mut collector = EdgeCollector::new(op.output_ports().to_vec());
+    op.process_data("events", first, &ctx, &mut collector)
+        .await
+        .unwrap();
+    let first_batch = collector.drain("output").pop().unwrap();
+    let first_rows = rows(
+        first_batch
+            .as_data()
+            .unwrap()
+            .table_payload()
+            .unwrap()
+            .batches(),
+    );
+    assert_eq!(first_rows.len(), 2);
+
+    op.process_data("events", second, &ctx, &mut collector)
+        .await
+        .unwrap();
+    let second_batch = collector.drain("output").pop().unwrap();
+    let second_rows = rows(
+        second_batch
+            .as_data()
+            .unwrap()
+            .table_payload()
+            .unwrap()
+            .batches(),
+    );
+    // Both groups change (`a` updates sums/avg/min/max/counts; `b` increments `rows` count).
+    assert_eq!(second_rows.len(), 4);
+}

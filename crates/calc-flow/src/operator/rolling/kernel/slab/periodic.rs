@@ -251,65 +251,133 @@ impl OrderedMorsel for Lane {
     }
 }
 
+fn try_evaluate_single_window(
+    work: &mut NumericLane,
+    check: &mut impl FnMut(usize, usize) -> Result<()>,
+    column: &mut Column,
+) -> Option<Result<()>> {
+    if column.plan.group != 0 || !work.single_numeric_window() {
+        return None;
+    }
+    let TypedOutputKind::Statistic(stat) = column.plan.kind else {
+        return None;
+    };
+    try_evaluate_single_stat(work, check, column, stat)
+}
+
+fn try_evaluate_single_stat(
+    work: &mut NumericLane,
+    check: &mut impl FnMut(usize, usize) -> Result<()>,
+    column: &mut Column,
+    stat: super::Statistic,
+) -> Option<Result<()>> {
+    let minimum = column.plan.min_periods;
+    match stat {
+        super::Statistic::Mean => Some(evaluate_dense_single_lane(
+            work,
+            column,
+            minimum.max(1),
+            true,
+            check,
+        )),
+        super::Statistic::Sum => Some(evaluate_dense_single_lane(
+            work, column, minimum, false, check,
+        )),
+        _ => try_evaluate_single_dispersion(work, check, column, stat),
+    }
+}
+
+fn try_evaluate_single_dispersion(
+    work: &mut NumericLane,
+    check: &mut impl FnMut(usize, usize) -> Result<()>,
+    column: &mut Column,
+    stat: super::Statistic,
+) -> Option<Result<()>> {
+    let minimum = column.plan.min_periods;
+    let ddof = column.plan.ddof;
+    match stat {
+        super::Statistic::Variance => Some(work.evaluate_single_window(check, |state| {
+            column.append((state.valid_count >= minimum).then(|| state.variance(ddof)));
+        })),
+        super::Statistic::Stddev => Some(work.evaluate_single_window(check, |state| {
+            column.append((state.valid_count >= minimum).then(|| state.stddev(ddof)));
+        })),
+        _ => None,
+    }
+}
+
+fn evaluate_dense_single_lane(
+    work: &mut NumericLane,
+    column: &mut Column,
+    minimum: u64,
+    is_mean: bool,
+    check: &mut impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    let values = &mut column.values;
+    let valid = &mut column.valid;
+    let last_null_end = &mut column.last_null_end;
+    let mut on_null = |pos: usize| {
+        valid.set_bit(pos, false);
+        if pos + 1 > *last_null_end {
+            *last_null_end = pos + 1;
+        }
+    };
+    if is_mean {
+        work.evaluate_single_mean(minimum, values, &mut on_null, check)
+    } else {
+        work.evaluate_single_sum(minimum, values, &mut on_null, check)
+    }
+}
+
+fn dual_mean_spec(work: &NumericLane, column: &Column) -> Option<DualMeanSpec> {
+    let TypedOutputKind::Difference { left, right } = column.plan.kind else {
+        return None;
+    };
+    let valid = left.kind == TypedFloatReadoutKind::Mean
+        && right.kind == TypedFloatReadoutKind::Mean
+        && left.group != right.group
+        && left.group < 2
+        && right.group < 2
+        && work.window_count() == 2;
+    valid.then_some(DualMeanSpec {
+        left_group: left.group,
+        left_min: left.min_periods.max(1),
+        right_group: right.group,
+        right_min: right.min_periods.max(1),
+    })
+}
+
+fn try_evaluate_dual_mean_diff(
+    work: &mut NumericLane,
+    check: &mut impl FnMut(usize, usize) -> Result<()>,
+    column: &mut Column,
+) -> Option<Result<()>> {
+    let spec = dual_mean_spec(work, column)?;
+    let values = &mut column.values;
+    let valid_bits = &mut column.valid;
+    let last_null_end = &mut column.last_null_end;
+    let mut on_null = |pos: usize| {
+        valid_bits.set_bit(pos, false);
+        if pos + 1 > *last_null_end {
+            *last_null_end = pos + 1;
+        }
+    };
+    Some(work.evaluate_dual_mean_difference(spec, values, &mut on_null, check))
+}
+
 fn evaluate_numeric(
     work: &mut NumericLane,
     check: &mut impl FnMut(usize, usize) -> Result<()>,
     columns: &mut [Column],
 ) -> Result<()> {
     // Preserve specialized single-output inner loops without per-row dispatch or ring writes.
-    if let [column] = columns
-        && let TypedOutputKind::Statistic(super::Statistic::Mean) = column.plan.kind
-        && column.plan.group == 0
-        && work.single_numeric_window()
-    {
-        let minimum = column.plan.min_periods.max(1);
-        let values = &mut column.values;
-        let valid = &mut column.valid;
-        let last_null_end = &mut column.last_null_end;
-        let mut on_null = |pos: usize| {
-            valid.set_bit(pos, false);
-            if pos + 1 > *last_null_end {
-                *last_null_end = pos + 1;
-            }
-        };
-        return work.evaluate_single_mean(minimum, values, &mut on_null, check);
-    }
-    if let [column] = columns
-        && let TypedOutputKind::Difference { left, right } = column.plan.kind
-        && left.kind == TypedFloatReadoutKind::Mean
-        && right.kind == TypedFloatReadoutKind::Mean
-        && left.group != right.group
-        && left.group < 2
-        && right.group < 2
-        && work.window_count() == 2
-    {
-        let spec = DualMeanSpec {
-            left_group: left.group,
-            left_min: left.min_periods.max(1),
-            right_group: right.group,
-            right_min: right.min_periods.max(1),
-        };
-        let values = &mut column.values;
-        let valid = &mut column.valid;
-        let last_null_end = &mut column.last_null_end;
-        let mut on_null = |pos: usize| {
-            valid.set_bit(pos, false);
-            if pos + 1 > *last_null_end {
-                *last_null_end = pos + 1;
-            }
-        };
-        return work.evaluate_dual_mean_difference(spec, values, &mut on_null, check);
-    }
-    if let [column] = columns
-        && let TypedOutputKind::Statistic(super::Statistic::Variance) = column.plan.kind
-        && column.plan.group == 0
-        && work.single_numeric_window()
-    {
-        let minimum = column.plan.min_periods;
-        let ddof = column.plan.ddof;
-        return work.evaluate_single_window(check, |state| {
-            column.append((state.valid_count >= minimum).then(|| state.variance(ddof)));
-        });
+    if let [column] = columns {
+        if let Some(result) = try_evaluate_single_window(work, check, column) {
+            return result;
+        }
+        if let Some(result) = try_evaluate_dual_mean_diff(work, check, column) {
+            return result;
+        }
     }
     let mut seen = 0_usize;
     let visit = |row: usize| {
@@ -679,5 +747,48 @@ mod tests {
         }
         table.rollback().unwrap();
         assert_eq!(GENERIC_READOUTS.get(), 0);
+    }
+
+    #[test]
+    fn parallel_sum_and_stddev_bind_readout_once() {
+        let data = Float64Array::from_iter_values((0..32).map(f64::from));
+        for (stat, expected_first) in [
+            (super::super::Statistic::Sum, 4.0_f64),
+            (super::super::Statistic::Stddev, 2.0_f64),
+        ] {
+            let mut table = StateTable::with_checkpointing(true);
+            table.add_numeric_rows_column("x", 2);
+            table.begin().unwrap();
+            let order = [b"a", b"b", b"c", b"d"].map(|key| {
+                table
+                    .resolve_or_append(crate::state::EntityKey::new(key.to_vec()))
+                    .unwrap()
+            });
+            let mut lanes = table
+                .split_numeric_cycle(&order, &data, false, 2, |_| Ok(()))
+                .unwrap();
+            let plan = TypedOutputPlan {
+                group: 0,
+                kind: TypedOutputKind::Statistic(stat),
+                storage: OutputStorage::Float64,
+                min_periods: 2,
+                ddof: 0,
+            };
+            GENERIC_READOUTS.set(0);
+            for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+                let mut columns = [Column::new(plan, lane.row_count())];
+                evaluate_numeric(lane, &mut |_, _| Ok(()), &mut columns).unwrap();
+                assert_eq!(columns[0].last_null_end, 0);
+                if stat == super::super::Statistic::Stddev {
+                    assert_eq!(columns[0].values, vec![expected_first; 14]);
+                } else {
+                    let expected =
+                        expected_first + 4.0 * f64::from(u32::try_from(lane_idx).unwrap());
+                    assert_eq!(columns[0].values[0].to_bits(), expected.to_bits());
+                }
+            }
+            assert_eq!(GENERIC_READOUTS.get(), 0);
+            table.rollback().unwrap();
+        }
     }
 }
