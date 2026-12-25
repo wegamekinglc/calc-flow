@@ -350,3 +350,66 @@ def test_schema_cache_key_serialization_is_reused() -> None:
     assert schema_bytes(schema) == b"schema"
     assert schema_bytes(schema) == b"schema"
     assert schema.calls == 1
+
+
+def test_stateless_collect_plan_template_cache_forks_and_invalidates() -> None:
+    import asyncio
+
+    runtime = cf.Runtime()
+    data = pa.table({"value": [1, 2, 3]})
+    source = cf.table_input("events", schema=data.schema)
+    expr = source.select(incremented=source["value"] + 1)
+    program = cf.Program("template-cache", mode="batch", outputs={"result": expr})
+
+    first = program.collect({"events": data}, runtime=runtime)["result"]
+    assert first.to_pydict() == {"incremented": [2, 3, 4]}
+    assert len(runtime._collect_plan_cache) == 1
+
+    second = program.collect(
+        {"events": pa.table({"value": [10, 20]})}, runtime=runtime
+    )["result"]
+    assert second.to_pydict() == {"incremented": [11, 21]}
+    assert len(runtime._collect_plan_cache) == 1
+
+    async def run_concurrent() -> list[dict[str, list[int]]]:
+        outs = await asyncio.gather(
+            program.collect_async(
+                {"events": pa.table({"value": [5]})}, runtime=runtime
+            ),
+            expr.collect_async(pa.table({"value": [7]}), runtime=runtime),
+        )
+        return [outs[0]["result"].to_pydict(), outs[1].to_pydict()]
+
+    assert asyncio.run(run_concurrent()) == [{"incremented": [6]}, {"incremented": [8]}]
+
+    runtime.register_provider("test", "invalidate", "1", lambda batch, opts: batch)
+    assert len(runtime._collect_plan_cache) == 0
+
+
+def test_stateful_external_provider_plan_does_not_fork_as_stateless() -> None:
+    import numpy as np
+
+    runtime = cf.Runtime()
+    cf.register_numpy(runtime)
+    data = pa.table({"x": [1.0, 2.0], "y": [3.0, 4.0]})
+    source = cf.table_input("quotes", schema=data.schema)
+    weights = cf.parameter(
+        "weights", kind="array", backend="numpy", dtype="float64", shape=(2, 1)
+    )
+    matrix = cf.linalg.from_columns(source, columns=("x", "y"), backend="numpy")
+    output = cf.table.attach_columns(
+        source, cf.linalg.matmul(matrix, weights), names=("score",)
+    )
+    program = cf.Program("stateful", mode="batch", outputs={"out": output})
+    compiled = program.compile_batch(runtime)
+    assert compiled._fork_stateless() is None
+
+    res = program.collect(
+        {
+            "quotes": data,
+            "weights": cf.Batch.from_array(np.array([[2.0], [3.0]]), backend="numpy"),
+        },
+        runtime=runtime,
+    )
+    assert res["out"]["score"].to_pylist() == [11.0, 16.0]
+    assert len(runtime._collect_plan_cache) == 0

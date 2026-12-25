@@ -127,7 +127,7 @@ async fn auto_parallel_policies_reuse_templates_for_matching_partition_counts() 
             result.datafusion_metrics[0].physical_planning_count,
             u32::from(index == 0)
         );
-        assert_eq!(plan.query_templates.len(), 1);
+        assert_eq!(plan.core.query_templates.len(), 1);
     }
 }
 
@@ -156,8 +156,8 @@ async fn cached_batch_preparation_keeps_no_input_rows_or_operator_state() {
             result.datafusion_metrics[0].physical_planning_count,
             u32::from(index == 0)
         );
-        assert_eq!(plan.query_templates.len(), 1);
-        assert_eq!(plan.query_templates.retained_rows(), 0);
+        assert_eq!(plan.core.query_templates.len(), 1);
+        assert_eq!(plan.core.query_templates.retained_rows(), 0);
         assert_eq!(input.table_payload().unwrap().batches(), &[record]);
         assert_eq!(
             plan.snapshot().await.unwrap()["query"],
@@ -198,8 +198,8 @@ async fn multi_input_aggregate_query_reuses_its_template() {
             u32::from(index == 0),
             "run {index} must bind the captured aggregate template"
         );
-        assert_eq!(plan.query_templates.len(), 1);
-        assert_eq!(plan.query_templates.retained_rows(), 0);
+        assert_eq!(plan.core.query_templates.len(), 1);
+        assert_eq!(plan.core.query_templates.retained_rows(), 0);
         previous = result.outputs.remove("output").unwrap();
     }
     assert_eq!(
@@ -265,7 +265,7 @@ async fn join_queries_plan_every_run() {
             .await
             .unwrap();
         assert_eq!(result.datafusion_metrics[0].physical_planning_count, 1);
-        assert_eq!(plan.query_templates.len(), 0);
+        assert_eq!(plan.core.query_templates.len(), 0);
     }
 }
 
@@ -326,7 +326,7 @@ async fn limited_queries_plan_every_run() {
             .await
             .unwrap();
         assert_eq!(result.datafusion_metrics[0].physical_planning_count, 1);
-        assert_eq!(reused.query_templates.len(), 0);
+        assert_eq!(reused.core.query_templates.len(), 0);
     }
     let mut second = reused
         .execute(

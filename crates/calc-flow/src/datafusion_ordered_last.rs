@@ -23,7 +23,7 @@ use datafusion::{
 impl DataFusionRuntime {
     pub(crate) fn ordered_last_model_supported(&self, node: &str) -> Result<bool> {
         if !self.grouped_float_model_supported(node)?
-            || std::any::Any::type_id(self.runtime_env.memory_pool.as_ref())
+            || std::any::Any::type_id(self.memory_pool.as_ref())
                 != std::any::TypeId::of::<datafusion::execution::memory_pool::UnboundedMemoryPool>()
         {
             return Ok(false);

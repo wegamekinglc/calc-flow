@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar, Union, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, Union, cast, overload
 
 import pyarrow as pa
 from typing_extensions import Concatenate, ParamSpec, Unpack
@@ -896,10 +896,9 @@ class TableExpr(Expr[object]):
     ) -> pa.Table:
         """Execute with named inputs, or a single table when there is one table root."""
         from calc_flow.compute import _collect, _require_blocking, _table_inputs
-        from calc_flow.symbolic.program import Program
 
         _require_blocking("collect")
-        program = Program("collect", engine="sql", outputs={"output": self})
+        program = _single_output_batch_program("collect", self)
         return _collect(
             program,
             _table_inputs(program, inputs),
@@ -921,9 +920,8 @@ class TableExpr(Expr[object]):
         execution completes.
         """
         from calc_flow.compute import _collect_table_async, _table_inputs
-        from calc_flow.symbolic.program import Program
 
-        program = Program("collect", engine="sql", outputs={"output": self})
+        program = _single_output_batch_program("collect", self)
         return _collect_table_async(
             program, _table_inputs(program, inputs), runtime, options
         )
@@ -952,35 +950,82 @@ class Parameter(Expr[T]):
         raise TypeError("parameter node is missing its kind attribute")
 
 
+_EXPR_CACHE_MAX_ENTRIES = 256
+_ARROW_TYPE_NAMES: dict[pa.DataType, str] | None = None
+_ARROW_SCHEMA_FIELDS_CACHE: dict[bytes, tuple[Field, ...]] = {}
+_TABLE_INPUT_NODE_CACHE: dict[tuple[object, ...], Node] = {}
+_SINGLE_OUTPUT_PROGRAM_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _cache_put(cache: dict[Any, Any], key: Any, value: Any) -> None:
+    if len(cache) >= _EXPR_CACHE_MAX_ENTRIES:
+        del cache[next(iter(cache))]
+    cache[key] = value
+
+
+def _single_output_batch_program(name: str, output: TableExpr) -> Any:
+    key = (name, output._node.digest)
+    cached = _SINGLE_OUTPUT_PROGRAM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from calc_flow.symbolic.program import Program
+
+    program = Program(name, engine="sql", outputs={"output": output})
+    _cache_put(_SINGLE_OUTPUT_PROGRAM_CACHE, key, program)
+    return program
+
+
+def _arrow_type_names() -> dict[pa.DataType, str]:
+    global _ARROW_TYPE_NAMES
+    if _ARROW_TYPE_NAMES is None:
+        special = {
+            "time32[s]": pa.time32("s"),
+            "time64[us]": pa.time64("us"),
+            "timestamp[ms]": pa.timestamp("ms"),
+            "timestamp[us]": pa.timestamp("us"),
+            "timestamp[us, UTC]": pa.timestamp("us", tz="UTC"),
+        }
+        _ARROW_TYPE_NAMES = {
+            special[name] if name in special else pa.type_for_alias(name): name
+            for name in TABLE_FIELD_TYPES
+        }
+    return _ARROW_TYPE_NAMES
+
+
 def _arrow_fields(schema: pa.Schema, path: str, /) -> tuple[Field, ...]:
-    special = {
-        "time32[s]": pa.time32("s"),
-        "time64[us]": pa.time64("us"),
-        "timestamp[ms]": pa.timestamp("ms"),
-        "timestamp[us]": pa.timestamp("us"),
-        "timestamp[us, UTC]": pa.timestamp("us", tz="UTC"),
-    }
-    types = {
-        special[name] if name in special else pa.type_for_alias(name): name
-        for name in TABLE_FIELD_TYPES
-    }
+    from calc_flow._schema_cache import schema_bytes
+
+    key = schema_bytes(schema)
+    cached = _ARROW_SCHEMA_FIELDS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    types = _arrow_type_names()
     fields = []
-    for field in schema:
+    seen: set[str] = set()
+    for index, field in enumerate(schema):
         data_type = types.get(field.type)
         if data_type is None:
             raise ValueError(
                 f"{path}.{field.name}: unsupported_type: "
                 f"unsupported Arrow type {field.type}"
             )
+        if field.name in seen:
+            raise ValueError(
+                f"{path}[{index}].name: duplicate_name: duplicate field"
+                f" name {field.name!r}"
+            )
+        seen.add(field.name)
         fields.append(Field(field.name, data_type, nullable=field.nullable))
-    return tuple(fields)
+    result = tuple(fields)
+    _cache_put(_ARROW_SCHEMA_FIELDS_CACHE, key, result)
+    return result
 
 
 def _validate_schema(
     schema: pa.Schema | Sequence[Field], path: str, /
 ) -> tuple[Field, ...]:
     if isinstance(schema, pa.Schema):
-        schema = _arrow_fields(schema, path)
+        return _arrow_fields(schema, path)
     fields: list[Field] = []
     seen: set[str] = set()
     for index, field in enumerate(schema):
@@ -1103,6 +1148,10 @@ def table_input(
     sequence = _validate_name_sequence(sequence_by, f"{base}.sequence_by")
     if event_time is not None:
         require_non_empty_str(event_time, f"{base}.event_time")
+    cache_key = (name, fields, entity, event_time, sequence)
+    cached = _TABLE_INPUT_NODE_CACHE.get(cache_key)
+    if cached is not None:
+        return TableExpr(cached)
     node = build(
         "table_input",
         (),
@@ -1114,6 +1163,7 @@ def table_input(
             "sequence_by": CSeq(tuple(CStr(value) for value in sequence)),
         },
     )
+    _cache_put(_TABLE_INPUT_NODE_CACHE, cache_key, node)
     return TableExpr(node)
 
 

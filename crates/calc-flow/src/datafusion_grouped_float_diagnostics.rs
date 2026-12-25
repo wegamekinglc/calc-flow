@@ -228,7 +228,7 @@ async fn test_grouped_float_default_prefix_physical_mode_and_fifo() {
                     1
                 );
             }
-            assert_eq!(runtime.runtime_env.memory_pool.reserved(), 0);
+            assert_eq!(runtime.memory_pool.reserved(), 0);
         }
     }
 }
@@ -257,17 +257,18 @@ async fn test_grouped_float_nondefault_actual_partition_topology_control() {
                 assert!(observed.shape.non_single_linear > 0 || observed.shape.non_fifo_nodes > 0);
             }
         }
-        assert_eq!(runtime.runtime_env.memory_pool.reserved(), 0);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
     }
 }
 
 #[tokio::test]
 async fn test_grouped_float_low_pool_single_mode_spill_or_refusal_control() {
-    let mut runtime = DataFusionRuntime::new(DataFusionConfig::default()).unwrap();
-    runtime.runtime_env = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(8 << 20)))
-        .build_arc()
-        .unwrap();
+    let runtime = DataFusionRuntime::new_with_pool(
+        DataFusionConfig::default(),
+        Arc::new(GreedyMemoryPool::new(8 << 20)),
+        Instant::now(),
+    )
+    .unwrap();
     let observed = observe(
         &runtime,
         input(200_003, 8192, true),
@@ -285,5 +286,5 @@ async fn test_grouped_float_low_pool_single_mode_spill_or_refusal_control() {
     if observed.failure.is_none() {
         assert_eq!(observed.rows, 200_003);
     }
-    assert_eq!(runtime.runtime_env.memory_pool.reserved(), 0);
+    assert_eq!(runtime.memory_pool.reserved(), 0);
 }

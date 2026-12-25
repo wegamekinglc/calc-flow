@@ -1427,7 +1427,7 @@ impl SqlOperator {
 
     #[doc(hidden)]
     pub(crate) async fn process_table(
-        &mut self,
+        &self,
         inputs: &BTreeMap<String, Batch>,
         run: &RunContext,
         datafusion: &DataFusionRuntime,

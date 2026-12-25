@@ -463,7 +463,7 @@ impl ExpressionOperator {
 
     /// Executes input already validated by the batch plan.
     pub(crate) async fn process_validated_table(
-        &mut self,
+        &self,
         inputs: &BTreeMap<String, Batch>,
         run: &RunContext,
         datafusion: &DataFusionRuntime,
